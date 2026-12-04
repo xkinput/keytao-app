@@ -438,8 +438,10 @@ class _SettingsCardState extends State<SettingsCard> {
   Widget _input(BuildContext context) {
     final c = controller;
     final s = c.uiSettings;
+    // An unknown status means "not read yet", not "denied"
+    final storageBlocked = c.isAndroid && c.storage != null && !c.storageReady;
     final preview = c.isMobile
-        ? c.isAndroid && !c.storageReady
+        ? storageBlocked
               ? null
               : _preview(context, keyboard: true)
         : !c.usesIbusSystemPanel && s != null && !s.hideCandidatePanel
