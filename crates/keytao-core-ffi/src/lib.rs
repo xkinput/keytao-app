@@ -1832,6 +1832,28 @@ pub extern "C" fn keytao_apply_theme(theme_path: *const c_char, theme_id: *const
     })
 }
 
+/// Refresh the compiled theme.yaml from its active source (for example when an
+/// upgraded binary updates a built-in preset) without overwriting custom themes
+/// or manual edits. Returns true when theme.yaml was updated on disk.
+#[no_mangle]
+pub extern "C" fn keytao_refresh_current_theme(theme_path: *const c_char) -> bool {
+    guard("keytao_refresh_current_theme", false, || {
+        let Some(path) = optional_path_arg(theme_path) else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        match keytao_theme::theme_store::refresh_current_theme(&path) {
+            Ok(changed) => changed,
+            Err(e) => {
+                log_error(format_args!("keytao_refresh_current_theme failed: {e}"));
+                false
+            }
+        }
+    })
+}
+
 fn theme_json_cstring(theme: &keytao_theme::ResolvedImeTheme) -> *mut c_char {
     match resolved_theme_json(theme) {
         Ok(json) => to_cstring(&json),
@@ -2559,6 +2581,80 @@ mod tests {
         assert_eq!(legacy["font"]["labelSize"], theme.font.label_size);
         assert!(legacy["candidate"].get("preeditCaretColor").is_none());
         assert!(legacy["panel"].get("shadowStyle").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_current_theme_ffi_updates_outdated_source_and_preserves_manual_edits() {
+        let dir = smoke_fixture::scratch_dir("ffi-refresh-theme");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("theme.yaml");
+        let path_arg = CString::new(path.to_string_lossy().as_ref()).unwrap();
+        let scheme = CString::new("light").unwrap();
+
+        // Missing file is a safe no-op and does not create theme.yaml.
+        assert!(!keytao_refresh_current_theme(path_arg.as_ptr()));
+        assert!(!path.exists());
+
+        // Built-in liquid-glass is already up to date after apply_theme.
+        let liquid_id = CString::new("keytao.liquid-glass").unwrap();
+        assert!(keytao_apply_theme(path_arg.as_ptr(), liquid_id.as_ptr()));
+        assert!(!keytao_refresh_current_theme(path_arg.as_ptr()));
+
+        // Simulate an outdated compiled theme.yaml whose source has been upgraded
+        // (intact compiledHash, newer source definition).
+        let themes_dir = dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        let source_path = themes_dir.join("my.refresh-test.yaml");
+        std::fs::write(
+            &source_path,
+            r##"version: 3
+meta: {id: my.refresh-test, name: Refresh Test, appearance: both}
+light:
+  pc:
+    panel: {background: "#FAFCFFD8", shadow: false}
+"##,
+        )
+        .unwrap();
+        let custom_id = CString::new("my.refresh-test").unwrap();
+        assert!(keytao_apply_theme(path_arg.as_ptr(), custom_id.as_ptr()));
+
+        std::fs::write(
+            &source_path,
+            r##"version: 3
+meta: {id: my.refresh-test, name: Refresh Test, appearance: both}
+light:
+  pc:
+    panel: {background: "#F5F9FFBA", shadow: true}
+"##,
+        )
+        .unwrap();
+
+        // First FFI refresh updates theme.yaml to the upgraded source.
+        assert!(keytao_refresh_current_theme(path_arg.as_ptr()));
+        let json = keytao_resolve_renderer_theme_json_with_system_scheme(
+            std::ptr::null(),
+            path_arg.as_ptr(),
+            scheme.as_ptr(),
+        );
+        assert!(!json.is_null());
+        let resolved: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(json) }.to_str().unwrap()).unwrap();
+        unsafe { free_cstring(json) };
+        assert_eq!(resolved["panel"]["shadow"], true);
+        assert_eq!(resolved["panel"]["background"]["alpha"], 0xBA);
+
+        // Second FFI refresh is idempotent.
+        assert!(!keytao_refresh_current_theme(path_arg.as_ptr()));
+
+        // A manual edit to theme.yaml without updating compiledHash is preserved.
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("#F5F9FFBA", "#FFE0E8CC");
+        std::fs::write(&path, edited).unwrap();
+        assert!(!keytao_refresh_current_theme(path_arg.as_ptr()));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("#FFE0E8CC"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

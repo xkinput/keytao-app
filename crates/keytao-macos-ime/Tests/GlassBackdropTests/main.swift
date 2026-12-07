@@ -17,7 +17,8 @@ private func expectClose(_ actual: CGFloat?, _ expected: CGFloat, tolerance: CGF
 }
 
 // 1. Built-in light Liquid Glass (#F5F9FFBA + dark ink #142238):
-//    uses native `.regular` glass, `tintColor = nil`, and no synthetic outer rim.
+//    stays on live `.clear` (avoids `.regular` inactive grey collapse in non-activating panels),
+//    uses 50% tint factor (~36.5% luminous crystalline ice-white), and enables optical outer rim.
 expect(
     !GlassBackdropPolicy.requiresDarkGlass(
         isLiquidMaterial: true,
@@ -29,14 +30,14 @@ expect(
     "white light Liquid Glass with dark ink must not force dark glass"
 )
 expect(
-    GlassBackdropPolicy.prefersRegularGlass(
+    !GlassBackdropPolicy.prefersRegularGlass(
         isDarkGlass: false,
         hasBackgroundImage: false,
         strongGlassTint: false
     ),
-    "light Liquid Glass without image uses native .regular style"
+    "floating non-activating light Liquid Glass stays on live .clear style"
 )
-expect(
+expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
         fillRed: 0xF5,
         fillGreen: 0xF9,
@@ -45,23 +46,24 @@ expect(
         isDarkGlass: false,
         hasBackgroundImage: false,
         strongGlassTint: false
-    ) == nil,
-    "neutral white light Liquid Glass must stay untinted (nil) so refraction is preserved"
+    ),
+    CGFloat(0xBA) / 255 * 0.50,
+    "neutral white light Liquid Glass uses luminous 50% tint multiplier (~36.5%)"
 )
 expect(
-    !GlassBackdropPolicy.showsSyntheticOuterRim(requested: true, isDarkGlass: false),
-    "light native .regular Liquid Glass must not draw a synthetic outer rim"
+    GlassBackdropPolicy.showsSyntheticOuterRim(requested: true, isDarkGlass: false),
+    "light borderless .clear Liquid Glass renders optical dome sheen and hairline rim"
+)
+expect(
+    !GlassBackdropPolicy.showsSyntheticOuterRim(requested: false, isDarkGlass: false),
+    "light outer rim respects requested=false"
+)
+expect(
+    GlassBackdropPolicy.lightLiquidShadowInset >= 32,
+    "light Liquid Glass reserves enough shadow inset to prevent ambient shadow clipping"
 )
 
-// 2. Colored custom light Liquid Glass (e.g., pastel rose #FFDDE8C0) uses `.regular` + subtle 16% tint.
-expect(
-    GlassBackdropPolicy.prefersRegularGlass(
-        isDarkGlass: false,
-        hasBackgroundImage: false,
-        strongGlassTint: false
-    ),
-    "colored custom light Liquid Glass uses .regular style"
-)
+// 2. Colored custom light Liquid Glass (e.g., pastel rose #FFDDE8C0) uses `.clear` + delicate 24% tint.
 expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
         fillRed: 0xFF,
@@ -72,8 +74,8 @@ expectClose(
         hasBackgroundImage: false,
         strongGlassTint: false
     ),
-    CGFloat(0xC0) / 255 * 0.16,
-    "colored custom light Liquid Glass uses subtle 16% tint multiplier"
+    CGFloat(0xC0) / 255 * 0.24,
+    "colored custom light Liquid Glass uses delicate 24% tint multiplier"
 )
 
 // 3. Dark Liquid Glass preset (#20293A66 + light ink #F2F6FF) stays completely unchanged.
@@ -114,7 +116,7 @@ expect(
 )
 expect(
     !GlassBackdropPolicy.showsSyntheticOuterRim(requested: false, isDarkGlass: true),
-    "outer rim respects requested=false"
+    "dark outer rim respects requested=false"
 )
 
 // 4. Custom light theme that explicitly pairs Liquid Glass with white ink keeps dark-glass safeguard.
@@ -127,14 +129,6 @@ expect(
         foregroundBlue: 0xFF
     ),
     "custom light Liquid Glass with white ink keeps dark-glass override"
-)
-expect(
-    !GlassBackdropPolicy.prefersRegularGlass(
-        isDarkGlass: true,
-        hasBackgroundImage: false,
-        strongGlassTint: true
-    ),
-    "dark-glass override stays on .clear style"
 )
 expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
@@ -151,14 +145,6 @@ expectClose(
 )
 
 // 5. Light Liquid Glass with a background image keeps `.clear` + 16% tint so wallpaper shines through.
-expect(
-    !GlassBackdropPolicy.prefersRegularGlass(
-        isDarkGlass: false,
-        hasBackgroundImage: true,
-        strongGlassTint: false
-    ),
-    "light Liquid Glass with background image stays on .clear style"
-)
 expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
         fillRed: 0xF5,

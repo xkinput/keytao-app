@@ -2,10 +2,7 @@ import Cocoa
 
 final class ModeIndicatorPanel: NSPanel {
     private let rootView = NSView()
-    private let shadowHost = CALayer()
-    private let shadowLayer = CAShapeLayer()
-    private let contactShadowLayer = CAShapeLayer()
-    private let exteriorMask = CAShapeLayer()
+    private let shadowBackdrop = PanelShadowBackdropView()
     private let containerView = NSView()
     private let panelContent = NSView()
     private let backdrop = PanelBackdrop()
@@ -47,7 +44,9 @@ final class ModeIndicatorPanel: NSPanel {
             outlineLabel.attributedStringValue = NSAttributedString(string: modeHint.text, attributes: stroke)
         }
         let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.modeHint.shadow
-        let margin = theme.modeHint.shadow ? max(theme.modeHint.shadowStyle?.margin ?? 0, usesLightLiquidElevation ? 28 : 0) : 0
+        let margin = theme.modeHint.shadow
+            ? max(theme.modeHint.shadowStyle?.margin ?? 0, usesLightLiquidElevation ? GlassBackdropPolicy.lightLiquidShadowInset : 0)
+            : 0
         let padding = theme.modeHint.fontSize / 6
         let contentSize = label.intrinsicContentSize
         let bodySize = NSSize(width: max(theme.modeHint.width, contentSize.width + padding * 2), height: max(theme.modeHint.height, contentSize.height + padding * 2))
@@ -67,20 +66,12 @@ final class ModeIndicatorPanel: NSPanel {
 
         setFrame(NSRect(origin: origin, size: size), display: true, animate: false)
         containerView.frame = NSRect(origin: NSPoint(x: margin, y: margin), size: bodySize)
-        let corner = max(0, min(theme.modeHint.cornerRadius, min(bodySize.width, bodySize.height) / 2))
-        let shape = CGPath(roundedRect: containerView.frame, cornerWidth: corner, cornerHeight: corner, transform: nil)
-        shadowHost.frame = CGRect(origin: .zero, size: size)
-        shadowLayer.frame = shadowHost.bounds
-        shadowLayer.path = shape
-        shadowLayer.shadowPath = shape
-        contactShadowLayer.frame = shadowHost.bounds
-        contactShadowLayer.path = shape
-        contactShadowLayer.shadowPath = shape
-        exteriorMask.frame = shadowHost.bounds
-        let exterior = CGMutablePath()
-        exterior.addRect(shadowHost.bounds)
-        exterior.addPath(shape)
-        exteriorMask.path = exterior
+        let scale = screen?.backingScaleFactor ?? backingScaleFactor
+        shadowBackdrop.updateGeometry(
+            in: size,
+            rects: [(containerView.frame, theme.modeHint.cornerRadius)],
+            scale: scale
+        )
         orderFrontRegardless()
 
         hideTimer?.invalidate()
@@ -121,18 +112,8 @@ final class ModeIndicatorPanel: NSPanel {
         }
 
         rootView.wantsLayer = true
-        exteriorMask.fillRule = .evenOdd
-        shadowHost.mask = exteriorMask
-        for layer in [shadowHost, shadowLayer, contactShadowLayer, exteriorMask] {
-            layer.actions = Dictionary(uniqueKeysWithValues: [
-                "bounds", "position", "path", "shadowPath", "hidden", "shadowColor",
-                "shadowRadius", "shadowOpacity", "shadowOffset"
-            ].map { ($0, NSNull()) })
-        }
-        contactShadowLayer.isHidden = true
-        shadowHost.addSublayer(shadowLayer)
-        shadowHost.addSublayer(contactShadowLayer)
-        rootView.layer?.addSublayer(shadowHost)
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
+        rootView.addSubview(shadowBackdrop)
         rootView.addSubview(containerView)
         contentView = rootView
     }
@@ -152,24 +133,7 @@ final class ModeIndicatorPanel: NSPanel {
                        showsGlassRim: theme.modeHint.borderWidth == 0, strongGlassTint: needsDarkGlass)
         let shadow = theme.modeHint.shadowStyle
         let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.modeHint.shadow
-        shadowHost.isHidden = !theme.modeHint.shadow
-        if usesLightLiquidElevation {
-            shadowLayer.shadowOpacity = 1
-            shadowLayer.shadowColor = NSColor(calibratedRed: 0.06, green: 0.11, blue: 0.22, alpha: 0.18).cgColor
-            shadowLayer.shadowOffset = CGSize(width: 0, height: -6)
-            shadowLayer.shadowRadius = 11
-            contactShadowLayer.isHidden = false
-            contactShadowLayer.shadowOpacity = 1
-            contactShadowLayer.shadowColor = NSColor(calibratedRed: 0.06, green: 0.11, blue: 0.22, alpha: 0.12).cgColor
-            contactShadowLayer.shadowOffset = CGSize(width: 0, height: -1.5)
-            contactShadowLayer.shadowRadius = 2.5
-        } else {
-            shadowLayer.shadowOpacity = 1
-            shadowLayer.shadowColor = shadow?.color.cgColor
-            shadowLayer.shadowOffset = CGSize(width: 0, height: -(shadow?.offsetY ?? 0))
-            shadowLayer.shadowRadius = (shadow?.blurRadius ?? 0) / 2
-            contactShadowLayer.isHidden = true
-        }
+        shadowBackdrop.configure(style: shadow, enabled: theme.modeHint.shadow, lightLiquidGlass: usesLightLiquidElevation)
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass
         containerView.layer?.borderColor = theme.modeHint.borderColor.cgColor
         containerView.layer?.borderWidth = theme.modeHint.borderWidth

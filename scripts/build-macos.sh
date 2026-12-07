@@ -290,10 +290,13 @@ if [[ -z "${CI:-}" && "${3:-/}" == "/" ]]; then
             ''|root|loginwindow|_mbsetupuser) ;;
             *)
                 as_console_user=(/bin/launchctl asuser "$console_uid" /usr/bin/sudo -u "$console_user")
-                # Refresh input source metadata in the console session after an upgrade.
+                # Refresh input source metadata and built-in theme compilation in the console session after an upgrade.
                 "${as_console_user[@]}" \
                     "/Library/Input Methods/KeyTao.app/Contents/MacOS/KeyTaoIME" \
                     --register-input-source || true
+                "${as_console_user[@]}" \
+                    "/Library/Input Methods/KeyTao.app/Contents/MacOS/KeyTaoIME" \
+                    --refresh-theme || true
                 if [[ -z "${COMMAND_LINE_INSTALL:-}" ]]; then
                     "${as_console_user[@]}" /usr/bin/open -a "/Applications/KeyTao.app" || true
                 fi

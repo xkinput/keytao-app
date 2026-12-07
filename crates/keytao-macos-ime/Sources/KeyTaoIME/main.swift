@@ -56,6 +56,9 @@ if CommandLine.arguments.count > 1 {
   case "--list-input-sources":
     installer.printKeyTaoSources()
     exit(0)
+  case "--refresh-theme":
+    _ = ImeThemeManager.shared.refreshInstalledTheme()
+    exit(0)
   default:
     break
   }

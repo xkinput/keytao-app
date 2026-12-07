@@ -3945,4 +3945,28 @@ pub(crate) mod tests {
         assert_eq!(dark.candidate.selected_background, crate::parse_color("#38568096").unwrap());
         assert_eq!(dark.mode_hint.background, crate::parse_color("#20293A66").unwrap());
     }
+
+    #[test]
+    fn startup_refresh_upgrades_stale_liquid_glass_builtin_compilation() {
+        let dir = TempDir::new();
+        apply_theme(&dir.theme(), "keytao.liquid-glass").unwrap();
+        let mut stale = read_base(&dir.theme()).unwrap();
+        stale["panel"]["shadow"] = json!(false);
+        stale["panel"]["background"] = json!("#FAFCFFD8");
+        stale["candidate"]["selectedBackground"] = json!("#CADBFAC8");
+        stale["candidate"]["selectedForeground"] = json!("#11254DFF");
+        stale["modeHint"]["shadow"] = json!(false);
+        stale["compiledHash"] = json!(crate::source::compiled_appearance_hash(&stale).unwrap());
+        crate::write_theme_yaml_atomic(&dir.theme(), &serde_yaml::to_value(&stale).unwrap()).unwrap();
+
+        assert!(refresh_current_theme(&dir.theme()).unwrap());
+        let refreshed = read_base(&dir.theme()).unwrap();
+        assert_eq!(refreshed["themeId"], "keytao.liquid-glass");
+        assert_eq!(refreshed["panel"]["shadow"], true);
+        assert_eq!(refreshed["panel"]["background"], "#F5F9FFBA");
+        assert_eq!(refreshed["candidate"]["selectedBackground"], "#1254CCDC");
+        assert_eq!(refreshed["candidate"]["selectedForeground"], "#FFFFFFFF");
+        assert_eq!(refreshed["modeHint"]["shadow"], true);
+        assert!(!refresh_current_theme(&dir.theme()).unwrap());
+    }
 }

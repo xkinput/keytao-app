@@ -119,7 +119,7 @@ final class PanelBackdrop {
             )
             glassRim.isHidden = !showsRim
             if glassRim.radius != radius { glassRim.radius = radius }
-            glassRim.appearanceStyle = .darkOuterRim
+            glassRim.appearanceStyle = usesDarkGlass ? .darkOuterRim : .lightOuterGlass
             let tint: NSColor?
             if let tintAlpha = GlassBackdropPolicy.liquidGlassTintAlpha(
                 fillRed: fill.red,
@@ -142,6 +142,7 @@ final class PanelBackdrop {
     final class GlassRimView: NSView {
         enum AppearanceStyle: Equatable {
             case darkOuterRim
+            case lightOuterGlass
             case lightSelectedPill
         }
 
@@ -176,6 +177,42 @@ final class PanelBackdrop {
                 )
                 highlight?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
                                 to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
+            case .lightOuterGlass:
+                let outerCorner = max(0, min(radius, min(bounds.width, bounds.height) / 2))
+                // Luminous curved-glass upper reflection so light Liquid Glass reads as bright
+                // lit crystal rather than flat grey over bright white/light-grey apps.
+                context.saveGState()
+                context.addPath(CGPath(roundedRect: bounds, cornerWidth: outerCorner, cornerHeight: outerCorner, transform: nil))
+                context.clip()
+                let dome = NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.38), 0),
+                    (.white.withAlphaComponent(0.12), 0.28),
+                    (.white.withAlphaComponent(0.0), 0.54)
+                )
+                dome?.draw(from: NSPoint(x: bounds.midX, y: bounds.maxY),
+                           to: NSPoint(x: bounds.midX, y: bounds.minY), options: [])
+                context.restoreGState()
+
+                // Delicate 0.75pt optical meniscus rim: bright specular top-left catchlight
+                // fading to a whisper-fine glass refraction edge at bottom-right.
+                let width: CGFloat = 0.75
+                let inset = width / 2
+                let rect = bounds.insetBy(dx: inset, dy: inset)
+                let corner = max(0, min(radius, min(bounds.width, bounds.height) / 2) - inset)
+                guard !rect.isEmpty else { return }
+                context.saveGState()
+                defer { context.restoreGState() }
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil))
+                context.setLineWidth(width)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let meniscus = NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.92), 0),
+                    (.white.withAlphaComponent(0.38), 0.42),
+                    (NSColor(calibratedRed: 0.07, green: 0.14, blue: 0.27, alpha: 0.10), 1)
+                )
+                meniscus?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
+                               to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
             case .lightSelectedPill:
                 let outerCorner = max(0, min(radius, min(bounds.width, bounds.height) / 2))
                 // Subtle top specular sheen for a curved Liquid Glass selection capsule.
@@ -290,5 +327,100 @@ final class PanelBackdrop {
             cachedImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
             return cachedImage
         }
+    }
+}
+
+/// Renders an exterior-only drop shadow strictly outside the glass/panel capsules so
+/// translucent Liquid Glass interiors stay clean while casting visible elevation depth
+/// over pure white and light-grey desktop windows.
+final class PanelShadowBackdropView: NSView {
+    private let shadowHost = CALayer()
+    private let shadowLayer = CAShapeLayer()
+    private let contactShadowLayer = CAShapeLayer()
+    private let exteriorMask = CAShapeLayer()
+    private var lastSize: NSSize = .zero
+    private var lastPathKey = ""
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        exteriorMask.fillRule = .evenOdd
+        shadowHost.mask = exteriorMask
+        for sublayer in [shadowHost, shadowLayer, contactShadowLayer, exteriorMask] {
+            sublayer.actions = Dictionary(uniqueKeysWithValues: [
+                "bounds", "position", "path", "shadowPath", "hidden", "shadowColor",
+                "shadowRadius", "shadowOpacity", "shadowOffset", "contentsScale"
+            ].map { ($0, NSNull()) })
+        }
+        contactShadowLayer.isHidden = true
+        shadowHost.addSublayer(shadowLayer)
+        shadowHost.addSublayer(contactShadowLayer)
+        layer?.addSublayer(shadowHost)
+    }
+
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(style: ImeTheme.ShadowStyle?, enabled: Bool, lightLiquidGlass: Bool) {
+        isHidden = !enabled
+        if lightLiquidGlass && enabled {
+            shadowLayer.shadowOpacity = 1
+            shadowLayer.shadowColor = NSColor(calibratedRed: 0.05, green: 0.09, blue: 0.17, alpha: 0.24).cgColor
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -8)
+            shadowLayer.shadowRadius = 14
+            contactShadowLayer.isHidden = false
+            contactShadowLayer.shadowOpacity = 1
+            contactShadowLayer.shadowColor = NSColor(calibratedRed: 0.05, green: 0.09, blue: 0.17, alpha: 0.16).cgColor
+            contactShadowLayer.shadowOffset = CGSize(width: 0, height: -2)
+            contactShadowLayer.shadowRadius = 3.5
+        } else {
+            shadowLayer.shadowOpacity = 1
+            shadowLayer.shadowColor = style?.color.cgColor
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -(style?.offsetY ?? 0))
+            shadowLayer.shadowRadius = (style?.blurRadius ?? 0) / 2
+            contactShadowLayer.isHidden = true
+        }
+    }
+
+    func updateGeometry(in size: NSSize, rects: [(NSRect, CGFloat)], scale: CGFloat) {
+        let nextFrame = NSRect(origin: .zero, size: size)
+        if frame != nextFrame {
+            frame = nextFrame
+        }
+        let effectiveScale = max(1, scale)
+        if shadowHost.contentsScale != effectiveScale {
+            for sublayer in [shadowHost, shadowLayer, contactShadowLayer, exteriorMask] {
+                sublayer.contentsScale = effectiveScale
+            }
+        }
+        let pathKey = rects.map {
+            "\($0.0.origin.x),\($0.0.origin.y),\($0.0.width),\($0.0.height),\($0.1)"
+        }.joined(separator: ";")
+        guard lastSize != size || lastPathKey != pathKey else { return }
+        lastSize = size
+        lastPathKey = pathKey
+
+        let boundsRect = CGRect(origin: .zero, size: size)
+        let combined = CGMutablePath()
+        for (rect, rawCorner) in rects where !rect.isEmpty {
+            let corner = max(0, min(rawCorner, min(rect.width, rect.height) / 2))
+            combined.addRoundedRect(in: rect, cornerWidth: corner, cornerHeight: corner)
+        }
+        shadowHost.frame = boundsRect
+        shadowLayer.frame = boundsRect
+        shadowLayer.path = combined
+        shadowLayer.shadowPath = combined
+        contactShadowLayer.frame = boundsRect
+        contactShadowLayer.path = combined
+        contactShadowLayer.shadowPath = combined
+        exteriorMask.frame = boundsRect
+        let exterior = CGMutablePath()
+        exterior.addRect(boundsRect)
+        exterior.addPath(combined)
+        exteriorMask.path = exterior
     }
 }

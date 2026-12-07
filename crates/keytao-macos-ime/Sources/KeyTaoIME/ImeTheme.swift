@@ -240,10 +240,26 @@ final class ImeThemeManager {
         }
     }
 
+    /// Recompile theme.yaml when an upgraded binary ships updated built-in presets,
+    /// leaving custom themes and manual edits untouched.
+    @discardableResult
+    func refreshInstalledTheme() -> Bool {
+        let updated = userThemePath.withCString { userPtr in
+            keytao_refresh_current_theme(userPtr)
+        }
+        if updated {
+            lock.lock()
+            cachedSignature = nil
+            lock.unlock()
+        }
+        return updated
+    }
+
     /// Point the shared runtime at the same theme files this renderer reads, so
     /// the candidate panel model it builds for the JSON state uses the user's
     /// theme instead of the built-in defaults.
     func installThemeSources() {
+        _ = refreshInstalledTheme()
         withOptionalCString(defaultThemePath) { defaultPtr in
             userThemePath.withCString { userPtr in
                 keytao_set_theme_paths(defaultPtr, userPtr)

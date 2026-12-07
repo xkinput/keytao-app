@@ -447,6 +447,13 @@ char *keytao_list_themes_json(const char *theme_path);
 
 bool keytao_apply_theme(const char *theme_path, const char *theme_id);
 
+/**
+ * Refresh the compiled theme.yaml from its active source (for example when an
+ * upgraded binary updates a built-in preset) without overwriting custom themes
+ * or manual edits. Returns true when theme.yaml was updated on disk.
+ */
+bool keytao_refresh_current_theme(const char *theme_path);
+
 char *keytao_session_state_json(void *session);
 
 char *keytao_session_process_key_json(void *session, uint32_t keyval, uint32_t modifiers);

@@ -1,6 +1,8 @@
 import CoreGraphics
 
 enum GlassBackdropPolicy {
+    static let lightLiquidShadowInset: CGFloat = 36
+
     /// Preserves dark-glass rendering for custom light-mode themes that explicitly pair
     /// Liquid Glass with light/white candidate text.
     static func requiresDarkGlass(
@@ -13,25 +15,25 @@ enum GlassBackdropPolicy {
         isLiquidMaterial && isLightScheme && min(foregroundRed, foregroundGreen, foregroundBlue) >= 208
     }
 
-    /// Uses macOS 26's standard adaptive `.regular` Liquid Glass for light-mode panels
-    /// without a background image so the glass preserves real optical refraction,
-    /// Fresnel edge highlights, and adaptive contrast over both bright and dark windows.
-    /// Dark glass, wallpaper glass, and custom dark-glass overrides remain on `.clear`.
+    /// Keeps floating non-activating IME panels on `.clear` Liquid Glass so macOS 26/27
+    /// `NSGlassEffectView` stays live and refractive while the host text app keeps key focus
+    /// (instead of collapsing into `.regular`'s inactive muted grey `#F1F1F1` fallback).
     static func prefersRegularGlass(
         isDarkGlass: Bool,
         hasBackgroundImage: Bool,
         strongGlassTint: Bool
     ) -> Bool {
-        !isDarkGlass && !hasBackgroundImage && !strongGlassTint
+        false
     }
 
     /// Computes the `NSGlassEffectView.tintColor` alpha from the theme fill, or `nil`
-    /// when untinted native light Liquid Glass should be used (`tintColor = nil`).
+    /// when the fill is completely transparent.
     ///
-    /// - Neutral light white glass (high luminance, low chroma) returns `nil` so macOS 26
-    ///   `.regular` glass renders pure optical lensing instead of milky white paint.
-    /// - Colored custom light glass uses a subtle 16% tint factor so custom pastel hues
-    ///   stay translucent and refractive.
+    /// - Neutral light white glass (high luminance, low chroma) uses 50% of the theme fill
+    ///   alpha (~36.5% on `#F5F9FFBA`) so `.clear` Liquid Glass stays bright, luminous white
+    ///   over white/light-grey apps while keeping clear refraction and dark-window legibility.
+    /// - Colored custom light glass uses a delicate 24% tint factor so custom pastel hues stay
+    ///   translucent and refractive.
     /// - Dark glass (16%), wallpaper glass (16%), and dark-glass overrides (85%) are unchanged.
     static func liquidGlassTintAlpha(
         fillRed: Int,
@@ -55,16 +57,16 @@ enum GlassBackdropPolicy {
             let minChannel = min(red, green, blue)
             let chroma = max(red, green, blue) - minChannel
             if minChannel >= 235 && chroma <= 20 {
-                return nil
+                return baseAlpha * 0.50
             }
-            return baseAlpha * 0.16
+            return baseAlpha * 0.24
         }
         return baseAlpha * 0.16
     }
 
-    /// Native macOS 26 `.regular` light Liquid Glass already renders its own optical
-    /// Fresnel rim and specular edge; drawing a synthetic stroke on top flattens it.
+    /// Borderless `.clear` Liquid Glass keeps a subtle optical rim on both light
+    /// (top specular glass sheen + hairline 0.75pt meniscus rim) and dark glass.
     static func showsSyntheticOuterRim(requested: Bool, isDarkGlass: Bool) -> Bool {
-        requested && isDarkGlass
+        requested
     }
 }
