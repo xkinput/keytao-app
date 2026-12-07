@@ -20,7 +20,7 @@ mobile:
 light:
   common: {accentColor: "#3264D0", backgroundColor: "#ECF1F9"}
   pc:
-    panel: {background: "#F5F9FFBA", shadow: true}
+    panel: {background: "#FCFDFFBA", shadow: true}
     candidate:
       cornerRadius: 12
       background: "#FFFFFF00"
@@ -28,7 +28,7 @@ light:
       labelColor: "#314666"
       commentColor: "#314666"
       hoverBackground: "#0F294A14"
-      selectedBackground: "#1254CCDC"
+      selectedBackground: "#0844BFD3"
       selectedForeground: "#FFFFFF"
       selectedLabelColor: "#F0F6FF"
       selectedCommentColor: "#F0F6FF"
@@ -36,7 +36,7 @@ light:
       pressedBackground: "#0D47B5E8"
       pressedForeground: "#FFFFFF"
     navigation: {foreground: "#314666", hoverBackground: "#0F294A14"}
-    modeHint: {background: "#F5F9FFBA", foreground: "#142238", shadow: true}
+    modeHint: {background: "#FCFDFFBA", foreground: "#142238", textOutlineColor: "#FFFFFF73", shadow: true}
   mobile:
     keyboard:
       background: "#DBE6F88C"
@@ -76,7 +76,7 @@ light:
 dark:
   common: {accentColor: "#A9C3FF", backgroundColor: "#202737"}
   pc:
-    panel: {background: "#20293A66"}
+    panel: {background: "#20293A66", shadow: true}
     candidate:
       background: "#FFFFFF00"
       foreground: "#F2F6FF"
@@ -88,7 +88,7 @@ dark:
       selectedLabelColor: "#E4ECFF"
       selectedCommentColor: "#E4ECFF"
     navigation: {foreground: "#D0DBEE"}
-    modeHint: {background: "#20293A66", foreground: "#F2F6FF"}
+    modeHint: {background: "#20293A66", foreground: "#F2F6FF", textOutlineColor: "#111B3280", shadow: true}
   mobile:
     keyboard:
       background: "#1A2338A6"

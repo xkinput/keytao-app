@@ -506,11 +506,11 @@ class CandidatePanel: NSPanel {
                        radius: theme.panel.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
         let shadow = theme.panel.shadowStyle
-        let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.panel.shadow
+        let glassScheme = backdrop.nativeGlassScheme
         chromeInset = theme.panel.shadow
-            ? max(shadow?.margin ?? 0, usesLightLiquidElevation ? GlassBackdropPolicy.lightLiquidShadowInset : 0)
+            ? max(shadow?.margin ?? 0, glassScheme == nil ? 0 : GlassBackdropPolicy.liquidShadowInset)
             : 0
-        shadowBackdrop.configure(style: shadow, enabled: theme.panel.shadow, lightLiquidGlass: usesLightLiquidElevation)
+        shadowBackdrop.configure(style: shadow, enabled: theme.panel.shadow, liquidGlassScheme: glassScheme)
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass
         containerView.layer?.cornerRadius = theme.panel.cornerRadius
         containerView.layer?.borderColor = theme.panel.borderColor.cgColor
@@ -823,7 +823,7 @@ private final class CandidateOptionView: NSControl {
         let showsGlassRim = usesNativeGlass && isSelectedOption
         glassRim.isHidden = !showsGlassRim
         if glassRim.radius != style.cornerRadius { glassRim.radius = style.cornerRadius }
-        glassRim.appearanceStyle = usesDarkGlass ? .darkOuterRim : .lightSelectedPill
+        glassRim.appearanceStyle = usesDarkGlass ? .darkSelectedPill : .lightSelectedPill
         layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
         layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
         labelField.textColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor

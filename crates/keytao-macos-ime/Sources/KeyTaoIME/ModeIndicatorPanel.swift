@@ -43,9 +43,8 @@ final class ModeIndicatorPanel: NSPanel {
             stroke[.strokeWidth] = 8
             outlineLabel.attributedStringValue = NSAttributedString(string: modeHint.text, attributes: stroke)
         }
-        let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.modeHint.shadow
         let margin = theme.modeHint.shadow
-            ? max(theme.modeHint.shadowStyle?.margin ?? 0, usesLightLiquidElevation ? GlassBackdropPolicy.lightLiquidShadowInset : 0)
+            ? max(theme.modeHint.shadowStyle?.margin ?? 0, backdrop.nativeGlassScheme == nil ? 0 : GlassBackdropPolicy.liquidShadowInset)
             : 0
         let padding = theme.modeHint.fontSize / 6
         let contentSize = label.intrinsicContentSize
@@ -132,8 +131,7 @@ final class ModeIndicatorPanel: NSPanel {
                        radius: theme.modeHint.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.modeHint.borderWidth == 0, strongGlassTint: needsDarkGlass)
         let shadow = theme.modeHint.shadowStyle
-        let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.modeHint.shadow
-        shadowBackdrop.configure(style: shadow, enabled: theme.modeHint.shadow, lightLiquidGlass: usesLightLiquidElevation)
+        shadowBackdrop.configure(style: shadow, enabled: theme.modeHint.shadow, liquidGlassScheme: backdrop.nativeGlassScheme)
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass
         containerView.layer?.borderColor = theme.modeHint.borderColor.cgColor
         containerView.layer?.borderWidth = theme.modeHint.borderWidth

@@ -3868,7 +3868,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn liquid_glass_light_pc_uses_white_glass_and_preserves_dark_mode() {
+    fn liquid_glass_pc_keeps_readable_ink_and_elevation_in_both_schemes() {
         let yaml = built_in_yaml("keytao.liquid-glass").unwrap();
         let source = parse_built_in_theme("keytao.liquid-glass", yaml);
         let light = resolve_theme_source(&source, EffectiveColorScheme::Light);
@@ -3936,14 +3936,14 @@ pub(crate) mod tests {
         assert_eq!(light_swatch.foreground, "#142238FF");
         assert_eq!(light_swatch.accent, "#3264D0FF");
 
-        // Dark mode PC panel & candidate colors remain untouched.
         assert_eq!(dark.panel.material, crate::PanelMaterial::Liquid);
-        assert!(!dark.panel.shadow);
-        assert!(!dark.mode_hint.shadow);
+        assert!(dark.panel.shadow);
+        assert!(dark.mode_hint.shadow);
         assert_eq!(dark.panel.background, crate::parse_color("#20293A66").unwrap());
         assert_eq!(dark.candidate.foreground, crate::parse_color("#F2F6FF").unwrap());
         assert_eq!(dark.candidate.selected_background, crate::parse_color("#38568096").unwrap());
-        assert_eq!(dark.mode_hint.background, crate::parse_color("#20293A66").unwrap());
+        assert_eq!(dark.mode_hint.background, dark.panel.background);
+        assert_eq!(dark.mode_hint.foreground, dark.candidate.foreground);
     }
 
     #[test]
@@ -3963,10 +3963,12 @@ pub(crate) mod tests {
         let refreshed = read_base(&dir.theme()).unwrap();
         assert_eq!(refreshed["themeId"], "keytao.liquid-glass");
         assert_eq!(refreshed["panel"]["shadow"], true);
-        assert_eq!(refreshed["panel"]["background"], "#F5F9FFBA");
-        assert_eq!(refreshed["candidate"]["selectedBackground"], "#1254CCDC");
+        assert_eq!(refreshed["panel"]["background"], "#FCFDFFBA");
+        assert_eq!(refreshed["candidate"]["selectedBackground"], "#0844BFD3");
         assert_eq!(refreshed["candidate"]["selectedForeground"], "#FFFFFFFF");
         assert_eq!(refreshed["modeHint"]["shadow"], true);
+        assert_eq!(refreshed["dark"]["panel"]["shadow"], true);
+        assert_eq!(refreshed["dark"]["modeHint"]["shadow"], true);
         assert!(!refresh_current_theme(&dir.theme()).unwrap());
     }
 }

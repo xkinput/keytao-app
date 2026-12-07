@@ -1,7 +1,22 @@
 import CoreGraphics
 
 enum GlassBackdropPolicy {
-    static let lightLiquidShadowInset: CGFloat = 36
+    static let liquidShadowInset: CGFloat = 36
+
+    struct Shadow {
+        let opacity: CGFloat
+        let offsetY: CGFloat
+        let radius: CGFloat
+    }
+
+    static func liquidShadows(isDarkGlass: Bool) -> (ambient: Shadow, contact: Shadow) {
+        if isDarkGlass {
+            return (Shadow(opacity: 0.32, offsetY: 8, radius: 13),
+                    Shadow(opacity: 0.25, offsetY: 2, radius: 2.5))
+        }
+        return (Shadow(opacity: 0.18, offsetY: 7, radius: 13),
+                Shadow(opacity: 0.16, offsetY: 2, radius: 2.5))
+    }
 
     /// Preserves dark-glass rendering for custom light-mode themes that explicitly pair
     /// Liquid Glass with light/white candidate text.
@@ -29,16 +44,10 @@ enum GlassBackdropPolicy {
     /// Computes the `NSGlassEffectView.tintColor` alpha from the theme fill, or `nil`
     /// when the fill is completely transparent.
     ///
-    /// - Neutral light white glass (high luminance, low chroma) uses 50% of the theme fill
-    ///   alpha (~36.5% on `#F5F9FFBA`) so `.clear` Liquid Glass stays bright, luminous white
-    ///   over white/light-grey apps while keeping clear refraction and dark-window legibility.
-    /// - Colored custom light glass uses a delicate 24% tint factor so custom pastel hues stay
-    ///   translucent and refractive.
-    /// - Dark glass (16%), wallpaper glass (16%), and dark-glass overrides (85%) are unchanged.
+    /// Light glass uses 24% of the fill alpha (17.5% on `#FCFDFFBA`).
+    /// Dark glass deepens the tint beneath light ink and caps it at 44% to keep color visible.
+    /// Wallpaper glass and strong dark overrides keep their own tint factors.
     static func liquidGlassTintAlpha(
-        fillRed: Int,
-        fillGreen: Int,
-        fillBlue: Int,
         fillAlpha: Int,
         isDarkGlass: Bool,
         hasBackgroundImage: Bool,
@@ -50,18 +59,10 @@ enum GlassBackdropPolicy {
         if strongGlassTint {
             return baseAlpha * 0.85
         }
-        if !isDarkGlass && !hasBackgroundImage {
-            let red = min(max(fillRed, 0), 255)
-            let green = min(max(fillGreen, 0), 255)
-            let blue = min(max(fillBlue, 0), 255)
-            let minChannel = min(red, green, blue)
-            let chroma = max(red, green, blue) - minChannel
-            if minChannel >= 235 && chroma <= 20 {
-                return baseAlpha * 0.50
-            }
-            return baseAlpha * 0.24
+        if hasBackgroundImage {
+            return baseAlpha * 0.16
         }
-        return baseAlpha * 0.16
+        return isDarkGlass ? min(baseAlpha * 1.1, 0.44) : baseAlpha * 0.24
     }
 
     /// Borderless `.clear` Liquid Glass keeps a subtle optical rim on both light
