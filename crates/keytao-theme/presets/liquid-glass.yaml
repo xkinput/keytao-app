@@ -20,20 +20,22 @@ mobile:
 light:
   common: {accentColor: "#3264D0", backgroundColor: "#ECF1F9"}
   pc:
-    panel: {background: "#2B364BCD"}
+    panel: {background: "#FAFCFFD8"}
     candidate:
       background: "#FFFFFF00"
-      foreground: "#FFFFFF"
-      labelColor: "#EAF2FF"
-      commentColor: "#EAF2FF"
-      hoverBackground: "#8297B12B"
-      selectedBackground: "#234C8BCC"
-      selectedForeground: "#FFFFFF"
-      selectedLabelColor: "#FFFFFF"
-      selectedCommentColor: "#EAF2FF"
-      pressedForeground: "#FFFFFF"
-    navigation: {foreground: "#EAF2FF"}
-    modeHint: {background: "#F4F7FF55", foreground: "#18263D"}
+      foreground: "#18263D"
+      labelColor: "#344766"
+      commentColor: "#344766"
+      hoverBackground: "#3264D018"
+      selectedBackground: "#CADBFAC8"
+      selectedForeground: "#11254D"
+      selectedLabelColor: "#234785"
+      selectedCommentColor: "#234785"
+      selectedBorderColor: "#8EB4E899"
+      pressedBackground: "#B2CCF8D4"
+      pressedForeground: "#11254D"
+    navigation: {foreground: "#344766", hoverBackground: "#3264D018"}
+    modeHint: {background: "#FAFCFFD8", foreground: "#18263D"}
   mobile:
     keyboard:
       background: "#DBE6F88C"

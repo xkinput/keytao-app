@@ -197,7 +197,8 @@ class CandidatePanel: NSPanel {
                 let number = candidate.index + 1
                 candidate.label = !model.cloudFocused && (1...9).contains(number) ? String(number) : ""
             }
-            option.update(candidate, style: theme.candidate, fonts: fonts, usesNativeGlass: backdrop.usesNativeGlass)
+            option.update(candidate, style: theme.candidate, fonts: fonts,
+                          usesNativeGlass: backdrop.usesNativeGlass, usesDarkGlass: backdrop.usesDarkGlass)
         }
         for option in options.dropFirst(model.candidates.count) {
             option.isHidden = true
@@ -428,7 +429,8 @@ class CandidatePanel: NSPanel {
             let number = (focused ? candidate.index - start : candidate.index) + 1
             candidate.label = (1...9).contains(number) ? String(number) : ""
             candidate.selected = focused && candidate.selected
-            option.update(candidate, style: style, fonts: fonts, usesNativeGlass: cloudBackdrop.usesNativeGlass)
+            option.update(candidate, style: style, fonts: fonts,
+                          usesNativeGlass: cloudBackdrop.usesNativeGlass, usesDarkGlass: cloudBackdrop.usesDarkGlass)
         }
 
         let active = cloudOptions.prefix(candidates.count)
@@ -459,8 +461,13 @@ class CandidatePanel: NSPanel {
                                      tabInHeader: tabInHeader, tabBeforeFirst: tabBeforeFirst,
                                      rowHeight: rowHeight)
         let radius = min(theme.panel.cornerRadius, layout.rowCount == 1 ? layout.size.height / 2 : 14)
-        let needsDarkGlass = theme.panel.material == .liquid && theme.ui.effectiveColorScheme == .light
-            && min(ink.red, ink.green, ink.blue) >= 208
+        let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
+            isLiquidMaterial: theme.panel.material == .liquid,
+            isLightScheme: theme.ui.effectiveColorScheme == .light,
+            foregroundRed: ink.red,
+            foregroundGreen: ink.green,
+            foregroundBlue: ink.blue
+        )
         cloudBackdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background,
                             material: theme.panel.material, radius: radius,
                             scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
@@ -494,7 +501,8 @@ class CandidatePanel: NSPanel {
                                      width: 1, height: dividerHeight)
         for (option, frame) in zip(active, layout.frames) {
             option.frame = frame
-            option.applyCloudAppearance(cornerRadius: chipRadius, usesNativeGlass: cloudBackdrop.usesNativeGlass)
+            option.applyCloudAppearance(cornerRadius: chipRadius, usesNativeGlass: cloudBackdrop.usesNativeGlass,
+                                        usesDarkGlass: cloudBackdrop.usesDarkGlass)
             option.placeFields(alignsFirstRow: false)
         }
         return layout.size
@@ -509,8 +517,13 @@ class CandidatePanel: NSPanel {
         shadowLayer.shadowOffset = CGSize(width: 0, height: -(shadow?.offsetY ?? 0))
         shadowLayer.shadowRadius = (shadow?.blurRadius ?? 0) / 2
         let ink = theme.candidate.foreground
-        let needsDarkGlass = theme.panel.material == .liquid && theme.ui.effectiveColorScheme == .light
-            && min(ink.red, ink.green, ink.blue) >= 208
+        let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
+            isLiquidMaterial: theme.panel.material == .liquid,
+            isLightScheme: theme.ui.effectiveColorScheme == .light,
+            foregroundRed: ink.red,
+            foregroundGreen: ink.green,
+            foregroundBlue: ink.blue
+        )
         backdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background, material: theme.panel.material,
                        radius: theme.panel.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
@@ -586,6 +599,7 @@ private final class CandidateOptionView: NSControl {
     private var commentSize = NSSize.zero
     private var stacksComment = false
     private var usesNativeGlass = false
+    private var usesDarkGlass = true
     private let glassRim = PanelBackdrop.GlassRimView()
     private var hovered = false {
         didSet { applyState() }
@@ -616,11 +630,12 @@ private final class CandidateOptionView: NSControl {
     }
 
     func update(_ candidate: KeyTaoPanelCandidate, style: ImeTheme.CandidateOption, fonts: CandidatePanelFonts,
-                usesNativeGlass: Bool) {
+                usesNativeGlass: Bool, usesDarkGlass: Bool) {
         revision &+= 1
         tag = candidate.index
         self.style = style
         self.usesNativeGlass = usesNativeGlass
+        self.usesDarkGlass = usesDarkGlass
         isSelectedOption = candidate.selected
         labelSize = setText(candidate.label, font: fonts.label, field: labelField, previous: labelSize)
         let wasCorrection = replacedText != nil
@@ -667,9 +682,10 @@ private final class CandidateOptionView: NSControl {
         return field.intrinsicContentSize
     }
 
-    func applyCloudAppearance(cornerRadius: CGFloat, usesNativeGlass: Bool) {
+    func applyCloudAppearance(cornerRadius: CGFloat, usesNativeGlass: Bool, usesDarkGlass: Bool) {
         style.cornerRadius = cornerRadius
         self.usesNativeGlass = usesNativeGlass
+        self.usesDarkGlass = usesDarkGlass
         applyState()
     }
 
@@ -823,6 +839,7 @@ private final class CandidateOptionView: NSControl {
         let showsGlassRim = usesNativeGlass && isSelectedOption
         glassRim.isHidden = !showsGlassRim
         if glassRim.radius != style.cornerRadius { glassRim.radius = style.cornerRadius }
+        glassRim.isDark = usesDarkGlass
         layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
         layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
         labelField.textColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor

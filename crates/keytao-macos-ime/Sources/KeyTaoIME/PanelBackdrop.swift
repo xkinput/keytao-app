@@ -11,6 +11,7 @@ final class PanelBackdrop {
     private let tintView = NSView()
     private let glassRim = GlassRimView()
     private var maskRadius: CGFloat?
+    private(set) var usesDarkGlass = false
 
     var usesNativeGlass: Bool {
         #if compiler(>=6.2)
@@ -88,8 +89,9 @@ final class PanelBackdrop {
             }
         }
         host?.layer?.backgroundColor = image == nil && materialView == nil ? fill.cgColor : nil
+        usesDarkGlass = scheme == .dark
         if let materialView {
-            let appearance: NSAppearance.Name = scheme == .dark ? .darkAqua : .aqua
+            let appearance: NSAppearance.Name = usesDarkGlass ? .darkAqua : .aqua
             if materialView.appearance?.name != appearance {
                 materialView.appearance = NSAppearance(named: appearance)
             }
@@ -107,7 +109,14 @@ final class PanelBackdrop {
             if layer.cornerRadius != radius { layer.cornerRadius = radius }
             glassRim.isHidden = !showsGlassRim
             if glassRim.radius != radius { glassRim.radius = radius }
-            let tint = fill.nsColor.withAlphaComponent(CGFloat(fill.alpha) / 255 * (strongGlassTint ? 0.85 : 0.16))
+            glassRim.isDark = usesDarkGlass
+            let tintAlpha = GlassBackdropPolicy.liquidGlassTintAlpha(
+                fillAlpha: fill.alpha,
+                isDarkGlass: usesDarkGlass,
+                hasBackgroundImage: image != nil,
+                strongGlassTint: strongGlassTint
+            )
+            let tint = fill.nsColor.withAlphaComponent(tintAlpha)
             if glass.tintColor != tint { glass.tintColor = tint }
         }
         #endif
@@ -116,6 +125,9 @@ final class PanelBackdrop {
     final class GlassRimView: NSView {
         var radius: CGFloat = 0 {
             didSet { needsDisplay = true }
+        }
+        var isDark: Bool = true {
+            didSet { if oldValue != isDark { needsDisplay = true } }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -132,11 +144,17 @@ final class PanelBackdrop {
             context.setLineWidth(width)
             context.replacePathWithStrokedPath()
             context.clip()
-            let highlight = NSGradient(colorsAndLocations:
-                (.white.withAlphaComponent(0.52), 0),
-                (.white.withAlphaComponent(0.14), 0.48),
-                (.black.withAlphaComponent(0.24), 1)
-            )
+            let highlight = isDark
+                ? NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.52), 0),
+                    (.white.withAlphaComponent(0.14), 0.48),
+                    (.black.withAlphaComponent(0.24), 1)
+                )
+                : NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.85), 0),
+                    (NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.36, alpha: 0.10), 0.5),
+                    (NSColor(calibratedRed: 0.10, green: 0.18, blue: 0.32, alpha: 0.20), 1)
+                )
             highlight?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
                             to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
         }

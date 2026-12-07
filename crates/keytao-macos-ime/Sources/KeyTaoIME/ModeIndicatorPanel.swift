@@ -115,7 +115,8 @@ final class ModeIndicatorPanel: NSPanel {
         rootView.layer?.shadowOffset = CGSize(width: 0, height: -(shadow?.offsetY ?? 0))
         rootView.layer?.shadowRadius = (shadow?.blurRadius ?? 0) / 2
         backdrop.apply(theme.panel.backgroundImage, fill: theme.modeHint.background, material: theme.panel.material,
-                       radius: theme.modeHint.cornerRadius, scheme: theme.ui.effectiveColorScheme)
+                       radius: theme.modeHint.cornerRadius, scheme: theme.ui.effectiveColorScheme,
+                       showsGlassRim: theme.modeHint.borderWidth == 0 && theme.ui.effectiveColorScheme == .light)
         containerView.layer?.borderColor = theme.modeHint.borderColor.cgColor
         containerView.layer?.borderWidth = theme.modeHint.borderWidth
         containerView.layer?.cornerRadius = theme.modeHint.cornerRadius
