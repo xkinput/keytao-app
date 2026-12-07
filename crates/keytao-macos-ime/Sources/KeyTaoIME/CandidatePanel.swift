@@ -24,6 +24,7 @@ class CandidatePanel: NSPanel {
     private var cloudOptions: [CandidateOptionView] = []
     private let shadowHost = CALayer()
     private let shadowLayer = CAShapeLayer()
+    private let contactShadowLayer = CAShapeLayer()
     private let exteriorMask = CAShapeLayer()
     private let preeditField = NSTextField(labelWithString: "")
     private let candidateContent = NSView()
@@ -34,6 +35,10 @@ class CandidatePanel: NSPanel {
     private var fonts: CandidatePanelFonts?
     private var chromeInset: CGFloat = 0
     private var shadowCornerRadius: CGFloat?
+    private var lastCloudShadowFrame: NSRect = .zero
+    private var lastCloudShadowRadius: CGFloat = 0
+    private var lastCloudShadowVisible = false
+    private var lastNativeShadowVisible = true
 
     // MARK: - Init
 
@@ -63,13 +68,15 @@ class CandidatePanel: NSPanel {
         rootView.layer?.backgroundColor = NSColor.clear.cgColor
         exteriorMask.fillRule = .evenOdd
         shadowHost.mask = exteriorMask
-        for layer in [shadowHost, shadowLayer, exteriorMask] {
+        for layer in [shadowHost, shadowLayer, contactShadowLayer, exteriorMask] {
             layer.actions = Dictionary(uniqueKeysWithValues: [
                 "bounds", "position", "path", "shadowPath", "hidden", "shadowColor",
                 "shadowRadius", "shadowOpacity", "shadowOffset"
             ].map { ($0, NSNull()) })
         }
+        contactShadowLayer.isHidden = true
         shadowHost.addSublayer(shadowLayer)
+        shadowHost.addSublayer(contactShadowLayer)
         rootView.layer?.addSublayer(shadowHost)
         containerView.wantsLayer = true
         containerView.layer?.masksToBounds = true
@@ -303,20 +310,41 @@ class CandidatePanel: NSPanel {
 
         let chromeFrame = NSRect(x: chromeInset + contentWidth - nativeWidth, y: chromeInset,
                                  width: panelSize.width, height: panelSize.height)
+        let cloudFrame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
+                                y: chromeInset + nativeHeight + cloudGap,
+                                width: cloudSize.width, height: cloudSize.height)
+        let cloudCorner = cloudCard.layer?.cornerRadius ?? 0
         if containerView.frame != chromeFrame || shadowHost.frame.size != windowSize
-            || shadowCornerRadius != theme.panel.cornerRadius {
+            || shadowCornerRadius != theme.panel.cornerRadius
+            || lastNativeShadowVisible != showNative
+            || lastCloudShadowVisible != showsCloud
+            || (showsCloud && (lastCloudShadowFrame != cloudFrame || lastCloudShadowRadius != cloudCorner)) {
             containerView.frame = chromeFrame
             shadowCornerRadius = theme.panel.cornerRadius
-            let shape = CGPath(roundedRect: chromeFrame, cornerWidth: theme.panel.cornerRadius,
-                               cornerHeight: theme.panel.cornerRadius, transform: nil)
+            lastNativeShadowVisible = showNative
+            lastCloudShadowVisible = showsCloud
+            lastCloudShadowFrame = cloudFrame
+            lastCloudShadowRadius = cloudCorner
+            let combined = CGMutablePath()
+            if showNative && !chromeFrame.isEmpty {
+                let corner = max(0, min(theme.panel.cornerRadius, min(chromeFrame.width, chromeFrame.height) / 2))
+                combined.addRoundedRect(in: chromeFrame, cornerWidth: corner, cornerHeight: corner)
+            }
+            if showsCloud && !cloudFrame.isEmpty {
+                let corner = max(0, min(cloudCorner, min(cloudFrame.width, cloudFrame.height) / 2))
+                combined.addRoundedRect(in: cloudFrame, cornerWidth: corner, cornerHeight: corner)
+            }
             shadowHost.frame = CGRect(origin: .zero, size: windowSize)
             shadowLayer.frame = shadowHost.bounds
-            shadowLayer.path = shape
-            shadowLayer.shadowPath = shape
+            shadowLayer.path = combined
+            shadowLayer.shadowPath = combined
+            contactShadowLayer.frame = shadowHost.bounds
+            contactShadowLayer.path = combined
+            contactShadowLayer.shadowPath = combined
             exteriorMask.frame = shadowHost.bounds
             let exterior = CGMutablePath()
             exterior.addRect(shadowHost.bounds)
-            exterior.addPath(shape)
+            exterior.addPath(combined)
             exteriorMask.path = exterior
         }
         let top = panelSize.height - theme.panel.paddingTop
@@ -377,11 +405,9 @@ class CandidatePanel: NSPanel {
             }
         }
 
-        shadowHost.isHidden = !showNative || !theme.panel.shadow
+        shadowHost.isHidden = (!showNative && !showsCloud) || !theme.panel.shadow
         cloudCard.isHidden = !showsCloud
-        cloudCard.frame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
-                                 y: chromeInset + nativeHeight + cloudGap,
-                                 width: cloudSize.width, height: cloudSize.height)
+        cloudCard.frame = cloudFrame
         if animateCloud {
             let slide = CABasicAnimation(keyPath: "transform.translation.y")
             slide.fromValue = -12
@@ -509,13 +535,6 @@ class CandidatePanel: NSPanel {
     }
 
     private func apply(_ theme: ImeTheme) {
-        let shadow = theme.panel.shadowStyle
-        chromeInset = theme.panel.shadow ? (shadow?.margin ?? 0) : 0
-        shadowHost.isHidden = !theme.panel.shadow
-        shadowLayer.shadowOpacity = 1
-        shadowLayer.shadowColor = shadow?.color.cgColor
-        shadowLayer.shadowOffset = CGSize(width: 0, height: -(shadow?.offsetY ?? 0))
-        shadowLayer.shadowRadius = (shadow?.blurRadius ?? 0) / 2
         let ink = theme.candidate.foreground
         let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
             isLiquidMaterial: theme.panel.material == .liquid,
@@ -527,6 +546,29 @@ class CandidatePanel: NSPanel {
         backdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background, material: theme.panel.material,
                        radius: theme.panel.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
+        let shadow = theme.panel.shadowStyle
+        let usesLightLiquidElevation = backdrop.usesNativeGlass && !backdrop.usesDarkGlass && theme.panel.shadow
+        chromeInset = theme.panel.shadow ? max(shadow?.margin ?? 0, usesLightLiquidElevation ? 28 : 0) : 0
+        shadowHost.isHidden = !theme.panel.shadow
+        if usesLightLiquidElevation {
+            // Two-layer exterior shadow gives white Liquid Glass clear lift on bright white pages
+            // without darkening the transparent glass interior.
+            shadowLayer.shadowOpacity = 1
+            shadowLayer.shadowColor = NSColor(calibratedRed: 0.06, green: 0.11, blue: 0.22, alpha: 0.18).cgColor
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -6)
+            shadowLayer.shadowRadius = 11
+            contactShadowLayer.isHidden = false
+            contactShadowLayer.shadowOpacity = 1
+            contactShadowLayer.shadowColor = NSColor(calibratedRed: 0.06, green: 0.11, blue: 0.22, alpha: 0.12).cgColor
+            contactShadowLayer.shadowOffset = CGSize(width: 0, height: -1.5)
+            contactShadowLayer.shadowRadius = 2.5
+        } else {
+            shadowLayer.shadowOpacity = 1
+            shadowLayer.shadowColor = shadow?.color.cgColor
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -(shadow?.offsetY ?? 0))
+            shadowLayer.shadowRadius = (shadow?.blurRadius ?? 0) / 2
+            contactShadowLayer.isHidden = true
+        }
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass
         containerView.layer?.cornerRadius = theme.panel.cornerRadius
         containerView.layer?.borderColor = theme.panel.borderColor.cgColor
@@ -839,7 +881,7 @@ private final class CandidateOptionView: NSControl {
         let showsGlassRim = usesNativeGlass && isSelectedOption
         glassRim.isHidden = !showsGlassRim
         if glassRim.radius != style.cornerRadius { glassRim.radius = style.cornerRadius }
-        glassRim.isDark = usesDarkGlass
+        glassRim.appearanceStyle = usesDarkGlass ? .darkOuterRim : .lightSelectedPill
         layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
         layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
         labelField.textColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor

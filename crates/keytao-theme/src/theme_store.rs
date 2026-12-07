@@ -3875,52 +3875,53 @@ pub(crate) mod tests {
         let dark = resolve_theme_source(&source, EffectiveColorScheme::Dark);
 
         assert_eq!(light.panel.material, crate::PanelMaterial::Liquid);
+        assert!(light.panel.shadow, "light PC liquid glass enables elevation shadow");
+        assert!(light.mode_hint.shadow, "light PC liquid glass mode hint enables elevation shadow");
         assert!(
             light.panel.background.red >= 245
                 && light.panel.background.green >= 245
                 && light.panel.background.blue >= 245,
-            "light PC liquid glass background should be white glass, got {:?}",
+            "light PC liquid glass background should be neutral white glass, got {:?}",
             light.panel.background
         );
         assert!(
-            light.panel.background.alpha > 180 && light.panel.background.alpha < 220,
-            "light PC liquid glass alpha should remain translucent glass, got {}",
+            light.panel.background.alpha > 170 && light.panel.background.alpha < 210,
+            "light PC liquid glass alpha should stay airy and translucent, got {}",
             light.panel.background.alpha
         );
         assert!(
-            light.candidate.foreground.red < 64
-                && light.candidate.foreground.green < 64
-                && light.candidate.foreground.blue < 80,
-            "light PC liquid glass candidate text must use dark ink, got {:?}",
+            light.candidate.foreground.red < 40
+                && light.candidate.foreground.green < 50
+                && light.candidate.foreground.blue < 70,
+            "light PC liquid glass candidate text must use deep crisp ink, got {:?}",
             light.candidate.foreground
         );
+        assert_eq!(
+            light.candidate.selected_foreground,
+            crate::parse_color("#FFFFFF").unwrap()
+        );
+        assert_eq!(light.candidate.corner_radius, 12.0);
         assert_eq!(light.mode_hint.background, light.panel.background);
         assert_eq!(light.mode_hint.foreground, light.candidate.foreground);
 
-        // Verify readability on both white and dark underlying desktop windows (via macOS 78% light tint).
+        // Verify software/cross-platform readability on both pure white and dark underlying windows.
         let white_desktop = crate::RgbaColor { red: 255, green: 255, blue: 255, alpha: 255 };
         let dark_desktop = crate::RgbaColor { red: 20, green: 22, blue: 26, alpha: 255 };
-        let macos_light_tint = crate::RgbaColor {
-            alpha: (light.panel.background.alpha as f32 * 0.78).round() as u8,
-            ..light.panel.background
-        };
         for surface in [
             over(light.panel.background, white_desktop),
             over(light.panel.background, dark_desktop),
-            over(macos_light_tint, white_desktop),
-            over(macos_light_tint, dark_desktop),
         ] {
             assert!(
-                crate::contrast_ratio(surface, light.candidate.foreground) >= 6.0,
+                crate::contrast_ratio(surface, light.candidate.foreground) >= 7.0,
                 "foreground contrast too low on {surface:?}"
             );
             assert!(
-                crate::contrast_ratio(surface, light.candidate.label_color) >= 4.2,
+                crate::contrast_ratio(surface, light.candidate.label_color) >= 4.5,
                 "label contrast too low on {surface:?}"
             );
             let selected = over(light.candidate.selected_background, surface);
             assert!(
-                crate::contrast_ratio(selected, light.candidate.selected_foreground) >= 7.0,
+                crate::contrast_ratio(selected, light.candidate.selected_foreground) >= 5.0,
                 "selected foreground contrast too low on {selected:?}"
             );
             assert!(
@@ -3932,11 +3933,13 @@ pub(crate) mod tests {
         // Light theme library swatch still resolves to a light surface with dark foreground.
         let light_swatch = preview_colors(&source, EffectiveColorScheme::Light);
         assert_eq!(light_swatch.background, "#ECF1F9FF");
-        assert_eq!(light_swatch.foreground, "#18263DFF");
+        assert_eq!(light_swatch.foreground, "#142238FF");
         assert_eq!(light_swatch.accent, "#3264D0FF");
 
         // Dark mode PC panel & candidate colors remain untouched.
         assert_eq!(dark.panel.material, crate::PanelMaterial::Liquid);
+        assert!(!dark.panel.shadow);
+        assert!(!dark.mode_hint.shadow);
         assert_eq!(dark.panel.background, crate::parse_color("#20293A66").unwrap());
         assert_eq!(dark.candidate.foreground, crate::parse_color("#F2F6FF").unwrap());
         assert_eq!(dark.candidate.selected_background, crate::parse_color("#38568096").unwrap());

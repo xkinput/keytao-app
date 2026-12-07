@@ -13,26 +13,58 @@ enum GlassBackdropPolicy {
         isLiquidMaterial && isLightScheme && min(foregroundRed, foregroundGreen, foregroundBlue) >= 208
     }
 
-    /// Computes the `NSGlassEffectView.tintColor` alpha from the theme fill alpha.
+    /// Uses macOS 26's standard adaptive `.regular` Liquid Glass for light-mode panels
+    /// without a background image so the glass preserves real optical refraction,
+    /// Fresnel edge highlights, and adaptive contrast over both bright and dark windows.
+    /// Dark glass, wallpaper glass, and custom dark-glass overrides remain on `.clear`.
+    static func prefersRegularGlass(
+        isDarkGlass: Bool,
+        hasBackgroundImage: Bool,
+        strongGlassTint: Bool
+    ) -> Bool {
+        !isDarkGlass && !hasBackgroundImage && !strongGlassTint
+    }
+
+    /// Computes the `NSGlassEffectView.tintColor` alpha from the theme fill, or `nil`
+    /// when untinted native light Liquid Glass should be used (`tintColor = nil`).
     ///
-    /// Dark glass stays at 16% (unchanged); light glass without a background image uses 78%
-    /// so white Liquid Glass keeps a luminous frosted-white body and legible dark text over
-    /// both bright and dark windows behind the floating panel.
+    /// - Neutral light white glass (high luminance, low chroma) returns `nil` so macOS 26
+    ///   `.regular` glass renders pure optical lensing instead of milky white paint.
+    /// - Colored custom light glass uses a subtle 16% tint factor so custom pastel hues
+    ///   stay translucent and refractive.
+    /// - Dark glass (16%), wallpaper glass (16%), and dark-glass overrides (85%) are unchanged.
     static func liquidGlassTintAlpha(
+        fillRed: Int,
+        fillGreen: Int,
+        fillBlue: Int,
         fillAlpha: Int,
         isDarkGlass: Bool,
         hasBackgroundImage: Bool,
         strongGlassTint: Bool
-    ) -> CGFloat {
-        let baseAlpha = CGFloat(min(max(fillAlpha, 0), 255)) / 255
-        let factor: CGFloat
+    ) -> CGFloat? {
+        let alpha = min(max(fillAlpha, 0), 255)
+        guard alpha > 0 else { return nil }
+        let baseAlpha = CGFloat(alpha) / 255
         if strongGlassTint {
-            factor = 0.85
-        } else if !isDarkGlass && !hasBackgroundImage {
-            factor = 0.78
-        } else {
-            factor = 0.16
+            return baseAlpha * 0.85
         }
-        return baseAlpha * factor
+        if !isDarkGlass && !hasBackgroundImage {
+            let red = min(max(fillRed, 0), 255)
+            let green = min(max(fillGreen, 0), 255)
+            let blue = min(max(fillBlue, 0), 255)
+            let minChannel = min(red, green, blue)
+            let chroma = max(red, green, blue) - minChannel
+            if minChannel >= 235 && chroma <= 20 {
+                return nil
+            }
+            return baseAlpha * 0.16
+        }
+        return baseAlpha * 0.16
+    }
+
+    /// Native macOS 26 `.regular` light Liquid Glass already renders its own optical
+    /// Fresnel rim and specular edge; drawing a synthetic stroke on top flattens it.
+    static func showsSyntheticOuterRim(requested: Bool, isDarkGlass: Bool) -> Bool {
+        requested && isDarkGlass
     }
 }

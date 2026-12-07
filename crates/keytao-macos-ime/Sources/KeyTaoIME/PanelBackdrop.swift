@@ -105,58 +105,112 @@ final class PanelBackdrop {
         }
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView {
+            let preferredStyle: NSGlassEffectView.Style = GlassBackdropPolicy.prefersRegularGlass(
+                isDarkGlass: usesDarkGlass,
+                hasBackgroundImage: image != nil,
+                strongGlassTint: strongGlassTint
+            ) ? .regular : .clear
+            if glass.style != preferredStyle { glass.style = preferredStyle }
             if glass.cornerRadius != radius { glass.cornerRadius = radius }
             if layer.cornerRadius != radius { layer.cornerRadius = radius }
-            glassRim.isHidden = !showsGlassRim
+            let showsRim = GlassBackdropPolicy.showsSyntheticOuterRim(
+                requested: showsGlassRim,
+                isDarkGlass: usesDarkGlass
+            )
+            glassRim.isHidden = !showsRim
             if glassRim.radius != radius { glassRim.radius = radius }
-            glassRim.isDark = usesDarkGlass
-            let tintAlpha = GlassBackdropPolicy.liquidGlassTintAlpha(
+            glassRim.appearanceStyle = .darkOuterRim
+            let tint: NSColor?
+            if let tintAlpha = GlassBackdropPolicy.liquidGlassTintAlpha(
+                fillRed: fill.red,
+                fillGreen: fill.green,
+                fillBlue: fill.blue,
                 fillAlpha: fill.alpha,
                 isDarkGlass: usesDarkGlass,
                 hasBackgroundImage: image != nil,
                 strongGlassTint: strongGlassTint
-            )
-            let tint = fill.nsColor.withAlphaComponent(tintAlpha)
+            ) {
+                tint = fill.nsColor.withAlphaComponent(tintAlpha)
+            } else {
+                tint = nil
+            }
             if glass.tintColor != tint { glass.tintColor = tint }
         }
         #endif
     }
 
     final class GlassRimView: NSView {
-        var radius: CGFloat = 0 {
-            didSet { needsDisplay = true }
+        enum AppearanceStyle: Equatable {
+            case darkOuterRim
+            case lightSelectedPill
         }
-        var isDark: Bool = true {
-            didSet { if oldValue != isDark { needsDisplay = true } }
+
+        var radius: CGFloat = 0 {
+            didSet { if oldValue != radius { needsDisplay = true } }
+        }
+        var appearanceStyle: AppearanceStyle = .darkOuterRim {
+            didSet { if oldValue != appearanceStyle { needsDisplay = true } }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func draw(_ dirtyRect: NSRect) {
-            let width: CGFloat = 1.25
-            let inset = width / 2
-            let rect = bounds.insetBy(dx: inset, dy: inset)
-            let corner = max(0, min(radius, min(bounds.width, bounds.height) / 2) - inset)
-            guard !rect.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
-            context.saveGState()
-            defer { context.restoreGState() }
-            context.addPath(CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil))
-            context.setLineWidth(width)
-            context.replacePathWithStrokedPath()
-            context.clip()
-            let highlight = isDark
-                ? NSGradient(colorsAndLocations:
+            guard !bounds.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
+            switch appearanceStyle {
+            case .darkOuterRim:
+                let width: CGFloat = 1.25
+                let inset = width / 2
+                let rect = bounds.insetBy(dx: inset, dy: inset)
+                let corner = max(0, min(radius, min(bounds.width, bounds.height) / 2) - inset)
+                guard !rect.isEmpty else { return }
+                context.saveGState()
+                defer { context.restoreGState() }
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil))
+                context.setLineWidth(width)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let highlight = NSGradient(colorsAndLocations:
                     (.white.withAlphaComponent(0.52), 0),
                     (.white.withAlphaComponent(0.14), 0.48),
                     (.black.withAlphaComponent(0.24), 1)
                 )
-                : NSGradient(colorsAndLocations:
-                    (.white.withAlphaComponent(0.85), 0),
-                    (NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.36, alpha: 0.10), 0.5),
-                    (NSColor(calibratedRed: 0.10, green: 0.18, blue: 0.32, alpha: 0.20), 1)
+                highlight?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
+                                to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
+            case .lightSelectedPill:
+                let outerCorner = max(0, min(radius, min(bounds.width, bounds.height) / 2))
+                // Subtle top specular sheen for a curved Liquid Glass selection capsule.
+                context.saveGState()
+                context.addPath(CGPath(roundedRect: bounds, cornerWidth: outerCorner, cornerHeight: outerCorner, transform: nil))
+                context.clip()
+                let sheen = NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.24), 0),
+                    (.white.withAlphaComponent(0.06), 0.36),
+                    (.white.withAlphaComponent(0.0), 0.62)
                 )
-            highlight?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
-                            to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
+                sheen?.draw(from: NSPoint(x: bounds.midX, y: bounds.maxY),
+                            to: NSPoint(x: bounds.midX, y: bounds.minY), options: [])
+                context.restoreGState()
+
+                // Delicate luminous hairline catchlight without any opaque grey border.
+                let width: CGFloat = 0.75
+                let inset = width / 2
+                let rect = bounds.insetBy(dx: inset, dy: inset)
+                let corner = max(0, min(radius, min(bounds.width, bounds.height) / 2) - inset)
+                guard !rect.isEmpty else { return }
+                context.saveGState()
+                defer { context.restoreGState() }
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil))
+                context.setLineWidth(width)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let rim = NSGradient(colorsAndLocations:
+                    (.white.withAlphaComponent(0.52), 0),
+                    (.white.withAlphaComponent(0.18), 0.5),
+                    (.white.withAlphaComponent(0.08), 1)
+                )
+                rim?.draw(from: NSPoint(x: rect.minX, y: rect.maxY),
+                          to: NSPoint(x: rect.maxX, y: rect.minY), options: [])
+            }
         }
     }
 
