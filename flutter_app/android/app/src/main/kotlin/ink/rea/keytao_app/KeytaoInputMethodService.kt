@@ -370,6 +370,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         view.updateSelectionMode(selectionModeActive)
         keyboardHost = host
         keyboardView = view
+        applyFullHeightImeWindow(host)
         applyKeyboardPresentation(loadPresentationConfig())
         view.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
@@ -377,6 +378,37 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         refreshVoiceInput()
         KeytaoRuntimeLog.event("lifecycle", "ime_create_input_view", KeytaoRuntimeLog.elapsedMs(started))
         return host
+    }
+
+    /**
+     * Huawei's floating-window avoidance, and the other EMUI/HarmonyOS window
+     * heuristics, only learn where the keyboard starts when the IME window is
+     * full height and the keyboard top is reported through onComputeInsets. That
+     * is what Gboard/Sogou/Baidu do: a MATCH_PARENT window with
+     * `mGivenContentInsets=[0,<keyboard top>][0,0]`. A window that is only as tall
+     * as the keyboard reports zero insets, and a WeChat floating window then stays
+     * behind the keyboard instead of being pushed above it.
+     */
+    private fun applyFullHeightImeWindow(host: View? = keyboardHost) {
+        val dialogWindow = window?.window ?: return
+        val attrs = dialogWindow.attributes
+        if (attrs.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+            attrs.height != ViewGroup.LayoutParams.MATCH_PARENT
+        ) {
+            dialogWindow.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val target = host ?: return
+        val params = target.layoutParams ?: return
+        if (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+            params.height != ViewGroup.LayoutParams.MATCH_PARENT
+        ) {
+            params.width = ViewGroup.LayoutParams.MATCH_PARENT
+            params.height = ViewGroup.LayoutParams.MATCH_PARENT
+            target.layoutParams = params
+        }
     }
 
     override fun onComputeInsets(outInsets: Insets) {
@@ -470,6 +502,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         val started = System.nanoTime()
         super.onStartInputView(info, restarting)
+        applyFullHeightImeWindow()
         onEvaluateInputViewShown()
         inputViewShown = true
         readinessRetryCount = 0
@@ -536,6 +569,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onWindowShown() {
         val started = System.nanoTime()
         super.onWindowShown()
+        applyFullHeightImeWindow()
         val mode = presentedKeyboardLayoutMode().name.lowercase(Locale.ROOT)
         val hostHeight = keyboardHost?.height ?: 0
         val childHeight = keyboardView?.height ?: 0

@@ -237,9 +237,19 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 MeasureSpec.makeMeasureSpec(if (panel.live) cloudBarHeight else child.measuredHeight, MeasureSpec.EXACTLY),
             )
         }
+        // The IME window is full height so the window manager can learn where the
+        // keyboard starts from the visible insets (Huawei floating windows key
+        // their avoidance off that). The host therefore fills whatever height the
+        // window gives it; the keyboard itself is pinned to the bottom in onLayout.
+        val specMode = MeasureSpec.getMode(heightMeasureSpec)
+        val specSize = MeasureSpec.getSize(heightMeasureSpec)
         setMeasuredDimension(
             resolveSize(width, widthMeasureSpec),
-            resolveSize(desiredHeight, heightMeasureSpec),
+            if (specMode == MeasureSpec.UNSPECIFIED) {
+                resolveSize(desiredHeight, heightMeasureSpec)
+            } else {
+                specSize.coerceAtLeast(1)
+            },
         )
     }
 
@@ -248,11 +258,15 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         when (layoutState.mode) {
             KeyboardLayoutMode.FULL -> {
                 sideSwitchView.visibility = View.GONE
+                // Full-height window: the keys stay at the bottom edge and the cloud
+                // band above them keeps its place relative to the keyboard.
+                val childTop = (height - paddingBottom - child.measuredHeight)
+                    .coerceAtLeast(paddingTop + cloudBandHeight)
                 child.layout(
                     paddingLeft,
-                    paddingTop + cloudBandHeight,
+                    childTop,
                     paddingLeft + child.measuredWidth,
-                    paddingTop + cloudBandHeight + child.measuredHeight,
+                    childTop + child.measuredHeight,
                 )
             }
             KeyboardLayoutMode.ONE_HANDED -> {
