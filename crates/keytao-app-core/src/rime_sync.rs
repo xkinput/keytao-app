@@ -567,16 +567,16 @@ fn migrate_default_sync_dir(
 fn rename_sync_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
+    let from_c = CString::new(from.as_os_str().as_bytes())?;
+    let to_c = CString::new(to.as_os_str().as_bytes())?;
     // A concurrent sync or directory open can create the destination after the existence check.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let result = unsafe {
         libc::renameatx_np(
             libc::AT_FDCWD,
-            from.as_ptr(),
+            from_c.as_ptr(),
             libc::AT_FDCWD,
-            to.as_ptr(),
+            to_c.as_ptr(),
             libc::RENAME_EXCL,
         )
     };
@@ -585,9 +585,9 @@ fn rename_sync_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         libc::syscall(
             libc::SYS_renameat2,
             libc::AT_FDCWD,
-            from.as_ptr(),
+            from_c.as_ptr(),
             libc::AT_FDCWD,
-            to.as_ptr(),
+            to_c.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
