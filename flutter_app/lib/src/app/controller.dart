@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:ui' show Locale, PlatformDispatcher;
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +24,7 @@ import 'options.dart'
         AppPage,
         SchemeLibraryTag,
         defaultDownloadSource,
+        keytaoWordPlatformUrl,
         recommendedSchemes,
         schemeAssets,
         schemeDisplayName,
@@ -437,6 +440,14 @@ class AppController extends ChangeNotifier {
         showToast('已返回 KeyTao，正在同步最新 AI 额度');
       } else {
         showToast('已返回 KeyTao');
+      }
+      return true;
+    }
+    if (normalizedPath == 'auth-callback') {
+      final code = uri.queryParameters['code']?.trim() ?? '';
+      final state = uri.queryParameters['state']?.trim() ?? '';
+      if (code.isNotEmpty && state.isNotEmpty) {
+        unawaited(completeBrowserAuth(code: code, state: state));
       }
       return true;
     }
@@ -4910,6 +4921,94 @@ class AppController extends ChangeNotifier {
       if (checkSchemeProfile) await checkCloudProfileAfterLogin();
     } catch (failure) {
       debugPrint('Account session failed: ${errorText(failure)}');
+    }
+  }
+
+  String? _pkceVerifier;
+  String? _pkceState;
+  DateTime? _pkceStartedAt;
+  bool get browserAuthPending =>
+      _pkceVerifier != null &&
+      _pkceState != null &&
+      _pkceStartedAt != null &&
+      DateTime.now().difference(_pkceStartedAt!) < const Duration(minutes: 10);
+
+  static String _randomBase64Url(int byteLength) {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(byteLength, (_) => rng.nextInt(256));
+    return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+
+  Future<bool> startBrowserAuth({bool register = false}) async {
+    if (loggingIn || _disposed) return false;
+    accountError = null;
+    accountMessage = null;
+    final verifier = _randomBase64Url(32);
+    final challenge = base64UrlEncode(
+      sha256.convert(utf8.encode(verifier)).bytes,
+    ).replaceAll('=', '');
+    final state = _randomBase64Url(18);
+    _pkceVerifier = verifier;
+    _pkceState = state;
+    _pkceStartedAt = DateTime.now();
+    _changed();
+    final mode = register ? 'register' : 'login';
+    final url =
+        '$keytaoWordPlatformUrl/auth/app-callback?challenge=$challenge&state=$state&mode=$mode';
+    final opened = await open(url);
+    if (!opened) {
+      _pkceVerifier = null;
+      _pkceState = null;
+      _pkceStartedAt = null;
+      accountError = '无法打开系统浏览器，请手动使用账号密码登录。';
+      _changed();
+    }
+    return opened;
+  }
+
+  @visibleForTesting
+  Future<AccountUserDto> exchangePkceCode(String code, String codeVerifier) =>
+      core.accountExchangePkce(code: code, codeVerifier: codeVerifier);
+
+  Future<bool> completeBrowserAuth({
+    required String code,
+    required String state,
+  }) async {
+    if (loggingIn || _disposed) return false;
+    final expectedState = _pkceState;
+    final verifier = _pkceVerifier;
+    final startedAt = _pkceStartedAt;
+    if (expectedState == null ||
+        verifier == null ||
+        startedAt == null ||
+        DateTime.now().difference(startedAt) >= const Duration(minutes: 10) ||
+        state != expectedState) {
+      accountError = '浏览器授权状态无效或已过期，请在应用内重新点击浏览器登录。';
+      _changed();
+      return false;
+    }
+    _pkceVerifier = null;
+    _pkceState = null;
+    _pkceStartedAt = null;
+    loggingIn = true;
+    accountError = null;
+    accountMessage = null;
+    _changed();
+    try {
+      _setAccountUser(await exchangePkceCode(code, verifier));
+      pendingDictionarySync = null;
+      _pendingDictionarySyncAccountId = null;
+      _startUserDictionaryPull();
+      await loadSchemeSyncState();
+      await checkCloudProfileAfterLogin();
+      showToast('已通过浏览器登录 KeyTao');
+      return true;
+    } catch (failure) {
+      accountError = errorText(failure);
+      return false;
+    } finally {
+      loggingIn = false;
+      _changed();
     }
   }
 

@@ -545,5 +545,83 @@ void main() {
 
     expect(find.byKey(const ValueKey('login-ai-prompt')), findsOneWidget);
     expect(find.text('alice_new'), findsOneWidget);
+    Navigator.of(
+      tester.element(find.byKey(const ValueKey('login-ai-prompt'))),
+    ).pop();
+    await tester.pumpAndSettle();
   });
+
+  testWidgets('PKCE browser login validates state and exchanges code on callback', (
+    tester,
+  ) async {
+    final controller = _PkceController(BridgePlatform.macOs);
+    await mountShell(tester, BridgePlatform.macOs, controller: controller);
+
+    await tester.tap(find.text('账号'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('login-browser-button')));
+    await tester.pumpAndSettle();
+
+    expect(controller.opened, hasLength(1));
+    final authUri = Uri.parse(controller.opened.single);
+    expect(authUri.path, '/auth/app-callback');
+    expect(authUri.queryParameters['mode'], 'login');
+    final challenge = authUri.queryParameters['challenge']!;
+    final state = authUri.queryParameters['state']!;
+    expect(challenge.length, 43);
+    expect(state.length, greaterThanOrEqualTo(16));
+    expect(controller.browserAuthPending, isTrue);
+
+    // Mismatched state must be rejected without invoking exchange
+    expect(
+      controller.handleLuaActionUrl(
+        'keytao://ime/auth-callback?code=fake_code&state=wrong_state',
+      ),
+      isTrue,
+    );
+    await tester.pumpAndSettle();
+    expect(controller.exchanged, isEmpty);
+    expect(controller.accountUser, isNull);
+
+    // Matching state completes login cleanly
+    expect(
+      controller.handleLuaActionUrl(
+        'keytao://ime/auth-callback?code=valid_code&state=$state',
+      ),
+      isTrue,
+    );
+    await tester.pumpAndSettle();
+    expect(controller.exchanged, hasLength(1));
+    expect(controller.exchanged.single.$1, 'valid_code');
+    expect(controller.exchanged.single.$2.length, 43);
+    expect(controller.accountUser?.name, 'pkce_user');
+  });
+}
+
+class _PkceController extends ViewController {
+  _PkceController(super.platform);
+
+  final opened = <String>[];
+  final exchanged = <(String, String)>[];
+
+  @override
+  Future<bool> open(String value) async {
+    opened.add(value);
+    return true;
+  }
+
+  @override
+  Future<AccountUserDto> exchangePkceCode(
+    String code,
+    String codeVerifier,
+  ) async {
+    exchanged.add((code, codeVerifier));
+    return const AccountUserDto(id: 99, name: 'pkce_user');
+  }
+
+  @override
+  Future<void> loadSchemeSyncState() async {}
+
+  @override
+  Future<void> checkCloudProfileAfterLogin() async {}
 }

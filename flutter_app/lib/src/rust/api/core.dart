@@ -440,6 +440,14 @@ Future<AccountUserDto> accountLogin({
   password: password,
 );
 
+Future<AccountUserDto> accountExchangePkce({
+  required String code,
+  required String codeVerifier,
+}) => RustLib.instance.api.crateApiCoreAccountExchangePkce(
+  code: code,
+  codeVerifier: codeVerifier,
+);
+
 /// Refreshes an aging token at startup without prompting for credentials.
 Future<AccountUserDto?> accountRefresh() =>
     RustLib.instance.api.crateApiCoreAccountRefresh();

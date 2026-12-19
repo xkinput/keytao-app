@@ -686,6 +686,61 @@ async fn keytao_login_at(
     result.map_err(CoreError::Other)
 }
 
+pub async fn keytao_exchange_pkce(
+    core: &Core,
+    code: String,
+    code_verifier: String,
+) -> Result<AppAuthSession, CoreError> {
+    keytao_exchange_pkce_at(core, code, code_verifier, API_BASE).await
+}
+
+async fn keytao_exchange_pkce_at(
+    core: &Core,
+    code: String,
+    code_verifier: String,
+    api_base: &str,
+) -> Result<AppAuthSession, CoreError> {
+    let result: Result<_, String> = async {
+        let code = code.trim();
+        let code_verifier = code_verifier.trim();
+        if code.is_empty() || code_verifier.is_empty() {
+            return Err("授权参数缺失，请重新发起浏览器登录".into());
+        }
+
+        let client = build_client(core)?;
+        throttle(api_base).await;
+        let response = client
+            .post(format!("{api_base}/api/auth/app-pkce/exchange"))
+            .json(&serde_json::json!({
+                "code": code,
+                "codeVerifier": code_verifier,
+            }))
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+            .map_err(|e| format!("交换登录凭证失败: {e}"))?;
+
+        if !response.status().is_success() {
+            return Err(api_error_message(response, "浏览器授权登录失败").await);
+        }
+
+        let session = response
+            .json::<AppAuthSession>()
+            .await
+            .map_err(|e| format!("解析登录响应失败: {e}"))?;
+        let user = serde_json::to_value(&session.user)
+            .map_err(|error| format!("登录成功但无法保存登录状态: {error}"))?;
+        core.update_state(|state| {
+            state.auth_token = Some(session.token.clone());
+            state.user = Some(user);
+        })
+        .map_err(|error| format!("登录成功但无法保存登录状态: {error}"))?;
+        Ok(session)
+    }
+    .await;
+    result.map_err(CoreError::Other)
+}
+
 pub async fn keytao_me(core: &Core, token: String) -> Result<AppAuthUser, CoreError> {
     if core.state().auth_token.as_deref() == Some(token.trim()) && account_id(core).is_some() {
         let api = ApiClient::new(core, API_BASE);

@@ -1029,6 +1029,19 @@ pub async fn account_login(name: String, password: String) -> Result<AccountUser
     runtime::dto(session.user)
 }
 
+pub async fn account_exchange_pkce(
+    code: String,
+    code_verifier: String,
+) -> Result<AccountUserDto, String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    let session =
+        keytao_app_core::account::keytao_exchange_pkce(&state.core, code, code_verifier)
+            .await
+            .map_err(|error| error.to_string())?;
+    runtime::dto(session.user)
+}
+
 /// Refreshes an aging token at startup without prompting for credentials.
 pub async fn account_refresh() -> Result<Option<AccountUserDto>, String> {
     let state = runtime::state()?;

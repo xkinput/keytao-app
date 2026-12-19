@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
-import '../app/options.dart' show keytaoWordPlatformUrl;
 import '../app/strings.dart';
 import '../rust/api/core.dart' as core;
 import '../rust/api/types.dart';
@@ -58,6 +57,7 @@ class _LoginDialog extends StatefulWidget {
 class _LoginDialogState extends State<_LoginDialog> {
   late final _name = TextEditingController(text: widget.initialUsername ?? '');
   final _password = TextEditingController();
+  late bool _showPasswordForm = (widget.initialUsername ?? '').isNotEmpty;
 
   @override
   void dispose() {
@@ -75,10 +75,9 @@ class _LoginDialogState extends State<_LoginDialog> {
     }
   }
 
-  void _register() {
+  Future<void> _browserAuth({bool register = false}) async {
     if (widget.controller.loggingIn) return;
-    Navigator.pop(context);
-    unawaited(widget.controller.open('$keytaoWordPlatformUrl/register?from=app'));
+    await widget.controller.startBrowserAuth(register: register);
   }
 
   Future<void> _logout() async {
@@ -147,19 +146,15 @@ class _LoginDialogState extends State<_LoginDialog> {
           animation: widget.animation,
           actions: [
             ActionButton(
-              '注册',
-              key: const ValueKey('login-register-button'),
-              onPress: c.loggingIn ? null : _register,
-            ),
-            ActionButton(
               AppStrings.cancel,
               onPress: c.loggingIn ? null : () => Navigator.pop(context),
             ),
-            ActionButton(
-              c.loggingIn ? AppStrings.loggingIn : AppStrings.login,
-              primary: true,
-              onPress: c.loggingIn ? null : _submit,
-            ),
+            if (_showPasswordForm)
+              ActionButton(
+                c.loggingIn ? AppStrings.loggingIn : AppStrings.login,
+                primary: true,
+                onPress: c.loggingIn ? null : _submit,
+              ),
           ],
           child: SizedBox(
             width: 360,
@@ -225,24 +220,80 @@ class _LoginDialogState extends State<_LoginDialog> {
                       ],
                     ),
                   ),
-                  FTextField(
-                    label: const Text(AppStrings.username),
-                    control: FTextFieldControl.managed(controller: _name),
-                    enabled: !c.loggingIn,
-                    autofocus: (widget.initialUsername ?? '').isEmpty,
-                    autofillHints: const [AutofillHints.username],
-                    textInputAction: TextInputAction.done,
-                    onSubmit: (_) => _submit(),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 8,
+                    children: [
+                      ActionButton(
+                        '通过浏览器登录（推荐）',
+                        key: const ValueKey('login-browser-button'),
+                        primary: !_showPasswordForm,
+                        onPress: c.loggingIn
+                            ? null
+                            : () => _browserAuth(register: false),
+                      ),
+                      ActionButton(
+                        '浏览器注册新账号',
+                        key: const ValueKey('login-register-button'),
+                        onPress: c.loggingIn
+                            ? null
+                            : () => _browserAuth(register: true),
+                      ),
+                      Text(
+                        c.browserAuthPending
+                            ? '已在系统浏览器中打开授权页，完成登录后点击「授权并登录 KeyTao App」即可自动切回。'
+                            : '在系统浏览器登录后自动同步到 App，后续网页升级套餐免重复登录。',
+                        style: context.theme.typography.body.xs.copyWith(
+                          color: c.browserAuthPending
+                              ? promptAccent
+                              : palette.muted,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
                   ),
-                  FTextField.password(
-                    label: const Text(AppStrings.password),
-                    control: FTextFieldControl.managed(controller: _password),
-                    enabled: !c.loggingIn,
-                    autofocus: (widget.initialUsername ?? '').isNotEmpty,
-                    autofillHints: const [AutofillHints.password],
-                    textInputAction: TextInputAction.done,
-                    onSubmit: (_) => _submit(),
+                  Divider(height: 1, color: palette.hairline),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: c.loggingIn
+                            ? null
+                            : () => setState(
+                                () => _showPasswordForm = !_showPasswordForm,
+                              ),
+                        child: Text(
+                          _showPasswordForm ? '收起账号密码直接登录' : '或使用账号密码直接登录',
+                          style: context.theme.typography.body.xs.copyWith(
+                            color: palette.muted,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
+                  if (_showPasswordForm) ...[
+                    FTextField(
+                      label: const Text(AppStrings.username),
+                      control: FTextFieldControl.managed(controller: _name),
+                      enabled: !c.loggingIn,
+                      autofocus: (widget.initialUsername ?? '').isEmpty,
+                      autofillHints: const [AutofillHints.username],
+                      textInputAction: TextInputAction.done,
+                      onSubmit: (_) => _submit(),
+                    ),
+                    FTextField.password(
+                      label: const Text(AppStrings.password),
+                      control: FTextFieldControl.managed(controller: _password),
+                      enabled: !c.loggingIn,
+                      autofocus: (widget.initialUsername ?? '').isNotEmpty,
+                      autofillHints: const [AutofillHints.password],
+                      textInputAction: TextInputAction.done,
+                      onSubmit: (_) => _submit(),
+                    ),
+                  ],
                   if (c.loggingIn) const FProgress(),
                   if (c.accountError case final error?) ErrorMessage(error),
                 ],
