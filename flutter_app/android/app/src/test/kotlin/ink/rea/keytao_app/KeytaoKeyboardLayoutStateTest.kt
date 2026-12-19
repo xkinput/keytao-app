@@ -7,11 +7,21 @@ import org.junit.Test
 
 class KeytaoKeyboardLayoutStateTest {
     @Test
-    fun `flush keyboard removes padding only once the navigation inset is zero`() {
+    fun `flush keyboard removes the bottom band whatever the navigation inset is`() {
         assertEquals(48, resolveKeyboardBottomInsetDp(24, 0, 48, false))
         assertEquals(0, resolveKeyboardBottomInsetDp(24, 0, 48, true))
-        assertEquals(48, resolveKeyboardBottomInsetDp(48, 48, 12, true))
-        assertEquals(48, resolveKeyboardBottomInsetDp(-1, -1, 12, true))
+        // Huawei reports a navigation bar inset inside the IME window even when no
+        // bar is drawn, which used to make the toggle a no-op on those devices.
+        assertEquals(0, resolveKeyboardBottomInsetDp(48, 48, 12, true))
+        assertEquals(0, resolveKeyboardBottomInsetDp(-1, -1, 12, true))
+    }
+
+    @Test
+    fun `bottom avoidance prefers the reported inset before the 48dp fallback`() {
+        assertEquals(30, resolveKeyboardBottomInsetDp(-1, 30, 0, false))
+        assertEquals(48, resolveKeyboardBottomInsetDp(-1, -1, 0, false))
+        assertEquals(56, resolveKeyboardBottomInsetDp(48, 48, 56, false))
+        assertEquals(0, resolveKeyboardBottomInsetDp(-1, -1, 56, true))
     }
 
     @Test

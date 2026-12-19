@@ -263,7 +263,7 @@ class KeytaoAndroidChannel(
         Thread {
             try {
                 KeytaoAndroidImeConfig.resetDefaultKeyboard(activity)
-                KeytaoKeyboardLayoutStateStore(activity).flushBottom = false
+                KeytaoKeyboardLayoutStateStore(activity).resetFlushBottom()
                 reply.success()
             } catch (ex: Exception) {
                 reply.error(ex.message ?: "恢复默认键盘失败")

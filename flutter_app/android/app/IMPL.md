@@ -99,7 +99,7 @@ Android 不需要像 macOS TIS 或 Windows TSF 那样写系统注册表/输入�
 
 空帧自愈：`rebuildInteractiveRects()` 遇到零尺寸时保留已有矩形；全高符号层没有行时回退到 letters 并延后记录 `error/config_rows_empty`。`onDraw` 结束时，尺寸有效、候选面板未展开且按键/工具栏矩形均为空，则每次 `onStartInputView` 会话最多重建一次并请求下一动画帧，延后记录 `render/empty_frame` 的 layer、rows、panel、schema_ready，布尔门禁防止循环。内容过渡起点和进度统一使用 `SystemClock.uptimeMillis()`，完成日志通过 `post` 离开 draw 后发送；draw 内不执行 JNI 或日志 IO。
 
-Insets 规则：FULL 使用 `super.onComputeInsets()`；ONE_HANDED 也先调用 `super.onComputeInsets()`，由系统保留停靠键盘顶起宿主内容的 content/visible Insets，service 仅缩小触区（包含左右切换按钮）。FLOATING 将 content/visible top Insets 设为 host 在窗口内的底边，仅报告已布局的紧凑触区；触区尚不可用时先将两项 top Insets 设为 `host.height`，避免首帧保留零值，host 第一次有效布局后仅追加一次 `requestLayout()`，使系统重新计算 Insets。
+Insets 规则：输入法窗口固定为满屏高度（`applyFullHeightImeWindow`），键盘在宿主内部贴底布局，`onComputeInsets` 把键盘顶边作为 content/visible top Insets 上报，触区仍只覆盖键盘（含云候选栏与左右切换按钮）。这样做的原因是系统侧的窗口判定：Gboard、搜狗、百度等输入法都是「满屏窗口 + 上报键盘顶边」，华为 EMUI/HarmonyOS 的智慧多窗/悬浮窗避让只认这种形态；窗口若只有键盘那么高，`mGivenContentInsets`/`mGivenVisibleInsets` 全为 0，系统拿不到键盘起点，悬浮窗会被键盘遮住而不会自动上移（实测：Gboard 上报 `[0,1715]`、触区为键盘区，微信悬浮窗上移 274px；修复后键道上报 `[0,1687]`、触区 (0,1791)-(1212,2616)，悬浮窗同样上移）。FULL/ONE_HANDED/FLOATING 共用这一满屏窗口，紧凑布局（单手、悬浮）在窗口内自行定位并缩小触区；FLOATING 仍把 content/visible top Insets 设为 host 在窗口内的底边，触区尚不可用时先设为 `host.height`，host 第一次有效布局后追加一次 `requestLayout()` 让系统重算 Insets。
 
 当前实现是一进程一个 service session。Android framework 通常一个输入法 service 同时服务当前 focus editor；如果后续要支持多 display、多窗口并发或更细粒度 input context，可以把 session 生命周期从 service 级下沉到 editor/input connection 级。
 
