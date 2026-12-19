@@ -14,11 +14,20 @@ class _SwitchKeyController extends ViewController {
   _SwitchKeyController(super.platform);
 
   final List<String> savedSwitchKeys = [];
+  final List<String> savedSwitcherHotkeys = [];
 
   @override
   Future<bool> saveDesktopEnglishSwitchKey(String value) async {
     desktopEnglishSwitchKey = value;
     savedSwitchKeys.add(value);
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<bool> saveDesktopSwitcherHotkey(String value) async {
+    desktopSwitcherHotkey = value;
+    savedSwitcherHotkeys.add(value);
     notifyListeners();
     return true;
   }
@@ -162,5 +171,90 @@ void main() {
       find.byKey(const ValueKey('english-switch-key-record-button')),
       findsNothing,
     );
+    expect(find.text(AppStrings.switcherHotkey), findsNothing);
+    expect(
+      find.byKey(const ValueKey('switcher-hotkey-record-button')),
+      findsNothing,
+    );
+  });
+
+  test('switcherHotkeyLabel formats schema, disabled, and custom combos', () {
+    expect(
+      switcherHotkeyLabel(
+        'schema',
+        isMacOs: false,
+        schemaKeys: const ['F4', 'Control+grave'],
+      ),
+      '跟随方案（F4 / Ctrl + `）',
+    );
+    expect(switcherHotkeyLabel('disabled', isMacOs: false), '禁用');
+    expect(switcherHotkeyLabel('F4', isMacOs: false), 'F4');
+    expect(
+      switcherHotkeyLabel('Control+grave', isMacOs: false),
+      'Ctrl + `',
+    );
+    expect(
+      formatSchemaSwitcherHotkeys(const [], isMacOs: false),
+      '禁用',
+    );
+  });
+
+  testWidgets('desktop input page can disable or record custom switcher hotkey', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final controller = _SwitchKeyController(BridgePlatform.windows)
+      ..desktopSchemaSwitcherHotkeys = const ['F4', 'Control+grave'];
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: controller.info.platform,
+        home: FScaffold(
+          child: ListenableBuilder(
+            listenable: controller,
+            builder: (_, _) => InputSettingsPage(controller: controller),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text(AppStrings.switcherHotkey), findsOneWidget);
+    expect(find.text('当前方案选单快捷键：F4 / Ctrl + `'), findsOneWidget);
+
+    final recordButton = find.byKey(
+      const ValueKey('switcher-hotkey-record-button'),
+    );
+    await tester.ensureVisible(recordButton);
+    await tester.tap(recordButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('录制方案选单快捷键'), findsOneWidget);
+    await tester.tap(find.text('禁用'));
+    await tester.pumpAndSettle();
+
+    expect(controller.desktopSwitcherHotkey, 'disabled');
+    expect(controller.savedSwitcherHotkeys, ['disabled']);
+    expect(find.text('已禁用选单快捷键（方案默认：F4 / Ctrl + `）'), findsOneWidget);
+
+    await tester.tap(recordButton);
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.backquote);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.backquote);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(find.text('Ctrl + `'), findsWidgets);
+
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+
+    expect(controller.desktopSwitcherHotkey, 'Control+grave');
+    expect(controller.savedSwitcherHotkeys, ['disabled', 'Control+grave']);
+    expect(find.text('已自定义覆盖（方案默认：F4 / Ctrl + `）'), findsOneWidget);
   });
 }

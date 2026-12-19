@@ -103,7 +103,7 @@ object AndroidKeyMapper {
         val key = fromUnicodeCodePoint(codePoint, modifiers, textToKeysym)
         if (key == null && keyCode == KeyEvent.KEYCODE_GRAVE &&
             modifiers and RIME_MOD_LOCK.inv() == RIME_MOD_CONTROL
-        ) return RimeKey(OPEN_PACKAGE_MENU, 0)
+        ) return RimeKey(0x60, RIME_MOD_CONTROL)
         return key
     }
 

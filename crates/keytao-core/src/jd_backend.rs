@@ -678,7 +678,7 @@ impl Session {
             select_keys: self.select_keys().map(str::to_owned),
             ascii_mode: self.ascii_mode,
             chord_composer: false,
-            schema_shortcuts: Vec::new(),
+            schema_shortcuts: jd_default_switcher_hotkeys().to_vec(),
             modifier_taps: Vec::new(),
             switch_hint: None,
             schema_id: self.schema.id.clone(),
@@ -860,7 +860,16 @@ impl EnglishBackend for JdBackend {
     }
 }
 
+fn jd_default_switcher_hotkeys() -> &'static [crate::SchemaShortcut] {
+    static HOTKEYS: std::sync::OnceLock<Vec<crate::SchemaShortcut>> = std::sync::OnceLock::new();
+    HOTKEYS.get_or_init(crate::switcher_model::default_hotkeys)
+}
+
 impl ImeBackend for JdBackend {
+    fn switcher_hotkeys(&self) -> &[crate::SchemaShortcut] {
+        jd_default_switcher_hotkeys()
+    }
+
     fn input_state(&self) -> crate::global_input::InputState {
         let session = lock_ignore_poison(&self.session);
         crate::global_input::InputState {

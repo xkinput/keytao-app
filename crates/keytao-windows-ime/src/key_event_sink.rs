@@ -62,11 +62,12 @@ use crate::{
     panel_anchor::{start_panel_anchor, PanelAnchor},
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
-        append_diagnostic, apply_pending_session_reset, clear_input_after_composition_terminated,
-        clear_input_for_blocked_context, clear_layout_sink, defer_ime_ui_hide, diagnostics_enabled,
-        embedded_composition, fallback_focus_window, flush_pending_ime_ui, hide_candidate_window,
-        host_is_uiless, input_is_blocked, layout_sink_context, poll_engine_builds,
-        post_pending_ime_ui, prime_theme_resolver, refresh_engine_for_focus, refresh_input_context,
+        append_diagnostic, apply_pending_session_reset, clear_host_ascii_override,
+        clear_input_after_composition_terminated, clear_input_for_blocked_context,
+        clear_layout_sink, defer_ime_ui_hide, diagnostics_enabled, embedded_composition,
+        fallback_focus_window, flush_pending_ime_ui, hide_candidate_window, host_is_uiless,
+        input_is_blocked, layout_sink_context, poll_engine_builds, post_pending_ime_ui,
+        prime_theme_resolver, refresh_engine_for_focus, refresh_input_context,
         reset_input_for_focus_change, start_engine_warmup, start_reload_if_needed,
         store_layout_sink, sync_input_policy, update_ime_windows, update_language_bar_mode,
         with_current_theme, CaretPosition, LayoutSinkRegistration, SharedState, TsfState,
@@ -2395,6 +2396,10 @@ fn apply_ime_state(
             st.panel_anchor = live_panel_anchor;
             st.ascii_mode = ime_state_clone.ascii_mode;
             st.english_mode = ime_state_clone.is_english_mode();
+            st.mode_synced = true;
+            if mode_changed || ime_state_clone.switch_hint.is_some() {
+                st.clear_host_ascii_override_fields();
+            }
             st.ime_state = Some(ime_state_clone.clone());
             mode_changed
         };
@@ -3133,11 +3138,14 @@ pub(crate) struct KeyEventSink {
 }
 
 impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
-    fn OnSetFocus(&self, _foreground: BOOL) -> Result<()> {
+    fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
         guard(|| {
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(());
             };
+            if !foreground.as_bool() {
+                clear_host_ascii_override(&state);
+            }
             reset_input_for_focus_change(&state);
             refresh_input_context(&state, None);
             refresh_engine_for_focus(&state);

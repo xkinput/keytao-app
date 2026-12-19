@@ -494,9 +494,7 @@ pub fn chord_keysym_for_vk(
 /// `rime/gear/editor.cc`): while a composition is visible it goes to Rime so a
 /// learned phrase can be forgotten; otherwise it stays the host's delete-word.
 pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_1, VK_5, VK_DELETE, VK_F4, VK_INSERT, VK_OEM_3,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_1, VK_5, VK_DELETE, VK_F4, VK_INSERT};
 
     if key_policy::is_system_reserved_modifier(mods) || mods & RIME_MOD_ALT != 0 {
         // This also leaves AltGr (Ctrl+Alt) to the host's keyboard layout.
@@ -509,9 +507,6 @@ pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> boo
         return false;
     }
     if mods & RIME_MOD_CONTROL == 0 {
-        return false;
-    }
-    if vk == VK_OEM_3.0 {
         return false;
     }
     if mods & RIME_MOD_SHIFT != 0 && (VK_1.0..=VK_5.0).contains(&vk) {
@@ -616,11 +611,6 @@ pub fn should_eat_key(vk: u16, has_composition: bool, mods: u32) -> bool {
             .unwrap_or(false);
     }
 
-    if key == VK_F4 {
-        // Alt+F4 closes the host window and is never a schema switcher hotkey.
-        return mods & RIME_MOD_ALT == 0;
-    }
-
     if has_composition {
         return is_nonstarter_vk(vk) || produces_text_vk(key);
     }
@@ -636,16 +626,9 @@ pub fn should_eat_key(vk: u16, has_composition: bool, mods: u32) -> bool {
 /// turn a claimed key into `VK_PROCESSKEY` and never produce the character when
 /// `OnKeyDown` later declines it.
 pub fn ascii_mode_rejects_key(vk: u16, mods: u32) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_SPACE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 
     if is_caps_lock_vk(vk) || mods & (RIME_MOD_CONTROL | RIME_MOD_ALT | RIME_MOD_SUPER) != 0 {
-        return false;
-    }
-    if vk == VK_F4.0
-        && keytao_core::switcher_model::is_hotkey(key_policy::XK_F4, mods)
-        && keytao_core::default_user_data_dir()
-            .is_some_and(|root| !keytao_core::RuntimeDirs::needs_migration(&root))
-    {
         return false;
     }
     !(mods & RIME_MOD_SHIFT != 0 && vk == VK_SPACE.0)
@@ -954,12 +937,13 @@ mod tests {
     }
 
     #[test]
-    fn ime_menu_and_option_hotkeys_remain_available() {
+    fn ime_menu_and_option_hotkeys_follow_active_schema_shortcuts() {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        // Without a declared switcher shortcut, F4 and Ctrl+` pass through to host apps.
         for composing in [false, true] {
-            assert!(should_eat_key(VK_F4.0, composing, 0));
+            assert!(!should_eat_key(VK_F4.0, composing, 0));
             for mods in [RIME_MOD_CONTROL, RIME_MOD_CONTROL | RIME_MOD_SHIFT] {
-                assert!(should_eat_key(VK_OEM_3.0, composing, mods));
+                assert!(!should_eat_key(VK_OEM_3.0, composing, mods));
             }
             for vk in VK_1.0..=VK_5.0 {
                 assert!(should_eat_key(
@@ -974,6 +958,37 @@ mod tests {
             true,
             RIME_MOD_CONTROL | RIME_MOD_ALT
         ));
+
+        // Active switcher hotkeys are claimed via `schema_shortcut_key` in both Chinese and ASCII modes.
+        let mut default_state = ImeState::empty();
+        default_state.schema_shortcuts = keytao_core::switcher_model::default_hotkeys();
+        for ascii_mode in [false, true] {
+            default_state.ascii_mode = ascii_mode;
+            assert_eq!(
+                super::schema_shortcut_key(VK_F4.0, 0, 0, &default_state),
+                Some((key_policy::XK_F4, 0))
+            );
+            assert_eq!(
+                super::schema_shortcut_key(VK_OEM_3.0, 0, RIME_MOD_CONTROL, &default_state),
+                Some((0x60, RIME_MOD_CONTROL))
+            );
+            // Alt+F4 is always reserved by the system.
+            assert_eq!(
+                super::schema_shortcut_key(VK_F4.0, 0, RIME_MOD_ALT, &default_state),
+                None
+            );
+        }
+
+        // Removing F4 (e.g. `switcher/hotkeys: [Control+grave]`) lets F4 pass through.
+        let mut ctrl_grave_only = ImeState::empty();
+        keytao_core::switcher_model::SwitcherHotkey::parse("Control+grave")
+            .unwrap()
+            .apply_to_state(&mut ctrl_grave_only);
+        assert_eq!(super::schema_shortcut_key(VK_F4.0, 0, 0, &ctrl_grave_only), None);
+        assert_eq!(
+            super::schema_shortcut_key(VK_OEM_3.0, 0, RIME_MOD_CONTROL, &ctrl_grave_only),
+            Some((0x60, RIME_MOD_CONTROL))
+        );
     }
 
     #[test]
@@ -992,7 +1007,7 @@ mod tests {
     fn shell_and_window_chords_are_never_claimed() {
         assert!(!should_eat_key(VK_A.0, true, RIME_MOD_SUPER));
         assert!(!should_eat_key(VK_F4.0, false, RIME_MOD_ALT));
-        assert!(should_eat_key(VK_F4.0, false, 0));
+        assert!(!should_eat_key(VK_F4.0, false, 0));
         assert!(!should_eat_key(VK_SHIFT.0, true, 0));
         assert!(key_policy::is_system_reserved_modifier(RIME_MOD_SUPER));
     }

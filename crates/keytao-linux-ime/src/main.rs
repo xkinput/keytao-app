@@ -713,10 +713,11 @@ fn main() {
             );
             let engine_ibus = engine.clone();
             let frontend = frontend::Frontend::new("ibus-engine", &frontend_tx);
+            let reconnect = !requested_backends.ibus_engine;
             std::thread::spawn(move || {
                 tokio::runtime::Runtime::new()
                     .expect("tokio runtime")
-                    .block_on(gnome_ibus_engine::run(engine_ibus, frontend));
+                    .block_on(gnome_ibus_engine::run(engine_ibus, frontend, reconnect));
                 tracing::warn!("IBus engine backend exited");
             });
         }
@@ -746,6 +747,11 @@ fn main() {
         }
         tracing::info!("keytao-ime stopping; readiness removed");
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(target_os = "linux")]

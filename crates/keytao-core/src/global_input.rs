@@ -70,9 +70,10 @@ impl GlobalInput {
 
     pub fn new(engine: &dyn ImeBackend, control_root: &Path, schema_root: &Path) -> Self {
         let mut english_mode = EnglishModeController::default();
-        english_mode.configure_with_switch_key(
+        english_mode.configure_with_keys(
             crate::english_mode::read_english_mode(control_root),
             crate::english_mode::read_english_switch_key(control_root),
+            crate::switcher_model::read_switcher_hotkey(control_root),
             engine.list_schemas(),
         );
         let state = InputState::read(engine);

@@ -534,6 +534,7 @@ pub(crate) fn schema_options(engine: &dyn EnglishBackend) -> BTreeMap<String, bo
 pub(crate) struct EnglishModeController {
     pub mode: EnglishMode,
     pub switch_key: EnglishSwitchKey,
+    pub switcher_hotkey: crate::switcher_model::SwitcherHotkey,
     schemas: Vec<SchemaInfo>,
     chinese_schema: Option<String>,
     chinese_options: BTreeMap<String, bool>,
@@ -542,13 +543,19 @@ pub(crate) struct EnglishModeController {
 impl EnglishModeController {
     #[cfg(test)]
     pub fn configure(&mut self, mode: EnglishMode, schemas: Vec<SchemaInfo>) {
-        self.configure_with_switch_key(mode, EnglishSwitchKey::Schema, schemas);
+        self.configure_with_keys(
+            mode,
+            EnglishSwitchKey::Schema,
+            crate::switcher_model::SwitcherHotkey::Schema,
+            schemas,
+        );
     }
 
-    pub fn configure_with_switch_key(
+    pub fn configure_with_keys(
         &mut self,
         mode: EnglishMode,
         switch_key: EnglishSwitchKey,
+        switcher_hotkey: crate::switcher_model::SwitcherHotkey,
         schemas: Vec<SchemaInfo>,
     ) {
         self.mode = if english_schema_id(&schemas).is_some() {
@@ -557,7 +564,13 @@ impl EnglishModeController {
             EnglishMode::Ascii
         };
         self.switch_key = switch_key;
+        self.switcher_hotkey = switcher_hotkey;
         self.schemas = schemas;
+    }
+
+    pub fn apply_to_state(&self, state: &mut ImeState) {
+        self.switch_key.apply_to_state(state);
+        self.switcher_hotkey.apply_to_state(state);
     }
 
     pub fn is_english(&self, engine: &dyn EnglishBackend) -> bool {

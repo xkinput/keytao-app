@@ -978,6 +978,13 @@ Future<DesktopEnglishSwitchKeyDto> setDesktopEnglishSwitchKey({
   required String key,
 }) => RustLib.instance.api.crateApiCoreSetDesktopEnglishSwitchKey(key: key);
 
+Future<DesktopSwitcherHotkeyDto> getDesktopSwitcherHotkey() =>
+    RustLib.instance.api.crateApiCoreGetDesktopSwitcherHotkey();
+
+Future<DesktopSwitcherHotkeyDto> setDesktopSwitcherHotkey({
+  required String key,
+}) => RustLib.instance.api.crateApiCoreSetDesktopSwitcherHotkey(key: key);
+
 Future<int?> getCandidatePageSize() =>
     RustLib.instance.api.crateApiCoreGetCandidatePageSize();
 
@@ -1316,6 +1323,24 @@ class DesktopEnglishSwitchKeyDto {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is DesktopEnglishSwitchKeyDto &&
+          runtimeType == other.runtimeType &&
+          key == other.key &&
+          schemaKeys == other.schemaKeys;
+}
+
+class DesktopSwitcherHotkeyDto {
+  final String key;
+  final List<String> schemaKeys;
+
+  const DesktopSwitcherHotkeyDto({required this.key, required this.schemaKeys});
+
+  @override
+  int get hashCode => key.hashCode ^ schemaKeys.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopSwitcherHotkeyDto &&
           runtimeType == other.runtimeType &&
           key == other.key &&
           schemaKeys == other.schemaKeys;

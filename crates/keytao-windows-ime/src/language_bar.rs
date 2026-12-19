@@ -503,6 +503,7 @@ impl LanguageBarItem {
         english_mode: bool,
         keyboard_open: bool,
         show_tray_mode_indicator: bool,
+        sync_compartment: bool,
     ) {
         {
             let mut model = self.model.borrow_mut();
@@ -512,8 +513,14 @@ impl LanguageBarItem {
         }
         // A focus change or a delayed sink attachment needs a fresh snapshot
         // even when Rime stayed in the same Chinese/English mode.
-        self.update_input_mode_compartment(english_mode);
+        if sync_compartment {
+            self.update_input_mode_compartment(english_mode);
+        }
         notify_model(&self.model);
+    }
+
+    pub(crate) fn sync_input_mode_compartment(&self, english_mode: bool) {
+        self.update_input_mode_compartment(english_mode);
     }
 
     fn update_input_mode_compartment(&self, english_mode: bool) {
@@ -521,6 +528,16 @@ impl LanguageBarItem {
             let manager = self.thread_mgr.cast::<ITfCompartmentMgr>()?;
             let compartment =
                 unsafe { manager.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)? };
+            if let Ok(current) = unsafe { compartment.GetValue() } {
+                if !current.is_empty() {
+                    if let Ok(mode) = i32::try_from(&current) {
+                        let current_is_english = (mode as u32 & TF_CONVERSIONMODE_NATIVE) == 0;
+                        if current_is_english == english_mode {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let flags = if english_mode {
                 0
             } else {

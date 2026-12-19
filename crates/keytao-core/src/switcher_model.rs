@@ -1,17 +1,19 @@
 use crate::key_policy::{self, XK_F4};
 use crate::{
-    Candidate, DEFAULT_SELECT_KEYS, ImeState, RIME_MOD_CONTROL, RIME_RELEASE_MASK, RuntimeDirs,
-    SchemaInfo, SchemaShortcut, SchemaSwitchSetting, package_build_ready, rime_modifier_mask,
-    runtime_dirs::read_regular_file,
+    Candidate, DEFAULT_SELECT_KEYS, ImeState, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_SHIFT,
+    RIME_RELEASE_MASK, RuntimeDirs, SchemaInfo, SchemaShortcut, SchemaSwitchSetting,
+    package_build_ready, rime_modifier_mask, runtime_dirs::read_regular_file,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
 
 pub const SCHEMA_ID: &str = ".keytao_packages";
 pub const OPEN_PACKAGE_MENU: u32 = 0x0200_0004;
+pub const SWITCHER_HOTKEY_SETTING: &str = "switcherHotkey";
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub const MOBILE_PACKAGE_CATALOG: &str = "scheme-packages/.keytao-switcher-packages.json";
 const DEFAULT_PAGE_SIZE: usize = 5;
+const DEFAULT_HOTKEY_SPECS: [&str; 2] = ["F4", "Control+grave"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogEntry {
@@ -20,11 +22,242 @@ pub struct CatalogEntry {
     pub schemas: Vec<SchemaInfo>,
 }
 
+pub fn default_hotkeys() -> Vec<SchemaShortcut> {
+    DEFAULT_HOTKEY_SPECS
+        .iter()
+        .filter_map(|spec| SchemaShortcut::parse_switcher(spec))
+        .collect()
+}
+
 pub fn is_hotkey(key: u32, mask: u32) -> bool {
     matches!(
         (key, rime_modifier_mask(mask)),
         (XK_F4 | OPEN_PACKAGE_MENU, 0) | (0x60, RIME_MOD_CONTROL)
     )
+}
+
+/// User-configurable override for the desktop package/schema switcher menu hotkey.
+///
+/// `Schema` (default) follows the active Rime schema's `switcher/hotkeys` (or
+/// `[F4, Control+grave]` when unset / on libjd). `Disabled` turns off the hotkey
+/// completely so keys like `F4` pass straight through to host applications.
+/// `Shortcut` overrides the schema's switcher hotkeys with a single custom chord.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SwitcherHotkey {
+    #[default]
+    Schema,
+    Disabled,
+    Shortcut {
+        spec: String,
+        shortcut: SchemaShortcut,
+    },
+}
+
+impl SwitcherHotkey {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("schema") {
+            return Ok(Self::Schema);
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "disabled" | "off" | "none"
+        ) {
+            return Ok(Self::Disabled);
+        }
+        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+            return Err(format!("无效的方案选单快捷键设置：{value}"));
+        }
+        let key_token = *parts.last().unwrap();
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        for &modifier in &parts[..parts.len() - 1] {
+            match modifier.to_ascii_lowercase().as_str() {
+                "control" | "ctrl" => ctrl = true,
+                "alt" | "mod1" | "option" => alt = true,
+                "shift" => shift = true,
+                _ => return Err(format!("不支持的修饰键：{modifier}")),
+            }
+        }
+        let mut canonical = String::new();
+        if ctrl {
+            canonical.push_str("Control+");
+        }
+        if alt {
+            canonical.push_str("Alt+");
+        }
+        if shift {
+            canonical.push_str("Shift+");
+        }
+        if let Some(num) = key_token
+            .strip_prefix(['f', 'F'])
+            .and_then(|rest| rest.parse::<u8>().ok())
+            .filter(|n| (1..=24).contains(n))
+        {
+            canonical.push('F');
+            canonical.push_str(&num.to_string());
+        } else {
+            canonical.push_str(key_token);
+        }
+        let shortcut = SchemaShortcut::parse_switcher(&canonical)
+            .ok_or_else(|| format!("无效的方案选单快捷键设置：{value}"))?;
+        let is_function_key = (0xffbe..=0xffd5).contains(&shortcut.key);
+        let has_ctrl_or_alt = shortcut.modifiers & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0;
+        let is_shift_safe =
+            shortcut.modifiers == RIME_MOD_SHIFT && (shortcut.key == 0x20 || is_function_key);
+        if !has_ctrl_or_alt && !is_shift_safe && !is_function_key {
+            return Err("方案选单快捷键需包含 Ctrl / Alt、Shift+空格 或功能键 F1-F24".into());
+        }
+        if (shortcut.modifiers == RIME_MOD_CONTROL && shortcut.key == 0x20)
+            || (shortcut.modifiers == (RIME_MOD_CONTROL | RIME_MOD_SHIFT)
+                && shortcut.key == key_policy::XK_ESCAPE)
+            || (shortcut.modifiers & RIME_MOD_ALT != 0
+                && matches!(
+                    shortcut.key,
+                    XK_F4 | key_policy::XK_TAB | key_policy::XK_ESCAPE | 0x20
+                ))
+        {
+            return Err("不支持系统保留快捷键".into());
+        }
+        Ok(Self::Shortcut {
+            spec: canonical,
+            shortcut,
+        })
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        Self::parse(value).unwrap_or_default()
+    }
+
+    pub fn as_setting(&self) -> Cow<'_, str> {
+        match self {
+            Self::Schema => Cow::Borrowed("schema"),
+            Self::Disabled => Cow::Borrowed("disabled"),
+            Self::Shortcut { spec, .. } => Cow::Borrowed(spec.as_str()),
+        }
+    }
+
+    pub fn is_schema(&self) -> bool {
+        matches!(self, Self::Schema)
+    }
+
+    pub fn effective_hotkeys(&self, schema_hotkeys: &[SchemaShortcut]) -> Vec<SchemaShortcut> {
+        match self {
+            Self::Schema => schema_hotkeys.to_vec(),
+            Self::Disabled => Vec::new(),
+            Self::Shortcut { shortcut, .. } => vec![*shortcut],
+        }
+    }
+
+    pub fn apply_to_state(&self, state: &mut ImeState) {
+        match self {
+            Self::Schema => {}
+            Self::Disabled => {
+                state.schema_shortcuts.retain(|s| !s.is_switcher());
+            }
+            Self::Shortcut { shortcut, .. } => {
+                state.schema_shortcuts.retain(|s| !s.is_switcher());
+                state.schema_shortcuts.push(*shortcut);
+            }
+        }
+    }
+}
+
+pub fn read_switcher_hotkey(root: &Path) -> SwitcherHotkey {
+    read_regular_file(&root.join(crate::english_mode::SETTINGS_FILE))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get(SWITCHER_HOTKEY_SETTING)
+                .and_then(|v| v.as_str())
+                .map(SwitcherHotkey::from_setting)
+        })
+        .unwrap_or_default()
+}
+
+/// Preserve unrelated settings in `keytao-ime.json` and remove `switcherHotkey`
+/// when set back to `Schema`.
+pub fn write_switcher_hotkey(root: &Path, key: &SwitcherHotkey) -> Result<String, String> {
+    let path = root.join(crate::english_mode::SETTINGS_FILE);
+    let mut config = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| format!("read switcher hotkey settings: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(format!("read switcher hotkey settings: {e}")),
+    };
+    let object = config
+        .as_object_mut()
+        .ok_or("switcher hotkey settings must be an object")?;
+    let setting = key.as_setting().into_owned();
+    if key.is_schema() {
+        object.remove(SWITCHER_HOTKEY_SETTING);
+    } else {
+        object.insert(SWITCHER_HOTKEY_SETTING.into(), serde_json::json!(setting));
+    }
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("save switcher hotkey settings: {e}"))?;
+    Ok(setting)
+}
+
+fn yaml_switcher_hotkeys(doc: &serde_yaml::Value) -> Option<Vec<String>> {
+    let seq = doc
+        .get("switcher")
+        .and_then(|v| v.get("hotkeys"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .or_else(|| {
+            doc.get("patch")
+                .and_then(|v| v.get("switcher/hotkeys"))
+                .and_then(serde_yaml::Value::as_sequence)
+        })
+        .or_else(|| {
+            doc.get("patch")
+                .and_then(|v| v.get("switcher"))
+                .and_then(|v| v.get("hotkeys"))
+                .and_then(serde_yaml::Value::as_sequence)
+        })?;
+    Some(
+        seq.iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+/// Read the active schema's `switcher/hotkeys` from compiled `build/default.yaml`
+/// (falling back to `default.custom.yaml`, `default.yaml`, and finally the
+/// built-in default `[F4, Control+grave]`). An explicit empty `[]` returns `[]`.
+pub fn read_schema_switcher_hotkeys(root: &Path) -> Vec<String> {
+    if !crate::engine_choice::preferred(root).is_rime() {
+        return DEFAULT_HOTKEY_SPECS.iter().map(|s| (*s).to_string()).collect();
+    }
+    let Ok(dirs) = RuntimeDirs::resolve(root, root) else {
+        return DEFAULT_HOTKEY_SPECS.iter().map(|s| (*s).to_string()).collect();
+    };
+    let candidates = [
+        dirs.staging_dir.join("default.yaml"),
+        dirs.prebuilt_data_dir.join("default.yaml"),
+        dirs.user_data_dir.join("default.custom.yaml"),
+        dirs.user_data_dir.join("default.yaml"),
+        dirs.shared_data_dir.join("default.yaml"),
+    ];
+    for path in candidates {
+        let Some(bytes) = read_regular_file(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(hotkeys) = yaml_switcher_hotkeys(&doc) {
+            return hotkeys;
+        }
+    }
+    DEFAULT_HOTKEY_SPECS.iter().map(|s| (*s).to_string()).collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -612,7 +845,7 @@ impl Menu {
     pub(crate) fn key(&mut self, key: u32, mask: u32) -> Decision {
         use CandidateArrowAction::*;
         use key_policy::*;
-        if is_hotkey(key, mask)
+        if (key == OPEN_PACKAGE_MENU && rime_modifier_mask(mask) == 0)
             || self.hotkeys.iter().any(|hotkey| hotkey.matches_switcher(key, mask))
         {
             self.highlighted = (self.highlighted + 1) % self.entries.len();
@@ -681,6 +914,7 @@ mod tests {
             true,
             ImeState {
                 schema_id: "xmjd6".into(),
+                schema_shortcuts: default_hotkeys(),
                 ..ImeState::empty()
             },
             vec![
@@ -923,5 +1157,132 @@ mod tests {
                 "{key:#x} release"
             );
         }
+    }
+
+    #[test]
+    fn switcher_hotkey_parses_canonicalizes_and_rejects_unsafe_bindings() {
+        assert_eq!(SwitcherHotkey::parse("").unwrap(), SwitcherHotkey::Schema);
+        assert_eq!(
+            SwitcherHotkey::parse("schema").unwrap(),
+            SwitcherHotkey::Schema
+        );
+        assert_eq!(
+            SwitcherHotkey::parse("disabled").unwrap(),
+            SwitcherHotkey::Disabled
+        );
+        assert_eq!(
+            SwitcherHotkey::parse("off").unwrap(),
+            SwitcherHotkey::Disabled
+        );
+        assert_eq!(
+            SwitcherHotkey::parse("f4").unwrap().as_setting(),
+            "F4"
+        );
+        assert_eq!(
+            SwitcherHotkey::parse("ctrl+grave").unwrap().as_setting(),
+            "Control+grave"
+        );
+        assert_eq!(
+            SwitcherHotkey::parse("shift+ctrl+grave").unwrap().as_setting(),
+            "Control+Shift+grave"
+        );
+        assert!(SwitcherHotkey::parse("Alt+F4").is_err());
+        assert!(SwitcherHotkey::parse("Control+space").is_err());
+        assert!(SwitcherHotkey::parse("Alt+Tab").is_err());
+        assert!(SwitcherHotkey::parse("a").is_err());
+    }
+
+    #[test]
+    fn switcher_hotkey_roundtrips_and_controls_menu_and_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-switcher-hotkey-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("build")).unwrap();
+        assert_eq!(read_switcher_hotkey(&dir), SwitcherHotkey::Schema);
+        assert_eq!(
+            read_schema_switcher_hotkeys(&dir),
+            vec!["F4".to_string(), "Control+grave".to_string()]
+        );
+
+        fs::write(
+            dir.join("build/default.yaml"),
+            "switcher:\n  hotkeys:\n    - Control+grave\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_schema_switcher_hotkeys(&dir),
+            vec!["Control+grave".to_string()]
+        );
+
+        fs::write(dir.join("build/default.yaml"), "switcher:\n  hotkeys: []\n").unwrap();
+        assert!(read_schema_switcher_hotkeys(&dir).is_empty());
+
+        let disabled = SwitcherHotkey::Disabled;
+        assert_eq!(write_switcher_hotkey(&dir, &disabled).unwrap(), "disabled");
+        assert_eq!(read_switcher_hotkey(&dir), SwitcherHotkey::Disabled);
+
+        let mut state = ImeState {
+            schema_shortcuts: default_hotkeys(),
+            ..ImeState::empty()
+        };
+        disabled.apply_to_state(&mut state);
+        assert!(state.schema_shortcuts.iter().all(|s| !s.is_switcher()));
+
+        let custom = SwitcherHotkey::parse("Control+grave").unwrap();
+        assert_eq!(
+            write_switcher_hotkey(&dir, &custom).unwrap(),
+            "Control+grave"
+        );
+        assert_eq!(read_switcher_hotkey(&dir), custom);
+        custom.apply_to_state(&mut state);
+        assert_eq!(state.schema_shortcuts.len(), 1);
+        assert!(state.schema_shortcuts[0].matches_switcher(0x60, RIME_MOD_CONTROL));
+        assert!(!state.schema_shortcuts[0].matches_switcher(XK_F4, 0));
+
+        // Open menu with only Control+grave: F4 must NOT cycle highlight.
+        let mut menu = Menu::open(
+            true,
+            ImeState {
+                schema_id: "keytao".into(),
+                schema_shortcuts: state.schema_shortcuts.clone(),
+                ..ImeState::empty()
+            },
+            vec![
+                SchemaInfo {
+                    id: "keytao".into(),
+                    name: "键道6".into(),
+                },
+                SchemaInfo {
+                    id: "other".into(),
+                    name: "其他".into(),
+                },
+            ],
+            Vec::new(),
+            DEFAULT_PAGE_SIZE,
+            || {
+                vec![Package {
+                    package_key: "keytao".into(),
+                    display_name: "键道6".into(),
+                    active: true,
+                    ready: true,
+                    schemas: Vec::new(),
+                }]
+            },
+        )
+        .unwrap();
+        assert_eq!(menu.key(XK_F4, 0), Decision::Pass);
+        assert_eq!(menu.state().highlighted_candidate_index, 0);
+        assert_eq!(menu.key(0x60, RIME_MOD_CONTROL), Decision::Stay);
+        assert_eq!(menu.state().highlighted_candidate_index, 1);
+
+        // Reset back to Schema removes the setting key cleanly.
+        assert_eq!(
+            write_switcher_hotkey(&dir, &SwitcherHotkey::Schema).unwrap(),
+            "schema"
+        );
+        assert_eq!(read_switcher_hotkey(&dir), SwitcherHotkey::Schema);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

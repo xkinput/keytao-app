@@ -385,3 +385,230 @@ class _EnglishSwitchKeyRecorderDialogState
     );
   }
 }
+
+String? formatSchemaSwitcherHotkeys(
+  List<String> keys, {
+  required bool isMacOs,
+}) {
+  if (keys.isEmpty) return '禁用';
+  final labels = <String>[];
+  for (final key in keys) {
+    final label = englishSwitchKeyLabel(key, isMacOs: isMacOs);
+    if (!labels.contains(label)) labels.add(label);
+  }
+  return labels.isEmpty ? null : labels.join(' / ');
+}
+
+Map<String, String> switcherHotkeyPresets({
+  required bool isMacOs,
+  List<String> schemaKeys = const [],
+}) {
+  final schemaSummary = formatSchemaSwitcherHotkeys(
+    schemaKeys,
+    isMacOs: isMacOs,
+  );
+  return {
+    'schema': schemaSummary == null ? '跟随方案' : '跟随方案（$schemaSummary）',
+    'disabled': '禁用',
+    'F4': 'F4',
+    'Control+grave': 'Ctrl + `',
+    'Control+Shift+grave': 'Ctrl + Shift + `',
+  };
+}
+
+String switcherHotkeyLabel(
+  String value, {
+  required bool isMacOs,
+  List<String> schemaKeys = const [],
+}) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty || trimmed.toLowerCase() == 'schema') {
+    final schemaSummary = formatSchemaSwitcherHotkeys(
+      schemaKeys,
+      isMacOs: isMacOs,
+    );
+    return schemaSummary == null ? '跟随方案' : '跟随方案（$schemaSummary）';
+  }
+  if (trimmed.toLowerCase() == 'disabled' ||
+      trimmed.toLowerCase() == 'off' ||
+      trimmed.toLowerCase() == 'none') {
+    return '禁用';
+  }
+  final presets = switcherHotkeyPresets(isMacOs: isMacOs);
+  if (presets[trimmed] case final label?) return label;
+  return englishSwitchKeyLabel(trimmed, isMacOs: isMacOs);
+}
+
+Future<String?> showSwitcherHotkeyDialog(
+  BuildContext context, {
+  required String currentKey,
+  required bool isMacOs,
+  List<String> schemaKeys = const [],
+}) {
+  FocusManager.instance.primaryFocus?.unfocus();
+  return showFDialog<String>(
+    context: context,
+    builder: (context, _, animation) => _SwitcherHotkeyRecorderDialog(
+      currentKey: currentKey,
+      isMacOs: isMacOs,
+      schemaKeys: schemaKeys,
+      animation: animation,
+    ),
+  );
+}
+
+class _SwitcherHotkeyRecorderDialog extends StatefulWidget {
+  const _SwitcherHotkeyRecorderDialog({
+    required this.currentKey,
+    required this.isMacOs,
+    required this.schemaKeys,
+    required this.animation,
+  });
+
+  final String currentKey;
+  final bool isMacOs;
+  final List<String> schemaKeys;
+  final Animation<double> animation;
+
+  @override
+  State<_SwitcherHotkeyRecorderDialog> createState() =>
+      _SwitcherHotkeyRecorderDialogState();
+}
+
+class _SwitcherHotkeyRecorderDialogState
+    extends State<_SwitcherHotkeyRecorderDialog> {
+  final FocusNode _focusNode = FocusNode();
+  String? _captured;
+  String? _hint;
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.handled;
+    final key = event.logicalKey;
+    final hardware = HardwareKeyboard.instance;
+    if (_isMetaKey(key) || hardware.isMetaPressed) {
+      setState(() => _hint = '不支持 Command / Win 系统保留键');
+      return KeyEventResult.handled;
+    }
+    if (modifierPresetForLogicalKey(key, isMacOs: widget.isMacOs) != null ||
+        key == LogicalKeyboardKey.capsLock) {
+      return KeyEventResult.handled;
+    }
+    final token = rimeKeyTokenForLogicalKey(key);
+    if (token == null) {
+      setState(() => _hint = '暂不支持该按键，请使用功能键或 Ctrl / Alt 组合键');
+      return KeyEventResult.handled;
+    }
+    final ctrl = hardware.isControlPressed;
+    final alt = hardware.isAltPressed;
+    final shift = hardware.isShiftPressed;
+    final isFunctionKey = RegExp(r'^F([1-9]|1[0-2])$').hasMatch(token);
+    final isShiftSafe = shift && !ctrl && !alt && (token == 'space' || isFunctionKey);
+    if (!ctrl && !alt && !isShiftSafe && !isFunctionKey) {
+      setState(() {
+        _hint = '请使用 Ctrl / Alt 组合键、Shift+空格 或功能键 F1–F12';
+      });
+      return KeyEventResult.handled;
+    }
+    final isReserved = (ctrl && !alt && !shift && token == 'space') ||
+        (ctrl && !alt && shift && token == 'Escape') ||
+        (alt && (token == 'F4' || token == 'Tab' || token == 'Escape' || token == 'space'));
+    if (isReserved) {
+      setState(() => _hint = '不支持系统保留快捷键');
+      return KeyEventResult.handled;
+    }
+    final spec = [
+      if (ctrl) 'Control',
+      if (alt) 'Alt',
+      if (shift) 'Shift',
+      token,
+    ].join('+');
+    setState(() {
+      _captured = spec;
+      _hint = null;
+    });
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final displayKey = _captured ?? widget.currentKey;
+    final alt = widget.isMacOs ? 'Option' : 'Alt';
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _handleKey,
+      child: AppDialog(
+        title: '录制方案选单快捷键',
+        animation: widget.animation,
+        actions: [
+          if (displayKey != 'schema')
+            ActionButton(
+              '恢复跟随方案',
+              onPress: () => Navigator.pop(context, 'schema'),
+            ),
+          if (displayKey != 'disabled')
+            ActionButton(
+              '禁用',
+              onPress: () => Navigator.pop(context, 'disabled'),
+            ),
+          ActionButton('取消', onPress: () => Navigator.pop(context)),
+          ActionButton(
+            '确定',
+            primary: true,
+            onPress: _captured == null
+                ? null
+                : () => Navigator.pop(context, _captured),
+          ),
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12,
+          children: [
+            Text(
+              '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、$alt+`），或点击「禁用」释放快捷键。',
+              style: context.theme.typography.body.sm.copyWith(
+                color: palette.muted,
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+              decoration: BoxDecoration(
+                color: palette.surface,
+                border: Border.all(
+                  color: _captured != null
+                      ? ChromeAccent.of(context)
+                      : palette.hairline,
+                ),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                _captured != null
+                    ? switcherHotkeyLabel(_captured!, isMacOs: widget.isMacOs)
+                    : '等待按键…（当前：${switcherHotkeyLabel(widget.currentKey, isMacOs: widget.isMacOs, schemaKeys: widget.schemaKeys)}）',
+                style: context.theme.typography.body.md.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (_hint case final hint?)
+              Text(
+                hint,
+                style: context.theme.typography.body.xs.copyWith(
+                  color: palette.error,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}

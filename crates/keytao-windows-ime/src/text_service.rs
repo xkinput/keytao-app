@@ -24,12 +24,13 @@ use crate::{
     state::{
         append_diagnostic, apply_context_compartment_change, apply_conversion_mode_change,
         apply_open_close_change, clear_compartment_sinks, clear_context_compartment_sinks,
-        context_compartment_sinks_cover, hide_ime_windows, host_executable_basename,
-        initialize_compartment_log, input_context_matches, input_document_matches,
-        new_shared_state, publish_initial_compartments, refresh_engine_for_focus,
-        refresh_input_context, refresh_language_bar, reset_input_for_focus_change, same_com_object,
-        start_engine_warmup, store_compartment_sink, store_context_compartment_sinks,
-        terminate_input_now, CompartmentSinkRegistration, SharedState, WeakState,
+        clear_host_ascii_override, context_compartment_sinks_cover, hide_ime_windows,
+        host_executable_basename, initialize_compartment_log, input_context_matches,
+        input_document_matches, new_shared_state, publish_initial_compartments,
+        refresh_engine_for_focus, refresh_input_context, refresh_language_bar,
+        reset_input_for_focus_change, same_com_object, start_engine_warmup, store_compartment_sink,
+        store_context_compartment_sinks, terminate_input_now, CompartmentSinkRegistration,
+        SharedState, WeakState,
     },
 };
 
@@ -621,6 +622,7 @@ impl ITfThreadFocusSink_Impl for ThreadFocusSink_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         guard(|| {
             if let Some(state) = self.state.upgrade() {
+                clear_host_ascii_override(&state);
                 // The thread stops pumping our edit sessions once focus is gone, so
                 // a queued composition end would hang around in the document.
                 terminate_input_now(&state);

@@ -259,18 +259,18 @@ fn package_stamp_reloads_live_sessions_and_preserves_each_schema() {
     assert_eq!(session.current_schema().unwrap().id, "keytao_c");
     assert!(session.state().preedit.is_empty());
     let configured_hotkey = (0x60, RIME_MOD_CONTROL | RIME_MOD_SHIFT);
+    // `rime_ice` only configures `Control+Shift+grave`; bare F4 must pass through.
+    let f4_closed = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(!f4_closed.accepted && !f4_closed.state.is_package_switcher());
     let opened = session
         .process_key_result(configured_hotkey.0, configured_hotkey.1)
         .unwrap();
     assert!(opened.accepted && opened.state.is_package_switcher());
     assert_eq!(opened.state.highlighted_candidate_index, 0);
     assert_eq!(opened.state.candidates[1].text, "中文／中文标点");
-    let next = session.process_key_result(key_policy::XK_F4, 0).unwrap();
-    assert!(next.accepted && next.state.is_package_switcher());
-    assert_eq!(next.state.highlighted_candidate_index, 1);
     let next = session.process_key_result(0x7e, configured_hotkey.1).unwrap();
     assert!(next.accepted && next.state.is_package_switcher());
-    assert_eq!(next.state.highlighted_candidate_index, 2);
+    assert_eq!(next.state.highlighted_candidate_index, 1);
     session.process_key_result(key_policy::XK_ESCAPE, 0).unwrap();
     runtime.switch_package("first").unwrap();
     runtime.reload_without_deploy().unwrap();
@@ -1637,6 +1637,117 @@ fn custom_english_switch_key_overrides_schema_modifier_and_supports_shortcuts() 
     assert!(toggled.accepted);
     assert!(toggled.state.ascii_mode);
     assert_eq!(toggled.state.switch_hint.as_deref(), Some("英"));
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn custom_switcher_hotkey_disables_and_overrides_f4_without_rime_menu() {
+    const CASE: &str = "KEYTAO_RUNTIME_RELOAD_TEST";
+    const NAME: &str = "custom_switcher_hotkey_disables_and_overrides_f4_without_rime_menu";
+    if std::env::var(CASE).as_deref() != Ok(NAME) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("runtime_access_tests::{NAME}"), "--nocapture"])
+            .env(CASE, NAME)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let dir = smoke_fixture::scratch_dir(NAME);
+    let shared = crate::package_store::root(&dir).join("cloud/first/files");
+    smoke_fixture::write(&shared).unwrap();
+    std::fs::write(
+        shared.join("default.yaml"),
+        format!(
+            "config_version: '1'\nswitcher:\n  caption: Schemas\n  hotkeys: [F4, Control+grave]\nschema_list:\n  - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    let user = dir.join("runtime/first");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("default.custom.yaml"),
+        format!("patch:\n  schema_list:\n    - schema: {}\n", smoke_fixture::SCHEMA_ID),
+    )
+    .unwrap();
+    isolated_deploy::deploy_packages(
+        &dir,
+        &dir,
+        None,
+        &[isolated_deploy::PackageDeployTarget {
+            package_key: "first".into(),
+            package_name: "first".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }],
+        |_| {},
+    )
+    .unwrap();
+    let marker = dir.join(RuntimeDirs::MIGRATION_MARKER);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, br#"{"version":1,"runtime_package":"first"}"#).unwrap();
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+    runtime.switch_package("first").unwrap();
+    runtime.init_without_deploy().unwrap();
+    let session = runtime.create_session().unwrap();
+
+    // Default schema config includes F4 and opens the package switcher.
+    let opened = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(opened.accepted && opened.state.is_package_switcher());
+    session.process_key_result(key_policy::XK_ESCAPE, 0).unwrap();
+
+    // Disable switcher hotkey via settings: F4 must pass through without opening
+    // either KeyTao's switcher or librime's built-in `.default` menu.
+    switcher_model::write_switcher_hotkey(&dir, &switcher_model::SwitcherHotkey::Disabled)
+        .unwrap();
+    runtime.reload_without_deploy().unwrap();
+    assert!(
+        session
+            .state()
+            .schema_shortcuts
+            .iter()
+            .all(|shortcut| !shortcut.is_switcher())
+    );
+    let f4 = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(!f4.accepted);
+    assert!(!f4.state.is_package_switcher());
+    assert_ne!(f4.state.schema_id, ".default");
+
+    // Override switcher hotkey to Control+grave: F4 passes through, Control+grave opens menu.
+    switcher_model::write_switcher_hotkey(
+        &dir,
+        &switcher_model::SwitcherHotkey::parse("Control+grave").unwrap(),
+    )
+    .unwrap();
+    runtime.reload_without_deploy().unwrap();
+    let f4 = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(!f4.accepted);
+    assert!(!f4.state.is_package_switcher());
+    assert_ne!(f4.state.schema_id, ".default");
+
+    let ctrl_grave = session.process_key_result(0x60, RIME_MOD_CONTROL).unwrap();
+    assert!(ctrl_grave.accepted && ctrl_grave.state.is_package_switcher());
+    let f4_while_open = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(!f4_while_open.accepted);
+    assert!(!session.peek_state().is_package_switcher());
+
+    // Reset back to Schema restores F4.
+    switcher_model::write_switcher_hotkey(&dir, &switcher_model::SwitcherHotkey::Schema)
+        .unwrap();
+    runtime.reload_without_deploy().unwrap();
+    let restored = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+    assert!(restored.accepted && restored.state.is_package_switcher());
+    session.process_key_result(key_policy::XK_ESCAPE, 0).unwrap();
 
     drop(session);
     runtime.shutdown().unwrap();

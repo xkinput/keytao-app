@@ -797,9 +797,11 @@ pub fn octagram_available() -> bool {
 }
 
 const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
+#[cfg(target_os = "macos")]
 const SENTENCE_MODEL_FILE: &str = "sentence-model.safetensors";
 pub const MANAGED_SENTENCE_MODEL_FILE: &str = ".keytao-sentence-model.safetensors";
 pub const MANAGED_SENTENCE_25M_MODEL_FILE: &str = ".keytao-sentence-model-25m.safetensors";
+#[cfg(target_os = "macos")]
 const SENTENCE_MODEL_FILES: [&str; 3] = [
     SENTENCE_MODEL_FILE, MANAGED_SENTENCE_MODEL_FILE, MANAGED_SENTENCE_25M_MODEL_FILE,
 ];
@@ -3208,12 +3210,7 @@ mod desktop {
         if use_octagram {
             modules.push(module_octagram.as_ptr());
         }
-        if !deployer_only
-            && SENTENCE_MODEL_FILES
-                .iter()
-                .any(|name| grammar_user_dir.join(name).is_file())
-            && unsafe { require_ime_lm_module() }
-        {
+        if !deployer_only && unsafe { require_ime_lm_module() } {
             modules.push(c"ime_lm".as_ptr());
         }
         modules.push(std::ptr::null::<c_char>());
@@ -5138,12 +5135,14 @@ mod desktop {
 
     fn switcher_hotkeys_locked() -> Vec<SchemaShortcut> {
         read_rime_config_locked(c"default", false, |config| {
-            config_string_list_locked(config, "switcher/hotkeys")
-                .iter()
-                .filter_map(|key| SchemaShortcut::parse_switcher(key))
-                .collect()
+            config_optional_string_list_locked(config, "switcher/hotkeys").map(|list| {
+                list.iter()
+                    .filter_map(|key| SchemaShortcut::parse_switcher(key))
+                    .collect()
+            })
         })
-        .unwrap_or_default()
+        .flatten()
+        .unwrap_or_else(switcher_model::default_hotkeys)
     }
 
     fn schema_binder_shortcuts_locked(
@@ -5525,24 +5524,21 @@ mod desktop {
         }
     }
 
-    fn config_string_list_locked(config: &mut RimeConfig, key: &str) -> Vec<String> {
+    fn config_optional_string_list_locked(
+        config: &mut RimeConfig,
+        key: &str,
+    ) -> Option<Vec<String>> {
         let Ok(key) = CString::new(key) else {
-            return Vec::new();
+            return None;
         };
         unsafe {
             let api = rime_get_api();
-            let Some(begin) = rime_api_member!(api, config_begin_list) else {
-                return Vec::new();
-            };
-            let Some(next) = rime_api_member!(api, config_next) else {
-                return Vec::new();
-            };
-            let Some(end) = rime_api_member!(api, config_end) else {
-                return Vec::new();
-            };
+            let begin = rime_api_member!(api, config_begin_list)?;
+            let next = rime_api_member!(api, config_next)?;
+            let end = rime_api_member!(api, config_end)?;
             let mut iterator: RimeConfigIterator = std::mem::zeroed();
             if begin(&mut iterator, config, key.as_ptr()) == 0 {
-                return Vec::new();
+                return None;
             }
             let mut values = Vec::new();
             while next(&mut iterator) != 0 {
@@ -5553,8 +5549,12 @@ mod desktop {
                 }
             }
             end(&mut iterator);
-            values
+            Some(values)
         }
+    }
+
+    fn config_string_list_locked(config: &mut RimeConfig, key: &str) -> Vec<String> {
+        config_optional_string_list_locked(config, key).unwrap_or_default()
     }
 
     fn schema_user_dictionary_names_locked(schema_id: &str) -> Vec<String> {
@@ -8312,6 +8312,7 @@ impl ImeRuntime {
                 let engine = PROCESS_RIME.create_backend(&dirs.user)?;
                 let mode = english_mode::read_english_mode(&dirs.user);
                 let switch_key = english_mode::read_english_switch_key(&dirs.user);
+                let switcher_hotkey = switcher_model::read_switcher_hotkey(&dirs.user);
                 let schemas = engine.list_schemas();
                 if self.0.ime_host {
                     engine.apply_reset_switch_request(&schema_root)?;
@@ -8331,14 +8332,15 @@ impl ImeRuntime {
                         &dirs.user,
                         &schema_root,
                     );
-                    global.english_mode.configure_with_switch_key(
+                    global.english_mode.configure_with_keys(
                         mode,
                         switch_key.clone(),
+                        switcher_hotkey.clone(),
                         schemas.clone(),
                     );
                     global.apply(engine.as_ref(), &schema_root)?;
                 }
-                english_mode.configure_with_switch_key(mode, switch_key, schemas);
+                english_mode.configure_with_keys(mode, switch_key, switcher_hotkey, schemas);
                 if request.is_some() {
                     PROCESS_RIME.apply_switch_request(
                         &dirs.user,
@@ -8424,7 +8426,7 @@ impl ImeRuntimeSession {
             .or_else(|| {
                 self.with_engine_access(false, false, |engine, policy, mode, _, _| {
                     let mut state = engine.state();
-                    mode.switch_key.apply_to_state(&mut state);
+                    mode.apply_to_state(&mut state);
                     self.append_composing_prediction(engine, policy, &mut state);
                     state
                 })
@@ -8702,20 +8704,40 @@ impl ImeRuntimeSession {
     }
 
     pub fn should_forward_consumed_shortcut(&self, key: u32, mask: u32) -> bool {
+        let is_active_switcher = try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
+            inner.engine.as_ref().is_some_and(|engine| {
+                inner
+                    .english_mode
+                    .switcher_hotkey
+                    .effective_hotkeys(engine.switcher_hotkeys())
+                    .iter()
+                    .any(|hotkey| hotkey.matches_switcher(key, mask))
+            })
+        });
         key_policy::should_forward_consumed_shortcut(key, mask)
-            && !(switcher_model::is_hotkey(key, mask)
+            && !(is_active_switcher
                 && engine_choice::is_enabled(&self.dirs.user)
                 && !RuntimeDirs::needs_migration(&self.dirs.user))
     }
 
     fn has_package_hotkey(&self, keys: &[(u32, u32)]) -> bool {
+        let stale = try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
+            inner.ime_host
+                && (inner.engine.is_none()
+                    || inner.generation != PROCESS_RIME.generation.load(Ordering::SeqCst))
+        });
+        if stale && engine_choice::is_enabled(&self.dirs.user) {
+            let _ = self.with_engine(|_| ());
+        }
         try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
             inner.ime_host
                 && keys.iter().any(|&(key, mask)| {
-                    switcher_model::is_hotkey(key, mask)
+                    (key == switcher_model::OPEN_PACKAGE_MENU && rime_modifier_mask(mask) == 0)
                         || inner.engine.as_ref().is_some_and(|engine| {
-                            engine
-                                .switcher_hotkeys()
+                            inner
+                                .english_mode
+                                .switcher_hotkey
+                                .effective_hotkeys(engine.switcher_hotkeys())
                                 .iter()
                                 .any(|hotkey| hotkey.matches_switcher(key, mask))
                         })
@@ -8740,7 +8762,7 @@ impl ImeRuntimeSession {
         let state =
             self.with_engine_access_mode(false, false, false, |engine, policy, mode, _, _| {
                 let mut state = engine.state();
-                mode.switch_key.apply_to_state(&mut state);
+                mode.apply_to_state(&mut state);
                 self.append_composing_prediction(engine, policy, &mut state);
                 state
             });
@@ -8935,24 +8957,24 @@ impl ImeRuntimeSession {
                             state = engine.highlight_candidate_on_page(index);
                             commits.navigated_native_candidates =
                                 state.highlighted_candidate_index != previous;
-                            mode.switch_key.apply_to_state(&mut state);
+                            mode.apply_to_state(&mut state);
                             return Some(state);
                         }
                         XK_ESCAPE if focused => {
                             commits.skip_composing_request = true;
-                            mode.switch_key.apply_to_state(&mut state);
+                            mode.apply_to_state(&mut state);
                             return Some(state);
                         }
                         _ if keep_focus => {}
                         _ => {
                             drop(pending);
                             state = engine.select_candidate_on_page(native_digit?);
-                            mode.switch_key.apply_to_state(&mut state);
+                            mode.apply_to_state(&mut state);
                             return Some(state);
                         }
                     }
                 }
-                mode.switch_key.apply_to_state(&mut state);
+                mode.apply_to_state(&mut state);
                 overlay.append_to(&mut state, &overlay.state.candidates[start..]);
                 commits.skip_composing_request = true;
                 commits.composing = Some((generation, overlay));
@@ -9102,11 +9124,12 @@ impl ImeRuntimeSession {
         }
         if self.has_package_hotkey(&[(key, mask)]) {
             let libjd_active = PROCESS_RIME.using_libjd();
-            let opened = self.with_engine_and_policy(|engine, policy| {
-                let state = engine.state();
+            let opened = self.with_engine_and_mode(|engine, policy, mode, _, _| {
+                let mut state = engine.state();
                 if !policy.composing || state.schema_id == ".default" {
                     return None;
                 }
+                mode.apply_to_state(&mut state);
                 let active_schemas = engine.list_schemas();
                 let active_switches = engine.active_switches();
                 let menu = switcher_model::Menu::load(
@@ -9359,9 +9382,26 @@ impl ImeRuntimeSession {
                 if let Some(mut intercepted) = self.intercept_custom_english_switch_key(
                     engine, mode, keycode, mask, ime_host, input,
                 ) {
-                    mode.switch_key.apply_to_state(&mut intercepted.state);
+                    mode.apply_to_state(&mut intercepted.state);
                     return intercepted;
                 }
+            }
+            if cfg!(not(any(target_os = "android", target_os = "ios")))
+                && !mode.switcher_hotkey.is_schema()
+                && engine
+                    .switcher_hotkeys()
+                    .iter()
+                    .any(|hotkey| hotkey.matches_switcher(keycode, mask))
+            {
+                // Suppress librime's built-in `.default` switcher menu when the
+                // user disabled or overrode the switcher hotkey in KeyTao settings
+                // without redeploying `default.custom.yaml`.
+                let mut state = engine.state();
+                mode.apply_to_state(&mut state);
+                return KeyProcessResult {
+                    state,
+                    accepted: false,
+                };
             }
             let desktop_dictionary = cfg!(not(any(target_os = "android", target_os = "ios")))
                 && mode.mode == english_mode::EnglishMode::Schema
@@ -9396,7 +9436,7 @@ impl ImeRuntimeSession {
                 let mut text = committed_state.committed.take().or(raw).unwrap_or_default();
                 text.push('.');
                 committed_state.committed = Some(text);
-                mode.switch_key.apply_to_state(&mut committed_state);
+                mode.apply_to_state(&mut committed_state);
                 return KeyProcessResult {
                     state: committed_state,
                     accepted: true,
@@ -9478,13 +9518,13 @@ impl ImeRuntimeSession {
             {
                 crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
             }
-            mode.switch_key.apply_to_state(&mut result.state);
+            mode.apply_to_state(&mut result.state);
             result
         } else {
             // A sensitive context never reaches librime: no composition, no
             // candidates and nothing for the user dictionary to learn.
             let mut state = engine.state();
-            mode.switch_key.apply_to_state(&mut state);
+            mode.apply_to_state(&mut state);
             KeyProcessResult {
                 state,
                 accepted: false,
@@ -9663,7 +9703,7 @@ impl ImeRuntimeSession {
                         accepted: false,
                     }
                 };
-                mode.switch_key.apply_to_state(&mut result.state);
+                mode.apply_to_state(&mut result.state);
                 result
             },
         )
@@ -9711,7 +9751,7 @@ impl ImeRuntimeSession {
             } else {
                 engine.state()
             };
-            mode.switch_key.apply_to_state(&mut state);
+            mode.apply_to_state(&mut state);
             state
         })
     }
@@ -9771,7 +9811,7 @@ impl ImeRuntimeSession {
             }
             let mut state = engine.clear_composition();
             state.committed = Some(candidate.text.clone());
-            mode.switch_key.apply_to_state(&mut state);
+            mode.apply_to_state(&mut state);
             Some(state)
         })
         .flatten()
@@ -10116,7 +10156,7 @@ impl ImeRuntimeSession {
                 engine.apply_ascii_mode(false);
                 state.ascii_mode = false;
             }
-            mode.switch_key.apply_to_state(&mut state);
+            mode.apply_to_state(&mut state);
             Ok(state)
         })
         .ok_or_else(|| "Rime session is unavailable".to_string())?
@@ -10197,7 +10237,7 @@ impl ImeRuntimeSession {
                 self.with_engine_and_mode(|engine, _, mode, ime_host, before| {
                     let mut state = mode.switch(engine, enabled)?;
                     self.apply_reset_switch_request(engine, ime_host, before, &mut state)?;
-                    mode.switch_key.apply_to_state(&mut state);
+                    mode.apply_to_state(&mut state);
                     Ok(state)
                 })
                 .ok_or_else(|| "Rime session is unavailable".to_string())?
@@ -10277,7 +10317,7 @@ impl ImeRuntimeSession {
         self.close_package_menu();
         self.with_engine_and_mode(|engine, _, mode, _, _| {
             let mut state = action(engine);
-            mode.switch_key.apply_to_state(&mut state);
+            mode.apply_to_state(&mut state);
             state
         })
     }
@@ -10732,6 +10772,7 @@ impl ImeRuntimeSession {
             let schema_root = PROCESS_RIME.schema_root(root);
             let mode = english_mode::read_english_mode(root);
             let switch_key = english_mode::read_english_switch_key(root);
+            let switcher_hotkey = switcher_model::read_switcher_hotkey(root);
             let settings = PredictionSettings::read(root);
             {
                 let mut pending = lock_ignore_poison(pending);
@@ -10741,17 +10782,23 @@ impl ImeRuntimeSession {
                 }
             }
             let schemas = engine.list_schemas();
-            inner
-                .english_mode
-                .configure_with_switch_key(mode, switch_key.clone(), schemas.clone());
+            inner.english_mode.configure_with_keys(
+                mode,
+                switch_key.clone(),
+                switcher_hotkey.clone(),
+                schemas.clone(),
+            );
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             if inner.ime_host {
                 let mut global = lock_ignore_poison(&PROCESS_RIME.global_input);
                 let global =
                     global_input::GlobalInput::get(&mut global, engine.as_ref(), root, &schema_root);
-                global
-                    .english_mode
-                    .configure_with_switch_key(mode, switch_key, schemas);
+                global.english_mode.configure_with_keys(
+                    mode,
+                    switch_key,
+                    switcher_hotkey,
+                    schemas,
+                );
                 global.apply(engine.as_ref(), &schema_root)?;
                 inner.carried_ascii_mode = None;
                 inner.carried_english_mode = None;

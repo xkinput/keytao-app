@@ -1020,6 +1020,8 @@ class AppController extends ChangeNotifier {
   set desktopEnglishMode(EnglishModeDto value) => _desktopEnglishMode = value;
   String desktopEnglishSwitchKey = 'schema';
   List<String> desktopSchemaEnglishSwitchKeys = const [];
+  String desktopSwitcherHotkey = 'schema';
+  List<String> desktopSchemaSwitcherHotkeys = const [];
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
   DebugLogFileDto? runtimeLog;
@@ -2693,6 +2695,13 @@ class AppController extends ChangeNotifier {
           desktopSchemaEnglishSwitchKeys = switchKey.schemaKeys;
         }
       } catch (_) {}
+      try {
+        final switcherHotkey = await core.getDesktopSwitcherHotkey();
+        if (!_disposed && request == _schemaSwitchesRequest) {
+          desktopSwitcherHotkey = switcherHotkey.key;
+          desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
+        }
+      } catch (_) {}
     }
   }
 
@@ -2855,6 +2864,11 @@ class AppController extends ChangeNotifier {
           final switchKey = await core.getDesktopEnglishSwitchKey();
           desktopEnglishSwitchKey = switchKey.key;
           desktopSchemaEnglishSwitchKeys = switchKey.schemaKeys;
+        }),
+        read(() async {
+          final switcherHotkey = await core.getDesktopSwitcherHotkey();
+          desktopSwitcherHotkey = switcherHotkey.key;
+          desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }),
       ],
     ]);
@@ -5016,6 +5030,7 @@ class AppController extends ChangeNotifier {
       if (!isMobile && _desktopEnglishMode != null)
         'desktop_english_mode': desktopEnglishMode.name,
       if (!isMobile) 'desktop_english_switch_key': desktopEnglishSwitchKey,
+      if (!isMobile) 'desktop_switcher_hotkey': desktopSwitcherHotkey,
     };
   }
 
@@ -5482,6 +5497,12 @@ class AppController extends ChangeNotifier {
       final saved = await core.setDesktopEnglishSwitchKey(key: key);
       desktopEnglishSwitchKey = saved.key;
       desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
+    }
+    if (settings['desktop_switcher_hotkey'] case final String key
+        when !isMobile) {
+      final saved = await core.setDesktopSwitcherHotkey(key: key);
+      desktopSwitcherHotkey = saved.key;
+      desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     }
     _changed();
   }
@@ -7121,6 +7142,12 @@ class AppController extends ChangeNotifier {
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
+    await _persistSchemeSettings();
+  }, waitForDeployment: true);
+  Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
+    final saved = await core.setDesktopSwitcherHotkey(key: value);
+    desktopSwitcherHotkey = saved.key;
+    desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     await _persistSchemeSettings();
   }, waitForDeployment: true);
 

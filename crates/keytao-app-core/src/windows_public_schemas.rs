@@ -1312,6 +1312,7 @@ fn remove_schema_at(
 /// Publish input preferences without exposing private metadata or dictionaries.
 pub fn publish_english_settings(root: &Path, enabled: bool) -> Result<(), String> {
     let switch_key = keytao_core::english_mode::read_english_switch_key(root);
+    let switcher_hotkey = keytao_core::switcher_model::read_switcher_hotkey(root);
     let mut payload = serde_json::json!({
         "englishMode": if enabled { "schema" } else { "ascii" },
         "candidatePageSize": crate::ime_settings::read_candidate_page_size(root),
@@ -1319,6 +1320,10 @@ pub fn publish_english_settings(root: &Path, enabled: bool) -> Result<(), String
     if !switch_key.is_schema() {
         payload[keytao_core::english_mode::SWITCH_KEY_SETTING] =
             serde_json::json!(switch_key.as_setting());
+    }
+    if !switcher_hotkey.is_schema() {
+        payload[keytao_core::switcher_model::SWITCHER_HOTKEY_SETTING] =
+            serde_json::json!(switcher_hotkey.as_setting());
     }
     let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     publish_files(&[

@@ -202,6 +202,7 @@ class InputSettingsPage extends StatelessWidget {
                 if (controller.englishModeHint case final hint?)
                   Text(hint, style: context.theme.typography.body.xs),
                 _DesktopEnglishSwitchKeyRow(controller: controller),
+                _DesktopSwitcherHotkeyRow(controller: controller),
               ],
             ),
           SwitchSetting(
@@ -331,6 +332,109 @@ class _DesktopEnglishSwitchKeyRow extends StatelessWidget {
             Text(
               current == 'schema'
                   ? '当前方案切换键：$schemaSummary'
+                  : '已自定义覆盖（方案默认：$schemaSummary）',
+              style: context.theme.typography.body.xs.copyWith(
+                color: AppPalette.of(context).muted,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DesktopSwitcherHotkeyRow extends StatelessWidget {
+  const _DesktopSwitcherHotkeyRow({required this.controller});
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final isMacOs = controller.info.platform == BridgePlatform.macOs;
+    final current = controller.desktopSwitcherHotkey;
+    final schemaKeys = controller.desktopSchemaSwitcherHotkeys;
+    final schemaSummary = formatSchemaSwitcherHotkeys(
+      schemaKeys,
+      isMacOs: isMacOs,
+    );
+    final presets = switcherHotkeyPresets(
+      isMacOs: isMacOs,
+      schemaKeys: schemaKeys,
+    );
+    final items = <String, String>{
+      for (final entry in presets.entries) entry.value: entry.key,
+      if (!presets.containsKey(current))
+        switcherHotkeyLabel(current, isMacOs: isMacOs): current,
+    };
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 4,
+        children: [
+          SettingRow(
+            AppStrings.switcherHotkey,
+            keepInline: true,
+            controlMaxWidth: 268,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 8,
+              children: [
+                Semantics(
+                  label: AppStrings.switcherHotkey,
+                  enabled: !controller.busyOutsideDeployment,
+                  child: SizedBox(
+                    width: 204,
+                    child: FSelect<String>(
+                      size: FTextFieldSizeVariant.md,
+                      enabled: !controller.busyOutsideDeployment,
+                      control: FSelectControl.lifted(
+                        value: current,
+                        onChange: (value) {
+                          if (value != null && value != current) {
+                            controller.saveDesktopSwitcherHotkey(value);
+                          }
+                        },
+                      ),
+                      items: items,
+                    ),
+                  ),
+                ),
+                FTooltip(
+                  tipBuilder: (_, _) => const Text('自定义按键'),
+                  child: FButton.icon(
+                    key: const ValueKey('switcher-hotkey-record-button'),
+                    variant: FButtonVariant.outline,
+                    onPress: controller.busyOutsideDeployment
+                        ? null
+                        : () async {
+                            final selected = await showSwitcherHotkeyDialog(
+                              context,
+                              currentKey: current,
+                              isMacOs: isMacOs,
+                              schemaKeys: schemaKeys,
+                            );
+                            if (selected != null && selected != current) {
+                              await controller.saveDesktopSwitcherHotkey(
+                                selected,
+                              );
+                            }
+                          },
+                    child: const Icon(
+                      AppIcons.keyboard,
+                      size: 16,
+                      semanticLabel: '自定义方案选单快捷键',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (schemaSummary != null)
+            Text(
+              current == 'schema'
+                  ? '当前方案选单快捷键：$schemaSummary'
+                  : current == 'disabled'
+                  ? '已禁用选单快捷键（方案默认：$schemaSummary）'
                   : '已自定义覆盖（方案默认：$schemaSummary）',
               style: context.theme.typography.body.xs.copyWith(
                 color: AppPalette.of(context).muted,

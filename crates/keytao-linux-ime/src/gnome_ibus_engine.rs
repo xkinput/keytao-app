@@ -28,10 +28,10 @@ use crate::{
 use keytao_core::{runtime_log, ImeState};
 use keytao_theme::ThemeResolver;
 use std::sync::{
-    atomic::{AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     Arc,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zbus::{interface, object_server::SignalContext, proxy, zvariant};
 
 // ── IBus constants ────────────────────────────────────────────────────────────
@@ -58,6 +58,13 @@ const IBUS_PANEL_BUS_NAME: &str = "org.freedesktop.IBus.Panel";
 
 /// Draw the X11 overlay even when the desktop has its own panel.
 const FORCE_OVERLAY_ENV: &str = "KEYTAO_IME_FORCE_OVERLAY";
+
+/// Maximum time standalone `--ibus-engine` retries connecting before letting
+/// `wait_for_frontends`'s 3-second startup deadline fire.
+const STANDALONE_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Delay before reconnecting after an established IBus connection drops.
+const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 // ── IBus type builders ────────────────────────────────────────────────────────
 
@@ -181,6 +188,8 @@ pub struct IBusFactory {
     counter: Arc<AtomicU32>,
     theme_resolver: Arc<ThemeResolver>,
     x11_panel_tx: Option<crate::panel::OverlaySender>,
+    force_overlay: bool,
+    panel_available: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -220,6 +229,8 @@ impl IBusFactory {
                     deployment: deployment.clone(),
                     mode: ModeIndicator::new(),
                     x11_panel_tx: self.x11_panel_tx.clone(),
+                    force_overlay: self.force_overlay,
+                    panel_available: self.panel_available.clone(),
                     content_type: ContentTypeState::new(),
                     signal_ctxt,
                 },
@@ -273,9 +284,11 @@ pub struct IBusEngine {
     cursor_x: Arc<AtomicI32>,
     cursor_y: Arc<AtomicI32>,
     mode: ModeIndicator,
-    /// `None` when the desktop runs its own IBus panel: drawing a second
-    /// candidate window next to gnome-shell's would show every candidate twice.
+    /// `None` when the desktop already runs its own IBus panel at startup or no
+    /// X11 display is available.
     x11_panel_tx: Option<crate::panel::OverlaySender>,
+    force_overlay: bool,
+    panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
@@ -292,6 +305,11 @@ impl IBusEngine {
     /// Whether the engine, not the desktop panel, draws the candidate list.
     fn draws_candidates(&self) -> bool {
         self.x11_panel_tx.is_some()
+            && should_draw_overlay(
+                self.force_overlay,
+                self.panel_available.load(Ordering::Relaxed),
+                true,
+            )
     }
 
     async fn clear_ui(&self, ctxt: &SignalContext<'_>) {
@@ -784,13 +802,23 @@ async fn ibus_panel_available(conn: &zbus::Connection) -> bool {
     proxy.name_has_owner(name).await.unwrap_or(false)
 }
 
-// ── Public entry point ────────────────────────────────────────────────────────
+fn ibus_connect_retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(500),
+        2 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
+}
 
-/// Connect to the running IBus daemon (GNOME's ibus-daemon) and register as an
-/// IBus engine.  Blocks until the connection drops or the process exits.
-pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
-    tracing::info!("IBus engine backend starting (GNOME mode)");
+fn should_retry_ibus_connect(reconnect: bool, elapsed: Duration, stop_requested: bool) -> bool {
+    if stop_requested {
+        return false;
+    }
+    reconnect || elapsed < STANDALONE_CONNECT_TIMEOUT
+}
 
+async fn connect_ibus_daemon() -> Result<(zbus::Connection, IBusBusDaemonProxy<'static>), String> {
     let address = ibus_bus_address();
     let builder = match &address {
         Some(address) => {
@@ -806,135 +834,255 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         }
     };
 
-    let conn = match builder.map(|b| b.build()) {
-        Ok(fut) => match fut.await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("IBus engine backend: failed to connect to the IBus bus: {e}");
-                return;
-            }
-        },
-        Err(e) => {
-            tracing::error!("IBus engine backend: builder error: {e}");
-            return;
-        }
-    };
+    let conn = builder
+        .map_err(|e| format!("builder error: {e}"))?
+        .build()
+        .await
+        .map_err(|e| format!("failed to connect to the IBus bus: {e}"))?;
 
-    let daemon = match IBusBusDaemonProxy::new(&conn).await {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            tracing::error!("IBus daemon proxy failed: {error}");
-            return;
-        }
-    };
-    let mut owner_changes = match daemon.inner().receive_owner_changed().await {
-        Ok(changes) => changes,
-        Err(error) => {
-            tracing::error!("IBus daemon owner watch failed: {error}");
-            return;
-        }
-    };
+    let daemon = IBusBusDaemonProxy::new(&conn)
+        .await
+        .map_err(|e| format!("IBus daemon proxy failed: {e}"))?;
+
     // A session bus connection alone does not establish an IBus frontend.
-    if let Err(error) = daemon.list_active_engines().await {
-        tracing::error!("IBus daemon is unavailable: {error}");
-        return;
-    }
-
-    // GNOME renders the lookup table itself.  Only fall back to the X11 overlay
-    // when no panel owns the name, otherwise every candidate shows up twice.
-    let force_overlay = std::env::var_os(FORCE_OVERLAY_ENV).is_some();
-    let has_panel = ibus_panel_available(&conn).await;
-    let has_display = std::env::var_os("DISPLAY").is_some();
-    let x11_panel_tx = if should_draw_overlay(force_overlay, has_panel, has_display) {
-        let (tx, rx) = std::sync::mpsc::channel::<OverlayPanelMessage>();
-        let tx = Arc::new(tx);
-        if spawn_x11_overlay_panel(rx, &tx) {
-            tracing::info!("IBus engine backend: drawing candidates in the X11 overlay");
-            Some(tx)
-        } else {
-            None
-        }
-    } else {
-        tracing::info!("IBus engine backend: candidates rendered by the desktop IBus panel");
-        None
-    };
-
-    let factory = IBusFactory {
-        engine,
-        counter: Arc::new(AtomicU32::new(0)),
-        theme_resolver: Arc::new(ThemeResolver::from_default_locations()),
-        x11_panel_tx,
-    };
-
-    if let Err(e) = conn
-        .object_server()
-        .at("/org/freedesktop/IBus/Factory", factory)
+    daemon
+        .list_active_engines()
         .await
-    {
-        tracing::error!("IBus engine backend: failed to serve the factory: {e}");
-        return;
-    }
-    if let Err(e) = conn
-        .object_server()
-        .at("/org/freedesktop/IBus/Factory", IBusFactoryService)
-        .await
-    {
-        tracing::warn!("IBus engine backend: failed to serve the factory service interface: {e}");
-    }
+        .map_err(|e| format!("IBus daemon is unavailable: {e}"))?;
 
-    tracing::info!(
-        "IBus engine factory ready at /org/freedesktop/IBus/Factory (unique name: {})",
-        conn.unique_name().map(|n| n.as_str()).unwrap_or("?")
-    );
+    Ok((conn, daemon))
+}
 
-    // Register our component with the running IBus daemon so that sessions
-    // without an installed component XML still see the "keytao" engine.
-    let component_ov = ibus_component();
-    match zvariant::Value::try_from(&component_ov) {
-        Ok(component_v) => match daemon.register_component(&component_v).await {
-            Ok(()) => tracing::info!("IBus component registered with daemon"),
-            Err(e) => tracing::warn!(
-                "IBus RegisterComponent failed (the installed component XML takes over): {e}"
-            ),
-        },
-        Err(e) => tracing::warn!("Failed to serialize IBus component: {e}"),
-    }
-
-    // ibus-daemon looks the factory up by the component's bus name.
-    match conn.request_name(IBUS_COMPONENT_BUS_NAME).await {
-        Ok(()) => tracing::info!("IBus component name {IBUS_COMPONENT_BUS_NAME} acquired"),
-        Err(e) => {
-            tracing::error!("IBus engine backend: cannot own {IBUS_COMPONENT_BUS_NAME}: {e}");
-            return;
-        }
-    }
-
-    tracing::info!(
-        "IBus engine backend ready. \
-         To activate: open ibus-setup or GNOME Settings → Keyboard → Input Sources \
-         and add 'KeyTao' (Other → Chinese → KeyTao)."
-    );
-
-    frontend.connected();
-    use zbus::export::futures_util::StreamExt;
-    let mut messages = zbus::MessageStream::from(&conn);
+async fn sleep_or_stop(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
     loop {
-        tokio::select! {
-            _ = owner_changes.next() => {
-                tracing::warn!("IBus daemon owner changed; engine backend stopped");
+        if crate::stop_requested() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+    }
+}
+
+// ── Public entry point ────────────────────────────────────────────────────────
+
+/// Connect to the running IBus daemon (GNOME's ibus-daemon) and register as an
+/// IBus engine.
+///
+/// When `reconnect` is true (session-daemon mode, e.g. GNOME XDG autostart),
+/// keeps retrying until `ibus-daemon` is reachable and reconnects if the daemon
+/// restarts while the session stays alive.
+pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend, reconnect: bool) {
+    tracing::info!("IBus engine backend starting (GNOME mode, reconnect={reconnect})");
+
+    let force_overlay = std::env::var_os(FORCE_OVERLAY_ENV).is_some();
+    let has_display = std::env::var_os("DISPLAY").is_some();
+    let mut x11_panel_tx: Option<crate::panel::OverlaySender> = None;
+
+    loop {
+        let connect_started = Instant::now();
+        let mut attempt: u32 = 0;
+        let (conn, daemon) = loop {
+            match connect_ibus_daemon().await {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    let elapsed = connect_started.elapsed();
+                    if !should_retry_ibus_connect(reconnect, elapsed, crate::stop_requested()) {
+                        tracing::error!("IBus engine backend: {error}");
+                        return;
+                    }
+                    let delay = ibus_connect_retry_delay(attempt);
+                    if attempt == 0 {
+                        tracing::warn!(
+                            "IBus engine backend: {error}; retrying in {}ms",
+                            delay.as_millis()
+                        );
+                    } else {
+                        tracing::debug!(
+                            "IBus engine backend: {error}; retrying in {}ms (attempt {})",
+                            delay.as_millis(),
+                            attempt + 1
+                        );
+                    }
+                    attempt = attempt.saturating_add(1);
+                    if !sleep_or_stop(delay).await {
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut owner_changes = match daemon.inner().receive_owner_changed().await {
+            Ok(changes) => changes,
+            Err(error) => {
+                tracing::error!("IBus daemon owner watch failed: {error}");
+                if !reconnect || !sleep_or_stop(RECONNECT_DELAY).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        // Subscribe to panel name ownership BEFORE probing `name_has_owner` so
+        // gnome-shell acquiring `org.freedesktop.IBus.Panel` during cold login
+        // is never missed.
+        let dbus_proxy = zbus::fdo::DBusProxy::new(&conn).await.ok();
+        let mut panel_owner_changes = match &dbus_proxy {
+            Some(dbus) => dbus
+                .receive_name_owner_changed_with_args(&[(0, IBUS_PANEL_BUS_NAME)])
+                .await
+                .ok(),
+            None => None,
+        };
+        let has_panel = ibus_panel_available(&conn).await;
+        let panel_available = Arc::new(AtomicBool::new(has_panel));
+
+        // GNOME renders the lookup table itself.  Only fall back to the X11
+        // overlay when no panel owns the name, otherwise every candidate shows
+        // up twice.  If a panel appears later during desktop startup, hide the
+        // overlay and hand rendering back to the panel.
+        if should_draw_overlay(force_overlay, has_panel, has_display) && x11_panel_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<OverlayPanelMessage>();
+            let tx = Arc::new(tx);
+            if spawn_x11_overlay_panel(rx, &tx) {
+                tracing::info!("IBus engine backend: drawing candidates in the X11 overlay");
+                x11_panel_tx = Some(tx);
+            }
+        } else if !should_draw_overlay(force_overlay, has_panel, has_display) {
+            if let Some(tx) = &x11_panel_tx {
+                let _ = tx.send(OverlayPanelMessage::Hide);
+            }
+            tracing::info!("IBus engine backend: candidates rendered by the desktop IBus panel");
+        }
+
+        let factory = IBusFactory {
+            engine: engine.clone(),
+            counter: Arc::new(AtomicU32::new(0)),
+            theme_resolver: Arc::new(ThemeResolver::from_default_locations()),
+            x11_panel_tx: x11_panel_tx.clone(),
+            force_overlay,
+            panel_available: panel_available.clone(),
+        };
+
+        if let Err(e) = conn
+            .object_server()
+            .at("/org/freedesktop/IBus/Factory", factory)
+            .await
+        {
+            tracing::error!("IBus engine backend: failed to serve the factory: {e}");
+            if !reconnect || !sleep_or_stop(RECONNECT_DELAY).await {
                 return;
             }
-            message = messages.next() => match message {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    tracing::error!("IBus engine connection lost: {error}");
+            continue;
+        }
+        if let Err(e) = conn
+            .object_server()
+            .at("/org/freedesktop/IBus/Factory", IBusFactoryService)
+            .await
+        {
+            tracing::warn!(
+                "IBus engine backend: failed to serve the factory service interface: {e}"
+            );
+        }
+
+        tracing::info!(
+            "IBus engine factory ready at /org/freedesktop/IBus/Factory (unique name: {})",
+            conn.unique_name().map(|n| n.as_str()).unwrap_or("?")
+        );
+
+        // Register our component with the running IBus daemon so that sessions
+        // without an installed component XML still see the "keytao" engine.
+        let component_ov = ibus_component();
+        match zvariant::Value::try_from(&component_ov) {
+            Ok(component_v) => match daemon.register_component(&component_v).await {
+                Ok(()) => tracing::info!("IBus component registered with daemon"),
+                Err(e) => tracing::warn!(
+                    "IBus RegisterComponent failed (the installed component XML takes over): {e}"
+                ),
+            },
+            Err(e) => tracing::warn!("Failed to serialize IBus component: {e}"),
+        }
+
+        // ibus-daemon looks the factory up by the component's bus name.
+        match conn.request_name(IBUS_COMPONENT_BUS_NAME).await {
+            Ok(()) => tracing::info!("IBus component name {IBUS_COMPONENT_BUS_NAME} acquired"),
+            Err(e) => {
+                tracing::error!("IBus engine backend: cannot own {IBUS_COMPONENT_BUS_NAME}: {e}");
+                if !reconnect || !sleep_or_stop(RECONNECT_DELAY).await {
                     return;
                 }
-                None => {
-                    tracing::warn!("IBus engine connection closed");
-                    return;
+                continue;
+            }
+        }
+
+        tracing::info!(
+            "IBus engine backend ready. \
+             To activate: open ibus-setup or GNOME Settings → Keyboard → Input Sources \
+             and add 'KeyTao' (Other → Chinese → KeyTao)."
+        );
+
+        frontend.connected();
+        use zbus::export::futures_util::StreamExt;
+        let mut messages = zbus::MessageStream::from(&conn);
+        loop {
+            tokio::select! {
+                _ = owner_changes.next() => {
+                    tracing::warn!("IBus daemon owner changed; engine connection dropped");
+                    break;
+                }
+                signal = async {
+                    match panel_owner_changes.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match signal {
+                        Some(signal) => {
+                            if let Ok(args) = signal.args() {
+                                let now_available = args.new_owner().is_some();
+                                let previously = panel_available.swap(now_available, Ordering::Relaxed);
+                                if previously != now_available {
+                                    tracing::info!(
+                                        "IBus desktop panel availability changed: available={now_available}"
+                                    );
+                                    if now_available && !force_overlay {
+                                        if let Some(tx) = &x11_panel_tx {
+                                            let _ = tx.send(OverlayPanelMessage::Hide);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            panel_owner_changes = None;
+                        }
+                    }
+                }
+                message = messages.next() => match message {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        tracing::error!("IBus engine connection lost: {error}");
+                        break;
+                    }
+                    None => {
+                        tracing::warn!("IBus engine connection closed");
+                        break;
+                    }
                 }
             }
+        }
+
+        if let Some(tx) = &x11_panel_tx {
+            let _ = tx.send(OverlayPanelMessage::Hide);
+        }
+        if !reconnect || crate::stop_requested() {
+            return;
+        }
+        tracing::info!("IBus engine backend: waiting for ibus-daemon to reconnect");
+        if !sleep_or_stop(RECONNECT_DELAY).await {
+            return;
         }
     }
 }
@@ -942,9 +1090,11 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ibus_mode_property_variant, ibus_prop_list_variant, read_ibus_address_file,
-        should_draw_overlay,
+        ibus_connect_retry_delay, ibus_mode_property_variant, ibus_prop_list_variant,
+        read_ibus_address_file, should_draw_overlay, should_retry_ibus_connect,
+        STANDALONE_CONNECT_TIMEOUT,
     };
+    use std::time::Duration;
     use zbus::zvariant::{self, Type};
 
     #[test]
@@ -1018,5 +1168,31 @@ mod tests {
 
         assert_eq!(read_ibus_address_file(&dir.join("missing")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_retry_policy_respects_mode_deadline_and_stop() {
+        assert_eq!(ibus_connect_retry_delay(0), Duration::from_millis(250));
+        assert_eq!(ibus_connect_retry_delay(1), Duration::from_millis(500));
+        assert_eq!(ibus_connect_retry_delay(2), Duration::from_secs(1));
+        assert_eq!(ibus_connect_retry_delay(3), Duration::from_secs(2));
+        assert_eq!(ibus_connect_retry_delay(99), Duration::from_secs(2));
+
+        // Session daemon keeps retrying past the standalone deadline until stopped.
+        assert!(should_retry_ibus_connect(true, Duration::from_secs(60), false));
+        assert!(!should_retry_ibus_connect(true, Duration::ZERO, true));
+
+        // Standalone `--ibus-engine` retries briefly for cold-start races, then exits.
+        assert!(should_retry_ibus_connect(
+            false,
+            STANDALONE_CONNECT_TIMEOUT - Duration::from_millis(1),
+            false
+        ));
+        assert!(!should_retry_ibus_connect(
+            false,
+            STANDALONE_CONNECT_TIMEOUT,
+            false
+        ));
+        assert!(!should_retry_ibus_connect(false, Duration::ZERO, true));
     }
 }

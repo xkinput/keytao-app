@@ -7,14 +7,20 @@
     "sel_end": 1,
     "candidates": [],
     "prediction": false,
+    "cloud_focused": false,
     "highlighted_candidate_index": 0,
     "page_size": 0,
     "page": 0,
     "is_last_page": false,
     "committed": null,
+    "delete_before": 0,
     "select_keys": null,
     "ascii_mode": false,
     "chord_composer": false,
+    "schema_shortcuts": [
+      { "key": 65473, "modifiers": 0, "condition": "Switcher" },
+      { "key": 96, "modifiers": 4, "condition": "Switcher" }
+    ],
     "schema_id": "keytao_smoke",
     "schema_name": "KeyTao Smoke"
   },
@@ -39,14 +45,20 @@
       { "text": "丑", "comment": null }
     ],
     "prediction": false,
+    "cloud_focused": false,
     "highlighted_candidate_index": 0,
     "page_size": 12,
     "page": 0,
     "is_last_page": false,
     "committed": null,
+    "delete_before": 0,
     "select_keys": null,
     "ascii_mode": false,
     "chord_composer": false,
+    "schema_shortcuts": [
+      { "key": 65473, "modifiers": 0, "condition": "Switcher" },
+      { "key": 96, "modifiers": 4, "condition": "Switcher" }
+    ],
     "schema_id": "keytao_smoke",
     "schema_name": "KeyTao Smoke"
   },
@@ -58,14 +70,20 @@
     "sel_end": 0,
     "candidates": [],
     "prediction": false,
+    "cloud_focused": false,
     "highlighted_candidate_index": 0,
     "page_size": 0,
     "page": 0,
     "is_last_page": false,
     "committed": "甲",
+    "delete_before": 0,
     "select_keys": null,
     "ascii_mode": false,
     "chord_composer": false,
+    "schema_shortcuts": [
+      { "key": 65473, "modifiers": 0, "condition": "Switcher" },
+      { "key": 96, "modifiers": 4, "condition": "Switcher" }
+    ],
     "schema_id": "keytao_smoke",
     "schema_name": "KeyTao Smoke"
   }

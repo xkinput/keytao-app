@@ -166,6 +166,18 @@ pub struct TsfState {
     pub ascii_mode: bool,
     /// UI language: English can use a candidate schema while raw ASCII is off.
     pub english_mode: bool,
+    /// True once `english_mode` has been synchronized from the engine or an
+    /// explicit mode change rather than the cold-start default.
+    pub(crate) mode_synced: bool,
+    /// Guard against re-entrant `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`
+    /// callbacks caused by KeyTao's own compartment writes.
+    writing_conversion_mode: bool,
+    /// Host-requested ASCII override scoped to the focused `ITfContext` identity
+    /// (`Some(None)` if requested before a context is attached).
+    host_ascii_override: Option<Option<usize>>,
+    /// True when a host-requested ASCII override could not yet be pushed to the
+    /// engine (warming up or pipe busy) and must be applied once ready.
+    host_ascii_override_pending: bool,
     // Retained across failed reloads and for callers that seed a stamp before warmup.
     pub reload_stamp_path: Option<PathBuf>,
     pub reload_stamp_signature: Option<String>,
@@ -339,6 +351,10 @@ impl TsfState {
             candidate_ui: Some(CandidateUiManager::new()),
             ascii_mode: false,
             english_mode: false,
+            mode_synced: false,
+            writing_conversion_mode: false,
+            host_ascii_override: None,
+            host_ascii_override_pending: false,
             reload_stamp_path: None,
             reload_stamp_signature: None,
             reload_in_progress: false,
@@ -425,11 +441,15 @@ impl TsfState {
         // policy of the focused context has to be pushed again.
         self.input_policy_applied = None;
         if let Some(session) = self.session() {
-            self.ime_state = Some(session.state());
-            if let Some(ime_state) = &self.ime_state {
-                self.ascii_mode = ime_state.ascii_mode;
-                self.english_mode = ime_state.is_english_mode();
+            let ime_state = session.state();
+            if !ime_state.schema_id.is_empty() {
+                self.mode_synced = true;
+                if self.host_ascii_override.is_none() {
+                    self.ascii_mode = ime_state.ascii_mode;
+                    self.english_mode = ime_state.is_english_mode();
+                }
             }
+            self.ime_state = Some(ime_state);
         }
         self.engine_building = false;
         self.engine_error = None;
@@ -452,6 +472,37 @@ impl TsfState {
             .is_none_or(|checked_at| checked_at.elapsed() >= RELOAD_STAMP_POLL_INTERVAL)
         {
             self.deployment_loaded();
+        }
+    }
+
+    pub(crate) fn clear_host_ascii_override_fields(&mut self) {
+        self.host_ascii_override = None;
+        self.host_ascii_override_pending = false;
+    }
+
+    fn current_input_context_identity(&self) -> Option<usize> {
+        self.input_context_source
+            .as_ref()
+            .map(|context| context.as_raw() as usize)
+    }
+
+    fn reconcile_host_ascii_override(&mut self) {
+        let current = self.current_input_context_identity();
+        match self.host_ascii_override {
+            None => {}
+            Some(None) => {
+                // Host requested ASCII before a context was attached (e.g.
+                // uTools Alt+Space before focusing its input). Bind it once the
+                // context arrives instead of wiping it on the follow-up focus.
+                if let Some(id) = current {
+                    self.host_ascii_override = Some(Some(id));
+                }
+            }
+            Some(Some(bound)) => {
+                if current != Some(bound) {
+                    self.clear_host_ascii_override_fields();
+                }
+            }
         }
     }
 
@@ -847,7 +898,33 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
     true
 }
 
+pub(crate) fn clear_host_ascii_override(shared_state: &SharedState) {
+    shared_state.borrow_mut().clear_host_ascii_override_fields();
+}
+
+fn with_conversion_mode_write_guard<F: FnOnce()>(shared_state: &SharedState, f: F) {
+    let previous = {
+        let mut st = shared_state.borrow_mut();
+        std::mem::replace(&mut st.writing_conversion_mode, true)
+    };
+    struct WriteGuard {
+        state: SharedState,
+        previous: bool,
+    }
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            self.state.borrow_mut().writing_conversion_mode = self.previous;
+        }
+    }
+    let _guard = WriteGuard {
+        state: Rc::clone(shared_state),
+        previous,
+    };
+    f();
+}
+
 pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
+    let was_ready = shared_state.borrow().engine_ready();
     shared_state.borrow_mut().poll_engine_builds();
     // A background build installs a session long after the focus change that
     // decided the policy, and `install_engine` clears the applied marker so this
@@ -856,10 +933,24 @@ pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
     // permissions it must not have.
     sync_input_policy(shared_state);
     refresh_pending_focus_state(shared_state);
+    if !was_ready {
+        let sync_mode = {
+            let st = shared_state.borrow();
+            (st.engine_ready() && st.mode_synced && !st.focus_state_refresh_pending)
+                .then_some(st.english_mode)
+        };
+        if let Some(english_mode) = sync_mode {
+            update_language_bar_mode(shared_state, english_mode);
+        }
+    }
 }
 
 pub(crate) fn refresh_engine_for_focus(shared_state: &SharedState) {
-    shared_state.borrow_mut().focus_state_refresh_pending = true;
+    {
+        let mut st = shared_state.borrow_mut();
+        st.reconcile_host_ascii_override();
+        st.focus_state_refresh_pending = true;
+    }
     poll_engine_builds(shared_state);
     shared_state.borrow_mut().invalidate_reload_stamp_cache();
     if shared_state.borrow().engine_ready() {
@@ -870,17 +961,32 @@ pub(crate) fn refresh_engine_for_focus(shared_state: &SharedState) {
 }
 
 fn refresh_pending_focus_state(shared_state: &SharedState) {
-    if !shared_state.borrow().focus_state_refresh_pending {
+    let (pending, has_host_ascii, host_ascii_pending, has_ime_state) = {
+        let st = shared_state.borrow();
+        (
+            st.focus_state_refresh_pending,
+            st.host_ascii_override.is_some(),
+            st.host_ascii_override_pending,
+            st.ime_state.is_some(),
+        )
+    };
+    if !pending {
+        return;
+    }
+    if has_host_ascii && !host_ascii_pending && has_ime_state {
+        shared_state.borrow_mut().focus_state_refresh_pending = false;
         return;
     }
     let session = shared_state.borrow().session();
     let Some(session) = session else {
         return;
     };
-    let Some(cleared_state) = session.set_context_ascii_mode(None) else {
+    let Some(cleared_state) =
+        session.set_context_ascii_mode(has_host_ascii.then_some(true))
+    else {
         return;
     };
-    // `set_context_ascii_mode(None)` already returns the current server state;
+    // `set_context_ascii_mode` already returns the current server state;
     // only issue a fallback `state()` RPC if the schema id was omitted.
     let ime_state = if cleared_state.schema_id.is_empty() {
         session.state()
@@ -895,7 +1001,11 @@ fn refresh_pending_focus_state(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = english_mode;
+        st.mode_synced = true;
         st.ime_state = Some(ime_state);
+        if has_host_ascii {
+            st.host_ascii_override_pending = false;
+        }
         st.focus_state_refresh_pending = false;
     }
     update_language_bar_mode(shared_state, english_mode);
@@ -951,6 +1061,14 @@ pub(crate) fn sync_input_policy(shared_state: &SharedState) {
     if !policy.composing {
         st.ime_state = None;
     } else if let Some(ime_state) = ime_state {
+        if st.host_ascii_override_pending {
+            // `refresh_pending_focus_state` runs immediately after and will
+            // push the pending host ASCII override onto the session.
+            return;
+        }
+        if !ime_state.schema_id.is_empty() {
+            st.mode_synced = true;
+        }
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = ime_state.is_english_mode();
         st.ime_state = Some(ime_state);
@@ -1303,12 +1421,17 @@ pub(crate) fn initialize_compartment_log(shared_state: &SharedState, thread_mgr:
     st.observed_conversion_mode = mode.map(|mode| mode as u32);
 }
 
-/// `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` changed. The language bar
-/// writes the same value back, so only an actual difference reaches Rime.
+/// `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION` changed.
+///
+/// External hosts (e.g. uTools auto-English, browser URL bars, `im-select 0`)
+/// can request temporary ASCII mode for the current context. Windows 11 TSF,
+/// Chromium search/address bars and focus transitions also write
+/// `TF_CONVERSIONMODE_NATIVE` on their own; never let those unsolicited native
+/// writes override KeyTao's English mode into Chinese.
 pub(crate) fn apply_conversion_mode_change(shared_state: &SharedState) {
-    let (thread_mgr, current) = {
+    let (thread_mgr, self_write) = {
         let st = shared_state.borrow();
-        (st.thread_mgr.clone(), st.english_mode)
+        (st.thread_mgr.clone(), st.writing_conversion_mode)
     };
     let ascii_mode = crate::input_context::conversion_mode_is_ascii(thread_mgr.as_ref());
     if let Some(mode) = read_thread_compartment(
@@ -1330,17 +1453,95 @@ pub(crate) fn apply_conversion_mode_change(shared_state: &SharedState) {
             );
         }
     }
+    if self_write {
+        return;
+    }
     let Some(ascii_mode) = ascii_mode else {
         return;
     };
-    if ascii_mode == current {
+    apply_external_conversion_mode(shared_state, ascii_mode);
+}
+
+fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) {
+    if ascii_mode {
+        let (was_english, context_id, session) = {
+            let st = shared_state.borrow();
+            (
+                st.english_mode,
+                st.current_input_context_identity(),
+                st.session(),
+            )
+        };
+        if !was_english {
+            reset_input_for_focus_change(shared_state);
+        }
+        {
+            let mut st = shared_state.borrow_mut();
+            st.host_ascii_override = Some(context_id);
+            st.ascii_mode = true;
+            st.english_mode = true;
+            st.mode_synced = true;
+        }
+        let ime_state = session.and_then(|session| session.set_context_ascii_mode(Some(true)));
+        let english_mode = if let Some(ime_state) = ime_state {
+            let english_mode = ime_state.is_english_mode();
+            let mut st = shared_state.borrow_mut();
+            st.ascii_mode = ime_state.ascii_mode;
+            st.english_mode = english_mode;
+            st.ime_state = Some(ime_state);
+            st.host_ascii_override_pending = false;
+            st.focus_state_refresh_pending = false;
+            english_mode
+        } else {
+            let mut st = shared_state.borrow_mut();
+            st.host_ascii_override_pending = true;
+            st.focus_state_refresh_pending = true;
+            true
+        };
+        update_language_bar_mode(shared_state, english_mode);
         return;
     }
+
+    let (had_host_ascii, mode_synced, current_english, language_bar, session) = {
+        let mut st = shared_state.borrow_mut();
+        let had_host_ascii = st.host_ascii_override.is_some();
+        if had_host_ascii {
+            st.clear_host_ascii_override_fields();
+        }
+        (
+            had_host_ascii,
+            st.mode_synced,
+            st.english_mode,
+            st.language_bar.clone(),
+            st.session(),
+        )
+    };
+    if !had_host_ascii {
+        // Ignore unsolicited `TF_CONVERSIONMODE_NATIVE` writes from Windows /
+        // host apps; if KeyTao is already synced in English mode, restore the
+        // compartment so the OS indicator agrees with KeyTao.
+        if mode_synced && current_english {
+            if let Some(language_bar) = language_bar {
+                with_conversion_mode_write_guard(shared_state, || {
+                    language_bar.sync_input_mode_compartment(true);
+                });
+            }
+        }
+        return;
+    }
+
     reset_input_for_focus_change(shared_state);
-    let session = shared_state.borrow().session();
-    let Some(ime_state) =
-        session.and_then(|session| session.set_context_ascii_mode(Some(ascii_mode)))
-    else {
+    let restored = session.and_then(|session| {
+        let state = session.set_context_ascii_mode(None)?;
+        let state = if state.schema_id.is_empty() {
+            session.state()
+        } else {
+            state
+        };
+        (!state.schema_id.is_empty()).then_some(state)
+    });
+    let Some(ime_state) = restored else {
+        shared_state.borrow_mut().focus_state_refresh_pending = true;
         return;
     };
     let english_mode = ime_state.is_english_mode();
@@ -1348,10 +1549,18 @@ pub(crate) fn apply_conversion_mode_change(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = english_mode;
+        st.mode_synced = true;
         st.ime_state = Some(ime_state);
         st.focus_state_refresh_pending = false;
     }
     update_language_bar_mode(shared_state, english_mode);
+    if english_mode {
+        if let Some(language_bar) = shared_state.borrow().language_bar.clone() {
+            with_conversion_mode_write_guard(shared_state, || {
+                language_bar.sync_input_mode_compartment(true);
+            });
+        }
+    }
 }
 
 /// True when neither the context nor the system state allows composing.
@@ -1571,11 +1780,23 @@ pub(crate) fn refresh_language_bar(shared_state: &SharedState) {
             item
         }
     };
-    let (english_mode, keyboard_open) = {
+    let (english_mode, keyboard_open, mode_synced) = {
         let st = shared_state.borrow();
-        (st.english_mode, st.keyboard_open)
+        (st.english_mode, st.keyboard_open, st.mode_synced)
     };
-    language_bar.refresh_mode(english_mode, keyboard_open, show_tray_mode_indicator);
+    // Avoid overwriting an existing host conversion compartment with the
+    // cold-start Chinese default before the engine has synchronized the actual
+    // global mode; still initialize an empty compartment on fresh activation.
+    let sync_compartment = mode_synced
+        || crate::input_context::conversion_mode_is_ascii(Some(&thread_mgr)).is_none();
+    with_conversion_mode_write_guard(shared_state, || {
+        language_bar.refresh_mode(
+            english_mode,
+            keyboard_open,
+            show_tray_mode_indicator,
+            sync_compartment,
+        );
+    });
 }
 
 pub(crate) fn update_language_bar_mode(shared_state: &SharedState, english_mode: bool) {
@@ -1584,11 +1805,13 @@ pub(crate) fn update_language_bar_mode(shared_state: &SharedState, english_mode:
         (st.language_bar.clone(), st.keyboard_open)
     };
     if let Some(language_bar) = language_bar {
-        language_bar.update_mode(
-            english_mode,
-            keyboard_open,
-            with_current_theme(|theme| theme.ui.show_tray_mode_indicator),
-        );
+        with_conversion_mode_write_guard(shared_state, || {
+            language_bar.update_mode(
+                english_mode,
+                keyboard_open,
+                with_current_theme(|theme| theme.ui.show_tray_mode_indicator),
+            );
+        });
     }
 }
 
@@ -1614,8 +1837,10 @@ pub(crate) fn set_english_mode_from_language_bar(shared_state: &SharedState, eng
         .map_or(english_mode, ImeState::is_english_mode);
     {
         let mut state = shared_state.borrow_mut();
+        state.clear_host_ascii_override_fields();
         state.ascii_mode = ime_state.as_ref().is_some_and(|state| state.ascii_mode);
         state.english_mode = english_mode;
+        state.mode_synced = true;
         state.ime_state = ime_state;
     }
     if session.is_none() {
@@ -2619,5 +2844,198 @@ mod tests {
             st.mode_hint_win = mode_hint_win;
         }
         assert!(!called.get());
+    }
+
+    struct ConversionModeEngine {
+        global_ascii: std::sync::atomic::AtomicBool,
+        context_ascii: std::sync::Mutex<Option<bool>>,
+        calls: std::sync::Mutex<Vec<Option<bool>>>,
+    }
+
+    impl ConversionModeEngine {
+        fn new(global_ascii: bool) -> Self {
+            Self {
+                global_ascii: std::sync::atomic::AtomicBool::new(global_ascii),
+                context_ascii: std::sync::Mutex::new(None),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn current_state(&self) -> keytao_core::ImeState {
+            let mut state = keytao_core::ImeState::empty();
+            state.schema_id = "xmjd6".into();
+            let context_override = *self.context_ascii.lock().unwrap();
+            state.ascii_mode = context_override
+                .unwrap_or_else(|| self.global_ascii.load(Ordering::SeqCst));
+            state
+        }
+    }
+
+    impl super::ImeEngineBackend for ConversionModeEngine {
+        fn build(&self) -> Result<super::EngineHandle, String> {
+            unreachable!()
+        }
+        fn reload_needed(&self) -> bool {
+            false
+        }
+        fn drop_session(&self) {}
+        fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn select_candidate_on_page(&self, _: usize) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn change_page(&self, _: bool) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn reset(&self) -> Option<keytao_core::ImeState> {
+            Some(self.current_state())
+        }
+        fn state(&self) -> keytao_core::ImeState {
+            self.current_state()
+        }
+        fn set_input_policy(
+            &self,
+            _: keytao_core::InputContextPolicy,
+        ) -> Option<keytao_core::ImeState> {
+            Some(self.current_state())
+        }
+        fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<keytao_core::ImeState> {
+            self.calls.lock().unwrap().push(enabled);
+            *self.context_ascii.lock().unwrap() = enabled;
+            Some(self.current_state())
+        }
+        fn set_english_mode(&self, enabled: bool) -> Result<keytao_core::ImeState, String> {
+            self.global_ascii.store(enabled, Ordering::SeqCst);
+            *self.context_ascii.lock().unwrap() = None;
+            Ok(self.current_state())
+        }
+    }
+
+    fn state_with_conversion_engine(
+        global_ascii: bool,
+    ) -> (super::SharedState, Arc<ConversionModeEngine>) {
+        let state = super::new_shared_state();
+        let engine = Arc::new(ConversionModeEngine::new(global_ascii));
+        {
+            let mut st = state.borrow_mut();
+            st.runtime = Some(engine.clone());
+            st.session = Some(super::EngineHandle {
+                schema_id: "xmjd6".into(),
+            });
+            st.input_context = super::ContextInputState::unrestricted();
+            st.input_policy_applied = Some(super::InputContextPolicy::default());
+            st.ascii_mode = global_ascii;
+            st.english_mode = global_ascii;
+            st.mode_synced = true;
+            st.ime_state = Some(engine.current_state());
+        }
+        (state, engine)
+    }
+
+    #[test]
+    fn unsolicited_native_conversion_mode_does_not_override_english_mode() {
+        let (state, engine) = state_with_conversion_engine(true);
+
+        super::apply_external_conversion_mode(&state, false);
+
+        let st = state.borrow();
+        assert!(st.ascii_mode);
+        assert!(st.english_mode);
+        assert!(engine.calls.lock().unwrap().is_empty());
+        assert_eq!(*engine.context_ascii.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn host_ascii_override_survives_duplicate_focus_and_clears_on_native_or_kill_focus() {
+        let (state, engine) = state_with_conversion_engine(false);
+
+        // Host (e.g. uTools Alt+Space or Chrome IS_URL) requests ASCII mode.
+        super::apply_external_conversion_mode(&state, true);
+        assert!(state.borrow().english_mode);
+        assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true)]);
+
+        // Duplicate focus callbacks on the same context must not wipe the override.
+        {
+            let mut st = state.borrow_mut();
+            st.reconcile_host_ascii_override();
+            st.focus_state_refresh_pending = true;
+        }
+        super::poll_engine_builds(&state);
+        assert!(state.borrow().english_mode);
+        assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true)]);
+
+        // Explicit native write (e.g. `im-select 1`) clears the host override via `None`
+        // (restoring global Chinese) instead of forcing `Some(false)`.
+        super::apply_external_conversion_mode(&state, false);
+        assert!(!state.borrow().english_mode);
+        assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true), None]);
+
+        // Re-apply host ASCII, then lose thread focus; next focus refresh restores global mode.
+        super::apply_external_conversion_mode(&state, true);
+        assert!(state.borrow().english_mode);
+        super::clear_host_ascii_override(&state);
+        state.borrow_mut().focus_state_refresh_pending = true;
+        super::poll_engine_builds(&state);
+        assert!(!state.borrow().english_mode);
+        assert_eq!(
+            *engine.calls.lock().unwrap(),
+            vec![Some(true), None, Some(true), None]
+        );
+    }
+
+    #[test]
+    fn host_ascii_override_before_warmup_applies_when_engine_installs() {
+        let state = super::new_shared_state();
+        state.borrow_mut().input_context = super::ContextInputState::unrestricted();
+
+        // Host writes ASCII while the engine is still warming up.
+        super::apply_external_conversion_mode(&state, true);
+        {
+            let st = state.borrow();
+            assert!(st.english_mode);
+            assert!(st.host_ascii_override.is_some());
+            assert!(st.host_ascii_override_pending);
+        }
+
+        // Background engine finishes building with global Chinese mode.
+        let engine = Arc::new(ConversionModeEngine::new(false));
+        let bundle = super::EngineBundle {
+            runtime: engine.clone(),
+            session: super::EngineHandle {
+                schema_id: "xmjd6".into(),
+            },
+            private: false,
+            reload_stamp_path: None,
+            reload_stamp_signature: None,
+        };
+        state.borrow().engine_build_mailbox.store(false, Ok(bundle));
+        super::poll_engine_builds(&state);
+
+        let st = state.borrow();
+        assert!(st.english_mode);
+        assert!(st.ascii_mode);
+        assert!(!st.host_ascii_override_pending);
+        assert!(!st.focus_state_refresh_pending);
+        assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true)]);
+    }
+
+    #[test]
+    fn host_ascii_then_native_keeps_english_when_global_mode_is_english() {
+        let (state, engine) = state_with_conversion_engine(true);
+
+        super::apply_external_conversion_mode(&state, true);
+        super::apply_external_conversion_mode(&state, false);
+
+        let st = state.borrow();
+        assert!(st.english_mode);
+        assert!(st.ascii_mode);
+        assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true), None]);
     }
 }
