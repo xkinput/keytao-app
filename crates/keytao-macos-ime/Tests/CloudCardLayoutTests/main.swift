@@ -147,4 +147,22 @@ precondition(!InlineCorrection.didReplacementAppend(
     insertedUtf16Length: 5,
     selectionAfter: NSRange(location: 8, length: 0)
 ))
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: true, hasVisibleImePopup: true, hasExternalMarkedText: true, isRepeat: false
+) == .forwardToIme)
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: false, hasVisibleImePopup: true, hasExternalMarkedText: true, isRepeat: false
+) == .dismissImePopup)
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: false, hasVisibleImePopup: true, hasExternalMarkedText: true, isRepeat: true
+) == .ignore)
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: false, hasVisibleImePopup: false, hasExternalMarkedText: true, isRepeat: false
+) == .forwardToIme)
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: false, hasVisibleImePopup: false, hasExternalMarkedText: false, isRepeat: false
+) == .dismissPanel)
+precondition(InlineCorrection.aiPanelEscapeAction(
+    hasComposition: false, hasVisibleImePopup: false, hasExternalMarkedText: false, isRepeat: true
+) == .ignore)
 print("Inline correction range tests passed")

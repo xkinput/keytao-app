@@ -1364,6 +1364,27 @@ final class KeyTaoInputController: IMKInputController {
         return (text, .beforeCursor(sourceRange, characterCount: text.count))
     }
 
+    private static func activeImePopupController() -> KeyTaoInputController? {
+        if let focused = focusedController,
+           focused.hasComposition || focused.normalCandidateModel?.isPrediction == true || focused.candidatePanel?.isVisible == true {
+            return focused
+        }
+        return controllers.allObjects.first {
+            $0.hasComposition || $0.normalCandidateModel?.isPrediction == true || $0.candidatePanel?.isVisible == true
+        }
+    }
+
+    private func dismissVisiblePredictionPopup() {
+        if hasMarkedText && !hasComposition {
+            clearMarkedText(client: activeClient)
+        }
+        keytao_clear_prediction_context()
+        if normalCandidateModel?.isPrediction == true || candidatePanel?.isVisible == true {
+            normalCandidateModel = nil
+            hideCandidates()
+        }
+    }
+
     private func toggleAiAssistant(client: IMKTextInput) {
         guard !IsSecureEventInputEnabled(), Self.aiAssistantPanel?.isApplying != true else { return }
         if let panel = Self.aiAssistantPanel, panel.isVisible {
@@ -1380,6 +1401,25 @@ final class KeyTaoInputController: IMKInputController {
         let selection = client.selectedRange()
         let (text, source) = Self.aiSource(client: client, selection: selection)
         let panel = Self.aiAssistantPanel ?? AiAssistantPanel()
+        panel.escapeImeState = {
+            guard let active = Self.activeImePopupController() else {
+                return (hasComposition: false, hasVisiblePopup: false)
+            }
+            return (
+                hasComposition: active.hasComposition,
+                hasVisiblePopup: active.normalCandidateModel?.isPrediction == true || active.candidatePanel?.isVisible == true
+            )
+        }
+        panel.dismissImePopup = {
+            if let active = Self.activeImePopupController(), !active.hasComposition {
+                active.dismissVisiblePredictionPopup()
+            }
+        }
+        panel.onDismiss = {
+            if let active = Self.activeImePopupController(), !active.hasComposition {
+                active.dismissVisiblePredictionPopup()
+            }
+        }
         Self.aiAssistantPanel = panel
         Self.aiAssistantController = self
         panel.show(text: text, canReplace: source != nil, canInsert: true,

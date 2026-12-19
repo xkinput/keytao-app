@@ -41,6 +41,9 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     private var canInsert = false
     private var restoringFocus = false
     private var applyToHost: ((String, Bool, Bool, @escaping (String?) -> Void) -> Void)?
+    var escapeImeState: (() -> (hasComposition: Bool, hasVisiblePopup: Bool))?
+    var dismissImePopup: (() -> Void)?
+    var onDismiss: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -171,9 +174,30 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
 
     func handleShortcut(_ event: NSEvent) -> Bool {
         guard isVisible, event.type == .keyDown else { return false }
-        if Self.isToggle(event) || event.keyCode == kVK_Escape {
+        if Self.isToggle(event) {
             if !event.isARepeat { dismiss() }
             return true
+        }
+        if event.keyCode == kVK_Escape {
+            let imeState = escapeImeState?() ?? (hasComposition: false, hasVisiblePopup: false)
+            let hasExternalMarked = firstResponder === source && source.hasMarkedText()
+            switch InlineCorrection.aiPanelEscapeAction(
+                hasComposition: imeState.hasComposition,
+                hasVisibleImePopup: imeState.hasVisiblePopup,
+                hasExternalMarkedText: hasExternalMarked,
+                isRepeat: event.isARepeat
+            ) {
+            case .forwardToIme:
+                return false
+            case .dismissImePopup:
+                dismissImePopup?()
+                return true
+            case .dismissPanel:
+                dismiss()
+                return true
+            case .ignore:
+                return true
+            }
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter else { return false }
@@ -219,6 +243,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         result = nil
         applyToHost = nil
         orderOut(nil)
+        onDismiss?()
     }
 
     func textDidChange(_ notification: Notification) {

@@ -48,6 +48,35 @@ enum InlineCorrection {
         max(0.025, min(0.100, 0.015 + Double(max(deleteCount, 0)) * 0.005))
     }
 
+    /// Decides how Escape should behave while the AI polish/translate panel is open:
+    /// active composition / marked text goes to the IME, a visible prediction or
+    /// candidate popup is dismissed first, and only a subsequent non-repeat Escape
+    /// closes the AI panel itself.
+    enum AiPanelEscapeAction: Equatable {
+        case forwardToIme
+        case dismissImePopup
+        case dismissPanel
+        case ignore
+    }
+
+    static func aiPanelEscapeAction(
+        hasComposition: Bool,
+        hasVisibleImePopup: Bool,
+        hasExternalMarkedText: Bool,
+        isRepeat: Bool
+    ) -> AiPanelEscapeAction {
+        if hasComposition {
+            return .forwardToIme
+        }
+        if hasVisibleImePopup {
+            return isRepeat ? .ignore : .dismissImePopup
+        }
+        if hasExternalMarkedText {
+            return .forwardToIme
+        }
+        return isRepeat ? .ignore : .dismissPanel
+    }
+
     /// Detects the exact runtime signature of a host that ignored `replacementRange`
     /// and appended `insertedUtf16Length` code units after `replaceRange`.
     static func didReplacementAppend(
