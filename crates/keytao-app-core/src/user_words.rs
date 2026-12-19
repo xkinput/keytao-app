@@ -828,6 +828,31 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
     })
 }
 
+const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+
+#[cfg(any(target_os = "android", test))]
+fn ignore_android_fchmod_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+    )
+}
+
+fn copy_existing_permissions(source: &Path, target: &fs::File) -> std::io::Result<()> {
+    let Ok(metadata) = fs::symlink_metadata(source) else {
+        return Ok(());
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    match target.set_permissions(metadata.permissions()) {
+        Ok(()) => Ok(()),
+        #[cfg(target_os = "android")]
+        Err(error) if ignore_android_fchmod_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn user_path(
     core: &Core,
     package: &PackageData,
@@ -846,20 +871,24 @@ fn user_path(
         }
     }
     if create && !path.try_exists()? {
-        fs::create_dir_all(path.parent().unwrap())?;
-        let bytes = package.user_template()?;
-        Dictionary::parse(&bytes)?;
-        if user_name == "keytao.user" {
-            // A recreated dictionary cannot authorize deletions from an older instance.
-            crate::account::invalidate_dictionary_bases(core, root)?;
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(CoreError::Io(error.error)),
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+        if !path.try_exists()? {
+            let bytes = package.user_template()?;
+            Dictionary::parse(&bytes)?;
+            if user_name == "keytao.user" {
+                // A recreated dictionary cannot authorize deletions from an older instance.
+                crate::account::invalidate_dictionary_bases(core, root)?;
+            }
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            temporary.write_all(&bytes)?;
+            temporary.as_file().sync_all()?;
+            match crate::package_fs::persist_new_file(temporary, &path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(CoreError::Io(error)),
+            }
         }
     }
     Ok(path)
@@ -988,11 +1017,7 @@ fn prepare_user_word_removals(
     }
     fs::create_dir_all(root)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
-    }
+    copy_existing_permissions(path, temporary.as_file())?;
     for (word, code) in removals {
         writeln!(temporary, "{word}\t{code}")?;
     }
@@ -1196,11 +1221,7 @@ impl Dictionary {
             .parent()
             .ok_or_else(|| CoreError::Other("Dictionary has no parent directory".into()))?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        if let Ok(metadata) = fs::metadata(path) {
-            temporary
-                .as_file()
-                .set_permissions(metadata.permissions())?;
-        }
+        copy_existing_permissions(path, temporary.as_file())?;
         for (index, line) in self.lines.iter().enumerate() {
             let line = if index + 1 == self.lines.len()
                 && !self.trailing_newline
@@ -1703,10 +1724,24 @@ fn append_quick_add_file(path: &Path, dict_name: &str, word: &str, code: &str) -
     if !path.try_exists()? {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+            if !path.try_exists()? {
+                let bytes = default_user_dict_bytes(dict_name);
+                Dictionary::parse(&bytes)?;
+                let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+                temporary.write_all(&bytes)?;
+                temporary.as_file().sync_all()?;
+                match crate::package_fs::persist_new_file(temporary, path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(CoreError::Io(error)),
+                }
+            }
+        } else {
+            let bytes = default_user_dict_bytes(dict_name);
+            Dictionary::parse(&bytes)?;
+            keytao_core::write_file_atomic(path, &bytes)?;
         }
-        let bytes = default_user_dict_bytes(dict_name);
-        Dictionary::parse(&bytes)?;
-        keytao_core::write_file_atomic(path, &bytes)?;
     }
     let mut dictionary = Dictionary::parse(&fs::read(path)?)?;
     if dictionary
@@ -3029,5 +3064,21 @@ mod tests {
         assert_eq!(listed[0].weight.as_deref(), Some("100"));
         assert_eq!(listed[2].word, "双拼加词");
         assert_eq!(listed[2].weight.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn android_fchmod_tolerance_only_ignores_permission_and_unsupported_errors() {
+        assert!(ignore_android_fchmod_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(ignore_android_fchmod_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!ignore_android_fchmod_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!ignore_android_fchmod_error(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
     }
 }

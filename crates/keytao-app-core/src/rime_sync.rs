@@ -594,7 +594,23 @@ fn rename_sync_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     if result == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "android")]
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::InvalidInput
+        ) {
+            return match fs::symlink_metadata(to) {
+                Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(from, to)
+                }
+                Err(meta_err) => Err(meta_err),
+            };
+        }
+        Err(error)
     }
 }
 
