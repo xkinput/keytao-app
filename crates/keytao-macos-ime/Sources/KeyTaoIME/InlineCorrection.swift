@@ -3,6 +3,66 @@ import Foundation
 enum InlineCorrection {
     private static let placeholderScalar = "\u{200B}"
 
+    static let backspaceHostFrameworkMarkers: [String] = [
+        "Electron Framework.framework",
+        "Chromium Embedded Framework.framework",
+        "Google Chrome Framework.framework",
+        "Microsoft Edge Framework.framework",
+        "Brave Browser Framework.framework",
+        "Arc Framework.framework",
+        "Vivaldi Framework.framework",
+        "QtCore.framework",
+        "QtGui.framework",
+        "QtWidgets.framework",
+        "FlutterMacOS.framework",
+        "libQt6Core.dylib",
+        "libQt5Core.dylib",
+    ]
+
+    private static let backspaceHostBundleTokens: [String] = [
+        "chrome", "chromium", "electron", "vscode", "cursor", "slack",
+        "discord", "notion", "brave", "edge", "vivaldi", "arc",
+        "upcomputer", "todesktop", "lark", "feishu",
+        "com.tencent.xinwechat", "com.tencent.wechat", "com.tencent.qq",
+        "com.tencent.wework", "com.tencent.meeting",
+        "com.tdesktop.telegram", "ru.keepcoder.telegram",
+        "com.alibaba.dingtalk", "com.dingtalk",
+        "com.jetbrains.", "dev.zed.", "dev.warp.",
+        "com.googlecode.iterm2", "com.apple.terminal",
+        "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+        "org.alacritty", "com.github.wez.wezterm",
+        "com.wpsoffice", "com.kingsoft.wpsoffice",
+    ]
+
+    /// Hosts whose `NSTextInputClient.insertText(_:replacementRange:)` ignores or
+    /// mis-handles a non-NSNotFound replacement range (Chromium/Electron, Qt such as
+    /// macOS WeChat 4.x / Telegram, Flutter, JetBrains, terminals) and must use
+    /// Backspace + plain insertText instead.
+    static func requiresBackspaceReplacement(bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        let lower = bundleID.lowercased()
+        return backspaceHostBundleTokens.contains { lower.contains($0) }
+    }
+
+    static func backspaceInsertDelay(deleteCount: Int) -> TimeInterval {
+        max(0.025, min(0.100, 0.015 + Double(max(deleteCount, 0)) * 0.005))
+    }
+
+    /// Detects the exact runtime signature of a host that ignored `replacementRange`
+    /// and appended `insertedUtf16Length` code units after `replaceRange`.
+    static func didReplacementAppend(
+        replaceRange: NSRange,
+        insertedUtf16Length: Int,
+        selectionAfter: NSRange
+    ) -> Bool {
+        guard replaceRange.location != NSNotFound,
+              replaceRange.length > 0,
+              insertedUtf16Length > 0,
+              selectionAfter.location != NSNotFound,
+              selectionAfter.length == 0 else { return false }
+        return selectionAfter.location == replaceRange.location + replaceRange.length + insertedUtf16Length
+    }
+
     enum DiffPiece: Equatable {
         case context(String)
         case change(wrong: String, fixed: String, isWholeWord: Bool)

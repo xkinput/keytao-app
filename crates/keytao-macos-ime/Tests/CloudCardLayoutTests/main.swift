@@ -106,4 +106,34 @@ precondition(multiDiff == [
 let englishDiff = InlineCorrection.diffPieces(replace: "documetn", text: "document")
 precondition(englishDiff == [.change(wrong: "documetn", fixed: "document", isWholeWord: true)])
 precondition(InlineCorrection.estimatedAdvance(of: "才别字", lineHeight: 20) > 40)
+
+for host in [
+    "com.tencent.xinWeChat",
+    "com.tdesktop.Telegram",
+    "com.tencent.qq",
+    "com.jetbrains.intellij",
+    "com.googlecode.iterm2",
+    "computer.up.upcomputer",
+    "com.google.Chrome",
+] {
+    precondition(InlineCorrection.requiresBackspaceReplacement(bundleID: host), "Expected backspace host: \(host)")
+}
+for native in ["com.apple.Notes", "com.apple.TextEdit", "com.apple.Safari", "com.apple.dt.Xcode", nil, ""] {
+    precondition(!InlineCorrection.requiresBackspaceReplacement(bundleID: native), "Expected native host: \(native ?? "nil")")
+}
+precondition(InlineCorrection.backspaceHostFrameworkMarkers.contains("QtCore.framework"))
+precondition(InlineCorrection.backspaceHostFrameworkMarkers.contains("FlutterMacOS.framework"))
+precondition(InlineCorrection.backspaceInsertDelay(deleteCount: 2) == 0.025)
+precondition(abs(InlineCorrection.backspaceInsertDelay(deleteCount: 6) - 0.045) < 0.0001)
+precondition(InlineCorrection.backspaceInsertDelay(deleteCount: 24) == 0.100)
+precondition(InlineCorrection.didReplacementAppend(
+    replaceRange: NSRange(location: 3, length: 5),
+    insertedUtf16Length: 5,
+    selectionAfter: NSRange(location: 13, length: 0)
+))
+precondition(!InlineCorrection.didReplacementAppend(
+    replaceRange: NSRange(location: 3, length: 5),
+    insertedUtf16Length: 5,
+    selectionAfter: NSRange(location: 8, length: 0)
+))
 print("Inline correction range tests passed")

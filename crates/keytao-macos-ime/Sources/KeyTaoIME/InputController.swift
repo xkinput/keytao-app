@@ -22,7 +22,7 @@ private let chordModifiers: NSEvent.ModifierFlags = [.command, .control, .option
 final class KeyTaoInputController: IMKInputController {
 
     private static let syntheticCorrectionEventTag: Int64 = 0x4B544352 // "KTCR"
-    private static var chromiumHostCache: [String: Bool] = [:]
+    private static var backspaceReplacementHostCache: [String: Bool] = [:]
     private static let controllers = NSHashTable<KeyTaoInputController>.weakObjects()
     private static weak var focusedController: KeyTaoInputController?
     private static weak var aiAssistantController: KeyTaoInputController?
@@ -700,35 +700,14 @@ final class KeyTaoInputController: IMKInputController {
         }
     }
 
-    private static func isChromiumOrElectronHost(_ host: NSRunningApplication?, bundleID: String?) -> Bool {
-        if let bundleID, let cached = chromiumHostCache[bundleID] {
+    private static func requiresBackspaceReplacement(_ host: NSRunningApplication?, bundleID: String?) -> Bool {
+        if let bundleID, let cached = backspaceReplacementHostCache[bundleID] {
             return cached
         }
-        var detected = false
-        if let bundleID {
-            let lower = bundleID.lowercased()
-            if lower.contains("chrome") || lower.contains("chromium") || lower.contains("electron")
-                || lower.contains("vscode") || lower.contains("cursor") || lower.contains("slack")
-                || lower.contains("discord") || lower.contains("notion") || lower.contains("brave")
-                || lower.contains("edge") || lower.contains("vivaldi") || lower.contains("arc")
-                || lower.contains("upcomputer") || lower.contains("todesktop") || lower.contains("lark")
-                || lower.contains("feishu")
-            {
-                detected = true
-            }
-        }
+        var detected = InlineCorrection.requiresBackspaceReplacement(bundleID: bundleID)
         if !detected, let bundleURL = host?.bundleURL {
             let frameworks = bundleURL.appendingPathComponent("Contents/Frameworks")
-            let markers = [
-                "Electron Framework.framework",
-                "Chromium Embedded Framework.framework",
-                "Google Chrome Framework.framework",
-                "Microsoft Edge Framework.framework",
-                "Brave Browser Framework.framework",
-                "Arc Framework.framework",
-                "Vivaldi Framework.framework",
-            ]
-            for marker in markers {
+            for marker in InlineCorrection.backspaceHostFrameworkMarkers {
                 if FileManager.default.fileExists(atPath: frameworks.appendingPathComponent(marker).path) {
                     detected = true
                     break
@@ -736,7 +715,7 @@ final class KeyTaoInputController: IMKInputController {
             }
         }
         if let bundleID {
-            chromiumHostCache[bundleID] = detected
+            backspaceReplacementHostCache[bundleID] = detected
         }
         return detected
     }
@@ -772,16 +751,15 @@ final class KeyTaoInputController: IMKInputController {
         let marked = hasMarkedText ? client.markedRange() : NSRange(location: NSNotFound, length: 0)
         let host = NSWorkspace.shared.frontmostApplication
         let clientBundle = client.bundleIdentifier() ?? host?.bundleIdentifier ?? ""
-        let isChromium = Self.isChromiumOrElectronHost(host, bundleID: clientBundle)
+        let useBackspace = Self.requiresBackspaceReplacement(host, bundleID: clientBundle)
         let postAccess = CGPreflightPostEventAccess()
 
-        // In Chromium/Electron rich-text editors (Lexical/ProseMirror/TipTap/Slack/
-        // Notion/Up.computer), IMKit `insertText(_:replacementRange:)` with a non-
-        // NSNotFound range either appends when composing or wipes the entire
-        // paragraph when non-composing. Use real Backspace keystrokes + plain
-        // `insertText` when PostEvent access is granted, and never run destructive
-        // `replacementRange` on Chromium/Electron hosts.
-        if isChromium {
+        // In Chromium/Electron, Qt (e.g. macOS WeChat 4.x, Telegram), Flutter,
+        // JetBrains, and terminal hosts, `insertText(_:replacementRange:)` with a
+        // non-NSNotFound range either appends at the cursor or wipes the paragraph.
+        // Use real Backspace keystrokes + plain `insertText` when PostEvent access
+        // is granted, and never rely on `replacementRange` on these hosts.
+        if useBackspace {
             if hasMarkedText {
                 clearMarkedText(client: client, preserveCursorRect: true)
                 guard inputContextGeneration.isCurrent(generation) else { return false }
@@ -792,21 +770,22 @@ final class KeyTaoInputController: IMKInputController {
                   host.bundleIdentifier == nil || clientBundle.isEmpty || host.bundleIdentifier == clientBundle
             else {
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: postAccess,
-                                        marked: marked, selection: selection, reqLen: length, path: "chromium_guard_skip")
+                                        marked: marked, selection: selection, reqLen: length, path: "backspace_guard_skip")
                 return false
             }
             if !postAccess {
                 AccessibilityPermissionHelper.shared.correctionNeedsAccess()
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: false,
-                                        marked: marked, selection: selection, reqLen: length, path: "chromium_need_permission")
+                                        marked: marked, selection: selection, reqLen: length, path: "backspace_need_permission")
                 return false
             }
             guard inputContextGeneration.isCurrent(generation),
                   Self.postHostKey(kVK_Delete, count: state.deleteBefore, to: host) else { return false }
             let committed = state.committed
+            let delay = InlineCorrection.backspaceInsertDelay(deleteCount: state.deleteBefore)
             Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: true,
-                                    marked: marked, selection: selection, reqLen: length, path: "chromium_backspace_insert")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) { [weak self, weak client] in
+                                    marked: marked, selection: selection, reqLen: length, path: "backspace_insert")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak client] in
                 guard let self, let client, self.inputContextGeneration.isCurrent(generation) else { return }
                 client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
             }
@@ -843,8 +822,18 @@ final class KeyTaoInputController: IMKInputController {
 
         if let replaceRange = preVerifiedRange {
             client.insertText(state.committed, replacementRange: replaceRange)
-            Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
-                                    marked: marked, selection: replaceRange, reqLen: length, path: "native_marked_replace")
+            let after = client.selectedRange()
+            let appended = InlineCorrection.didReplacementAppend(
+                replaceRange: replaceRange,
+                insertedUtf16Length: state.committed.utf16.count,
+                selectionAfter: after
+            )
+            if appended, !clientBundle.isEmpty {
+                Self.backspaceReplacementHostCache[clientBundle] = true
+            }
+            Self.logCorrectionEvent(bundle: clientBundle, chromium: appended, postAccess: postAccess,
+                                    marked: marked, selection: replaceRange, reqLen: length,
+                                    path: appended ? "native_marked_replace_appended" : "native_marked_replace")
             return true
         }
 
@@ -860,8 +849,18 @@ final class KeyTaoInputController: IMKInputController {
             guard inputContextGeneration.isCurrent(generation) else { return false }
             if let replaceRange = resolved {
                 client.insertText(state.committed, replacementRange: replaceRange)
-                Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
-                                        marked: marked, selection: selection, reqLen: length, path: "native_sel_replace")
+                let after = client.selectedRange()
+                let appended = InlineCorrection.didReplacementAppend(
+                    replaceRange: replaceRange,
+                    insertedUtf16Length: state.committed.utf16.count,
+                    selectionAfter: after
+                )
+                if appended, !clientBundle.isEmpty {
+                    Self.backspaceReplacementHostCache[clientBundle] = true
+                }
+                Self.logCorrectionEvent(bundle: clientBundle, chromium: appended, postAccess: postAccess,
+                                        marked: marked, selection: selection, reqLen: length,
+                                        path: appended ? "native_sel_replace_appended" : "native_sel_replace")
                 return true
             }
             Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
@@ -891,9 +890,10 @@ final class KeyTaoInputController: IMKInputController {
             up.postToPid(host.processIdentifier)
         }
         let committed = state.committed
+        let delay = InlineCorrection.backspaceInsertDelay(deleteCount: state.deleteBefore)
         Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: true,
                                 marked: marked, selection: selection, reqLen: length, path: "native_backspace_insert")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) { [weak self, weak client] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak client] in
             guard let self, let client, self.inputContextGeneration.isCurrent(generation) else { return }
             client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
@@ -1415,7 +1415,7 @@ final class KeyTaoInputController: IMKInputController {
             completion(changed)
             return
         }
-        let chromium = Self.isChromiumOrElectronHost(host, bundleID: client.bundleIdentifier())
+        let useBackspace = Self.requiresBackspaceReplacement(host, bundleID: client.bundleIdentifier())
         let plain = NSRange(location: NSNotFound, length: 0)
         var event: (Int, Int)?
         var replacement = plain
@@ -1424,7 +1424,7 @@ final class KeyTaoInputController: IMKInputController {
                 completion(changed)
                 return
             }
-            if chromium {
+            if useBackspace {
                 if case .beforeCursor(_, let count) = source { event = (kVK_Delete, count) }
             } else {
                 replacement = source.range
@@ -1434,7 +1434,7 @@ final class KeyTaoInputController: IMKInputController {
                 completion(changed)
                 return
             }
-            if chromium {
+            if useBackspace {
                 event = (kVK_RightArrow, 1)
             } else {
                 replacement = NSRange(location: NSMaxRange(selection), length: 0)
@@ -1456,7 +1456,8 @@ final class KeyTaoInputController: IMKInputController {
                 completion("无法向原输入框发送按键。")
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) {
+            let delay = InlineCorrection.backspaceInsertDelay(deleteCount: count)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 let expected = replacing ? source?.range.location : NSMaxRange(selection)
                 guard self.canWriteAiResult(to: client, host: host),
                       self.inputContextGeneration.isCurrent(generation),
