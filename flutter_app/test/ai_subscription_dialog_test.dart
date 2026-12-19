@@ -467,8 +467,8 @@ void main() {
     await tester.tap(find.text('查看我的订单'));
     await tester.pumpAndSettle();
     expect(controller.openedUrls, [
-      'https://keytao.rea.ink/billing',
-      'https://keytao.rea.ink/billing#orders',
+      'https://keytao.rea.ink/billing?from=app&tier=pro&cycle=monthly',
+      'https://keytao.rea.ink/billing?from=app&tier=pro&cycle=monthly#orders',
     ]);
     final entry = find.text('兑换码激活');
     final field = find.byType(TextField);

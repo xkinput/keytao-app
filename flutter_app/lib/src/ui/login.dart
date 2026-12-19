@@ -17,8 +17,9 @@ Future<void>? _activeAccountDialog;
 
 Future<void> showAccountDialog(
   BuildContext context,
-  AppController controller,
-) async {
+  AppController controller, {
+  String? initialUsername,
+}) async {
   await controller.reloadAccountSession(checkSchemeProfile: false);
   if (!context.mounted) return;
   if (_activeAccountDialog case final active?) return active;
@@ -26,8 +27,11 @@ Future<void> showAccountDialog(
   FocusManager.instance.primaryFocus?.unfocus();
   final result = showFDialog<void>(
     context: context,
-    builder: (_, _, animation) =>
-        _LoginDialog(controller: controller, animation: animation),
+    builder: (_, _, animation) => _LoginDialog(
+      controller: controller,
+      animation: animation,
+      initialUsername: initialUsername,
+    ),
   );
   _activeAccountDialog = result;
   try {
@@ -38,16 +42,21 @@ Future<void> showAccountDialog(
 }
 
 class _LoginDialog extends StatefulWidget {
-  const _LoginDialog({required this.controller, required this.animation});
+  const _LoginDialog({
+    required this.controller,
+    required this.animation,
+    this.initialUsername,
+  });
   final AppController controller;
   final Animation<double> animation;
+  final String? initialUsername;
 
   @override
   State<_LoginDialog> createState() => _LoginDialogState();
 }
 
 class _LoginDialogState extends State<_LoginDialog> {
-  final _name = TextEditingController();
+  late final _name = TextEditingController(text: widget.initialUsername ?? '');
   final _password = TextEditingController();
 
   @override
@@ -69,7 +78,7 @@ class _LoginDialogState extends State<_LoginDialog> {
   void _register() {
     if (widget.controller.loggingIn) return;
     Navigator.pop(context);
-    unawaited(widget.controller.open('$keytaoWordPlatformUrl/register'));
+    unawaited(widget.controller.open('$keytaoWordPlatformUrl/register?from=app'));
   }
 
   Future<void> _logout() async {
@@ -118,6 +127,19 @@ class _LoginDialogState extends State<_LoginDialog> {
           ),
         );
       }
+      final palette = AppPalette.of(context);
+      final accent = ChromeAccent.of(context);
+      final isDark = context.theme.colors.brightness == Brightness.dark;
+      final promptBg = Color.alphaBlend(
+        accent.withValues(alpha: isDark ? 0.14 : 0.08),
+        palette.surface,
+      );
+      final promptIconBg = Color.alphaBlend(
+        accent.withValues(alpha: isDark ? 0.24 : 0.14),
+        palette.surface,
+      );
+      final promptAccent = ChromeAccent.readableOn(accent, promptBg);
+      final promptBorder = accent.withValues(alpha: isDark ? 0.34 : 0.24);
       return PopScope(
         canPop: !c.loggingIn,
         child: AppDialog(
@@ -147,11 +169,67 @@ class _LoginDialogState extends State<_LoginDialog> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: 14,
                 children: [
+                  Container(
+                    key: const ValueKey('login-ai-prompt'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: promptBg,
+                      border: Border.all(color: promptBorder),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 10,
+                      children: [
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: promptIconBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Center(
+                            child: AiSparkleIcon(
+                              size: 16,
+                              color: promptAccent,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: 3,
+                            children: [
+                              Text(
+                                '注册登录体验 AI 功能',
+                                style: context.theme.typography.body.sm
+                                    .copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: palette.ink,
+                                    ),
+                              ),
+                              Text(
+                                '解锁云端智能联想、上下文纠错、文本润色翻译，以及多端词库与方案同步；新账号登录可免费试用。',
+                                style: context.theme.typography.body.xs
+                                    .copyWith(
+                                      color: palette.muted,
+                                      height: 1.45,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                   FTextField(
                     label: const Text(AppStrings.username),
                     control: FTextFieldControl.managed(controller: _name),
                     enabled: !c.loggingIn,
-                    autofocus: true,
+                    autofocus: (widget.initialUsername ?? '').isEmpty,
                     autofillHints: const [AutofillHints.username],
                     textInputAction: TextInputAction.done,
                     onSubmit: (_) => _submit(),
@@ -160,6 +238,7 @@ class _LoginDialogState extends State<_LoginDialog> {
                     label: const Text(AppStrings.password),
                     control: FTextFieldControl.managed(controller: _password),
                     enabled: !c.loggingIn,
+                    autofocus: (widget.initialUsername ?? '').isNotEmpty,
                     autofillHints: const [AutofillHints.password],
                     textInputAction: TextInputAction.done,
                     onSubmit: (_) => _submit(),
@@ -230,6 +309,76 @@ class _AccountStatsState extends State<_AccountStats> {
       );
     },
   );
+}
+
+class AiSparkleIcon extends StatelessWidget {
+  const AiSparkleIcon({super.key, this.size = 14, this.color});
+
+  final double size;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final resolved =
+        color ?? IconTheme.of(context).color ?? AppPalette.of(context).ink;
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _AiSparklePainter(resolved)),
+    );
+  }
+}
+
+class _AiSparklePainter extends CustomPainter {
+  const _AiSparklePainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    void drawStar(Offset center, double radius) {
+      final path = Path()
+        ..moveTo(center.dx, center.dy - radius)
+        ..quadraticBezierTo(
+          center.dx,
+          center.dy,
+          center.dx + radius,
+          center.dy,
+        )
+        ..quadraticBezierTo(
+          center.dx,
+          center.dy,
+          center.dx,
+          center.dy + radius,
+        )
+        ..quadraticBezierTo(
+          center.dx,
+          center.dy,
+          center.dx - radius,
+          center.dy,
+        )
+        ..quadraticBezierTo(
+          center.dx,
+          center.dy,
+          center.dx,
+          center.dy - radius,
+        )
+        ..close();
+      canvas.drawPath(path, paint);
+    }
+
+    drawStar(Offset(size.width * 0.42, size.height * 0.56), size.width * 0.40);
+    drawStar(Offset(size.width * 0.78, size.height * 0.24), size.width * 0.20);
+  }
+
+  @override
+  bool shouldRepaint(_AiSparklePainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 class AccountBadges extends StatelessWidget {

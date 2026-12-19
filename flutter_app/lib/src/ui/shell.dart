@@ -84,6 +84,7 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _aiDialogScheduled = false;
+  bool _loginDialogScheduled = false;
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
   late AppPage _chromePage = widget.controller.activePage;
@@ -131,6 +132,24 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (mounted) await showAiSubscriptionDialog(context, c, reason: reason);
         _aiDialogScheduled = false;
+        if (mounted) _controllerChanged();
+      });
+    }
+    final loginRequest =
+        _loginDialogScheduled || _aiDialogScheduled
+        ? null
+        : c.takeAccountLoginRequest();
+    if (loginRequest != null) {
+      _loginDialogScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (mounted) {
+          await showAccountDialog(
+            context,
+            c,
+            initialUsername: loginRequest.username,
+          );
+        }
+        _loginDialogScheduled = false;
         if (mounted) _controllerChanged();
       });
     }
@@ -881,18 +900,59 @@ class _AccountButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final label = controller.accountUser == null ? '账号' : '我的';
+    final signedOut = controller.accountUser == null;
+    final label = signedOut ? '账号' : '我的';
+    final tooltip = signedOut ? '注册登录体验 AI 功能与云端同步' : label;
+    final palette = AppPalette.of(context);
+    final accent = ChromeAccent.of(context);
+    final isDark = context.theme.colors.brightness == Brightness.dark;
+    final aiBadgeBg = Color.alphaBlend(
+      accent.withValues(alpha: isDark ? 0.22 : 0.13),
+      palette.surface,
+    );
+    final aiBadgeFg = ChromeAccent.readableOn(accent, aiBadgeBg);
+    final aiBadgeBorder = accent.withValues(alpha: isDark ? 0.42 : 0.30);
+
+    final prefixIcon = signedOut && !showName
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [
+              const Icon(AppIcons.user, size: 18),
+              Positioned(
+                right: -6,
+                top: -5,
+                child: Container(
+                  key: const ValueKey('account-ai-badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 3,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: aiBadgeBg,
+                    border: Border.all(color: aiBadgeBorder, width: 0.8),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: AiSparkleIcon(
+                    size: 9,
+                    color: aiBadgeFg,
+                  ),
+                ),
+              ),
+            ],
+          )
+        : const Icon(AppIcons.user, size: 18);
+
     return FTooltip(
-      tipBuilder: (_, _) => Text(label),
+      tipBuilder: (_, _) => Text(tooltip),
       child: ConstrainedBox(
         constraints: const BoxConstraints(
           minWidth: 44,
           minHeight: 44,
-          maxWidth: 160,
+          maxWidth: 168,
         ),
         child: FButton(
           variant: FButtonVariant.ghost,
-          semanticsLabel: label,
+          semanticsLabel: tooltip,
           mainAxisSize: MainAxisSize.min,
           style: FButtonStyleDelta.delta(
             contentStyle: FButtonContentStyleDelta.delta(
@@ -904,7 +964,7 @@ class _AccountButton extends StatelessWidget {
                 context.theme.typography.body.sm.copyWith(
                   fontSize: 13,
                   fontWeight: FontWeight.w500,
-                  color: AppPalette.of(context).ink,
+                  color: palette.ink,
                 ),
               ),
             ),
@@ -912,7 +972,7 @@ class _AccountButton extends StatelessWidget {
           onPress: controller.bridgeReady
               ? () => showAccountDialog(context, controller)
               : null,
-          prefix: const Icon(AppIcons.user, size: 18),
+          prefix: prefixIcon,
           child: showName
               ? Flexible(
                   child: Row(
@@ -925,6 +985,41 @@ class _AccountButton extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (signedOut)
+                        Container(
+                          key: const ValueKey('account-ai-badge'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: aiBadgeBg,
+                            border: Border.all(
+                              color: aiBadgeBorder,
+                              width: 0.8,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 2,
+                            children: [
+                              AiSparkleIcon(
+                                size: 10.5,
+                                color: aiBadgeFg,
+                              ),
+                              Text(
+                                'AI',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.1,
+                                  color: aiBadgeFg,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       if (controller.accountUser case final user?
                           when AccountBadges.hasIcons(user))
                         AccountBadges(

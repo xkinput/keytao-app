@@ -58,10 +58,12 @@ class AiEntitlementState {
   bool get canClaimTrial => data['canClaimTrial'] == true;
   bool get unlimited => data['isUnlimited'] == true;
   bool get trial => data['status'] == 'TRIAL';
+  bool get trialExpired => data['trialExpired'] == true;
   bool get active => trial || data['status'] == 'ACTIVE' || unlimited;
   bool get expired => data['status'] == 'EXPIRED';
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
+    if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
     if (expired) {
       return data['trialExpired'] == false
           ? AiSubscriptionEntryReason.subscriptionRequired
@@ -424,6 +426,35 @@ class AppController extends ChangeNotifier {
           uri.queryParameters['reason'],
         ),
       );
+      return true;
+    }
+    if (normalizedPath == 'billing-return') {
+      _pendingWebBillingSync = false;
+      if (accountUser != null) {
+        _lastAiResumeRefreshAt = DateTime.now();
+        unawaited(refreshAiEntitlement());
+        unawaited(refreshAccountProfile());
+        showToast('已返回 KeyTao，正在同步最新 AI 额度');
+      } else {
+        showToast('已返回 KeyTao');
+      }
+      return true;
+    }
+    if (normalizedPath == 'login') {
+      final rawUsername = uri.queryParameters['username']?.trim();
+      final username =
+          rawUsername != null &&
+              rawUsername.isNotEmpty &&
+              rawUsername.length <= 64
+          ? rawUsername
+          : null;
+      if (accountUser == null) {
+        requestAccountLogin(username: username);
+      } else {
+        unawaited(refreshAccountProfile());
+        unawaited(refreshAiEntitlement());
+        showToast('已返回 KeyTao');
+      }
       return true;
     }
     if (normalizedPath == 'open') {
@@ -3448,6 +3479,18 @@ class AppController extends ChangeNotifier {
       _startAppUpdateSchedule(checkNow: true);
     }
     unawaited(pollPendingLuaAction());
+    if (accountUser != null) {
+      final now = DateTime.now();
+      final due =
+          _pendingWebBillingSync ||
+          _lastAiResumeRefreshAt == null ||
+          now.difference(_lastAiResumeRefreshAt!) >= const Duration(seconds: 15);
+      if (due) {
+        _pendingWebBillingSync = false;
+        _lastAiResumeRefreshAt = now;
+        unawaited(refreshAiEntitlement());
+      }
+    }
     if (isMobile && busy) {
       _refreshOnResumeWhenIdle = true;
     } else {
@@ -4759,6 +4802,29 @@ class AppController extends ChangeNotifier {
     BillingChannel.appStore => AppleStoreKitBillingService(this),
     BillingChannel.googlePlay => GooglePlayBillingService(this),
   };
+
+  bool _loginRequested = false;
+  String? _pendingLoginUsername;
+  bool _pendingWebBillingSync = false;
+  DateTime? _lastAiResumeRefreshAt;
+
+  void markPendingWebBillingSync() {
+    _pendingWebBillingSync = true;
+  }
+
+  void requestAccountLogin({String? username}) {
+    _loginRequested = true;
+    _pendingLoginUsername = username;
+    _changed();
+  }
+
+  ({String? username})? takeAccountLoginRequest() {
+    if (!_loginRequested) return null;
+    final username = _pendingLoginUsername;
+    _loginRequested = false;
+    _pendingLoginUsername = null;
+    return (username: username);
+  }
 
   void requestAiSubscription({
     AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,

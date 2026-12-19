@@ -13,6 +13,11 @@ class MainActivity : FlutterActivity() {
     private var playBilling: KeytaoPlayBilling? = null
 
     private fun takeAppUrl(intent: Intent?): String? {
+        val data = intent?.data
+        if (data != null && data.scheme.equals("keytao", ignoreCase = true) && data.host.equals("ime", ignoreCase = true)) {
+            intent.data = null
+            return data.toString()
+        }
         if (intent?.getStringExtra("keytao_page") != "ai-subscribe") return null
         val reason = intent.getStringExtra("keytao_ai_reason")
         intent.removeExtra("keytao_page")

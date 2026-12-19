@@ -213,7 +213,11 @@ class AiUsageSummary extends StatelessWidget {
     }
     if (!entitlement.active) {
       return Text(
-        entitlement.expired ? '订阅或试用已到期' : '当前账号尚未开通 AI 服务',
+        entitlement.trialExpired
+            ? '免费试用已结束，当前未订阅'
+            : entitlement.expired
+            ? '订阅已到期'
+            : '当前账号尚未开通 AI 服务',
         style: muted,
       );
     }
@@ -506,9 +510,12 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   }
 
   Future<void> _openWebBilling([String fragment = '']) => _run(() async {
-    final url = '$keytaoWordPlatformUrl/billing$fragment';
+    final cycle = _yearly ? 'yearly' : 'monthly';
+    final url =
+        '$keytaoWordPlatformUrl/billing?from=app&tier=$_tier&cycle=$cycle$fragment';
+    c.markPendingWebBillingSync();
     if (!await c.open(url)) {
-      throw StateError('无法打开网页，请手动访问 $url');
+      throw StateError('无法打开系统浏览器，请手动访问 $url');
     }
   });
 
@@ -966,7 +973,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     return [
       Divider(height: 1, color: colors.border),
       Text(
-        '订阅升级与扫码付款将在 KeyTao 网页端完成并直接绑定当前账号，付款成功后应用内自动同步额度。',
+        '将通过系统浏览器打开 KeyTao 网页端完成升级或查单；完成后点击网页「返回 KeyTao App」或切回本应用即可自动同步额度。',
         style: muted,
       ),
       Wrap(

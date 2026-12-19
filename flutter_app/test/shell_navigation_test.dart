@@ -509,4 +509,41 @@ void main() {
     expect(find.byKey(const PageStorageKey('ime')), findsNothing);
     await tester.pump(const Duration(milliseconds: 150));
   });
+
+  testWidgets('signed-out account entry shows AI badge and login dialog AI prompt', (
+    tester,
+  ) async {
+    await mountShell(tester, BridgePlatform.macOs);
+    expect(find.byKey(const ValueKey('account-ai-badge')), findsOneWidget);
+    expect(find.text('AI'), findsOneWidget);
+
+    await tester.tap(find.text('账号'));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('login-ai-prompt')), findsOneWidget);
+    expect(find.text('注册登录体验 AI 功能'), findsOneWidget);
+
+    Navigator.of(tester.element(find.byKey(const ValueKey('login-ai-prompt')))).pop();
+    await tester.pumpAndSettle();
+
+    final signedIn = ViewController(BridgePlatform.macOs)
+      ..accountUser = const AccountUserDto(id: 1, name: 'tester');
+    await mountShell(tester, BridgePlatform.macOs, controller: signedIn);
+    expect(find.byKey(const ValueKey('account-ai-badge')), findsNothing);
+    expect(find.text('tester'), findsOneWidget);
+  });
+
+  testWidgets('keytao://ime/login deep link opens login dialog with prefilled username', (
+    tester,
+  ) async {
+    final controller = await mountShell(tester, BridgePlatform.macOs);
+    expect(
+      controller.handleLuaActionUrl('keytao://ime/login?username=alice_new'),
+      isTrue,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('login-ai-prompt')), findsOneWidget);
+    expect(find.text('alice_new'), findsOneWidget);
+  });
 }

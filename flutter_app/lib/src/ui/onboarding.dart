@@ -141,57 +141,60 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 12,
           children: [
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: Row(
-                spacing: 8,
-                children: [
-                  Expanded(
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          'AI 使用引导',
-                          style: typography.sm.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: ready
-                                ? palette.successBackground
-                                : colors.secondary,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            ready
-                                ? '核心配置已就绪'
-                                : '已完成 $completedCount / $totalChecklistSteps',
-                            style: typography.xs.copyWith(
-                              fontSize: 11,
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _expanded = !_expanded),
+                child: Row(
+                  spacing: 8,
+                  children: [
+                    Expanded(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            'AI 使用引导',
+                            style: typography.sm.copyWith(
                               fontWeight: FontWeight.w600,
-                              color: ready
-                                  ? palette.successForeground
-                                  : colors.mutedForeground,
                             ),
                           ),
-                        ),
-                      ],
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: ready
+                                  ? palette.successBackground
+                                  : colors.secondary,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              ready
+                                  ? '核心配置已就绪'
+                                  : '已完成 $completedCount / $totalChecklistSteps',
+                              style: typography.xs.copyWith(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: ready
+                                    ? palette.successForeground
+                                    : colors.mutedForeground,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Icon(
-                    _expanded ? AppIcons.chevronUp : AppIcons.chevronDown,
-                    size: 16,
-                    color: colors.mutedForeground,
-                  ),
-                ],
+                    Icon(
+                      _expanded ? AppIcons.chevronUp : AppIcons.chevronDown,
+                      size: 16,
+                      color: colors.mutedForeground,
+                    ),
+                  ],
+                ),
               ),
             ),
             if (_expanded) ...[
