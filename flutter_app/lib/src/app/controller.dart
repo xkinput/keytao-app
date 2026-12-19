@@ -62,8 +62,15 @@ class AiEntitlementState {
   bool get unlimited => data['isUnlimited'] == true;
   bool get trial => data['status'] == 'TRIAL';
   bool get trialExpired => data['trialExpired'] == true;
+  bool get hasUsedTrial => data['hasUsedTrial'] == true || trialExpired;
+  int get trialDays => (data['trialDays'] as num?)?.toInt() ?? 3;
   bool get active => trial || data['status'] == 'ACTIVE' || unlimited;
   bool get expired => data['status'] == 'EXPIRED';
+  int get bonusPredict =>
+      ((usage['bonus'] as Map?)?['predict'] as num?)?.toInt() ?? 0;
+  int get bonusTransform =>
+      ((usage['bonus'] as Map?)?['transform'] as num?)?.toInt() ?? 0;
+  bool get hasBonusQuota => bonusPredict > 0 || bonusTransform > 0;
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
     if (trialExpired) return AiSubscriptionEntryReason.trialExpired;

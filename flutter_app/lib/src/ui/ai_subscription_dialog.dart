@@ -50,7 +50,6 @@ class AiCurrentPlanCard extends StatelessWidget {
     final typography = context.theme.typography.body;
     final muted = typography.sm.copyWith(color: colors.mutedForeground);
     final plan = switch (entitlement) {
-      final state? when state.unlimited => '无限会员',
       final state? when state.trial =>
         '试用中 · 剩 ${state.data['daysRemaining']} 天',
       final state? when state.active => switch ((state.data['tier'] ??
@@ -62,6 +61,7 @@ class AiCurrentPlanCard extends StatelessWidget {
         'max' => '旗舰 Max',
         _ => '${state.data['planName'] ?? 'AI 会员'}',
       },
+      final state? when state.hasBonusQuota => '额度包',
       _ => '免费版',
     };
     final action =
@@ -212,13 +212,24 @@ class AiUsageSummary extends StatelessWidget {
       );
     }
     if (!entitlement.active) {
-      return Text(
-        entitlement.trialExpired
-            ? '免费试用已结束，当前未订阅'
-            : entitlement.expired
-            ? '订阅已到期'
-            : '当前账号尚未开通 AI 服务',
-        style: muted,
+      final statusMessage = entitlement.expired
+          ? '订阅已到期'
+          : entitlement.hasUsedTrial
+          ? '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）'
+          : '当前账号尚未开通 AI 服务';
+      if (!entitlement.hasBonusQuota) {
+        return Text(statusMessage, style: muted);
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 6,
+        children: [
+          Text(statusMessage, style: muted),
+          Text(
+            '单次可用额度 · 联想 ${entitlement.bonusPredict} 次 · 润色 ${entitlement.bonusTransform} 次',
+            style: typography.sm.copyWith(fontWeight: FontWeight.w500),
+          ),
+        ],
       );
     }
 

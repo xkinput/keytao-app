@@ -605,4 +605,53 @@ void main() {
       expect(find.text('练习输入'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'shows prior 3-day trial notice and bonus quota when not actively subscribed',
+    (tester) async {
+      final controller = _Controller(status: 'NONE')..activateOnRefresh = false;
+      controller.aiEntitlement = AiEntitlementState(
+        jsonEncode({
+          'status': 'NONE',
+          'canClaimTrial': false,
+          'hasUsedTrial': true,
+          'trialExpired': false,
+          'trialDays': 3,
+          'trialPredictTotal': 300,
+          'trialTransformTotal': 20,
+          'daysRemaining': 0,
+          'plans': controller.aiEntitlement!.plans,
+          'channels': controller.channels,
+          'usage': {
+            'remaining': {
+              'dailyPredict': 0,
+              'dailyTransform': 0,
+              'monthlyPredict': 0,
+              'monthlyTransform': 0,
+            },
+            'limits': {
+              'dailyPredict': 0,
+              'dailyTransform': 0,
+              'monthlyPredict': 0,
+              'monthlyTransform': 0,
+            },
+            'bonus': {'predict': 300, 'transform': 20},
+          },
+        }),
+      );
+      await _pump(
+        tester,
+        controller,
+        body: Column(
+          children: [
+            AiCurrentPlanCard(controller: controller),
+            Expanded(child: AiSubscriptionDialog(controller: controller)),
+          ],
+        ),
+      );
+      expect(find.text('额度包'), findsOneWidget);
+      expect(find.text('当前账号尚未开通 AI 服务（已试用过 3 天）'), findsOneWidget);
+      expect(find.text('单次可用额度 · 联想 300 次 · 润色 20 次'), findsOneWidget);
+    },
+  );
 }
