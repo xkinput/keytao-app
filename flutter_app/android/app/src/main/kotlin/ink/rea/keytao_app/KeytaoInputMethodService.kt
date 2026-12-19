@@ -399,11 +399,19 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             dialogWindow.setLayout(matchParent, matchParent)
         }
         val target = host ?: return
-        val params = target.layoutParams ?: return
+        ensureMatchParent(target)
+        // InputMethodService's inputArea FrameLayout defaults to wrap_content;
+        // aligning it to MATCH_PARENT keeps the full-height chain consistent across OEMs.
+        (target.parent as? View)?.let(::ensureMatchParent)
+    }
+
+    private fun ensureMatchParent(view: View) {
+        val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
+        val params = view.layoutParams ?: return
         if (params.width != matchParent || params.height != matchParent) {
             params.width = matchParent
             params.height = matchParent
-            target.layoutParams = params
+            view.layoutParams = params
         }
     }
 
@@ -412,11 +420,20 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!isInputViewShown || isExtractViewShown) return
         val host = keyboardHost ?: return
         val mode = presentedKeyboardLayoutMode()
-        if (host.width <= 0 || host.height <= 0 || !host.hasLaidOutKeyboard) {
-            host.requestInsetsAfterLayout()
-            val fallbackTop = (window?.window?.decorView?.height ?: host.height).coerceAtLeast(0)
-            outInsets.contentTopInsets = fallbackTop
-            outInsets.visibleTopInsets = fallbackTop
+        host.getLocationInWindow(keyboardHostLocation)
+        val plan = resolveImeWindowInsets(
+            mode = mode,
+            hostWidth = host.width,
+            hostHeight = host.height,
+            hasLaidOutKeyboard = host.hasLaidOutKeyboard,
+            keyboardTop = host.keyboardTop,
+            hostWindowY = keyboardHostLocation[1],
+            decorHeight = window?.window?.decorView?.height ?: 0,
+        )
+        if (plan.useEmptyTouchableRegion) {
+            if (plan.requestInsetsAfterLayout) host.requestInsetsAfterLayout()
+            outInsets.contentTopInsets = plan.contentTopInsets
+            outInsets.visibleTopInsets = plan.visibleTopInsets
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
             outInsets.touchableRegion.setEmpty()
             return
@@ -429,13 +446,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
 
         host.unionCloudTouchableRegion(floatingTouchableRegion)
-        host.getLocationInWindow(keyboardHostLocation)
         floatingTouchableRegion.translate(keyboardHostLocation[0], keyboardHostLocation[1])
 
-        // Floating mode has always left the editor at full height.
-        val keyboardInset = if (mode == KeyboardLayoutMode.FLOATING) host.height else host.keyboardTop
-        outInsets.contentTopInsets = keyboardHostLocation[1] + keyboardInset
-        outInsets.visibleTopInsets = outInsets.contentTopInsets
+        outInsets.contentTopInsets = plan.contentTopInsets
+        outInsets.visibleTopInsets = plan.visibleTopInsets
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
         outInsets.touchableRegion.set(floatingTouchableRegion)
     }
@@ -573,6 +587,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyFullHeightImeWindow()
         val mode = presentedKeyboardLayoutMode().name.lowercase(Locale.ROOT)
         val hostHeight = keyboardHost?.height ?: 0
+        val keyboardTop = keyboardHost?.keyboardTop ?: 0
         val childHeight = keyboardView?.height ?: 0
         val diagnostics = keyboardView?.renderDiagnostics() ?: mapOf(
             "view_w" to 0,
@@ -586,6 +601,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         KeytaoRuntimeLog.event("lifecycle", "window_shown", KeytaoRuntimeLog.elapsedMs(started)) {
             put("mode", mode)
             put("host_h", hostHeight)
+            put("kb_top", keyboardTop)
             put("child_h", childHeight)
             diagnostics.forEach { (key, value) -> put(key, value) }
         }

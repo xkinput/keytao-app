@@ -16,6 +16,16 @@ import android.widget.PopupWindow
 import android.widget.TextView
 import kotlin.math.roundToInt
 
+internal fun resolveQuickAddPopupYOffset(
+    windowHeight: Int,
+    anchorTopInWindow: Int,
+    anchorHeight: Int,
+    marginPx: Int,
+): Int {
+    val fromWindowBottom = (windowHeight - anchorTopInWindow).coerceAtLeast(0)
+    return maxOf(fromWindowBottom, anchorHeight.coerceAtLeast(0)) + marginPx.coerceAtLeast(0)
+}
+
 /**
  * Lightweight native IME-attached PopupWindow for instant `ozz` / quick-add word entry.
  * Anchored directly to the IME keyboard window so zero SYSTEM_ALERT_WINDOW permission
@@ -85,8 +95,14 @@ class KeytaoQuickAddPopup(
         renderState()
         val anchorLocation = IntArray(2)
         anchor.getLocationInWindow(anchorLocation)
-        val screenHeight = context.resources.displayMetrics.heightPixels
-        val yOffset = (screenHeight - anchorLocation[1]).coerceAtLeast(anchor.height) + dp(8f)
+        val windowHeight = anchor.rootView?.height?.takeIf { it > 0 }
+            ?: context.resources.displayMetrics.heightPixels
+        val yOffset = resolveQuickAddPopupYOffset(
+            windowHeight = windowHeight,
+            anchorTopInWindow = anchorLocation[1],
+            anchorHeight = anchor.height,
+            marginPx = dp(8f),
+        )
         runCatching {
             popup.showAtLocation(anchor, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, yOffset)
         }.onFailure {

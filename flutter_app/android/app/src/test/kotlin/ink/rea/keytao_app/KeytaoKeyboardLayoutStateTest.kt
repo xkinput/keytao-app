@@ -241,4 +241,131 @@ class KeytaoKeyboardLayoutStateTest {
             ),
         )
     }
+
+    @Test
+    fun `full and one handed modes report keyboard top in full height ime window`() {
+        val fullPlan = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = 1_212,
+            hostHeight = 2_512,
+            hasLaidOutKeyboard = true,
+            keyboardTop = 1_687,
+            hostWindowY = 0,
+            decorHeight = 2_512,
+        )
+        assertEquals(
+            ImeWindowInsetsPlan(
+                contentTopInsets = 1_687,
+                visibleTopInsets = 1_687,
+                requestInsetsAfterLayout = false,
+                useEmptyTouchableRegion = false,
+            ),
+            fullPlan,
+        )
+
+        val oneHandedPlan = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.ONE_HANDED,
+            hostWidth = 1_212,
+            hostHeight = 2_512,
+            hasLaidOutKeyboard = true,
+            keyboardTop = 1_716,
+            hostWindowY = 20,
+            decorHeight = 2_532,
+        )
+        assertEquals(1_736, oneHandedPlan.contentTopInsets)
+        assertEquals(1_736, oneHandedPlan.visibleTopInsets)
+        assertFalse(oneHandedPlan.useEmptyTouchableRegion)
+    }
+
+    @Test
+    fun `floating mode keeps editor full height by reporting host bottom`() {
+        val plan = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FLOATING,
+            hostWidth = 1_212,
+            hostHeight = 2_512,
+            hasLaidOutKeyboard = true,
+            keyboardTop = 900,
+            hostWindowY = 0,
+            decorHeight = 2_512,
+        )
+        assertEquals(
+            ImeWindowInsetsPlan(
+                contentTopInsets = 2_512,
+                visibleTopInsets = 2_512,
+                requestInsetsAfterLayout = false,
+                useEmptyTouchableRegion = false,
+            ),
+            plan,
+        )
+    }
+
+    @Test
+    fun `unlaid out first frame falls back to window height and empty touchable region`() {
+        val beforeHostLayout = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = 0,
+            hostHeight = 0,
+            hasLaidOutKeyboard = false,
+            keyboardTop = 0,
+            hostWindowY = 0,
+            decorHeight = 2_512,
+        )
+        assertEquals(
+            ImeWindowInsetsPlan(
+                contentTopInsets = 2_512,
+                visibleTopInsets = 2_512,
+                requestInsetsAfterLayout = true,
+                useEmptyTouchableRegion = true,
+            ),
+            beforeHostLayout,
+        )
+
+        val beforeChildLayout = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = 1_212,
+            hostHeight = 2_512,
+            hasLaidOutKeyboard = false,
+            keyboardTop = 0,
+            hostWindowY = 0,
+            decorHeight = 0,
+        )
+        assertEquals(2_512, beforeChildLayout.contentTopInsets)
+        assertEquals(2_512, beforeChildLayout.visibleTopInsets)
+        assertTrue(beforeChildLayout.requestInsetsAfterLayout)
+        assertTrue(beforeChildLayout.useEmptyTouchableRegion)
+    }
+
+    @Test
+    fun `quick add popup offset stays anchored above keyboard inside full height window`() {
+        // Full-height window (2512px) with bottom-aligned keyboard (825px tall -> top at 1687px).
+        assertEquals(
+            850,
+            resolveQuickAddPopupYOffset(
+                windowHeight = 2_512,
+                anchorTopInWindow = 1_687,
+                anchorHeight = 825,
+                marginPx = 25,
+            ),
+        )
+        // Floating keyboard near the middle of the window keeps the popup above the keyboard.
+        assertEquals(
+            1_737,
+            resolveQuickAddPopupYOffset(
+                windowHeight = 2_512,
+                anchorTopInWindow = 800,
+                anchorHeight = 600,
+                marginPx = 25,
+            ),
+        )
+        // Unmeasured window height still clears the keyboard height.
+        assertEquals(
+            850,
+            resolveQuickAddPopupYOffset(
+                windowHeight = 0,
+                anchorTopInWindow = 0,
+                anchorHeight = 825,
+                marginPx = 25,
+            ),
+        )
+    }
 }

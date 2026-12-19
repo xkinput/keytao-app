@@ -28,6 +28,49 @@ internal fun resolveKeyboardBottomInsetDp(
     return maxOf(system, configuredInset)
 }
 
+internal data class ImeWindowInsetsPlan(
+    val contentTopInsets: Int,
+    val visibleTopInsets: Int,
+    val requestInsetsAfterLayout: Boolean,
+    val useEmptyTouchableRegion: Boolean,
+)
+
+/**
+ * Computes content/visible top insets for the full-height transparent IME window.
+ *
+ * Before the host and keyboard finish their first layout pass, fall back to the
+ * window height and an empty touchable region so the initial frame neither shrinks
+ * the underlying app to zero height nor intercepts touches above the keyboard.
+ */
+internal fun resolveImeWindowInsets(
+    mode: KeyboardLayoutMode,
+    hostWidth: Int,
+    hostHeight: Int,
+    hasLaidOutKeyboard: Boolean,
+    keyboardTop: Int,
+    hostWindowY: Int,
+    decorHeight: Int,
+): ImeWindowInsetsPlan {
+    if (hostWidth <= 0 || hostHeight <= 0 || !hasLaidOutKeyboard) {
+        val fallbackTop = (if (decorHeight > 0) decorHeight else hostHeight).coerceAtLeast(0)
+        return ImeWindowInsetsPlan(
+            contentTopInsets = fallbackTop,
+            visibleTopInsets = fallbackTop,
+            requestInsetsAfterLayout = true,
+            useEmptyTouchableRegion = true,
+        )
+    }
+    // Floating mode has always left the editor at full height.
+    val keyboardInset = if (mode == KeyboardLayoutMode.FLOATING) hostHeight else keyboardTop
+    val topInset = (hostWindowY + keyboardInset).coerceAtLeast(0)
+    return ImeWindowInsetsPlan(
+        contentTopInsets = topInset,
+        visibleTopInsets = topInset,
+        requestInsetsAfterLayout = false,
+        useEmptyTouchableRegion = false,
+    )
+}
+
 enum class KeyboardLayoutMode(val preferenceValue: String) {
     FULL("full"),
     ONE_HANDED("one_handed"),
@@ -90,6 +133,10 @@ data class KeyboardLayoutState(
         return heightScaleForFloatingWidth(floatingScale, isLandscape)
     }
 
+    /**
+     * Fallback host height calculation used only when measured with [android.view.View.MeasureSpec.UNSPECIFIED].
+     * In the standard full-height IME window, [KeytaoKeyboardHost.onMeasure] fills the window height directly.
+     */
     fun resolveHostHeight(
         availableHeight: Int,
         normalHeight: Int,
