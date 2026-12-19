@@ -1163,6 +1163,23 @@ final class KeyTaoIOSKeyboardView: UIView {
         layoutCandidateBackdrop()
     }
 
+    /// Keeps sibling host-attached backdrops and the iOS 26 Liquid Glass container
+    /// aligned with this view when its `frame.origin` shifts inside the container
+    /// (for example when the live translate bar or fused cloud bar inserts top inset)
+    /// without changing `bounds.size`.
+    func syncHostBackdropFrames() {
+        layoutCandidateBackdrop()
+        layoutKeyGlassBackdrop()
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let group = keyGlassGroup, let host = group.superview {
+            group.isHidden = bounds.isEmpty
+            if !group.isHidden {
+                group.frame = convert(bounds, to: host)
+            }
+        }
+        #endif
+    }
+
     private var usesNativeLiquidGlass: Bool {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { return theme.mobile.candidateBar.material == "liquid" }

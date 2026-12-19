@@ -91,6 +91,7 @@ final class KeyTaoIOSKeyboardLayoutStateStore {
 
 final class KeyTaoResizableKeyboardContainerView: UIView, UIGestureRecognizerDelegate {
     var onStateChanged: ((KeyTaoIOSKeyboardLayoutState, Bool) -> Void)?
+    var onLayoutSubviews: (() -> Void)?
 
     private var state = KeyTaoIOSKeyboardLayoutState(enabled: false, scale: 0.88)
     private var presentation = KeyTaoIOSKeyboardLayoutPresentation(
@@ -115,6 +116,11 @@ final class KeyTaoResizableKeyboardContainerView: UIView, UIGestureRecognizerDel
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupGesture()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayoutSubviews?()
     }
 
     func configure(

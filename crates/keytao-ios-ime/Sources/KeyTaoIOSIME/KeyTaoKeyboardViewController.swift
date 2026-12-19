@@ -111,7 +111,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     )
     private var currentTheme: KeyTaoImeTheme = .fallback
     private var aiPanel: KeyTaoIOSAiPanel?
-    private var aiLiveHeight: CGFloat { aiPanel?.live == true ? 36 : 0 }
+    private var aiLiveHeight: CGFloat { aiPanel?.live == true ? 38 : 0 }
     private var currentThemeCacheKey: String?
     private var rimeOptionsReloadStamp: String?
     private var lastPresentationLandscape: Bool?
@@ -235,6 +235,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         container.translatesAutoresizingMaskIntoConstraints = false
         container.onStateChanged = { [weak self] state, finished in
             self?.handleLayoutStateChanged(state, finished: finished)
+        }
+        container.onLayoutSubviews = { [weak self] in
+            self?.keyboardView?.syncHostBackdropFrames()
+            self?.layoutAiPanel()
         }
         let sideButton = UIButton(type: .system)
         sideButton.isHidden = true
@@ -2474,21 +2478,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func layoutAiPanel() {
-        guard let aiPanel, let keyboardView else { return }
-        let frame = keyboardView.frame
+        guard let aiPanel, let keyboardView, let container = keyboardView.superview else { return }
         aiPanel.frame = aiPanel.live
-            ? CGRect(x: frame.minX, y: frame.minY - aiLiveHeight, width: frame.width, height: aiLiveHeight)
-            : frame
+            ? CGRect(x: 0, y: 0, width: container.bounds.width, height: aiLiveHeight)
+            : container.bounds
     }
 
     private func closeAiPanel() {
         guard let aiPanel else { return }
-        let wasLive = aiPanel.live
         aiPanel.cancel()
         aiPanel.removeFromSuperview()
         self.aiPanel = nil
         keyboardView?.accessibilityElementsHidden = false
-        if wasLive { updateCloudBar() }
+        updateCloudBar()
     }
 
     private func captureAiSource() -> KeyTaoIOSAiSource? {
@@ -2549,6 +2551,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         aiPanel = panel
         keyboardView.accessibilityElementsHidden = true
         container.addSubview(panel)
+        updateCloudBar()
         layoutAiPanel()
         panel.open()
     }
@@ -2608,8 +2611,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let candidates = keyboardVisible && predictionAccess && inputAvailable
             && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
             ? currentState.cloudCandidates : []
-        let postCommit = aiLiveHeight == 0 && currentState.prediction && !candidates.isEmpty
-        let fused = aiLiveHeight == 0 && !candidates.isEmpty && !currentState.nativeCandidates.isEmpty
+        let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
+        let fused = aiPanel == nil && !candidates.isEmpty && !currentState.nativeCandidates.isEmpty
         let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
         let delta = inset - keyboardCloudInset.constant
         let visible = postCommit || fused
