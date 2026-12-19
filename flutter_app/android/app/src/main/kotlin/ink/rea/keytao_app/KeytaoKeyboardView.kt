@@ -5672,7 +5672,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (!config.keyPreviewEnabled || touch.longPressConsumed || keyboardDragging || functionPanelActive) return null
         val deltaX = touchDeltaX(touch, touch.currentX)
         val deltaY = touch.currentY - touch.downY
-        val swiping = touchSwipeDirection(touch, touch.currentX, touch.currentY) != SwipeDirection.TAP
+        val direction = touchSwipeDirection(touch, touch.currentX, touch.currentY)
+        val swiping = direction != SwipeDirection.TAP
         val key = if (swiping) touch.originKey else touch.key
         if (!isCharacterKey(key.spec)) return null
         if (!swiping) {
@@ -5681,6 +5682,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 inset(-hysteresis, -hysteresis)
             }
             if (!retained.contains(touch.currentX, touch.currentY)) return null
+        } else if (
+            (direction == SwipeDirection.UP || direction == SwipeDirection.DOWN) &&
+            !key.rect.contains(touch.currentX, touch.currentY) &&
+            !acceptsVerticalSwipeRelease(touch.currentX - touch.downX, deltaY, key.rect.width(), touchSlop * 2f)
+        ) {
+            return null
         }
         val command = resolveCommand(key.spec, deltaX, deltaY) ?: return null
         if (command.type !in setOf(KeyCommandTypes.INPUT, KeyCommandTypes.DIRECT_INPUT, KeyCommandTypes.RIME_INPUT)) {
@@ -8074,10 +8081,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         if (shouldAcceptKeyRelease(touch, x, y) && !touch.longPressConsumed) {
             val composingSpace = isSpaceKey(touch.key.spec) && hasActiveComposition()
+            val direction = if (composingSpace) SwipeDirection.TAP else touchSwipeDirection(touch, x, y)
+            val swiping = direction != SwipeDirection.TAP
+            val targetKey = if (swiping) touch.originKey else touch.key
             activateKey(
-                touch.key,
-                deltaX = if (composingSpace) 0f else touchDeltaX(touch, x),
-                deltaY = if (composingSpace) 0f else y - touch.downY,
+                targetKey,
+                deltaX = if (swiping) x - touch.downX else 0f,
+                deltaY = if (swiping) y - touch.downY else 0f,
                 feedbackAlreadyDelivered = true,
                 touch = fxTouch,
             )
@@ -8480,8 +8490,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             SwipeDirection.TAP -> return false
             else -> Unit
         }
-        val horizontalLimit = max(touchSlop * 2f, key.rect.width() * 0.65f)
-        return abs(x - touch.downX) <= horizontalLimit
+        return acceptsVerticalSwipeRelease(
+            dxPx = x - touch.downX,
+            dyPx = y - touch.downY,
+            keyWidthPx = touch.originKey.rect.width(),
+            minHorizontalLimitPx = touchSlop * 2f,
+        )
     }
 
     private fun resolvedKeyStyle(

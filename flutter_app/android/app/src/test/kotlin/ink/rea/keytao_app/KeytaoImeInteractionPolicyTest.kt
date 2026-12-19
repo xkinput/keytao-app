@@ -464,6 +464,22 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
+    fun `vertical swipe release accepts natural diagonal flicks and rejects wide sideways cancel`() {
+        val keyWidth = 32f
+        val minLimit = 16f
+        // Natural diagonal flick (~29° off vertical) that previously exceeded 0.65 * keyWidth (20.8dp).
+        assertTrue(acceptsVerticalSwipeRelease(25f, -45f, keyWidth, minLimit))
+        // Up to a 45° vertical cone scales with |dy|, eliminating dead zones on 4-way keys and higher thresholds.
+        assertTrue(acceptsVerticalSwipeRelease(50f, -50f, keyWidth, minLimit))
+        assertTrue(acceptsVerticalSwipeRelease(-60f, 65f, keyWidth, minLimit))
+        // Short flicks near lowered thresholds still tolerate up to one full key width of horizontal drift.
+        assertTrue(acceptsVerticalSwipeRelease(30f, -20f, keyWidth, minLimit))
+        // Wide sideways slide-off beyond both key width and |dy| still cancels.
+        assertFalse(acceptsVerticalSwipeRelease(90f, -35f, keyWidth, minLimit))
+        assertFalse(acceptsVerticalSwipeRelease(44f, 13f, keyWidth, minLimit))
+    }
+
+    @Test
     fun `left and right swipes never fall back`() {
         val leftOnly = swipeKey(swipes = false, left = true, right = false)
         assertEquals("L", resolve(leftOnly, -50f, 0f, english = true)?.value)

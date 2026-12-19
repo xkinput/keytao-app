@@ -203,6 +203,26 @@ internal fun swipeDirection(dx: Float, dy: Float, thresholdPx: Float, horizontal
     }
 }
 
+// Allow natural diagonal up/down flicks within a 45-degree vertical cone (|dx| <= |dy|)
+// as well as at least one full key width for short flicks, while still rejecting wide
+// horizontal slide-offs meant to cancel or retarget.
+internal fun verticalSwipeHorizontalLimit(
+    keyWidthPx: Float,
+    absDyPx: Float,
+    minHorizontalLimitPx: Float,
+): Float = maxOf(minHorizontalLimitPx, keyWidthPx, absDyPx)
+
+internal fun acceptsVerticalSwipeRelease(
+    dxPx: Float,
+    dyPx: Float,
+    keyWidthPx: Float,
+    minHorizontalLimitPx: Float,
+): Boolean = kotlin.math.abs(dxPx) <= verticalSwipeHorizontalLimit(
+    keyWidthPx = keyWidthPx,
+    absDyPx = kotlin.math.abs(dyPx),
+    minHorizontalLimitPx = minHorizontalLimitPx,
+)
+
 internal fun longPressCommand(key: KeySpec, english: Boolean, modeAction: KeyCommand): KeyCommand =
     (if (english) key.asciiLongPress else null)
         ?: key.longPress

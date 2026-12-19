@@ -2537,12 +2537,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
         let composingSpace = isSpaceKey(finishedTouch.key.spec) && hasActiveComposition
-        // A left/right swipe only counts on the key the touch started on, never after a slide-retarget.
-        let onOriginKey = finishedTouch.keyIndex == finishedTouch.originKeyIndex
+        let direction: KeyTaoSwipeDirection = composingSpace ? .tap : keyTaoSwipeDirection(
+            dx: point.x - finishedTouch.touchStart.x,
+            dy: point.y - finishedTouch.touchStart.y,
+            threshold: config.swipeThresholdDp,
+            horizontalEnabled: finishedTouch.keyIndex == finishedTouch.originKeyIndex
+                && horizontalSwipeEnabled(finishedTouch.originKey.spec)
+        )
+        let swiping = direction != .tap
+        let targetKey = swiping ? finishedTouch.originKey : finishedTouch.key
         guard let command = resolveCommand(
-            finishedTouch.key.spec,
-            deltaX: onOriginKey ? point.x - finishedTouch.touchStart.x : 0,
-            deltaY: composingSpace ? 0 : point.y - finishedTouch.touchStart.y
+            targetKey.spec,
+            deltaX: swiping ? point.x - finishedTouch.touchStart.x : 0,
+            deltaY: swiping ? point.y - finishedTouch.touchStart.y : 0
         ) else {
             return
         }
@@ -2671,8 +2678,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard abs(deltaY) >= config.swipeThresholdDp else {
             return false
         }
-        let horizontalLimit = max(CGFloat(16), touch.key.rect.width * 0.65)
-        return abs(point.x - touch.touchStart.x) <= horizontalLimit
+        return keyTaoAcceptsVerticalSwipeRelease(
+            dx: point.x - touch.touchStart.x,
+            dy: deltaY,
+            keyWidth: touch.originKey.rect.width,
+            minHorizontalLimit: 16
+        )
     }
 
     private func isCharacterKey(_ key: KeyTaoKeySpec) -> Bool {
@@ -5481,12 +5492,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         // As on release: left/right only while the touch is still on the key it started on.
         let deltaX = touch.keyIndex == touch.originKeyIndex ? touch.currentTouchPoint.x - touch.touchStart.x : 0
         let deltaY = touch.currentTouchPoint.y - touch.touchStart.y
-        let swiping = keyTaoSwipeDirection(
+        let direction = keyTaoSwipeDirection(
             dx: deltaX,
             dy: deltaY,
             threshold: config.swipeThresholdDp,
             horizontalEnabled: horizontalSwipeEnabled(touch.originKey.spec)
-        ) != .tap
+        )
+        let swiping = direction != .tap
         let key = swiping ? touch.originKey : touch.key
         guard isCharacterKey(key.spec) else {
             return nil
@@ -5499,6 +5511,15 @@ final class KeyTaoIOSKeyboardView: UIView {
             guard retainedRect.contains(touch.currentTouchPoint) else {
                 return nil
             }
+        } else if (direction == .up || direction == .down),
+                  !key.rect.contains(touch.currentTouchPoint),
+                  !keyTaoAcceptsVerticalSwipeRelease(
+                      dx: touch.currentTouchPoint.x - touch.touchStart.x,
+                      dy: deltaY,
+                      keyWidth: key.rect.width,
+                      minHorizontalLimit: 16
+                  ) {
+            return nil
         }
         guard let command = resolveCommand(key.spec, deltaX: deltaX, deltaY: deltaY), [
             KeyTaoCommandType.input,

@@ -685,6 +685,30 @@ func keyTaoSwipeDirection(dx: CGFloat, dy: CGFloat, threshold: CGFloat, horizont
     return .tap
 }
 
+/// Allow natural diagonal up/down flicks within a 45-degree vertical cone (|dx| <= |dy|)
+/// as well as at least one full key width for short flicks, while still rejecting wide
+/// horizontal slide-offs meant to cancel or retarget.
+func keyTaoVerticalSwipeHorizontalLimit(
+    keyWidth: CGFloat,
+    absDy: CGFloat,
+    minHorizontalLimit: CGFloat = 16
+) -> CGFloat {
+    max(minHorizontalLimit, max(keyWidth, absDy))
+}
+
+func keyTaoAcceptsVerticalSwipeRelease(
+    dx: CGFloat,
+    dy: CGFloat,
+    keyWidth: CGFloat,
+    minHorizontalLimit: CGFloat = 16
+) -> Bool {
+    abs(dx) <= keyTaoVerticalSwipeHorizontalLimit(
+        keyWidth: keyWidth,
+        absDy: abs(dy),
+        minHorizontalLimit: minHorizontalLimit
+    )
+}
+
 /// The fields of one key that a swipe can resolve to.
 struct KeyTaoSwipeKey<Command> {
     var swipeUp: Command?

@@ -1110,6 +1110,11 @@ do {
     expect(keyTaoSwipeDirection(dx: 40, dy: 40, threshold: 34, horizontalEnabled: true), .down, "a diagonal tie stays vertical")
     expect(keyTaoSwipeDirection(dx: 50, dy: 40, threshold: 34, horizontalEnabled: false), .down, "no left/right: dy alone decides")
     expect(keyTaoSwipeDirection(dx: 50, dy: 10, threshold: 34, horizontalEnabled: false), .tap, "no left/right: sideways is a tap")
+    expect(keyTaoAcceptsVerticalSwipeRelease(dx: 25, dy: -45, keyWidth: 32), true, "diagonal vertical flick within 45 deg is accepted")
+    expect(keyTaoAcceptsVerticalSwipeRelease(dx: 50, dy: -50, keyWidth: 32), true, "45 deg cone scales with |dy|")
+    expect(keyTaoAcceptsVerticalSwipeRelease(dx: 30, dy: -20, keyWidth: 32), true, "short flick accepts up to one key width horizontally")
+    expect(keyTaoAcceptsVerticalSwipeRelease(dx: 90, dy: -35, keyWidth: 32), false, "wide horizontal slide-off still cancels")
+    expect(keyTaoAcceptsVerticalSwipeRelease(dx: 44, dy: 13, keyWidth: 32), false, "sideways slide with small vertical drift still cancels")
 }
 
 // Unified non-linear motion curve (cubic-bezier(0.22, 1.0, 0.36, 1.0))
