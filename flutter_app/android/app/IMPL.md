@@ -99,7 +99,7 @@ Android 不需要像 macOS TIS 或 Windows TSF 那样写系统注册表/输入�
 
 空帧自愈：`rebuildInteractiveRects()` 遇到零尺寸时保留已有矩形；全高符号层没有行时回退到 letters 并延后记录 `error/config_rows_empty`。`onDraw` 结束时，尺寸有效、候选面板未展开且按键/工具栏矩形均为空，则每次 `onStartInputView` 会话最多重建一次并请求下一动画帧，延后记录 `render/empty_frame` 的 layer、rows、panel、schema_ready，布尔门禁防止循环。内容过渡起点和进度统一使用 `SystemClock.uptimeMillis()`，完成日志通过 `post` 离开 draw 后发送；draw 内不执行 JNI 或日志 IO。
 
-Insets 规则：输入法窗口固定为满屏高度（`applyFullHeightImeWindow`），键盘在宿主内部贴底布局，`onComputeInsets` 把键盘顶边作为 content/visible top Insets 上报，触区仍只覆盖键盘（含云候选栏与左右切换按钮）。这样做的原因是系统侧的窗口判定：Gboard、搜狗、百度等输入法都是「满屏窗口 + 上报键盘顶边」，华为 EMUI/HarmonyOS 的智慧多窗/悬浮窗避让只认这种形态；窗口若只有键盘那么高，`mGivenContentInsets`/`mGivenVisibleInsets` 全为 0，系统拿不到键盘起点，悬浮窗会被键盘遮住而不会自动上移（实测：Gboard 上报 `[0,1715]`、触区为键盘区，微信悬浮窗上移 274px；修复后键道上报 `[0,1687]`、触区 (0,1791)-(1212,2616)，悬浮窗同样上移）。FULL/ONE_HANDED/FLOATING 共用这一满屏窗口，紧凑布局（单手、悬浮）在窗口内自行定位并缩小触区；FLOATING 仍把 content/visible top Insets 设为 host 在窗口内的底边，触区尚不可用时先设为 `host.height`，host 第一次有效布局后追加一次 `requestLayout()` 让系统重算 Insets。
+Insets 规则：输入法窗口固定为全透明满屏高度（`applyFullHeightImeWindow`，覆盖 `onCreateInputView`/`setInputView`/`onStartInputView`/`onWindowShown`/`onConfigurationChanged`），宿主填满窗口高度并在 `onLayout` 中将键盘贴底布局，`onComputeInsets` 将键盘顶边作为 content/visible top Insets 上报，触区仅覆盖键盘（含云候选栏、AI 面板与单手切换按钮）。这样系统窗口管理器（包括华为 EMUI/HarmonyOS 智慧多窗悬浮窗避让等）能拿到非零键盘顶边起点而非零 Insets，与主流第三方输入法窗口形态一致。FULL/ONE_HANDED/FLOATING 共用满屏窗口；FLOATING 将 content/visible top Insets 设为 host 底边以保持底层编辑器全高；首帧宿主或键盘尚未完成有效布局时，将 content/visible top Insets 兜底为窗口高度并清空触区，待首次有效布局后仅追加一次 `requestLayout()` 触发系统重算 Insets。
 
 当前实现是一进程一个 service session。Android framework 通常一个输入法 service 同时服务当前 focus editor；如果后续要支持多 display、多窗口并发或更细粒度 input context，可以把 session 生命周期从 service 级下沉到 editor/input connection 级。
 
@@ -528,7 +528,7 @@ Android 特有部分是软键盘布局、hint、上下滑手势和打开 App 页
 - `onUpdateSelection()` 外部光标移动后放弃 composition；`onStartInput(restarting)` 先 `finishComposingText()`。
 - 选区退格用 `commitText("", 1)`，周边文本请求限制在 2048 字符并复用 `BreakIterator`。
 - 注入按键统一带 `FLAG_SOFT_KEYBOARD or FLAG_KEEP_TOUCH_MODE` 与 `uptimeMillis` 时间戳。
-- 键盘底部避让读 `WindowInsets`（`navigationBars` + `systemGestures`），配置里的 `keyboardBottomInsetDp` 只作为额外偏移量。
+- 键盘底部避让默认读 `WindowInsets`（`navigationBars` + `systemGestures`，无上报时按 `navigationBars` → `48dp` 兜底），配置里的 `keyboardBottomInsetDp` 作为下限偏移量；用户显式开启「键盘贴底显示」时无条件归零，避免部分 ROM 上报非零导航栏 inset 导致开关失效。
 - 按键反馈联动系统开关：`Settings.System.HAPTIC_FEEDBACK_ENABLED` / `SOUND_EFFECTS_ENABLED`，振动带 `VibrationAttributes.USAGE_TOUCH`，并按键型播放 `FX_KEYPRESS_STANDARD/SPACEBAR/DELETE/RETURN`。
 - 自绘键盘的无障碍虚拟节点（`ExploreByTouchHelper`）：键帽、候选、展开候选、工具栏都可被 TalkBack 触摸探索并双击激活。
 - 输入法切换出口：功能面板「切换输入法」/「输入法列表」，字母层 `123` 键长按切下一个输入法。

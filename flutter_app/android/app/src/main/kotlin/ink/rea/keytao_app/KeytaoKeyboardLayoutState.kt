@@ -3,13 +3,15 @@ package ink.rea.keytao_app
 import android.content.Context
 import java.io.File
 
+/** Three-button navigation bar height, used only when the window reports nothing. */
+internal const val DEFAULT_KEYBOARD_BOTTOM_INSET_DP = 48
+
 /**
- * Bottom avoidance for the keyboard window, in dp.
+ * Resolves the keyboard bottom avoidance inset in dp.
  *
- * [flushBottom] is a user choice, not something the system can veto: the old
- * `navigationInset == 0` gate made the toggle a no-op on devices whose IME
- * window reports a navigation bar inset even when no bar is on screen (Huawei
- * EMUI/HarmonyOS does this), so the keyboard always kept a 48dp band.
+ * When [flushBottom] is enabled by the user, return 0 unconditionally so devices
+ * whose IME window reports a non-zero navigation bar inset without a visible bar
+ * (such as EMUI/HarmonyOS) still honor the toggle.
  */
 internal fun resolveKeyboardBottomInsetDp(
     systemInset: Int,
@@ -25,9 +27,6 @@ internal fun resolveKeyboardBottomInsetDp(
     }
     return maxOf(system, configuredInset)
 }
-
-/** Three-button navigation bar height, used only when the window reports nothing. */
-internal const val DEFAULT_KEYBOARD_BOTTOM_INSET_DP = 48
 
 enum class KeyboardLayoutMode(val preferenceValue: String) {
     FULL("full"),
@@ -218,48 +217,24 @@ class KeytaoKeyboardLayoutStateStore(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
     // The app and the IME run in separate processes with separate preference caches.
     private val flushBottomFile = File(context.filesDir, "keyboard-flush-bottom")
-    // The band this setting collapses is what makes the keyboard look detached from
-    // the screen edge, so it starts collapsed and only an explicit "off" marker
-    // brings it back. A single "on" marker could not express that default, so a
-    // reinstall silently restored the band.
-    private val keepBottomInsetFile = File(context.filesDir, "keyboard-keep-bottom-inset")
 
     var flushBottom: Boolean
-        get() = !keepBottomInsetFile.isFile
+        get() = flushBottomFile.isFile
         set(enabled) {
             if (enabled) {
-                if (keepBottomInsetFile.isFile) {
-                    check(keepBottomInsetFile.delete()) {
-                        "Could not save the keyboard bottom inset setting"
-                    }
-                }
                 check(flushBottomFile.createNewFile() || flushBottomFile.isFile) {
                     "Could not save the keyboard bottom inset setting"
                 }
-            } else {
-                check(keepBottomInsetFile.createNewFile() || keepBottomInsetFile.isFile) {
+            } else if (flushBottomFile.isFile) {
+                check(flushBottomFile.delete()) {
                     "Could not reset the keyboard bottom inset setting"
-                }
-                if (flushBottomFile.isFile) {
-                    check(flushBottomFile.delete()) {
-                        "Could not reset the keyboard bottom inset setting"
-                    }
                 }
             }
         }
 
-    /** Back to the built-in default: the bottom band is collapsed. */
+    /** Restores the default bottom-inset avoidance behavior. */
     fun resetFlushBottom() {
-        if (keepBottomInsetFile.isFile) {
-            check(keepBottomInsetFile.delete()) {
-                "Could not reset the keyboard bottom inset setting"
-            }
-        }
-        if (flushBottomFile.isFile) {
-            check(flushBottomFile.delete()) {
-                "Could not reset the keyboard bottom inset setting"
-            }
-        }
+        flushBottom = false
     }
 
     fun load(isLandscape: Boolean, fallback: FloatingKeyboardProfile): KeyboardLayoutState {

@@ -67,6 +67,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         requestLayout()
     }
     val keyboardTop: Int get() = getChildAt(0)?.top ?: 0
+    val hasLaidOutKeyboard: Boolean
+        get() = getChildAt(0)?.let { it.width > 0 && it.height > 0 } == true
     private val sideSwitchView = KeyboardSideSwitchView(context).apply {
         visibility = View.GONE
         setOnClickListener {
@@ -213,16 +215,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             MeasureSpec.makeMeasureSpec((availableHeight - cloudBandHeight).coerceAtLeast(1), MeasureSpec.AT_MOST),
         )
 
-        val desiredHeight = layoutState.resolveHostHeight(
-            availableHeight = availableHeight,
-            normalHeight = normalHeightPx,
-            childHeight = cloudBandHeight + child.measuredHeight + if (layoutState.mode == KeyboardLayoutMode.FULL) {
-                paddingTop + paddingBottom
-            } else {
-                0
-            },
-            margin = marginPx,
-        )
         sideSwitchView.measure(
             MeasureSpec.makeMeasureSpec(sideSwitchView.layoutParams.width, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(sideSwitchView.layoutParams.height, MeasureSpec.EXACTLY),
@@ -237,19 +229,27 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 MeasureSpec.makeMeasureSpec(if (panel.live) cloudBarHeight else child.measuredHeight, MeasureSpec.EXACTLY),
             )
         }
-        // The IME window is full height so the window manager can learn where the
-        // keyboard starts from the visible insets (Huawei floating windows key
-        // their avoidance off that). The host therefore fills whatever height the
-        // window gives it; the keyboard itself is pinned to the bottom in onLayout.
+        // Fill the full IME window height so onComputeInsets reports the real keyboard
+        // top to the window manager; the keyboard itself is bottom-aligned in onLayout.
         val specMode = MeasureSpec.getMode(heightMeasureSpec)
-        val specSize = MeasureSpec.getSize(heightMeasureSpec)
+        val measuredHeight = if (specMode == MeasureSpec.UNSPECIFIED) {
+            val desiredHeight = layoutState.resolveHostHeight(
+                availableHeight = availableHeight,
+                normalHeight = normalHeightPx,
+                childHeight = cloudBandHeight + child.measuredHeight + if (layoutState.mode == KeyboardLayoutMode.FULL) {
+                    paddingTop + paddingBottom
+                } else {
+                    0
+                },
+                margin = marginPx,
+            )
+            resolveSize(desiredHeight, heightMeasureSpec)
+        } else {
+            MeasureSpec.getSize(heightMeasureSpec).coerceAtLeast(1)
+        }
         setMeasuredDimension(
             resolveSize(width, widthMeasureSpec),
-            if (specMode == MeasureSpec.UNSPECIFIED) {
-                resolveSize(desiredHeight, heightMeasureSpec)
-            } else {
-                specSize.coerceAtLeast(1)
-            },
+            measuredHeight,
         )
     }
 

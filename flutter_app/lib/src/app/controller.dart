@@ -6693,9 +6693,7 @@ class AppController extends ChangeNotifier {
     if (isAndroid) await _requireStorage();
     if (isAndroid && resetKeyboardLayout) {
       await android.resetKeyboardLayout();
-      // The native reset restores the collapsed bottom band, so the mirrored
-      // switch state has to say the same.
-      ime = {...?ime, 'keyboardFlushBottom': true};
+      ime = {...?ime, 'keyboardFlushBottom': false};
     } else if (isIos && resetKeyboardLayout) {
       await core.applyKeyboard(id: 'keytao.qwerty26');
     }
