@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
+import '../app/options.dart' show keytaoWordPlatformUrl;
 import '../billing/billing_service.dart'
     show DirectBillingService, StoreBillingService;
 import 'login.dart';
@@ -21,6 +21,7 @@ Future<void> showAiSubscriptionDialog(
   unawaited(controller.refreshAiEntitlement());
   final result = showFDialog<void>(
     context: context,
+    useSafeArea: controller.isMobile,
     builder: (context, _, animation) =>
         AiSubscriptionDialog(controller: controller, entryReason: reason),
   );
@@ -46,6 +47,8 @@ class AiCurrentPlanCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final entitlement = controller.aiEntitlement;
     final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final muted = typography.sm.copyWith(color: colors.mutedForeground);
     final plan = switch (entitlement) {
       final state? when state.unlimited => '无限会员',
       final state? when state.trial =>
@@ -61,7 +64,8 @@ class AiCurrentPlanCard extends StatelessWidget {
       },
       _ => '免费版',
     };
-    final action = controller.accountUser == null || entitlement?.canClaimTrial == true
+    final action =
+        controller.accountUser == null || entitlement?.canClaimTrial == true
         ? '开启试用'
         : entitlement?.unlimited == true
         ? '查看'
@@ -70,63 +74,148 @@ class AiCurrentPlanCard extends StatelessWidget {
         : showUsage
         ? '订阅'
         : '升级';
+    final expiry = DateTime.tryParse(
+      entitlement?.data['expiresAt'] as String? ?? '',
+    );
+    final expiryLabel =
+        expiry != null && entitlement?.active == true && !entitlement!.unlimited
+        ? '${MaterialLocalizations.of(context).formatCompactDate(expiry.toLocal())} 到期'
+        : null;
     void open() => showAiSubscriptionDialog(context, controller);
 
-    return Container(
-      padding: const EdgeInsets.all(12),
+    return DecoratedBox(
       decoration: BoxDecoration(
+        color: colors.card,
         border: Border.all(color: colors.border),
         borderRadius: BorderRadius.circular(12),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 10,
-        children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              const Text('当前计划'),
-              OutlinedButton(
-                onPressed: open,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colors.primary,
-                  backgroundColor: colors.primary.withValues(alpha: .08),
+      child: Padding(
+        padding: EdgeInsets.all(controller.isMobile ? 14 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '当前计划',
+                      style: muted.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    OutlinedButton(
+                      onPressed: open,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: colors.primary,
+                        backgroundColor: colors.primary.withValues(alpha: .08),
+                        side: BorderSide(
+                          color: colors.primary.withValues(alpha: .28),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: Text(plan),
+                    ),
+                    if (expiryLabel != null && showUsage)
+                      Text(expiryLabel, style: typography.xs.copyWith(color: colors.mutedForeground)),
+                  ],
                 ),
-                child: Text(plan),
+                ActionButton(action, primary: true, compact: true, onPress: open),
+              ],
+            ),
+            if (showUsage) ...[
+              Divider(height: 1, color: colors.border),
+              AiUsageSummary(
+                controller: controller,
+                compact: true,
+                showStatusHeader: false,
               ),
-              ActionButton(action, primary: true, onPress: open),
             ],
-          ),
-          if (showUsage) AiUsageSummary(controller: controller),
-        ],
+          ],
+        ),
       ),
     );
   }
 }
 
 class AiUsageSummary extends StatelessWidget {
-  const AiUsageSummary({super.key, required this.controller});
+  const AiUsageSummary({
+    super.key,
+    required this.controller,
+    this.compact = false,
+    this.showStatusHeader = true,
+  });
   final AppController controller;
+  final bool compact;
+  final bool showStatusHeader;
 
   @override
   Widget build(BuildContext context) {
     final entitlement = controller.aiEntitlement;
-    if (controller.accountUser == null) return const Text('登录领取 3 天免费试用');
-    if (entitlement == null) {
-      return Text(controller.aiEntitlementError ?? '正在读取 AI 用量…');
+    final palette = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final muted = typography.sm.copyWith(color: palette.mutedForeground);
+    if (controller.accountUser == null) {
+      return Text('登录领取 3 天免费试用', style: muted);
     }
-    if (entitlement.unlimited) return const Text('AI 服务已激活 · 不限额度');
+    if (entitlement == null) {
+      final error = controller.aiEntitlementError;
+      if (error != null) {
+        return Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 6,
+          children: [
+            Text(error, style: typography.sm.copyWith(color: palette.error)),
+            TextButton(
+              onPressed: controller.refreshAiEntitlement,
+              child: const Text('重试'),
+            ),
+          ],
+        );
+      }
+      return Row(
+        spacing: 8,
+        children: [
+          const SizedBox.square(
+            dimension: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          Text('正在读取 AI 用量…', style: muted),
+        ],
+      );
+    }
+    if (entitlement.unlimited) {
+      return Text(
+        'AI 服务已激活 · 不限额度',
+        style: typography.sm.copyWith(fontWeight: FontWeight.w500),
+      );
+    }
     if (entitlement.canClaimTrial) {
       return Text(
         '可领取 ${entitlement.data['trialDays']} 天免费试用，含 '
         '${entitlement.data['trialPredictTotal']} 次联想和 '
         '${entitlement.data['trialTransformTotal']} 次润色与翻译。',
+        style: muted,
       );
     }
     if (!entitlement.active) {
-      return Text(entitlement.expired ? '订阅或试用已到期' : '当前账号尚未开通 AI 服务');
+      return Text(
+        entitlement.expired ? '订阅或试用已到期' : '当前账号尚未开通 AI 服务',
+        style: muted,
+      );
     }
 
     final usage = entitlement.usage;
@@ -138,53 +227,151 @@ class AiUsageSummary extends StatelessWidget {
       entitlement.data['expiresAt'] as String? ?? '',
     );
     final reset = DateTime.tryParse(usage['resetAt'] as String? ?? '');
-    final palette = context.theme.colors;
     final format = MaterialLocalizations.of(context);
-    final quotas = [
-      ('今日联想', 'dailyPredict', 'predict'),
-      ('今日润色', 'dailyTransform', 'transform'),
-      ('$total联想', 'monthlyPredict', 'predict'),
-      ('$total润色', 'monthlyTransform', 'transform'),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 7,
-      children: [
-        Text(
-          entitlement.trial
-              ? '试用中 · 剩余 ${entitlement.data['daysRemaining']} 天'
-              : '${entitlement.data['planName'] ?? 'AI 会员'} · 已订阅',
-          style: context.theme.typography.body.md.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        if (expiry != null)
-          Text('${format.formatCompactDate(expiry.toLocal())} 到期'),
-        for (final (label, key, kind) in quotas) ...[
-          Text('$label剩余  ${remaining[key]} / ${limits[key]}'),
+    const tabular = [FontFeature.tabularFigures()];
+    Widget quota(
+      String period,
+      String label,
+      String key,
+      String kind,
+    ) {
+      final limitNum = (limits[key] as num?) ?? 0;
+      final remainingNum = (remaining[key] as num?) ?? 0;
+      final ratio = limitNum > 0
+          ? (remainingNum / limitNum).clamp(0.0, 1.0)
+          : 0.0;
+      final exhausted = remaining[key] == 0 && bonus[kind] == 0;
+      final barColor = exhausted
+          ? palette.error
+          : ratio <= 0.2
+          ? const Color(0xFFD97706)
+          : palette.primary;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: compact ? 5 : 7,
+        children: [
+          if (compact)
+            Row(
+              children: [
+                Expanded(child: Text(label, style: muted)),
+                Expanded(
+                  flex: 2,
+                  child: Text(
+                    '${remaining[key]} / ${limits[key]}',
+                    textAlign: TextAlign.end,
+                    style: typography.sm.copyWith(
+                      fontFeatures: tabular,
+                      fontWeight: FontWeight.w500,
+                      color: exhausted ? palette.error : palette.foreground,
+                    ),
+                    semanticsLabel:
+                        '$period$label剩余 ${remaining[key]} / ${limits[key]}',
+                  ),
+                ),
+              ],
+            )
+          else
+            Text('$period$label剩余  ${remaining[key]} / ${limits[key]}'),
           LinearProgressIndicator(
-            minHeight: 4,
-            borderRadius: BorderRadius.circular(4),
-            color: palette.primary,
+            minHeight: 5,
+            borderRadius: BorderRadius.circular(5),
+            color: barColor,
             backgroundColor: palette.border,
-            value: (limits[key] as num) > 0
-                ? ((remaining[key] as num) / (limits[key] as num)).clamp(
-                    0.0,
-                    1.0,
-                  )
-                : 0,
+            value: ratio,
           ),
-          if (remaining[key] == 0 && bonus[kind] == 0)
+          if (exhausted)
             Text(
               key.startsWith('daily') && reset != null
-                  ? '$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
+                  ? '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
                         '${format.formatTimeOfDay(TimeOfDay.fromDateTime(reset.toLocal()))} 重置。'
-                  : '$label额度已用完，可查看升级选项。',
-              style: TextStyle(color: palette.error),
+                  : '$period$label额度已用完，可查看升级选项。',
+              style: (compact ? typography.xs : const TextStyle()).copyWith(
+                color: palette.error,
+              ),
             ),
         ],
+      );
+    }
+    final daily = [
+      quota('今日', '联想', 'dailyPredict', 'predict'),
+      quota('今日', '润色', 'dailyTransform', 'transform'),
+    ];
+    final monthly = [
+      quota(total, '联想', 'monthlyPredict', 'predict'),
+      quota(total, '润色', 'monthlyTransform', 'transform'),
+    ];
+    final status = Text(
+      entitlement.trial
+          ? '试用中 · 剩余 ${entitlement.data['daysRemaining']} 天'
+          : '${entitlement.data['planName'] ?? 'AI 会员'} · 已订阅',
+      style: typography.md.copyWith(
+        fontWeight: compact ? FontWeight.w600 : FontWeight.w700,
+      ),
+    );
+    final expiryLabel = expiry == null
+        ? null
+        : '${format.formatCompactDate(expiry.toLocal())} 到期';
+    Widget group(String heading, List<Widget> rows) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 10,
+      children: [
+        Text(
+          heading,
+          style: typography.xs.copyWith(
+            color: palette.mutedForeground,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        ...rows,
+      ],
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: compact ? 12 : 7,
+      children: [
+        if (compact) ...[
+          if (showStatusHeader) ...[
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                status,
+                if (expiryLabel != null) Text(expiryLabel, style: muted),
+              ],
+            ),
+            Divider(height: 1, color: palette.border),
+          ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const gap = 20.0;
+              final width = constraints.maxWidth;
+              final groupWidth = width >= 290 ? (width - gap) / 2 : width;
+              return Wrap(
+                spacing: gap,
+                runSpacing: 14,
+                children: [
+                  SizedBox(width: groupWidth, child: group('今日', daily)),
+                  SizedBox(width: groupWidth, child: group(total, monthly)),
+                ],
+              );
+            },
+          ),
+        ] else ...[
+          if (showStatusHeader) ...[
+            status,
+            if (expiryLabel != null) Text(expiryLabel),
+          ],
+          ...daily,
+          ...monthly,
+        ],
         if (bonus['predict'] != 0 || bonus['transform'] != 0)
-          Text('额外额度 · 联想 ${bonus['predict']} 次 · 润色 ${bonus['transform']} 次'),
+          Text(
+            '额外额度 · 联想 ${bonus['predict']} 次 · 润色 ${bonus['transform']} 次',
+            style: muted,
+          ),
       ],
     );
   }
@@ -205,17 +392,15 @@ class AiSubscriptionDialog extends StatefulWidget {
 
 class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   final _code = TextEditingController();
-  final _note = TextEditingController();
+  final _redeemFocus = FocusNode();
   bool _yearly = false;
   bool _busy = false;
   bool _redeemExpanded = false;
   String _tier = 'pro';
   String? _notice;
-  Map<String, dynamic>? _order;
-  Timer? _poll;
-  String? _pollingOrder;
   Object? _account;
   String? _catalogKey;
+  bool _loadingCatalog = false;
   Map<String, String> _prices = {};
 
   AppController get c => widget.controller;
@@ -233,7 +418,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     _loadCatalog();
   }
 
-  Future<void> _loadCatalog() async {
+  Future<void> _loadCatalog({bool force = false}) async {
     final store = _store;
     if (store == null) return;
     final ids =
@@ -244,15 +429,28 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
             .toList()
           ..sort();
     final key = ids.join(',');
-    if (_catalogKey == key) return;
+    if (!force && _catalogKey == key) return;
     _catalogKey = key;
     _prices = {};
+    if (mounted) {
+      setState(() => _loadingCatalog = ids.isNotEmpty);
+    } else {
+      _loadingCatalog = ids.isNotEmpty;
+    }
     try {
       final prices = await store.loadProducts(ids);
-      if (mounted && _catalogKey == key) setState(() => _prices = prices);
+      if (mounted && _catalogKey == key) {
+        setState(() {
+          _prices = prices;
+          _loadingCatalog = false;
+        });
+      }
     } catch (error) {
       if (mounted && _catalogKey == key) {
-        setState(() => _notice = errorText(error));
+        setState(() {
+          _loadingCatalog = false;
+          _notice = errorText(error);
+        });
       }
     }
   }
@@ -280,21 +478,15 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     final current = c.accountUser?.id;
     if (_account == current) return;
     _account = current;
-    _poll?.cancel();
     _code.clear();
-    _note.clear();
-    setState(() {
-      _order = null;
-      _notice = null;
-    });
+    setState(() => _notice = null);
   }
 
   @override
   void dispose() {
     c.removeListener(_accountChanged);
-    _poll?.cancel();
     _code.dispose();
-    _note.dispose();
+    _redeemFocus.dispose();
     super.dispose();
   }
 
@@ -313,120 +505,150 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     }
   }
 
-  void _schedulePoll(String orderNo) {
-    _poll?.cancel();
-    _poll = Timer(const Duration(seconds: 8), () async {
-      if (_order?['orderNo'] != orderNo) return;
-      if (_pollingOrder == orderNo) return;
-      _pollingOrder = orderNo;
-      try {
-        final order = await _direct.queryOrder(orderNo);
-        if (!mounted || _order?['orderNo'] != orderNo) return;
-        setState(() => _order = order);
-        if (order['status'] == 'PAID') await c.refreshAiEntitlement();
-        if (order['status'] == 'PENDING') _schedulePoll(orderNo);
-      } catch (error) {
-        if (!mounted || _order?['orderNo'] != orderNo) return;
-        setState(() => _notice = errorText(error));
-      } finally {
-        if (_pollingOrder == orderNo) _pollingOrder = null;
-      }
-    });
-  }
+  Future<void> _openWebBilling([String fragment = '']) => _run(() async {
+    final url = '$keytaoWordPlatformUrl/billing$fragment';
+    if (!await c.open(url)) {
+      throw StateError('无法打开网页，请手动访问 $url');
+    }
+  });
 
-  Future<void> _checkout(String plan, String channel) async {
+  Future<void> _redeemCode() => _run(() async {
+    final code = _code.text.trim();
+    if (code.isEmpty) throw StateError('请输入兑换码。');
     final account = _account;
-    final order = await _direct.purchase(plan, paymentMethod: channel);
+    await _direct.redeem(code);
     if (!mounted || account != _account) return;
-    setState(() => _order = order);
-    if (order['status'] == 'PENDING') {
-      _schedulePoll(order['orderNo'] as String);
-    } else if (order['status'] == 'PAID') {
-      await c.refreshAiEntitlement();
-    }
-    if (channel == 'AFDIAN') await _openCheckout(order['checkoutUrl']);
-  }
-
-  Future<void> _openCheckout(dynamic value) async {
-    final uri = value is String ? Uri.tryParse(value) : null;
-    if (uri == null ||
-        uri.scheme != 'https' ||
-        uri.host.isEmpty ||
-        !await c.open(uri.toString())) {
-      throw StateError('无法打开支付页面，请返回后重试。');
-    }
-  }
+    _code.clear();
+    setState(() => _notice = '兑换成功。');
+  });
 
   Widget _planCard(
     BuildContext context,
     String tier,
-    Map<String, dynamic>? plan,
-  ) {
+    Map<String, dynamic> plan, {
+    required bool stacked,
+  }) {
     final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final numbers = MaterialLocalizations.of(context);
     final selected = tier == _tier;
-    final (name, perk) = switch (tier) {
-      'lite' => ('轻享版 Lite', '适合偶尔联想与润色'),
-      'max' => ('旗舰版 Max', '适合高频写作与翻译'),
-      _ => ('专业版 Pro', '适合日常写作与翻译'),
+    final name = switch (tier) {
+      'lite' => '轻享版 Lite',
+      'max' => '旗舰版 Max',
+      _ => '专业版 Pro',
     };
-    final amount = plan?['priceFen'] as int?;
+    final amount = plan['priceFen'] as int?;
     final price = amount == null
         ? '—'
         : (amount / 100).toStringAsFixed(amount % 100 == 0 ? 0 : 2);
     final store = _store;
-    final displayPrice = store == null
-        ? '¥$price/${_yearly ? '年' : '月'}'
-        : _prices[plan?[store.productKey]] ?? '商店价格暂不可用';
+    final storePrice = store == null ? null : _prices[plan[store.productKey]];
+    final dark = colors.brightness == Brightness.dark;
+    final muted = typography.sm.copyWith(color: colors.mutedForeground);
+    final selectedFill = Color.alphaBlend(
+      colors.primary.withValues(alpha: dark ? .14 : .055),
+      colors.card,
+    );
+    final nameLabel = Wrap(
+      spacing: 6,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(name, style: typography.md.copyWith(fontWeight: FontWeight.w600)),
+        if (tier == 'pro')
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: colors.primary.withValues(alpha: dark ? .22 : .12),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              child: Text(
+                '推荐',
+                style: typography.xs.copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: colors.primary,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+    final storeFallback = _loadingCatalog ? '获取价格中…' : '暂不可用';
+    final priceLabel = Text.rich(
+      TextSpan(
+        text: store == null ? '¥$price' : storePrice ?? storeFallback,
+        children: [
+          if (store == null)
+            TextSpan(text: '/${_yearly ? '年' : '月'}', style: muted),
+        ],
+      ),
+      maxLines: 1,
+      softWrap: false,
+      overflow: TextOverflow.ellipsis,
+      textAlign: stacked ? TextAlign.end : TextAlign.start,
+      style: store != null && storePrice == null
+          ? typography.xs.copyWith(color: colors.mutedForeground)
+          : typography.lg.copyWith(
+              fontSize: stacked ? 20 : 28,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+    );
+    String quota(Object? value) =>
+        value is int ? numbers.formatDecimal(value) : '${value ?? '—'}';
+
     return Semantics(
       selected: selected,
       child: OutlinedButton(
         style: OutlinedButton.styleFrom(
           foregroundColor: colors.foreground,
-          alignment: Alignment.centerLeft,
+          alignment: Alignment.topLeft,
           side: BorderSide(
-            color: selected || tier == 'pro' ? colors.primary : colors.border,
-            width: selected ? 2 : 1,
+            color: selected ? colors.primary : colors.border,
+            width: selected ? 1.5 : 1,
           ),
-          backgroundColor: selected
-              ? colors.primary.withValues(alpha: .08)
-              : null,
-          padding: const EdgeInsets.all(14),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
+          backgroundColor: selected ? selectedFill : colors.card,
+          padding: EdgeInsets.symmetric(
+            horizontal: stacked ? 14 : 16,
+            vertical: stacked ? 11 : 14,
           ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
-        onPressed: _busy || _order?['status'] == 'PENDING'
-            ? null
-            : () => setState(() => _tier = tier),
+        onPressed: _busy ? null : () => setState(() => _tier = tier),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: 6,
+          spacing: stacked ? 4 : 7,
           children: [
-            Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
-            if (tier == 'pro')
-              Text('推荐', style: TextStyle(color: colors.primary)),
-            Text(
-              displayPrice,
-              style: context.theme.typography.body.lg.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            if (plan != null) ...[
-              Text(
-                '联想 ${plan['dailyPredictLimit']} 次/日 · ${plan['monthlyPredictLimit']} 次/月',
-              ),
-              Text(
-                '润色 ${plan['dailyTransformLimit']} 次/日 · ${plan['monthlyTransformLimit']} 次/月',
-              ),
+            if (stacked)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(child: nameLabel),
+                  const SizedBox(width: 8),
+                  priceLabel,
+                ],
+              )
+            else ...[
+              nameLabel,
+              priceLabel,
+              const SizedBox(height: 1),
             ],
-            Text(perk),
+            for (final (label, daily, monthly) in [
+              ('联想', 'dailyPredictLimit', 'monthlyPredictLimit'),
+              ('润色', 'dailyTransformLimit', 'monthlyTransformLimit'),
+            ])
+              Text(
+                '$label  ${quota(plan[daily])} 次/日  ·  ${quota(plan[monthly])} 次/月',
+                style: muted,
+              ),
           ],
         ),
       ),
     );
   }
 
-  static const _tiers = ['lite', 'pro', 'max'];
   static const _comparison = [
     ('lite', 600, 4900, 300, 6000, 20, 300),
     ('pro', 1200, 9900, 1200, 25000, 80, 1200),
@@ -444,30 +666,27 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           entitlement?.exhaustionReason ?? widget.entryReason,
         final reason => reason,
       };
-      final trialEnded =
-          reason == AiSubscriptionEntryReason.trialExpired ||
-          reason == AiSubscriptionEntryReason.trialExhausted;
       final (title, subtitle) = switch (reason) {
         AiSubscriptionEntryReason.trialExhausted ||
         AiSubscriptionEntryReason.trialExpired => (
           reason == AiSubscriptionEntryReason.trialExpired
               ? '你的 3 天免费体验已结束'
               : '你的体验用量已用完',
-          '感谢体验 KeyTao AI！订阅任意计划即可立即继续使用云端联想、上下文纠错与 AI 润色翻译，全平台账号通用。',
+          '选择方案，继续使用云端联想、纠错、润色与翻译。',
         ),
         AiSubscriptionEntryReason.dailyQuotaExceeded => (
           '今日 AI 用量已用完',
-          '当前额度将于明日 00:00 自动恢复；升级更高档位可立即获得更高每日与每月配额，继续畅快使用。',
+          '每日额度将于明日 00:00 重置。也可升级增加额度。',
         ),
         AiSubscriptionEntryReason.monthlyQuotaExceeded => (
           '本月 AI 用量已用完',
-          '升级更高档位或使用兑换码即可立即恢复使用。',
+          '升级方案可增加每月额度。',
         ),
         _ when entitlement?.active == true && !entitlement!.trial => (
-          'KeyTao AI 订阅与用量',
+          'KeyTao AI 订阅',
           '查看当前计划、剩余额度与升级选项。',
         ),
-        _ => ('欢迎订阅 KeyTao AI', '云端联想、上下文纠错、润色与翻译，全平台账号通用。'),
+        _ => ('KeyTao AI 订阅', '云端联想、上下文纠错、润色与翻译。'),
       };
       final cycle = _yearly ? 'yearly' : 'monthly';
       final plans = {
@@ -475,65 +694,63 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           if (plan['billingCycle'] == cycle) plan['tier'] as String: plan,
       };
       final colors = context.theme.colors;
-      final pending = _order?['status'] == 'PENDING';
+      final typography = context.theme.typography.body;
+      final muted = typography.sm.copyWith(color: colors.mutedForeground);
+      final mobile = c.isMobile;
       final store = _store;
+      final channels = store == null ? entitlement?.channels : null;
       final product = store == null
           ? null
           : plans[_tier]?[store.productKey] as String?;
       return Dialog(
         backgroundColor: colors.background,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: mobile ? 8 : 20,
+          vertical: mobile ? 8 : 20,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(mobile ? 14 : 12),
+          side: BorderSide(color: colors.border),
+        ),
+        clipBehavior: Clip.antiAlias,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
+          constraints: const BoxConstraints(maxWidth: 900),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+            padding: EdgeInsets.all(mobile ? 14 : 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 14,
+              spacing: mobile ? 12 : 16,
               children: [
-                Container(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 8, 16),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    gradient: LinearGradient(
-                      colors: [
-                        colors.primary.withValues(alpha: .13),
-                        colors.background,
-                      ],
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 5,
                         children: [
-                          const Expanded(child: Text('KeyTao AI')),
-                          IconButton(
-                            tooltip: '关闭',
-                            onPressed: () => Navigator.of(context).pop(),
-                            icon: const Icon(Icons.close),
+                          Text(
+                            title,
+                            style: typography.xl.copyWith(
+                              fontSize: mobile ? 21 : 24,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
+                          Text(subtitle, style: muted),
                         ],
                       ),
-                      Text(title, style: context.theme.typography.display.xl2),
-                      const SizedBox(height: 8),
-                      Text(subtitle),
-                      if (trialEnded)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: Chip(
-                            backgroundColor: Colors.amber.withValues(
-                              alpha: .18,
-                            ),
-                            label: Text(
-                              '体验已结束 · 订阅后立即恢复',
-                              style: TextStyle(color: colors.foreground),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      color: colors.foreground,
+                      style: IconButton.styleFrom(
+                        minimumSize: Size.square(mobile ? 44 : 36),
+                      ),
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
                 ),
                 DecoratedBox(
                   decoration: BoxDecoration(
@@ -542,8 +759,8 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: AiUsageSummary(controller: c),
+                    padding: EdgeInsets.all(mobile ? 12 : 16),
+                    child: AiUsageSummary(controller: c, compact: true),
                   ),
                 ),
                 if (c.accountUser == null)
@@ -563,81 +780,169 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     onPress: _busy ? null : () => _run(c.claimAiTrial),
                   )
                 else if (c.aiEntitlementError != null)
-                  ActionButton('刷新用量', onPress: c.refreshAiEntitlement),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: SegmentedButton<bool>(
-                    segments: [
-                      const ButtonSegment(value: false, label: Text('月付')),
-                      ButtonSegment(
-                        value: true,
-                        label: Text(store == null ? '年付省 32%' : '年付'),
-                      ),
-                    ],
-                    selected: {_yearly},
-                    onSelectionChanged: _busy || pending
-                        ? null
-                        : (values) => setState(() => _yearly = values.single),
+                  TextButton(
+                    onPressed: c.refreshAiEntitlement,
+                    child: const Text('刷新用量'),
                   ),
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 6,
+                  children: [
+                    Text(
+                      '订阅方案',
+                      style: typography.md.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 10,
+                      runSpacing: 6,
+                      children: [
+                        SegmentedButton<bool>(
+                          style: SegmentedButton.styleFrom(
+                            foregroundColor: colors.mutedForeground,
+                            selectedForegroundColor: colors.foreground,
+                            selectedBackgroundColor: colors.secondary,
+                            side: BorderSide(color: colors.border),
+                            minimumSize: Size(0, mobile ? 44 : 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          showSelectedIcon: false,
+                          segments: [
+                            const ButtonSegment(
+                              value: false,
+                              label: Text('月付'),
+                            ),
+                            ButtonSegment(
+                              value: true,
+                              label: Text(store == null ? '年付省 32%' : '年付'),
+                            ),
+                          ],
+                          selected: {_yearly},
+                          onSelectionChanged: _busy
+                              ? null
+                              : (values) =>
+                                    setState(() => _yearly = values.single),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
                 LayoutBuilder(
                   builder: (context, constraints) {
-                    final wide = constraints.maxWidth >= 660;
-                    return Wrap(
-                      spacing: 10,
-                      runSpacing: 10,
-                      children: [
-                        for (final (tier, monthly, yearly, dp, mp, dt, mt)
-                            in _comparison)
-                          if (entitlement == null || plans.containsKey(tier))
-                            SizedBox(
-                              width: wide
-                                  ? (constraints.maxWidth - 20) / _tiers.length
-                                  : constraints.maxWidth,
-                              child: _planCard(
-                                context,
-                                tier,
-                                plans[tier] ??
-                                    {
-                                      'priceFen': _yearly ? yearly : monthly,
-                                      'dailyPredictLimit': dp,
-                                      'monthlyPredictLimit': mp,
-                                      'dailyTransformLimit': dt,
-                                      'monthlyTransformLimit': mt,
-                                    },
-                              ),
+                    final stacked = mobile || constraints.maxWidth < 650;
+                    final cards = [
+                      for (final (tier, monthly, yearly, dp, mp, dt, mt)
+                          in _comparison)
+                        if (entitlement == null || plans.containsKey(tier))
+                          _planCard(
+                            context,
+                            tier,
+                            plans[tier] ??
+                                {
+                                  'priceFen': _yearly ? yearly : monthly,
+                                  'dailyPredictLimit': dp,
+                                  'monthlyPredictLimit': mp,
+                                  'dailyTransformLimit': dt,
+                                  'monthlyTransformLimit': mt,
+                                },
+                            stacked: stacked,
+                          ),
+                    ];
+                    return stacked
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: 8,
+                            children: cards,
+                          )
+                        : IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              spacing: 12,
+                              children: [
+                                for (final card in cards) Expanded(child: card),
+                              ],
                             ),
-                      ],
-                    );
+                          );
                   },
                 ),
                 if (store != null) ...[
-                  ActionButton(
-                    c.billingChannel == BillingChannel.appStore
-                        ? '通过 App Store 订阅'
-                        : '通过 Google Play 订阅',
-                    onPress:
+                  FilledButton(
+                    onPressed:
                         _busy ||
                             product == null ||
                             !_prices.containsKey(product) ||
                             c.accountUser == null
                         ? null
                         : () => _run(() => _storePurchase(product)),
+                    child: Text(
+                      c.billingChannel == BillingChannel.appStore
+                          ? '通过 App Store 订阅'
+                          : '通过 Google Play 订阅',
+                    ),
                   ),
-                  ActionButton(
-                    '恢复购买',
-                    onPress: _busy || c.accountUser == null
-                        ? null
-                        : () => _run(_restore),
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 12,
+                    runSpacing: 4,
+                    children: [
+                      Text('订阅按所选周期自动续订。', style: muted),
+                      Wrap(
+                        spacing: 4,
+                        children: [
+                          if (!_loadingCatalog &&
+                              product != null &&
+                              !_prices.containsKey(product))
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                foregroundColor: colors.primary,
+                              ),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _loadCatalog(force: true),
+                              child: const Text('刷新价格'),
+                            ),
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              foregroundColor: colors.foreground,
+                            ),
+                            onPressed: _busy || c.accountUser == null
+                                ? null
+                                : () => _run(_restore),
+                            child: const Text('恢复购买'),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                  const Text('订阅由应用商店管理，开启后按所选周期自动续订。'),
-                ] else if (entitlement != null)
-                  ..._directPayment(
-                    entitlement.channels,
-                    plans[_tier]?['slug'] as String?,
+                ] else
+                  ..._webManagedActions(
+                    context,
+                    canRedeem: channels == null || channels['redeemCode'] == true,
                   ),
                 if (_notice case final notice?)
-                  Text(notice, style: TextStyle(color: colors.foreground)),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: colors.secondary,
+                      border: Border.all(color: colors.border),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      child: Text(
+                        notice,
+                        style: typography.sm.copyWith(color: colors.foreground),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -646,127 +951,86 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     },
   );
 
-  List<Widget> _directPayment(Map<String, dynamic> channels, String? plan) {
-    final order = _order;
-    if (order != null) {
-      final status = order['status'];
-      final orderNo = order['orderNo'] as String;
-      return [
-        Text(switch (status) {
-          'PENDING' => '等待付款 · $orderNo',
-          'PAID' => '付款成功 · $orderNo',
-          _ => '订单已结束 · $orderNo',
-        }),
-        if (status == 'PENDING') ...[
-          Text('应付 ¥${(order['amountFen'] as int) / 100}'),
-          for (final (field, label) in [
-            ('qrCodeUrl', '支付二维码'),
-            ('wechatQrUrl', '微信收款码'),
-            ('alipayQrUrl', '支付宝收款码'),
-          ])
-            if (order[field] case final String imageUrl
-                when Uri.tryParse(imageUrl)?.scheme == 'https')
-              Column(
-                children: [
-                  Text(label),
-                  Image.network(
-                    imageUrl,
-                    width: 150,
-                    height: 150,
-                    errorBuilder: (_, _, _) => const Text('无法加载二维码，请尝试其他支付方式。'),
-                  ),
-                ],
-              ),
-          if (order['checkoutUrl'] is String)
-            ActionButton(
-              '打开支付页面',
-              onPress: () => _run(() => _openCheckout(order['checkoutUrl'])),
-            ),
-          if (order['memo'] case final String memo) ...[
-            Text(order['instructions'] as String? ?? ''),
-            ActionButton(
-              '复制订单附言 $memo',
-              onPress: () => Clipboard.setData(ClipboardData(text: memo)),
-            ),
-            TextField(
-              controller: _note,
-              maxLength: 200,
-              decoration: const InputDecoration(labelText: '付款备注'),
-            ),
-            ActionButton(
-              '提交付款备注',
-              onPress: _busy
-                  ? null
-                  : () => _run(() async {
-                      final note = _note.text.trim();
-                      if (note.isEmpty) throw StateError('请输入付款备注。');
-                      await c.submitAiPayerNote(orderNo, note);
-                      if (mounted && _order?['orderNo'] == orderNo) {
-                        setState(() => _notice = '付款备注已提交，等待核对。');
-                      }
-                    }),
-            ),
-          ],
-          ActionButton('继续查询订单', onPress: () => _schedulePoll(orderNo)),
-        ],
-        ActionButton(
-          '返回支付方式',
-          onPress: _busy
-              ? null
-              : () {
-                  _poll?.cancel();
-                  _note.clear();
-                  setState(() => _order = null);
-                },
-        ),
-      ];
-    }
+  List<Widget> _webManagedActions(
+    BuildContext context, {
+    required bool canRedeem,
+  }) {
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final muted = typography.xs.copyWith(color: colors.mutedForeground);
+    final quiet = TextButton.styleFrom(foregroundColor: colors.foreground);
+    final secondary = OutlinedButton.styleFrom(
+      foregroundColor: colors.foreground,
+      side: BorderSide(color: colors.border),
+    );
     return [
+      Divider(height: 1, color: colors.border),
+      Text(
+        '订阅升级与扫码付款将在 KeyTao 网页端完成并直接绑定当前账号，付款成功后应用内自动同步额度。',
+        style: muted,
+      ),
       Wrap(
-        spacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 10,
         runSpacing: 8,
         children: [
-          for (final (enabled, id, label) in [
-            (channels['lantuWechat'], 'LANTU_WECHAT', '微信支付'),
-            (channels['lantuAlipay'], 'LANTU_ALIPAY', '支付宝'),
-            (channels['afdian'], 'AFDIAN', '爱发电'),
-            ((channels['manualQr'] as Map?)?['enabled'], 'MANUAL_QR', '人工收款码'),
-          ])
-            if (enabled == true)
-              ActionButton(
-                label,
-                onPress: _busy || plan == null
-                    ? null
-                    : () => _run(() => _checkout(plan, id)),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              FilledButton(
+                onPressed: _busy ? null : () => _openWebBilling(),
+                child: const Text('前往网页升级与管理'),
               ),
+              OutlinedButton(
+                style: secondary,
+                onPressed: _busy ? null : () => _openWebBilling('#orders'),
+                child: const Text('查看我的订单'),
+              ),
+            ],
+          ),
+          if (canRedeem)
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (_redeemExpanded) ...[
+                  SizedBox(
+                    width: 216,
+                    child: TextField(
+                      controller: _code,
+                      focusNode: _redeemFocus,
+                      decoration: InputDecoration(
+                        labelText: '兑换码',
+                        border: const OutlineInputBorder(),
+                        enabledBorder: OutlineInputBorder(
+                          borderSide: BorderSide(color: colors.border),
+                        ),
+                      ),
+                      onSubmitted: (_) => _redeemCode(),
+                    ),
+                  ),
+                  TextButton(
+                    style: quiet,
+                    onPressed: _busy ? null : _redeemCode,
+                    child: const Text('确认兑换'),
+                  ),
+                ],
+                TextButton(
+                  key: const ValueKey('redeem-toggle'),
+                  style: quiet,
+                  onPressed: () {
+                    setState(() => _redeemExpanded = !_redeemExpanded);
+                    if (_redeemExpanded) _redeemFocus.requestFocus();
+                  },
+                  child: Text(_redeemExpanded ? '收起兑换码' : '兑换码激活'),
+                ),
+              ],
+            ),
         ],
       ),
-      if (channels['redeemCode'] == true) ...[
-        ActionButton(
-          '兑换码激活',
-          onPress: () => setState(() => _redeemExpanded = !_redeemExpanded),
-        ),
-        if (_redeemExpanded) ...[
-          TextField(
-            controller: _code,
-            decoration: const InputDecoration(labelText: '兑换码'),
-          ),
-          ActionButton(
-            '确认兑换',
-            onPress: _busy
-                ? null
-                : () => _run(() async {
-                    final code = _code.text.trim();
-                    if (code.isEmpty) throw StateError('请输入兑换码。');
-                    final account = _account;
-                    await _direct.redeem(code);
-                    if (!mounted || account != _account) return;
-                    _code.clear();
-                    setState(() => _notice = '兑换成功。');
-                  }),
-          ),
-        ],
-      ],
     ];
   }
 }

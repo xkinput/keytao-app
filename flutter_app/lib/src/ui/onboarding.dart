@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
@@ -8,49 +8,262 @@ import '../app/options.dart';
 import 'progress.dart';
 import 'app_icons.dart';
 import 'scheme_page.dart';
+import 'theme.dart';
 import 'widgets.dart';
 
-class AiSetupGuide extends StatelessWidget {
+class AiSetupGuide extends StatefulWidget {
   const AiSetupGuide({
     super.key,
     required this.controller,
     required this.enablePrediction,
     this.accessibility,
+    this.onOpenPlan,
   });
 
   final AppController controller;
   final VoidCallback? enablePrediction;
   final Widget? accessibility;
+  final VoidCallback? onOpenPlan;
+
+  @override
+  State<AiSetupGuide> createState() => _AiSetupGuideState();
+}
+
+class _AiSetupGuideState extends State<AiSetupGuide> {
+  bool _expanded = true;
 
   @override
   Widget build(BuildContext context) {
-    final active = controller.aiEntitlement?.active == true;
-    final prediction = controller.cloudPredictionSettings?.enabled == true;
-    return Column(
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final palette = AppPalette.of(context);
+    final muted = typography.xs.copyWith(color: colors.mutedForeground);
+    final active = widget.controller.aiEntitlement?.active == true;
+    final prediction = widget.controller.cloudPredictionSettings?.enabled == true;
+    final hasAccessibility = widget.accessibility != null;
+    final completedCount = (active ? 1 : 0) + (prediction ? 1 : 0);
+    final totalChecklistSteps = 2;
+    final ready = completedCount == totalChecklistSteps;
+
+    Widget badge(int step, bool done) => Container(
+      width: 20,
+      height: 20,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: done ? palette.successBackground : colors.secondary,
+        shape: BoxShape.circle,
+        border: done ? null : Border.all(color: colors.border),
+      ),
+      child: done
+          ? Icon(AppIcons.check, size: 12, color: palette.successForeground)
+          : Text(
+              '$step',
+              style: typography.xs.copyWith(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: colors.mutedForeground,
+              ),
+            ),
+    );
+
+    Widget stepRow({
+      required int step,
+      required bool done,
+      required String title,
+      String? subtitle,
+      Widget? trailing,
+      Widget? extra,
+    }) => Row(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 6,
+      spacing: 10,
       children: [
-        const Text('AI 完整使用引导'),
-        if (active)
-          const Text('✓ 登录并开通 AI 服务')
-        else
-          const Text('1. 在上方当前计划卡片登录或开启试用'),
-        if (prediction)
-          const Text('✓ 已开启云端联想')
-        else
-          ActionButton('2. 开启云端联想', onPress: enablePrediction),
-        if (accessibility case final permission?) ...[
-          const Text('3. 授予辅助功能权限'),
-          permission,
-          const Text('4. 在编辑器选中文字，按 ⌃⌥A 体验 AI 润色与翻译。'),
-        ] else
-          const Text('3. 在编辑器切换到 KeyTao，点击工具栏的 AI 按钮体验润色与翻译。'),
-        const FTextField(
-          label: Text('练习输入'),
-          hint: '在这里输入一句话，然后试用 AI 润色或翻译',
-          maxLines: 2,
+        Padding(padding: const EdgeInsets.only(top: 1), child: badge(step, done)),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 6,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 2,
+                      children: [
+                        Text(
+                          title,
+                          style: typography.sm.copyWith(
+                            fontWeight: FontWeight.w500,
+                            color: done ? colors.mutedForeground : colors.foreground,
+                          ),
+                        ),
+                        if (subtitle != null) Text(subtitle, style: muted),
+                      ],
+                    ),
+                  ),
+                  ?trailing,
+                ],
+              ),
+              ?extra,
+            ],
+          ),
         ),
       ],
+    );
+
+    final shortcutCap = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: colors.secondary,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Text(
+        '⌃⌥A',
+        style: typography.xs.copyWith(
+          fontWeight: FontWeight.w600,
+          color: colors.foreground,
+        ),
+      ),
+    );
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.card,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: EdgeInsets.all(widget.controller.isMobile ? 14 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          'AI 使用引导',
+                          style: typography.sm.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: ready
+                                ? palette.successBackground
+                                : colors.secondary,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            ready
+                                ? '核心配置已就绪'
+                                : '已完成 $completedCount / $totalChecklistSteps',
+                            style: typography.xs.copyWith(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: ready
+                                  ? palette.successForeground
+                                  : colors.mutedForeground,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(
+                    _expanded ? AppIcons.chevronUp : AppIcons.chevronDown,
+                    size: 16,
+                    color: colors.mutedForeground,
+                  ),
+                ],
+              ),
+            ),
+            if (_expanded) ...[
+              Divider(height: 1, color: colors.border),
+              stepRow(
+                step: 1,
+                done: active,
+                title: active ? '已登录并开通 AI 服务' : '登录并开通 AI 服务',
+                subtitle: active ? null : '登录后可免费开启 3 天试用体验',
+                trailing: !active && widget.onOpenPlan != null
+                    ? ActionButton(
+                        widget.controller.accountUser == null ? '去登录' : '去开通',
+                        compact: true,
+                        onPress: widget.onOpenPlan,
+                      )
+                    : null,
+              ),
+              stepRow(
+                step: 2,
+                done: prediction,
+                title: prediction ? '已开启云端联想' : '开启云端联想',
+                subtitle: prediction
+                    ? null
+                    : widget.enablePrediction == null
+                    ? '完成第 1 步登录后即可开启'
+                    : '输入时自动获取上下文智能联想与纠错',
+                trailing: !prediction && widget.enablePrediction != null
+                    ? ActionButton(
+                        '立即开启',
+                        compact: true,
+                        onPress: widget.enablePrediction,
+                      )
+                    : null,
+              ),
+              if (hasAccessibility)
+                stepRow(
+                  step: 3,
+                  done: false,
+                  title: '授予辅助功能权限',
+                  subtitle: '用于在浏览器、Electron 等应用中按 Tab 原地纠错和调用润色',
+                  extra: widget.accessibility,
+                ),
+              stepRow(
+                step: hasAccessibility ? 4 : 3,
+                done: false,
+                title: '体验 AI 润色与翻译',
+                extra: hasAccessibility
+                    ? Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('在下方或任意编辑器选中文字，按', style: muted),
+                          shortcutCap,
+                          Text('呼出 AI 润色与翻译。', style: muted),
+                        ],
+                      )
+                    : Text(
+                        '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色与翻译。',
+                        style: muted,
+                      ),
+              ),
+              Divider(height: 1, color: colors.border),
+              const FTextField(
+                label: Text('练习输入'),
+                hint: '在这里输入一句话，然后试用 AI 润色或翻译',
+                maxLines: 2,
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

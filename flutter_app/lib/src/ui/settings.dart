@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -596,7 +595,10 @@ class _SettingsCardState extends State<SettingsCard> {
   Widget _cloudPrediction(BuildContext context) {
     const title = '云端联想';
     final c = controller;
-
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final dark = colors.brightness == Brightness.dark;
+    final isMacOs = c.info.platform == BridgePlatform.macOs;
     final settings = c.cloudPredictionSettings;
     final editable = settings != null && c.accountUser != null && !c.busy;
     final reason =
@@ -608,90 +610,162 @@ class _SettingsCardState extends State<SettingsCard> {
       AiSubscriptionEntryReason.monthlyQuotaExceeded => '本月 AI 用量已用完',
       _ => null,
     };
+    const amber = Color(0xFFD97706);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 8,
+      spacing: 12,
       children: [
-        Text('KeyTao AI 智能服务', style: context.theme.typography.display.sm),
+        const EyebrowLabel('KeyTao AI 智能服务'),
         AiCurrentPlanCard(controller: c, showUsage: true),
         if (exhaustion != null)
           Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
-              color: const Color(0xFFFFB300).withValues(alpha: .14),
+              color: amber.withValues(alpha: dark ? .18 : .10),
+              border: Border.all(
+                color: amber.withValues(alpha: dark ? .45 : .32),
+              ),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Wrap(
-              spacing: 12,
-              runSpacing: 6,
+              alignment: WrapAlignment.spaceBetween,
               crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
-                Text(exhaustion),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 8,
+                  children: [
+                    Icon(
+                      AppIcons.alertCircle,
+                      size: 16,
+                      color: dark ? const Color(0xFFFBBF24) : amber,
+                    ),
+                    Text(
+                      exhaustion,
+                      style: typography.sm.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
                 ActionButton(
                   c.aiEntitlement!.trial || c.aiEntitlement!.expired
                       ? '继续订阅使用'
                       : '升级额度',
                   primary: true,
+                  compact: true,
                   onPress: () =>
                       showAiSubscriptionDialog(context, c, reason: reason),
                 ),
               ],
             ),
           ),
-        if (c.isMobile || Platform.isMacOS)
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.card,
+            border: Border.all(color: colors.border),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Padding(
+            padding: EdgeInsets.all(c.isMobile ? 14 : 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 10,
+              children: [
+                SwitchSetting(
+                  title,
+                  value: settings?.enabled ?? false,
+                  onChanged: editable
+                      ? (value) => c.saveCloudPrediction(enabled: value)
+                      : null,
+                ),
+                Text(
+                  '开启后，最近上屏的文字（以及开启输入中联想时的编码与本地候选）会发送到 KeyTao 服务器生成联想。',
+                  style: typography.xs.copyWith(color: colors.mutedForeground),
+                ),
+                if (c.accountUser == null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.secondary,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        Text(
+                          '请先登录 KeyTao 账号以开启云端联想',
+                          style: typography.xs.copyWith(
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                        ActionButton(
+                          '前往登录',
+                          compact: true,
+                          onPress: c.bridgeReady
+                              ? () => showAccountDialog(context, c)
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ),
+                if (settings != null && settings.enabled) ...[
+                  Divider(height: 1, color: colors.border),
+                  SwitchSetting(
+                    '输入中也联想',
+                    value: settings.composing,
+                    onChanged: editable
+                        ? (value) => c.saveCloudPrediction(composing: value)
+                        : null,
+                  ),
+                  ChoiceSetting<CloudPredictionTriggerDto>(
+                    label: '触发方式',
+                    value: settings.trigger,
+                    options: const {
+                      CloudPredictionTriggerDto.auto: '自动',
+                      CloudPredictionTriggerDto.space: '空格',
+                    },
+                    onChanged: editable
+                        ? (value) => c.saveCloudPrediction(trigger: value)
+                        : null,
+                  ),
+                  SliderSetting(
+                    label: '延迟',
+                    value: settings.delayMs.toDouble(),
+                    min: 200,
+                    max: 1000,
+                    divisions: 16,
+                    unit: ' ms',
+                    onChanged: editable
+                        ? (value) =>
+                              c.saveCloudPrediction(delayMs: value.round())
+                        : null,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (c.isMobile || isMacOs)
           AiSetupGuide(
             controller: c,
             enablePrediction: editable
                 ? () => c.saveCloudPrediction(enabled: true)
                 : null,
-            accessibility: Platform.isMacOS
-                ? const _ImeAccessibilityCard()
-                : null,
+            accessibility: isMacOs ? const _ImeAccessibilityCard() : null,
+            onOpenPlan: () => c.accountUser == null && c.bridgeReady
+                ? showAccountDialog(context, c)
+                : showAiSubscriptionDialog(context, c, reason: reason),
           ),
-        SwitchSetting(
-          title,
-          value: settings?.enabled ?? false,
-          onChanged: editable
-              ? (value) => c.saveCloudPrediction(enabled: value)
-              : null,
-        ),
-        Text(
-          '开启后，最近上屏的文字（以及开启输入中联想时的编码与本地候选）会发送到 KeyTao 服务器生成联想。',
-          style: context.theme.typography.body.xs.copyWith(
-            color: context.theme.colors.mutedForeground,
-          ),
-        ),
-        if (settings != null && settings.enabled) ...[
-          SwitchSetting(
-            '输入中也联想',
-            value: settings.composing,
-            onChanged: editable
-                ? (value) => c.saveCloudPrediction(composing: value)
-                : null,
-          ),
-          ChoiceSetting<CloudPredictionTriggerDto>(
-            label: '触发方式',
-            value: settings.trigger,
-            options: const {
-              CloudPredictionTriggerDto.auto: '自动',
-              CloudPredictionTriggerDto.space: '空格',
-            },
-            onChanged: editable
-                ? (value) => c.saveCloudPrediction(trigger: value)
-                : null,
-          ),
-          SliderSetting(
-            label: '延迟',
-            value: settings.delayMs.toDouble(),
-            min: 200,
-            max: 1000,
-            divisions: 16,
-            unit: ' ms',
-            onChanged: editable
-                ? (value) => c.saveCloudPrediction(delayMs: value.round())
-                : null,
-          ),
-        ],
       ],
     );
   }
@@ -2293,17 +2367,31 @@ class _ImeAccessibilityCardState extends State<_ImeAccessibilityCard>
 
     return DecoratedBox(
       decoration: BoxDecoration(
+        color: palette.ground,
         border: Border.all(color: palette.hairline),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 8,
           children: [
-            const Text('跨应用一键纠错权限（辅助功能）'),
-            StatusPill(label, color: color),
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  '跨应用一键纠错权限（辅助功能）',
+                  style: context.theme.typography.body.sm.copyWith(
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                StatusPill(label, color: color),
+              ],
+            ),
             if (description != null)
               Text(
                 description,

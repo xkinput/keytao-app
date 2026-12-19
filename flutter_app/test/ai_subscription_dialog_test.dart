@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -13,21 +14,41 @@ import 'package:keytao/src/ui/theme.dart';
 import 'view_fixture.dart';
 
 class _Controller extends ViewController {
-  _Controller({this.channel = BillingChannel.direct, String status = 'NONE'})
-    : super(BridgePlatform.macOs, appVersion: 'test', userRoot: '') {
+  _Controller({
+    BridgePlatform platform = BridgePlatform.macOs,
+    this.channel = BillingChannel.direct,
+    this.channels = const {
+      'lantuWechat': true,
+      'lantuAlipay': true,
+      'afdian': true,
+      'manualQr': {'enabled': true},
+      'redeemCode': true,
+    },
+    String status = 'NONE',
+  }) : super(platform, appVersion: 'test', userRoot: '') {
     uiSettings = null;
     accountUser = const AccountUserDto(id: 1);
     setStatus(status);
   }
 
   final BillingChannel channel;
+  final Map<String, Object?> channels;
   int claims = 0;
   int orderQueries = 0;
+  int redemptionRequests = 0;
   (String, String)? checkout;
   String? redeemedCode;
+  Completer<void>? redeemPending;
   final billingEvents = <String>[];
+  final openedUrls = <String>[];
   bool failVerification = false;
   bool activateOnRefresh = true;
+
+  @override
+  Future<bool> open(String url) async {
+    openedUrls.add(url);
+    return true;
+  }
 
   @override
   Future<void> reloadAccountSession({bool checkSchemeProfile = true}) async {}
@@ -94,13 +115,7 @@ class _Controller extends ViewController {
                 'monthlyTransformLimit': 300,
               },
         ],
-        'channels': {
-          'lantuWechat': true,
-          'lantuAlipay': true,
-          'afdian': true,
-          'manualQr': {'enabled': true},
-          'redeemCode': true,
-        },
+        'channels': channels,
         'usage': {
           'remaining': {...quotas, 'dailyPredict': 0, 'monthlyTransform': 0},
           'limits': quotas,
@@ -122,7 +137,9 @@ class _Controller extends ViewController {
 
   @override
   Future<void> redeemAiCode(String code) async {
+    redemptionRequests++;
     redeemedCode = code;
+    if (redeemPending case final pending?) await pending.future;
     setStatus('ACTIVE');
     notifyListeners();
   }
@@ -154,19 +171,25 @@ Future<void> _pump(
   _Controller controller, {
   AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
   Widget? body,
+  Size size = const Size(960, 1120),
 }) async {
-  tester.view.physicalSize = const Size(960, 1120);
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
   addTearDown(controller.dispose);
   await tester.pumpWidget(
     KeyTaoTheme(
-      platform: BridgePlatform.macOs,
+      platform: controller.info.platform,
       home: Scaffold(
         body:
             body ??
-            AiSubscriptionDialog(controller: controller, entryReason: reason),
+            SafeArea(
+              child: AiSubscriptionDialog(
+                controller: controller,
+                entryReason: reason,
+              ),
+            ),
       ),
     ),
   );
@@ -221,7 +244,7 @@ void main() {
     expect(find.byType(AiSubscriptionDialog), findsNothing);
     await tester.tap(find.text('开启试用'));
     await tester.pumpAndSettle();
-    expect(find.text('欢迎订阅 KeyTao AI'), findsOneWidget);
+    expect(find.text('KeyTao AI 订阅'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
   });
@@ -229,13 +252,27 @@ void main() {
   testWidgets('compares all three tiers and updates yearly prices', (
     tester,
   ) async {
-    await _pump(tester, _Controller());
-    for (final tier in ['轻享版 Lite', '专业版 Pro', '旗舰版 Max']) {
-      expect(find.text(tier), findsOneWidget);
-    }
+    await _pump(tester, _Controller(), size: const Size(960, 720));
+    final tiers = ['轻享版 Lite', '专业版 Pro', '旗舰版 Max'].map(find.text);
+    final cardRects = [
+      for (final tier in tiers)
+        tester.getRect(
+          find.ancestor(of: tier, matching: find.byType(OutlinedButton)),
+        ),
+    ];
+    expect(cardRects.map((rect) => rect.top).toSet(), hasLength(1));
+    expect(cardRects.map((rect) => rect.height).toSet(), hasLength(1));
     for (final price in ['¥6/月', '¥12/月', '¥25/月']) {
       expect(find.text(price), findsOneWidget);
     }
+    expect(
+      [
+        '¥6/月',
+        '¥12/月',
+        '¥25/月',
+      ].map((price) => tester.getTopLeft(find.text(price)).dy).toSet(),
+      hasLength(1),
+    );
     await tester.tap(find.text('年付省 32%'));
     await tester.pumpAndSettle();
     for (final price in ['¥49/年', '¥99/年', '¥199/年']) {
@@ -255,6 +292,8 @@ void main() {
     expect(controller.claims, 1);
     expect(find.text('试用中 · 剩余 2 天'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsNWidgets(4));
+    expect(find.text('试用总量'), findsOneWidget);
+    expect(find.bySemanticsLabel('试用总量联想剩余 6000 / 6000'), findsOneWidget);
   });
 
   testWidgets(
@@ -265,6 +304,22 @@ void main() {
       expect(find.byType(LinearProgressIndicator), findsNWidgets(4));
       expect(find.textContaining('今日联想额度已用完'), findsOneWidget);
       expect(find.textContaining('本月润色额度已用完'), findsOneWidget);
+
+      final today = find.text('今日');
+      final month = find.text('本月');
+      final desktop = tester.getTopLeft(today);
+      final adjacent = tester.getTopLeft(month);
+      expect(adjacent.dy, desktop.dy);
+      expect(adjacent.dx, greaterThan(desktop.dx));
+
+      tester.view.physicalSize = const Size(320, 620);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(today).dx, tester.getTopLeft(month).dx);
+      expect(
+        tester.getTopLeft(month).dy,
+        greaterThan(tester.getBottomLeft(today).dy),
+      );
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -313,7 +368,12 @@ void main() {
     testWidgets('renders $channel controls without third-party payments', (
       tester,
     ) async {
-      final controller = _Controller(channel: channel);
+      final controller = _Controller(
+        channel: channel,
+        platform: channel == BillingChannel.appStore
+            ? BridgePlatform.ios
+            : BridgePlatform.android,
+      );
       final messenger = tester.binding.defaultBinaryMessenger;
       final native = MethodChannel('keytao/billing/$provider');
       final product = '$provider.pro_monthly';
@@ -346,10 +406,24 @@ void main() {
         }
       });
       addTearDown(() => messenger.setMockMethodCallHandler(native, null));
-      await _pump(tester, controller);
+      tester.view.padding = const FakeViewPadding(top: 47, bottom: 34);
+      addTearDown(tester.view.resetPadding);
+      await _pump(tester, controller, size: const Size(390, 844));
+      final lite = tester.getTopLeft(find.text('轻享版 Lite'));
+      final pro = tester.getTopLeft(find.text('专业版 Pro'));
+      expect(lite.dx, pro.dx);
+      expect(pro.dy, greaterThan(lite.dy));
       expect(find.text(label), findsOneWidget);
       expect(find.text('恢复购买'), findsOneWidget);
-      for (final method in ['微信支付', '支付宝', '爱发电', '人工收款码', '兑换码激活']) {
+      for (final method in [
+        '查看购买方式',
+        '当前无在线购买方式。',
+        '微信支付',
+        '支付宝',
+        '爱发电',
+        '人工收款码',
+        '兑换码激活',
+      ]) {
         expect(find.text(method), findsNothing);
       }
       expect(find.text('US\$4.99'), findsOneWidget);
@@ -378,23 +452,92 @@ void main() {
     });
   }
 
-  testWidgets('direct channel shows payment methods and redeems a code', (
+  testWidgets('direct channel links to web billing and redeems a code', (
     tester,
   ) async {
-    final controller = _Controller();
+    final controller = _Controller()..redeemPending = Completer<void>();
     await _pump(tester, controller);
-    for (final method in ['微信支付', '支付宝', '爱发电', '人工收款码']) {
-      expect(find.text(method), findsOneWidget);
+    for (final legacy in ['微信支付', '支付宝', '爱发电', '人工收款码']) {
+      expect(find.text(legacy), findsNothing);
     }
-    await tester.tap(find.text('兑换码激活'));
+    expect(find.text('前往网页升级与管理'), findsOneWidget);
+    expect(find.text('查看我的订单'), findsOneWidget);
+    await tester.tap(find.text('前往网页升级与管理'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), ' KEYTAO-TRIAL ');
-    await tester.ensureVisible(find.text('确认兑换'));
-    await tester.tap(find.text('确认兑换'));
+    await tester.tap(find.text('查看我的订单'));
     await tester.pumpAndSettle();
+    expect(controller.openedUrls, [
+      'https://keytao.rea.ink/billing',
+      'https://keytao.rea.ink/billing#orders',
+    ]);
+    final entry = find.text('兑换码激活');
+    final field = find.byType(TextField);
+    final confirm = find.text('确认兑换');
+    expect(field, findsNothing);
+    final entryTop = tester.getTopLeft(entry).dy;
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).focusNode!.hasPrimaryFocus, isTrue);
+    expect(tester.getCenter(field).dy, closeTo(entryTop, 24));
+    expect(find.text('收起兑换码'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(field, findsNothing);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.text('请输入兑换码。'), findsOneWidget);
+    expect(controller.redemptionRequests, 0);
+
+    await tester.enterText(field, ' KEYTAO-TRIAL ');
+    await tester.ensureVisible(confirm);
+    await tester.tap(confirm);
+    await tester.tap(confirm);
+    expect(controller.redemptionRequests, 1);
     expect(controller.redeemedCode, 'KEYTAO-TRIAL');
+    controller.redeemPending!.complete();
+    await tester.pumpAndSettle();
     expect(find.text('兑换成功。'), findsOneWidget);
     expect(find.text('Pro · 已订阅'), findsOneWidget);
+  });
+
+  testWidgets('direct channels gate redemption independently while linking to web', (
+    tester,
+  ) async {
+    final channels = <String, Object?>{'redeemCode': true};
+    final controller = _Controller(
+      channels: channels,
+      platform: BridgePlatform.android,
+    );
+    await _pump(tester, controller, size: const Size(320, 620));
+    final webManage = find.text('前往网页升级与管理');
+    final redeem = find.text('兑换码激活');
+    expect(webManage, findsOneWidget);
+    await tester.ensureVisible(redeem);
+    await tester.tap(redeem);
+    await tester.pumpAndSettle();
+    final field = find.byType(TextField);
+    expect(tester.widget<TextField>(field).focusNode!.hasPrimaryFocus, isTrue);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 250);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('确认兑换'));
+    expect(find.text('确认兑换').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    channels['redeemCode'] = false;
+    controller.setStatus('NONE');
+    controller.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(webManage, findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(redeem, findsNothing);
   });
 
   test('IME deep link queues exactly one subscription dialog', () {
@@ -427,21 +570,39 @@ void main() {
   });
 
   testWidgets(
-    'polls the selected direct order and refreshes usage after payment',
+    'settings AI section shows login prompt when signed out and hides macOS accessibility on iOS',
     (tester) async {
-      final controller = _Controller();
-      await _pump(tester, controller);
-      await tester.tap(find.text('微信支付'));
+      final controller = _Controller(platform: BridgePlatform.ios)
+        ..accountUser = null
+        ..aiEntitlement = null
+        ..cloudPredictionSettings = const CloudPredictionSettingsDto(
+          enabled: false,
+          composing: true,
+          trigger: CloudPredictionTriggerDto.auto,
+          delayMs: 250,
+          digitSelect: false,
+          contextChars: 24,
+        );
+      await _pump(
+        tester,
+        controller,
+        size: const Size(390, 1400),
+        body: SingleChildScrollView(child: SettingsCard(controller: controller)),
+      );
+      expect(find.text('KeyTao AI 智能服务'), findsOneWidget);
+      expect(find.text('请先登录 KeyTao 账号以开启云端联想'), findsOneWidget);
+      expect(find.text('前往登录'), findsOneWidget);
+      expect(find.text('授予辅助功能权限'), findsNothing);
+      expect(find.text('练习输入'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('AI 使用引导'));
+      await tester.tap(find.text('AI 使用引导'));
       await tester.pumpAndSettle();
-      expect(controller.checkout, ('pro_monthly', 'LANTU_WECHAT'));
-      expect(find.text('等待付款 · KT01'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 8));
+      expect(find.text('练习输入'), findsNothing);
+
+      await tester.tap(find.text('AI 使用引导'));
       await tester.pumpAndSettle();
-      expect(controller.orderQueries, 1);
-      expect(find.text('付款成功 · KT01'), findsOneWidget);
-      expect(find.text('Pro · 已订阅'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 8));
-      expect(controller.orderQueries, 1);
+      expect(find.text('练习输入'), findsOneWidget);
     },
   );
 }
