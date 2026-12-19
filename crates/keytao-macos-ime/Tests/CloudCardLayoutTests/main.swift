@@ -105,6 +105,17 @@ precondition(multiDiff == [
 ])
 let englishDiff = InlineCorrection.diffPieces(replace: "documetn", text: "document")
 precondition(englishDiff == [.change(wrong: "documetn", fixed: "document", isWholeWord: true)])
+precondition(InlineCorrection.displayPieces(replace: "才误", text: "错误", replaceTail: "才误的词条") == [
+    .change(wrong: "才", fixed: "错", isWholeWord: false),
+    .context("误"),
+])
+precondition(InlineCorrection.displayPieces(replace: "才", text: "错", replaceTail: "才误的词条") == [
+    .change(wrong: "才", fixed: "错", isWholeWord: true),
+    .context("误的"),
+])
+precondition(InlineCorrection.displayPieces(replace: "才", text: "错", replaceTail: "才，词条") == [
+    .change(wrong: "才", fixed: "错", isWholeWord: true),
+])
 precondition(InlineCorrection.estimatedAdvance(of: "才别字", lineHeight: 20) > 40)
 
 for host in [

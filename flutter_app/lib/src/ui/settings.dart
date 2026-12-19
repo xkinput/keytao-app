@@ -761,7 +761,11 @@ class _SettingsCardState extends State<SettingsCard> {
             enablePrediction: editable
                 ? () => c.saveCloudPrediction(enabled: true)
                 : null,
-            accessibility: isMacOs ? const _ImeAccessibilityCard() : null,
+            accessibilityBuilder: isMacOs
+                ? (onEffectiveChanged) => _ImeAccessibilityCard(
+                    onEffectiveChanged: onEffectiveChanged,
+                  )
+                : null,
             onOpenPlan: () => c.accountUser == null && c.bridgeReady
                 ? showAccountDialog(context, c)
                 : showAiSubscriptionDialog(context, c, reason: reason),
@@ -2264,7 +2268,9 @@ class _SettingsCardState extends State<SettingsCard> {
 }
 
 class _ImeAccessibilityCard extends StatefulWidget {
-  const _ImeAccessibilityCard();
+  const _ImeAccessibilityCard({this.onEffectiveChanged});
+
+  final ValueChanged<bool>? onEffectiveChanged;
 
   @override
   State<_ImeAccessibilityCard> createState() => _ImeAccessibilityCardState();
@@ -2275,8 +2281,15 @@ class _ImeAccessibilityCardState extends State<_ImeAccessibilityCard>
   ImeAccessibilityState? _status;
   bool _busy = false;
   bool _failed = false;
+  bool _lastReportedEffective = false;
   bool _refreshPending = false;
   Timer? _restartCheck;
+
+  void _reportEffective(bool effective) {
+    if (_lastReportedEffective == effective) return;
+    _lastReportedEffective = effective;
+    widget.onEffectiveChanged?.call(effective);
+  }
 
   @override
   void initState() {
@@ -2323,9 +2336,15 @@ class _ImeAccessibilityCardState extends State<_ImeAccessibilityCard>
     });
     try {
       final status = await action();
-      if (mounted) setState(() => _status = status);
+      if (mounted) {
+        setState(() => _status = status);
+        _reportEffective(status == ImeAccessibilityState.effective);
+      }
     } catch (_) {
-      if (mounted) setState(() => _failed = true);
+      if (mounted) {
+        setState(() => _failed = true);
+        _reportEffective(false);
+      }
     } finally {
       if (mounted) {
         setState(() => _busy = false);

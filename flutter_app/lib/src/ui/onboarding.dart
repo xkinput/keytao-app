@@ -17,12 +17,17 @@ class AiSetupGuide extends StatefulWidget {
     required this.controller,
     required this.enablePrediction,
     this.accessibility,
+    this.accessibilityBuilder,
+    this.accessibilityDone = false,
     this.onOpenPlan,
   });
 
   final AppController controller;
   final VoidCallback? enablePrediction;
   final Widget? accessibility;
+  final Widget Function(ValueChanged<bool> onEffectiveChanged)?
+  accessibilityBuilder;
+  final bool accessibilityDone;
   final VoidCallback? onOpenPlan;
 
   @override
@@ -31,6 +36,12 @@ class AiSetupGuide extends StatefulWidget {
 
 class _AiSetupGuideState extends State<AiSetupGuide> {
   bool _expanded = true;
+  bool _accessibilityEffective = false;
+
+  void _handleAccessibilityEffective(bool effective) {
+    if (_accessibilityEffective == effective || !mounted) return;
+    setState(() => _accessibilityEffective = effective);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -38,11 +49,21 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     final typography = context.theme.typography.body;
     final palette = AppPalette.of(context);
     final muted = typography.xs.copyWith(color: colors.mutedForeground);
-    final active = widget.controller.aiEntitlement?.active == true;
+    final active =
+        widget.controller.aiEntitlement?.active == true ||
+        widget.controller.aiEntitlement?.hasBonusQuota == true;
     final prediction = widget.controller.cloudPredictionSettings?.enabled == true;
-    final hasAccessibility = widget.accessibility != null;
-    final completedCount = (active ? 1 : 0) + (prediction ? 1 : 0);
-    final totalChecklistSteps = 2;
+    final accessibilityWidget =
+        widget.accessibilityBuilder?.call(_handleAccessibilityEffective) ??
+        widget.accessibility;
+    final hasAccessibility = accessibilityWidget != null;
+    final accessibilityDone =
+        widget.accessibilityDone || _accessibilityEffective;
+    final completedCount =
+        (active ? 1 : 0) +
+        (prediction ? 1 : 0) +
+        (hasAccessibility && accessibilityDone ? 1 : 0);
+    final totalChecklistSteps = hasAccessibility ? 3 : 2;
     final ready = completedCount == totalChecklistSteps;
 
     Widget badge(int step, bool done) => Container(
@@ -232,10 +253,12 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
               if (hasAccessibility)
                 stepRow(
                   step: 3,
-                  done: false,
-                  title: '授予辅助功能权限',
-                  subtitle: '用于在浏览器、Electron 等应用中按 Tab 原地纠错和调用润色',
-                  extra: widget.accessibility,
+                  done: accessibilityDone,
+                  title: accessibilityDone ? '已授予辅助功能权限' : '授予辅助功能权限',
+                  subtitle: accessibilityDone
+                      ? null
+                      : '用于在浏览器、Electron 等应用中按 Tab 原地纠错和调用润色',
+                  extra: accessibilityWidget,
                 ),
               stepRow(
                 step: hasAccessibility ? 4 : 3,

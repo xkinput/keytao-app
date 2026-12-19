@@ -143,6 +143,35 @@ enum InlineCorrection {
         return pieces.isEmpty ? [.change(wrong: replace, fixed: text, isWholeWord: true)] : pieces
     }
 
+    /// Builds display diff pieces for the correction pill. When the model returns a
+    /// bare replacement with no unchanged context characters (e.g. "才" -> "错"),
+    /// appends up to 2 trailing context characters from `replaceTail` (stopping at
+    /// whitespace or punctuation) so the user can tell which word is being fixed.
+    static func displayPieces(replace: String, text: String, replaceTail: String?) -> [DiffPiece] {
+        var pieces = diffPieces(replace: replace, text: text)
+        let hasContext = pieces.contains {
+            if case .context = $0 { return true }
+            return false
+        }
+        guard !hasContext, let tail = replaceTail, tail.hasPrefix(replace) else {
+            return pieces
+        }
+        let suffix = tail.dropFirst(replace.count)
+        let stopScalars = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .union(.symbols)
+        var extra = ""
+        for ch in suffix {
+            if extra.count >= 2 { break }
+            if ch.unicodeScalars.allSatisfy({ stopScalars.contains($0) }) { break }
+            extra.append(ch)
+        }
+        if !extra.isEmpty {
+            pieces.append(.context(extra))
+        }
+        return pieces
+    }
+
     static func estimatedAdvance(of text: String, lineHeight: CGFloat) -> CGFloat {
         let base = max(12, min(lineHeight, 36))
         var total: CGFloat = 0

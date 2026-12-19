@@ -546,9 +546,33 @@ private struct CandidatePanelFonts {
     let label: NSFont
     let text: NSFont
     let comment: NSFont
+    let correctionContext: NSFont
+    let correctionWrong: NSFont
+    let correctionFixed: NSFont
+    let correctionArrow: NSFont
     let navigation: NSFont
     let navigationHeight: CGFloat
     let ellipsisWidth: CGFloat
+
+    private static func lighterWeight(than weight: ThemeFontWeight) -> ThemeFontWeight {
+        switch weight {
+        case .black, .heavy, .bold:
+            return .regular
+        case .semiBold, .medium, .regular:
+            return .light
+        case .light, .thin, .ultraLight:
+            return .thin
+        }
+    }
+
+    private static func emphasizedWeight(for weight: ThemeFontWeight) -> ThemeFontWeight {
+        switch weight {
+        case .ultraLight, .thin, .light, .regular, .medium:
+            return .semiBold
+        case .semiBold, .bold, .heavy, .black:
+            return weight
+        }
+    }
 
     init(_ style: ImeTheme.Font) {
         self.style = style
@@ -556,6 +580,12 @@ private struct CandidatePanelFonts {
         label = .keytaoThemeFont(family: style.effectiveFamily, size: style.labelSize, weight: style.weight)
         text = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: style.weight)
         comment = .keytaoThemeFont(family: style.effectiveFamily, size: style.commentSize, weight: style.weight)
+        let lightWeight = Self.lighterWeight(than: style.weight)
+        let boldWeight = Self.emphasizedWeight(for: style.weight)
+        correctionContext = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 2), weight: lightWeight)
+        correctionWrong = .keytaoThemeFont(family: style.effectiveFamily, size: max(11, style.size - 1.5), weight: lightWeight)
+        correctionFixed = .keytaoThemeFont(family: style.effectiveFamily, size: style.size, weight: boldWeight)
+        correctionArrow = .keytaoThemeFont(family: style.effectiveFamily, size: max(10, style.size - 3), weight: .regular)
         navigation = .keytaoThemeFont(family: style.effectiveFamily, size: style.size * 1.3)
         let navigationLabel = NSTextField(labelWithString: "‹")
         navigationLabel.font = navigation
@@ -629,6 +659,8 @@ private final class CandidateOptionView: NSControl {
         textField.lineBreakMode = .byTruncatingTail
         replacedText = candidate.replace
         correctedText = candidate.text
+        correctionReplaceTail = candidate.replaceTail
+        correctionFonts = fonts
         if replacedText != nil {
             textField.font = fonts.text
         } else {
@@ -646,6 +678,8 @@ private final class CandidateOptionView: NSControl {
 
     private var replacedText: String?
     private var correctedText = ""
+    private var correctionReplaceTail: String?
+    private var correctionFonts: CandidatePanelFonts?
     private var correctionTextWidth: CGFloat?
 
     func wrapCorrection(to optionWidth: CGFloat) {
@@ -830,20 +864,35 @@ private final class CandidateOptionView: NSControl {
         let foreground = (pressed ? style.pressedForeground : isSelectedOption ? style.selectedForeground : style.foreground).nsColor
         textField.textColor = foreground
         if let replacedText, let font = textField.font {
-            let pieces = InlineCorrection.diffPieces(replace: replacedText, text: correctedText)
+            let pieces = InlineCorrection.displayPieces(
+                replace: replacedText,
+                text: correctedText,
+                replaceTail: correctionReplaceTail
+            )
             let diff = NSMutableAttributedString()
+            let contextFont = correctionFonts?.correctionContext ?? font
+            let wrongFont = correctionFonts?.correctionWrong ?? font
+            let fixedFont = correctionFonts?.correctionFixed ?? font
+            let arrowFont = correctionFonts?.correctionArrow ?? font
             let contextAttributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: foreground.withAlphaComponent(0.88),
+                .font: contextFont,
+                .foregroundColor: foreground.withAlphaComponent(0.62),
+                .baselineOffset: 0.5,
             ]
             let wrongAttributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: foreground.withAlphaComponent(0.58),
+                .font: wrongFont,
+                .foregroundColor: foreground.withAlphaComponent(0.55),
                 .strikethroughStyle: NSUnderlineStyle.single.rawValue,
                 .strikethroughColor: NSColor.systemRed.withAlphaComponent(0.88),
+                .baselineOffset: 0.3,
+            ]
+            let arrowAttributes: [NSAttributedString.Key: Any] = [
+                .font: arrowFont,
+                .foregroundColor: foreground.withAlphaComponent(0.48),
+                .baselineOffset: 0.8,
             ]
             let fixedAttributes: [NSAttributedString.Key: Any] = [
-                .font: font,
+                .font: fixedFont,
                 .foregroundColor: foreground,
             ]
             for piece in pieces {
@@ -854,9 +903,12 @@ private final class CandidateOptionView: NSControl {
                     if !wrong.isEmpty {
                         diff.append(NSAttributedString(string: wrong, attributes: wrongAttributes))
                     }
+                    if !wrong.isEmpty && !fixed.isEmpty {
+                        let arrow = isWholeWord ? " → " : "\u{200A}→\u{200A}"
+                        diff.append(NSAttributedString(string: arrow, attributes: arrowAttributes))
+                    }
                     if !fixed.isEmpty {
-                        let separator = wrong.isEmpty ? "" : (isWholeWord ? " " : "\u{2009}")
-                        diff.append(NSAttributedString(string: separator + fixed, attributes: fixedAttributes))
+                        diff.append(NSAttributedString(string: fixed, attributes: fixedAttributes))
                     }
                 }
             }

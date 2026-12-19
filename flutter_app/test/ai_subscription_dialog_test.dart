@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/ai_subscription_dialog.dart';
+import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/settings.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -654,4 +655,43 @@ void main() {
       expect(find.text('单次可用额度 · 联想 300 次 · 润色 20 次'), findsOneWidget);
     },
   );
+
+  testWidgets('AiSetupGuide checks off step 3 when accessibility is effective', (
+    tester,
+  ) async {
+    final controller = _Controller(status: 'ACTIVE')
+      ..cloudPredictionSettings = const CloudPredictionSettingsDto(
+        enabled: true,
+        composing: true,
+        trigger: CloudPredictionTriggerDto.auto,
+        delayMs: 250,
+        digitSelect: false,
+        contextChars: 24,
+      );
+    ValueChanged<bool>? notifyEffective;
+    await _pump(
+      tester,
+      controller,
+      body: SingleChildScrollView(
+        child: AiSetupGuide(
+          controller: controller,
+          enablePrediction: null,
+          accessibilityBuilder: (onEffectiveChanged) {
+            notifyEffective = onEffectiveChanged;
+            return const Text('mock-accessibility-card');
+          },
+        ),
+      ),
+    );
+    expect(find.text('3'), findsOneWidget);
+    expect(find.text('授予辅助功能权限'), findsOneWidget);
+    expect(find.text('已完成 2 / 3'), findsOneWidget);
+
+    notifyEffective!(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('3'), findsNothing);
+    expect(find.text('已授予辅助功能权限'), findsOneWidget);
+    expect(find.text('核心配置已就绪'), findsOneWidget);
+  });
 }
