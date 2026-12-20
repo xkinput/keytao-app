@@ -342,7 +342,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         view.listener = this
         view.onCloudStateChanged = { state ->
             host.cloudBar.updateState(
-                if (inputViewShown && !editorUpdatePending && privacyMode.allowsLearning && emojiSearchQuery == null) {
+                if (inputViewShown && !editorUpdatePending && privacyMode.allowsLearning &&
+                    emojiSearchQuery == null && host.aiPanel == null
+                ) {
                     state
                 } else KeytaoImeState.empty(),
             )
@@ -1378,8 +1380,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun closeAiPanel() {
-        keyboardHost?.aiPanel?.cancel()
-        keyboardHost?.showAiPanel(null)
+        val host = keyboardHost ?: return
+        host.aiPanel?.cancel()
+        host.showAiPanel(null)
+        host.cloudBar.updateState(
+            if (inputViewShown && !editorUpdatePending && privacyMode.allowsLearning && emojiSearchQuery == null) {
+                currentState
+            } else KeytaoImeState.empty(),
+        )
     }
 
     private fun openAiPanel() {
@@ -1433,6 +1441,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             host.requestLayout()
         }, { reason -> openAppPage("ai-subscribe", reason) }, ::closeAiPanel)
         panel.updateTheme(resolvePresentationTheme())
+        host.cloudBar.updateState(KeytaoImeState.empty())
         host.showAiPanel(panel)
         panel.open()
     }

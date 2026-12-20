@@ -636,7 +636,14 @@ void main() {
               'monthlyPredict': 0,
               'monthlyTransform': 0,
             },
-            'bonus': {'predict': 300, 'transform': 20},
+            'bonus': {
+              'predict': 260,
+              'transform': 15,
+              'predictUsed': 40,
+              'transformUsed': 5,
+              'predictTotal': 300,
+              'transformTotal': 20,
+            },
           },
         }),
       );
@@ -652,7 +659,11 @@ void main() {
       );
       expect(find.text('额度包'), findsOneWidget);
       expect(find.text('当前账号尚未开通 AI 服务（已试用过 3 天）'), findsOneWidget);
-      expect(find.text('单次可用额度 · 联想 300 次 · 润色 20 次'), findsOneWidget);
+      expect(find.text('单次额度包'), findsOneWidget);
+      expect(find.text('剩 260 / 300'), findsOneWidget);
+      expect(find.text('已用 40'), findsOneWidget);
+      expect(find.text('剩 15 / 20'), findsOneWidget);
+      expect(find.text('已用 5'), findsOneWidget);
     },
   );
 

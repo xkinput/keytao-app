@@ -50,6 +50,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     internal val cloudBar = KeytaoCloudBar(context)
     private val cloudBarHeight = (36f * resources.displayMetrics.density).roundToInt()
+    private val aiLiveBarHeight = (40f * resources.displayMetrics.density).roundToInt()
     private val cloudBarGap = (6f * resources.displayMetrics.density).roundToInt()
     private val cloudBarSideMargin = (9f * resources.displayMetrics.density).roundToInt()
     private val cloudBandHeight = cloudBarHeight + cloudBarGap * 2
@@ -226,7 +227,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         aiPanel?.let { panel ->
             panel.measure(
                 MeasureSpec.makeMeasureSpec(targetWidth, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(if (panel.live) cloudBarHeight else child.measuredHeight, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(if (panel.live) aiLiveBarHeight else child.measuredHeight, MeasureSpec.EXACTLY),
             )
         }
         // Fill the full IME window height so onComputeInsets reports the real keyboard
@@ -306,7 +307,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         )
         cloudBounds?.let { cloudBar.layout(it.left, it.top, it.right, it.bottom) }
         aiBounds = aiPanel?.let { panel ->
-            val panelTop = if (panel.live) (child.top - cloudBarHeight).coerceAtLeast(0) else child.top
+            val panelTop = if (panel.live) (child.top - aiLiveBarHeight).coerceAtLeast(0) else child.top
             CloudBarBounds(child.left, panelTop, child.right, panelTop + panel.measuredHeight)
                 .also { panel.layout(it.left, it.top, it.right, it.bottom) }
         }

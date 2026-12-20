@@ -70,7 +70,18 @@ class AiEntitlementState {
       ((usage['bonus'] as Map?)?['predict'] as num?)?.toInt() ?? 0;
   int get bonusTransform =>
       ((usage['bonus'] as Map?)?['transform'] as num?)?.toInt() ?? 0;
+  int get bonusPredictUsed =>
+      ((usage['bonus'] as Map?)?['predictUsed'] as num?)?.toInt() ?? 0;
+  int get bonusTransformUsed =>
+      ((usage['bonus'] as Map?)?['transformUsed'] as num?)?.toInt() ?? 0;
+  int get bonusPredictTotal =>
+      ((usage['bonus'] as Map?)?['predictTotal'] as num?)?.toInt() ??
+      (bonusPredict + bonusPredictUsed);
+  int get bonusTransformTotal =>
+      ((usage['bonus'] as Map?)?['transformTotal'] as num?)?.toInt() ??
+      (bonusTransform + bonusTransformUsed);
   bool get hasBonusQuota => bonusPredict > 0 || bonusTransform > 0;
+  bool get hasBonusHistory => bonusPredictTotal > 0 || bonusTransformTotal > 0;
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
     if (trialExpired) return AiSubscriptionEntryReason.trialExpired;

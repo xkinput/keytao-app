@@ -30,8 +30,8 @@ final class KeyTaoIOSAiPanel: UIView {
     private let close: () -> Void
     private var theme: KeyTaoImeTheme
     private let languages = [
-        ("en", "英语"), ("zh", "中文"), ("ja", "日语"), ("ko", "韩语"),
-        ("fr", "法语"), ("de", "德语"), ("es", "西班牙语"), ("ru", "俄语"),
+        ("en", "英语", "EN"), ("zh", "中文", "中文"), ("ja", "日语", "日语"), ("ko", "韩语", "韩语"),
+        ("fr", "法语", "法语"), ("de", "德语", "德语"), ("es", "西班牙语", "西语"), ("ru", "俄语", "俄语"),
     ]
     private let styles = [("natural", "自然"), ("formal", "正式"), ("concise", "精简"), ("friendly", "友好")]
     private var translates = false
@@ -39,10 +39,13 @@ final class KeyTaoIOSAiPanel: UIView {
     private var style = "natural"
     private var source: KeyTaoIOSAiSource?
     private var result: AiTransformResult?
+    private var loading = false
+    private var copied = false
     private var status = ""
     private var subscription: (label: String, reason: String)?
     private var request: URLSessionDataTask?
     private var pendingRefresh: DispatchWorkItem?
+    private var pendingCopyReset: DispatchWorkItem?
     private var generation = 0
     private(set) var live = false
     private var stackTop: NSLayoutConstraint?
@@ -72,9 +75,9 @@ final class KeyTaoIOSAiPanel: UIView {
         divider.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         addSubview(divider)
-        let leading = stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
-        let trailing = stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
-        let top = stack.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        let leading = stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10)
+        let trailing = stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+        let top = stack.topAnchor.constraint(equalTo: topAnchor, constant: 8)
         let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
         stackLeading = leading
         stackTrailing = trailing
@@ -108,8 +111,14 @@ final class KeyTaoIOSAiPanel: UIView {
 
     func cancel() {
         generation += 1
+        loading = false
         pendingRefresh?.cancel()
+        pendingCopyReset?.cancel()
         request?.cancel()
+    }
+
+    private func targetMeta() -> (code: String, name: String, short: String) {
+        languages.first { $0.0 == target } ?? ("en", "英语", "EN")
     }
 
     private func load(force: Bool = true) {
@@ -118,12 +127,25 @@ final class KeyTaoIOSAiPanel: UIView {
         cancel()
         source = next
         result = nil
+        copied = false
         subscription = nil
-        status = hasFullAccess()
-            ? (next == nil ? "请选择文字或输入一句话" : "处理中…")
-            : "请在系统设置中允许 KeyTao 完全访问"
+        if !hasFullAccess() {
+            loading = false
+            status = "请在系统设置中允许 KeyTao 完全访问"
+            render()
+            return
+        }
+        guard let next else {
+            loading = false
+            status = live
+                ? "输入内容自动译为\(targetMeta().name)…"
+                : "先在输入框选中文字，或输入一句话后再使用 AI"
+            render()
+            return
+        }
+        loading = true
+        status = translates ? "正在译为\(targetMeta().name)…" : "正在润色…"
         render()
-        guard hasFullAccess(), let next else { return }
         let revision = generation
         request = KeyTaoIOSCloudPredictionClient.shared.transform(
             mode: translates ? "translate" : "polish",
@@ -133,6 +155,7 @@ final class KeyTaoIOSAiPanel: UIView {
             hasFullAccess: hasFullAccess()
         ) { [weak self] response in
             guard let self, generation == revision else { return }
+            loading = false
             switch response {
             case .success(let value):
                 result = value
@@ -159,11 +182,28 @@ final class KeyTaoIOSAiPanel: UIView {
         }
     }
 
+    private func copyOutput() {
+        guard let text = result?.result, !text.isEmpty else { return }
+        UIPasteboard.general.string = text
+        copied = true
+        pendingCopyReset?.cancel()
+        render()
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.copied = false
+            self.render()
+        }
+        pendingCopyReset = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: reset)
+    }
+
     private func setLive(_ value: Bool) {
         live = value
-        modeChanged()
         if value {
             translates = true
+        }
+        modeChanged()
+        if value {
             load()
         } else {
             render()
@@ -175,12 +215,15 @@ final class KeyTaoIOSAiPanel: UIView {
         let liveBarBg: UIColor
         let cardBg: UIColor
         let cardBorder: UIColor
+        let segmentBg: UIColor
         let foreground: UIColor
         let muted: UIColor
         let buttonBg: UIColor
         let buttonBorder: UIColor
         let accentBg: UIColor
         let accentFg: UIColor
+        let softAccentBg: UIColor
+        let softAccentBorder: UIColor
         let hairline: UIColor
         let buttonRadius: CGFloat
         let cardRadius: CGFloat
@@ -216,15 +259,18 @@ final class KeyTaoIOSAiPanel: UIView {
             liveBarBg: liveBase.uiColor,
             cardBg: cardBase.uiColor,
             cardBorder: cardBorder,
+            segmentBg: fg.withAlphaComponent(theme.mobile.isDark ? 0.10 : 0.07),
             foreground: fg,
             muted: fg.withAlphaComponent(0.62),
             buttonBg: buttonBase.uiColor,
             buttonBorder: borderColor,
             accentBg: accentBg,
             accentFg: accentFg,
+            softAccentBg: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.22 : 0.12),
+            softAccentBorder: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.42 : 0.28),
             hairline: fg.withAlphaComponent(0.12),
             buttonRadius: max(8, toolbar.buttonCornerRadius),
-            cardRadius: max(10, keyboard.key.cornerRadius)
+            cardRadius: max(12, keyboard.key.cornerRadius)
         )
     }
 
@@ -242,73 +288,86 @@ final class KeyTaoIOSAiPanel: UIView {
         stackBottom?.constant = live ? 0 : -8
 
         stack.axis = live ? .horizontal : .vertical
-        stack.spacing = live ? 6 : 7
+        stack.spacing = live ? 6 : 8
         stack.alignment = live ? .center : .fill
 
         if live {
-            let dismiss = iconButton(systemName: "xmark", accessibilityLabel: "关闭边打边译", colors: colors, action: close)
-            let modePill = pillButton("译→" + target.uppercased(), selected: false, prominent: false, compact: true, colors: colors) { [weak self] in
-                self?.setLive(false)
-            }
-            let preview = UILabel()
-            preview.font = .systemFont(ofSize: 13, weight: result == nil ? .regular : .medium)
-            preview.textColor = result == nil ? colors.muted : colors.foreground
-            preview.text = result?.result ?? status
-            preview.numberOfLines = 1
-            preview.lineBreakMode = .byTruncatingTail
-            preview.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-            let action: UIButton = subscription.map { entry in
-                pillButton(entry.label, selected: true, prominent: true, compact: true, colors: colors) { [weak self] in
-                    self?.openSubscription(entry.reason)
-                }
-            } ?? (result == nil
-                ? pillButton("翻译", selected: false, prominent: false, compact: true, colors: colors) { [weak self] in self?.load() }
-                : pillButton("替换上屏", selected: true, prominent: true, compact: true, colors: colors) { [weak self] in self?.apply(replace: true) })
-
-            for view in [dismiss, modePill, preview, action] as [UIView] {
-                stack.addArrangedSubview(view)
-            }
+            renderLiveBar(colors: colors)
             return
         }
 
-        // Header bar: Back + Mode Switch + Live Translate toggle
-        let back = pillButton("← 返回", selected: false, prominent: false, compact: true, colors: colors, action: close)
-        let polishBtn = pillButton("润色", selected: !translates, prominent: false, compact: true, colors: colors) { [weak self] in
-            self?.selectMode(false)
-        }
-        let translateBtn = pillButton("翻译", selected: translates, prominent: false, compact: true, colors: colors) { [weak self] in
-            self?.selectMode(true)
-        }
+        // 1. Header bar: compact Back icon + segmented Mode switcher + prominent Live Translate pill
+        let back = iconButton(systemName: "chevron.left", accessibilityLabel: "返回键盘", size: 30, colors: colors, action: close)
+
+        let segmentContainer = UIView()
+        segmentContainer.backgroundColor = colors.segmentBg
+        segmentContainer.layer.cornerRadius = colors.buttonRadius + 2
+        let segmentStack = UIStackView(arrangedSubviews: [
+            segmentButton("润色", selected: !translates, colors: colors) { [weak self] in self?.selectMode(false) },
+            segmentButton("翻译", selected: translates, colors: colors) { [weak self] in self?.selectMode(true) },
+        ])
+        segmentStack.axis = .horizontal
+        segmentStack.spacing = 2
+        segmentStack.distribution = .fillEqually
+        segmentStack.translatesAutoresizingMaskIntoConstraints = false
+        segmentContainer.addSubview(segmentStack)
+        NSLayoutConstraint.activate([
+            segmentStack.leadingAnchor.constraint(equalTo: segmentContainer.leadingAnchor, constant: 2),
+            segmentStack.trailingAnchor.constraint(equalTo: segmentContainer.trailingAnchor, constant: -2),
+            segmentStack.topAnchor.constraint(equalTo: segmentContainer.topAnchor, constant: 2),
+            segmentStack.bottomAnchor.constraint(equalTo: segmentContainer.bottomAnchor, constant: -2),
+            segmentContainer.heightAnchor.constraint(equalToConstant: 30),
+        ])
+
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let liveBtn = pillButton("边打边译", selected: false, prominent: false, compact: true, colors: colors) { [weak self] in
+
+        let liveBtn = tintedPillButton(
+            "边打边译",
+            systemImage: "bolt.fill",
+            colors: colors
+        ) { [weak self] in
             self?.setLive(true)
         }
-        let headerRow = UIStackView(arrangedSubviews: [back, polishBtn, translateBtn, spacer, liveBtn])
+
+        let headerRow = UIStackView(arrangedSubviews: [back, segmentContainer, spacer, liveBtn])
         headerRow.axis = .horizontal
         headerRow.alignment = .center
-        headerRow.spacing = 6
+        headerRow.spacing = 8
         headerRow.heightAnchor.constraint(equalToConstant: 32).isActive = true
         stack.addArrangedSubview(headerRow)
 
-        // Style / Language option strip
-        addScrollRow((translates ? languages : styles).map { id, name in
-            pillButton(
-                id == "en" ? "英语 EN" : name,
-                selected: id == (translates ? target : style),
-                prominent: false,
-                compact: true,
-                colors: colors
-            ) { [weak self] in
-                guard let self else { return }
-                if translates { target = id } else { style = id }
-                load()
+        // 2. Style / Target language horizontal strip
+        let optionButtons: [UIButton] = translates
+            ? languages.map { id, name, _ in
+                pillButton(
+                    id == "en" ? "英语 EN" : name,
+                    selected: id == target,
+                    prominent: false,
+                    compact: true,
+                    colors: colors
+                ) { [weak self] in
+                    guard let self else { return }
+                    target = id
+                    load()
+                }
             }
-        })
+            : styles.map { id, name in
+                pillButton(
+                    name,
+                    selected: id == style,
+                    prominent: false,
+                    compact: true,
+                    colors: colors
+                ) { [weak self] in
+                    guard let self else { return }
+                    style = id
+                    load()
+                }
+            }
+        addScrollRow(optionButtons)
 
-        // Preview Card
+        // 3. Structured Preview Card
         let card = UIView()
         card.backgroundColor = colors.cardBg
         card.layer.cornerRadius = colors.cardRadius
@@ -318,30 +377,69 @@ final class KeyTaoIOSAiPanel: UIView {
 
         let preview = UIStackView()
         preview.axis = .vertical
-        preview.spacing = 6
+        preview.spacing = 8
+
         if let source {
-            let sourceLabel = label("原文  " + source.text, font: .systemFont(ofSize: 12), color: colors.muted)
+            let sourceRow = UIStackView()
+            sourceRow.axis = .horizontal
+            sourceRow.alignment = .center
+            sourceRow.spacing = 6
+
+            let badge = tagBadge(source.selected ? "选中" : "上句", colors: colors)
+            let sourceLabel = label(source.text, font: .systemFont(ofSize: 12), color: colors.muted)
             sourceLabel.numberOfLines = 2
             sourceLabel.lineBreakMode = .byTruncatingTail
-            preview.addArrangedSubview(sourceLabel)
+            sourceLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            sourceRow.addArrangedSubview(badge)
+            sourceRow.addArrangedSubview(sourceLabel)
+
+            if translates, let language = result?.detectedLang, !language.isEmpty {
+                let code = language.split(separator: "-").first?.lowercased()
+                let detected = languages.first { $0.0 == code }?.1 ?? language
+                let destination = targetMeta().name
+                let langLabel = label("\(detected) → \(destination)", font: .systemFont(ofSize: 11, weight: .medium), color: colors.muted)
+                langLabel.setContentHuggingPriority(.required, for: .horizontal)
+                langLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                sourceRow.addArrangedSubview(langLabel)
+            }
+            preview.addArrangedSubview(sourceRow)
 
             let line = UIView()
             line.backgroundColor = colors.hairline
             line.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale).isActive = true
             preview.addArrangedSubview(line)
         }
-        if translates, let language = result?.detectedLang, !language.isEmpty {
-            let code = language.split(separator: "-").first?.lowercased()
-            let detected = languages.first { $0.0 == code }?.1 ?? language
-            let destination = languages.first { $0.0 == target }?.1 ?? target
-            preview.addArrangedSubview(label("自动检测：\(detected) → \(destination)", font: .systemFont(ofSize: 11), color: colors.muted))
+
+        if loading {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.color = colors.accentBg
+            spinner.startAnimating()
+            let loadingLabel = label(status, font: .systemFont(ofSize: 13.5), color: colors.muted)
+            let loadingRow = UIStackView(arrangedSubviews: [spinner, loadingLabel])
+            loadingRow.axis = .horizontal
+            loadingRow.alignment = .center
+            loadingRow.spacing = 8
+            preview.addArrangedSubview(loadingRow)
+        } else if let output = result?.result {
+            let outputLabel = label(output, font: .systemFont(ofSize: 14.5, weight: .medium), color: colors.foreground)
+            preview.addArrangedSubview(outputLabel)
+        } else {
+            let emptyLabel = label(status, font: .systemFont(ofSize: 13.5), color: colors.muted)
+            preview.addArrangedSubview(emptyLabel)
+            if hasFullAccess() && source == nil && subscription == nil {
+                let quickLiveRow = UIStackView()
+                quickLiveRow.axis = .horizontal
+                quickLiveRow.alignment = .center
+                let quickLive = tintedPillButton("开启边打边译（输入即译）", systemImage: "bolt.fill", colors: colors) { [weak self] in
+                    self?.setLive(true)
+                }
+                let filler = UIView()
+                filler.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                quickLiveRow.addArrangedSubview(quickLive)
+                quickLiveRow.addArrangedSubview(filler)
+                preview.addArrangedSubview(quickLiveRow)
+            }
         }
-        let outputLabel = label(
-            result?.result ?? status,
-            font: .systemFont(ofSize: 14, weight: result == nil ? .regular : .medium),
-            color: result == nil ? colors.muted : colors.foreground
-        )
-        preview.addArrangedSubview(outputLabel)
 
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -353,36 +451,127 @@ final class KeyTaoIOSAiPanel: UIView {
             scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: card.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            preview.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 10),
-            preview.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -10),
-            preview.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 8),
-            preview.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -8),
-            preview.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -20),
+            preview.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 12),
+            preview.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -12),
+            preview.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 10),
+            preview.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -10),
+            preview.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -24),
         ])
         stack.addArrangedSubview(card)
 
-        // Bottom Actions
-        let replaceBtn = pillButton("替换原文", selected: result != nil, prominent: result != nil, enabled: result != nil, compact: false, colors: colors) { [weak self] in
-            self?.apply(replace: true)
-        }
-        let insertBtn = pillButton("插入", selected: false, prominent: false, enabled: result != nil, compact: false, colors: colors) { [weak self] in
-            self?.apply(replace: false)
-        }
-        let retryOrSub: UIButton = subscription.map { entry in
-            pillButton(entry.label, selected: true, prominent: true, compact: false, colors: colors) { [weak self] in
-                self?.openSubscription(entry.reason)
-            }
-        } ?? pillButton("重试", selected: false, prominent: false, compact: false, colors: colors) { [weak self] in
-            self?.load()
-        }
-        let bottomSpacer = UIView()
-        bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actionsRow = UIStackView(arrangedSubviews: [replaceBtn, insertBtn, bottomSpacer, retryOrSub])
+        // 4. Bottom Action Bar
+        let actionsRow = UIStackView()
         actionsRow.axis = .horizontal
         actionsRow.alignment = .center
-        actionsRow.spacing = 8
-        actionsRow.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        actionsRow.spacing = 6
+        actionsRow.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        if let entry = subscription {
+            let subBtn = pillButton(entry.label, selected: true, prominent: true, compact: false, colors: colors) { [weak self] in
+                self?.openSubscription(entry.reason)
+            }
+            let retryBtn = pillButton("重试", selected: false, prominent: false, compact: false, colors: colors) { [weak self] in
+                self?.load()
+            }
+            let bottomSpacer = UIView()
+            bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            actionsRow.addArrangedSubview(subBtn)
+            actionsRow.addArrangedSubview(bottomSpacer)
+            actionsRow.addArrangedSubview(retryBtn)
+        } else {
+            let hasResult = result != nil
+            let replaceBtn = pillButton(
+                "替换原文",
+                selected: hasResult,
+                prominent: hasResult,
+                enabled: hasResult,
+                compact: false,
+                colors: colors
+            ) { [weak self] in
+                self?.apply(replace: true)
+            }
+            let insertBtn = pillButton(
+                "插入",
+                selected: false,
+                prominent: false,
+                enabled: hasResult,
+                compact: true,
+                colors: colors
+            ) { [weak self] in
+                self?.apply(replace: false)
+            }
+            let copyBtn = pillButton(
+                copied ? "已复制" : "复制",
+                selected: copied,
+                prominent: false,
+                enabled: hasResult,
+                compact: true,
+                colors: colors
+            ) { [weak self] in
+                self?.copyOutput()
+            }
+            let bottomSpacer = UIView()
+            bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let retryBtn = iconButton(
+                systemName: "arrow.clockwise",
+                accessibilityLabel: "重试",
+                size: 32,
+                colors: colors
+            ) { [weak self] in
+                self?.load()
+            }
+            retryBtn.isEnabled = !loading
+            retryBtn.alpha = loading ? 0.42 : 1.0
+            actionsRow.addArrangedSubview(replaceBtn)
+            actionsRow.addArrangedSubview(insertBtn)
+            actionsRow.addArrangedSubview(copyBtn)
+            actionsRow.addArrangedSubview(bottomSpacer)
+            actionsRow.addArrangedSubview(retryBtn)
+        }
         stack.addArrangedSubview(actionsRow)
+    }
+
+    private func renderLiveBar(colors: Palette) {
+        let dismiss = iconButton(systemName: "xmark", accessibilityLabel: "关闭边打边译", size: 26, colors: colors, action: close)
+        let modePill = tintedPillButton("译→\(targetMeta().short) ▾", systemImage: nil, colors: colors) { [weak self] in
+            self?.setLive(false)
+        }
+
+        let previewContainer = UIStackView()
+        previewContainer.axis = .horizontal
+        previewContainer.alignment = .center
+        previewContainer.spacing = 6
+        previewContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        previewContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        if loading {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+            spinner.color = colors.accentBg
+            spinner.startAnimating()
+            previewContainer.addArrangedSubview(spinner)
+        }
+        let preview = UILabel()
+        preview.font = .systemFont(ofSize: 13, weight: result == nil ? .regular : .medium)
+        preview.textColor = result == nil ? colors.muted : colors.foreground
+        preview.text = result?.result ?? status
+        preview.numberOfLines = 1
+        preview.lineBreakMode = .byTruncatingTail
+        preview.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        previewContainer.addArrangedSubview(preview)
+
+        let action: UIButton = subscription.map { entry in
+            pillButton(entry.label, selected: true, prominent: true, compact: true, colors: colors) { [weak self] in
+                self?.openSubscription(entry.reason)
+            }
+        } ?? (result == nil
+            ? pillButton("翻译", selected: false, prominent: false, enabled: !loading && source != nil, compact: true, colors: colors) { [weak self] in self?.load() }
+            : pillButton("替换上屏", selected: true, prominent: true, compact: true, colors: colors) { [weak self] in self?.apply(replace: true) })
+
+        for view in [dismiss, modePill, previewContainer, action] as [UIView] {
+            stack.addArrangedSubview(view)
+        }
     }
 
     private func selectMode(_ translate: Bool) {
@@ -409,6 +598,19 @@ final class KeyTaoIOSAiPanel: UIView {
         stack.addArrangedSubview(scroll)
     }
 
+    private func tagBadge(_ text: String, colors: Palette) -> UILabel {
+        let badge = PaddedLabel()
+        badge.text = text
+        badge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        badge.textColor = colors.accentBg
+        badge.backgroundColor = colors.softAccentBg
+        badge.layer.cornerRadius = 5
+        badge.clipsToBounds = true
+        badge.setContentHuggingPriority(.required, for: .horizontal)
+        badge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return badge
+    }
+
     private func label(_ text: String, font: UIFont, color: UIColor) -> UILabel {
         let label = UILabel()
         label.font = font
@@ -418,14 +620,63 @@ final class KeyTaoIOSAiPanel: UIView {
         return label
     }
 
-    private func iconButton(
-        systemName: String,
-        accessibilityLabel: String,
+    private func segmentButton(_ title: String, selected: Bool, colors: Palette, action: @escaping () -> Void) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        config.title = title
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
+            return attributes
+        }
+        config.baseForegroundColor = selected ? colors.accentFg : colors.muted
+        config.baseBackgroundColor = selected ? colors.accentBg : .clear
+        config.background.cornerRadius = max(6, colors.buttonRadius)
+        let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        if selected { btn.accessibilityTraits.insert(.selected) }
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
+    }
+
+    private func tintedPillButton(
+        _ title: String,
+        systemImage: String?,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
-        config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        config.title = title
+        if let systemImage {
+            config.image = UIImage(systemName: systemImage, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+            config.imagePadding = 4
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .systemFont(ofSize: 12, weight: .semibold)
+            return attributes
+        }
+        config.baseForegroundColor = colors.accentBg
+        config.baseBackgroundColor = colors.softAccentBg
+        config.background.cornerRadius = colors.buttonRadius
+        config.background.strokeColor = colors.softAccentBorder
+        config.background.strokeWidth = 1.0 / UIScreen.main.scale
+        let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
+    }
+
+    private func iconButton(
+        systemName: String,
+        accessibilityLabel: String,
+        size: CGFloat,
+        colors: Palette,
+        action: @escaping () -> Void
+    ) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: size <= 26 ? 11 : 13, weight: .semibold))
         config.baseForegroundColor = colors.foreground
         config.baseBackgroundColor = colors.buttonBg
         config.cornerStyle = .capsule
@@ -437,8 +688,8 @@ final class KeyTaoIOSAiPanel: UIView {
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 26),
-            btn.heightAnchor.constraint(equalToConstant: 26),
+            btn.widthAnchor.constraint(equalToConstant: size),
+            btn.heightAnchor.constraint(equalToConstant: size),
         ])
         return btn
     }
@@ -476,5 +727,16 @@ final class KeyTaoIOSAiPanel: UIView {
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
         return button
+    }
+}
+
+private final class PaddedLabel: UILabel {
+    override var intrinsicContentSize: CGSize {
+        let size = super.intrinsicContentSize
+        return CGSize(width: size.width + 10, height: size.height + 4)
+    }
+
+    override func drawText(in rect: CGRect) {
+        super.drawText(in: rect.insetBy(dx: 5, dy: 2))
     }
 }

@@ -211,24 +211,161 @@ class AiUsageSummary extends StatelessWidget {
         style: muted,
       );
     }
+    const tabular = [FontFeature.tabularFigures()];
+    Widget quotaBar({
+      required String label,
+      required int remaining,
+      required int total,
+      int? used,
+      String? semanticsLabel,
+      bool exhausted = false,
+      String? exhaustedMessage,
+    }) {
+      final actualUsed = used ?? (total - remaining).clamp(0, total);
+      final ratio = total > 0 ? (remaining / total).clamp(0.0, 1.0) : 0.0;
+      final barColor = exhausted || remaining == 0
+          ? palette.error
+          : ratio <= 0.2
+          ? const Color(0xFFD97706)
+          : palette.primary;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: compact ? 5 : 6,
+        children: [
+          Row(
+            children: [
+              Text(label, style: muted),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 6,
+                  children: [
+                    Text(
+                      '剩 $remaining / $total',
+                      semanticsLabel: semanticsLabel,
+                      style: typography.sm.copyWith(
+                        fontFeatures: tabular,
+                        fontWeight: FontWeight.w600,
+                        color: (exhausted || remaining == 0)
+                            ? palette.error
+                            : palette.foreground,
+                      ),
+                    ),
+                    Text(
+                      '已用 $actualUsed',
+                      style: typography.xs.copyWith(
+                        fontFeatures: tabular,
+                        color: palette.mutedForeground,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          LinearProgressIndicator(
+            minHeight: 5,
+            borderRadius: BorderRadius.circular(5),
+            color: barColor,
+            backgroundColor: palette.border,
+            value: ratio,
+          ),
+          if (exhaustedMessage != null)
+            Text(
+              exhaustedMessage,
+              style: (compact ? typography.xs : typography.sm).copyWith(
+                color: palette.error,
+              ),
+            ),
+        ],
+      );
+    }
+
+    Widget bonusSection({required bool standalone}) {
+      final rows = <Widget>[
+        if (entitlement.bonusPredictTotal > 0)
+          quotaBar(
+            label: '云端联想',
+            remaining: entitlement.bonusPredict,
+            total: entitlement.bonusPredictTotal,
+            used: entitlement.bonusPredictUsed,
+          ),
+        if (entitlement.bonusTransformTotal > 0)
+          quotaBar(
+            label: '润色与翻译',
+            remaining: entitlement.bonusTransform,
+            total: entitlement.bonusTransformTotal,
+            used: entitlement.bonusTransformUsed,
+          ),
+      ];
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 2,
+            children: [
+              Text(
+                '单次额度包',
+                style: typography.xs.copyWith(
+                  color: palette.mutedForeground,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                standalone ? '长期有效 · 按次扣减' : '长期有效 · 周期用完后自动扣减',
+                style: typography.xs.copyWith(color: palette.mutedForeground),
+              ),
+            ],
+          ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const gap = 20.0;
+              final width = constraints.maxWidth;
+              if (rows.length == 2 && width >= 290) {
+                final itemWidth = (width - gap) / 2;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: 12,
+                  children: [
+                    SizedBox(width: itemWidth, child: rows[0]),
+                    SizedBox(width: itemWidth, child: rows[1]),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 10,
+                children: rows,
+              );
+            },
+          ),
+        ],
+      );
+    }
+
     if (!entitlement.active) {
       final statusMessage = entitlement.expired
           ? '订阅已到期'
           : entitlement.hasUsedTrial
           ? '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）'
           : '当前账号尚未开通 AI 服务';
-      if (!entitlement.hasBonusQuota) {
+      if (!entitlement.hasBonusHistory) {
         return Text(statusMessage, style: muted);
       }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 6,
+        spacing: 10,
         children: [
           Text(statusMessage, style: muted),
-          Text(
-            '单次可用额度 · 联想 ${entitlement.bonusPredict} 次 · 润色 ${entitlement.bonusTransform} 次',
-            style: typography.sm.copyWith(fontWeight: FontWeight.w500),
-          ),
+          bonusSection(standalone: true),
+          if (!entitlement.hasBonusQuota)
+            Text('单次额度已用完，可在网页端补充或订阅套餐。', style: muted),
         ],
       );
     }
@@ -243,68 +380,28 @@ class AiUsageSummary extends StatelessWidget {
     );
     final reset = DateTime.tryParse(usage['resetAt'] as String? ?? '');
     final format = MaterialLocalizations.of(context);
-    const tabular = [FontFeature.tabularFigures()];
     Widget quota(
       String period,
       String label,
       String key,
       String kind,
     ) {
-      final limitNum = (limits[key] as num?) ?? 0;
-      final remainingNum = (remaining[key] as num?) ?? 0;
-      final ratio = limitNum > 0
-          ? (remainingNum / limitNum).clamp(0.0, 1.0)
-          : 0.0;
-      final exhausted = remaining[key] == 0 && bonus[kind] == 0;
-      final barColor = exhausted
-          ? palette.error
-          : ratio <= 0.2
-          ? const Color(0xFFD97706)
-          : palette.primary;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: compact ? 5 : 7,
-        children: [
-          if (compact)
-            Row(
-              children: [
-                Expanded(child: Text(label, style: muted)),
-                Expanded(
-                  flex: 2,
-                  child: Text(
-                    '${remaining[key]} / ${limits[key]}',
-                    textAlign: TextAlign.end,
-                    style: typography.sm.copyWith(
-                      fontFeatures: tabular,
-                      fontWeight: FontWeight.w500,
-                      color: exhausted ? palette.error : palette.foreground,
-                    ),
-                    semanticsLabel:
-                        '$period$label剩余 ${remaining[key]} / ${limits[key]}',
-                  ),
-                ),
-              ],
-            )
-          else
-            Text('$period$label剩余  ${remaining[key]} / ${limits[key]}'),
-          LinearProgressIndicator(
-            minHeight: 5,
-            borderRadius: BorderRadius.circular(5),
-            color: barColor,
-            backgroundColor: palette.border,
-            value: ratio,
-          ),
-          if (exhausted)
-            Text(
-              key.startsWith('daily') && reset != null
-                  ? '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
-                        '${format.formatTimeOfDay(TimeOfDay.fromDateTime(reset.toLocal()))} 重置。'
-                  : '$period$label额度已用完，可查看升级选项。',
-              style: (compact ? typography.xs : const TextStyle()).copyWith(
-                color: palette.error,
-              ),
-            ),
-        ],
+      final limitNum = ((limits[key] as num?) ?? 0).toInt();
+      final remainingNum = ((remaining[key] as num?) ?? 0).toInt();
+      final exhausted = remainingNum == 0 && (bonus[kind] as num? ?? 0) == 0;
+      final exhaustedMessage = exhausted
+          ? (key.startsWith('daily') && reset != null
+                ? '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
+                      '${format.formatTimeOfDay(TimeOfDay.fromDateTime(reset.toLocal()))} 重置。'
+                : '$period$label额度已用完，可查看升级选项。')
+          : null;
+      return quotaBar(
+        label: compact ? label : '$period$label',
+        remaining: remainingNum,
+        total: limitNum,
+        semanticsLabel: '$period$label剩余 $remainingNum / $limitNum',
+        exhausted: exhausted,
+        exhaustedMessage: exhaustedMessage,
       );
     }
     final daily = [
@@ -343,7 +440,7 @@ class AiUsageSummary extends StatelessWidget {
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: compact ? 12 : 7,
+      spacing: compact ? 12 : 10,
       children: [
         if (compact) ...[
           if (showStatusHeader) ...[
@@ -382,11 +479,10 @@ class AiUsageSummary extends StatelessWidget {
           ...daily,
           ...monthly,
         ],
-        if (bonus['predict'] != 0 || bonus['transform'] != 0)
-          Text(
-            '额外额度 · 联想 ${bonus['predict']} 次 · 润色 ${bonus['transform']} 次',
-            style: muted,
-          ),
+        if (entitlement.hasBonusHistory) ...[
+          Divider(height: 1, color: palette.border),
+          bonusSection(standalone: false),
+        ],
       ],
     );
   }

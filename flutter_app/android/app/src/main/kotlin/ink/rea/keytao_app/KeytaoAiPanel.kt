@@ -1,17 +1,27 @@
 package ink.rea.keytao_app
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 internal data class AiSource(
     val text: String,
@@ -41,10 +51,36 @@ internal class KeytaoAiPanel(
     private val openSubscription: (String) -> Unit,
     private val close: () -> Unit,
 ) : LinearLayout(context) {
+    private data class LanguageOption(val code: String, val name: String, val shortLabel: String)
+    private data class Palette(
+        val panelBg: Int,
+        val liveBarBg: Int,
+        val cardBg: Int,
+        val cardBorder: Int,
+        val segmentBg: Int,
+        val foreground: Int,
+        val muted: Int,
+        val buttonBg: Int,
+        val buttonBorder: Int,
+        val accentBg: Int,
+        val accentFg: Int,
+        val softAccentBg: Int,
+        val softAccentBorder: Int,
+        val hairline: Int,
+        val buttonRadiusPx: Float,
+        val cardRadiusPx: Float,
+    )
+
     private val handler = Handler(Looper.getMainLooper())
-    private val languages = linkedMapOf(
-        "en" to "英语", "zh" to "中文", "ja" to "日语", "ko" to "韩语",
-        "fr" to "法语", "de" to "德语", "es" to "西班牙语", "ru" to "俄语",
+    private val languages = listOf(
+        LanguageOption("en", "英语", "EN"),
+        LanguageOption("zh", "中文", "中文"),
+        LanguageOption("ja", "日语", "日语"),
+        LanguageOption("ko", "韩语", "韩语"),
+        LanguageOption("fr", "法语", "法语"),
+        LanguageOption("de", "德语", "德语"),
+        LanguageOption("es", "西班牙语", "西语"),
+        LanguageOption("ru", "俄语", "俄语"),
     )
     private val styles = linkedMapOf(
         "natural" to "自然", "formal" to "正式", "concise" to "精简", "friendly" to "友好",
@@ -56,11 +92,17 @@ internal class KeytaoAiPanel(
     private var source: AiSource? = null
     private var result: String? = null
     private var detected = ""
+    private var loading = false
+    private var copied = false
     private var status = ""
     private var subscription: Pair<String, String>? = null
     private var generation = 0
     private var request: Future<*>? = null
     private val refresh = Runnable { load(force = false) }
+    private val resetCopied = Runnable {
+        copied = false
+        render()
+    }
     var live = false
         private set
 
@@ -85,9 +127,13 @@ internal class KeytaoAiPanel(
 
     fun cancel() {
         generation++
+        loading = false
         handler.removeCallbacks(refresh)
+        handler.removeCallbacks(resetCopied)
         request?.cancel(true)
     }
+
+    private fun targetOption() = languages.firstOrNull { it.code == target } ?: languages.first()
 
     private fun load(force: Boolean = true) {
         val next = capture()
@@ -96,10 +142,21 @@ internal class KeytaoAiPanel(
         source = next
         result = null
         detected = ""
+        copied = false
         subscription = null
-        status = if (next == null) "请选择文字或输入一句话" else "处理中…"
+        if (next == null) {
+            loading = false
+            status = if (live) {
+                "输入内容自动译为${targetOption().name}…"
+            } else {
+                "先在输入框选中文字，或输入一句话后再使用 AI"
+            }
+            render()
+            return
+        }
+        loading = true
+        status = if (translate) "正在译为${targetOption().name}…" else "正在润色…"
         render()
-        if (next == null) return
         val payload = JSONObject()
             .put("mode", if (translate) "translate" else "polish")
             .put("text", next.text)
@@ -114,6 +171,7 @@ internal class KeytaoAiPanel(
             }.getOrNull()
             handler.post {
                 if (generation != revision) return@post
+                loading = false
                 val data = response?.takeIf { it.optBoolean("ok") }?.optJSONObject("data")
                 result = data?.optString("result")?.takeIf { it.isNotBlank() }
                 detected = data?.optString("detectedLang").orEmpty()
@@ -152,100 +210,439 @@ internal class KeytaoAiPanel(
         }
     }
 
+    private fun copyOutput() {
+        val output = result?.takeIf { it.isNotBlank() } ?: return
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        manager.setPrimaryClip(ClipData.newPlainText("KeyTao AI", output))
+        copied = true
+        handler.removeCallbacks(resetCopied)
+        render()
+        handler.postDelayed(resetCopied, 1500)
+    }
+
+    private fun setLiveMode(enabled: Boolean) {
+        live = enabled
+        if (enabled) translate = true
+        onModeChanged()
+        if (enabled) {
+            load()
+        } else {
+            render()
+        }
+    }
+
+    private fun palette(): Palette {
+        val fallbackBase = if (theme.isDark) Color.rgb(28, 30, 38) else Color.rgb(236, 239, 244)
+        val keyboardBase = compositeOver(theme.panelBackground.toArgb(), fallbackBase)
+        val pageColor = theme.keyboard.optJSONObject("pageBackground")?.let { optThemeColor(it) }
+        val pageBase = compositeOver(pageColor ?: keyboardBase, keyboardBase)
+        val barBg = theme.candidateBar.optJSONObject("background")?.let { optThemeColor(it) }
+        val liveBase = compositeOver(barBg ?: keyboardBase, keyboardBase)
+        val cardBase = compositeOver(theme.keyBackground.toArgb(), pageBase)
+        val toolbarBtnBg = theme.toolbar.optJSONObject("buttonBackground")?.let { optThemeColor(it) }
+        val buttonBase = compositeOver(toolbarBtnBg ?: theme.candidateBackground.toArgb(), pageBase)
+        val fg = if (theme.candidateForeground.alpha > 0) theme.candidateForeground.toArgb() else theme.keyForeground.toArgb()
+        val accentBg = when {
+            theme.candidateSelectedBackground.alpha > 0 -> theme.candidateSelectedBackground.toArgb()
+            theme.accentColor.alpha > 0 -> theme.accentColor.toArgb()
+            else -> Color.rgb(37, 99, 235)
+        }
+        val accentFg = if (theme.candidateSelectedForeground.alpha > 0) {
+            theme.candidateSelectedForeground.toArgb()
+        } else {
+            Color.WHITE
+        }
+        val toolbarBorder = theme.toolbar.optJSONObject("buttonBorderColor")?.let { optThemeColor(it) }
+        val buttonBorder = if (toolbarBorder != null && Color.alpha(toolbarBorder) > 0) {
+            toolbarBorder
+        } else {
+            withAlpha(fg, 0.14f)
+        }
+        val cardBorder = if (theme.panelBorder.alpha > 0) theme.panelBorder.toArgb() else withAlpha(fg, 0.14f)
+        val buttonRadiusDp = max(8f, theme.toolbar.optDouble("buttonCornerRadius", 8.0).toFloat())
+        val cardRadiusDp = max(12f, theme.keyCornerRadiusDp)
+        return Palette(
+            panelBg = pageBase,
+            liveBarBg = liveBase,
+            cardBg = cardBase,
+            cardBorder = cardBorder,
+            segmentBg = withAlpha(fg, if (theme.isDark) 0.10f else 0.07f),
+            foreground = fg,
+            muted = withAlpha(fg, 0.62f),
+            buttonBg = buttonBase,
+            buttonBorder = buttonBorder,
+            accentBg = accentBg,
+            accentFg = accentFg,
+            softAccentBg = withAlpha(accentBg, if (theme.isDark) 0.22f else 0.12f),
+            softAccentBorder = withAlpha(accentBg, if (theme.isDark) 0.42f else 0.28f),
+            hairline = withAlpha(fg, 0.12f),
+            buttonRadiusPx = dpF(buttonRadiusDp),
+            cardRadiusPx = dpF(cardRadiusDp),
+        )
+    }
+
     private fun render() {
         removeAllViews()
-        setBackgroundColor(theme.panelBackground.toArgb() or 0xff000000.toInt())
+        val colors = palette()
+        setBackgroundColor(if (live) colors.liveBarBg else colors.panelBg)
         if (live) {
-            val row = row()
-            addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            row.addView(button("×", action = close).apply { contentDescription = "关闭边打边译" })
-            row.addView(button("译→" + target.uppercase()) {
-                live = false
-                onModeChanged()
-                render()
-            })
-            row.addView(label(result ?: status).apply {
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(subscription?.let { (label, reason) -> button(label) { openSubscription(reason) } }
-                ?: if (result == null) button("翻译") { load() } else button("替换上屏") { apply(true) })
+            setPadding(0, 0, 0, 0)
+            renderLiveBar(colors)
             return
         }
 
-        addRow(
-            button("← 返回", action = close),
-            button("润色", selected = !translate) { translate = false; load() },
-            button("翻译", selected = translate) { translate = true; load() },
-            button("边打边译") {
-                translate = true
-                live = true
-                onModeChanged()
-                load()
-            },
-        )
-        val options = if (translate) languages else styles
-        addRow(*options.map { (id, name) ->
-            button(if (id == "en") "英语 EN" else name, selected = id == (if (translate) target else style)) {
-                if (translate) target = id else style = id
-                load()
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+
+        // 1. Header row: Back icon + Segmented mode switcher + Live Translate pill
+        val header = row().apply {
+            addView(
+                iconButton("‹", "返回键盘", dp(32), colors) { close() },
+                LayoutParams(dp(32), dp(32)),
+            )
+
+            val segmentWrap = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                background = roundedRect(colors.segmentBg, colors.buttonRadiusPx + dp(2))
+                addView(
+                    segmentButton("润色", !translate, colors) {
+                        translate = false
+                        load()
+                    },
+                    LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)),
+                )
+                addView(
+                    segmentButton("翻译", translate, colors) {
+                        translate = true
+                        load()
+                    },
+                    LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(2) },
+                )
             }
-        }.toTypedArray())
-
-        val previews = LinearLayout(context).apply { orientation = VERTICAL }
-        source?.let { previews.addView(label("原文  " + it.text)) }
-        if (translate && detected.isNotEmpty()) {
-            val language = languages[detected.substringBefore('-').lowercase()] ?: detected
-            previews.addView(label("自动检测: " + language + " → " + languages[target]))
+            addView(segmentWrap, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply { marginStart = dp(8) })
+            addView(View(context), LayoutParams(0, 1, 1f))
+            addView(
+                tintedPillButton("⚡ 边打边译", colors) { setLiveMode(true) },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)),
+            )
         }
-        previews.addView(label(result ?: status))
-        val scroll = ScrollView(context).apply { addView(previews) }
-        addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        addRow(
-            button("替换原文", enabled = result != null) { apply(true) },
-            button("插入", enabled = result != null) { apply(false) },
-            subscription?.let { (label, reason) -> button(label) { openSubscription(reason) } }
-                ?: button("重试") { load() },
-        )
-    }
+        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, dp(34)))
 
-    private fun addRow(vararg items: TextView) {
-        val row = row()
-        items.forEach { row.addView(it) }
-        addView(HorizontalScrollView(context).apply {
+        // 2. Style / Target language horizontal strip
+        val optionStrip = row()
+        if (translate) {
+            languages.forEachIndexed { index, option ->
+                val btn = pillButton(
+                    if (option.code == "en") "英语 EN" else option.name,
+                    selected = option.code == target,
+                    compact = true,
+                    colors = colors,
+                ) {
+                    target = option.code
+                    load()
+                }
+                optionStrip.addView(btn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                    if (index > 0) marginStart = dp(6)
+                })
+            }
+        } else {
+            styles.entries.forEachIndexed { index, (id, name) ->
+                val btn = pillButton(
+                    name,
+                    selected = id == style,
+                    compact = true,
+                    colors = colors,
+                ) {
+                    style = id
+                    load()
+                }
+                optionStrip.addView(btn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                    if (index > 0) marginStart = dp(6)
+                })
+            }
+        }
+        val optionScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
-            addView(row)
+            addView(optionStrip)
+        }
+        addView(optionScroll, LayoutParams(LayoutParams.MATCH_PARENT, dp(32)).apply { topMargin = dp(7) })
+
+        // 3. Structured Preview Card
+        val cardContent = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        source?.let { src ->
+            val sourceRow = row()
+            val badge = TextView(context).apply {
+                text = if (src.selected) "选中" else "上句"
+                textSize = 10.5f
+                typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+                setTextColor(colors.accentBg)
+                background = roundedRect(colors.softAccentBg, dpF(5f))
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+            }
+            val sourceText = TextView(context).apply {
+                text = src.text
+                textSize = 12f
+                typeface = theme.typeface
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(colors.muted)
+            }
+            sourceRow.addView(badge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            sourceRow.addView(sourceText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+
+            if (translate && detected.isNotEmpty()) {
+                val detectedCode = detected.substringBefore('-').lowercase()
+                val detectedName = languages.firstOrNull { it.code == detectedCode }?.name ?: detected
+                val langBadge = TextView(context).apply {
+                    text = "$detectedName → ${targetOption().name}"
+                    textSize = 11f
+                    typeface = theme.typeface
+                    setTextColor(colors.muted)
+                }
+                sourceRow.addView(langBadge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(6)
+                })
+            }
+            cardContent.addView(sourceRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            cardContent.addView(View(context).apply {
+                setBackgroundColor(colors.hairline)
+            }, LayoutParams(LayoutParams.MATCH_PARENT, max(1, dp(1))).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            })
+        }
+
+        when {
+            loading -> {
+                val loadingRow = row()
+                val spinner = ProgressBar(context).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(colors.accentBg)
+                }
+                val loadingText = TextView(context).apply {
+                    text = status
+                    textSize = 13.5f
+                    typeface = theme.typeface
+                    setTextColor(colors.muted)
+                }
+                loadingRow.addView(spinner, LayoutParams(dp(18), dp(18)))
+                loadingRow.addView(loadingText, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(8)
+                })
+                cardContent.addView(loadingRow)
+            }
+            result != null -> {
+                cardContent.addView(TextView(context).apply {
+                    text = result
+                    textSize = 14.5f
+                    typeface = Typeface.create(theme.typeface, Typeface.NORMAL)
+                    setLineSpacing(dpF(2f), 1.0f)
+                    setTextColor(colors.foreground)
+                })
+            }
+            else -> {
+                cardContent.addView(TextView(context).apply {
+                    text = status
+                    textSize = 13.5f
+                    typeface = theme.typeface
+                    setTextColor(colors.muted)
+                })
+                if (source == null && subscription == null) {
+                    val quickBtn = tintedPillButton("⚡ 开启边打边译（输入即译）", colors) { setLiveMode(true) }
+                    cardContent.addView(quickBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                        topMargin = dp(10)
+                    })
+                }
+            }
+        }
+
+        val cardScroll = ScrollView(context).apply {
+            background = roundedRect(colors.cardBg, colors.cardRadiusPx, colors.cardBorder, dp(1))
+            isVerticalScrollBarEnabled = true
+            addView(cardContent, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        addView(cardScroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            topMargin = dp(8)
+            bottomMargin = dp(8)
         })
+
+        // 4. Bottom Action Bar
+        val actionsRow = row()
+        val sub = subscription
+        if (sub != null) {
+            actionsRow.addView(
+                pillButton(sub.first, selected = true, compact = false, colors = colors) {
+                    openSubscription(sub.second)
+                },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
+            )
+            actionsRow.addView(View(context), LayoutParams(0, 1, 1f))
+            actionsRow.addView(
+                pillButton("重试", selected = false, compact = false, colors = colors) { load() },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
+            )
+        } else {
+            val hasResult = result != null
+            actionsRow.addView(
+                pillButton("替换原文", selected = hasResult, enabled = hasResult, compact = false, colors = colors) {
+                    apply(true)
+                },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)),
+            )
+            actionsRow.addView(
+                pillButton("插入", selected = false, enabled = hasResult, compact = true, colors = colors) {
+                    apply(false)
+                },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) },
+            )
+            actionsRow.addView(
+                pillButton(if (copied) "已复制" else "复制", selected = copied, enabled = hasResult, compact = true, colors = colors) {
+                    copyOutput()
+                },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) },
+            )
+            actionsRow.addView(View(context), LayoutParams(0, 1, 1f))
+            actionsRow.addView(
+                iconButton("↻", "重试", dp(34), colors, enabled = !loading) { load() },
+                LayoutParams(dp(34), dp(34)),
+            )
+        }
+        addView(actionsRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(36)))
     }
 
-    private fun row() = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    private fun renderLiveBar(colors: Palette) {
+        val bar = row().apply {
+            setPadding(dp(8), 0, dp(8), 0)
+            addView(
+                iconButton("×", "关闭边打边译", dp(26), colors) { close() },
+                LayoutParams(dp(26), dp(26)),
+            )
+            addView(
+                tintedPillButton("译→${targetOption().shortLabel} ▾", colors) { setLiveMode(false) },
+                LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(6) },
+            )
+            if (loading) {
+                val spinner = ProgressBar(context).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(colors.accentBg)
+                }
+                addView(spinner, LayoutParams(dp(16), dp(16)).apply { marginStart = dp(8) })
+            }
+            addView(TextView(context).apply {
+                text = result ?: status
+                textSize = 13f
+                typeface = theme.typeface
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (result == null) colors.muted else colors.foreground)
+            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+                marginEnd = dp(6)
+            })
+            val sub = subscription
+            val actionBtn = when {
+                sub != null -> pillButton(sub.first, selected = true, compact = true, colors = colors) {
+                    openSubscription(sub.second)
+                }
+                result != null -> pillButton("替换上屏", selected = true, compact = true, colors = colors) {
+                    apply(true)
+                }
+                else -> pillButton("翻译", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
+                    load()
+                }
+            }
+            addView(actionBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)))
+        }
+        addView(bar, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(View(context).apply { setBackgroundColor(colors.hairline) }, LayoutParams(LayoutParams.MATCH_PARENT, max(1, dp(1))))
+    }
 
-    private fun label(value: String) = TextView(context).apply {
-        text = value
-        textSize = 13f
+    private fun row() = LinearLayout(context).apply {
+        orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(6), dp(3), dp(6), dp(3))
-        setTextColor(theme.candidateForeground.toArgb())
     }
 
-    private fun button(
+    private fun segmentButton(title: String, selected: Boolean, colors: Palette, action: () -> Unit) = TextView(context).apply {
+        text = title
+        textSize = 12.5f
+        gravity = Gravity.CENTER
+        maxLines = 1
+        typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        setTextColor(if (selected) colors.accentFg else colors.muted)
+        background = if (selected) roundedRect(colors.accentBg, max(dpF(6f), colors.buttonRadiusPx)) else null
+        setPadding(dp(12), 0, dp(12), 0)
+        setOnClickListener { action() }
+        attachButtonAccessibility(this, selected)
+    }
+
+    private fun tintedPillButton(title: String, colors: Palette, action: () -> Unit) = TextView(context).apply {
+        text = title
+        textSize = 12f
+        gravity = Gravity.CENTER
+        maxLines = 1
+        typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+        setTextColor(colors.accentBg)
+        background = roundedRect(colors.softAccentBg, colors.buttonRadiusPx, colors.softAccentBorder, dp(1))
+        setPadding(dp(10), 0, dp(10), 0)
+        setOnClickListener { action() }
+        attachButtonAccessibility(this, false)
+    }
+
+    private fun iconButton(
+        symbol: String,
+        description: String,
+        sizePx: Int,
+        colors: Palette,
+        enabled: Boolean = true,
+        action: () -> Unit,
+    ) = TextView(context).apply {
+        text = symbol
+        contentDescription = description
+        textSize = if (sizePx <= dp(26)) 14f else 17f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+        setTextColor(colors.foreground)
+        background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, dp(1))
+        isEnabled = enabled
+        alpha = if (enabled) 1f else 0.42f
+        setOnClickListener { if (isEnabled) action() }
+        attachButtonAccessibility(this, false)
+    }
+
+    private fun pillButton(
         title: String,
         selected: Boolean = false,
         enabled: Boolean = true,
+        compact: Boolean = false,
+        colors: Palette,
         action: () -> Unit,
-    ) = label(title).apply {
+    ) = TextView(context).apply {
+        text = title
+        textSize = if (compact) 12.5f else 13f
+        gravity = Gravity.CENTER
         maxLines = 1
-        minimumHeight = dp(34)
-        isEnabled = enabled
-        alpha = if (enabled) 1f else 0.45f
-        if (selected) {
-            setBackgroundColor(theme.candidateSelectedBackground.toArgb())
-            setTextColor(theme.candidateSelectedForeground.toArgb())
+        typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        setTextColor(if (selected) colors.accentFg else colors.foreground)
+        background = if (selected) {
+            roundedRect(colors.accentBg, colors.buttonRadiusPx)
+        } else {
+            roundedRect(colors.buttonBg, colors.buttonRadiusPx, colors.buttonBorder, dp(1))
         }
-        setOnClickListener { action() }
-        accessibilityDelegate = object : android.view.View.AccessibilityDelegate() {
+        setPadding(dp(if (compact) 10 else 14), 0, dp(if (compact) 10 else 14), 0)
+        isEnabled = enabled
+        alpha = if (enabled) 1f else 0.42f
+        setOnClickListener { if (isEnabled) action() }
+        attachButtonAccessibility(this, selected)
+    }
+
+    private fun attachButtonAccessibility(view: View, selected: Boolean) {
+        view.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(
-                host: android.view.View,
+                host: View,
                 info: android.view.accessibility.AccessibilityNodeInfo,
             ) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
@@ -255,5 +652,38 @@ internal class KeytaoAiPanel(
         }
     }
 
+    private fun roundedRect(fill: Int, radius: Float, stroke: Int? = null, strokeWidth: Int = 0) =
+        GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(fill)
+            if (stroke != null && strokeWidth > 0) setStroke(strokeWidth, stroke)
+        }
+
+    private fun optThemeColor(json: JSONObject): Int? = runCatching {
+        Color.argb(
+            json.optInt("alpha", 255),
+            json.getInt("red"),
+            json.getInt("green"),
+            json.getInt("blue"),
+        )
+    }.getOrNull()
+
+    private fun withAlpha(color: Int, fraction: Float): Int = Color.argb(
+        (fraction.coerceIn(0f, 1f) * 255f).roundToInt(),
+        Color.red(color),
+        Color.green(color),
+        Color.blue(color),
+    )
+
+    private fun compositeOver(foreground: Int, background: Int): Int {
+        val alpha = Color.alpha(foreground) / 255f
+        val inv = 1f - alpha
+        val r = (Color.red(foreground) * alpha + Color.red(background) * inv).roundToInt()
+        val g = (Color.green(foreground) * alpha + Color.green(background) * inv).roundToInt()
+        val b = (Color.blue(foreground) * alpha + Color.blue(background) * inv).roundToInt()
+        return Color.rgb(r, g, b)
+    }
+
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun dpF(value: Float) = value * resources.displayMetrics.density
 }
