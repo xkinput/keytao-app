@@ -712,6 +712,8 @@ class AppController extends ChangeNotifier {
   bool onboardingCompleted = false;
   static const Duration appUpdateCheckInterval = Duration(hours: 6);
   static const Duration appUpdateRetryInterval = Duration(minutes: 5);
+  // Keep background dictionary polling well above Neon's 5-minute auto-suspend window.
+  static const Duration userDictionaryPullInterval = Duration(minutes: 30);
 
   late bool _appUpdatePrereleases = info.appUpdatePrereleases;
   bool get appUpdatePrereleases => _appUpdatePrereleases;
@@ -3606,7 +3608,7 @@ class AppController extends ChangeNotifier {
       scheduleUserDictionaryPull();
     }
     _dictionaryPullTimer = Timer.periodic(
-      const Duration(minutes: 5),
+      userDictionaryPullInterval,
       (_) => scheduleUserDictionaryPull(),
     );
   }

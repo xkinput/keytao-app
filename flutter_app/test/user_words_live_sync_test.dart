@@ -206,11 +206,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 1);
 
-    await tester.pump(const Duration(minutes: 5));
+    await tester.pump(AppController.userDictionaryPullInterval);
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 2);
     controller.onPause();
-    await tester.pump(const Duration(minutes: 5));
+    await tester.pump(AppController.userDictionaryPullInterval);
     expect(callCount('dictionarySync'), 2);
 
     controller.onResume();
@@ -297,7 +297,7 @@ void main() {
     controller.onResume();
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 0);
-    await tester.pump(const Duration(minutes: 5));
+    await tester.pump(AppController.userDictionaryPullInterval);
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 0);
     expect(await controller.login('user', 'password'), isTrue);
@@ -314,12 +314,12 @@ void main() {
     expect(callCount('dictionarySync'), 1);
 
     await controller.logout();
-    await tester.pump(const Duration(minutes: 5));
+    await tester.pump(AppController.userDictionaryPullInterval);
     expect(callCount('dictionarySync'), 1);
     expect(await controller.login('user', 'password'), isTrue);
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 2);
-    await tester.pump(const Duration(minutes: 5));
+    await tester.pump(AppController.userDictionaryPullInterval);
     await tester.pump(const Duration(milliseconds: 800));
     expect(callCount('dictionarySync'), 3);
     controller.onPause();
