@@ -65,6 +65,7 @@ internal class KeytaoAiPanel(
         val accentBg: Int,
         val accentFg: Int,
         val softAccentBg: Int,
+        val softAccentFg: Int,
         val softAccentBorder: Int,
         val hairline: Int,
         val buttonRadiusPx: Float,
@@ -86,6 +87,7 @@ internal class KeytaoAiPanel(
         "natural" to "自然", "formal" to "正式", "concise" to "精简", "friendly" to "友好",
     )
     private var theme = KeytaoImeTheme.fallback(context)
+    private var bottomInsetPx = 0
     private var translate = false
     private var target = "en"
     private var style = "natural"
@@ -117,6 +119,13 @@ internal class KeytaoAiPanel(
         if (theme == value) return
         theme = value
         render()
+    }
+
+    fun updateBottomInset(insetPx: Int) {
+        val next = insetPx.coerceAtLeast(0)
+        if (bottomInsetPx == next) return
+        bottomInsetPx = next
+        if (!live) render()
     }
 
     fun editorChanged() {
@@ -273,8 +282,9 @@ internal class KeytaoAiPanel(
             buttonBorder = buttonBorder,
             accentBg = accentBg,
             accentFg = accentFg,
-            softAccentBg = withAlpha(accentBg, if (theme.isDark) 0.22f else 0.12f),
-            softAccentBorder = withAlpha(accentBg, if (theme.isDark) 0.42f else 0.28f),
+            softAccentBg = withAlpha(accentBg, if (theme.isDark) 0.42f else 0.14f),
+            softAccentFg = if (theme.isDark) fg else accentBg,
+            softAccentBorder = if (theme.isDark) withAlpha(fg, 0.24f) else withAlpha(accentBg, 0.32f),
             hairline = withAlpha(fg, 0.12f),
             buttonRadiusPx = dpF(buttonRadiusDp),
             cardRadiusPx = dpF(cardRadiusDp),
@@ -291,7 +301,7 @@ internal class KeytaoAiPanel(
             return
         }
 
-        setPadding(dp(10), dp(8), dp(10), dp(8))
+        setPadding(dp(10), dp(8), dp(10), dp(10) + bottomInsetPx)
 
         // 1. Header row: Back icon + Segmented mode switcher + Live Translate pill
         val header = row().apply {
@@ -379,7 +389,7 @@ internal class KeytaoAiPanel(
                 text = if (src.selected) "选中" else "上句"
                 textSize = 10.5f
                 typeface = Typeface.create(theme.typeface, Typeface.BOLD)
-                setTextColor(colors.accentBg)
+                setTextColor(colors.softAccentFg)
                 background = roundedRect(colors.softAccentBg, dpF(5f))
                 setPadding(dp(6), dp(2), dp(6), dp(2))
             }
@@ -585,7 +595,7 @@ internal class KeytaoAiPanel(
         gravity = Gravity.CENTER
         maxLines = 1
         typeface = Typeface.create(theme.typeface, Typeface.BOLD)
-        setTextColor(colors.accentBg)
+        setTextColor(colors.softAccentFg)
         background = roundedRect(colors.softAccentBg, colors.buttonRadiusPx, colors.softAccentBorder, dp(1))
         setPadding(dp(10), 0, dp(10), 0)
         setOnClickListener { action() }

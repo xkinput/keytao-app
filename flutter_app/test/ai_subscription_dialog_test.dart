@@ -6,9 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/ai_page.dart';
 import 'package:keytao/src/ui/ai_subscription_dialog.dart';
 import 'package:keytao/src/ui/onboarding.dart';
-import 'package:keytao/src/ui/settings.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -231,14 +231,14 @@ void main() {
     });
   }
 
-  testWidgets('input settings offers a free plan and trial entry', (
+  testWidgets('dedicated AI tab offers a free plan and trial entry', (
     tester,
   ) async {
     final controller = _Controller()..activateOnRefresh = false;
     await _pump(
       tester,
       controller,
-      body: SingleChildScrollView(child: SettingsCard(controller: controller)),
+      body: AiPage(controller: controller),
     );
     expect(find.text('当前计划'), findsOneWidget);
     expect(find.text('免费版'), findsOneWidget);
@@ -292,32 +292,45 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.claims, 1);
     expect(find.text('试用中 · 剩余 2 天'), findsOneWidget);
+    expect(find.text('今日可用'), findsOneWidget);
+    expect(find.text('总量剩余'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('今日可用明细'), findsOneWidget);
+    expect(find.text('总量剩余明细'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsNWidgets(4));
-    expect(find.text('试用总量'), findsOneWidget);
     expect(find.bySemanticsLabel('试用总量联想剩余 6000 / 6000'), findsOneWidget);
   });
 
   testWidgets(
-    'shows today and month usage when subscribed, including exhausted quotas',
+    'shows today and total summary by default and expands to two detail sections',
     (tester) async {
       await _pump(tester, _Controller(status: 'ACTIVE'));
       expect(find.text('Pro · 已订阅'), findsOneWidget);
+      final today = find.text('今日可用');
+      final total = find.text('总量剩余');
+      expect(today, findsOneWidget);
+      expect(total, findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+
+      final desktop = tester.getTopLeft(today);
+      final adjacent = tester.getTopLeft(total);
+      expect(adjacent.dy, desktop.dy);
+      expect(adjacent.dx, greaterThan(desktop.dx));
+
+      await tester.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
+      await tester.pumpAndSettle();
       expect(find.byType(LinearProgressIndicator), findsNWidgets(4));
       expect(find.textContaining('今日联想额度已用完'), findsOneWidget);
       expect(find.textContaining('本月润色额度已用完'), findsOneWidget);
 
-      final today = find.text('今日');
-      final month = find.text('本月');
-      final desktop = tester.getTopLeft(today);
-      final adjacent = tester.getTopLeft(month);
-      expect(adjacent.dy, desktop.dy);
-      expect(adjacent.dx, greaterThan(desktop.dx));
-
       tester.view.physicalSize = const Size(320, 620);
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(today).dx, tester.getTopLeft(month).dx);
+      expect(tester.getTopLeft(today).dx, tester.getTopLeft(total).dx);
       expect(
-        tester.getTopLeft(month).dy,
+        tester.getTopLeft(total).dy,
         greaterThan(tester.getBottomLeft(today).dy),
       );
       expect(tester.takeException(), isNull);
@@ -571,7 +584,7 @@ void main() {
   });
 
   testWidgets(
-    'settings AI section shows login prompt when signed out and hides macOS accessibility on iOS',
+    'dedicated AI tab shows login prompt when signed out and hides macOS accessibility on iOS',
     (tester) async {
       final controller = _Controller(platform: BridgePlatform.ios)
         ..accountUser = null
@@ -588,7 +601,7 @@ void main() {
         tester,
         controller,
         size: const Size(390, 1400),
-        body: SingleChildScrollView(child: SettingsCard(controller: controller)),
+        body: AiPage(controller: controller),
       );
       expect(find.text('KeyTao AI 智能服务'), findsOneWidget);
       expect(find.text('请先登录 KeyTao 账号以开启云端联想'), findsOneWidget);
@@ -604,6 +617,71 @@ void main() {
       await tester.tap(find.text('AI 使用引导'));
       await tester.pumpAndSettle();
       expect(find.text('练习输入'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'dedicated AI tab shows one-time quota details on Windows even when trial is still claimable',
+    (tester) async {
+      final controller = _Controller(
+        platform: BridgePlatform.windows,
+        status: 'NONE',
+      )..activateOnRefresh = false;
+      controller.aiEntitlement = AiEntitlementState(
+        jsonEncode({
+          'status': 'NONE',
+          'canClaimTrial': true,
+          'hasUsedTrial': false,
+          'trialExpired': false,
+          'trialDays': 3,
+          'trialPredictTotal': 300,
+          'trialTransformTotal': 20,
+          'daysRemaining': 0,
+          'plans': controller.aiEntitlement!.plans,
+          'channels': controller.channels,
+          'usage': {
+            'remaining': {
+              'dailyPredict': 0,
+              'dailyTransform': 0,
+              'monthlyPredict': 0,
+              'monthlyTransform': 0,
+            },
+            'limits': {
+              'dailyPredict': 0,
+              'dailyTransform': 0,
+              'monthlyPredict': 0,
+              'monthlyTransform': 0,
+            },
+            'bonus': {
+              'predict': 180,
+              'transform': 12,
+              'predictUsed': 120,
+              'transformUsed': 8,
+              'predictTotal': 300,
+              'transformTotal': 20,
+            },
+          },
+        }),
+      );
+      await _pump(
+        tester,
+        controller,
+        size: const Size(900, 900),
+        body: AiPage(controller: controller),
+      );
+      expect(find.text('KeyTao AI 智能服务'), findsOneWidget);
+      expect(find.text('额度包'), findsOneWidget);
+      expect(find.text('今日可用'), findsOneWidget);
+      expect(find.text('总量剩余'), findsOneWidget);
+      expect(find.bySemanticsLabel('今日可用云端联想 180 次'), findsOneWidget);
+      expect(find.bySemanticsLabel('总量剩余云端联想 180 次'), findsOneWidget);
+      expect(find.bySemanticsLabel('今日可用润色与翻译 12 次'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('今日可用明细'), findsOneWidget);
+      expect(find.text('总量剩余明细'), findsOneWidget);
+      expect(find.text('单次包 剩 180（已用 120）'), findsNWidgets(2));
+      expect(find.text('单次包 剩 12（已用 8）'), findsNWidgets(2));
     },
   );
 
@@ -659,11 +737,16 @@ void main() {
       );
       expect(find.text('额度包'), findsOneWidget);
       expect(find.text('当前账号尚未开通 AI 服务（已试用过 3 天）'), findsOneWidget);
-      expect(find.text('单次额度包'), findsOneWidget);
-      expect(find.text('剩 260 / 300'), findsOneWidget);
-      expect(find.text('已用 40'), findsOneWidget);
-      expect(find.text('剩 15 / 20'), findsOneWidget);
-      expect(find.text('已用 5'), findsOneWidget);
+      expect(find.text('今日可用'), findsOneWidget);
+      expect(find.text('总量剩余'), findsOneWidget);
+      expect(find.bySemanticsLabel('今日可用云端联想 260 次'), findsOneWidget);
+      expect(find.bySemanticsLabel('总量剩余润色与翻译 15 次'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('今日可用明细'), findsOneWidget);
+      expect(find.text('总量剩余明细'), findsOneWidget);
+      expect(find.text('单次包 剩 260（已用 40）'), findsNWidgets(2));
+      expect(find.text('单次包 剩 15（已用 5）'), findsNWidgets(2));
     },
   );
 

@@ -214,13 +214,13 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets(
-    'library motion setting keeps the navigator and honors system preference',
+    'settings motion setting keeps the navigator and honors system preference',
     (tester) async {
       final api = _ThemePresetApi();
       RustLib.initMock(api: api);
       addTearDown(RustLib.dispose);
       final c = ViewController(BridgePlatform.ios)
-        ..activePage = AppPage.library;
+        ..activePage = AppPage.settings;
       await _pump(tester, c, const Size(390, 844));
       final navigator = find.byType(Navigator);
       final original = tester.state<NavigatorState>(navigator);

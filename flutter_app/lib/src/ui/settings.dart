@@ -6,15 +6,12 @@ import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
-import '../platform/ime_accessibility.dart';
 import '../rust/api/types.dart';
-import 'ai_subscription_dialog.dart';
 import 'candidate_panel_preview.dart';
 import 'color_picker.dart';
 import 'keyboard_library.dart';
 import 'login.dart';
 import 'mobile_toolbar_editor.dart';
-import 'onboarding.dart' show AiSetupGuide;
 import 'app_icons.dart';
 import 'rime_sync_dialog.dart';
 import 'system_font_picker.dart';
@@ -266,6 +263,8 @@ class _SettingsCardState extends State<SettingsCard> {
   double? _previewMaxWidth;
   bool _resetMaxWidth = false;
   String _desktopSkinPreview = 'desktop';
+  String _skinCategory = 'all';
+  String _mobileSettingsCategory = 'all';
 
   @override
   void dispose() {
@@ -439,6 +438,64 @@ class _SettingsCardState extends State<SettingsCard> {
     ]);
   }
 
+  Widget _categoryFilterBar({
+    required Key key,
+    required String value,
+    required Map<String, String> options,
+    required ValueChanged<String> onChanged,
+  }) {
+    final palette = AppPalette.of(context);
+    final accent = ChromeAccent.of(context);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        controller.isMobile ? 12 : 16,
+        10,
+        controller.isMobile ? 12 : 16,
+        6,
+      ),
+      child: SingleChildScrollView(
+        key: key,
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          spacing: 8,
+          children: [
+            for (final entry in options.entries)
+              FTappable(
+                key: ValueKey('filter-${entry.key}'),
+                onPress: value == entry.key ? null : () => onChanged(entry.key),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: value == entry.key
+                        ? accent.withValues(alpha: 0.16)
+                        : palette.surface,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: value == entry.key
+                          ? accent.withValues(alpha: 0.55)
+                          : palette.hairline,
+                    ),
+                  ),
+                  child: Text(
+                    entry.value,
+                    style: context.theme.typography.body.xs.copyWith(
+                      fontWeight: value == entry.key
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      color: value == entry.key ? accent : palette.muted,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _input(BuildContext context) {
     final c = controller;
     final s = c.uiSettings;
@@ -571,6 +628,9 @@ class _SettingsCardState extends State<SettingsCard> {
         ),
       );
     }
+    final mobileFilter = c.isMobile ? _mobileSettingsCategory : 'all';
+    final showSystemCells =
+        !c.isMobile || mobileFilter == 'all' || mobileFilter == 'system';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -578,198 +638,28 @@ class _SettingsCardState extends State<SettingsCard> {
             c.info.platform != BridgePlatform.macOs &&
             preview != null)
           preview,
+        if (c.isMobile)
+          _categoryFilterBar(
+            key: const ValueKey('mobile-settings-category-bar'),
+            value: _mobileSettingsCategory,
+            options: const {
+              'all': '全部',
+              'input': '输入与手势',
+              'layout': '尺寸与布局',
+              'tools': '工具与扩展',
+              'sound': '音效与触感',
+              'system': '系统与应用',
+            },
+            onChanged: (next) => setState(() => _mobileSettingsCategory = next),
+          ),
         HairlineGridSection(
           children: [
             if (!c.isMobile && c.info.platform != BridgePlatform.macOs)
               _candidateSettings(),
-            if (c.isMobile) ..._mobile(context),
-            ...widget.inputCells,
-            if (c.info.platform == BridgePlatform.macOs || c.isMobile)
-              HairlineGridCell(child: _cloudPrediction(context)),
+            if (c.isMobile) ..._mobile(context, category: mobileFilter),
+            if (showSystemCells) ...widget.inputCells,
           ],
         ),
-      ],
-    );
-  }
-
-  Widget _cloudPrediction(BuildContext context) {
-    const title = '云端联想';
-    final c = controller;
-    final colors = context.theme.colors;
-    final typography = context.theme.typography.body;
-    final dark = colors.brightness == Brightness.dark;
-    final isMacOs = c.info.platform == BridgePlatform.macOs;
-    final settings = c.cloudPredictionSettings;
-    final editable = settings != null && c.accountUser != null && !c.busy;
-    final reason =
-        c.aiEntitlement?.exhaustionReason ?? AiSubscriptionEntryReason.general;
-    final exhaustion = switch (reason) {
-      AiSubscriptionEntryReason.trialExhausted => '体验用量已用完',
-      AiSubscriptionEntryReason.trialExpired => '3 天免费体验已结束',
-      AiSubscriptionEntryReason.dailyQuotaExceeded => '今日 AI 用量已用完',
-      AiSubscriptionEntryReason.monthlyQuotaExceeded => '本月 AI 用量已用完',
-      _ => null,
-    };
-    const amber = Color(0xFFD97706);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 12,
-      children: [
-        const EyebrowLabel('KeyTao AI 智能服务'),
-        AiCurrentPlanCard(controller: c, showUsage: true),
-        if (exhaustion != null)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: amber.withValues(alpha: dark ? .18 : .10),
-              border: Border.all(
-                color: amber.withValues(alpha: dark ? .45 : .32),
-              ),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 12,
-              runSpacing: 8,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  spacing: 8,
-                  children: [
-                    Icon(
-                      AppIcons.alertCircle,
-                      size: 16,
-                      color: dark ? const Color(0xFFFBBF24) : amber,
-                    ),
-                    Text(
-                      exhaustion,
-                      style: typography.sm.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-                ActionButton(
-                  c.aiEntitlement!.trial || c.aiEntitlement!.expired
-                      ? '继续订阅使用'
-                      : '升级额度',
-                  primary: true,
-                  compact: true,
-                  onPress: () =>
-                      showAiSubscriptionDialog(context, c, reason: reason),
-                ),
-              ],
-            ),
-          ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: colors.card,
-            border: Border.all(color: colors.border),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Padding(
-            padding: EdgeInsets.all(c.isMobile ? 14 : 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 10,
-              children: [
-                SwitchSetting(
-                  title,
-                  value: settings?.enabled ?? false,
-                  onChanged: editable
-                      ? (value) => c.saveCloudPrediction(enabled: value)
-                      : null,
-                ),
-                Text(
-                  '开启后，最近上屏的文字（以及开启输入中联想时的编码与本地候选）会发送到 KeyTao 服务器生成联想。',
-                  style: typography.xs.copyWith(color: colors.mutedForeground),
-                ),
-                if (c.accountUser == null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.secondary,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        Text(
-                          '请先登录 KeyTao 账号以开启云端联想',
-                          style: typography.xs.copyWith(
-                            color: colors.mutedForeground,
-                          ),
-                        ),
-                        ActionButton(
-                          '前往登录',
-                          compact: true,
-                          onPress: c.bridgeReady
-                              ? () => showAccountDialog(context, c)
-                              : null,
-                        ),
-                      ],
-                    ),
-                  ),
-                if (settings != null && settings.enabled) ...[
-                  Divider(height: 1, color: colors.border),
-                  SwitchSetting(
-                    '输入中也联想',
-                    value: settings.composing,
-                    onChanged: editable
-                        ? (value) => c.saveCloudPrediction(composing: value)
-                        : null,
-                  ),
-                  ChoiceSetting<CloudPredictionTriggerDto>(
-                    label: '触发方式',
-                    value: settings.trigger,
-                    options: const {
-                      CloudPredictionTriggerDto.auto: '自动',
-                      CloudPredictionTriggerDto.space: '空格',
-                    },
-                    onChanged: editable
-                        ? (value) => c.saveCloudPrediction(trigger: value)
-                        : null,
-                  ),
-                  SliderSetting(
-                    label: '延迟',
-                    value: settings.delayMs.toDouble(),
-                    min: 200,
-                    max: 1000,
-                    divisions: 16,
-                    unit: ' ms',
-                    onChanged: editable
-                        ? (value) =>
-                              c.saveCloudPrediction(delayMs: value.round())
-                        : null,
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        if (c.isMobile || isMacOs)
-          AiSetupGuide(
-            controller: c,
-            enablePrediction: editable
-                ? () => c.saveCloudPrediction(enabled: true)
-                : null,
-            accessibilityBuilder: isMacOs
-                ? (onEffectiveChanged) => _ImeAccessibilityCard(
-                    onEffectiveChanged: onEffectiveChanged,
-                  )
-                : null,
-            onOpenPlan: () => c.accountUser == null && c.bridgeReady
-                ? showAccountDialog(context, c)
-                : showAiSubscriptionDialog(context, c, reason: reason),
-          ),
       ],
     );
   }
@@ -1055,58 +945,84 @@ class _SettingsCardState extends State<SettingsCard> {
               child: _floatingPreviewSwitcher(context),
             ),
           ),
+        _categoryFilterBar(
+          key: const ValueKey('skin-category-bar'),
+          value: _skinCategory,
+          options: c.isMobile
+              ? const {
+                  'all': '全部',
+                  'theme': '主题皮肤',
+                  'keyboard': '键盘布局',
+                  'sound': '音效与触感',
+                }
+              : const {
+                  'all': '全部',
+                  'theme': '主题皮肤',
+                  'keyboard': '键盘布局',
+                },
+          onChanged: (next) => setState(() => _skinCategory = next),
+        ),
         HairlineGridSection(
           minCellWidth: 420,
           children: [
-            if (isMacOs && !inlineMacControls) _candidateSettings(),
-            _keyboardLibrary(context),
-            if (c.isMobile) _mobileKeyboardControls(),
-            if (c.usesIbusSystemPanel)
-              const HairlineGridCell(
-                child: StatusMessage(AppStrings.ibusThemeUnsupported),
-              )
-            else if (settings == null) ...[
-              if (!isMacOs) _candidateSettings(),
-            ] else ...[
-              _settingsCell('配色', [
-                BigTextRadioGroup<UiColorSchemeDto>(
-                  label: '配色方案',
-                  value: settings.colorScheme,
-                  options: colorSchemes,
-                  onChanged: c.canSaveTheme
-                      ? (value) => ThemeReveal.run(
-                          context,
-                          () => _savePreview(colorScheme: value),
-                        )
-                      : null,
-                ),
-              ]),
-              HairlineGridCell(
-                child: ThemeLibrarySection(
-                  key: ValueKey(_themeLibraryRevision),
-                  controller: c,
-                  quickSwitch: true,
-                  onEdit: _editTheme,
-                ),
-              ),
-              if (showPanel) ...[
-                _settingsCell('颜色', [_accentPicker(), _backgroundPicker()]),
-                _settingsCell('候选窗', [
-                  if (!c.isMobile)
-                    SliderSetting(
-                      label: AppStrings.candidateFontSize,
-                      value: settings.fontSize,
-                      min: candidateFontMin,
-                      max: candidateFontMax,
-                      divisions: candidateFontDivisions,
-                      onPreview: (value) =>
-                          _schedulePreview(() => _previewFontSize = value),
-                      onChanged: c.canSaveTheme
-                          ? (value) => _savePreview(fontSize: value)
-                          : null,
-                    ),
-                  _cornerRadius(),
+            if ((_skinCategory == 'all' || _skinCategory == 'theme') &&
+                isMacOs &&
+                !inlineMacControls)
+              _candidateSettings(),
+            if (_skinCategory == 'all' || _skinCategory == 'keyboard') ...[
+              _keyboardLibrary(context),
+              if (c.isMobile) _mobileKeyboardControls(),
+            ],
+            if (c.isMobile && _skinCategory == 'sound')
+              _mobileKeySoundSection(context),
+            if (_skinCategory == 'all' || _skinCategory == 'theme') ...[
+              if (c.usesIbusSystemPanel)
+                const HairlineGridCell(
+                  child: StatusMessage(AppStrings.ibusThemeUnsupported),
+                )
+              else if (settings == null) ...[
+                if (!isMacOs) _candidateSettings(),
+              ] else ...[
+                _settingsCell('配色', [
+                  BigTextRadioGroup<UiColorSchemeDto>(
+                    label: '配色方案',
+                    value: settings.colorScheme,
+                    options: colorSchemes,
+                    onChanged: c.canSaveTheme
+                        ? (value) => ThemeReveal.run(
+                            context,
+                            () => _savePreview(colorScheme: value),
+                          )
+                        : null,
+                  ),
                 ]),
+                HairlineGridCell(
+                  child: ThemeLibrarySection(
+                    key: ValueKey(_themeLibraryRevision),
+                    controller: c,
+                    quickSwitch: true,
+                    onEdit: _editTheme,
+                  ),
+                ),
+                if (showPanel) ...[
+                  _settingsCell('颜色', [_accentPicker(), _backgroundPicker()]),
+                  _settingsCell('候选窗', [
+                    if (!c.isMobile)
+                      SliderSetting(
+                        label: AppStrings.candidateFontSize,
+                        value: settings.fontSize,
+                        min: candidateFontMin,
+                        max: candidateFontMax,
+                        divisions: candidateFontDivisions,
+                        onPreview: (value) =>
+                            _schedulePreview(() => _previewFontSize = value),
+                        onChanged: c.canSaveTheme
+                            ? (value) => _savePreview(fontSize: value)
+                            : null,
+                      ),
+                    _cornerRadius(),
+                  ]),
+                ],
               ],
             ],
           ],
@@ -1402,8 +1318,12 @@ class _SettingsCardState extends State<SettingsCard> {
     );
   }
 
-  List<Widget> _mobile(BuildContext context) {
+  List<Widget> _mobile(BuildContext context, {String category = 'all'}) {
     final c = controller;
+    final showInput = category == 'all' || category == 'input';
+    final showLayout = category == 'all' || category == 'layout';
+    final showTools = category == 'all' || category == 'tools';
+    final showSound = category == 'all' || category == 'sound';
     final s = c.androidSettings;
     final enabled = !c.busyOutsideDeployment && s != null;
     final clipboardEnabled = s?.clipboardHistoryEnabled ?? true;
@@ -1461,13 +1381,14 @@ class _SettingsCardState extends State<SettingsCard> {
       onChanged: enabled ? (value) => save(field, value) : null,
     );
     return [
-      _mobileKeyboardControls(),
-      _mobileKeySoundSection(context),
-      HairlineGridCell(
-        child: Semantics(
-          label: AppStrings.mobileKeyboard,
-          child: Section(
-            title: '候选与键盘',
+      if (showLayout) _mobileKeyboardControls(),
+      if (showSound) _mobileKeySoundSection(context),
+      if (showInput)
+        HairlineGridCell(
+          child: Semantics(
+            label: AppStrings.mobileKeyboard,
+            child: Section(
+              title: '候选与键盘',
             children: [
               Text(AppStrings.englishMode),
               BigTextRadioGroup<String>(
@@ -1553,10 +1474,11 @@ class _SettingsCardState extends State<SettingsCard> {
           ),
         ),
       ),
-      HairlineGridCell(child: _voiceInputSection(context)),
-      HairlineGridCell(
-        child: Section(
-          title: '候选工具栏',
+      if (showTools) ...[
+        HairlineGridCell(child: _voiceInputSection(context)),
+        HairlineGridCell(
+          child: Section(
+            title: '候选工具栏',
           children: [
             ValueRow(
               '当前按钮',
@@ -1671,9 +1593,11 @@ class _SettingsCardState extends State<SettingsCard> {
           ],
         ),
       ),
-      HairlineGridCell(
-        child: Section(
-          title: AppStrings.layout,
+      ],
+      if (showLayout)
+        HairlineGridCell(
+          child: Section(
+            title: AppStrings.layout,
           children: [
             if (c.isAndroid)
               SwitchSetting(
@@ -2263,197 +2187,6 @@ class _SettingsCardState extends State<SettingsCard> {
             ),
           ),
       ],
-    );
-  }
-}
-
-class _ImeAccessibilityCard extends StatefulWidget {
-  const _ImeAccessibilityCard({this.onEffectiveChanged});
-
-  final ValueChanged<bool>? onEffectiveChanged;
-
-  @override
-  State<_ImeAccessibilityCard> createState() => _ImeAccessibilityCardState();
-}
-
-class _ImeAccessibilityCardState extends State<_ImeAccessibilityCard>
-    with WidgetsBindingObserver {
-  ImeAccessibilityState? _status;
-  bool _busy = false;
-  bool _failed = false;
-  bool _lastReportedEffective = false;
-  bool _refreshPending = false;
-  Timer? _restartCheck;
-
-  void _reportEffective(bool effective) {
-    if (_lastReportedEffective == effective) return;
-    _lastReportedEffective = effective;
-    widget.onEffectiveChanged?.call(effective);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    unawaited(_refresh());
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _restartCheck?.cancel();
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_refresh());
-  }
-
-  Future<void> _refresh({int remainingChecks = 3}) async {
-    if (_busy) {
-      _refreshPending = true;
-      return;
-    }
-    await _run(ImeAccessibility.check);
-    if (mounted &&
-        !_busy &&
-        !_failed &&
-        _status == ImeAccessibilityState.needsRestart &&
-        remainingChecks > 0) {
-      _restartCheck = Timer(
-        const Duration(seconds: 1),
-        () => unawaited(_refresh(remainingChecks: remainingChecks - 1)),
-      );
-    }
-  }
-
-  Future<void> _run(Future<ImeAccessibilityState> Function() action) async {
-    _restartCheck?.cancel();
-    setState(() {
-      _busy = true;
-      _failed = false;
-    });
-    try {
-      final status = await action();
-      if (mounted) {
-        setState(() => _status = status);
-        _reportEffective(status == ImeAccessibilityState.effective);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _failed = true);
-        _reportEffective(false);
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _busy = false);
-        if (_refreshPending) {
-          _refreshPending = false;
-          unawaited(_refresh());
-        }
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final status = _failed ? null : _status;
-    final (label, description, color) = switch (status) {
-      ImeAccessibilityState.effective => (
-        '已生效',
-        '已在浏览器、Electron 等应用中启用 Tab 一键纠错',
-        palette.success,
-      ),
-      ImeAccessibilityState.needsRestart => (
-        '已授权，等待输入法重启生效',
-        null,
-        Colors.amber.shade700,
-      ),
-      ImeAccessibilityState.denied => (
-        '未授权',
-        '用于在浏览器、Electron 等富文本应用中按 Tab 原地纠错',
-        Colors.amber.shade700,
-      ),
-      ImeAccessibilityState.notInstalled => (
-        '未安装 KeyTao 输入法',
-        null,
-        palette.muted,
-      ),
-      null => (_failed ? '无法获取权限状态' : '正在检查…', null, palette.muted),
-    };
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: palette.ground,
-        border: Border.all(color: palette.hairline),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 8,
-          children: [
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                Text(
-                  '跨应用一键纠错权限（辅助功能）',
-                  style: context.theme.typography.body.sm.copyWith(
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                StatusPill(label, color: color),
-              ],
-            ),
-            if (description != null)
-              Text(
-                description,
-                style: context.theme.typography.body.xs.copyWith(
-                  color: palette.muted,
-                ),
-              ),
-            ActionRow(
-              children: [
-                if (status == ImeAccessibilityState.denied)
-                  ActionButton(
-                    '前往授权',
-                    compact: true,
-                    onPress: _busy
-                        ? null
-                        : () => _run(() async {
-                            await ImeAccessibility.request();
-                            return ImeAccessibility.check();
-                          }),
-                  ),
-                if (status == ImeAccessibilityState.needsRestart)
-                  ActionButton(
-                    '立即重启输入法',
-                    compact: true,
-                    onPress: _busy
-                        ? null
-                        : () => _run(ImeAccessibility.restart),
-                  ),
-                ActionButton(
-                  '检查状态',
-                  compact: true,
-                  icon: AppIcons.refresh,
-                  iconOnly:
-                      status == ImeAccessibilityState.effective ||
-                      status == ImeAccessibilityState.needsRestart,
-                  tooltip: '检查状态',
-                  onPress: _busy ? null : _refresh,
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

@@ -428,7 +428,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             hostWidth = host.width,
             hostHeight = host.height,
             hasLaidOutKeyboard = host.hasLaidOutKeyboard,
-            keyboardTop = host.keyboardTop,
+            keyboardTop = host.effectiveKeyboardTop,
             hostWindowY = keyboardHostLocation[1],
             decorHeight = window?.window?.decorView?.height ?: 0,
         )
@@ -441,7 +441,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (mode == KeyboardLayoutMode.FULL) {
-            floatingTouchableRegion.set(0, host.keyboardTop, host.width, host.height)
+            floatingTouchableRegion.set(0, host.effectiveKeyboardTop, host.width, host.height)
         } else if (!host.populateFloatingTouchableRegion(floatingTouchableRegion)) {
             host.requestInsetsAfterLayout()
             floatingTouchableRegion.setEmpty()
@@ -1460,10 +1460,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (deferDeploymentKey(markPressed = false) { onKeyCommand(command) }) return
         onUserInteraction()
         if (command.type != KeyCommandTypes.BACKSPACE) discardPendingHostBackspace()
-        if (currentState.prediction && canUseCloudBar()) {
+        if (canUseCloudBar()) {
             val acceptsCorrection = when (command.type) {
                 KeyCommandTypes.EDIT -> command.value == "tab"
-                KeyCommandTypes.INPUT, KeyCommandTypes.RIME_INPUT, KeyCommandTypes.DIRECT_INPUT -> command.value == "1"
+                KeyCommandTypes.INPUT, KeyCommandTypes.RIME_INPUT, KeyCommandTypes.DIRECT_INPUT ->
+                    currentState.prediction && command.value == "1"
                 else -> false
             }
             val first = currentState.cloudCandidates.firstOrNull()
@@ -1551,7 +1552,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun canUseCloudBar(): Boolean =
         inputViewShown && !editorUpdatePending && inputAvailable &&
-            currentInputConnection != null && privacyMode.allowsLearning && emojiSearchQuery == null
+            currentInputConnection != null && privacyMode.allowsLearning &&
+            emojiSearchQuery == null && keyboardHost?.aiPanel == null
 
     private fun dismissPostCommitPrediction() {
         if (!currentState.prediction || editorUpdatePending || !engine.nativeReady) return

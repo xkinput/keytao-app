@@ -115,6 +115,7 @@ void main() {
         ('ime', desktop ? '输入工作台' : '输入'),
         ('skin', desktop ? '皮肤与键盘' : '皮肤'),
         ('library', desktop ? '词库与设置' : '词库'),
+        ('ai', desktop ? 'AI 智能服务' : 'AI'),
         ('settings', desktop ? '输入设置' : '设置'),
         if (desktop) ('about', '关于 KeyTao'),
       ]) {
@@ -217,6 +218,7 @@ void main() {
         AppPage.input,
         AppPage.skin,
         AppPage.library,
+        AppPage.ai,
         AppPage.settings,
         AppPage.about,
       ]);
@@ -225,6 +227,7 @@ void main() {
       for (final page in const [
         AppPage.skin,
         AppPage.library,
+        AppPage.ai,
         AppPage.settings,
         AppPage.about,
         AppPage.input,

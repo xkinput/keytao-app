@@ -63,11 +63,29 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         aiPanel?.let { removeView(it) }
         aiPanel = panel
         aiBounds = null
+        panel?.updateBottomInset(effectiveAiBottomInsetPx())
         updateAiAccessibility()
         if (panel != null) addView(panel)
         requestLayout()
     }
+
+    private fun effectiveAiBottomInsetPx(): Int =
+        if (layoutState.mode == KeyboardLayoutMode.FLOATING) 0 else safeBottomInsetPx
+
     val keyboardTop: Int get() = getChildAt(0)?.top ?: 0
+    val effectiveKeyboardTop: Int
+        get() {
+            val kbTop = getChildAt(0)?.top ?: return 0
+            var top = kbTop
+            if (aiPanel?.live == true) {
+                val liveTop = aiBounds?.top ?: (kbTop - aiLiveBarHeight).coerceAtLeast(0)
+                if (liveTop < top) top = liveTop
+            }
+            if (cloudBar.visibility == VISIBLE) {
+                cloudBounds?.let { if (it.top < top) top = it.top }
+            }
+            return top
+        }
     val hasLaidOutKeyboard: Boolean
         get() = getChildAt(0)?.let { it.width > 0 && it.height > 0 } == true
     private val sideSwitchView = KeyboardSideSwitchView(context).apply {
@@ -140,6 +158,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         sideSwitchView.updateTheme(theme)
         cloudBar.updateTheme(theme)
         aiPanel?.updateTheme(theme)
+        aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
         sideSwitchView.destination = layoutState.oneHandedSide.opposite
         if (layoutState.mode != KeyboardLayoutMode.FLOATING) {
             resetDragState()

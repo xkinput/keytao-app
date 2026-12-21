@@ -4556,6 +4556,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun darkenToolbarColor(argb: Int, factor: Float): Int {
+        val scale = (1f - factor).coerceIn(0f, 1f)
+        return Color.argb(
+            Color.alpha(argb),
+            (Color.red(argb) * scale).roundToInt(),
+            (Color.green(argb) * scale).roundToInt(),
+            (Color.blue(argb) * scale).roundToInt(),
+        )
+    }
+
     private fun drawToolbarSurface(
         canvas: Canvas,
         rect: RectF,
@@ -4564,16 +4574,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         selected: Boolean = false,
     ) {
         drawSurfaceShadow(canvas, rect, pressed)
-        val accented = active || selected
-        val background = when {
-            pressed -> theme.toolbar.themeColor("pressedBackground")
-            selected -> theme.toolbar.themeColor("selectedBackground")
-            active -> theme.toolbar.themeColor("activeBackground")
-            else -> theme.toolbar.themeColor("buttonBackground")
+        val accented = active || selected || pressed
+        val baseColor = when {
+            pressed -> darkenToolbarColor(theme.toolbar.themeColor("pressedBackground").toArgb(), 0.14f)
+            selected -> darkenToolbarColor(theme.toolbar.themeColor("selectedBackground").toArgb(), 0.11f)
+            active -> theme.toolbar.themeColor("activeBackground").toArgb()
+            else -> theme.toolbar.themeColor("buttonBackground").toArgb()
         }
         val radius = dp(theme.toolbar.getDouble("buttonCornerRadius").toFloat())
         paint.style = Paint.Style.FILL
-        paint.color = background.toArgb()
+        paint.color = baseColor
         canvas.drawRoundRect(rect, radius, radius, paint)
         val borderWidth = dp(theme.toolbar.getDouble("buttonBorderWidth").toFloat())
         if (borderWidth > 0f) {
@@ -4585,17 +4595,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun isSoftAccentToolbar(item: ToolbarRect): Boolean {
-        return item.command.type in setOf(
-            KeyCommandTypes.MODE,
-            KeyCommandTypes.OPEN_PAGE,
-            KeyCommandTypes.KEYBOARD_MODE,
-            KeyCommandTypes.KEYBOARD_PICKER,
-            KeyCommandTypes.NEXT_INPUT_METHOD,
-        ) || (item.command.type == KeyCommandTypes.PANEL && item.command.value in setOf(
-            "rime", "clipboard", "close", "dismissClipboard",
-        ))
-    }
+    private fun isSoftAccentToolbar(item: ToolbarRect): Boolean =
+        item.command != emojiSearchFieldCommand
 
     private val iconPaint by lazy {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {

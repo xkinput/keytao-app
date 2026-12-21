@@ -143,6 +143,7 @@ enum AppPage {
   scheme('scheme', AppStrings.scheme),
   skin('skin', AppStrings.skin),
   library('library', AppStrings.library),
+  ai('ai', 'AI 智能服务'),
   about('about', AppStrings.about),
   settings('settings', '输入设置');
 

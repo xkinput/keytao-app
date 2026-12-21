@@ -223,4 +223,51 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'learning page lays out code letter pills horizontally and fits mobile width without clipping',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final c = _LearningTestController();
+      await tester.pumpWidget(_app(InputPage(controller: c)));
+      await tester.pumpAndSettle();
+
+      final openBtn = find.byKey(const ValueKey('open-learning-page'));
+      await tester.ensureVisible(openBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(openBtn);
+      await tester.pumpAndSettle();
+
+      final firstPill = tester.getRect(
+        find.byKey(const ValueKey('learning-active-code-pill-0')),
+      );
+      final secondPill = tester.getRect(
+        find.byKey(const ValueKey('learning-active-code-pill-1')),
+      );
+      // Both code letter pills sit side-by-side on the same horizontal row.
+      expect((firstPill.top - secondPill.top).abs(), lessThan(1.0));
+      expect(secondPill.left, greaterThan(firstPill.right - 0.1));
+
+      // Header actions fit cleanly within mobile viewport without overflowing right edge.
+      final randomBtn = tester.getRect(
+        find.byKey(const ValueKey('learning-random-sentence')),
+      );
+      final remoteBtn = tester.getRect(
+        find.byKey(const ValueKey('learning-fetch-remote')),
+      );
+      final customBtn = tester.getRect(
+        find.byKey(const ValueKey('learning-custom-sentence')),
+      );
+      final restartBtn = tester.getRect(
+        find.byKey(const ValueKey('learning-restart')),
+      );
+      expect(randomBtn.right, lessThanOrEqualTo(390));
+      expect(remoteBtn.right, lessThanOrEqualTo(390));
+      expect(customBtn.right, lessThanOrEqualTo(390));
+      expect(restartBtn.right, lessThanOrEqualTo(390));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

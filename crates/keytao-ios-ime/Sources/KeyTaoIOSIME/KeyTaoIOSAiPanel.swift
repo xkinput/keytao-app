@@ -223,6 +223,7 @@ final class KeyTaoIOSAiPanel: UIView {
         let accentBg: UIColor
         let accentFg: UIColor
         let softAccentBg: UIColor
+        let softAccentFg: UIColor
         let softAccentBorder: UIColor
         let hairline: UIColor
         let buttonRadius: CGFloat
@@ -266,8 +267,9 @@ final class KeyTaoIOSAiPanel: UIView {
             buttonBorder: borderColor,
             accentBg: accentBg,
             accentFg: accentFg,
-            softAccentBg: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.22 : 0.12),
-            softAccentBorder: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.42 : 0.28),
+            softAccentBg: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.42 : 0.14),
+            softAccentFg: theme.mobile.isDark ? fg : accentBg,
+            softAccentBorder: theme.mobile.isDark ? fg.withAlphaComponent(0.24) : accentBg.withAlphaComponent(0.32),
             hairline: fg.withAlphaComponent(0.12),
             buttonRadius: max(8, toolbar.buttonCornerRadius),
             cardRadius: max(12, keyboard.key.cornerRadius)
@@ -285,7 +287,7 @@ final class KeyTaoIOSAiPanel: UIView {
         stackLeading?.constant = live ? 8 : 10
         stackTrailing?.constant = live ? -8 : -10
         stackTop?.constant = live ? 0 : 8
-        stackBottom?.constant = live ? 0 : -8
+        stackBottom?.constant = live ? 0 : -(10 + safeAreaInsets.bottom)
 
         stack.axis = live ? .horizontal : .vertical
         stack.spacing = live ? 6 : 8
@@ -574,6 +576,13 @@ final class KeyTaoIOSAiPanel: UIView {
         }
     }
 
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        if !live {
+            stackBottom?.constant = -(10 + safeAreaInsets.bottom)
+        }
+    }
+
     private func selectMode(_ translate: Bool) {
         translates = translate
         load()
@@ -602,7 +611,7 @@ final class KeyTaoIOSAiPanel: UIView {
         let badge = PaddedLabel()
         badge.text = text
         badge.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        badge.textColor = colors.accentBg
+        badge.textColor = colors.softAccentFg
         badge.backgroundColor = colors.softAccentBg
         badge.layer.cornerRadius = 5
         badge.clipsToBounds = true
@@ -657,7 +666,7 @@ final class KeyTaoIOSAiPanel: UIView {
             attributes.font = .systemFont(ofSize: 12, weight: .semibold)
             return attributes
         }
-        config.baseForegroundColor = colors.accentBg
+        config.baseForegroundColor = colors.softAccentFg
         config.baseBackgroundColor = colors.softAccentBg
         config.background.cornerRadius = colors.buttonRadius
         config.background.strokeColor = colors.softAccentBorder

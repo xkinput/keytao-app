@@ -67,12 +67,12 @@ class InputPage extends StatelessWidget {
         controller: controller,
         hero: _CurrentSchemeHero(controller: controller),
       ),
-      SchemeLibrarySections(controller: controller),
       if (controller.hasUsableBuild &&
           !controller.usesLibjd(controller.activeSchemeKey) &&
           (controller.schemaSwitches.isNotEmpty ||
               controller.schemaSwitchError != null))
         HairlineGridCell(child: SchemaSwitchesSection(controller: controller)),
+      SchemeLibrarySections(controller: controller),
       HairlineGridCell(
         child: Section(
           title: '输入工具',
@@ -232,6 +232,20 @@ class InputSettingsPage extends StatelessWidget {
               ],
             ),
           ValueRow('版本', controller.info.appVersion),
+        ],
+      ),
+    ),
+    HairlineGridCell(
+      child: Section(
+        title: '应用设置',
+        children: [
+          SwitchSetting(
+            '减少动画',
+            value: controller.reduceMotion,
+            onChanged: controller.canSaveReduceMotion
+                ? controller.saveReduceMotion
+                : null,
+          ),
         ],
       ),
     ),

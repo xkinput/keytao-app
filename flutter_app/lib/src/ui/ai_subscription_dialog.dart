@@ -7,6 +7,7 @@ import '../app/controller.dart';
 import '../app/options.dart' show keytaoWordPlatformUrl;
 import '../billing/billing_service.dart'
     show DirectBillingService, StoreBillingService;
+import 'app_icons.dart';
 import 'login.dart';
 import 'widgets.dart';
 
@@ -38,10 +39,12 @@ class AiCurrentPlanCard extends StatelessWidget {
     super.key,
     required this.controller,
     this.showUsage = false,
+    this.showRefresh = false,
   });
 
   final AppController controller;
   final bool showUsage;
+  final bool showRefresh;
 
   @override
   Widget build(BuildContext context) {
@@ -131,7 +134,22 @@ class AiCurrentPlanCard extends StatelessWidget {
                       Text(expiryLabel, style: typography.xs.copyWith(color: colors.mutedForeground)),
                   ],
                 ),
-                ActionButton(action, primary: true, compact: true, onPress: open),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 6,
+                  children: [
+                    if (showRefresh && controller.accountUser != null)
+                      ActionButton(
+                        '刷新额度',
+                        icon: AppIcons.refresh,
+                        iconOnly: true,
+                        compact: true,
+                        tooltip: '刷新额度',
+                        onPress: controller.refreshAiEntitlement,
+                      ),
+                    ActionButton(action, primary: true, compact: true, onPress: open),
+                  ],
+                ),
               ],
             ),
             if (showUsage) ...[
@@ -149,7 +167,7 @@ class AiCurrentPlanCard extends StatelessWidget {
   }
 }
 
-class AiUsageSummary extends StatelessWidget {
+class AiUsageSummary extends StatefulWidget {
   const AiUsageSummary({
     super.key,
     required this.controller,
@@ -161,7 +179,17 @@ class AiUsageSummary extends StatelessWidget {
   final bool showStatusHeader;
 
   @override
+  State<AiUsageSummary> createState() => _AiUsageSummaryState();
+}
+
+class _AiUsageSummaryState extends State<AiUsageSummary> {
+  bool _expanded = false;
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final compact = widget.compact;
+    final showStatusHeader = widget.showStatusHeader;
     final entitlement = controller.aiEntitlement;
     final palette = context.theme.colors;
     final typography = context.theme.typography.body;
@@ -203,7 +231,7 @@ class AiUsageSummary extends StatelessWidget {
         style: typography.sm.copyWith(fontWeight: FontWeight.w500),
       );
     }
-    if (entitlement.canClaimTrial) {
+    if (entitlement.canClaimTrial && !entitlement.hasBonusHistory) {
       return Text(
         '可领取 ${entitlement.data['trialDays']} 天免费试用，含 '
         '${entitlement.data['trialPredictTotal']} 次联想和 '
@@ -211,56 +239,187 @@ class AiUsageSummary extends StatelessWidget {
         style: muted,
       );
     }
+    if (!entitlement.active && !entitlement.hasBonusHistory) {
+      final statusMessage = entitlement.expired
+          ? '订阅已到期'
+          : entitlement.hasUsedTrial
+          ? '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）'
+          : '当前账号尚未开通 AI 服务';
+      return Text(statusMessage, style: muted);
+    }
+
     const tabular = [FontFeature.tabularFigures()];
-    Widget quotaBar({
+    final usage = entitlement.usage;
+    final periodLabel = entitlement.trial ? '试用总量' : '本月计划';
+    final expiry = DateTime.tryParse(
+      entitlement.data['expiresAt'] as String? ?? '',
+    );
+    final reset = DateTime.tryParse(usage['resetAt'] as String? ?? '');
+    final format = MaterialLocalizations.of(context);
+    final hasPlan = entitlement.active;
+    final hasBonus = entitlement.hasBonusQuota;
+
+    final todayPredict = entitlement.todayAvailablePredict;
+    final todayTransform = entitlement.todayAvailableTransform;
+    final totalPredict = entitlement.totalAvailablePredict;
+    final totalTransform = entitlement.totalAvailableTransform;
+
+    Widget metricColumn(String label, int value, {String? semanticsLabel}) =>
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 2,
+            children: [
+              Text(
+                label,
+                style: typography.xs.copyWith(color: palette.mutedForeground),
+              ),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '$value',
+                      semanticsLabel: semanticsLabel,
+                      style: typography.lg.copyWith(
+                        fontFeatures: tabular,
+                        fontWeight: FontWeight.w700,
+                        color: value == 0 ? palette.error : palette.foreground,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Text(
+                      '次',
+                      style: typography.xs.copyWith(
+                        color: palette.mutedForeground,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+
+    Widget summaryTile({
+      required String title,
+      required String subtitle,
+      required int predict,
+      required int transform,
+    }) => DecoratedBox(
+      decoration: BoxDecoration(
+        color: palette.background,
+        border: Border.all(color: palette.border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Padding(
+        padding: EdgeInsets.all(compact ? 11 : 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 8,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 2,
+              children: [
+                Text(
+                  title,
+                  style: typography.xs.copyWith(
+                    color: palette.mutedForeground,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Text(
+                  subtitle,
+                  style: typography.xs.copyWith(
+                    color: palette.mutedForeground,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                metricColumn(
+                  '云端联想',
+                  predict,
+                  semanticsLabel: '$title云端联想 $predict 次',
+                ),
+                const SizedBox(width: 12),
+                metricColumn(
+                  '润色与翻译',
+                  transform,
+                  semanticsLabel: '$title润色与翻译 $transform 次',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+
+    Widget detailRow({
       required String label,
-      required int remaining,
-      required int total,
-      int? used,
+      required int totalAvailable,
+      required int planRemaining,
+      required int planLimit,
+      required String planLabel,
+      required int bonusRemaining,
+      required int bonusUsed,
       String? semanticsLabel,
-      bool exhausted = false,
       String? exhaustedMessage,
     }) {
-      final actualUsed = used ?? (total - remaining).clamp(0, total);
-      final ratio = total > 0 ? (remaining / total).clamp(0.0, 1.0) : 0.0;
-      final barColor = exhausted || remaining == 0
+      final denominator =
+          planLimit + (bonusUsed > 0 ? bonusRemaining + bonusUsed : bonusRemaining);
+      final ratio = denominator > 0
+          ? (totalAvailable / denominator).clamp(0.0, 1.0)
+          : 0.0;
+      final barColor = totalAvailable == 0
           ? palette.error
           : ratio <= 0.2
           ? const Color(0xFFD97706)
           : palette.primary;
+      final parts = <String>[];
+      if (planLimit > 0) {
+        final planUsed = (planLimit - planRemaining).clamp(0, planLimit);
+        parts.add(
+          '$planLabel 剩 $planRemaining / $planLimit'
+          '${planUsed > 0 ? '（已用 $planUsed）' : ''}',
+        );
+      }
+      if (bonusRemaining > 0 || bonusUsed > 0) {
+        parts.add(
+          bonusUsed > 0
+              ? '单次包 剩 $bonusRemaining（已用 $bonusUsed）'
+              : '单次包 剩 $bonusRemaining',
+        );
+      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: compact ? 5 : 6,
+        spacing: 5,
         children: [
           Row(
             children: [
               Text(label, style: muted),
               const SizedBox(width: 8),
               Expanded(
-                child: Wrap(
-                  alignment: WrapAlignment.end,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 6,
-                  children: [
-                    Text(
-                      '剩 $remaining / $total',
-                      semanticsLabel: semanticsLabel,
-                      style: typography.sm.copyWith(
-                        fontFeatures: tabular,
-                        fontWeight: FontWeight.w600,
-                        color: (exhausted || remaining == 0)
-                            ? palette.error
-                            : palette.foreground,
-                      ),
-                    ),
-                    Text(
-                      '已用 $actualUsed',
-                      style: typography.xs.copyWith(
-                        fontFeatures: tabular,
-                        color: palette.mutedForeground,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  '$totalAvailable 次',
+                  textAlign: TextAlign.end,
+                  semanticsLabel: semanticsLabel,
+                  style: typography.sm.copyWith(
+                    fontFeatures: tabular,
+                    fontWeight: FontWeight.w600,
+                    color: totalAvailable == 0
+                        ? palette.error
+                        : palette.foreground,
+                  ),
                 ),
               ),
             ],
@@ -272,217 +431,231 @@ class AiUsageSummary extends StatelessWidget {
             backgroundColor: palette.border,
             value: ratio,
           ),
+          if (parts.isNotEmpty)
+            Text(
+              parts.join('  +  '),
+              style: typography.xs.copyWith(
+                fontFeatures: tabular,
+                color: palette.mutedForeground,
+              ),
+            ),
           if (exhaustedMessage != null)
             Text(
               exhaustedMessage,
-              style: (compact ? typography.xs : typography.sm).copyWith(
-                color: palette.error,
-              ),
+              style: typography.xs.copyWith(color: palette.error),
             ),
         ],
       );
     }
 
-    Widget bonusSection({required bool standalone}) {
-      final rows = <Widget>[
-        if (entitlement.bonusPredictTotal > 0)
-          quotaBar(
-            label: '云端联想',
-            remaining: entitlement.bonusPredict,
-            total: entitlement.bonusPredictTotal,
-            used: entitlement.bonusPredictUsed,
-          ),
-        if (entitlement.bonusTransformTotal > 0)
-          quotaBar(
-            label: '润色与翻译',
-            remaining: entitlement.bonusTransform,
-            total: entitlement.bonusTransformTotal,
-            used: entitlement.bonusTransformUsed,
-          ),
-      ];
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 10,
-        children: [
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 2,
-            children: [
-              Text(
-                '单次额度包',
-                style: typography.xs.copyWith(
-                  color: palette.mutedForeground,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text(
-                standalone ? '长期有效 · 按次扣减' : '长期有效 · 周期用完后自动扣减',
-                style: typography.xs.copyWith(color: palette.mutedForeground),
-              ),
-            ],
-          ),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              const gap = 20.0;
-              final width = constraints.maxWidth;
-              if (rows.length == 2 && width >= 290) {
-                final itemWidth = (width - gap) / 2;
-                return Wrap(
-                  spacing: gap,
-                  runSpacing: 12,
-                  children: [
-                    SizedBox(width: itemWidth, child: rows[0]),
-                    SizedBox(width: itemWidth, child: rows[1]),
-                  ],
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 10,
-                children: rows,
-              );
-            },
-          ),
-        ],
-      );
-    }
-
-    if (!entitlement.active) {
-      final statusMessage = entitlement.expired
-          ? '订阅已到期'
-          : entitlement.hasUsedTrial
-          ? '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）'
-          : '当前账号尚未开通 AI 服务';
-      if (!entitlement.hasBonusHistory) {
-        return Text(statusMessage, style: muted);
+    String? exhaustedHint(String period, String label, bool isDaily, int avail) {
+      if (avail > 0) return null;
+      if (isDaily && hasPlan && reset != null) {
+        return '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
+            '${format.formatTimeOfDay(TimeOfDay.fromDateTime(reset.toLocal()))} 重置。';
       }
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 10,
-        children: [
-          Text(statusMessage, style: muted),
-          bonusSection(standalone: true),
-          if (!entitlement.hasBonusQuota)
-            Text('单次额度已用完，可在网页端补充或订阅套餐。', style: muted),
-        ],
-      );
+      return '$period$label额度已用完，可查看升级选项。';
     }
 
-    final usage = entitlement.usage;
-    final limits = usage['limits'] as Map<String, dynamic>;
-    final remaining = usage['remaining'] as Map<String, dynamic>;
-    final bonus = usage['bonus'] as Map<String, dynamic>;
-    final total = entitlement.trial ? '试用总量' : '本月';
-    final expiry = DateTime.tryParse(
-      entitlement.data['expiresAt'] as String? ?? '',
-    );
-    final reset = DateTime.tryParse(usage['resetAt'] as String? ?? '');
-    final format = MaterialLocalizations.of(context);
-    Widget quota(
-      String period,
-      String label,
-      String key,
-      String kind,
-    ) {
-      final limitNum = ((limits[key] as num?) ?? 0).toInt();
-      final remainingNum = ((remaining[key] as num?) ?? 0).toInt();
-      final exhausted = remainingNum == 0 && (bonus[kind] as num? ?? 0) == 0;
-      final exhaustedMessage = exhausted
-          ? (key.startsWith('daily') && reset != null
-                ? '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
-                      '${format.formatTimeOfDay(TimeOfDay.fromDateTime(reset.toLocal()))} 重置。'
-                : '$period$label额度已用完，可查看升级选项。')
-          : null;
-      return quotaBar(
-        label: compact ? label : '$period$label',
-        remaining: remainingNum,
-        total: limitNum,
-        semanticsLabel: '$period$label剩余 $remainingNum / $limitNum',
-        exhausted: exhausted,
-        exhaustedMessage: exhaustedMessage,
-      );
-    }
-    final daily = [
-      quota('今日', '联想', 'dailyPredict', 'predict'),
-      quota('今日', '润色', 'dailyTransform', 'transform'),
-    ];
-    final monthly = [
-      quota(total, '联想', 'monthlyPredict', 'predict'),
-      quota(total, '润色', 'monthlyTransform', 'transform'),
-    ];
-    final status = Text(
-      entitlement.trial
-          ? '试用中 · 剩余 ${entitlement.data['daysRemaining']} 天'
-          : '${entitlement.data['planName'] ?? 'AI 会员'} · 已订阅',
-      style: typography.md.copyWith(
-        fontWeight: compact ? FontWeight.w600 : FontWeight.w700,
+    Widget detailCard(String heading, List<Widget> rows) => DecoratedBox(
+      decoration: BoxDecoration(
+        color: palette.background,
+        border: Border.all(color: palette.border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Padding(
+        padding: EdgeInsets.all(compact ? 11 : 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 10,
+          children: [
+            Text(
+              heading,
+              style: typography.xs.copyWith(
+                color: palette.mutedForeground,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            ...rows,
+          ],
+        ),
       ),
     );
-    final expiryLabel = expiry == null
-        ? null
-        : '${format.formatCompactDate(expiry.toLocal())} 到期';
-    Widget group(String heading, List<Widget> rows) => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 10,
-      children: [
-        Text(
-          heading,
-          style: typography.xs.copyWith(
-            color: palette.mutedForeground,
-            fontWeight: FontWeight.w600,
-          ),
+
+    final statusHeader = hasPlan
+        ? Text(
+            entitlement.trial
+                ? '试用中 · 剩余 ${entitlement.data['daysRemaining']} 天'
+                : '${entitlement.data['planName'] ?? 'AI 会员'} · 已订阅',
+            style: typography.md.copyWith(
+              fontWeight: compact ? FontWeight.w600 : FontWeight.w700,
+            ),
+          )
+        : Text(
+            entitlement.canClaimTrial
+                ? '可领取 ${entitlement.data['trialDays']} 天免费试用（当前可直接使用单次额度包）'
+                : entitlement.expired
+                ? '订阅已到期（当前可继续使用单次额度包）'
+                : entitlement.hasUsedTrial
+                ? '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）'
+                : '当前账号尚未开通 AI 服务',
+            style: muted,
+          );
+    final expiryLabel = hasPlan && expiry != null
+        ? '${format.formatCompactDate(expiry.toLocal())} 到期'
+        : null;
+
+    final todayTile = summaryTile(
+      title: '今日可用',
+      subtitle: hasPlan && hasBonus
+          ? '计划今日 + 单次包'
+          : hasPlan
+          ? '今日计划剩余'
+          : '单次包可用',
+      predict: todayPredict,
+      transform: todayTransform,
+    );
+    final totalTile = summaryTile(
+      title: '总量剩余',
+      subtitle: hasPlan && hasBonus
+          ? '$periodLabel + 单次包'
+          : hasPlan
+          ? '$periodLabel剩余'
+          : '长期有效',
+      predict: totalPredict,
+      transform: totalTransform,
+    );
+
+    final dailyDetailCard = detailCard('今日可用明细', [
+      detailRow(
+        label: '云端联想',
+        totalAvailable: todayPredict,
+        planRemaining: entitlement.effectiveDailyPredictPlan,
+        planLimit: hasPlan ? entitlement.dailyPredictLimit : 0,
+        planLabel: '今日计划',
+        bonusRemaining: entitlement.bonusPredict,
+        bonusUsed: entitlement.bonusPredictUsed,
+        semanticsLabel: hasPlan
+            ? '今日联想剩余 ${entitlement.dailyPredictRemaining} / ${entitlement.dailyPredictLimit}'
+            : null,
+        exhaustedMessage: exhaustedHint('今日', '联想', true, todayPredict),
+      ),
+      detailRow(
+        label: '润色与翻译',
+        totalAvailable: todayTransform,
+        planRemaining: entitlement.effectiveDailyTransformPlan,
+        planLimit: hasPlan ? entitlement.dailyTransformLimit : 0,
+        planLabel: '今日计划',
+        bonusRemaining: entitlement.bonusTransform,
+        bonusUsed: entitlement.bonusTransformUsed,
+        semanticsLabel: hasPlan
+            ? '今日润色剩余 ${entitlement.dailyTransformRemaining} / ${entitlement.dailyTransformLimit}'
+            : null,
+        exhaustedMessage: exhaustedHint('今日', '润色', true, todayTransform),
+      ),
+    ]);
+
+    final totalDetailCard = detailCard('总量剩余明细', [
+      detailRow(
+        label: '云端联想',
+        totalAvailable: totalPredict,
+        planRemaining: hasPlan ? entitlement.monthlyPredictRemaining : 0,
+        planLimit: hasPlan ? entitlement.monthlyPredictLimit : 0,
+        planLabel: periodLabel,
+        bonusRemaining: entitlement.bonusPredict,
+        bonusUsed: entitlement.bonusPredictUsed,
+        semanticsLabel: hasPlan
+            ? '${entitlement.trial ? '试用总量' : '本月'}联想剩余 ${entitlement.monthlyPredictRemaining} / ${entitlement.monthlyPredictLimit}'
+            : null,
+        exhaustedMessage: exhaustedHint(
+          entitlement.trial ? '试用总量' : '本月',
+          '联想',
+          false,
+          totalPredict,
         ),
-        ...rows,
-      ],
+      ),
+      detailRow(
+        label: '润色与翻译',
+        totalAvailable: totalTransform,
+        planRemaining: hasPlan ? entitlement.monthlyTransformRemaining : 0,
+        planLimit: hasPlan ? entitlement.monthlyTransformLimit : 0,
+        planLabel: periodLabel,
+        bonusRemaining: entitlement.bonusTransform,
+        bonusUsed: entitlement.bonusTransformUsed,
+        semanticsLabel: hasPlan
+            ? '${entitlement.trial ? '试用总量' : '本月'}润色剩余 ${entitlement.monthlyTransformRemaining} / ${entitlement.monthlyTransformLimit}'
+            : null,
+        exhaustedMessage: exhaustedHint(
+          entitlement.trial ? '试用总量' : '本月',
+          '润色',
+          false,
+          totalTransform,
+        ),
+      ),
+    ]);
+
+    Widget twoColumn(Widget first, Widget second) => LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 10.0;
+        final width = constraints.maxWidth;
+        if (width >= 420) {
+          final itemWidth = (width - gap) / 2;
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: itemWidth, child: first),
+              const SizedBox(width: gap),
+              SizedBox(width: itemWidth, child: second),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: gap,
+          children: [first, second],
+        );
+      },
     );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: compact ? 12 : 10,
+      spacing: 10,
       children: [
-        if (compact) ...[
-          if (showStatusHeader) ...[
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 12,
-              runSpacing: 4,
-              children: [
-                status,
-                if (expiryLabel != null) Text(expiryLabel, style: muted),
-              ],
-            ),
-            Divider(height: 1, color: palette.border),
-          ],
-          LayoutBuilder(
-            builder: (context, constraints) {
-              const gap = 20.0;
-              final width = constraints.maxWidth;
-              final groupWidth = width >= 290 ? (width - gap) / 2 : width;
-              return Wrap(
-                spacing: gap,
-                runSpacing: 14,
-                children: [
-                  SizedBox(width: groupWidth, child: group('今日', daily)),
-                  SizedBox(width: groupWidth, child: group(total, monthly)),
-                ],
-              );
-            },
+        if (!hasPlan || showStatusHeader)
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 4,
+            children: [
+              statusHeader,
+              if (expiryLabel != null) Text(expiryLabel, style: muted),
+            ],
           ),
-        ] else ...[
-          if (showStatusHeader) ...[
-            status,
-            if (expiryLabel != null) Text(expiryLabel),
-          ],
-          ...daily,
-          ...monthly,
-        ],
-        if (entitlement.hasBonusHistory) ...[
-          Divider(height: 1, color: palette.border),
-          bonusSection(standalone: false),
-        ],
+        twoColumn(todayTile, totalTile),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            key: const ValueKey('ai-quota-detail-toggle'),
+            onPressed: () => setState(() => _expanded = !_expanded),
+            style: TextButton.styleFrom(
+              foregroundColor: palette.mutedForeground,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              minimumSize: const Size(0, 28),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            icon: Icon(
+              _expanded ? Icons.expand_less : Icons.expand_more,
+              size: 16,
+            ),
+            iconAlignment: IconAlignment.end,
+            label: Text(
+              _expanded ? '收起明细' : '查看明细',
+              style: typography.xs.copyWith(fontWeight: FontWeight.w500),
+            ),
+          ),
+        ),
+        if (_expanded) twoColumn(dailyDetailCard, totalDetailCard),
       ],
     );
   }

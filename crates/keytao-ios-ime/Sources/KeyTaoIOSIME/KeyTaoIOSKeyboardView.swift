@@ -1322,13 +1322,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         let toolbar = theme.mobile.keyboard.toolbar
         func placeToolbarGlass(_ frame: CGRect, active: Bool = false, selected: Bool = false) {
             let color = toolbarButtonBackground(active: active, selected: selected)
-            placeGlass(frame, color: color, radius: toolbar.buttonCornerRadius, tintStrength: selected ? 0.72 : 0.30)
+            placeGlass(frame, color: color, radius: toolbar.buttonCornerRadius, tintStrength: selected ? 0.85 : 0.34)
         }
         for chip in toolbarRects {
             placeToolbarGlass((chip.drawingRect ?? chip.rect).intersection(chip.rect),
                               active: isAccentToolbar(chip.action), selected: chip.action.selected)
         }
-        if !dismissKeyboardButton.isHidden { placeToolbarGlass(dismissKeyboardChipRect) }
+        if !dismissKeyboardButton.isHidden { placeToolbarGlass(dismissKeyboardChipRect, active: true) }
         for rect in [candidateExpandRect, statusMessageDismissRect, backspacePreviewDismissRect].compactMap({ $0 }) {
             placeToolbarGlass(rect)
         }
@@ -3315,7 +3315,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             UIBezierPath(rect: CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)).fill()
         }
         if !dismissKeyboardButton.isHidden {
-            drawToolbarSurface(dismissKeyboardChipRect, pressed: false, active: false, selected: false)
+            drawToolbarSurface(dismissKeyboardChipRect, pressed: false, active: true, selected: false)
         }
         let leftPadding = panelGap * 1.5
         let message = candidateBarMessage
@@ -4929,10 +4929,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         return active ? toolbar.activeBackground : toolbar.buttonBackground
     }
 
+    private func deepenedToolbarColor(_ color: UIColor, factor: CGFloat) -> UIColor {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return color }
+        let scale = max(0, 1 - factor)
+        return UIColor(red: r * scale, green: g * scale, blue: b * scale, alpha: a)
+    }
+
     private func drawToolbarSurface(_ rect: CGRect, pressed: Bool, active: Bool, selected: Bool) {
         guard !rect.isEmpty else { return }
         let toolbar = theme.mobile.keyboard.toolbar
-        let accent = active || selected
+        let accent = active || selected || pressed
         let background = pressed
             ? toolbar.pressedBackground
             : toolbarButtonBackground(active: active, selected: selected)
@@ -4940,27 +4950,36 @@ final class KeyTaoIOSKeyboardView: UIView {
         if !glass {
             drawSurfaceShadow(rect, pressed: pressed, cornerRadius: toolbar.buttonCornerRadius)
         }
-        if !glass || pressed {
-            let color = background.uiColor
-            color.withAlphaComponent(color.cgColor.alpha * (glass ? 0.45 : 1)).setFill()
-            UIBezierPath(roundedRect: rect, cornerRadius: toolbar.buttonCornerRadius).fill()
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: toolbar.buttonCornerRadius)
+        if !glass {
+            let base = background.uiColor
+            let fill = pressed
+                ? deepenedToolbarColor(base, factor: 0.14)
+                : selected
+                    ? deepenedToolbarColor(base, factor: 0.11)
+                    : base
+            fill.setFill()
+            path.fill()
+        } else if pressed || selected {
+            if pressed {
+                let color = background.uiColor
+                color.withAlphaComponent(color.cgColor.alpha * 0.32).setFill()
+                path.fill()
+            }
+            UIColor.black.withAlphaComponent(pressed ? 0.18 : 0.10).setFill()
+            path.fill()
         }
         if !glass && toolbar.buttonBorderWidth > 0 {
             let outline = rect.insetBy(dx: toolbar.buttonBorderWidth / 2, dy: toolbar.buttonBorderWidth / 2)
-            let path = UIBezierPath(roundedRect: outline, cornerRadius: toolbar.buttonCornerRadius)
-            path.lineWidth = toolbar.buttonBorderWidth
+            let borderPath = UIBezierPath(roundedRect: outline, cornerRadius: toolbar.buttonCornerRadius)
+            borderPath.lineWidth = toolbar.buttonBorderWidth
             (accent ? toolbar.activeBorderColor : toolbar.buttonBorderColor).uiColor.setStroke()
-            path.stroke()
+            borderPath.stroke()
         }
     }
 
     private func isAccentToolbar(_ action: ToolbarAction) -> Bool {
-        if [KeyTaoCommandType.mode, KeyTaoCommandType.openPage,
-            KeyTaoCommandType.keyboardMode, KeyTaoCommandType.keyboardPicker].contains(action.command.type) {
-            return true
-        }
-        return action.command.type == KeyTaoCommandType.panel
-            && ["rime", "clipboard", "settings", "close", "dismissClipboard"].contains(action.command.value ?? "")
+        action.command != Self.emojiSearchFieldCommand
     }
 
     private func drawToolbarPair(primary: String, secondary: String, rect: CGRect, pressed: Bool) {

@@ -25,6 +25,7 @@ class AppMenus extends StatelessWidget {
           AppPage.input,
           AppPage.skin,
           AppPage.library,
+          AppPage.ai,
           AppPage.settings,
           if (platform != BridgePlatform.ios && platform != BridgePlatform.android)
             AppPage.about,

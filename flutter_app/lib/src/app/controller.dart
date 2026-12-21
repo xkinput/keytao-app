@@ -66,6 +66,22 @@ class AiEntitlementState {
   int get trialDays => (data['trialDays'] as num?)?.toInt() ?? 3;
   bool get active => trial || data['status'] == 'ACTIVE' || unlimited;
   bool get expired => data['status'] == 'EXPIRED';
+  int get dailyPredictRemaining =>
+      ((usage['remaining'] as Map?)?['dailyPredict'] as num?)?.toInt() ?? 0;
+  int get dailyTransformRemaining =>
+      ((usage['remaining'] as Map?)?['dailyTransform'] as num?)?.toInt() ?? 0;
+  int get monthlyPredictRemaining =>
+      ((usage['remaining'] as Map?)?['monthlyPredict'] as num?)?.toInt() ?? 0;
+  int get monthlyTransformRemaining =>
+      ((usage['remaining'] as Map?)?['monthlyTransform'] as num?)?.toInt() ?? 0;
+  int get dailyPredictLimit =>
+      ((usage['limits'] as Map?)?['dailyPredict'] as num?)?.toInt() ?? 0;
+  int get dailyTransformLimit =>
+      ((usage['limits'] as Map?)?['dailyTransform'] as num?)?.toInt() ?? 0;
+  int get monthlyPredictLimit =>
+      ((usage['limits'] as Map?)?['monthlyPredict'] as num?)?.toInt() ?? 0;
+  int get monthlyTransformLimit =>
+      ((usage['limits'] as Map?)?['monthlyTransform'] as num?)?.toInt() ?? 0;
   int get bonusPredict =>
       ((usage['bonus'] as Map?)?['predict'] as num?)?.toInt() ?? 0;
   int get bonusTransform =>
@@ -82,6 +98,22 @@ class AiEntitlementState {
       (bonusTransform + bonusTransformUsed);
   bool get hasBonusQuota => bonusPredict > 0 || bonusTransform > 0;
   bool get hasBonusHistory => bonusPredictTotal > 0 || bonusTransformTotal > 0;
+  int get effectiveDailyPredictPlan => active
+      ? (dailyPredictRemaining < monthlyPredictRemaining
+            ? dailyPredictRemaining
+            : monthlyPredictRemaining)
+      : 0;
+  int get effectiveDailyTransformPlan => active
+      ? (dailyTransformRemaining < monthlyTransformRemaining
+            ? dailyTransformRemaining
+            : monthlyTransformRemaining)
+      : 0;
+  int get todayAvailablePredict => effectiveDailyPredictPlan + bonusPredict;
+  int get todayAvailableTransform => effectiveDailyTransformPlan + bonusTransform;
+  int get totalAvailablePredict =>
+      (active ? monthlyPredictRemaining : 0) + bonusPredict;
+  int get totalAvailableTransform =>
+      (active ? monthlyTransformRemaining : 0) + bonusTransform;
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
     if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
@@ -441,6 +473,10 @@ class AppController extends ChangeNotifier {
       return false;
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
+    if (normalizedPath == 'ai') {
+      selectPage(AppPage.ai);
+      return true;
+    }
     if (normalizedPath == 'ai-subscribe') {
       requestAiSubscription(
         reason: AiSubscriptionEntryReason.fromLink(
@@ -665,6 +701,7 @@ class AppController extends ChangeNotifier {
     AppPage.input,
     AppPage.skin,
     AppPage.library,
+    AppPage.ai,
     AppPage.settings,
     if (!isMobile) AppPage.about,
   ];
@@ -2406,7 +2443,7 @@ class AppController extends ChangeNotifier {
   }
 
   void selectPage(AppPage page) {
-    if (page == AppPage.settings) unawaited(refreshAiEntitlement());
+    if (page == AppPage.ai) unawaited(refreshAiEntitlement());
     if (!bridgeReady) return;
     if (page == AppPage.scheme) {
       page = AppPage.input;

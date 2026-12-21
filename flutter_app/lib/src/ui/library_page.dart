@@ -87,20 +87,6 @@ class LibraryPage extends StatelessWidget {
               ),
             ),
             HairlineGridCell(child: AccountCard(controller: c)),
-            HairlineGridCell(
-              child: Section(
-                title: '应用设置',
-                children: [
-                  SwitchSetting(
-                    '减少动画',
-                    value: c.reduceMotion,
-                    onChanged: c.canSaveReduceMotion
-                        ? c.saveReduceMotion
-                        : null,
-                  ),
-                ],
-              ),
-            ),
             if (c.userWordsReport != null || c.userWordsReportError != null)
               UserWordsNotice(controller: c),
           ],

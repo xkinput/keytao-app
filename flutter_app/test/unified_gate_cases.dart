@@ -29,6 +29,7 @@ void unifiedGateCases(BridgePlatform platform) {
     AppPage.input,
     AppPage.skin,
     AppPage.library,
+    AppPage.ai,
     AppPage.settings,
     if (!mobile) AppPage.about,
   ];
@@ -149,6 +150,7 @@ void unifiedGateCases(BridgePlatform platform) {
               'scheme',
               'skin',
               'library',
+              'ai',
               'about',
               'settings',
             ]);
@@ -215,6 +217,7 @@ void unifiedGateCases(BridgePlatform platform) {
             for (final page in [
               AppPage.skin,
               AppPage.library,
+              AppPage.ai,
               AppPage.settings,
               if (!mobile) AppPage.about,
               AppPage.input,
@@ -236,7 +239,7 @@ void unifiedGateCases(BridgePlatform platform) {
               expect(tester.takeException(), isNull);
             }
             expect(scroll.position.pixels, offset);
-            expect(c.logRefreshes, 1);
+            expect(c.logRefreshes, mobile ? 0 : 1);
             if (platform == BridgePlatform.macOs) {
               final viewMenu = tester
                   .widget<PlatformMenuBar>(find.byType(PlatformMenuBar))
@@ -275,11 +278,12 @@ void unifiedGateCases(BridgePlatform platform) {
                   : LogicalKeyboardKey.controlLeft;
               await tester.sendKeyDownEvent(modifier);
               try {
-                for (final (key, character, page) in const [
+                for (final (key, character, page) in [
                   (LogicalKeyboardKey.digit2, '2', AppPage.skin),
                   (LogicalKeyboardKey.digit3, '3', AppPage.library),
-                  (LogicalKeyboardKey.digit4, '4', AppPage.settings),
-                  (LogicalKeyboardKey.digit5, '5', AppPage.about),
+                  (LogicalKeyboardKey.digit4, '4', AppPage.ai),
+                  (LogicalKeyboardKey.digit5, '5', AppPage.settings),
+                  if (!mobile) (LogicalKeyboardKey.digit6, '6', AppPage.about),
                   (LogicalKeyboardKey.digit1, '1', AppPage.input),
                 ]) {
                   await tester.sendKeyEvent(key, character: character);

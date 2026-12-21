@@ -793,6 +793,43 @@ class _LearningPageState extends State<LearningPage> {
         : widget.controller.currentSchemaName ??
               widget.controller.activeSchemeKey;
 
+    final actionButtons = <Widget>[
+      ActionButton(
+        '换一句',
+        key: const ValueKey('learning-random-sentence'),
+        compact: true,
+        onPress: () => _switchSentence(next: true, randomPick: true),
+      ),
+      ActionButton(
+        _fetchingRemote ? '拉取中…' : '在线句库',
+        key: const ValueKey('learning-fetch-remote'),
+        compact: true,
+        onPress: _fetchingRemote
+            ? null
+            : () => _fetchRemoteSentences(refresh: true),
+      ),
+      ActionButton(
+        '自定义',
+        key: const ValueKey('learning-custom-sentence'),
+        compact: true,
+        onPress: _showCustomSentenceDialog,
+      ),
+      ActionButton(
+        '重练',
+        key: const ValueKey('learning-restart'),
+        compact: true,
+        onPress: () {
+          _autoNextSentenceTimer?.cancel();
+          setState(() {
+            _activeWordIndex = 0;
+            _typedPrefix = '';
+            _wrongKeyId = null;
+          });
+          unawaited(_resetRimeSession());
+        },
+      ),
+    ];
+
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
@@ -817,91 +854,120 @@ class _LearningPageState extends State<LearningPage> {
           child: Material(
             type: MaterialType.transparency,
             child: SafeArea(
-              child: Column(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isCompact = constraints.maxWidth < 640;
+                  return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // Top bar
                 Container(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                  padding: EdgeInsets.fromLTRB(
+                    isCompact ? 10 : 16,
+                    isCompact ? 8 : 10,
+                    isCompact ? 12 : 16,
+                    isCompact ? 10 : 10,
+                  ),
                   decoration: BoxDecoration(
                     color: palette.surface,
                     border: Border(bottom: BorderSide(color: palette.hairline)),
                   ),
-                  child: Row(
-                    children: [
-                      FButton.icon(
-                        variant: FButtonVariant.ghost,
-                        onPress: () => Navigator.of(context).pop(),
-                        child: const Icon(AppIcons.arrowLeft, size: 18),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '键位编码学习',
-                        style: typography.body.md.copyWith(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
+                  child: isCompact
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: 8,
+                          children: [
+                            Row(
+                              children: [
+                                FButton.icon(
+                                  variant: FButtonVariant.ghost,
+                                  onPress: () => Navigator.of(context).pop(),
+                                  child: const Icon(
+                                    AppIcons.arrowLeft,
+                                    size: 18,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '键位编码学习',
+                                  style: typography.body.md.copyWith(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Align(
+                                    alignment: Alignment.centerRight,
+                                    child: _buildSchemaChip(
+                                      palette,
+                                      accent,
+                                      typography,
+                                      schemaLabel,
+                                      compact: true,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                spacing: 8,
+                                children: actionButtons,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Row(
+                          children: [
+                            FButton.icon(
+                              variant: FButtonVariant.ghost,
+                              onPress: () => Navigator.of(context).pop(),
+                              child: const Icon(AppIcons.arrowLeft, size: 18),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '键位编码学习',
+                              style: typography.body.md.copyWith(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            _buildSchemaChip(
+                              palette,
+                              accent,
+                              typography,
+                              schemaLabel,
+                            ),
+                            const Spacer(),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: actionButtons,
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      _buildSchemaChip(palette, accent, typography, schemaLabel),
-                      const Spacer(),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          ActionButton(
-                            '换一句',
-                            key: const ValueKey('learning-random-sentence'),
-                            compact: true,
-                            onPress: () =>
-                                _switchSentence(next: true, randomPick: true),
-                          ),
-                          ActionButton(
-                            _fetchingRemote ? '拉取中…' : '在线句库',
-                            key: const ValueKey('learning-fetch-remote'),
-                            compact: true,
-                            onPress: _fetchingRemote
-                                ? null
-                                : () => _fetchRemoteSentences(refresh: true),
-                          ),
-                          ActionButton(
-                            '自定义',
-                            key: const ValueKey('learning-custom-sentence'),
-                            compact: true,
-                            onPress: _showCustomSentenceDialog,
-                          ),
-                          ActionButton(
-                            '重练',
-                            key: const ValueKey('learning-restart'),
-                            compact: true,
-                            onPress: () {
-                              _autoNextSentenceTimer?.cancel();
-                              setState(() {
-                                _activeWordIndex = 0;
-                                _typedPrefix = '';
-                                _wrongKeyId = null;
-                              });
-                              unawaited(_resetRimeSession());
-                            },
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
                 ),
 
                 // Content area
                 Expanded(
                   child: SingleChildScrollView(
                     key: const ValueKey('learning-page'),
-                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 22),
+                    padding: EdgeInsets.fromLTRB(
+                      isCompact ? 10 : 18,
+                      isCompact ? 10 : 12,
+                      isCompact ? 10 : 18,
+                      isCompact ? 18 : 22,
+                    ),
                     child: Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 880),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
-                          spacing: 12,
+                          spacing: isCompact ? 10 : 12,
                           children: [
                             // English-mode reminder banner
                             _buildEnglishModeBanner(palette, accent, typography),
@@ -914,11 +980,12 @@ class _LearningPageState extends State<LearningPage> {
                               ),
                             if (_error != null) ErrorMessage(_error!),
 
-                            // 5-item bright-to-dim auto-scrolling strip with codes directly above words
+                            // Bright-to-dim auto-scrolling strip with codes directly above words
                             _buildFiveItemStripCard(
                               palette,
                               accent,
                               typography,
+                              compact: isCompact,
                             ),
 
                             // Slim live librime association bar
@@ -934,6 +1001,7 @@ class _LearningPageState extends State<LearningPage> {
                               palette,
                               accent,
                               typography,
+                              compact: isCompact,
                             ),
                           ],
                         ),
@@ -942,21 +1010,26 @@ class _LearningPageState extends State<LearningPage> {
                   ),
                 ),
               ],
+            );
+                },
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
   }
 
   Widget _buildSchemaChip(
     AppPalette palette,
     Color accent,
     FTypography typography,
-    String schemaLabel,
-  ) {
-    final badgeText = _librimeVerified
+    String schemaLabel, {
+    bool compact = false,
+  }) {
+    final badgeText = compact
+        ? schemaLabel
+        : _librimeVerified
         ? '$schemaLabel · librime 最短词组'
         : '$schemaLabel · 最短词组';
 
@@ -970,6 +1043,8 @@ class _LearningPageState extends State<LearningPage> {
         ),
         child: Text(
           badgeText,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: typography.body.xs.copyWith(
             color: palette.muted,
             fontWeight: FontWeight.w500,
@@ -1018,11 +1093,15 @@ class _LearningPageState extends State<LearningPage> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              badgeText,
-              style: typography.body.xs.copyWith(
-                color: palette.ink,
-                fontWeight: FontWeight.w500,
+            Flexible(
+              child: Text(
+                badgeText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: typography.body.xs.copyWith(
+                  color: palette.ink,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
             const SizedBox(width: 4),
@@ -1085,22 +1164,26 @@ class _LearningPageState extends State<LearningPage> {
   Widget _buildFiveItemStripCard(
     AppPalette palette,
     Color accent,
-    FTypography typography,
-  ) {
+    FTypography typography, {
+    bool compact = false,
+  }) {
+    final visibleCount = compact ? 3 : _visibleWordCount;
     final progressText = _entries.isEmpty
         ? ''
         : '${math.min(_activeWordIndex + 1, _entries.length)} / ${_entries.length} 词';
 
     final visibleWindow = <_VisibleWordEntry>[];
     if (_entries.isNotEmpty && _activeWordIndex < _entries.length) {
-      final end = math.min(_activeWordIndex + _visibleWordCount, _entries.length);
+      final end = math.min(_activeWordIndex + visibleCount, _entries.length);
       for (var i = _activeWordIndex; i < end; i++) {
         visibleWindow.add(_entries[i]);
       }
     }
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+      padding: compact
+          ? const EdgeInsets.fromLTRB(10, 12, 10, 14)
+          : const EdgeInsets.fromLTRB(18, 14, 18, 18),
       decoration: BoxDecoration(
         color: palette.surface,
         borderRadius: BorderRadius.circular(14),
@@ -1108,7 +1191,7 @@ class _LearningPageState extends State<LearningPage> {
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 14,
+        spacing: compact ? 12 : 14,
         children: [
           Row(
             children: [
@@ -1194,7 +1277,7 @@ class _LearningPageState extends State<LearningPage> {
                 key: ValueKey('learning-window-$_activeWordIndex'),
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  for (var slot = 0; slot < _visibleWordCount; slot++)
+                  for (var slot = 0; slot < visibleCount; slot++)
                     Expanded(
                       child: slot < visibleWindow.length
                           ? _buildRubyWordSlot(
@@ -1203,6 +1286,7 @@ class _LearningPageState extends State<LearningPage> {
                               palette: palette,
                               accent: accent,
                               typography: typography,
+                              compact: compact,
                             )
                           : const SizedBox.shrink(),
                     ),
@@ -1220,6 +1304,7 @@ class _LearningPageState extends State<LearningPage> {
     required AppPalette palette,
     required Color accent,
     required FTypography typography,
+    bool compact = false,
   }) {
     final isCurrent = slotIndex == 0;
     final hasError = isCurrent && _wrongKeyId != null;
@@ -1230,7 +1315,7 @@ class _LearningPageState extends State<LearningPage> {
         : 0;
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
       child: Opacity(
         opacity: slotOpacity,
         child: AnimatedContainer(
@@ -1238,7 +1323,9 @@ class _LearningPageState extends State<LearningPage> {
               ? const ValueKey('learning-active-slot')
               : ValueKey('learning-slot-$slotIndex'),
           duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+          padding: compact
+              ? const EdgeInsets.fromLTRB(6, 10, 6, 10)
+              : const EdgeInsets.fromLTRB(8, 10, 8, 10),
           decoration: BoxDecoration(
             color: isCurrent
                 ? (hasError
@@ -1261,11 +1348,14 @@ class _LearningPageState extends State<LearningPage> {
               // Code directly ABOVE the word/phrase with bright-to-dim step styling
               Wrap(
                 alignment: WrapAlignment.center,
-                spacing: 3,
-                runSpacing: 3,
+                spacing: compact ? 3 : 4,
+                runSpacing: 4,
                 children: [
                   for (var i = 0; i < code.length; i++)
                     _buildCodeCharPill(
+                      pillKey: isCurrent
+                          ? ValueKey('learning-active-code-pill-$i')
+                          : null,
                       ch: code[i].toUpperCase(),
                       isCurrentWord: isCurrent,
                       isDone: isCurrent && i < typedLen,
@@ -1273,6 +1363,7 @@ class _LearningPageState extends State<LearningPage> {
                       hasError: hasError && i == typedLen,
                       palette: palette,
                       accent: accent,
+                      compact: compact,
                     ),
                 ],
               ),
@@ -1295,20 +1386,24 @@ class _LearningPageState extends State<LearningPage> {
                   crossAxisAlignment: CrossAxisAlignment.baseline,
                   textBaseline: TextBaseline.alphabetic,
                   children: [
-                    Text(
-                      entry.segment.text,
-                      key: isCurrent
-                          ? const ValueKey('learning-active-word')
-                          : null,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: isCurrent ? 24 : 21,
-                        fontWeight: isCurrent
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: hasError ? palette.error : palette.ink,
-                        height: 1.2,
+                    Flexible(
+                      child: Text(
+                        entry.segment.text,
+                        key: isCurrent
+                            ? const ValueKey('learning-active-word')
+                            : null,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: isCurrent
+                              ? (compact ? 22 : 24)
+                              : (compact ? 19 : 21),
+                          fontWeight: isCurrent
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: hasError ? palette.error : palette.ink,
+                          height: 1.2,
+                        ),
                       ),
                     ),
                     if (entry.trailingPunct.isNotEmpty)
@@ -1338,6 +1433,7 @@ class _LearningPageState extends State<LearningPage> {
   }
 
   Widget _buildCodeCharPill({
+    Key? pillKey,
     required String ch,
     required bool isCurrentWord,
     required bool isDone,
@@ -1345,6 +1441,7 @@ class _LearningPageState extends State<LearningPage> {
     required bool hasError,
     required AppPalette palette,
     required Color accent,
+    bool compact = false,
   }) {
     Color bg;
     Color fg;
@@ -1371,21 +1468,31 @@ class _LearningPageState extends State<LearningPage> {
     }
 
     return Container(
-      constraints: const BoxConstraints(minWidth: 22),
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-      alignment: Alignment.center,
+      key: pillKey,
+      constraints: BoxConstraints(minWidth: compact ? 20 : 24),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 5 : 6,
+        vertical: 2,
+      ),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(6),
         border: Border.all(color: border),
       ),
-      child: Text(
-        ch == ' ' ? '␣' : ch,
-        style: TextStyle(
-          fontSize: isCurrentWord && stepOffset == 0 ? 13 : 12,
-          fontWeight: FontWeight.w700,
-          fontFamily: 'monospace',
-          color: fg,
+      child: Center(
+        widthFactor: 1,
+        heightFactor: 1,
+        child: Text(
+          ch == ' ' ? '␣' : ch,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: isCurrentWord && stepOffset == 0
+                ? (compact ? 12 : 13)
+                : (compact ? 11 : 12),
+            fontWeight: FontWeight.w700,
+            fontFamily: 'monospace',
+            color: fg,
+          ),
         ),
       ),
     );
@@ -1516,8 +1623,9 @@ class _LearningPageState extends State<LearningPage> {
   Widget _buildMainZoneKeyboard(
     AppPalette palette,
     Color accent,
-    FTypography typography,
-  ) {
+    FTypography typography, {
+    bool compact = false,
+  }) {
     final lookahead = _upcomingKeys;
     // Map each key id -> earliest rank (0 = brightest next key, 1..4 = fading sequence).
     final rankByKey = <String, int>{};
@@ -1527,7 +1635,9 @@ class _LearningPageState extends State<LearningPage> {
 
     return Container(
       key: const ValueKey('learning-main-keyboard'),
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+      padding: compact
+          ? const EdgeInsets.fromLTRB(6, 10, 6, 12)
+          : const EdgeInsets.fromLTRB(12, 12, 12, 14),
       decoration: BoxDecoration(
         color: palette.surface,
         borderRadius: BorderRadius.circular(14),
@@ -1535,10 +1645,14 @@ class _LearningPageState extends State<LearningPage> {
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 6,
+        spacing: compact ? 5 : 6,
         children: [
           Padding(
-            padding: const EdgeInsets.only(bottom: 4, left: 2, right: 2),
+            padding: EdgeInsets.only(
+              bottom: 4,
+              left: compact ? 4 : 2,
+              right: compact ? 4 : 2,
+            ),
             child: Row(
               children: [
                 Text(
@@ -1577,7 +1691,7 @@ class _LearningPageState extends State<LearningPage> {
             Row(
               children: [
                 for (var i = 0; i < row.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 5),
+                  if (i > 0) SizedBox(width: compact ? 2.5 : 5),
                   Expanded(
                     flex: row[i].flex,
                     child: _buildKeycap(
@@ -1586,6 +1700,7 @@ class _LearningPageState extends State<LearningPage> {
                       isWrong: _wrongKeyId == row[i].id,
                       palette: palette,
                       accent: accent,
+                      compact: compact,
                     ),
                   ),
                 ],
@@ -1596,12 +1711,21 @@ class _LearningPageState extends State<LearningPage> {
     );
   }
 
+  String _compactKeyLabel(_KeySpec spec) => switch (spec.id) {
+    'caps' => '⇪',
+    'enter' => '↵',
+    'lshift' || 'rshift' => '⇧',
+    'tab' => '⇥',
+    _ => spec.label,
+  };
+
   Widget _buildKeycap({
     required _KeySpec spec,
     required int? rank,
     required bool isWrong,
     required AppPalette palette,
     required Color accent,
+    bool compact = false,
   }) {
     // 5-tier bright-to-dim progression for continuous multi-key lookahead
     const fillAlphas = [1.0, 0.42, 0.24, 0.14, 0.07];
@@ -1649,6 +1773,9 @@ class _LearningPageState extends State<LearningPage> {
       border = palette.hairline;
     }
 
+    final radius = compact ? 6.0 : 8.0;
+    final displayLabel = compact ? _compactKeyLabel(spec) : spec.label;
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -1659,13 +1786,13 @@ class _LearningPageState extends State<LearningPage> {
                 _requestKeyboardFocus();
                 unawaited(_handleKeyInput(spec.id));
               },
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(radius),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 110),
-          height: 44,
+          height: compact ? 38 : 44,
           decoration: BoxDecoration(
             color: bg,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(radius),
             border: Border.all(
               color: border,
               width: rank == 0 || isWrong ? 1.5 : 1,
@@ -1676,12 +1803,14 @@ class _LearningPageState extends State<LearningPage> {
             alignment: Alignment.center,
             children: [
               Text(
-                spec.label,
+                displayLabel,
                 maxLines: 1,
                 overflow: TextOverflow.fade,
                 softWrap: false,
                 style: TextStyle(
-                  fontSize: spec.isModifier ? 11.5 : 13.5,
+                  fontSize: compact
+                      ? (spec.isModifier ? 11 : 12.5)
+                      : (spec.isModifier ? 11.5 : 13.5),
                   fontWeight: rank == 0 || isWrong
                       ? FontWeight.w700
                       : FontWeight.w500,
@@ -1690,12 +1819,12 @@ class _LearningPageState extends State<LearningPage> {
               ),
               if (rank != null && !isWrong)
                 Positioned(
-                  top: 3,
-                  right: 5,
+                  top: compact ? 2 : 3,
+                  right: compact ? 3 : 5,
                   child: Text(
                     '${rank + 1}',
                     style: TextStyle(
-                      fontSize: 9,
+                      fontSize: compact ? 8 : 9,
                       fontWeight: FontWeight.w700,
                       color: rank == 0
                           ? Colors.white.withValues(alpha: 0.9)
@@ -1707,9 +1836,9 @@ class _LearningPageState extends State<LearningPage> {
                 ),
               if (spec.homeBump)
                 Positioned(
-                  bottom: 4,
+                  bottom: compact ? 3 : 4,
                   child: Container(
-                    width: 11,
+                    width: compact ? 9 : 11,
                     height: 2,
                     decoration: BoxDecoration(
                       color: rank == 0 || isWrong

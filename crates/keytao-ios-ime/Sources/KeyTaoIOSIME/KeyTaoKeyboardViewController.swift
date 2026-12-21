@@ -2612,7 +2612,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
             ? currentState.cloudCandidates : []
         let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
-        let fused = aiPanel == nil && !candidates.isEmpty && !currentState.nativeCandidates.isEmpty
+        let fused = aiPanel == nil && !currentState.prediction && !candidates.isEmpty
         let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
         let delta = inset - keyboardCloudInset.constant
         let visible = postCommit || fused

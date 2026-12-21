@@ -12,6 +12,7 @@ import 'package:forui/forui.dart';
 import '../app/controller.dart';
 import '../app/options.dart';
 import 'about_page.dart';
+import 'ai_page.dart';
 import 'ai_subscription_dialog.dart';
 import 'input_page.dart';
 import 'keyboard_library.dart';
@@ -30,6 +31,7 @@ extension PageIcon on AppPage {
   String get heading => switch (this) {
     AppPage.input => '输入工作台',
     AppPage.skin => '皮肤与键盘',
+    AppPage.ai => 'AI 智能服务',
     AppPage.about => '关于 KeyTao',
     _ => title,
   };
@@ -40,6 +42,7 @@ extension PageIcon on AppPage {
     AppPage.settings => AppIcons.settings,
     AppPage.skin => AppIcons.palette,
     AppPage.library => AppIcons.books,
+    AppPage.ai => AppIcons.infoCircle,
     AppPage.about => AppIcons.infoCircle,
   };
 }
@@ -47,33 +50,37 @@ extension PageIcon on AppPage {
 bool _showSchemeUpdateIndicator(AppPage page, AppController controller) =>
     page == AppPage.input && controller.hasSchemeUpdates;
 
-Widget _navigationIcon(AppPage page, AppController controller, double size) =>
-    _showSchemeUpdateIndicator(page, controller)
-    ? Semantics(
-        label: AppStrings.checkUpdate,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Icon(page.icon, size: size),
-            Positioned(
-              top: -2,
-              right: -3,
-              child: Builder(
-                builder: (context) => Container(
-                  key: const ValueKey('scheme-update-indicator'),
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: ChromeAccent.of(context),
-                    shape: BoxShape.circle,
+Widget _navigationIcon(AppPage page, AppController controller, double size) {
+  if (page == AppPage.ai) {
+    return AiSparkleIcon(size: size);
+  }
+  return _showSchemeUpdateIndicator(page, controller)
+      ? Semantics(
+          label: AppStrings.checkUpdate,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Icon(page.icon, size: size),
+              Positioned(
+                top: -2,
+                right: -3,
+                child: Builder(
+                  builder: (context) => Container(
+                    key: const ValueKey('scheme-update-indicator'),
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: ChromeAccent.of(context),
+                      shape: BoxShape.circle,
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
-        ),
-      )
-    : Icon(page.icon, size: size);
+            ],
+          ),
+        )
+      : Icon(page.icon, size: size);
+}
 
 class AppShell extends StatefulWidget {
   const AppShell({super.key, required this.controller});
@@ -318,6 +325,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               if (c.bridgeReady) ...{
                 AppPage.skin: SkinPage(controller: c),
                 AppPage.library: LibraryPage(controller: c),
+                AppPage.ai: AiPage(controller: c),
                 AppPage.settings: InputSettingsPage(controller: c),
                 if (!c.isMobile) AppPage.about: AboutPage(controller: c),
               },
@@ -427,7 +435,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                               key: ValueKey('nav-${page.id}'),
                               icon: _navigationIcon(page, c, 20),
                               label: Text(
-                                page == AppPage.settings
+                                page == AppPage.ai
+                                    ? 'AI'
+                                    : page == AppPage.settings
                                     ? '设置'
                                     : page == AppPage.library
                                     ? '词库'

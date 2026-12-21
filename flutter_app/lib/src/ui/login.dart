@@ -21,6 +21,9 @@ Future<void> showAccountDialog(
 }) async {
   await controller.reloadAccountSession(checkSchemeProfile: false);
   if (!context.mounted) return;
+  if (controller.accountUser != null) {
+    unawaited(controller.refreshAiEntitlement());
+  }
   if (_activeAccountDialog case final active?) return active;
   controller.accountError = null;
   FocusManager.instance.primaryFocus?.unfocus();
@@ -119,7 +122,7 @@ class _LoginDialogState extends State<_LoginDialog> {
                       ? AccountBadges(user: user)
                       : null,
                 ),
-                AiCurrentPlanCard(controller: c),
+                AiCurrentPlanCard(controller: c, showUsage: true),
                 _AccountStats(key: ValueKey(user.id), controller: c),
               ],
             ),
