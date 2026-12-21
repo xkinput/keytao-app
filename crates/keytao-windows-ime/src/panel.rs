@@ -212,6 +212,7 @@ type ShadowCacheKey = (u32, u32, u32, u32);
 struct CandidateMeasurements {
     width: f32,
     label_width: f32,
+    wrong_width: f32,
     text_width: f32,
     text_extra_height: f32,
     content_height: f32,
@@ -326,15 +327,23 @@ impl PanelRenderer {
             .iter()
             .map(|candidate| {
                 let label_width = self.text_width(&candidate.label, label_size);
+                let wrong_width = candidate
+                    .replace
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or(0.0, |wrong| {
+                        self.text_width(wrong, font_size) + inline_gap * 0.6
+                    });
                 let (text_width, text_extra_height) =
                     self.text_block_dimensions(&candidate.text, font_size);
+                let combined_text_width = wrong_width + text_width;
                 let (word_width, extra_height) = match candidate.comment.as_deref() {
                     Some(comment) => {
                         let (comment_width, comment_extra_height) =
                             self.text_block_dimensions(comment, comment_size);
                         if comment_below {
                             (
-                                text_width.max(comment_width),
+                                combined_text_width.max(comment_width),
                                 text_extra_height
                                     + inline_gap * 0.5
                                     + comment_size
@@ -342,16 +351,17 @@ impl PanelRenderer {
                             )
                         } else {
                             (
-                                text_width + inline_gap + comment_width,
+                                combined_text_width + inline_gap + comment_width,
                                 text_extra_height.max(comment_extra_height),
                             )
                         }
                     }
-                    None => (text_width, text_extra_height),
+                    None => (combined_text_width, text_extra_height),
                 };
                 CandidateMeasurements {
                     width: option_pad_x * 2.0 + label_width + inline_gap + word_width,
                     label_width,
+                    wrong_width,
                     text_width,
                     text_extra_height,
                     content_height: single_line_height + extra_height,
@@ -899,14 +909,48 @@ impl PanelRenderer {
             bgra(label_color),
             label_size,
         );
+        let mut word_draw_x = text_x;
+        let mut word_area = text_area;
+        if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
+            let strike_color = RgbaColor {
+                red: 221,
+                green: 85,
+                blue: 85,
+                alpha: 220,
+            };
+            let wrong_text_w = self.text_width(wrong, font_size);
+            self.draw_text(
+                pm,
+                wrong,
+                word_draw_x,
+                baseline,
+                bgra(strike_color),
+                font_size,
+            );
+            let strike_h = (1.5 * scale).max(1.0);
+            let strike_y = baseline - font_size * 0.34;
+            draw_rounded_rect(
+                pm,
+                word_draw_x,
+                strike_y,
+                wrong_text_w.min(word_area.max(0.0)),
+                strike_h,
+                0.0,
+                strike_color,
+                strike_color,
+                0.0,
+            );
+            word_draw_x += measure.wrong_width;
+            word_area = (word_area - measure.wrong_width).max(0.0);
+        }
         self.draw_text_block(
             pm,
             &candidate.text,
-            text_x,
+            word_draw_x,
             baseline,
             bgra(text_color),
             font_size,
-            text_area,
+            word_area,
         );
         if let Some(comment) = candidate.comment.as_ref() {
             let (comment_x, comment_baseline) = if comment_below {
@@ -915,7 +959,10 @@ impl PanelRenderer {
                     baseline + measure.text_extra_height + comment_gap + comment_size,
                 )
             } else {
-                (text_x + measure.text_width + option.inline_gap, baseline)
+                (
+                    text_x + measure.wrong_width + measure.text_width + option.inline_gap,
+                    baseline,
+                )
             };
             self.draw_text_block(
                 pm,
@@ -1364,6 +1411,11 @@ pub(crate) fn candidate_panel_model(
 }
 
 fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput {
+    let cloud_start = if state.prediction {
+        Some(0)
+    } else {
+        state.cloud_start
+    };
     CandidatePanelInput {
         preedit: if embedded {
             String::new()
@@ -1373,10 +1425,25 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
         candidates: state
             .candidates
             .iter()
-            .map(|candidate| ThemeCandidate {
-                text: candidate.text.clone(),
-                comment: candidate.comment.clone(),
-                ..ThemeCandidate::default()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let is_cloud = cloud_start.is_some_and(|start| index >= start);
+                let comment = candidate.comment.clone().or_else(|| {
+                    if !is_cloud {
+                        None
+                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
+                        Some("☁ Tab".into())
+                    } else {
+                        Some("☁".into())
+                    }
+                });
+                ThemeCandidate {
+                    text: candidate.text.clone(),
+                    comment,
+                    replace: candidate.replace.clone(),
+                    delete_chars: candidate.delete_chars,
+                    replace_tail: candidate.replace_tail.clone(),
+                }
             })
             .collect(),
         highlighted_candidate_index: state.highlighted_candidate_index,

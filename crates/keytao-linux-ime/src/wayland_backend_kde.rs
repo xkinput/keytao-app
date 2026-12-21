@@ -299,6 +299,17 @@ impl App {
         }
     }
 
+    fn handle_prediction(&mut self, qh: &QueueHandle<Self>) {
+        if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+            return;
+        }
+        let state = self.session.peek_state();
+        if state.prediction || state.cloud_start.is_some() {
+            let theme = self.theme_resolver.current();
+            self.show_panel(state, &theme, qh);
+        }
+    }
+
     /// Drop the UI built from the dictionaries a reload just replaced.
     fn handle_reload(&mut self) {
         tracing::info!("KDE Wayland IME: clearing composition after librime reload");
@@ -530,6 +541,16 @@ impl App {
     fn commit_state_to_context(&self, state: &ImeState, theme: &ResolvedImeTheme) {
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
+            if state.delete_before > 0 {
+                if let Some(before_bytes) = state
+                    .replace_original
+                    .as_deref()
+                    .map(str::len)
+                    .filter(|&len| len > 0)
+                {
+                    ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                }
+            }
             tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
             tracing::trace!("KDE commit_string: {committed:?}");
             ctx.commit_string(self.serial, committed.clone());
@@ -1337,6 +1358,7 @@ fn run_event_loop(
 ) -> Result<(), String> {
     let qh = queue.handle();
     let reload_signal = reload_bus::subscribe();
+    let prediction_signal = reload_bus::subscribe_prediction();
     let mut activity = Some(crate::hot_update::activity());
     loop {
         activity.get_or_insert_with(crate::hot_update::activity);
@@ -1403,6 +1425,13 @@ fn run_event_loop(
                 revents: 0,
             });
         }
+        if let Some(signal) = &prediction_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -1437,6 +1466,11 @@ fn run_event_loop(
         if let Some(signal) = &reload_signal {
             if signal.take() {
                 app.handle_reload();
+            }
+        }
+        if let Some(signal) = &prediction_signal {
+            if signal.take() {
+                app.handle_prediction(&qh);
             }
         }
     }

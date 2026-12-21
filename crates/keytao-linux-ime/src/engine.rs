@@ -149,6 +149,7 @@ pub fn candidate_panel_layout(
 pub fn create_session(engine: &CoreEngine) -> Result<ImeSession, String> {
     let _activity = crate::hot_update::activity();
     let session = Arc::new(engine.create_session()?);
+    session.set_state_callback(Some(Arc::new(crate::reload_bus::notify_prediction)));
     crate::hot_update::register_session(&session);
     Ok(session)
 }

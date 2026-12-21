@@ -158,6 +158,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
             setFrameOrigin(NSPoint(x: x, y: max(y, area.minY)))
         }
         makeFirstResponder(nil)
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         orderFrontRegardless()
         updateOptions()
         run()
@@ -383,6 +384,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
             self.restoringFocus = false
             if let error {
                 self.preview.string = error + "\n\n" + result
+                if NSApp.isHidden { NSApp.unhideWithoutActivation() }
                 self.orderFrontRegardless()
                 self.updateActions()
             } else {

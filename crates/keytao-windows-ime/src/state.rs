@@ -145,6 +145,7 @@ pub struct TsfState {
     pub panel_context: Option<ITfContext>,
     pub embedded_mode_cached: bool,
     pub layout_reposition_pending: bool,
+    pub(crate) prediction_poll_ticks: u8,
     pub ime_state: Option<ImeState>,
     deployment_state: DeploymentState,
     pub(crate) deployment_hint: Option<String>,
@@ -331,6 +332,7 @@ impl TsfState {
             panel_context: None,
             embedded_mode_cached: false,
             layout_reposition_pending: false,
+            prediction_poll_ticks: 0,
             ime_state: None,
             deployment_state: DeploymentState::default(),
             deployment_hint: None,
@@ -2192,6 +2194,10 @@ pub(crate) fn schedule_layout_reposition(shared_state: &SharedState) {
 pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
+        st.prediction_poll_ticks = 0;
+        if let Some(win) = st.candidate_win.as_mut() {
+            win.disarm_prediction_poll();
+        }
         (st.panel_anchor.take(), st.client_id)
     };
     let active_composition = take_active_composition(shared_state);

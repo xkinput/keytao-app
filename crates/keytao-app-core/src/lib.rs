@@ -22,7 +22,13 @@ pub mod system_fonts;
 pub mod rime_sync;
 pub mod ime_status;
 mod http_client;
-#[cfg(any(target_os = "macos", target_os = "android", test))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    test
+))]
 pub mod prediction;
 pub mod billing;
 pub mod download;

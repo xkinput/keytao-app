@@ -27,9 +27,13 @@ pub struct HttpPredictionProvider {
 }
 
 impl HttpPredictionProvider {
-    pub fn for_macos() -> Option<Self> {
+    pub fn for_desktop() -> Option<Self> {
         let data_dir = dirs::data_local_dir()?.join("ink.rea.keytao-app");
         Some(Self::for_data_dir(data_dir))
+    }
+
+    pub fn for_macos() -> Option<Self> {
+        Self::for_desktop()
     }
 
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
@@ -297,10 +301,13 @@ pub struct HttpAiTransformClient {
 }
 
 impl HttpAiTransformClient {
+    pub fn for_desktop() -> Option<Self> {
+        let data_dir = dirs::data_local_dir()?.join("ink.rea.keytao-app");
+        Some(Self::for_data_dir(data_dir))
+    }
+
     pub fn for_macos() -> Option<Self> {
-        Some(Self::for_data_dir(
-            dirs::data_local_dir()?.join("ink.rea.keytao-app"),
-        ))
+        Self::for_desktop()
     }
 
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
@@ -396,9 +403,14 @@ struct RequestBody<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ComposingBody<'a> {
     input: &'a str,
     candidates: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preedit: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_prefix: Option<&'a str>,
 }
 
 impl<'a> RequestBody<'a> {
@@ -412,7 +424,7 @@ impl<'a> RequestBody<'a> {
         let composing = if let Some(snapshot) = &request.composing {
             let input = snapshot.input.trim();
             if input.is_empty()
-                || input.len() > 32
+                || input.len() > 64
                 || !input.bytes().all(|byte| (b' '..=b'~').contains(&byte))
             {
                 return None;
@@ -423,7 +435,7 @@ impl<'a> RequestBody<'a> {
                 .map(String::as_str)
                 .filter(|text| {
                     !text.trim().is_empty()
-                        && text.chars().nth(16).is_none()
+                        && text.chars().nth(32).is_none()
                         && !text.chars().any(char::is_control)
                 })
                 .take(5)
@@ -431,7 +443,30 @@ impl<'a> RequestBody<'a> {
             if candidates.is_empty() {
                 return None;
             }
-            Some(ComposingBody { input, candidates })
+            let preedit = snapshot
+                .preedit
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| {
+                    !text.is_empty()
+                        && text.chars().nth(64).is_none()
+                        && !text.chars().any(char::is_control)
+                });
+            let selected_prefix = snapshot
+                .selected_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| {
+                    !text.is_empty()
+                        && text.chars().nth(48).is_none()
+                        && !text.chars().any(char::is_control)
+                });
+            Some(ComposingBody {
+                input,
+                candidates,
+                preedit,
+                selected_prefix,
+            })
         } else {
             if context.is_empty() {
                 return None;

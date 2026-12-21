@@ -45,7 +45,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::Accessibility::NotifyWinEvent,
         UI::Controls::{MARGINS, WM_MOUSELEAVE},
-        UI::HiDpi::{GetDpiForSystem, GetDpiForWindow},
+        UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         UI::Shell::{FrameworkInputPane, IFrameworkInputPane},
         UI::WindowsAndMessaging::{
@@ -55,12 +55,12 @@ use windows::{
             SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, UpdateLayeredWindow,
             CW_USEDEFAULT, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
             GA_ROOT, GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE, MF_STRING, OBJID_CLIENT,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+            TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+            WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -79,6 +79,7 @@ const CARET_RETRY_TIMER_ID: usize = 2;
 const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
 const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
 const DEFERRED_KEY_TIMER_ID: usize = 5;
+const PREDICTION_POLL_TIMER_ID: usize = 6;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
 const INPUT_PANE_VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -133,12 +134,36 @@ fn module_handle() -> HMODULE {
         .unwrap_or_else(|| unsafe { GetModuleHandleW(None).unwrap_or_default() })
 }
 
-fn dpi_scale(owner_hwnd: HWND) -> f32 {
+type DisplayTopologySignature = (i32, i32, i32, i32, i32);
+
+fn display_topology_signature() -> DisplayTopologySignature {
+    unsafe {
+        (
+            GetSystemMetrics(SM_CMONITORS),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+fn dpi_scale(owner_hwnd: HWND, point: POINT) -> f32 {
     let dpi = unsafe {
-        if owner_hwnd.0.is_null() {
-            GetDpiForSystem()
-        } else {
+        if !owner_hwnd.0.is_null() {
             GetDpiForWindow(owner_hwnd)
+        } else {
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if !monitor.0.is_null()
+                && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x > 0
+            {
+                dpi_x
+            } else {
+                GetDpiForSystem()
+            }
         }
     };
     render_scale_for_dpi(dpi)
@@ -215,6 +240,7 @@ fn popup_position_in(
 /// Per-window state, owned by the HWND through `GWLP_USERDATA`.
 struct ClickTarget {
     alive: Rc<Cell<bool>>,
+    display_changed: Rc<Cell<bool>>,
     state: WeakState,
     hit_areas: RefCell<PanelHitAreas>,
     caret_reprobe_pending: Cell<bool>,
@@ -278,6 +304,21 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             // Post the reset so it runs after the host reapplies the frame on return.
             let _ = PostMessageW(hwnd, CLEAR_HOST_BACKDROP_MESSAGE, WPARAM(0), LPARAM(0));
         }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // Monitor hot-plug / external-only switch / DPI change invalidates
+            // cached coordinates, DWM layered surfaces, and touch-keyboard bounds.
+            if let Some(target) = click_target(hwnd) {
+                target.display_changed.set(true);
+                if let Some(state) = target.state.upgrade() {
+                    if let Ok(mut st) = state.try_borrow_mut() {
+                        st.last_caret = None;
+                        st.last_shown_caret = None;
+                        st.last_shown_caret_source = None;
+                    }
+                }
+            }
+            let _ = PostMessageW(hwnd, CLEAR_HOST_BACKDROP_MESSAGE, WPARAM(0), LPARAM(0));
+        }
         CLEAR_HOST_BACKDROP_MESSAGE => {
             clear_host_backdrop(hwnd);
             return LRESULT(0);
@@ -337,6 +378,16 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }) {
                     let _ = KillTimer(hwnd, DEFERRED_KEY_TIMER_ID);
                 }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == PREDICTION_POLL_TIMER_ID => {
+            if let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) {
+                if !crate::key_event_sink::poll_cloud_prediction(&state) {
+                    let _ = KillTimer(hwnd, PREDICTION_POLL_TIMER_ID);
+                }
+            } else {
+                let _ = KillTimer(hwnd, PREDICTION_POLL_TIMER_ID);
             }
             return LRESULT(0);
         }
@@ -562,6 +613,8 @@ pub struct CandidateWindow {
     // An owner can destroy this popup without going through CandidateWindow.
     // IsWindow alone cannot detect a handle subsequently reused by Windows.
     alive: Rc<Cell<bool>>,
+    display_changed: Rc<Cell<bool>>,
+    last_display_topology: Option<DisplayTopologySignature>,
     owner_hwnd: HWND,
     renderer: Option<PanelRenderer>,
     visible: bool,
@@ -581,6 +634,8 @@ impl CandidateWindow {
         Self {
             hwnd: HWND(std::ptr::null_mut()),
             alive: Rc::new(Cell::new(false)),
+            display_changed: Rc::new(Cell::new(false)),
+            last_display_topology: None,
             owner_hwnd: HWND(std::ptr::null_mut()),
             renderer: None,
             visible: false,
@@ -639,8 +694,31 @@ impl CandidateWindow {
         }
     }
 
+    fn reset_for_display_change(&mut self) {
+        self.display_changed.set(false);
+        self.input_pane_rect = None;
+        self.input_pane_queried_at = None;
+        self.hide();
+        if self.has_live_window() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+        self.alive.set(false);
+        self.forget_destroyed_window();
+    }
+
     fn ensure_window(&mut self, owner_hwnd: HWND, state: &WeakState) -> bool {
         self.forget_destroyed_window();
+        let topology = display_topology_signature();
+        if self.display_changed.get()
+            || self
+                .last_display_topology
+                .is_some_and(|previous| previous != topology)
+        {
+            self.reset_for_display_change();
+        }
+        self.last_display_topology = Some(topology);
         // The shell can hide owned windows without calling our hide(). Make
         // the next show upload/show again instead of trusting the cached flag.
         if self.has_live_window() && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
@@ -685,9 +763,11 @@ impl CandidateWindow {
         match created {
             Ok(hwnd) => {
                 self.alive = Rc::new(Cell::new(true));
+                self.display_changed = Rc::new(Cell::new(false));
                 // Mode hints need the same lifetime tracking as candidate popups.
                 let target = Box::new(ClickTarget {
                     alive: Rc::clone(&self.alive),
+                    display_changed: Rc::clone(&self.display_changed),
                     state: if self.click_through {
                         WeakState::new()
                     } else {
@@ -902,6 +982,24 @@ impl CandidateWindow {
         unsafe { SetTimer(self.hwnd, DEFERRED_KEY_TIMER_ID, 25, None) != 0 }
     }
 
+    pub(crate) fn arm_prediction_poll(&mut self, state: &WeakState) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 120, None) != 0 }
+    }
+
+    pub(crate) fn disarm_prediction_poll(&mut self) {
+        if !self.has_live_window() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, PREDICTION_POLL_TIMER_ID);
+        }
+    }
+
     fn disarm_layout_reposition(&mut self) {
         if !self.has_live_window() {
             return;
@@ -951,7 +1049,13 @@ impl CandidateWindow {
         {
             return false;
         }
-        let scale = dpi_scale(self.owner_hwnd);
+        let scale = dpi_scale(
+            self.owner_hwnd,
+            POINT {
+                x: caret_x,
+                y: caret_y,
+            },
+        );
         let mut model = candidate_panel_model(ime_state, embedded, &theme);
         if let Some(hint) = deployment_hint {
             model.preedit = Some(hint.to_string());
@@ -1036,7 +1140,14 @@ impl CandidateWindow {
         }
 
         if !unsafe { self.upload_pixels(&rendered.pixels, w, h, position.x, position.y) } {
-            return false;
+            // Self-heal if DWM invalidated the layered popup surface after a
+            // display switch or monitor disconnect.
+            self.reset_for_display_change();
+            if !self.ensure_window(owner_hwnd, state)
+                || !unsafe { self.upload_pixels(&rendered.pixels, w, h, position.x, position.y) }
+            {
+                return false;
+            }
         }
         if let Some(target) = click_target(self.hwnd) {
             *target.hit_areas.borrow_mut() = rendered.hit_areas;
@@ -1164,7 +1275,13 @@ impl CandidateWindow {
             return;
         };
 
-        let scale = dpi_scale(self.owner_hwnd);
+        let scale = dpi_scale(
+            self.owner_hwnd,
+            POINT {
+                x: caret_x,
+                y: caret_y,
+            },
+        );
         let hint_duration_ms = PanelRenderer::mode_hint_duration_ms(&theme);
         let rendered = renderer.render_mode_hint(
             ime_state.is_english_mode(),

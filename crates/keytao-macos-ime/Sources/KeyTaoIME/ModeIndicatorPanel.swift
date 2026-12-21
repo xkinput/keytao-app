@@ -71,6 +71,7 @@ final class ModeIndicatorPanel: NSPanel {
             rects: [(containerView.frame, theme.modeHint.cornerRadius)],
             scale: scale
         )
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         orderFrontRegardless()
 
         hideTimer?.invalidate()

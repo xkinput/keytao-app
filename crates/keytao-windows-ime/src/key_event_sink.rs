@@ -1249,17 +1249,21 @@ fn probe_caret(
                     .err()
                     .map_or(0, |error| error.code().0 as u32);
                 let (x, y) = adjacent.caret_position(&rect);
-                let in_monitor = result.is_ok()
+                let extent_usable = result.is_ok()
                     && keytao_core::caret_extent_is_usable(
                         rect.left,
                         rect.top,
                         rect.right,
                         rect.bottom,
-                    )
-                    && caret_is_inside_owner_monitor(owner_hwnd, x, y);
+                    );
+                let in_monitor = extent_usable && caret_is_inside_owner_monitor(owner_hwnd, x, y);
                 let usable = in_monitor && caret_probe_extent_is_usable(&rect, clipped.as_bool());
-                if !usable && in_monitor && clipped.as_bool() && clipped_position.get().is_none() {
-                    clipped_position.set(Some((x, y)));
+                if !usable && clipped_position.get().is_none() {
+                    if (in_monitor && clipped.as_bool())
+                        || (extent_usable && caret_probe_extent_is_usable(&rect, false))
+                    {
+                        clipped_position.set(Some((x, y)));
+                    }
                 }
                 log_probe(kind, hr, &rect, clipped.0, usable, shift);
                 usable.then_some((x, y))
@@ -1555,6 +1559,38 @@ fn resolve_caret(
                 source,
             ));
         }
+        // Last resort (e.g. after switching laptop to external-only display when
+        // host DPI virtualization disagrees with rcMonitor): clamp to the active
+        // monitor work area so the candidate window never vanishes completely.
+        if let Some(work) = active_monitor_work_area(probe.owner_hwnd) {
+            let (x, y) = match probe.clipped_position {
+                Some((raw_x, raw_y)) => (
+                    raw_x.clamp(work.left, work.right),
+                    raw_y.clamp(work.top, work.bottom),
+                ),
+                None => {
+                    let width = work.right - work.left;
+                    (
+                        work.left + (width / 3).min(360),
+                        (work.bottom - 96).max(work.top + 32),
+                    )
+                }
+            };
+            if diagnostics_enabled() {
+                append_diagnostic(format!(
+                    "caret resolved via=monitor-fallback x={x} y={y} owner=0x{:x}",
+                    probe.owner_hwnd.0 as usize,
+                ));
+            }
+            return Some((
+                CaretPosition {
+                    x,
+                    y,
+                    owner_hwnd: probe.owner_hwnd,
+                },
+                CaretSource::Window,
+            ));
+        }
     }
     if diagnostics_enabled() {
         append_diagnostic("caret resolved via=none x=0 y=0");
@@ -1599,6 +1635,29 @@ fn panel_fallback_position(
     let x = i64::from(area.left) + 8.min(width - 1);
     let y = i64::from(area.top) + 8.min(height - 1);
     Some(((x as i32, y as i32), source))
+}
+
+fn active_monitor_work_area(owner: HWND) -> Option<RECT> {
+    unsafe {
+        let candidates = [owner, fallback_focus_window(), GetForegroundWindow()];
+        for hwnd in candidates {
+            if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !monitor.0.is_null()
+                && GetMonitorInfoW(monitor, &mut info).as_bool()
+                && valid_panel_area(&info.rcWork)
+            {
+                return Some(info.rcWork);
+            }
+        }
+        None
+    }
 }
 
 /// Never place a fallback panel over an unrelated or hidden application. TSF
@@ -2178,28 +2237,85 @@ fn apply_ime_state(
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
                 let committed_len = committed.chars().count();
-                if composition.is_some() {
-                    append_key_diagnostic!("commit path=composition len={committed_len}");
+                let delete_utf16 = if ime_state_clone.delete_before > 0 {
+                    ime_state_clone
+                        .replace_original
+                        .as_deref()
+                        .map(|text| text.encode_utf16().count())
+                        .unwrap_or(ime_state_clone.delete_before)
                 } else {
-                    append_key_diagnostic!("commit path=fresh-composition len={committed_len}");
+                    0
+                };
+                let mut replaced_surrounding = false;
+                if delete_utf16 > 0 && composition.is_none() {
+                    append_key_diagnostic!(
+                        "commit path=replace-surrounding delete_utf16={delete_utf16} len={committed_len}"
+                    );
                     finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
-                    composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
+                    let mut selection = [TF_SELECTION::default()];
+                    let mut fetched = 0u32;
+                    let ok = unsafe {
+                        ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+                            .is_ok()
+                            && fetched > 0
+                            && selection[0].range.as_ref().is_some_and(|sel_range| {
+                                let Ok(range) = sel_range.Clone() else {
+                                    return false;
+                                };
+                                let _ = range.Collapse(ec, TF_ANCHOR_START);
+                                let requested = -(delete_utf16 as i32);
+                                let mut shifted = 0;
+                                if range
+                                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
+                                    .is_err()
+                                    || shifted != requested
+                                {
+                                    return false;
+                                }
+                                let wide = to_wide(&normalize_commit_newlines(committed));
+                                if range.SetText(ec, 0, &wide).is_err() {
+                                    return false;
+                                }
+                                let _ = range.Collapse(ec, TF_ANCHOR_END);
+                                let mut next = [TF_SELECTION::default()];
+                                next[0].range = std::mem::ManuallyDrop::new(Some(range));
+                                next[0].style.ase = TF_AE_END;
+                                next[0].style.fInterimChar = BOOL::from(false);
+                                let _ = ctx.SetSelection(ec, &next);
+                                std::mem::ManuallyDrop::drop(&mut next[0].range);
+                                true
+                            })
+                    };
+                    unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
+                    if ok {
+                        committed_written_for_session.set(true);
+                        replaced_surrounding = true;
+                    }
                 }
-                committing_composition = true;
-                let comp = composition.as_ref().unwrap();
-                track_composition_in_flight(&state_arc_for_session, Some(&comp));
-                end_composition_with_commit_tracking(
-                    ec,
-                    ctx,
-                    comp,
-                    Some(committed),
-                    Some(&committed_written_for_session),
-                    Some((&state_arc_for_session, input_generation)),
-                )?;
-                track_composition_in_flight(&state_arc_for_session, None);
-                composition = None;
-                committing_composition = false;
-                composition_owns_text.set(false);
+                if !replaced_surrounding {
+                    if composition.is_some() {
+                        append_key_diagnostic!("commit path=composition len={committed_len}");
+                    } else {
+                        append_key_diagnostic!("commit path=fresh-composition len={committed_len}");
+                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
+                        composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
+                    }
+                    committing_composition = true;
+                    let comp = composition.as_ref().unwrap();
+                    track_composition_in_flight(&state_arc_for_session, Some(&comp));
+                    end_composition_with_commit_tracking(
+                        ec,
+                        ctx,
+                        comp,
+                        Some(committed),
+                        Some(&committed_written_for_session),
+                        Some((&state_arc_for_session, input_generation)),
+                    )?;
+                    track_composition_in_flight(&state_arc_for_session, None);
+                    composition = None;
+                    committing_composition = false;
+                    composition_owns_text.set(false);
+                }
             }
 
             match plan.target {
@@ -2479,8 +2595,89 @@ fn apply_ime_state(
         flush_pending_ime_ui(&state_arc);
     } else {
         flush_pending_ime_ui(&state_arc);
+        let should_poll_prediction = committed_for_retry.is_some()
+            || (!ime_state.preedit.is_empty()
+                && !ime_state.prediction
+                && ime_state.cloud_start.is_none());
+        let mut st = state_arc.borrow_mut();
+        if should_poll_prediction {
+            st.prediction_poll_ticks = 20;
+            let weak = std::rc::Rc::downgrade(&state_arc);
+            if let Some(win) = st.candidate_win.as_mut() {
+                win.arm_prediction_poll(&weak);
+            }
+        } else if ime_state.prediction || ime_state.cloud_start.is_some() {
+            st.prediction_poll_ticks = 0;
+            if let Some(win) = st.candidate_win.as_mut() {
+                win.disarm_prediction_poll();
+            }
+        }
     }
     session_result
+}
+
+/// Bounded poll called by `PREDICTION_POLL_TIMER_ID` after a key or commit so
+/// asynchronously arriving cloud predictions from `keytao-windows-ime-server`
+/// appear in the candidate window without spawning threads inside TSF.
+pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
+    let (runtime, context, client_id, prev_sig) = {
+        let Ok(mut st) = shared_state.try_borrow_mut() else {
+            return true;
+        };
+        if st.prediction_poll_ticks == 0 {
+            return false;
+        }
+        st.prediction_poll_ticks -= 1;
+        if st.ime_write_session_active
+            || st.caret_probe_session_in_progress
+            || st.pending_ime_apply.is_some()
+            || st.deferred_keys.front().is_some()
+        {
+            return st.prediction_poll_ticks > 0;
+        }
+        let Some(runtime) = st.runtime.clone() else {
+            st.prediction_poll_ticks = 0;
+            return false;
+        };
+        let Some(context) = st
+            .panel_context
+            .clone()
+            .or_else(|| st.composition_context.clone())
+        else {
+            st.prediction_poll_ticks = 0;
+            return false;
+        };
+        let sig = st.ime_state.as_ref().map(|ime| {
+            (
+                ime.prediction,
+                ime.cloud_start,
+                ime.candidates.len(),
+                ime.candidates.first().map(|c| c.text.clone()),
+                ime.candidates.last().map(|c| c.text.clone()),
+            )
+        });
+        (runtime, context, st.client_id, sig)
+    };
+    let latest = runtime.state();
+    if latest.prediction || latest.cloud_start.is_some() {
+        let next_sig = Some((
+            latest.prediction,
+            latest.cloud_start,
+            latest.candidates.len(),
+            latest.candidates.first().map(|c| c.text.clone()),
+            latest.candidates.last().map(|c| c.text.clone()),
+        ));
+        if next_sig != prev_sig {
+            if let Ok(mut st) = shared_state.try_borrow_mut() {
+                st.prediction_poll_ticks = 0;
+            }
+            let _ = apply_ime_state(&context, client_id, shared_state, latest, false, true, None);
+            return false;
+        }
+    }
+    shared_state
+        .try_borrow()
+        .is_ok_and(|st| st.prediction_poll_ticks > 0)
 }
 
 /// Re-run the caret query for the context the panel is anchored to.

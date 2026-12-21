@@ -123,8 +123,9 @@ class CandidatePanel: NSPanel {
         let maxWidth = min(screenMaxWidth, max(1, theme.ui.candidatePanelMaxWidth ?? 640))
         let showsCloud = !cloudCandidates.isEmpty
         candidateContent.alphaValue = showNative && model.cloudFocused ? 0.65 : 1
+        let tabInHeader = showNative && cloudCandidates.first?.replace == nil
         let cloudSize = layoutCloud(cloudCandidates, start: cloudStart ?? 0,
-                                    focused: model.isPrediction || model.cloudFocused, tabInHeader: showNative,
+                                    focused: model.isPrediction || model.cloudFocused, tabInHeader: tabInHeader,
                                     maxWidth: maxWidth, theme: theme)
         let cloudGap: CGFloat = showsCloud && showNative ? 4 : 0
         let maxHeight = min(theme.panel.maxHeight, max(1, visibleFrame.height - theme.panel.screenMargin * 2
@@ -384,6 +385,9 @@ class CandidatePanel: NSPanel {
         }
 
         // The text client stays active while IMKit presents this nonactivating panel.
+        // If the input method was launched hidden (e.g. `open -j`), AppKit/WindowServer
+        // suppresses ordering nonactivating panels until the accessory app is unhidden.
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         orderFrontRegardless()
     }
 

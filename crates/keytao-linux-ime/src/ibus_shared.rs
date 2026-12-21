@@ -41,6 +41,7 @@ pub struct IbusDeploymentHint {
     normal_state: Mutex<Option<PanelComposition>>,
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
+    prediction_task: OnceLock<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone)]
@@ -74,6 +75,7 @@ impl IbusDeploymentHint {
             normal_state: Mutex::new(None),
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
+            prediction_task: OnceLock::new(),
         })
     }
 
@@ -92,6 +94,27 @@ impl IbusDeploymentHint {
                         break;
                     };
                     on_reload(context).await;
+                }
+            })
+            .abort_handle()
+        });
+    }
+
+    pub fn watch_prediction<F, R>(self: &Arc<Self>, mut on_prediction: F)
+    where
+        F: FnMut(zbus::object_server::SignalContext<'static>) -> R + Send + 'static,
+        R: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut prediction = crate::reload_bus::subscribe_prediction_async();
+        let this = Arc::downgrade(self);
+        self.prediction_task.get_or_init(|| {
+            tokio::spawn(async move {
+                while prediction.changed().await.is_ok() {
+                    let Some(context) = this.upgrade().and_then(|this| this.context.clone())
+                    else {
+                        break;
+                    };
+                    on_prediction(context).await;
                 }
             })
             .abort_handle()
@@ -290,6 +313,9 @@ impl IbusDeploymentHint {
 impl Drop for IbusDeploymentHint {
     fn drop(&mut self) {
         if let Some(task) = self.reload_task.get() {
+            task.abort();
+        }
+        if let Some(task) = self.prediction_task.get() {
             task.abort();
         }
     }
@@ -707,9 +733,13 @@ pub fn ibus_text_as_variant(text: &str) -> zvariant::Value<'static> {
 }
 
 pub fn candidate_display_text(candidate: &CandidateOptionModel) -> String {
-    match candidate.comment.as_deref() {
-        Some(comment) => format!("{} {}", candidate.text, comment),
+    let base = match candidate.replace.as_deref().filter(|s| !s.is_empty()) {
+        Some(wrong) => format!("{wrong}→{}", candidate.text),
         None => candidate.text.clone(),
+    };
+    match candidate.comment.as_deref() {
+        Some(comment) => format!("{base} {comment}"),
+        None => base,
     }
 }
 

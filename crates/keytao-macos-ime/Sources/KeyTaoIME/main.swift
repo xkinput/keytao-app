@@ -88,6 +88,7 @@ _ = imkServer
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+app.unhideWithoutActivation()
 _ = AccessibilityPermissionHelper.shared
 _ = KeyTaoExecutableUpdateGuard.shared
 // Bring the shared runtime up before the first client connects, so librime

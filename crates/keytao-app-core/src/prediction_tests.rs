@@ -342,7 +342,7 @@ fn bounds_composing_body_and_skips_invalid_requests() {
             candidates: vec![
                 String::new(),
                 "含\u{0000}控制字元".into(),
-                "测".repeat(17),
+                "测".repeat(33),
                 "一".into(),
                 "二".into(),
                 "三".into(),
@@ -350,6 +350,8 @@ fn bounds_composing_body_and_skips_invalid_requests() {
                 "五".into(),
                 "六".into(),
             ],
+            preedit: Some(" 我今天去吃反 ".into()),
+            selected_prefix: Some(" 我今天 ".into()),
         }),
     };
     let server = respond(&listener, "200 OK", r#"{"items":[]}"#);
@@ -357,13 +359,21 @@ fn bounds_composing_body_and_skips_invalid_requests() {
     let (_, body) = server.join().unwrap();
     assert_eq!(
         body,
-        json!({"context": "", "composing": {"input": "valid input", "candidates": ["一", "二", "三", "四", "五"]}})
+        json!({
+            "context": "",
+            "composing": {
+                "input": "valid input",
+                "candidates": ["一", "二", "三", "四", "五"],
+                "preedit": "我今天去吃反",
+                "selectedPrefix": "我今天"
+            }
+        })
     );
 
     let mut invalid = request.clone();
     invalid.composing.as_mut().unwrap().input = "控制".into();
     assert!(provider.predict(&invalid).unwrap().is_empty());
-    invalid.composing.as_mut().unwrap().input = "x".repeat(33);
+    invalid.composing.as_mut().unwrap().input = "x".repeat(65);
     assert!(provider.predict(&invalid).unwrap().is_empty());
     invalid.composing.as_mut().unwrap().input = " ".into();
     assert!(provider.predict(&invalid).unwrap().is_empty());

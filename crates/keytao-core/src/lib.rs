@@ -8876,11 +8876,17 @@ impl ImeRuntimeSession {
         let count = overlay.state.candidates.len();
         let digit_key = (0x31..=0x39).contains(&key);
         let digit = (mask == 0 && digit_key).then(|| (key - 0x31) as usize);
+        let has_first_correction = overlay
+            .state
+            .candidates
+            .get(start)
+            .and_then(|candidate| candidate.replace.as_deref())
+            .is_some();
         let cloud_index = digit
             .map(|index| if focused { start + index } else { index })
             .filter(|index| (start..count).contains(index))
             .or_else(|| {
-                (mask == 0 && start == 0 && key == XK_TAB)
+                (mask == 0 && (start == 0 || has_first_correction) && key == XK_TAB)
                     .then_some(if focused { highlighted } else { start })
             })
             .or_else(|| {
@@ -9809,8 +9815,13 @@ impl ImeRuntimeSession {
             {
                 return None;
             }
+            let commit = candidate
+                .commit_text
+                .as_deref()
+                .unwrap_or(&candidate.text)
+                .to_owned();
             let mut state = engine.clear_composition();
-            state.committed = Some(candidate.text.clone());
+            state.committed = Some(commit);
             mode.apply_to_state(&mut state);
             Some(state)
         })

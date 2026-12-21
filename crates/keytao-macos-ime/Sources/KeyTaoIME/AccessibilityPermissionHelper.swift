@@ -225,6 +225,7 @@ final class AccessibilityPermissionHelper: NSObject {
         }
         self.panel = panel
         panelMessage = message
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         panel.orderFrontRegardless()
     }
 

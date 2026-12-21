@@ -319,6 +319,19 @@ impl KeyTaoHandler {
         }
     }
 
+    fn handle_prediction(&mut self) {
+        if !reload_bus::engine_enabled() {
+            return;
+        }
+        let Some(owner) = &self.panel_owner else {
+            return;
+        };
+        let state = owner.session.peek_state();
+        if state.prediction || state.cloud_start.is_some() {
+            self.draw_composition(&state);
+        }
+    }
+
     /// Drop the candidate window a librime reload just invalidated.
     ///
     /// The per-context sessions rebuild themselves lazily through the runtime
@@ -1093,6 +1106,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
     let mut handler = KeyTaoHandler::new(engine, Arc::clone(&conn), screen_num);
 
     let reload_signal = reload_bus::subscribe();
+    let prediction_signal = reload_bus::subscribe_prediction();
 
     tracing::info!("X11 XIM server running as @server=keytao");
     tracing::info!("Set XMODIFIERS=@im=keytao in your session to use this IME");
@@ -1154,6 +1168,13 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                 revents: 0,
             });
         }
+        if let Some(signal) = &prediction_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let timeout_ms = handler.poll_timeout_ms();
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -1168,6 +1189,11 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         if let Some(signal) = &reload_signal {
             if signal.take() {
                 handler.handle_reload();
+            }
+        }
+        if let Some(signal) = &prediction_signal {
+            if signal.take() {
+                handler.handle_prediction();
             }
         }
     }

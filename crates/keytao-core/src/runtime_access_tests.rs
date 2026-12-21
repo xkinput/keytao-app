@@ -533,6 +533,8 @@ fn composing_prediction_publishes_while_engine_is_held_and_checks_live_state() {
             ComposingSnapshot {
                 input: input.to_owned(),
                 candidates: vec![smoke_fixture::WORDS[0].to_owned()],
+                preedit: None,
+                selected_prefix: None,
             },
             prediction::RequestKind::Composing,
         );

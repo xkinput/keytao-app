@@ -257,6 +257,19 @@ impl IBusFactory {
                 engine.get_mut().await.reset(ctxt.clone()).await;
             }
         });
+        deployment.watch_prediction(|ctxt| async move {
+            let server = ctxt.connection().object_server();
+            if let Ok(engine) = server.interface::<_, IBusEngine>(ctxt.path()).await {
+                let guard = engine.get().await;
+                if !crate::reload_bus::engine_enabled() || !guard.session.input_policy().composing {
+                    return;
+                }
+                let state = guard.session.peek_state();
+                if state.prediction || state.cloud_start.is_some() {
+                    guard.apply_ime_state(state, &ctxt).await;
+                }
+            }
+        });
         zvariant::OwnedObjectPath::try_from(path)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -370,6 +383,14 @@ impl IBusEngine {
                     IBUS_ENGINE_PREEDIT_CLEAR,
                 )
                 .await;
+                if ime_state.delete_before > 0 {
+                    let _ = IBusEngine::delete_surrounding_text(
+                        ctxt,
+                        -(ime_state.delete_before as i32),
+                        ime_state.delete_before as u32,
+                    )
+                    .await;
+                }
                 let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
             }
         }
@@ -471,6 +492,13 @@ impl IBusEngine {
 
     #[zbus(signal)]
     async fn commit_text(ctxt: &SignalContext<'_>, text: zvariant::Value<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn delete_surrounding_text(
+        ctxt: &SignalContext<'_>,
+        offset: i32,
+        nchars: u32,
+    ) -> zbus::Result<()>;
 
     /// `mode` is an `IBusPreeditFocusMode`; ibus-daemon parses this signal as
     /// `(vubu)` and drops it when the fourth argument is missing.

@@ -478,6 +478,16 @@ impl App {
         let Some(im) = &self.input_method else { return };
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
+                if state.delete_before > 0 {
+                    if let Some(before_bytes) = state
+                        .replace_original
+                        .as_deref()
+                        .map(str::len)
+                        .filter(|&len| len > 0)
+                    {
+                        im.delete_surrounding_text(before_bytes as u32, 0);
+                    }
+                }
                 tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
                 tracing::trace!("Wayland commit_string: {committed:?}");
                 im.commit_string(committed.clone());
@@ -563,6 +573,17 @@ impl App {
                 theme,
                 qh,
             );
+        }
+    }
+
+    fn handle_prediction(&mut self, qh: &QueueHandle<Self>) {
+        if !self.active || !reload_bus::engine_enabled() || !self.session.input_policy().composing {
+            return;
+        }
+        let state = self.session.peek_state();
+        if state.prediction || state.cloud_start.is_some() {
+            let theme = self.theme_resolver.current();
+            self.show_panel(state, &theme, qh);
         }
     }
 
@@ -1546,6 +1567,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
     frontend.connected();
 
     let reload_signal = reload_bus::subscribe();
+    let prediction_signal = reload_bus::subscribe_prediction();
 
     tracing::info!("Wayland IME running (popup-surface positioning)");
     let mut activity = Some(crate::hot_update::activity());
@@ -1619,6 +1641,13 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 revents: 0,
             });
         }
+        if let Some(signal) = &prediction_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -1632,6 +1661,12 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             if signal.take() {
                 activity.get_or_insert_with(crate::hot_update::activity);
                 app.handle_reload(&qh);
+            }
+        }
+        if let Some(signal) = &prediction_signal {
+            if signal.take() {
+                activity.get_or_insert_with(crate::hot_update::activity);
+                app.handle_prediction(&qh);
             }
         }
         if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {

@@ -133,6 +133,8 @@ impl Fixture {
             Some(ComposingSnapshot {
                 input: smoke_fixture::CODE.into(),
                 candidates: candidates.iter().map(|text| (*text).into()).collect(),
+                preedit: None,
+                selected_prefix: None,
             }),
         )
     }
@@ -244,6 +246,8 @@ fn prediction_corrects_inline_english_with_no_native_candidates() {
             Some(ComposingSnapshot {
                 input: word.into(),
                 candidates: vec![word.into()],
+                preedit: None,
+                selected_prefix: None,
             }),
         );
         let cloud = fixture.publish_state(request, &[corrected, "Alternative"]);
@@ -652,6 +656,8 @@ fn one_character_requires_native_candidate_navigation() {
         Some(ComposingSnapshot {
             input: "a".into(),
             candidates: vec!["二".into(), "一".into()],
+            preedit: None,
+            selected_prefix: None,
         }),
     );
     request.reply.send(Vec::new()).unwrap();
@@ -801,6 +807,50 @@ fn composing_prediction_delays_raw_snapshot_and_appends_distinct_cloud_candidate
     assert!(fixture.session.raw_input().unwrap_or_default().is_empty());
     assert!(fixture.session.state().committed.is_none());
     fixture.request("cloud one").reply.send(Vec::new()).unwrap();
+}
+
+#[test]
+fn composing_correction_surfaces_first_and_commits_full_commit_text_atomically() {
+    let fixture = Fixture::new(Some(COMPOSING), false);
+    let native = fixture.type_code();
+    let start = native.candidates.len();
+    let request = fixture.composing_request("", &smoke_fixture::WORDS[..5]);
+    request
+        .reply
+        .send(vec![
+            PredictionItem {
+                text: "云联想".into(),
+                kind: PredictionKind::Phrase,
+                replace: None,
+                delete_chars: None,
+                commit_text: None,
+            },
+            PredictionItem {
+                text: "吃饭".into(),
+                kind: PredictionKind::Correction,
+                replace: Some("甲".into()),
+                delete_chars: None,
+                commit_text: Some("我今天去吃饭".into()),
+            },
+        ])
+        .unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let state = fixture.session.peek_state();
+    assert_eq!(state.cloud_start, Some(start));
+    assert_eq!(state.candidates[start].text, "吃饭");
+    assert_eq!(state.candidates[start].replace.as_deref(), Some("甲"));
+    assert_eq!(
+        state.candidates[start].commit_text.as_deref(),
+        Some("我今天去吃饭")
+    );
+    assert_eq!(state.candidates[start + 1].text, "云联想");
+
+    let committed = fixture.key(XK_TAB);
+    assert!(committed.accepted);
+    assert_eq!(committed.state.committed.as_deref(), Some("我今天去吃饭"));
+    assert_eq!(committed.state.delete_before, 0);
+    assert!(committed.state.preedit.is_empty() && committed.state.candidates.is_empty());
+    assert_eq!(committed.state.cloud_start, None);
 }
 
 #[test]

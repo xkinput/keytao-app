@@ -1016,6 +1016,13 @@ impl PanelRenderer {
             .candidates
             .iter()
             .map(|candidate| {
+                let wrong_width = candidate
+                    .replace
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .map_or(0.0, |wrong| {
+                        self.text_width(wrong, font_size) + inline_gap * 0.6
+                    });
                 let comment = candidate.comment.as_deref().filter(|_| below);
                 if comment.is_some() || align_stacked_row {
                     let (_, label_top, label_right, label_bottom) =
@@ -1034,7 +1041,9 @@ impl PanelRenderer {
                     } else {
                         word_bottom
                     };
-                    let width = word_x + word_right.max(comment_right) + option_pad_x * 2.0;
+                    let width = word_x
+                        + (wrong_width + word_right).max(comment_right)
+                        + option_pad_x * 2.0;
                     return (
                         width,
                         Some(StackedCandidate {
@@ -1048,6 +1057,7 @@ impl PanelRenderer {
                 let width = option_pad_x * 2.0
                     + self.text_width(&candidate.label, label_size)
                     + inline_gap
+                    + wrong_width
                     + self.text_width(&candidate.text, font_size)
                     + candidate.comment.as_ref().map_or(0.0, |comment| {
                         inline_gap + self.text_width(comment, comment_size)
@@ -1540,13 +1550,50 @@ impl PanelRenderer {
         } else {
             Cow::Borrowed(candidate.label.as_str())
         };
+        let mut word_draw_x = text_x;
+        self.draw_text(pm, &label, label_x, baseline, bgra(label_color), label_size);
+        if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
+            let wrong_text = if constrained {
+                self.fit_line(wrong, font_size, right - word_draw_x)
+            } else {
+                Cow::Borrowed(wrong)
+            };
+            let wrong_w = self.text_width(&wrong_text, font_size);
+            let strike_color = RgbaColor {
+                red: 221,
+                green: 85,
+                blue: 85,
+                alpha: 220,
+            };
+            self.draw_text(
+                pm,
+                &wrong_text,
+                word_draw_x,
+                baseline,
+                bgra(strike_color),
+                font_size,
+            );
+            let strike_h = self.s(1.5).max(1.0);
+            let strike_y = baseline - font_size * 0.34;
+            draw_rounded_rect(
+                pm,
+                word_draw_x,
+                strike_y,
+                wrong_w,
+                strike_h,
+                0.0,
+                strike_color,
+                strike_color,
+                0.0,
+            );
+            word_draw_x += wrong_w + inline_gap * 0.6;
+        }
         let text = if constrained {
-            self.fit_line(&candidate.text, font_size, right - text_x)
+            self.fit_line(&candidate.text, font_size, right - word_draw_x)
         } else {
             Cow::Borrowed(candidate.text.as_str())
         };
-        self.draw_text(pm, &label, label_x, baseline, bgra(label_color), label_size);
-        self.draw_text(pm, &text, text_x, baseline, bgra(text_color), font_size);
+        self.draw_text(pm, &text, word_draw_x, baseline, bgra(text_color), font_size);
         if let Some(comment) = candidate.comment.as_ref() {
             let comment_x = if stacked.is_some() {
                 text_x
@@ -1554,7 +1601,7 @@ impl PanelRenderer {
                 if text != candidate.text {
                     return;
                 }
-                text_x + self.text_width(&text, font_size) + inline_gap
+                word_draw_x + self.text_width(&text, font_size) + inline_gap
             };
             let comment = if constrained {
                 self.fit_line(comment, comment_size, right - comment_x)
@@ -1934,15 +1981,35 @@ fn is_default_emoji_presentation(ch: char) -> bool {
 }
 
 pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
+    let cloud_start = if state.prediction {
+        Some(0)
+    } else {
+        state.cloud_start
+    };
     CandidatePanelInput {
         preedit: state.preedit.clone(),
         candidates: state
             .candidates
             .iter()
-            .map(|candidate| ThemeCandidate {
-                text: candidate.text.clone(),
-                comment: candidate.comment.clone(),
-                ..ThemeCandidate::default()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let is_cloud = cloud_start.is_some_and(|start| index >= start);
+                let comment = candidate.comment.clone().or_else(|| {
+                    if !is_cloud {
+                        None
+                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
+                        Some("☁ Tab".into())
+                    } else {
+                        Some("☁".into())
+                    }
+                });
+                ThemeCandidate {
+                    text: candidate.text.clone(),
+                    comment,
+                    replace: candidate.replace.clone(),
+                    delete_chars: candidate.delete_chars,
+                    replace_tail: candidate.replace_tail.clone(),
+                }
             })
             .collect(),
         highlighted_candidate_index: state.highlighted_candidate_index,

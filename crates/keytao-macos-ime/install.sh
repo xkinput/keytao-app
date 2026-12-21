@@ -73,7 +73,7 @@ sleep 1
 "$KEYTAO_BIN" --enable-input-source
 "$KEYTAO_BIN" --select-input-source
 "$KEYTAO_BIN" --list-input-sources
-open -gja "$APP"
+open -ga "$APP"
 
 echo ""
 echo "Installed: $APP"

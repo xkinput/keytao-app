@@ -70,10 +70,17 @@ impl keytao_core::PredictionProvider for CustomPredictionProvider {
     ) -> Result<Vec<keytao_core::PredictionItem>, String> {
         let mut payload = serde_json::json!({"context": request.context});
         if let Some(composing) = &request.composing {
-            payload["composing"] = serde_json::json!({
+            let mut obj = serde_json::json!({
                 "input": composing.input,
                 "candidates": composing.candidates,
             });
+            if let Some(preedit) = composing.preedit.as_deref() {
+                obj["preedit"] = serde_json::json!(preedit);
+            }
+            if let Some(prefix) = composing.selected_prefix.as_deref() {
+                obj["selectedPrefix"] = serde_json::json!(prefix);
+            }
+            payload["composing"] = obj;
         }
         let payload = CString::new(payload.to_string()).map_err(|e| e.to_string())?;
         let raw = unsafe {

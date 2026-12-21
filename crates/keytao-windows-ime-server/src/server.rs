@@ -447,6 +447,11 @@ fn refresh(runtime: &Mutex<Runtime>) -> Result<bool, String> {
         Runtime::write_status(result.as_ref().err().map(String::as_str), schema);
         result?;
     } else if runtime.lock().engine.is_none() {
+        if let Some(provider) = keytao_app_core::prediction::HttpPredictionProvider::for_desktop() {
+            keytao_windows_ime::engine_backend::set_global_prediction_provider(Some(Arc::new(
+                provider,
+            )));
+        }
         let engine = Arc::new(InProcEngine::default());
         let result = engine.build_server();
         Runtime::write_status(

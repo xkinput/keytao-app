@@ -11,6 +11,25 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
 };
+
+static GLOBAL_PREDICTION_PROVIDER: OnceLock<Mutex<Option<Arc<dyn keytao_core::PredictionProvider>>>> =
+    OnceLock::new();
+
+/// Register a process-wide cloud prediction provider (used by the out-of-proc
+/// `keytao-windows-ime-server` so every session, including AppContainer clients,
+/// receives cloud predictions and underlined-preedit corrections).
+pub fn set_global_prediction_provider(
+    provider: Option<Arc<dyn keytao_core::PredictionProvider>>,
+) {
+    let slot = GLOBAL_PREDICTION_PROVIDER.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = provider;
+}
+
+fn global_prediction_provider() -> Option<Arc<dyn keytao_core::PredictionProvider>> {
+    GLOBAL_PREDICTION_PROVIDER
+        .get()
+        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -373,6 +392,9 @@ impl InProcEngine {
             keytao_core::engine_choice::is_enabled(&control_root)
         };
         let runtime = ImeRuntime::with_dirs(&control_root, shared).with_ime_host();
+        if let Some(provider) = global_prediction_provider() {
+            runtime.set_prediction_provider(Some(provider));
+        }
         let runtime = if server && read_engine_mode() == crate::engine_config::EngineMode::Pipe {
             runtime.with_libjd_server()
         } else {

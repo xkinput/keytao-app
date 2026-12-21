@@ -589,6 +589,9 @@ fn main() {
             gate
         });
         let engine = engine::CoreEngine::new().with_ime_host();
+        if let Some(provider) = keytao_app_core::prediction::HttpPredictionProvider::for_desktop() {
+            engine.set_prediction_provider(Some(std::sync::Arc::new(provider)));
+        }
         match engine.init_without_deploy() {
             Ok(()) => tracing::info!("input engine ready"),
             Err(e) if e == keytao_core::LIBJD_DICTIONARY_MISSING => {

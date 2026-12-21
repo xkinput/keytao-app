@@ -34,6 +34,8 @@ pub struct PredictionItem {
 pub struct ComposingSnapshot {
     pub input: String,
     pub candidates: Vec<String>,
+    pub preedit: Option<String>,
+    pub selected_prefix: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,20 +161,20 @@ mod runtime {
         }
 
         pub(crate) fn composing_snapshot(&self, input: String) -> Option<ComposingSnapshot> {
-            if input.is_empty() || input.chars().nth(32).is_some() {
+            if input.is_empty() || input.chars().nth(64).is_some() {
                 return None;
             }
             let mut candidates = Vec::new();
             let native = &self.candidates[..self.cloud_start.unwrap_or(self.candidates.len())];
             if native.is_empty() && is_inline_english_composing(&input) {
-                candidates.push(input[..input.len().min(16)].to_owned());
+                candidates.push(input[..input.len().min(32)].to_owned());
             }
             for candidate in native
                 .get(self.highlighted_candidate_index)
                 .into_iter()
                 .chain(native)
             {
-                if candidate.text.chars().nth(16).is_none() && !candidates.contains(&candidate.text)
+                if candidate.text.chars().nth(32).is_none() && !candidates.contains(&candidate.text)
                 {
                     candidates.push(candidate.text.clone());
                     if candidates.len() == 5 {
@@ -180,7 +182,44 @@ mod runtime {
                     }
                 }
             }
-            (!candidates.is_empty()).then_some(ComposingSnapshot { input, candidates })
+            if candidates.is_empty() {
+                return None;
+            }
+            let top = candidates[0].as_str();
+            let commit_preview = self.commit_preview.trim();
+            let selected_prefix = if !commit_preview.is_empty() {
+                commit_preview
+                    .strip_suffix(top)
+                    .map(str::trim)
+                    .filter(|prefix| !prefix.is_empty() && prefix.chars().nth(48).is_none())
+                    .map(str::to_owned)
+            } else if self.sel_start > 0 {
+                let raw_prefix: String = self.preedit.chars().take(self.sel_start).collect();
+                let trimmed = raw_prefix.trim();
+                (!trimmed.is_empty()
+                    && trimmed.chars().nth(48).is_none()
+                    && trimmed.chars().any(|ch| !ch.is_ascii()))
+                .then(|| trimmed.to_owned())
+            } else {
+                None
+            };
+            let preedit = if !commit_preview.is_empty()
+                && commit_preview.chars().nth(64).is_none()
+                && (commit_preview != top || selected_prefix.is_some())
+            {
+                Some(commit_preview.to_owned())
+            } else if let Some(prefix) = selected_prefix.as_deref() {
+                let combined = format!("{prefix}{top}");
+                (combined.chars().nth(64).is_none()).then_some(combined)
+            } else {
+                None
+            };
+            Some(ComposingSnapshot {
+                input,
+                candidates,
+                preedit,
+                selected_prefix,
+            })
         }
     }
 
@@ -564,17 +603,30 @@ mod runtime {
                         publish(state, None)
                     }
                     Target::Composing(mut state, snapshot) => {
-                        let candidates: Vec<_> = items
+                        let mut corrections = Vec::new();
+                        let mut completions = Vec::new();
+                        for item in items {
+                            let is_correction = item.kind == PredictionKind::Correction;
+                            let Some(candidate) =
+                                composing_item(item, &snapshot, &state.candidates)
+                            else {
+                                continue;
+                            };
+                            if is_correction {
+                                corrections.push(candidate);
+                            } else {
+                                completions.push(candidate);
+                            }
+                        }
+                        let cap = if corrections.is_empty() {
+                            MAX_COMPOSING_ITEMS
+                        } else {
+                            MAX_COMPOSING_ITEMS + 1
+                        };
+                        let candidates: Vec<_> = corrections
                             .into_iter()
-                            .filter(|item| item.kind != PredictionKind::Correction)
-                            .filter(|item| {
-                                !state
-                                    .candidates
-                                    .iter()
-                                    .any(|candidate| candidate.text == item.text)
-                            })
-                            .take(MAX_COMPOSING_ITEMS)
-                            .map(cloud_item)
+                            .chain(completions)
+                            .take(cap)
                             .collect();
                         if candidates.is_empty() {
                             continue;
@@ -616,6 +668,78 @@ mod runtime {
             delete_chars: Some(count),
             commit_text: Some(commit),
             replace_tail: Some(tail.into()),
+            ..Candidate::default()
+        })
+    }
+
+    fn composing_item(
+        item: PredictionItem,
+        snapshot: &ComposingSnapshot,
+        native: &[Candidate],
+    ) -> Option<Candidate> {
+        if item.kind == PredictionKind::Correction {
+            let replace = item.replace.filter(|text| !text.is_empty())?;
+            if item.text.is_empty() {
+                return None;
+            }
+            let fallback_target;
+            let target = if let Some(preedit) = snapshot.preedit.as_deref() {
+                preedit
+            } else {
+                let prefix = snapshot.selected_prefix.as_deref().unwrap_or("");
+                let top = snapshot.candidates.first().map(String::as_str).unwrap_or("");
+                fallback_target = format!("{prefix}{top}");
+                fallback_target.as_str()
+            };
+            let commit = match item.commit_text.filter(|text| !text.is_empty()) {
+                Some(commit) => commit,
+                None => {
+                    let idx = target.rfind(&replace)?;
+                    format!(
+                        "{}{}{}",
+                        &target[..idx],
+                        item.text,
+                        &target[idx + replace.len()..]
+                    )
+                }
+            };
+            if commit == target {
+                return None;
+            }
+            let replace_tail = target.rfind(&replace).map(|idx| target[idx..].to_owned());
+            return Some(Candidate {
+                text: item.text,
+                replace: Some(replace),
+                delete_chars: None,
+                commit_text: Some(commit),
+                replace_tail,
+                ..Candidate::default()
+            });
+        }
+        if item.text.is_empty() || native.iter().any(|candidate| candidate.text == item.text) {
+            return None;
+        }
+        let (text, commit_text) = match item.commit_text.filter(|text| !text.is_empty()) {
+            Some(commit) => (item.text, Some(commit)),
+            None => match snapshot.selected_prefix.as_deref().filter(|s| !s.is_empty()) {
+                Some(prefix) => match item.text.strip_prefix(prefix).map(str::trim) {
+                    Some(rest) if !rest.is_empty() => (rest.to_owned(), Some(item.text)),
+                    _ => {
+                        let full = format!("{prefix}{}", item.text);
+                        (item.text, Some(full))
+                    }
+                },
+                None => (item.text, None),
+            },
+        };
+        if native.iter().any(|candidate| candidate.text == text)
+            && commit_text.as_deref() == snapshot.preedit.as_deref()
+        {
+            return None;
+        }
+        Some(Candidate {
+            text,
+            commit_text,
             ..Candidate::default()
         })
     }
@@ -718,6 +842,8 @@ mod runtime {
                 Some(ComposingSnapshot {
                     input: word.into(),
                     candidates: vec![word.into()],
+                    preedit: None,
+                    selected_prefix: None,
                 })
             );
         }
@@ -730,8 +856,10 @@ mod runtime {
         assert_eq!(
             state.composing_snapshot(input.clone()),
             Some(ComposingSnapshot {
-                candidates: vec!["a".repeat(16)],
+                candidates: vec!["a".repeat(32)],
                 input,
+                preedit: None,
+                selected_prefix: None,
             })
         );
         assert!(state.composing_snapshot("a".repeat(33)).is_none());
@@ -740,8 +868,8 @@ mod runtime {
     #[cfg(test)]
     #[test]
     fn composing_snapshot_limits_input_and_the_first_five_candidates() {
-        let long = "字".repeat(17);
-        let fits = "字".repeat(16);
+        let long = "字".repeat(33);
+        let fits = "字".repeat(32);
         let mut state = ImeState::empty();
         state.candidates = [long.as_str(), &fits, "乙", &long, "丙", "丁"]
             .into_iter()
@@ -754,13 +882,68 @@ mod runtime {
         state.highlighted_candidate_index = 4;
         assert_eq!(
             state
-                .composing_snapshot("字".repeat(32))
+                .composing_snapshot("字".repeat(64))
                 .unwrap()
                 .candidates,
             ["丙".into(), fits, "乙".into(), "丁".into()],
         );
-        assert!(state.composing_snapshot("字".repeat(33)).is_none());
+        assert!(state.composing_snapshot("字".repeat(65)).is_none());
         state.candidates.truncate(1);
         assert!(state.composing_snapshot("a".into()).is_none());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn composing_snapshot_extracts_partial_commit_prefix_and_composing_correction() {
+        let mut state = ImeState::empty();
+        state.preedit = "我今天 qu chi fan".into();
+        state.commit_preview = "我今天去吃反".into();
+        state.sel_start = 3;
+        state.candidates = ["去吃反", "去"]
+            .into_iter()
+            .map(|text| Candidate {
+                text: text.into(),
+                ..Candidate::default()
+            })
+            .collect();
+        let snapshot = state
+            .composing_snapshot("wojintianquchifan".into())
+            .unwrap();
+        assert_eq!(snapshot.preedit.as_deref(), Some("我今天去吃反"));
+        assert_eq!(snapshot.selected_prefix.as_deref(), Some("我今天"));
+        assert_eq!(snapshot.candidates, vec!["去吃反", "去"]);
+
+        let corrected = composing_item(
+            PredictionItem {
+                text: "吃饭".into(),
+                kind: PredictionKind::Correction,
+                replace: Some("吃反".into()),
+                delete_chars: None,
+                commit_text: Some("我今天去吃饭".into()),
+            },
+            &snapshot,
+            &state.candidates,
+        )
+        .unwrap();
+        assert_eq!(corrected.text, "吃饭");
+        assert_eq!(corrected.replace.as_deref(), Some("吃反"));
+        assert_eq!(corrected.commit_text.as_deref(), Some("我今天去吃饭"));
+        assert_eq!(corrected.replace_tail.as_deref(), Some("吃反"));
+        assert_eq!(corrected.delete_chars, None);
+
+        let continued = composing_item(
+            PredictionItem {
+                text: "去吃饭吧".into(),
+                kind: PredictionKind::Phrase,
+                replace: None,
+                delete_chars: None,
+                commit_text: None,
+            },
+            &snapshot,
+            &state.candidates,
+        )
+        .unwrap();
+        assert_eq!(continued.text, "去吃饭吧");
+        assert_eq!(continued.commit_text.as_deref(), Some("我今天去吃饭吧"));
     }
 }

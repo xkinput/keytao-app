@@ -195,6 +195,14 @@ impl InputContext {
                 tracing::debug!("IBus CommitText: {} chars", text.chars().count());
                 tracing::trace!("IBus CommitText: {text:?}");
                 clear_preedit(ctxt, kimpanel_ctxt).await;
+                if ime_state.delete_before > 0 {
+                    let _ = Self::delete_surrounding_text(
+                        ctxt,
+                        -(ime_state.delete_before as i32),
+                        ime_state.delete_before as u32,
+                    )
+                    .await;
+                }
                 let _ = Self::commit_text(ctxt, ibus_text_variant(text)).await;
             }
         }
@@ -494,6 +502,13 @@ impl InputContext {
     async fn commit_text(ctxt: &SignalContext<'_>, text: zvariant::Value<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn delete_surrounding_text(
+        ctxt: &SignalContext<'_>,
+        offset: i32,
+        nchars: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn update_preedit_text(
         ctxt: &SignalContext<'_>,
         text: zvariant::Value<'_>,
@@ -696,6 +711,23 @@ impl IBusBus {
             if let Ok(context) = server.interface::<_, InputContext>(ctxt.path()).await {
                 // Serialize reset with key replies that may still be publishing.
                 context.get_mut().await.reset(ctxt.clone()).await;
+            }
+        });
+        deployment.watch_prediction(|ctxt| async move {
+            let server = ctxt.connection().object_server();
+            if let Ok(context) = server.interface::<_, InputContext>(ctxt.path()).await {
+                let guard = context.get().await;
+                if guard.closed || !crate::reload_bus::engine_enabled() {
+                    return;
+                }
+                let active = guard.active.lock().await;
+                if !guard.is_active(&active) {
+                    return;
+                }
+                let state = guard.session.peek_state();
+                if state.prediction || state.cloud_start.is_some() {
+                    guard.apply_ime_state(state, &ctxt, &active).await;
+                }
             }
         });
 
