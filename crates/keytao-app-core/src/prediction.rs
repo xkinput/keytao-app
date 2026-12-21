@@ -1,16 +1,20 @@
 use crate::{account::API_BASE, state::STATE_FILE};
 use keytao_core::{
-    PredictionItem, PredictionProvider, PredictionRequest, rt_log, runtime_log::Level,
+    PredictionCancel, PredictionItem, PredictionProvider, PredictionRequest, rt_log,
+    runtime_log::Level,
 };
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Notify,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -155,15 +159,49 @@ fn http_client(endpoint: &str, timeout: Duration) -> Option<Client> {
 
 impl PredictionProvider for HttpPredictionProvider {
     fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+        self.predict_cancellable(request, &PredictionCancel::new())
+    }
+
+    fn predict_cancellable(
+        &self,
+        request: &PredictionRequest,
+        cancel: &PredictionCancel,
+    ) -> Result<Vec<PredictionItem>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let Some(body) = RequestBody::new(request) else {
             return Ok(Vec::new());
         };
         let Some(token) = self.auth_token() else {
             return Ok(Vec::new());
         };
+        let notify = Arc::new(Notify::new());
+        cancel.on_cancel({
+            let notify = Arc::clone(&notify);
+            move || notify.notify_one()
+        });
         let items = PREDICTION_RUNTIME.with(|runtime| {
             runtime.as_ref().map_or_else(Vec::new, |runtime| {
-                runtime.block_on(self.request(body, &token))
+                runtime.block_on(async {
+                    if cancel.is_cancelled() {
+                        return Vec::new();
+                    }
+                    let started = Instant::now();
+                    tokio::select! {
+                        biased;
+                        _ = notify.notified() => {
+                            rt_log!(
+                                Level::Info,
+                                "prediction",
+                                "http_cancelled",
+                                dur_ms = started.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            Vec::new()
+                        }
+                        items = self.request(body, &token) => items,
+                    }
+                })
             })
         });
         Ok(items)

@@ -56,6 +56,9 @@ static CUSTOM_PREDICTION_PROVIDER: Mutex<Option<Arc<CustomPredictionProvider>>> 
 
 type PredictFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> *mut c_char;
 type FreePredictionFn = unsafe extern "C" fn(*mut c_char);
+type CancelPredictionFn = unsafe extern "C" fn(*mut c_void);
+
+static CUSTOM_PREDICTION_CANCEL: Mutex<Option<(CancelPredictionFn, usize)>> = Mutex::new(None);
 
 struct CustomPredictionProvider {
     predict: PredictFn,
@@ -68,6 +71,25 @@ impl keytao_core::PredictionProvider for CustomPredictionProvider {
         &self,
         request: &keytao_core::PredictionRequest,
     ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+        self.predict_cancellable(request, &keytao_core::PredictionCancel::new())
+    }
+
+    fn predict_cancellable(
+        &self,
+        request: &keytao_core::PredictionRequest,
+        cancel: &keytao_core::PredictionCancel,
+    ) -> Result<Vec<keytao_core::PredictionItem>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        if let Some((cancel_fn, cancel_ctx)) = *lock_ignore_poison(&CUSTOM_PREDICTION_CANCEL) {
+            cancel.on_cancel(move || unsafe {
+                cancel_fn(std::ptr::with_exposed_provenance_mut(cancel_ctx));
+            });
+        }
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let mut payload = serde_json::json!({"context": request.context});
         if let Some(composing) = &request.composing {
             let mut obj = serde_json::json!({
@@ -94,6 +116,9 @@ impl keytao_core::PredictionProvider for CustomPredictionProvider {
         }
         let items = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes());
         unsafe { (self.free)(raw) };
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         items.map_err(|_| "Invalid custom prediction response".into())
     }
 }
@@ -1068,6 +1093,22 @@ pub unsafe extern "C" fn keytao_set_custom_prediction_provider(
                     .map(|provider| provider as Arc<dyn keytao_core::PredictionProvider>),
             );
         }
+    });
+}
+
+/// Register an optional cancellation callback for the active custom prediction
+/// provider so in-flight mobile HTTP requests abort immediately when superseded.
+///
+/// # Safety
+/// The callback and context must remain valid until replaced or cleared.
+#[no_mangle]
+pub unsafe extern "C" fn keytao_set_custom_prediction_cancel(
+    cancel: Option<unsafe extern "C" fn(*mut c_void)>,
+    ctx: *mut c_void,
+) {
+    guard("keytao_set_custom_prediction_cancel", (), || {
+        *lock_ignore_poison(&CUSTOM_PREDICTION_CANCEL) =
+            cancel.map(|cancel| (cancel, ctx.expose_provenance()));
     });
 }
 

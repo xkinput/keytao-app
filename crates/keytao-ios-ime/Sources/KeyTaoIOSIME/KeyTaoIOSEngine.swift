@@ -906,15 +906,20 @@ final class KeyTaoIOSEngine {
     static func configureCloudPrediction(authFile: URL?) {
         guard let generation = KeyTaoIOSCloudPredictionClient.shared.configure(authFile: authFile) else { return }
         if authFile == nil {
+            keytao_set_custom_prediction_cancel(nil, nil)
             keytao_set_custom_prediction_provider(nil, nil, nil)
         } else {
             // The context is an opaque generation number. No Swift object crosses the ABI.
+            let ctx = UnsafeMutableRawPointer(bitPattern: generation)
+            keytao_set_custom_prediction_cancel({ context in
+                KeyTaoIOSCloudPredictionClient.shared.cancelInFlight(generation: UInt(bitPattern: context))
+            }, ctx)
             keytao_set_custom_prediction_provider({ request, context in
                 guard let request else { return nil }
                 return KeyTaoIOSCloudPredictionClient.shared.predict(
                     Data(bytes: request, count: strlen(request)), generation: UInt(bitPattern: context)
                 )
-            }, { response in free(response) }, UnsafeMutableRawPointer(bitPattern: generation))
+            }, { response in free(response) }, ctx)
         }
     }
 

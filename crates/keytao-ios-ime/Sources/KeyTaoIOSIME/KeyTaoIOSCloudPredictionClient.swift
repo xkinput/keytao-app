@@ -168,6 +168,18 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         return generation
     }
 
+    func cancelInFlight(generation: UInt) {
+        lock.lock()
+        guard self.generation == generation, let pending = flight else {
+            lock.unlock()
+            return
+        }
+        flight = nil
+        lock.unlock()
+        pending.task.cancel()
+        pending.finished.signal()
+    }
+
     // The Rust prediction worker is the only caller that waits for networking.
     func predict(_ body: Data, generation: UInt) -> UnsafeMutablePointer<CChar>? {
         guard let (pending, auth) = start(body, generation: generation) else { return nil }

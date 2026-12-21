@@ -226,6 +226,15 @@ void keytao_set_custom_prediction_provider(char *(*predict)(const char*, void*),
                                            void *ctx);
 
 /**
+ * Register an optional cancellation callback for the active custom prediction
+ * provider so in-flight mobile HTTP requests abort immediately when superseded.
+ *
+ * # Safety
+ * The callback and context must remain valid until replaced or cleared.
+ */
+void keytao_set_custom_prediction_cancel(void (*cancel)(void*), void *ctx);
+
+/**
  * Run an AI transform on a background thread. Free the response with keytao_string_free.
  *
  * # Safety

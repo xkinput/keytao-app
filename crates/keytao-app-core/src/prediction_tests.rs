@@ -306,6 +306,38 @@ fn ignores_timeout() {
 }
 
 #[test]
+fn aborts_in_flight_request_when_cancelled() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let server = receive_request(&listener, move |_stream| {
+        let _ = accepted_tx.send(());
+        let _ = done_rx.recv_timeout(Duration::from_secs(6));
+    });
+    let cancel = keytao_core::PredictionCancel::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel_trigger.cancel();
+    });
+    let started = Instant::now();
+    assert!(
+        provider
+            .predict_cancellable(&request("正在输入测试"), &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancelled HTTP request should abort immediately instead of waiting for REQUEST_TIMEOUT"
+    );
+    canceller.join().unwrap();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+}
+
+#[test]
 fn missing_or_null_token_sends_no_request() {
     let (_state, listener, provider) = fixture();
     assert!(provider.predict(&request("测试")).unwrap().is_empty());

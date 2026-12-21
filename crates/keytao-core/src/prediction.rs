@@ -1,4 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, PoisonError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,10 +48,78 @@ pub struct PredictionRequest {
     pub composing: Option<ComposingSnapshot>,
 }
 
+#[derive(Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Cooperative cancellation handle for an in-flight prediction request.
+///
+/// Triggered immediately when newer input, context clear, or provider
+/// replacement supersedes the request so HTTP clients can abort the connection
+/// before the server charges quota or finishes upstream LLM work.
+#[derive(Clone, Default)]
+pub struct PredictionCancel {
+    inner: Arc<CancelInner>,
+}
+
+impl PredictionCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        let callback = self
+            .inner
+            .callback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut slot = self
+            .inner
+            .callback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            drop(slot);
+            callback();
+        } else {
+            *slot = Some(Box::new(callback));
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 /// Blocking; core calls it on its own background thread with no engine/Rime lock held.
 /// The provider enforces its own network timeout.
 pub trait PredictionProvider: Send + Sync {
     fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String>;
+
+    fn predict_cancellable(
+        &self,
+        request: &PredictionRequest,
+        cancel: &PredictionCancel,
+    ) -> Result<Vec<PredictionItem>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        self.predict(request)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,8 +173,8 @@ pub(crate) use runtime::{
 ))]
 mod runtime {
     use super::{
-        ComposingSnapshot, PredictionItem, PredictionKind, PredictionProvider, PredictionRequest,
-        PredictionSettings,
+        ComposingSnapshot, PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
+        PredictionRequest, PredictionSettings,
     };
     use crate::{english_mode, lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput};
     use std::{
@@ -370,12 +442,16 @@ mod runtime {
 
     impl PredictionRuntime {
         pub(crate) fn set_provider(&self, provider: Option<Arc<dyn PredictionProvider>>) {
-            let previous = {
+            let (previous, cancelled) = {
                 let mut input = lock_ignore_poison(&self.worker.input);
                 input.provider_generation = input.provider_generation.wrapping_add(1);
                 input.request = None;
-                std::mem::replace(&mut input.provider, provider)
+                let cancelled = input.in_flight.take().map(|(_, _, cancel)| cancel);
+                (std::mem::replace(&mut input.provider, provider), cancelled)
             };
+            if let Some(cancel) = cancelled {
+                cancel.cancel();
+            }
             self.worker.ready.notify_one();
             drop(previous);
         }
@@ -385,12 +461,41 @@ mod runtime {
         }
 
         pub(crate) fn cancel_queued(&self, pending: &Arc<Mutex<PendingRuntimeInput>>) {
-            let mut input = lock_ignore_poison(&self.worker.input);
-            if input.request.as_ref().is_some_and(|request| {
-                request.pending.ptr_eq(&Arc::downgrade(pending))
-            }) {
+            let target = Arc::downgrade(pending);
+            let cancelled = {
+                let mut input = lock_ignore_poison(&self.worker.input);
+                if input
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.pending.ptr_eq(&target))
+                {
+                    input.request = None;
+                    self.worker.ready.notify_one();
+                }
+                if input
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(active, _, _)| active.ptr_eq(&target))
+                {
+                    input.in_flight.take().map(|(_, _, cancel)| cancel)
+                } else {
+                    None
+                }
+            };
+            if let Some(cancel) = cancelled {
+                cancel.cancel();
+            }
+        }
+
+        pub(crate) fn cancel_all(&self) {
+            let cancelled = {
+                let mut input = lock_ignore_poison(&self.worker.input);
                 input.request = None;
                 self.worker.ready.notify_one();
+                input.in_flight.take().map(|(_, _, cancel)| cancel)
+            };
+            if let Some(cancel) = cancelled {
+                cancel.cancel();
             }
         }
 
@@ -448,38 +553,59 @@ mod runtime {
             delay_ms: u32,
             target: Target,
         ) {
-            let mut input = lock_ignore_poison(&self.worker.input);
-            if input.provider.is_none() {
-                return;
-            }
-            if !input.started {
-                let worker = Arc::clone(&self.worker);
-                if thread::Builder::new()
-                    .name("keytao-prediction".into())
-                    .spawn(move || worker.run())
-                    .is_err()
-                {
+            let cancelled = {
+                let mut input = lock_ignore_poison(&self.worker.input);
+                if input.provider.is_none() {
                     return;
                 }
-                input.started = true;
+                if !input.started {
+                    let worker = Arc::clone(&self.worker);
+                    if thread::Builder::new()
+                        .name("keytao-prediction".into())
+                        .spawn(move || worker.run())
+                        .is_err()
+                    {
+                        return;
+                    }
+                    input.started = true;
+                }
+                let target_pending = Arc::downgrade(pending);
+                let cancelled = if input.in_flight.as_ref().is_some_and(|(active, gen, _)| {
+                    !active.ptr_eq(&target_pending) || *gen != context.generation
+                }) {
+                    input.in_flight.take().map(|(_, _, cancel)| cancel)
+                } else {
+                    None
+                };
+                input.request = Some(Request {
+                    pending: target_pending,
+                    generation: context.generation,
+                    provider_generation: input.provider_generation,
+                    ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
+                    target,
+                });
+                self.worker.ready.notify_one();
+                cancelled
+            };
+            if let Some(cancel) = cancelled {
+                cancel.cancel();
             }
-            input.request = Some(Request {
-                pending: Arc::downgrade(pending),
-                generation: context.generation,
-                provider_generation: input.provider_generation,
-                ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
-                target,
-            });
-            self.worker.ready.notify_one();
         }
     }
 
     impl Drop for PredictionRuntime {
         fn drop(&mut self) {
-            let mut input = lock_ignore_poison(&self.worker.input);
-            input.shutdown = true;
-            input.request = None;
-            self.worker.ready.notify_one();
+            let cancelled = {
+                let mut input = lock_ignore_poison(&self.worker.input);
+                input.shutdown = true;
+                input.request = None;
+                let cancelled = input.in_flight.take().map(|(_, _, cancel)| cancel);
+                self.worker.ready.notify_one();
+                cancelled
+            };
+            if let Some(cancel) = cancelled {
+                cancel.cancel();
+            }
         }
     }
 
@@ -512,6 +638,7 @@ mod runtime {
         provider: Option<Arc<dyn PredictionProvider>>,
         provider_generation: u64,
         request: Option<Request>,
+        in_flight: Option<(Weak<Mutex<PendingRuntimeInput>>, u64, PredictionCancel)>,
         started: bool,
         shutdown: bool,
     }
@@ -523,14 +650,18 @@ mod runtime {
     }
 
     impl Worker {
-        fn next_request(&self) -> Option<(Request, Arc<dyn PredictionProvider>)> {
+        fn next_request(&self) -> Option<(Request, Arc<dyn PredictionProvider>, PredictionCancel)> {
             let mut input = lock_ignore_poison(&self.input);
             while !input.shutdown {
                 if let Some(request) = &input.request {
                     let remaining = request.ready_at.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         let provider = Arc::clone(input.provider.as_ref()?);
-                        return Some((input.request.take()?, provider));
+                        let request = input.request.take()?;
+                        let cancel = PredictionCancel::new();
+                        input.in_flight =
+                            Some((request.pending.clone(), request.generation, cancel.clone()));
+                        return Some((request, provider, cancel));
                     }
                     (input, _) = self
                         .ready
@@ -546,16 +677,32 @@ mod runtime {
             None
         }
 
+        fn clear_in_flight(&self, cancel: &PredictionCancel) {
+            let mut input = lock_ignore_poison(&self.input);
+            if input
+                .in_flight
+                .as_ref()
+                .is_some_and(|(_, _, active)| active.ptr_eq(cancel))
+            {
+                input.in_flight = None;
+            }
+        }
+
         fn current_provider(&self, generation: u64) -> bool {
             let input = lock_ignore_poison(&self.input);
             !input.shutdown && input.provider_generation == generation
         }
 
         fn run(&self) {
-            while let Some((request, provider)) = self.next_request() {
+            while let Some((request, provider, cancel)) = self.next_request() {
                 let Some(context) = request.context_text(self) else {
+                    self.clear_in_flight(&cancel);
                     continue;
                 };
+                if cancel.is_cancelled() {
+                    self.clear_in_flight(&cancel);
+                    continue;
+                }
                 let input = PredictionRequest {
                     context,
                     composing: match &request.target {
@@ -563,8 +710,14 @@ mod runtime {
                         Target::Composing(_, snapshot) => Some(snapshot.clone()),
                     },
                 };
-                let Ok(Ok(items)) = catch_unwind(AssertUnwindSafe(|| provider.predict(&input)))
-                else {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    provider.predict_cancellable(&input, &cancel)
+                }));
+                self.clear_in_flight(&cancel);
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let Ok(Ok(items)) = result else {
                     continue;
                 };
                 if items.is_empty() {

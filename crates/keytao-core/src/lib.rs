@@ -41,8 +41,8 @@ pub mod learning_rime;
 pub mod package_store;
 mod prediction;
 pub use prediction::{
-    ComposingSnapshot, PredictionItem, PredictionKind, PredictionProvider, PredictionRequest,
-    PredictionSettings, PredictionTrigger,
+    ComposingSnapshot, PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
+    PredictionRequest, PredictionSettings, PredictionTrigger,
 };
 mod preview;
 pub use preview::{CandidatePreview, PreviewCandidate, PreviewRequest};
@@ -7247,6 +7247,9 @@ impl ProcessRimeState {
         let mut sessions = lock_ignore_poison(&self.sessions);
         sessions.retain(|session| {
             if let Some(pending) = session.pending.upgrade() {
+                if let Some(prediction) = session.prediction.upgrade() {
+                    prediction.cancel_queued(&pending);
+                }
                 let mut pending = lock_ignore_poison(&pending);
                 pending.package_menu = None;
                 pending.armed_modifier_tap = None;
@@ -7282,9 +7285,12 @@ impl ProcessRimeState {
         let settings = PredictionSettings::read(root);
         for session in lock_ignore_poison(&self.sessions).iter() {
             if session.dirs.user == root {
-                if let Some(pending) = session.pending.upgrade() {
-                    let mut pending = lock_ignore_poison(&pending);
+                if let Some(pending_arc) = session.pending.upgrade() {
+                    let mut pending = lock_ignore_poison(&pending_arc);
                     if pending.prediction.settings != settings {
+                        if let Some(prediction) = session.prediction.upgrade() {
+                            prediction.cancel_queued(&pending_arc);
+                        }
                         pending.prediction.clear();
                         pending.prediction.settings = settings.clone();
                     }
@@ -7585,6 +7591,7 @@ impl ImeRuntime {
     }
 
     pub fn clear_prediction_context(&self) {
+        self.0.prediction.cancel_all();
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
             if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
                 if let Some(pending) = session.pending.upgrade() {
@@ -9734,11 +9741,13 @@ impl ImeRuntimeSession {
         {
             let mut pending = lock_ignore_poison(&self.pending);
             if self.input_policy() != policy {
+                self.prediction.cancel_queued(&self.pending);
                 pending.prediction.clear();
             } else if pending.prediction.settings.enabled
                 && pending.prediction.settings.composing
                 && self.prediction.has_provider()
             {
+                self.prediction.cancel_queued(&self.pending);
                 pending.prediction.advance();
             }
             self.policy.set(policy);
