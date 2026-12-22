@@ -95,6 +95,7 @@ public struct KeyTaoImeState: Codable, Equatable {
     public var accepted: Bool
     public var candidatePanel: KeyTaoPanelModel
     public var prediction = false
+    public var predictionLoading = false
     public var cloudStart: Int?
     public var cloudFocused = false
 
@@ -168,6 +169,7 @@ public struct KeyTaoImeState: Codable, Equatable {
         case accepted
         case candidatePanel
         case prediction
+        case predictionLoading = "prediction_loading"
         case cloudStart = "cloud_start"
         case cloudFocused = "cloud_focused"
     }
@@ -199,6 +201,7 @@ public struct KeyTaoImeState: Codable, Equatable {
         accepted = Self.field(container, .accepted, empty.accepted)
         candidatePanel = Self.field(container, .candidatePanel, empty.candidatePanel)
         prediction = Self.field(container, .prediction, false)
+        predictionLoading = Self.field(container, .predictionLoading, false)
         cloudStart = (try? container.decodeIfPresent(Int.self, forKey: .cloudStart))
             .flatMap { $0 >= 0 && $0 < candidates.count ? $0 : nil }
         cloudFocused = Self.field(container, .cloudFocused, false)

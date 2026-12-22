@@ -9,6 +9,9 @@ final class KeyTaoIOSCloudBar: UIView {
     private let cloud = UIImageView(image: UIImage(systemName: "cloud.fill"))
     private let fallback = UILabel()
     private let divider = UIView()
+    private let loadingSpinner = UIActivityIndicatorView(style: .medium)
+    private let loadingLabel = UILabel()
+    private let loadingView = UIStackView()
     private let scroll = UIScrollView()
     private let chips = UIStackView()
     private let dismiss = UIButton(type: .system)
@@ -31,11 +34,21 @@ final class KeyTaoIOSCloudBar: UIView {
         scroll.showsHorizontalScrollIndicator = false
         scroll.isDirectionalLockEnabled = true
         chips.spacing = 5
+        loadingSpinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+        loadingSpinner.hidesWhenStopped = true
+        loadingLabel.text = "联想中…"
+        loadingLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        loadingView.axis = .horizontal
+        loadingView.alignment = .center
+        loadingView.spacing = 4
+        loadingView.isHidden = true
+        loadingView.addArrangedSubview(loadingSpinner)
+        loadingView.addArrangedSubview(loadingLabel)
         dismiss.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
         dismiss.accessibilityLabel = "关闭云联想"
         dismiss.addTarget(self, action: #selector(dismissPredictions), for: .touchUpInside)
 
-        let row = UIStackView(arrangedSubviews: [cloud, divider, scroll, dismiss])
+        let row = UIStackView(arrangedSubviews: [cloud, divider, loadingView, scroll, dismiss])
         row.spacing = 6
         row.alignment = .center
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -72,8 +85,9 @@ final class KeyTaoIOSCloudBar: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(candidates: [KeyTaoCandidate], postCommit: Bool, theme: KeyTaoImeTheme) {
-        dismiss.isHidden = !postCommit
+    func update(candidates: [KeyTaoCandidate], loading: Bool = false, postCommit: Bool, theme: KeyTaoImeTheme) {
+        let showLoading = loading && candidates.isEmpty
+        dismiss.isHidden = !postCommit || showLoading
         let style = theme.mobile.candidateBar
         backgroundColor = KeyTaoColorMath.compositeOver(
             style.background.rgba, background: theme.mobile.keyboard.background.rgba
@@ -82,6 +96,15 @@ final class KeyTaoIOSCloudBar: UIView {
         fallback.textColor = cloud.tintColor
         divider.backgroundColor = cloud.tintColor.withAlphaComponent(0.24)
         dismiss.tintColor = cloud.tintColor
+        loadingSpinner.color = cloud.tintColor.withAlphaComponent(0.75)
+        loadingLabel.textColor = cloud.tintColor.withAlphaComponent(0.75)
+        loadingView.isHidden = !showLoading
+        scroll.isHidden = showLoading
+        if showLoading {
+            loadingSpinner.startAnimating()
+        } else {
+            loadingSpinner.stopAnimating()
+        }
         if candidates != self.candidates {
             self.candidates = candidates
             for chip in chips.arrangedSubviews { chip.removeFromSuperview() }

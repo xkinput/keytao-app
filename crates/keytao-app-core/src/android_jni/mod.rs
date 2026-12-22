@@ -268,6 +268,8 @@ struct AndroidImeStateJson {
     schema_name: String,
     accepted: bool,
     prediction: bool,
+    #[serde(rename = "prediction_loading")]
+    prediction_loading: bool,
     #[serde(rename = "cloud_start")]
     cloud_start: Option<usize>,
     #[serde(rename = "cloud_focused")]
@@ -323,6 +325,7 @@ fn android_state_json(state: keytao_core::ImeState, accepted: bool) -> String {
         schema_name: state.schema_name,
         accepted,
         prediction: state.prediction,
+        prediction_loading: state.prediction_loading,
         cloud_start: state.cloud_start,
         cloud_focused: state.cloud_focused,
         candidate_panel,

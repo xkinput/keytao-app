@@ -1416,39 +1416,50 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
     } else {
         state.cloud_start
     };
+    let mut candidates: Vec<ThemeCandidate> = state
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let is_cloud = cloud_start.is_some_and(|start| index >= start);
+            let comment = candidate.comment.clone().or_else(|| {
+                if !is_cloud {
+                    None
+                } else if candidate.replace.is_some() && Some(index) == cloud_start {
+                    Some("☁ Tab".into())
+                } else {
+                    Some("☁".into())
+                }
+            });
+            ThemeCandidate {
+                text: candidate.text.clone(),
+                comment,
+                replace: candidate.replace.clone(),
+                delete_chars: candidate.delete_chars,
+                replace_tail: candidate.replace_tail.clone(),
+            }
+        })
+        .collect();
+    let loading_only = state.prediction_loading && cloud_start.is_none() && state.candidates.is_empty();
+    if state.prediction_loading && cloud_start.is_none() {
+        candidates.push(ThemeCandidate {
+            text: "联想中…".into(),
+            comment: Some("☁".into()),
+            replace: None,
+            delete_chars: None,
+            replace_tail: None,
+        });
+    }
     CandidatePanelInput {
         preedit: if embedded {
             String::new()
         } else {
             preedit_with_caret(state)
         },
-        candidates: state
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| {
-                let is_cloud = cloud_start.is_some_and(|start| index >= start);
-                let comment = candidate.comment.clone().or_else(|| {
-                    if !is_cloud {
-                        None
-                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                        Some("☁ Tab".into())
-                    } else {
-                        Some("☁".into())
-                    }
-                });
-                ThemeCandidate {
-                    text: candidate.text.clone(),
-                    comment,
-                    replace: candidate.replace.clone(),
-                    delete_chars: candidate.delete_chars,
-                    replace_tail: candidate.replace_tail.clone(),
-                }
-            })
-            .collect(),
+        candidates,
         highlighted_candidate_index: state.highlighted_candidate_index,
-        page: state.page,
-        is_last_page: state.is_last_page,
+        page: if loading_only { 0 } else { state.page },
+        is_last_page: loading_only || state.is_last_page,
         select_keys: state.select_keys.clone(),
     }
 }

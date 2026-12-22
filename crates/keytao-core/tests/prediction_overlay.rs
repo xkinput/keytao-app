@@ -151,12 +151,19 @@ impl Fixture {
                 composing,
             }
         );
+        // The worker notifies the UI right before calling the provider so frontends show loading.
+        self.arrivals
+            .recv_timeout(TIMEOUT)
+            .expect("prediction loading state callback");
+        assert!(self.session.peek_state().prediction_loading);
+        assert!(!self.session.peek_state().prediction);
         request
     }
 
     fn publish(&self, request: Request, texts: &[&str]) -> ImeState {
         let state = self.publish_state(request, texts);
         assert!(state.prediction);
+        assert!(!state.prediction_loading);
         state
     }
 
@@ -167,6 +174,7 @@ impl Fixture {
             .expect("prediction state callback");
         let state = self.session.peek_state();
         assert!(state.committed.is_none());
+        assert!(!state.prediction_loading);
         state
     }
 
@@ -502,6 +510,9 @@ fn private_commits_and_passed_through_edits_leave_no_prediction_history() {
     fixture.commit_word(1);
     let before_edit = fixture.request("乙");
     assert!(fixture.session.should_bypass_key(XK_BACK_SPACE, 0));
+    // Clearing loading on a bypassed edit notifies the UI to dismiss the spinner.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(!fixture.session.peek_state().prediction_loading);
     before_edit.reply.send(items(&["stale"])).unwrap();
     fixture.commit_word(2);
     let current = fixture.request("丙");
@@ -1071,4 +1082,46 @@ fn composing_prediction_requires_an_enabled_provider_and_learning_context() {
         fixture.requests.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
+}
+
+#[test]
+fn prediction_loading_clears_on_empty_response_context_clear_and_unauthenticated_provider() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    fixture.commit_word(0);
+    let empty_req = fixture.request("甲");
+    assert!(fixture.session.peek_state().prediction_loading);
+    assert!(!fixture.session.peek_state().prediction);
+    empty_req.reply.send(Vec::new()).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let after_empty = fixture.session.peek_state();
+    assert!(!after_empty.prediction_loading);
+    assert!(!after_empty.prediction);
+
+    fixture.commit_word(1);
+    let clear_req = fixture.request("甲乙");
+    assert!(fixture.session.peek_state().prediction_loading);
+    fixture.runtime.clear_prediction_context();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(!fixture.session.peek_state().prediction_loading);
+    let _ = clear_req.reply.send(items(&["late"]));
+    assert!(fixture.arrivals.try_recv().is_err());
+
+    struct DisabledProvider;
+    impl PredictionProvider for DisabledProvider {
+        fn can_predict(&self) -> bool {
+            false
+        }
+        fn predict(&self, _request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+            panic!("predict should never run when can_predict() is false");
+        }
+    }
+    fixture
+        .runtime
+        .set_prediction_provider(Some(Arc::new(DisabledProvider)));
+    fixture.commit_word(2);
+    assert!(matches!(
+        fixture.arrivals.recv_timeout(QUIET),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    assert!(!fixture.session.peek_state().prediction_loading);
 }

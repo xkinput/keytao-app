@@ -2650,6 +2650,7 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         let sig = st.ime_state.as_ref().map(|ime| {
             (
                 ime.prediction,
+                ime.prediction_loading,
                 ime.cloud_start,
                 ime.candidates.len(),
                 ime.candidates.first().map(|c| c.text.clone()),
@@ -2659,20 +2660,28 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         (runtime, context, st.client_id, sig)
     };
     let latest = runtime.state();
-    if latest.prediction || latest.cloud_start.is_some() {
+    let has_cloud_update = latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
+    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.1);
+    if has_cloud_update || was_loading {
         let next_sig = Some((
             latest.prediction,
+            latest.prediction_loading,
             latest.cloud_start,
             latest.candidates.len(),
             latest.candidates.first().map(|c| c.text.clone()),
             latest.candidates.last().map(|c| c.text.clone()),
         ));
         if next_sig != prev_sig {
-            if let Ok(mut st) = shared_state.try_borrow_mut() {
-                st.prediction_poll_ticks = 0;
+            let keep_polling = latest.prediction_loading;
+            if !keep_polling {
+                if let Ok(mut st) = shared_state.try_borrow_mut() {
+                    st.prediction_poll_ticks = 0;
+                }
             }
             let _ = apply_ime_state(&context, client_id, shared_state, latest, false, true, None);
-            return false;
+            if !keep_polling {
+                return false;
+            }
         }
     }
     shared_state

@@ -21,6 +21,8 @@ class CandidatePanel: NSPanel {
     private let cloudTabKeycap = NSView()
     private let cloudTabHint = NSTextField(labelWithString: "Tab")
     private let cloudDivider = NSView()
+    private let cloudSpinner = NSProgressIndicator()
+    private let cloudLoadingLabel = NSTextField(labelWithString: "联想中…")
     private var cloudOptions: [CandidateOptionView] = []
     private let shadowBackdrop = PanelShadowBackdropView()
     private let preeditField = NSTextField(labelWithString: "")
@@ -79,6 +81,15 @@ class CandidatePanel: NSPanel {
         cloudContent.addSubview(cloudTabKeycap)
         cloudDivider.wantsLayer = true
         cloudContent.addSubview(cloudDivider)
+        cloudSpinner.style = .spinning
+        cloudSpinner.controlSize = .mini
+        cloudSpinner.isIndeterminate = true
+        cloudSpinner.isDisplayedWhenStopped = false
+        cloudSpinner.isHidden = true
+        cloudContent.addSubview(cloudSpinner)
+        cloudLoadingLabel.lineBreakMode = .byClipping
+        cloudLoadingLabel.isHidden = true
+        cloudContent.addSubview(cloudLoadingLabel)
         rootView.addSubview(cloudCard)
         panelContent.addSubview(preeditField)
         panelContent.addSubview(candidateContent)
@@ -107,6 +118,7 @@ class CandidatePanel: NSPanel {
             model.candidates.removeAll { $0.index >= cloudStart }
         }
         let showNative = !model.isPrediction
+            && (!model.candidates.isEmpty || !(model.preedit?.isEmpty ?? true))
         containerView.isHidden = !showNative
         if level != windowLevel { level = windowLevel }
         apply(theme)
@@ -121,10 +133,11 @@ class CandidatePanel: NSPanel {
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let screenMaxWidth = max(1, visibleFrame.width - theme.panel.screenMargin * 2 - chromeInset * 2)
         let maxWidth = min(screenMaxWidth, max(1, theme.ui.candidatePanelMaxWidth ?? 640))
-        let showsCloud = !cloudCandidates.isEmpty
+        let showsCloudLoading = model.isPredictionLoading && cloudCandidates.isEmpty
+        let showsCloud = !cloudCandidates.isEmpty || showsCloudLoading
         candidateContent.alphaValue = showNative && model.cloudFocused ? 0.65 : 1
         let tabInHeader = showNative && cloudCandidates.first?.replace == nil
-        let cloudSize = layoutCloud(cloudCandidates, start: cloudStart ?? 0,
+        let cloudSize = layoutCloud(cloudCandidates, loading: showsCloudLoading, start: cloudStart ?? 0,
                                     focused: model.isPrediction || model.cloudFocused, tabInHeader: tabInHeader,
                                     maxWidth: maxWidth, theme: theme)
         let cloudGap: CGFloat = showsCloud && showNative ? 4 : 0
@@ -391,15 +404,91 @@ class CandidatePanel: NSPanel {
         orderFrontRegardless()
     }
 
-    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], start: Int, focused: Bool, tabInHeader: Bool,
+    override func orderOut(_ sender: Any?) {
+        cloudSpinner.stopAnimation(nil)
+        cloudSpinner.isHidden = true
+        cloudLoadingLabel.isHidden = true
+        super.orderOut(sender)
+    }
+
+    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int, focused: Bool, tabInHeader: Bool,
                              maxWidth: CGFloat, theme: ImeTheme) -> NSSize {
-        guard !candidates.isEmpty else { return .zero }
+        guard !candidates.isEmpty || loading else {
+            cloudSpinner.stopAnimation(nil)
+            cloudSpinner.isHidden = true
+            cloudLoadingLabel.isHidden = true
+            return .zero
+        }
         let ink = theme.candidate.foreground
 
         var font = theme.font
         font.size *= 0.84
         font.labelSize *= 0.85
         let fonts = CandidatePanelFonts(font)
+        let iconWidth: CGFloat = max(14, min(font.size, 24))
+        let foreground = ink.nsColor
+        let tint = foreground.withAlphaComponent(0.65)
+        cloudDivider.layer?.backgroundColor = foreground.withAlphaComponent(0.14).cgColor
+
+        if candidates.isEmpty {
+            for option in cloudOptions {
+                option.isHidden = true
+            }
+            cloudTabKeycap.isHidden = true
+            cloudLoadingLabel.font = fonts.text
+            cloudLoadingLabel.textColor = tint
+            cloudLoadingLabel.isHidden = false
+            let labelSize = cloudLoadingLabel.intrinsicContentSize
+            let spinnerSize: CGFloat = 12
+            let rowHeight = ceil(max(iconWidth, spinnerSize, labelSize.height, 22))
+            let dividerX = CloudCardLayout.padX + iconWidth + CloudCardLayout.itemGap
+            let spinnerX = dividerX + 1 + CloudCardLayout.itemGap
+            let labelX = spinnerX + spinnerSize + 5
+            let width = min(min(maxWidth, CloudCardLayout.maximumWidth), ceil(labelX + labelSize.width + CloudCardLayout.padX))
+            let height = rowHeight + CloudCardLayout.padY * 2
+            let radius = min(theme.panel.cornerRadius, height / 2)
+            let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
+                isLiquidMaterial: theme.panel.material == .liquid,
+                isLightScheme: theme.ui.effectiveColorScheme == .light,
+                foregroundRed: ink.red,
+                foregroundGreen: ink.green,
+                foregroundBlue: ink.blue
+            )
+            cloudBackdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background,
+                                material: theme.panel.material, radius: radius,
+                                scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
+                                showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
+            cloudCard.layer?.cornerRadius = radius
+            cloudCard.layer?.masksToBounds = !cloudBackdrop.usesNativeGlass
+            cloudCard.layer?.borderColor = theme.panel.borderColor.cgColor
+            cloudCard.layer?.borderWidth = theme.panel.borderWidth
+            let rowY = CloudCardLayout.padY
+            let iconFrame = NSRect(x: CloudCardLayout.padX, y: rowY + (rowHeight - iconWidth) / 2,
+                                   width: iconWidth, height: iconWidth)
+            cloudIcon.isHidden = cloudIcon.image == nil
+            cloudGlyph.isHidden = !cloudIcon.isHidden
+            cloudIcon.contentTintColor = tint
+            cloudIcon.frame = iconFrame
+            cloudGlyph.textColor = tint
+            cloudGlyph.font = fonts.label
+            cloudGlyph.frame = iconFrame
+            let dividerHeight = (rowHeight * 0.52).rounded()
+            cloudDivider.frame = NSRect(x: dividerX, y: rowY + (rowHeight - dividerHeight) / 2,
+                                        width: 1, height: dividerHeight)
+            cloudSpinner.isHidden = false
+            cloudSpinner.frame = NSRect(x: spinnerX, y: rowY + (rowHeight - spinnerSize) / 2,
+                                        width: spinnerSize, height: spinnerSize)
+            cloudSpinner.startAnimation(nil)
+            cloudLoadingLabel.frame = cloudLoadingLabel.frame(forAlignmentRect: NSRect(
+                x: labelX, y: rowY + (rowHeight - labelSize.height) / 2,
+                width: max(0, width - labelX - CloudCardLayout.padX), height: labelSize.height
+            ))
+            return NSSize(width: width, height: height)
+        }
+
+        cloudSpinner.stopAnimation(nil)
+        cloudSpinner.isHidden = true
+        cloudLoadingLabel.isHidden = true
         var style = theme.candidate
         style.minHeight = max(24, style.minHeight * 0.78)
         style.paddingX = 8
@@ -423,14 +512,10 @@ class CandidatePanel: NSPanel {
         }
 
         let active = cloudOptions.prefix(candidates.count)
-        let iconWidth: CGFloat = max(14, min(font.size, 24))
-        let foreground = ink.nsColor
-        let tint = foreground.withAlphaComponent(0.65)
         cloudTabHint.font = .systemFont(ofSize: max(9, font.labelSize))
         cloudTabHint.textColor = tint
         cloudTabKeycap.layer?.backgroundColor = foreground.withAlphaComponent(0.08).cgColor
         cloudTabKeycap.layer?.borderColor = foreground.withAlphaComponent(0.18).cgColor
-        cloudDivider.layer?.backgroundColor = foreground.withAlphaComponent(0.14).cgColor
         let hintSize = cloudTabHint.intrinsicContentSize
         let hintWidth = ceil(hintSize.width) + 10
         let hintHeight = ceil(hintSize.height) + 4

@@ -7,6 +7,7 @@ import android.text.style.StrikethroughSpan
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
@@ -14,6 +15,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import kotlin.math.roundToInt
 
@@ -31,6 +33,20 @@ internal fun cloudBarBounds(
 internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     private val icon = label("☁").apply { contentDescription = "云预测" }
     private val divider = View(context)
+    private val loadingSpinner = ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
+        isIndeterminate = true
+    }
+    private val loadingLabel = label("联想中…").apply {
+        textSize = 13f
+    }
+    private val loadingRow = LinearLayout(context).apply {
+        visibility = GONE
+        gravity = Gravity.CENTER_VERTICAL
+        addView(loadingSpinner, LayoutParams(dp(14), dp(14)))
+        addView(loadingLabel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+    }
     private val chips = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
     private val scroll = HorizontalScrollView(context).apply {
         isHorizontalFadingEdgeEnabled = true
@@ -58,6 +74,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
             marginStart = dp(5)
             marginEnd = dp(6)
         })
+        addView(loadingRow, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(scroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(close, LayoutParams(dp(28), LayoutParams.MATCH_PARENT))
     }
@@ -69,6 +86,8 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         background = capsule(value.panelBackground.toArgb(), value.candidateBorderColor.toArgb())
         icon.setTextColor(muted)
         close.setTextColor(muted)
+        loadingLabel.setTextColor(muted)
+        loadingSpinner.indeterminateTintList = ColorStateList.valueOf(muted)
         divider.setBackgroundColor(value.candidateBorderColor.toArgb())
         renderChips()
     }
@@ -76,8 +95,11 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     fun updateState(state: KeytaoImeState) {
         val next = state.cloudCandidates
         val selected = state.highlightedCandidateIndex.takeIf { state.cloudFocused }
-        val show = next.isNotEmpty()
+        val loading = state.predictionLoading && next.isEmpty()
+        val show = next.isNotEmpty() || loading
         val wasVisible = visibility == VISIBLE
+        loadingRow.visibility = if (loading) VISIBLE else GONE
+        scroll.visibility = if (loading) GONE else VISIBLE
         if (next != candidates || selected != selectedIndex) {
             val resetScroll = next != candidates
             candidates = next
@@ -85,7 +107,7 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
             renderChips()
             if (resetScroll) scroll.scrollTo(0, 0)
         }
-        close.visibility = if (state.prediction) VISIBLE else GONE
+        close.visibility = if (state.prediction && next.isNotEmpty()) VISIBLE else GONE
         if (show == wasVisible) return
         animate().cancel()
         visibility = if (show) VISIBLE else GONE

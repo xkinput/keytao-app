@@ -26,12 +26,17 @@ final class KeyTaoInputController: IMKInputController {
     private static let controllers = NSHashTable<KeyTaoInputController>.weakObjects()
     private static weak var focusedController: KeyTaoInputController?
     private static weak var aiAssistantController: KeyTaoInputController?
+    private static weak var aiLiveController: KeyTaoInputController?
     private static var keyHandlingDepth = 0
     private static var shuttingDown = false
 
     private var session: UnsafeMutableRawPointer?
     private var candidatePanel: CandidatePanel?
     private static var aiAssistantPanel: AiAssistantPanel?
+    private static var aiLiveBar: AiLiveBarPanel?
+    private var isLiveBarActiveOnSelf: Bool {
+        Self.aiLiveController === self && Self.aiLiveBar?.isVisible == true
+    }
     private var modeIndicatorPanel: ModeIndicatorPanel?
     private var lastModifierFlags: NSEvent.ModifierFlags = []
     private var modifierTap = KeyTaoModifierTap()
@@ -177,6 +182,10 @@ final class KeyTaoInputController: IMKInputController {
         clearPendingChordReleases()
         isActive = false
         if Self.focusedController === self { Self.focusedController = nil }
+        if Self.aiLiveController === self {
+            Self.aiLiveBar?.dismiss()
+            Self.aiLiveController = nil
+        }
         let client = (sender as? IMKTextInput) ?? activeClient
         activeClient = nil
         resetDeploymentInput()
@@ -268,10 +277,25 @@ final class KeyTaoInputController: IMKInputController {
                 if !event.isARepeat { toggleAiAssistant(client: client) }
                 return true
             }
+        } else if let liveMode = AiLiveBarPanel.liveToggleMode(event) {
+            if !IsSecureEventInputEnabled(), let client = sender as? IMKTextInput {
+                modifierTap.clear()
+                if !event.isARepeat { toggleAiLiveBar(mode: liveMode, client: client) }
+                return true
+            }
         } else if Self.aiAssistantController === self, Self.aiAssistantPanel?.isVisible == true,
                   !IsSecureEventInputEnabled(),
                   Self.aiAssistantPanel?.handleShortcut(event) == true {
             return true
+        } else if isLiveBarActiveOnSelf, !IsSecureEventInputEnabled() {
+            if AiLiveBarPanel.isApplyShortcut(event), !hasComposition, Self.aiLiveBar?.hasReadyResult == true {
+                if !event.isARepeat { Self.aiLiveBar?.applyCurrentResult() }
+                return true
+            }
+            if event.keyCode == kVK_Escape, !hasComposition, candidatePanel?.isVisible != true {
+                if !event.isARepeat { Self.aiLiveBar?.dismiss() }
+                return true
+            }
         }
         let generation = inputContextGeneration.current
         let deploymentTheme = deploymentKeyPressed(client: sender as? IMKTextInput)
@@ -326,6 +350,16 @@ final class KeyTaoInputController: IMKInputController {
             if Self.clearsPredictionContextOnBypass(keyval) {
                 keytao_clear_prediction_context()
             }
+            if isLiveBarActiveOnSelf {
+                if keyval == rimeKeyReturn || keyval == rimeKeyKeypadEnter {
+                    Self.aiLiveBar?.notifySentenceBoundaryReset()
+                } else if keyval == 0xff08 || keyval == 0xffff {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isLiveBarActiveOnSelf else { return }
+                        Self.aiLiveBar?.notifyTypingActivity(isComposing: false)
+                    }
+                }
+            }
             return false
         }
 
@@ -362,6 +396,12 @@ final class KeyTaoInputController: IMKInputController {
             RunLoop.main.add(timer, forMode: .common)
         }
         apply(state, to: sender, theme: theme)
+        if isLiveBarActiveOnSelf, !state.accepted, !hasComposition, (0x20...0x7e).contains(keyval) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isLiveBarActiveOnSelf, !self.hasComposition else { return }
+                Self.aiLiveBar?.notifyTypingActivity(isComposing: false)
+            }
+        }
         if let timing = keyTiming {
             let elapsed = DispatchTime.now().uptimeNanoseconds - keyStarted
             state.schemaId.withCString { schema in
@@ -528,10 +568,21 @@ final class KeyTaoInputController: IMKInputController {
         chordComposer = state.chordComposer
         if !chordComposer || asciiMode { clearPendingChordReleases() }
 
-        if state.candidatePanel.candidates.isEmpty && (state.preedit.isEmpty || theme.ui.effectiveEmbeddedComposition) {
+        let suppressStandalonePrediction = isLiveBarActiveOnSelf
+            && !state.hasComposition
+            && (state.prediction || state.predictionLoading)
+        if suppressStandalonePrediction
+            || (!state.predictionLoading && state.candidatePanel.candidates.isEmpty && (state.preedit.isEmpty || theme.ui.effectiveEmbeddedComposition)) {
             normalCandidateModel = nil
         } else {
             normalCandidateModel = panelModel(for: state, theme: theme)
+        }
+        if isLiveBarActiveOnSelf {
+            let anchor = cursorRect(for: client) ?? .zero
+            Self.aiLiveBar?.reposition(near: anchor, preferAbove: state.hasComposition || normalCandidateModel != nil)
+            if didCommit || state.hasComposition {
+                Self.aiLiveBar?.notifyTypingActivity(isComposing: state.hasComposition)
+            }
         }
         KeyTaoRuntime.shared.refreshDeploymentHint()
         guard inputContextGeneration.isCurrent(generation) else { return }
@@ -672,6 +723,7 @@ final class KeyTaoInputController: IMKInputController {
         var model = state.candidatePanel
         model.isPackageSwitcher = state.isPackageSwitcher
         model.isPrediction = state.prediction
+        model.isPredictionLoading = state.predictionLoading
         model.cloudStart = state.cloudStart
         model.cloudFocused = state.cloudFocused
         model.schemaID = state.schemaId
@@ -903,7 +955,7 @@ final class KeyTaoInputController: IMKInputController {
     private func showCandidates(_ model: KeyTaoPanelModel, client: IMKTextInput?, theme: ImeTheme) {
         let generation = inputContextGeneration.current
         guard isActive,
-              !theme.ui.hideCandidatePanel || model.isPackageSwitcher || model.isPrediction || showingDeploymentHint else {
+              !theme.ui.hideCandidatePanel || model.isPackageSwitcher || model.isPrediction || model.isPredictionLoading || showingDeploymentHint else {
             hideCandidates()
             return
         }
@@ -1238,7 +1290,9 @@ final class KeyTaoInputController: IMKInputController {
         let previousClient = activeClient
         activeClient = client
         keytao_clear_prediction_context()
-        if normalCandidateModel?.isPrediction == true || (hasMarkedText && !hasComposition) {
+        if normalCandidateModel?.isPrediction == true
+            || normalCandidateModel?.isPredictionLoading == true
+            || (hasMarkedText && !hasComposition) {
             normalCandidateModel = nil
             hideCandidates()
             clearMarkedText(client: previousClient)
@@ -1387,6 +1441,10 @@ final class KeyTaoInputController: IMKInputController {
 
     private func toggleAiAssistant(client: IMKTextInput) {
         guard !IsSecureEventInputEnabled(), Self.aiAssistantPanel?.isApplying != true else { return }
+        if Self.aiLiveBar?.isVisible == true {
+            Self.aiLiveBar?.dismiss()
+            Self.aiLiveController = nil
+        }
         if let panel = Self.aiAssistantPanel, panel.isVisible {
             panel.dismiss()
             return
@@ -1419,6 +1477,10 @@ final class KeyTaoInputController: IMKInputController {
             if let active = Self.activeImePopupController(), !active.hasComposition {
                 active.dismissVisiblePredictionPopup()
             }
+        }
+        panel.onSwitchToLive = { [weak self, weak client] liveMode in
+            guard let self, let client else { return }
+            self.toggleAiLiveBar(mode: liveMode, client: client)
         }
         Self.aiAssistantPanel = panel
         Self.aiAssistantController = self
@@ -1515,9 +1577,90 @@ final class KeyTaoInputController: IMKInputController {
         }
     }
 
+    private func toggleAiLiveBar(mode: AiLiveMode, client: IMKTextInput) {
+        guard !IsSecureEventInputEnabled(), Self.aiAssistantPanel?.isApplying != true else { return }
+        if Self.aiAssistantPanel?.isVisible == true {
+            Self.aiAssistantPanel?.dismiss()
+        }
+        if let bar = Self.aiLiveBar, bar.isVisible, Self.aiLiveController === self, bar.liveMode == mode {
+            bar.dismiss()
+            Self.aiLiveController = nil
+            return
+        }
+        guard let host = NSWorkspace.shared.frontmostApplication,
+              host.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              client.bundleIdentifier() == host.bundleIdentifier else { return }
+        if normalCandidateModel?.isPrediction == true {
+            dismissVisiblePredictionPopup()
+        }
+        guard isActive, activeClient === client else { return }
+
+        let bar = Self.aiLiveBar ?? AiLiveBarPanel()
+        bar.onDismiss = { [weak self] in
+            if Self.aiLiveController === self {
+                Self.aiLiveController = nil
+            }
+        }
+        Self.aiLiveBar = bar
+        Self.aiLiveController = self
+        let anchor = cursorRect(for: client) ?? .zero
+        bar.open(
+            mode: mode,
+            theme: ImeThemeManager.shared.theme(),
+            near: anchor,
+            preferAbove: hasComposition || candidatePanel?.isVisible == true,
+            capture: { [weak self, weak client] in
+                guard let self, let client, !IsSecureEventInputEnabled(),
+                      self.isActive, self.activeClient === client, !self.hasComposition, !self.hasMarkedText else {
+                    return nil
+                }
+                let selection = client.selectedRange()
+                let (text, source) = Self.aiSource(client: client, selection: selection)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return AiLiveBarPanel.CapturedSource(
+                    text: text,
+                    selection: selection,
+                    canReplace: source != nil,
+                    apply: { [weak self, weak client] result, completion in
+                        guard let self, let client else {
+                            completion("原输入框已关闭。")
+                            return
+                        }
+                        self.applyAiResult(
+                            result,
+                            replacing: true,
+                            source: source,
+                            original: text,
+                            selection: selection,
+                            client: client,
+                            host: host,
+                            completion: completion
+                        )
+                    }
+                )
+            },
+            expand: { [weak self, weak client] in
+                guard let self, let client else { return }
+                self.toggleAiAssistant(client: client)
+            }
+        )
+    }
+
     @objc private func openAiAssistant() {
         if let client = activeClient ?? client() {
             toggleAiAssistant(client: client)
+        }
+    }
+
+    @objc private func toggleLiveTranslate() {
+        if let client = activeClient ?? client() {
+            toggleAiLiveBar(mode: .translate, client: client)
+        }
+    }
+
+    @objc private func toggleLivePolish() {
+        if let client = activeClient ?? client() {
+            toggleAiLiveBar(mode: .polish, client: client)
         }
     }
 
@@ -1527,6 +1670,18 @@ final class KeyTaoInputController: IMKInputController {
         let assistant = NSMenuItem(title: "AI 润色与翻译 (⌃⌥A)", action: #selector(openAiAssistant), keyEquivalent: "")
         assistant.target = self
         menu.addItem(assistant)
+
+        let liveTranslate = NSMenuItem(title: "⚡ 边输边译 (⌃⌥T)", action: #selector(toggleLiveTranslate), keyEquivalent: "")
+        liveTranslate.target = self
+        liveTranslate.state = (Self.aiLiveBar?.isVisible == true && Self.aiLiveBar?.liveMode == .translate) ? .on : .off
+        menu.addItem(liveTranslate)
+
+        let livePolish = NSMenuItem(title: "✨ 边输边润色 (⌃⌥P)", action: #selector(toggleLivePolish), keyEquivalent: "")
+        livePolish.target = self
+        livePolish.state = (Self.aiLiveBar?.isVisible == true && Self.aiLiveBar?.liveMode == .polish) ? .on : .off
+        menu.addItem(livePolish)
+
+        menu.addItem(.separator())
 
         let redeploy = NSMenuItem(
             title: NSLocalizedString("Redeploy KeyTao", comment: "Input menu item"),

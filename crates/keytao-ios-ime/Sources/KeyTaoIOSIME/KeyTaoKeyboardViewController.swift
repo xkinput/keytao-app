@@ -96,6 +96,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private static weak var predictionOwner: KeyTaoKeyboardViewController?
     private let cloudBar = KeyTaoIOSCloudBar()
     private var cloudBarHeight: NSLayoutConstraint?
+    private var cloudBarVisible = false
     private var keyboardCloudInset: NSLayoutConstraint?
     private var predictionAccess = false
     private var keyboardWidthConstraint: NSLayoutConstraint?
@@ -2569,7 +2570,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         predictionAccess = allowed
         let file = allowed ? KeyTaoIOSAppGroup.resolve()?.predictionAuthFile : nil
         KeyTaoIOSEngine.configureCloudPrediction(authFile: file)
-        if file == nil, currentState.prediction || currentState.cloudStart != nil {
+        if file == nil, currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil {
             currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
@@ -2582,7 +2583,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
               refreshInputDocumentIfNeeded() else { return }
         let state = engine.state().withoutTransientCommit()
         guard state != currentState,
-              state.prediction || state.cloudStart != nil || currentState.prediction || currentState.cloudStart != nil
+              state.prediction || state.predictionLoading || state.cloudStart != nil
+                || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
         else { return }
         currentState = state
         updateKeyboardState()
@@ -2608,24 +2610,28 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func updateCloudBar() {
         guard let keyboardView, let keyboardCloudInset else { return }
-        let candidates = keyboardVisible && predictionAccess && inputAvailable
+        let canShowCloud = keyboardVisible && predictionAccess && inputAvailable
             && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
-            ? currentState.cloudCandidates : []
-        let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
-        let fused = aiPanel == nil && !currentState.prediction && !candidates.isEmpty
+        let candidates = canShowCloud ? currentState.cloudCandidates : []
+        let loading = aiPanel == nil && canShowCloud && currentState.predictionLoading && candidates.isEmpty
+        let postCommit = aiPanel == nil
+            && ((currentState.prediction && !candidates.isEmpty) || (loading && !currentState.hasComposition))
+        let fused = aiPanel == nil && !postCommit && (!candidates.isEmpty || loading)
         let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
         let delta = inset - keyboardCloudInset.constant
         let visible = postCommit || fused
         let animate = delta != 0 && keyboardVisible && !UIAccessibility.isReduceMotionEnabled
+        cloudBarVisible = visible
         keyboardView.replacesToolbarWithCloudBar = postCommit
         if visible {
-            cloudBar.update(candidates: candidates, postCommit: postCommit, theme: currentTheme)
+            cloudBar.update(candidates: candidates, loading: loading, postCommit: postCommit, theme: currentTheme)
             if cloudBar.isHidden { cloudBar.alpha = animate ? 0 : 1 }
             cloudBar.isHidden = false
         } else if !animate {
+            cloudBar.update(candidates: [], loading: false, postCommit: false, theme: currentTheme)
             cloudBar.isHidden = true
         }
-        cloudBar.isUserInteractionEnabled = visible
+        cloudBar.isUserInteractionEnabled = visible && !candidates.isEmpty
         cloudBarHeight?.constant = postCommit
             ? max(KeyTaoIOSCloudBar.height, keyboardView.currentConfig().candidateBarHeightDp)
             : KeyTaoIOSCloudBar.height
@@ -2641,7 +2647,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.cloudBar.alpha = visible ? 1 : 0
                 self.view.layoutIfNeeded()
             }, completion: { [weak self] _ in
-                guard let self, !self.cloudBar.isUserInteractionEnabled else { return }
+                guard let self, !self.cloudBarVisible else { return }
+                self.cloudBar.update(candidates: [], loading: false, postCommit: false, theme: self.currentTheme)
                 self.cloudBar.isHidden = true
             })
         } else {

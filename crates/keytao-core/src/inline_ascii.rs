@@ -688,6 +688,7 @@ mod tests {
                 sel_end: caret,
                 candidates: inner.candidates.clone(),
                 prediction: false,
+                prediction_loading: false,
                 cloud_start: None,
                 cloud_focused: false,
                 highlighted_candidate_index: 0,

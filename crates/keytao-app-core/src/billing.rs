@@ -23,6 +23,8 @@ pub struct AiEntitlement {
     pub plans: Vec<AiPlan>,
     pub channels: BillingChannels,
     pub store_account_tokens: Option<StoreAccountTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_compatibility: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]

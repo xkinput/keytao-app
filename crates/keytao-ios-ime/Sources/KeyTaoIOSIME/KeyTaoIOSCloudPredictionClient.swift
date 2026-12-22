@@ -23,6 +23,7 @@ struct AiTransformFailure: LocalizedError {
     var guidance: (message: String, action: String)? {
         switch code {
         case "AUTH_REQUIRED": ("请先在 KeyTao 应用中登录", "前往登录")
+        case "UPGRADE_REQUIRED": ("当前版本过旧，请升级 KeyTao 应用", "前往更新")
         case "TRIAL_AVAILABLE": ("可免费开启 3 天体验", "开启 3 天试用")
         case "TRIAL_EXHAUSTED": ("体验用量已用完", "继续订阅使用")
         case "TRIAL_EXPIRED": ("3 天免费体验已结束", "继续订阅使用")
@@ -52,6 +53,16 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         enum Kind: String, Codable {
             case word, phrase, sentence, emoji, correction
         }
+    }
+
+    private static let prepareTimeout: TimeInterval = 5
+    private static let claimTimeout: TimeInterval = 3
+    private static let deadlineMs = 4500
+
+    private struct PrepareResponse: Decodable {
+        let ready: Bool?
+        let claimToken: String?
+        let items: [Item]?
     }
 
     private struct Response: Decodable {
@@ -130,12 +141,13 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
                 case 401: "登录已失效，请在 KeyTao 应用中重新登录"
                 case 403: "当前账号没有权限使用 AI 服务"
                 case 422: "无法处理这段文本，请检查文本和选项"
+                case 426: "当前客户端版本过旧，请升级至最新版 KeyTao App 后继续使用 AI 功能"
                 case 429: "请求过于频繁，请稍后重试"
                 default: "处理失败，请重试"
                 }
                 result = .failure(AiTransformFailure(
-                    message: status == 400 ? failure?.error ?? message : message,
-                    code: status == 401 ? "AUTH_REQUIRED" : failure?.code,
+                    message: (status == 400 || status == 426) ? failure?.error ?? message : message,
+                    code: status == 401 ? "AUTH_REQUIRED" : (status == 426 ? (failure?.code ?? "UPGRADE_REQUIRED") : failure?.code),
                     resetAt: failure?.resetAt
                 ))
             }
@@ -182,8 +194,16 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
 
     // The Rust prediction worker is the only caller that waits for networking.
     func predict(_ body: Data, generation: UInt) -> UnsafeMutablePointer<CChar>? {
-        guard let (pending, auth) = start(body, generation: generation) else { return nil }
-        let completed = pending.finished.wait(timeout: .now() + 3) == .success
+        guard let (pending, auth) = start(
+            path: "predict",
+            body: body,
+            headers: [
+                "X-KeyTao-Predict-Protocol": "2",
+                "X-KeyTao-Predict-Deadline-Ms": "\(Self.deadlineMs)",
+            ],
+            generation: generation
+        ) else { return nil }
+        let completed = pending.finished.wait(timeout: .now() + Self.prepareTimeout) == .success
         lock.lock()
         let data: Data?
         if flight === pending {
@@ -194,16 +214,58 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         }
         lock.unlock()
         if !completed { pending.task.cancel() }
-        guard let data, let response = try? JSONDecoder().decode(Response.self, from: data),
-              !response.items.isEmpty, let encoded = try? JSONEncoder().encode(response.items) else { return nil }
+        guard let data, let prepared = try? JSONDecoder().decode(PrepareResponse.self, from: data) else {
+            return nil
+        }
+        let items: [Item]
+        if prepared.ready == true {
+            guard let claimToken = prepared.claimToken, !claimToken.isEmpty,
+                  let claimBody = try? JSONSerialization.data(withJSONObject: ["claimToken": claimToken]),
+                  let (claimFlight, claimAuth) = start(
+                      path: "predict",
+                      body: claimBody,
+                      headers: ["X-KeyTao-Predict-Protocol": "2"],
+                      generation: generation
+                  ),
+                  claimAuth == auth
+            else { return nil }
+            let claimCompleted = claimFlight.finished.wait(timeout: .now() + Self.claimTimeout) == .success
+            lock.lock()
+            let claimData: Data?
+            if flight === claimFlight {
+                claimData = claimCompleted && claimFlight.succeeded && readAuth(file: authFile) == auth
+                    ? claimFlight.data : nil
+                flight = nil
+            } else {
+                claimData = nil
+            }
+            lock.unlock()
+            if !claimCompleted { claimFlight.task.cancel() }
+            guard let claimData, let claimed = try? JSONDecoder().decode(Response.self, from: claimData) else {
+                return nil
+            }
+            items = claimed.items
+        } else if prepared.ready == false {
+            return nil
+        } else if let legacyItems = prepared.items {
+            items = legacyItems
+        } else {
+            return nil
+        }
+        guard !items.isEmpty, let encoded = try? JSONEncoder().encode(items) else { return nil }
         return strdup(String(decoding: encoded, as: UTF8.self))
     }
 
-    private func start(_ body: Data, generation: UInt) -> (Flight, Auth)? {
+    private func start(
+        path: String,
+        body: Data,
+        headers: [String: String],
+        generation: UInt
+    ) -> (Flight, Auth)? {
         lock.lock()
         defer { lock.unlock() }
         guard generation == self.generation, flight == nil, let auth = readAuth(file: authFile), !auth.auth_token.isEmpty,
-              let url = endpoint("predict", auth: auth)
+              let url = endpoint(path, auth: auth)
         else { return nil }
 
         let session = self.session ?? makeSession()
@@ -213,6 +275,9 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(auth.auth_token)", forHTTPHeaderField: "Authorization")
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         let pending = Flight(task: session.dataTask(with: request))
         flight = pending
         pending.task.resume()
@@ -240,7 +305,7 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         return auth
     }
 
-    private func makeSession(timeout: TimeInterval = 3) -> URLSession {
+    private func makeSession(timeout: TimeInterval = prepareTimeout) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout

@@ -173,6 +173,15 @@ fn transform_validates_text_and_maps_http_errors() {
     assert_eq!(failure.code.as_deref(), Some("DAILY_QUOTA_EXCEEDED"));
     assert_eq!(failure.reset_at.as_deref(), Some("2026-12-07T16:00:00Z"));
     server.join().unwrap();
+    let server = respond(
+        &listener,
+        "426 Upgrade Required",
+        r#"{"error":"请升级至最新版 KeyTao App","code":"UPGRADE_REQUIRED"}"#,
+    );
+    let upgrade = client.transform(&request).unwrap_err();
+    assert_eq!(upgrade.code.as_deref(), Some("UPGRADE_REQUIRED"));
+    assert_eq!(upgrade.error, "请升级至最新版 KeyTao App");
+    server.join().unwrap();
     for (code, body) in [
         ("TRIAL_EXHAUSTED", r#"{"code":"TRIAL_EXHAUSTED"}"#),
         ("TRIAL_EXPIRED", r#"{"code":"TRIAL_EXPIRED"}"#),
@@ -271,6 +280,8 @@ fn parses_success_and_omits_unknown_kinds() {
     let (headers, body) = server.join().unwrap();
     assert!(headers.starts_with("POST /api/ai/predict HTTP/1.1\r\n"));
     assert!(headers.contains("\r\nauthorization: Bearer test-token\r\n"));
+    assert!(headers.contains("\r\nx-keytao-predict-protocol: 2\r\n"));
+    assert!(headers.contains("\r\nx-keytao-predict-deadline-ms: 4500\r\n"));
     assert_eq!(body, json!({"context": "测".repeat(64)}));
 }
 
@@ -296,7 +307,7 @@ fn ignores_timeout() {
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
             .unwrap();
-        hold.recv_timeout(Duration::from_secs(6)).unwrap();
+        hold.recv_timeout(Duration::from_secs(8)).unwrap();
     });
     let started = Instant::now();
     assert!(provider.predict(&request("测试")).unwrap().is_empty());
@@ -340,12 +351,17 @@ fn aborts_in_flight_request_when_cancelled() {
 #[test]
 fn missing_or_null_token_sends_no_request() {
     let (_state, listener, provider) = fixture();
+    assert!(!provider.can_predict());
     assert!(provider.predict(&request("测试")).unwrap().is_empty());
     fs::write(&provider.state_file, b"{}").unwrap();
+    assert!(!provider.can_predict());
     assert!(provider.predict(&request("测试")).unwrap().is_empty());
     write_token(&provider, None, 1);
+    assert!(!provider.can_predict());
     assert!(provider.predict(&request("测试")).unwrap().is_empty());
     assert_no_request(&listener);
+    write_token(&provider, Some("valid-token"), 2);
+    assert!(provider.can_predict());
 }
 
 #[test]
@@ -415,5 +431,120 @@ fn bounds_composing_body_and_skips_invalid_requests() {
     assert!(provider.predict(&invalid).unwrap().is_empty());
     invalid.context = "含\u{0000}控制字元".into();
     assert!(provider.predict(&invalid).unwrap().is_empty());
+    assert_no_request(&listener);
+}
+
+#[test]
+fn protocol_v2_prepares_and_claims_sealed_predictions() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    let listener_clone = listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        // 1. Prepare request
+        let (stream, _) = listener_clone.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut prepare_headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            prepare_headers.push_str(&line);
+        }
+        let len: usize = prepare_headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+            .unwrap();
+        let mut prepare_body = vec![0; len];
+        reader.read_exact(&mut prepare_body).unwrap();
+        let prepare_resp = r#"{"ready":true,"claimToken":"sealed-tok-123","count":1}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prepare_resp}",
+            prepare_resp.len(),
+        )
+        .unwrap();
+
+        // 2. Claim request
+        let (stream, _) = listener_clone.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut claim_headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            claim_headers.push_str(&line);
+        }
+        let len: usize = claim_headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+            .unwrap();
+        let mut claim_body = vec![0; len];
+        reader.read_exact(&mut claim_body).unwrap();
+        let claim_resp = r#"{"items":[{"text":"你好世界","kind":"phrase"}]}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{claim_resp}",
+            claim_resp.len(),
+        )
+        .unwrap();
+
+        (
+            prepare_headers,
+            claim_headers,
+            serde_json::from_slice::<Value>(&claim_body).unwrap(),
+        )
+    });
+
+    let items = provider.predict(&request("你好")).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "你好世界");
+    let (prepare_headers, claim_headers, claim_body) = server.join().unwrap();
+    assert!(prepare_headers.starts_with("POST /api/ai/predict HTTP/1.1\r\n"));
+    assert!(prepare_headers.contains("\r\nx-keytao-predict-protocol: 2\r\n"));
+    assert!(claim_headers.starts_with("POST /api/ai/predict HTTP/1.1\r\n"));
+    assert!(claim_headers.contains("\r\nx-keytao-predict-protocol: 2\r\n"));
+    assert!(claim_headers.contains("\r\nauthorization: Bearer test-token\r\n"));
+    assert_eq!(claim_body, json!({"claimToken": "sealed-tok-123"}));
+}
+
+#[test]
+fn protocol_v2_ready_false_does_not_call_claim() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+    let server = respond(&listener, "200 OK", r#"{"ready":false,"items":[]}"#);
+    assert!(provider.predict(&request("你好")).unwrap().is_empty());
+    server.join().unwrap();
+    assert_no_request(&listener);
+}
+
+#[test]
+fn protocol_v2_cancelled_before_claim_never_calls_claim() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+    let cancel = keytao_core::PredictionCancel::new();
+    let cancel_for_server = cancel.clone();
+    let server = receive_request(&listener, move |stream| {
+        cancel_for_server.cancel();
+        let resp = r#"{"ready":true,"claimToken":"should-never-claim","count":1}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+            resp.len(),
+        );
+    });
+    assert!(
+        provider
+            .predict_cancellable(&request("取消测试"), &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    server.join().unwrap();
     assert_no_request(&listener);
 }

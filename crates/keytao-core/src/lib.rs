@@ -305,6 +305,10 @@ pub struct ImeState {
     pub candidates: Vec<Candidate>,
     #[serde(default)]
     pub prediction: bool,
+    /// True while a cloud prediction request is actively in flight for the
+    /// current state so frontends can display a non-blocking loading indicator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prediction_loading: bool,
     /// Index of the first cloud candidate appended to page zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_start: Option<usize>,
@@ -616,6 +620,7 @@ impl ImeState {
             sel_end: 0,
             candidates: vec![],
             prediction: false,
+            prediction_loading: false,
             cloud_start: None,
             cloud_focused: false,
             highlighted_candidate_index: 0,
@@ -5854,6 +5859,8 @@ mod desktop {
             })
             .collect();
 
+        let is_last_page = candidates.is_empty() || menu.is_last_page;
+
         ImeState {
             preedit,
             commit_preview: unsafe { context_commit_preview(&ctx.raw()) },
@@ -5862,12 +5869,13 @@ mod desktop {
             sel_end,
             candidates,
             prediction: false,
+            prediction_loading: false,
             cloud_start: None,
             cloud_focused: false,
             highlighted_candidate_index: menu.highlighted_candidate_index,
             page_size: menu.page_size,
             page: menu.page_no,
-            is_last_page: menu.is_last_page,
+            is_last_page,
             committed,
             delete_before: 0,
             replace_original: None,
@@ -7592,12 +7600,23 @@ impl ImeRuntime {
 
     pub fn clear_prediction_context(&self) {
         self.0.prediction.cancel_all();
+        let mut callbacks = Vec::new();
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
             if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
                 if let Some(pending) = session.pending.upgrade() {
-                    lock_ignore_poison(&pending).prediction.clear();
+                    let mut pending = lock_ignore_poison(&pending);
+                    let had_loading = pending.prediction.loading.is_some();
+                    pending.prediction.clear();
+                    if had_loading {
+                        if let Some(callback) = pending.state_callback.clone() {
+                            callbacks.push(callback);
+                        }
+                    }
                 }
             }
+        }
+        for callback in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
     }
 
@@ -8452,17 +8471,35 @@ impl ImeRuntimeSession {
         state: &mut ImeState,
     ) {
         let mut pending = lock_ignore_poison(&self.pending);
-        let Some(overlay) = &pending.prediction.composing else {
-            return;
-        };
-        if let Some(candidates) = overlay.candidates_for(state).filter(|_| {
-            policy.composing
-                && policy.learning
-                && engine.raw_input().as_deref() == Some(overlay.input.as_str())
-        }) {
-            overlay.append_to(state, candidates);
-        } else {
+        if let Some(overlay) = &pending.prediction.composing {
+            if let Some(candidates) = overlay.candidates_for(state).filter(|_| {
+                policy.composing
+                    && policy.learning
+                    && engine.raw_input().as_deref() == Some(overlay.input.as_str())
+            }) {
+                overlay.append_to(state, candidates);
+                return;
+            }
             pending.prediction.composing = None;
+        }
+        if !policy.composing || !policy.learning {
+            return;
+        }
+        match &pending.prediction.loading {
+            Some(prediction::LoadingState::Composing(input))
+                if state.can_request_composing()
+                    && engine.raw_input().as_deref() == Some(input.as_str()) =>
+            {
+                state.prediction_loading = true;
+            }
+            Some(prediction::LoadingState::PostCommit)
+                if state.preedit.is_empty() && state.candidates.is_empty() =>
+            {
+                state.prediction_loading = true;
+                state.is_last_page = true;
+                state.page = 0;
+            }
+            _ => {}
         }
     }
 
@@ -8629,6 +8666,7 @@ impl ImeRuntimeSession {
 
     fn without_prediction(mut state: ImeState) -> ImeState {
         state.prediction = false;
+        state.prediction_loading = false;
         state.cloud_focused = false;
         state.candidates.clear();
         state.highlighted_candidate_index = 0;
@@ -8648,26 +8686,35 @@ impl ImeRuntimeSession {
         if !key_policy::should_bypass_empty_composition(sym, mods, &self.state()) {
             return false;
         }
-        let mut pending = lock_ignore_poison(&self.pending);
-        let context = &mut pending.prediction;
-        if context.overlay.is_some()
-            || (sym == key_policy::XK_SPACE && mods == 0 && context.armed.is_some())
-        {
-            return false;
-        }
-        let pressed = mods & RIME_RELEASE_MASK == 0;
-        if pressed {
-            self.prediction.cancel_queued(&self.pending);
-            context.record_input(Instant::now());
-            context.navigated_native_candidates = false;
-        }
-        if pressed && Self::is_prediction_edit_key(sym) {
-            context.clear();
-        } else {
-            if pressed {
-                context.armed = None;
+        let callback = {
+            let mut pending = lock_ignore_poison(&self.pending);
+            let context = &mut pending.prediction;
+            if context.overlay.is_some()
+                || (sym == key_policy::XK_SPACE && mods == 0 && context.armed.is_some())
+            {
+                return false;
             }
-            context.advance();
+            let pressed = mods & RIME_RELEASE_MASK == 0;
+            let had_loading = context.loading.is_some();
+            if pressed {
+                self.prediction.cancel_queued(&self.pending);
+                context.record_input(Instant::now());
+                context.navigated_native_candidates = false;
+            }
+            if pressed && Self::is_prediction_edit_key(sym) {
+                context.clear();
+            } else {
+                if pressed {
+                    context.armed = None;
+                }
+                context.advance();
+            }
+            (had_loading && context.loading.is_none())
+                .then(|| pending.state_callback.clone())
+                .flatten()
+        };
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
         true
     }
