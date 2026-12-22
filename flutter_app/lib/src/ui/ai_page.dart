@@ -7,6 +7,7 @@ import '../app/controller.dart';
 import '../app/options.dart';
 import '../platform/ime_accessibility.dart';
 import '../rust/api/types.dart';
+import 'ai_feature_showcase.dart';
 import 'ai_subscription_dialog.dart';
 import 'app_icons.dart';
 import 'login.dart';
@@ -65,6 +66,12 @@ class _AiServiceSectionState extends State<AiServiceSection> {
       AiSubscriptionEntryReason.monthlyQuotaExceeded => '本月 AI 用量已用完',
       _ => null,
     };
+    final compatibility = c.aiEntitlement?.data['clientCompatibility'];
+    final upgradeRequired =
+        compatibility is Map && compatibility['upgradeRequired'] == true;
+    final upgradeMessage = compatibility is Map
+        ? compatibility['upgradeMessage'] as String?
+        : null;
     const amber = Color(0xFFD97706);
 
     return Column(
@@ -72,6 +79,48 @@ class _AiServiceSectionState extends State<AiServiceSection> {
       spacing: 12,
       children: [
         const EyebrowLabel('KeyTao AI 智能服务'),
+        if (upgradeRequired)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: amber.withValues(alpha: dark ? .18 : .10),
+              border: Border.all(
+                color: amber.withValues(alpha: dark ? .45 : .32),
+              ),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 8,
+                  children: [
+                    Icon(
+                      AppIcons.alertTriangle,
+                      size: 16,
+                      color: dark ? const Color(0xFFFBBF24) : amber,
+                    ),
+                    Text(
+                      upgradeMessage ?? 'AI 接口已升级，请更新至最新版 KeyTao App。',
+                      style: typography.sm.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                ActionButton(
+                  '前往下载新版',
+                  primary: true,
+                  compact: true,
+                  onPress: () => c.open('$repositoryUrl/releases'),
+                ),
+              ],
+            ),
+          ),
         AiCurrentPlanCard(controller: c, showUsage: true, showRefresh: true),
         if (exhaustion != null)
           Container(
@@ -240,10 +289,10 @@ class _AiServiceSectionState extends State<AiServiceSection> {
                     ),
                     SliderSetting(
                       label: '延迟',
-                      value: settings.delayMs.toDouble(),
+                      value: settings.delayMs.clamp(200, 1500).toDouble(),
                       min: 200,
-                      max: 1000,
-                      divisions: 16,
+                      max: 1500,
+                      divisions: 26,
                       unit: ' ms',
                       onChanged: editable
                           ? (value) =>
@@ -256,6 +305,7 @@ class _AiServiceSectionState extends State<AiServiceSection> {
             ),
           ),
         ),
+        AiFeatureShowcase(controller: c),
         AiSetupGuide(
             controller: c,
             enablePrediction: editable
