@@ -41,8 +41,8 @@ pub mod learning_rime;
 pub mod package_store;
 mod prediction;
 pub use prediction::{
-    ComposingSnapshot, PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
-    PredictionRequest, PredictionSettings, PredictionTrigger,
+    ComposingSnapshot, InputMetricsDelta, PredictionCancel, PredictionItem, PredictionKind,
+    PredictionProvider, PredictionRequest, PredictionSettings, PredictionTrigger,
 };
 mod preview;
 pub use preview::{CandidatePreview, PreviewCandidate, PreviewRequest};
@@ -7031,6 +7031,20 @@ struct PendingRuntimeInput {
     target_os = "android",
     target_os = "ios"
 ))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiAcceptSource {
+    Tab,
+    Space,
+    Other,
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
 #[derive(Default)]
 struct PredictionCommits {
     composing: Option<(u64, prediction::ComposingOverlay)>,
@@ -7040,6 +7054,10 @@ struct PredictionCommits {
     raw: Vec<std::ops::Range<usize>>,
     edited_at: Option<usize>,
     space: bool,
+    had_space_press: bool,
+    had_tab_press: bool,
+    ai_commit_recorded: bool,
+    metrics: InputMetricsDelta,
 }
 
 #[cfg(any(
@@ -7072,6 +7090,32 @@ impl Drop for PredictionEntry<'_> {
     target_os = "ios"
 ))]
 impl PredictionCommits {
+    fn record_ai_accept(&mut self, source: AiAcceptSource, is_correction: bool) {
+        self.ai_commit_recorded = true;
+        self.metrics.word_commits = self.metrics.word_commits.saturating_add(1);
+        self.metrics.ai_accepted_count = self.metrics.ai_accepted_count.saturating_add(1);
+        match source {
+            AiAcceptSource::Tab => {
+                self.metrics.tab_word_commits = self.metrics.tab_word_commits.saturating_add(1);
+                self.metrics.ai_accepted_tab_count =
+                    self.metrics.ai_accepted_tab_count.saturating_add(1);
+            }
+            AiAcceptSource::Space => {
+                self.metrics.space_word_commits = self.metrics.space_word_commits.saturating_add(1);
+                self.metrics.ai_accepted_space_count =
+                    self.metrics.ai_accepted_space_count.saturating_add(1);
+            }
+            AiAcceptSource::Other => {
+                self.metrics.ai_accepted_other_count =
+                    self.metrics.ai_accepted_other_count.saturating_add(1);
+            }
+        }
+        if is_correction {
+            self.metrics.ai_correction_accepted_count =
+                self.metrics.ai_correction_accepted_count.saturating_add(1);
+        }
+    }
+
     fn composing_candidate(&self, index: usize) -> Option<&Candidate> {
         let (_, overlay) = self.composing.as_ref()?;
         if index < overlay.state.cloud_start? {
@@ -8553,7 +8597,25 @@ impl ImeRuntimeSession {
             return result;
         }
         let policy = self.input_policy();
+        let mut metrics = commits.metrics;
+        let committed_non_empty = state
+            .committed
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        if policy.composing && policy.learning && committed_non_empty && !commits.ai_commit_recorded
+        {
+            metrics.word_commits = metrics.word_commits.saturating_add(1);
+            if commits.had_space_press {
+                metrics.space_word_commits = metrics.space_word_commits.saturating_add(1);
+            } else if commits.had_tab_press {
+                metrics.tab_word_commits = metrics.tab_word_commits.saturating_add(1);
+            }
+        }
         if !policy.composing || !policy.learning || !context.settings.enabled {
+            drop(pending);
+            if !metrics.is_empty() {
+                self.prediction.record_metrics(metrics);
+            }
             return result;
         }
         let skip_composing_request = commits.skip_composing_request;
@@ -8590,6 +8652,10 @@ impl ImeRuntimeSession {
             context.navigated_native_candidates = navigated;
             drop(pending);
             self.request_composing_prediction(generation, navigated);
+            if !metrics.is_empty() {
+                self.prediction.record_metrics(metrics);
+            }
+            return result;
         } else if idle && space {
             self.prediction.request(&self.pending, context, state, 0);
         } else if idle && recorded {
@@ -8611,6 +8677,10 @@ impl ImeRuntimeSession {
                     context.armed = Some(state);
                 }
             }
+        }
+        drop(pending);
+        if !metrics.is_empty() {
+            self.prediction.record_metrics(metrics);
         }
         result
     }
@@ -8859,6 +8929,15 @@ impl ImeRuntimeSession {
         keys: &[(u32, u32)],
         commits: &mut PredictionCommits,
     ) -> Option<KeyProcessResult> {
+        for &(key, mask) in keys {
+            if mask & RIME_RELEASE_MASK == 0 && (mask & !RIME_RELEASE_MASK) == 0 {
+                if key == key_policy::XK_SPACE {
+                    commits.had_space_press = true;
+                } else if key == key_policy::XK_TAB {
+                    commits.had_tab_press = true;
+                }
+            }
+        }
         let composing_visible = commits.composing.is_some();
         let intercept = {
             let mut pending = lock_ignore_poison(&self.pending);
@@ -8948,9 +9027,16 @@ impl ImeRuntimeSession {
                     .then_some(highlighted)
             });
         if let Some(index) = cloud_index {
+            let source = if mask == 0 && key == XK_TAB {
+                AiAcceptSource::Tab
+            } else if mask == 0 && key == XK_SPACE {
+                AiAcceptSource::Space
+            } else {
+                AiAcceptSource::Other
+            };
             commits.composing = Some((generation, overlay));
             return self
-                .select_composing_prediction(index, commits)
+                .select_composing_prediction(index, source, commits)
                 .map(|state| KeyProcessResult {
                     state,
                     accepted: true,
@@ -9095,9 +9181,9 @@ impl ImeRuntimeSession {
             }
             context.overlay = Some(state.clone());
         } else if mask == 0 {
-            let index = match key {
-                XK_TAB => state.highlighted_candidate_index,
-                0x31..=0x39 => (key - 0x31) as usize,
+            let (index, source) = match key {
+                XK_TAB => (state.highlighted_candidate_index, AiAcceptSource::Tab),
+                0x31..=0x39 => ((key - 0x31) as usize, AiAcceptSource::Other),
                 XK_ESCAPE => {
                     return Some(KeyProcessResult {
                         state: Self::without_prediction(state),
@@ -9106,7 +9192,15 @@ impl ImeRuntimeSession {
                 }
                 _ => return None,
             };
+            let is_correction = state
+                .candidates
+                .get(index)
+                .and_then(|c| c.replace.as_deref())
+                .is_some();
             state = Self::commit_prediction(context, state, index)?;
+            if state.committed.is_some() {
+                commits.record_ai_accept(source, is_correction);
+            }
         } else {
             return None;
         }
@@ -9818,14 +9912,16 @@ impl ImeRuntimeSession {
         })
     }
 
-    fn select_prediction(&self, index: usize) -> Option<ImeState> {
+    fn select_prediction_with_kind(&self, index: usize) -> Option<(ImeState, bool)> {
         let mut pending = lock_ignore_poison(&self.pending);
         let state = pending.prediction.overlay.as_ref()?;
-        if state.candidates.get(index).is_none() {
-            return Some(state.clone());
-        }
+        let Some(candidate) = state.candidates.get(index) else {
+            return Some((state.clone(), false));
+        };
+        let is_correction = candidate.replace.is_some();
         let state = pending.prediction.overlay.take()?;
         Self::commit_prediction(&mut pending.prediction, state, index)
+            .map(|committed| (committed, is_correction))
     }
 
     fn commit_prediction(
@@ -9857,31 +9953,38 @@ impl ImeRuntimeSession {
     fn select_composing_prediction(
         &self,
         index: usize,
+        source: AiAcceptSource,
         commits: &mut PredictionCommits,
     ) -> Option<ImeState> {
         let (generation, overlay) = commits.composing.take()?;
         let candidate = overlay.state.candidates.get(index)?;
-        self.with_engine_and_mode(|engine, policy, mode, _, _| {
-            let pending = lock_ignore_poison(&self.pending);
-            if pending.prediction.generation != generation
-                || !policy.composing
-                || !policy.learning
-                || engine.raw_input().as_deref() != Some(overlay.input.as_str())
-                || overlay.candidates_for(&engine.state()).is_none()
-            {
-                return None;
-            }
-            let commit = candidate
-                .commit_text
-                .as_deref()
-                .unwrap_or(&candidate.text)
-                .to_owned();
-            let mut state = engine.clear_composition();
-            state.committed = Some(commit);
-            mode.apply_to_state(&mut state);
-            Some(state)
-        })
-        .flatten()
+        let is_correction = candidate.replace.is_some();
+        let state = self
+            .with_engine_and_mode(|engine, policy, mode, _, _| {
+                let pending = lock_ignore_poison(&self.pending);
+                if pending.prediction.generation != generation
+                    || !policy.composing
+                    || !policy.learning
+                    || engine.raw_input().as_deref() != Some(overlay.input.as_str())
+                    || overlay.candidates_for(&engine.state()).is_none()
+                {
+                    return None;
+                }
+                let commit = candidate
+                    .commit_text
+                    .as_deref()
+                    .unwrap_or(&candidate.text)
+                    .to_owned();
+                let mut state = engine.clear_composition();
+                state.committed = Some(commit);
+                mode.apply_to_state(&mut state);
+                Some(state)
+            })
+            .flatten()?;
+        if state.committed.is_some() {
+            commits.record_ai_accept(source, is_correction);
+        }
+        Some(state)
     }
 
     pub fn select_candidate_on_page(&self, index: usize) -> Option<ImeState> {
@@ -9908,10 +10011,13 @@ impl ImeRuntimeSession {
         let select_cloud = !cfg!(target_os = "ios") || !global;
         if select_cloud && commits.composing_candidate(index).is_some() {
             commits.space = cfg!(target_os = "ios");
-            return self.select_composing_prediction(index, commits);
+            return self.select_composing_prediction(index, AiAcceptSource::Other, commits);
         }
         if select_cloud {
-            if let Some(state) = self.select_prediction(index) {
+            if let Some((state, is_correction)) = self.select_prediction_with_kind(index) {
+                if state.committed.is_some() {
+                    commits.record_ai_accept(AiAcceptSource::Other, is_correction);
+                }
                 commits.space = cfg!(target_os = "ios");
                 return Some(state);
             }

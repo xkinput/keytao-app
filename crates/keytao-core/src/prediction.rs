@@ -105,6 +105,71 @@ impl PredictionCancel {
     }
 }
 
+/// Privacy-preserving, count-only input & AI adoption metrics delta.
+/// Contains strictly non-negative integer counters — never any word/phrase text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputMetricsDelta {
+    pub word_commits: u64,
+    pub space_word_commits: u64,
+    pub tab_word_commits: u64,
+    pub ai_shown_count: u64,
+    pub ai_accepted_count: u64,
+    pub ai_accepted_tab_count: u64,
+    pub ai_accepted_space_count: u64,
+    pub ai_accepted_other_count: u64,
+    pub ai_correction_shown_count: u64,
+    pub ai_correction_accepted_count: u64,
+}
+
+impl InputMetricsDelta {
+    pub fn is_empty(&self) -> bool {
+        self.word_commits == 0
+            && self.space_word_commits == 0
+            && self.tab_word_commits == 0
+            && self.ai_shown_count == 0
+            && self.ai_accepted_count == 0
+            && self.ai_accepted_tab_count == 0
+            && self.ai_accepted_space_count == 0
+            && self.ai_accepted_other_count == 0
+            && self.ai_correction_shown_count == 0
+            && self.ai_correction_accepted_count == 0
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        self.word_commits = self.word_commits.saturating_add(other.word_commits);
+        self.space_word_commits = self
+            .space_word_commits
+            .saturating_add(other.space_word_commits);
+        self.tab_word_commits = self.tab_word_commits.saturating_add(other.tab_word_commits);
+        self.ai_shown_count = self.ai_shown_count.saturating_add(other.ai_shown_count);
+        self.ai_accepted_count = self
+            .ai_accepted_count
+            .saturating_add(other.ai_accepted_count);
+        self.ai_accepted_tab_count = self
+            .ai_accepted_tab_count
+            .saturating_add(other.ai_accepted_tab_count);
+        self.ai_accepted_space_count = self
+            .ai_accepted_space_count
+            .saturating_add(other.ai_accepted_space_count);
+        self.ai_accepted_other_count = self
+            .ai_accepted_other_count
+            .saturating_add(other.ai_accepted_other_count);
+        self.ai_correction_shown_count = self
+            .ai_correction_shown_count
+            .saturating_add(other.ai_correction_shown_count);
+        self.ai_correction_accepted_count = self
+            .ai_correction_accepted_count
+            .saturating_add(other.ai_correction_accepted_count);
+    }
+
+    pub fn total_events(&self) -> u64 {
+        self.word_commits
+            .saturating_add(self.ai_shown_count)
+            .saturating_add(self.ai_accepted_count)
+    }
+}
+
 /// Blocking; core calls it on its own background thread with no engine/Rime lock held.
 /// The provider enforces its own network timeout.
 pub trait PredictionProvider: Send + Sync {
@@ -126,6 +191,10 @@ pub trait PredictionProvider: Send + Sync {
         }
         self.predict(request)
     }
+
+    /// Records privacy-safe, count-only input/AI adoption metrics (no word text).
+    /// Must be non-blocking on the key path.
+    fn record_metrics(&self, _delta: InputMetricsDelta) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,8 +249,8 @@ pub(crate) use runtime::{
 ))]
 mod runtime {
     use super::{
-        ComposingSnapshot, PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
-        PredictionRequest, PredictionSettings,
+        ComposingSnapshot, InputMetricsDelta, PredictionCancel, PredictionItem, PredictionKind,
+        PredictionProvider, PredictionRequest, PredictionSettings,
     };
     use crate::{english_mode, lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput};
     use std::{
@@ -501,6 +570,16 @@ mod runtime {
 
         pub(crate) fn has_provider(&self) -> bool {
             lock_ignore_poison(&self.worker.input).provider.is_some()
+        }
+
+        pub(crate) fn record_metrics(&self, delta: InputMetricsDelta) {
+            if delta.is_empty() {
+                return;
+            }
+            let provider = lock_ignore_poison(&self.worker.input).provider.clone();
+            if let Some(provider) = provider {
+                let _ = catch_unwind(AssertUnwindSafe(|| provider.record_metrics(delta)));
+            }
         }
 
         pub(crate) fn cancel_queued(&self, pending: &Arc<Mutex<PendingRuntimeInput>>) {
@@ -823,7 +902,7 @@ mod runtime {
                     if pending.prediction.generation != request.generation
                         || !self.current_provider(request.provider_generation)
                     {
-                        return None;
+                        return (false, None);
                     }
                     pending.prediction.loading = None;
                     if let Some(input) = composing_input {
@@ -831,9 +910,9 @@ mod runtime {
                     } else {
                         pending.prediction.overlay = Some(state);
                     }
-                    pending.state_callback.clone()
+                    (true, pending.state_callback.clone())
                 };
-                let callback = match request.target {
+                let (published, has_correction, callback) = match request.target {
                     Target::PostCommit(mut state) => {
                         state.candidates = items
                             .into_iter()
@@ -844,11 +923,16 @@ mod runtime {
                             clear_loading();
                             continue;
                         }
+                        let has_correction = state
+                            .candidates
+                            .iter()
+                            .any(|candidate| candidate.replace.is_some());
                         state.page_size = state.candidates.len();
                         state.prediction = true;
                         state.prediction_loading = false;
                         state.select_keys = Some("123456789"[..state.page_size].into());
-                        publish(state, None)
+                        let (published, callback) = publish(state, None);
+                        (published, has_correction, callback)
                     }
                     Target::Composing(mut state, snapshot) => {
                         let mut corrections = Vec::new();
@@ -871,6 +955,7 @@ mod runtime {
                         } else {
                             MAX_COMPOSING_ITEMS + 1
                         };
+                        let has_correction = !corrections.is_empty();
                         let candidates: Vec<_> = corrections
                             .into_iter()
                             .chain(completions)
@@ -889,9 +974,19 @@ mod runtime {
                                 state.select_keys = Some("123456789"[..state.page_size].into());
                             }
                         }
-                        publish(state, Some(snapshot.input))
+                        let (published, callback) = publish(state, Some(snapshot.input));
+                        (published, has_correction, callback)
                     }
                 };
+                if published {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        provider.record_metrics(InputMetricsDelta {
+                            ai_shown_count: 1,
+                            ai_correction_shown_count: u64::from(has_correction),
+                            ..InputMetricsDelta::default()
+                        })
+                    }));
+                }
                 if let Some(callback) = callback {
                     let _ = catch_unwind(AssertUnwindSafe(|| callback()));
                 }

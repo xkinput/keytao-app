@@ -122,6 +122,11 @@ class _AiServiceSectionState extends State<AiServiceSection> {
             ),
           ),
         AiCurrentPlanCard(controller: c, showUsage: true, showRefresh: true),
+        if (c.accountUser != null)
+          _AiAdoptionStatsCard(
+            adoption: c.aiEntitlement?.data['adoption'],
+            compact: c.isMobile,
+          ),
         if (exhaustion != null)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -508,6 +513,191 @@ class _ImeAccessibilityCardState extends State<ImeAccessibilityCard>
                   onPress: _busy ? null : _refresh,
                 ),
               ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AiAdoptionStatsCard extends StatefulWidget {
+  const _AiAdoptionStatsCard({required this.adoption, required this.compact});
+
+  final Object? adoption;
+  final bool compact;
+
+  @override
+  State<_AiAdoptionStatsCard> createState() => _AiAdoptionStatsCardState();
+}
+
+class _AiAdoptionStatsCardState extends State<_AiAdoptionStatsCard> {
+  String _period = 'total';
+
+  Map<String, dynamic> _periodMap() {
+    final root = widget.adoption;
+    if (root is Map) {
+      final bucket = root[_period];
+      if (bucket is Map) {
+        return bucket.cast<String, dynamic>();
+      }
+    }
+    return const {};
+  }
+
+  int _intOf(Map<String, dynamic> data, String key) {
+    final value = data[key];
+    return value is num ? value.toInt() : 0;
+  }
+
+  String _pctOf(Map<String, dynamic> data, String key) {
+    final value = data[key];
+    if (value is! num) return '—';
+    return '${(value.toDouble() * 100).toStringAsFixed(1)}%';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final data = _periodMap();
+    final wordCommits = _intOf(data, 'wordCommits');
+    final spaceCommits = _intOf(data, 'spaceWordCommits');
+    final tabCommits = _intOf(data, 'tabWordCommits');
+    final aiShown = _intOf(data, 'aiShownCount');
+    final aiAccepted = _intOf(data, 'aiAcceptedCount');
+    final aiTab = _intOf(data, 'aiAcceptedTabCount');
+    final aiSpace = _intOf(data, 'aiAcceptedSpaceCount');
+    final aiOther = _intOf(data, 'aiAcceptedOtherCount');
+    final corrShown = _intOf(data, 'aiCorrectionShownCount');
+    final corrAccepted = _intOf(data, 'aiCorrectionAcceptedCount');
+    final adoptionRate = _pctOf(data, 'adoptionRate');
+    final contributionRate = _pctOf(data, 'aiContributionRate');
+    final correctionRate = _pctOf(data, 'correctionAdoptionRate');
+
+    Widget periodChip(String key, String label) {
+      final selected = _period == key;
+      return InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => setState(() => _period = key),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: selected
+                ? colors.primary.withValues(alpha: .14)
+                : colors.secondary,
+            border: Border.all(
+              color: selected
+                  ? colors.primary.withValues(alpha: .35)
+                  : colors.border,
+            ),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            label,
+            style: typography.xs.copyWith(
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? colors.primary : colors.mutedForeground,
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget metricTile({
+      required String title,
+      required String value,
+      required String detail,
+    }) {
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: colors.secondary.withValues(alpha: .55),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 4,
+            children: [
+              Text(
+                title,
+                style: typography.xs.copyWith(color: colors.mutedForeground),
+              ),
+              Text(
+                value,
+                style: typography.lg.copyWith(fontWeight: FontWeight.w700),
+              ),
+              Text(
+                detail,
+                style: typography.xs.copyWith(color: colors.mutedForeground),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.card,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: EdgeInsets.all(widget.compact ? 14 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 10,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  '输入统计与 AI 采用率',
+                  style: typography.sm.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 6,
+                  children: [
+                    periodChip('today', '今日'),
+                    periodChip('month', '本月'),
+                    periodChip('total', '累计'),
+                  ],
+                ),
+              ],
+            ),
+            Row(
+              spacing: 8,
+              children: [
+                metricTile(
+                  title: 'AI 推荐采用率',
+                  value: adoptionRate,
+                  detail: '采用 $aiAccepted / 展示 $aiShown',
+                ),
+                metricTile(
+                  title: '选词输入量',
+                  value: '$wordCommits 词',
+                  detail: '空格 $spaceCommits · Tab $tabCommits',
+                ),
+                if (!widget.compact)
+                  metricTile(
+                    title: 'AI 贡献占比',
+                    value: contributionRate,
+                    detail: corrShown > 0
+                        ? '纠错采用 $correctionRate ($corrAccepted/$corrShown)'
+                        : 'Tab $aiTab · 空格 $aiSpace · 点选 $aiOther',
+                  ),
+              ],
+            ),
+            Text(
+              '仅统计选词与采用次数，绝不记录或上传任何输入词条内容。',
+              style: typography.xs.copyWith(color: colors.mutedForeground),
             ),
           ],
         ),

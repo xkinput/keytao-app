@@ -853,4 +853,73 @@ void main() {
     expect(find.text('AI 接口已升级，请更新至 KeyTao 3.1.0 及以上版本。'), findsOneWidget);
     expect(find.text('前往下载新版'), findsOneWidget);
   });
+
+  testWidgets('AiPage displays count-only input volume and AI adoption rate card', (
+    tester,
+  ) async {
+    final controller = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
+    controller.aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        ...controller.aiEntitlement!.data,
+        'adoption': {
+          'today': {
+            'wordCommits': 40,
+            'spaceWordCommits': 30,
+            'tabWordCommits': 10,
+            'aiShownCount': 20,
+            'aiAcceptedCount': 8,
+            'aiAcceptedTabCount': 6,
+            'aiAcceptedSpaceCount': 1,
+            'aiAcceptedOtherCount': 1,
+            'aiCorrectionShownCount': 2,
+            'aiCorrectionAcceptedCount': 1,
+            'adoptionRate': 0.4,
+            'correctionAdoptionRate': 0.5,
+            'aiContributionRate': 0.2,
+          },
+          'month': {
+            'wordCommits': 120,
+            'spaceWordCommits': 90,
+            'tabWordCommits': 30,
+            'aiShownCount': 50,
+            'aiAcceptedCount': 20,
+            'aiAcceptedTabCount': 15,
+            'aiAcceptedSpaceCount': 3,
+            'aiAcceptedOtherCount': 2,
+            'aiCorrectionShownCount': 4,
+            'aiCorrectionAcceptedCount': 2,
+            'adoptionRate': 0.4,
+            'correctionAdoptionRate': 0.5,
+            'aiContributionRate': 0.1667,
+          },
+          'total': {
+            'wordCommits': 200,
+            'spaceWordCommits': 150,
+            'tabWordCommits': 50,
+            'aiShownCount': 80,
+            'aiAcceptedCount': 28,
+            'aiAcceptedTabCount': 22,
+            'aiAcceptedSpaceCount': 4,
+            'aiAcceptedOtherCount': 2,
+            'aiCorrectionShownCount': 5,
+            'aiCorrectionAcceptedCount': 3,
+            'adoptionRate': 0.35,
+            'correctionAdoptionRate': 0.6,
+            'aiContributionRate': 0.14,
+          },
+        },
+      }),
+    );
+    await _pump(
+      tester,
+      controller,
+      size: const Size(900, 900),
+      body: AiPage(controller: controller),
+    );
+    expect(find.text('输入统计与 AI 采用率'), findsOneWidget);
+    expect(find.text('35.0%'), findsOneWidget);
+    expect(find.text('200 词'), findsOneWidget);
+    expect(find.text('空格 150 · Tab 50'), findsOneWidget);
+    expect(find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'), findsOneWidget);
+  });
 }

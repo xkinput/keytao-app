@@ -548,3 +548,42 @@ fn protocol_v2_cancelled_before_claim_never_calls_claim() {
     server.join().unwrap();
     assert_no_request(&listener);
 }
+
+#[test]
+fn record_metrics_posts_count_only_payload_without_any_word_text() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+    let server = respond(&listener, "200 OK", r#"{"ok":true,"recorded":true}"#);
+
+    provider.record_metrics(keytao_core::InputMetricsDelta {
+        word_commits: 12,
+        space_word_commits: 9,
+        tab_word_commits: 3,
+        ai_shown_count: 5,
+        ai_accepted_count: 2,
+        ai_accepted_tab_count: 2,
+        ai_accepted_space_count: 0,
+        ai_accepted_other_count: 0,
+        ai_correction_shown_count: 1,
+        ai_correction_accepted_count: 1,
+    });
+
+    let (headers, body) = server.join().unwrap();
+    assert!(headers.starts_with("POST /api/ai/metrics HTTP/1.1\r\n"));
+    assert!(headers.contains("\r\nauthorization: Bearer test-token\r\n"));
+    assert_eq!(
+        body,
+        json!({
+            "wordCommits": 12,
+            "spaceWordCommits": 9,
+            "tabWordCommits": 3,
+            "aiShownCount": 5,
+            "aiAcceptedCount": 2,
+            "aiAcceptedTabCount": 2,
+            "aiAcceptedSpaceCount": 0,
+            "aiAcceptedOtherCount": 0,
+            "aiCorrectionShownCount": 1,
+            "aiCorrectionAcceptedCount": 1,
+        })
+    );
+}

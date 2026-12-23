@@ -1125,3 +1125,77 @@ fn prediction_loading_clears_on_empty_response_context_clear_and_unauthenticated
     ));
     assert!(!fixture.session.peek_state().prediction_loading);
 }
+
+#[test]
+fn input_metrics_track_space_and_tab_commits_and_ai_adoption_without_text() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    let (req_tx, req_rx) = mpsc::channel();
+    let recorded = Arc::new(Mutex::new(keytao_core::InputMetricsDelta::default()));
+
+    struct RecordingProvider {
+        tx: Sender<Request>,
+        recorded: Arc<Mutex<keytao_core::InputMetricsDelta>>,
+    }
+    impl PredictionProvider for RecordingProvider {
+        fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+            let (reply, result) = mpsc::channel();
+            self.tx
+                .send(Request {
+                    query: request.clone(),
+                    called_at: Instant::now(),
+                    reply,
+                })
+                .map_err(|error| error.to_string())?;
+            result
+                .recv_timeout(TIMEOUT)
+                .map_err(|error| error.to_string())
+        }
+
+        fn record_metrics(&self, delta: keytao_core::InputMetricsDelta) {
+            self.recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add_assign(delta);
+        }
+    }
+
+    fixture.runtime.set_prediction_provider(Some(Arc::new(
+        RecordingProvider {
+            tx: req_tx,
+            recorded: Arc::clone(&recorded),
+        },
+    )));
+
+    // 1. Normal commit via Space ("甲")
+    let commit = fixture
+        .session
+        .process_keys_result(&[(b'a'.into(), 0), (b'a'.into(), 0), (XK_SPACE, 0)])
+        .unwrap();
+    assert_eq!(commit.state.committed.as_deref(), Some("甲"));
+
+    // 2. Publish AI suggestions (1 impression)
+    let req = req_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(req.query.context, "甲");
+    // Drain the loading arrival before sending the reply.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    req.reply.send(items(&["继续输入", "下一个词"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+
+    // 3. Accept AI suggestion via Tab
+    let accepted = fixture.key(XK_TAB);
+    assert_eq!(accepted.state.committed.as_deref(), Some("继续输入"));
+    // Drain follow-up request cleanly
+    if let Ok(follow) = req_rx.recv_timeout(Duration::from_millis(500)) {
+        let _ = follow.reply.send(Vec::new());
+    }
+
+    let totals = *recorded.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(totals.word_commits, 2);
+    assert_eq!(totals.space_word_commits, 1);
+    assert_eq!(totals.tab_word_commits, 1);
+    assert_eq!(totals.ai_shown_count, 1);
+    assert_eq!(totals.ai_accepted_count, 1);
+    assert_eq!(totals.ai_accepted_tab_count, 1);
+    assert_eq!(totals.ai_accepted_space_count, 0);
+    assert_eq!(totals.ai_accepted_other_count, 0);
+}

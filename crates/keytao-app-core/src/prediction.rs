@@ -1,7 +1,7 @@
 use crate::{account::API_BASE, state::STATE_FILE};
 use keytao_core::{
-    PredictionCancel, PredictionItem, PredictionProvider, PredictionRequest, rt_log,
-    runtime_log::Level,
+    InputMetricsDelta, PredictionCancel, PredictionItem, PredictionProvider, PredictionRequest,
+    rt_log, runtime_log::Level,
 };
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,11 @@ use tokio::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+const METRICS_TIMEOUT: Duration = Duration::from_secs(4);
+const METRICS_FLUSH_EVENT_THRESHOLD: u64 = 15;
+const METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(20);
+const METRICS_AI_ACCEPT_INTERVAL: Duration = Duration::from_secs(5);
+const METRICS_MAX_BUFFERED_VALUE: u64 = 5_000;
 const DEADLINE_MS: u32 = 4500;
 const PREDICT_PROTOCOL_HEADER: &str = "X-KeyTao-Predict-Protocol";
 const PREDICT_PROTOCOL_VERSION: &str = "2";
@@ -30,11 +35,47 @@ thread_local! {
     static PREDICTION_RUNTIME: Option<Runtime> = Builder::new_current_thread().enable_all().build().ok();
 }
 
+struct MetricsState {
+    delta: InputMetricsDelta,
+    last_flush: Instant,
+    flushing: bool,
+}
+
+impl Default for MetricsState {
+    fn default() -> Self {
+        Self {
+            delta: InputMetricsDelta::default(),
+            last_flush: Instant::now() - METRICS_FLUSH_INTERVAL,
+            flushing: false,
+        }
+    }
+}
+
+fn clamp_delta(mut delta: InputMetricsDelta) -> InputMetricsDelta {
+    delta.word_commits = delta.word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.space_word_commits = delta.space_word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.tab_word_commits = delta.tab_word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_shown_count = delta.ai_shown_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_count = delta.ai_accepted_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_tab_count = delta.ai_accepted_tab_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_space_count = delta.ai_accepted_space_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_other_count = delta.ai_accepted_other_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_correction_shown_count = delta
+        .ai_correction_shown_count
+        .min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_correction_accepted_count = delta
+        .ai_correction_accepted_count
+        .min(METRICS_MAX_BUFFERED_VALUE);
+    delta
+}
+
 pub struct HttpPredictionProvider {
     endpoint: String,
+    metrics_endpoint: String,
     state_file: PathBuf,
     cached_token: Mutex<Option<(SystemTime, Option<String>)>>,
     client: OnceLock<Option<Client>>,
+    metrics: Arc<Mutex<MetricsState>>,
 }
 
 impl HttpPredictionProvider {
@@ -54,9 +95,11 @@ impl HttpPredictionProvider {
     fn new(api_base: &str, state_file: PathBuf) -> Self {
         Self {
             endpoint: format!("{api_base}/api/ai/predict"),
+            metrics_endpoint: format!("{api_base}/api/ai/metrics"),
             state_file,
             cached_token: Mutex::default(),
             client: OnceLock::new(),
+            metrics: Arc::new(Mutex::new(MetricsState::default())),
         }
     }
 
@@ -220,6 +263,52 @@ fn http_client(endpoint: &str, timeout: Duration) -> Option<Client> {
 impl PredictionProvider for HttpPredictionProvider {
     fn can_predict(&self) -> bool {
         self.auth_token().is_some()
+    }
+
+    fn record_metrics(&self, delta: InputMetricsDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let batch = {
+            let mut state = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+            state.delta.add_assign(delta);
+            state.delta = clamp_delta(state.delta);
+            let elapsed = state.last_flush.elapsed();
+            let should_flush = !state.flushing
+                && (state.delta.total_events() >= METRICS_FLUSH_EVENT_THRESHOLD
+                    || (state.delta.ai_accepted_count > 0
+                        && elapsed >= METRICS_AI_ACCEPT_INTERVAL)
+                    || elapsed >= METRICS_FLUSH_INTERVAL);
+            if !should_flush {
+                return;
+            }
+            let Some(token) = self.auth_token() else {
+                return;
+            };
+            state.flushing = true;
+            state.last_flush = Instant::now();
+            (std::mem::take(&mut state.delta), token)
+        };
+        let (batch_delta, token) = batch;
+        let endpoint = self.metrics_endpoint.clone();
+        let metrics = Arc::clone(&self.metrics);
+        let spawned = std::thread::Builder::new()
+            .name("keytao-ai-metrics".into())
+            .spawn(move || {
+                let sent = post_metrics_batch(&endpoint, &token, &batch_delta);
+                let mut state = metrics.lock().unwrap_or_else(PoisonError::into_inner);
+                if !sent {
+                    state.delta.add_assign(batch_delta);
+                    state.delta = clamp_delta(state.delta);
+                }
+                state.flushing = false;
+            });
+        if spawned.is_err() {
+            let mut state = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+            state.delta.add_assign(batch_delta);
+            state.delta = clamp_delta(state.delta);
+            state.flushing = false;
+        }
     }
 
     fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
@@ -637,6 +726,28 @@ fn server_timing(headers: &HeaderMap, name: &str) -> Option<f64> {
                     .filter(|ms| ms.is_finite() && *ms >= 0.0)
             })
         })
+}
+
+fn post_metrics_batch(endpoint: &str, token: &str, delta: &InputMetricsDelta) -> bool {
+    let Some(client) = http_client(endpoint, METRICS_TIMEOUT) else {
+        return false;
+    };
+    let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
+        return false;
+    };
+    runtime.block_on(async {
+        match client
+            .post(endpoint)
+            .bearer_auth(token)
+            .header(CLIENT_VERSION_HEADER, CLIENT_VERSION)
+            .json(delta)
+            .send()
+            .await
+        {
+            Ok(response) => response.status().is_success(),
+            Err(_) => false,
+        }
+    })
 }
 
 #[cfg(test)]
