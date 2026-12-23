@@ -59,7 +59,16 @@ final class KeyTaoInputController: IMKInputController {
     private var deploymentObserver: NSObjectProtocol?
     private var showingDeploymentHint = false
     private var normalCandidateModel: KeyTaoPanelModel?
+    private enum PendingSyntheticEvent {
+        case keyCode(Int)
+        case unicode(String)
+    }
+
     private let inputContextGeneration = KeyTaoInputContextGeneration()
+    private var pendingCorrectionToken: UInt64 = 0
+    private var pendingSyntheticEvents: [PendingSyntheticEvent] = []
+    private var lastConsumedSyntheticKeyCode: Int?
+    private var pendingSyntheticKeyDeadline: TimeInterval = 0
     private var keyTiming: KeyTiming?
 
     private struct KeyTiming {
@@ -160,6 +169,8 @@ final class KeyTaoInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         keytao_clear_prediction_context()
+        clearPendingSyntheticKeys()
+        pendingCorrectionToken &+= 1
         invalidateInputContext()
         resetDeploymentInput()
         clearPendingChordReleases()
@@ -178,6 +189,8 @@ final class KeyTaoInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         defer { keytao_log_drain_key_stats() }
+        clearPendingSyntheticKeys()
+        pendingCorrectionToken &+= 1
         let generation = invalidateInputContext()
         clearPendingChordReleases()
         isActive = false
@@ -231,11 +244,14 @@ final class KeyTaoInputController: IMKInputController {
         Self.keyHandlingDepth += 1
         defer { Self.keyHandlingDepth -= 1 }
         guard let event else { return false }
-        if event.type == .keyDown || event.type == .keyUp,
-           event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.syntheticCorrectionEventTag {
-            // Let our own inline-correction Backspaces pass directly to the host
-            // without clearing the freshly corrected prediction context.
-            return false
+        if event.type == .keyDown || event.type == .keyUp {
+            if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.syntheticCorrectionEventTag
+                || consumePendingSyntheticKey(event) {
+                // Let our own inline-correction Backspaces pass directly to the host
+                // without clearing the freshly corrected prediction context or cancelling
+                // the scheduled replacement insertText.
+                return false
+            }
         }
         if isActive {
             updatePredictionClient(sender as? IMKTextInput)
@@ -271,6 +287,7 @@ final class KeyTaoInputController: IMKInputController {
             return state.accepted
         }
         guard event.type == .keyDown else { return false }
+        pendingCorrectionToken &+= 1
         if AiAssistantPanel.isToggle(event) {
             if !IsSecureEventInputEnabled(), let client = sender as? IMKTextInput {
                 modifierTap.clear()
@@ -799,55 +816,96 @@ final class KeyTaoInputController: IMKInputController {
 
     private func applyCorrection(_ state: KeyTaoImeState, to client: IMKTextInput?, generation: UInt64) -> Bool {
         guard let client else { return false }
-        let length = state.replaceOriginal?.utf16.count ?? state.deleteBefore
+        let fullLength = state.replaceOriginal?.utf16.count ?? state.deleteBefore
+        let delta: InlineCorrection.MinimalDelta
+        if let original = state.replaceOriginal {
+            delta = InlineCorrection.minimalReplacement(original: original, committed: state.committed)
+        } else {
+            delta = InlineCorrection.MinimalDelta(
+                prefixUtf16Count: 0,
+                deleteOriginal: String(repeating: " ", count: state.deleteBefore),
+                insertText: state.committed
+            )
+        }
+        if delta.deleteCharCount == 0 {
+            if !delta.insertText.isEmpty {
+                if hasMarkedText {
+                    clearMarkedText(client: client, preserveCursorRect: true)
+                    guard inputContextGeneration.isCurrent(generation) else { return false }
+                }
+                client.insertText(delta.insertText, replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+            return true
+        }
+        let deleteCount = state.replaceOriginal != nil ? delta.deleteCharCount : state.deleteBefore
+        let deleteUtf16 = state.replaceOriginal != nil ? delta.deleteUtf16Count : state.deleteBefore
+        let insertText = delta.insertText
         let marked = hasMarkedText ? client.markedRange() : NSRange(location: NSNotFound, length: 0)
         let host = NSWorkspace.shared.frontmostApplication
         let clientBundle = client.bundleIdentifier() ?? host?.bundleIdentifier ?? ""
         let useBackspace = Self.requiresBackspaceReplacement(host, bundleID: clientBundle)
+        let isTerminal = InlineCorrection.isTerminalHost(bundleID: clientBundle)
+            || InlineCorrection.isTerminalHost(bundleID: host?.bundleIdentifier)
         let postAccess = CGPreflightPostEventAccess()
 
         // In Chromium/Electron, Qt (e.g. macOS WeChat 4.x, Telegram), Flutter,
         // JetBrains, and terminal hosts, `insertText(_:replacementRange:)` with a
         // non-NSNotFound range either appends at the cursor or wipes the paragraph.
-        // Use real Backspace keystrokes + plain `insertText` when PostEvent access
-        // is granted, and never rely on `replacementRange` on these hosts.
+        // For GUI hosts, prefer non-destructive Shift+Left selection + atomic
+        // `insertText` (zero data loss if interrupted, minimal single-step undo,
+        // selection-verified with automatic Backspace fallback). For terminals,
+        // use minimal-delta Backspace + cursor-verified `insertText`.
         if useBackspace {
             if hasMarkedText {
                 clearMarkedText(client: client, preserveCursorRect: true)
                 guard inputContextGeneration.isCurrent(generation) else { return false }
             }
             let selection = client.selectedRange()
-            guard state.deleteBefore <= 24,
+            guard deleteCount <= 24,
                   let host,
                   host.bundleIdentifier == nil || clientBundle.isEmpty || host.bundleIdentifier == clientBundle
             else {
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: postAccess,
-                                        marked: marked, selection: selection, reqLen: length, path: "backspace_guard_skip")
+                                        marked: marked, selection: selection, reqLen: deleteUtf16, path: "backspace_guard_skip")
                 return false
             }
             if !postAccess {
                 AccessibilityPermissionHelper.shared.correctionNeedsAccess()
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: false,
-                                        marked: marked, selection: selection, reqLen: length, path: "backspace_need_permission")
+                                        marked: marked, selection: selection, reqLen: deleteUtf16, path: "backspace_need_permission")
                 return false
             }
-            guard inputContextGeneration.isCurrent(generation),
-                  Self.postHostKey(kVK_Delete, count: state.deleteBefore, to: host) else { return false }
-            let committed = state.committed
-            let delay = InlineCorrection.backspaceInsertDelay(deleteCount: state.deleteBefore)
-            Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: true,
-                                    marked: marked, selection: selection, reqLen: length, path: "backspace_insert")
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak client] in
-                guard let self, let client, self.inputContextGeneration.isCurrent(generation) else { return }
-                client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            guard inputContextGeneration.isCurrent(generation) else { return false }
+            if !isTerminal {
+                return performShiftSelectReplacement(
+                    deleteCount: deleteCount,
+                    deleteUtf16: deleteUtf16,
+                    insertText: insertText,
+                    beforeSelection: selection,
+                    marked: marked,
+                    client: client,
+                    host: host,
+                    clientBundle: clientBundle
+                )
             }
-            return true
+            return performBackspaceReplacement(
+                deleteCount: deleteCount,
+                deleteUtf16: deleteUtf16,
+                insertText: insertText,
+                beforeSelection: selection,
+                marked: marked,
+                client: client,
+                host: host,
+                clientBundle: clientBundle,
+                chromium: true
+            )
         }
 
-        // Native macOS AppKit / WebKit path: verify before clearing placeholder,
-        // clear marked text, then replace the exact range atomically.
+        // Native macOS AppKit / WebKit path: verify full `replaceOriginal` before
+        // clearing placeholder, clear marked text, then replace only the minimal
+        // differing suffix range atomically.
         var preVerifiedRange: NSRange?
-        if hasMarkedText, let atomic = InlineCorrection.atomicRange(before: marked, length: length) {
+        if hasMarkedText, let atomic = InlineCorrection.atomicRange(before: marked, length: fullLength) {
             let resolved = InlineCorrection.resolveReplacement(
                 verifyRange: atomic.verify,
                 replaceRange: atomic.verify,
@@ -862,7 +920,7 @@ final class KeyTaoInputController: IMKInputController {
                 clearMarkedText(client: client, preserveCursorRect: true)
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
                                         marked: marked, selection: NSRange(location: NSNotFound, length: 0),
-                                        reqLen: length, path: "native_marked_mismatch")
+                                        reqLen: fullLength, path: "native_marked_mismatch")
                 return false
             }
         }
@@ -872,25 +930,29 @@ final class KeyTaoInputController: IMKInputController {
             guard inputContextGeneration.isCurrent(generation) else { return false }
         }
 
-        if let replaceRange = preVerifiedRange {
-            client.insertText(state.committed, replacementRange: replaceRange)
+        if let verified = preVerifiedRange {
+            let replaceRange = NSRange(
+                location: verified.location + delta.prefixUtf16Count,
+                length: max(0, verified.length - delta.prefixUtf16Count)
+            )
+            client.insertText(insertText, replacementRange: replaceRange)
             let after = client.selectedRange()
             let appended = InlineCorrection.didReplacementAppend(
                 replaceRange: replaceRange,
-                insertedUtf16Length: state.committed.utf16.count,
+                insertedUtf16Length: insertText.utf16.count,
                 selectionAfter: after
             )
             if appended, !clientBundle.isEmpty {
                 Self.backspaceReplacementHostCache[clientBundle] = true
             }
             Self.logCorrectionEvent(bundle: clientBundle, chromium: appended, postAccess: postAccess,
-                                    marked: marked, selection: replaceRange, reqLen: length,
+                                    marked: marked, selection: replaceRange, reqLen: deleteUtf16,
                                     path: appended ? "native_marked_replace_appended" : "native_marked_replace")
             return true
         }
 
         let selection = client.selectedRange()
-        if let range = InlineCorrection.range(before: selection, length: length) {
+        if let range = InlineCorrection.range(before: selection, length: fullLength) {
             let resolved = InlineCorrection.resolveReplacement(
                 verifyRange: range,
                 replaceRange: range,
@@ -899,56 +961,106 @@ final class KeyTaoInputController: IMKInputController {
                 client.attributedSubstring(from: probe)?.string
             }
             guard inputContextGeneration.isCurrent(generation) else { return false }
-            if let replaceRange = resolved {
-                client.insertText(state.committed, replacementRange: replaceRange)
+            if let resolved {
+                let replaceRange = NSRange(
+                    location: resolved.location + delta.prefixUtf16Count,
+                    length: max(0, resolved.length - delta.prefixUtf16Count)
+                )
+                client.insertText(insertText, replacementRange: replaceRange)
                 let after = client.selectedRange()
                 let appended = InlineCorrection.didReplacementAppend(
                     replaceRange: replaceRange,
-                    insertedUtf16Length: state.committed.utf16.count,
+                    insertedUtf16Length: insertText.utf16.count,
                     selectionAfter: after
                 )
                 if appended, !clientBundle.isEmpty {
                     Self.backspaceReplacementHostCache[clientBundle] = true
                 }
                 Self.logCorrectionEvent(bundle: clientBundle, chromium: appended, postAccess: postAccess,
-                                        marked: marked, selection: selection, reqLen: length,
+                                        marked: marked, selection: selection, reqLen: deleteUtf16,
                                         path: appended ? "native_sel_replace_appended" : "native_sel_replace")
                 return true
             }
             Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
-                                    marked: marked, selection: selection, reqLen: length, path: "native_sel_mismatch")
+                                    marked: marked, selection: selection, reqLen: fullLength, path: "native_sel_mismatch")
             return false
         }
 
         let canFallback = selection.length == 0
-            && (selection.location == NSNotFound || selection.location < length)
-            && state.deleteBefore <= 24
-            && (state.replaceOriginal.map({ $0.count == state.deleteBefore }) ?? true)
+            && (selection.location == NSNotFound || selection.location < fullLength)
+            && deleteCount <= 24
         guard canFallback,
               let host,
               let bundle = host.bundleIdentifier, bundle == client.bundleIdentifier(),
               postAccess,
-              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Delete), keyDown: false),
               inputContextGeneration.isCurrent(generation) else {
             Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: postAccess,
-                                    marked: marked, selection: selection, reqLen: length, path: "native_skipped")
+                                    marked: marked, selection: selection, reqLen: deleteUtf16, path: "native_skipped")
             return false
         }
-        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCorrectionEventTag)
-        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCorrectionEventTag)
-        for _ in 0..<state.deleteBefore {
-            down.postToPid(host.processIdentifier)
-            up.postToPid(host.processIdentifier)
+        return performBackspaceReplacement(
+            deleteCount: deleteCount,
+            deleteUtf16: deleteUtf16,
+            insertText: insertText,
+            beforeSelection: selection,
+            marked: marked,
+            client: client,
+            host: host,
+            clientBundle: clientBundle,
+            chromium: false
+        )
+    }
+
+    private func performShiftSelectReplacement(
+        deleteCount: Int,
+        deleteUtf16: Int,
+        insertText: String,
+        beforeSelection: NSRange,
+        marked: NSRange,
+        client: IMKTextInput,
+        host: NSRunningApplication,
+        clientBundle: String
+    ) -> Bool {
+        let chunks = Self.unicodeChunks(insertText)
+        let window = max(InlineCorrection.backspaceInsertDelay(deleteCount: deleteCount) + 0.25, 0.35)
+        var expected: [PendingSyntheticEvent] = Array(repeating: .keyCode(kVK_LeftArrow), count: deleteCount)
+        expected.append(contentsOf: chunks.map { .unicode($0) })
+        armPendingSyntheticEvents(expected, window: window)
+        guard Self.postHostKey(kVK_LeftArrow, count: deleteCount, flags: .maskShift, to: host),
+              Self.postHostUnicodeChunks(chunks, to: host) else {
+            clearPendingSyntheticKeys()
+            return false
         }
-        let committed = state.committed
-        let delay = InlineCorrection.backspaceInsertDelay(deleteCount: state.deleteBefore)
-        Self.logCorrectionEvent(bundle: clientBundle, chromium: false, postAccess: true,
-                                marked: marked, selection: selection, reqLen: length, path: "native_backspace_insert")
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak client] in
-            guard let self, let client, self.inputContextGeneration.isCurrent(generation) else { return }
-            client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+        Self.logCorrectionEvent(bundle: clientBundle, chromium: true, postAccess: true,
+                                marked: marked, selection: beforeSelection, reqLen: deleteUtf16,
+                                path: "shift_select_unicode_posted")
+        return true
+    }
+
+    private func performBackspaceReplacement(
+        deleteCount: Int,
+        deleteUtf16: Int,
+        insertText: String,
+        beforeSelection: NSRange,
+        marked: NSRange,
+        client: IMKTextInput,
+        host: NSRunningApplication,
+        clientBundle: String,
+        chromium: Bool
+    ) -> Bool {
+        let chunks = Self.unicodeChunks(insertText)
+        let window = max(InlineCorrection.backspaceInsertDelay(deleteCount: deleteCount) + 0.25, 0.35)
+        var expected: [PendingSyntheticEvent] = Array(repeating: .keyCode(kVK_Delete), count: deleteCount)
+        expected.append(contentsOf: chunks.map { .unicode($0) })
+        armPendingSyntheticEvents(expected, window: window)
+        guard Self.postHostKey(kVK_Delete, count: deleteCount, to: host),
+              Self.postHostUnicodeChunks(chunks, to: host) else {
+            clearPendingSyntheticKeys()
+            return false
         }
+        Self.logCorrectionEvent(bundle: clientBundle, chromium: chromium, postAccess: true,
+                                marked: marked, selection: beforeSelection, reqLen: deleteUtf16,
+                                path: chromium ? "backspace_unicode_posted" : "native_backspace_unicode_posted")
         return true
     }
 
@@ -1259,6 +1371,8 @@ final class KeyTaoInputController: IMKInputController {
     }
 
     private func runtimeDidReload() {
+        clearPendingSyntheticKeys()
+        pendingCorrectionToken &+= 1
         let generation = invalidateInputContext()
         clearPendingChordReleases()
         modifierTap.clear()
@@ -1367,11 +1481,121 @@ final class KeyTaoInputController: IMKInputController {
         }
     }
 
-    private static func postHostKey(_ key: Int, count: Int, to host: NSRunningApplication) -> Bool {
+    private func armPendingSyntheticEvents(_ events: [PendingSyntheticEvent], window: TimeInterval) {
+        pendingSyntheticEvents = events
+        lastConsumedSyntheticKeyCode = nil
+        pendingSyntheticKeyDeadline = ProcessInfo.processInfo.systemUptime + max(window, 0.05)
+    }
+
+    private func armPendingSyntheticKeys(keyCode: Int, count: Int, window: TimeInterval) {
+        armPendingSyntheticEvents(Array(repeating: .keyCode(keyCode), count: max(count, 0)), window: window)
+    }
+
+    private func clearPendingSyntheticKeys() {
+        pendingSyntheticEvents.removeAll()
+        lastConsumedSyntheticKeyCode = nil
+        pendingSyntheticKeyDeadline = 0
+    }
+
+    private func consumePendingSyntheticKey(_ event: NSEvent) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now > pendingSyntheticKeyDeadline {
+            if !pendingSyntheticEvents.isEmpty || lastConsumedSyntheticKeyCode != nil {
+                clearPendingSyntheticKeys()
+            }
+            return false
+        }
+        let code = Int(event.keyCode)
+        if event.type == .keyUp {
+            if let last = lastConsumedSyntheticKeyCode, last == code {
+                return true
+            }
+            if let first = pendingSyntheticEvents.first {
+                switch first {
+                case .keyCode(let expected) where expected == code:
+                    return true
+                case .unicode(let chunk) where event.characters == chunk || code == 0:
+                    return true
+                default:
+                    break
+                }
+            }
+            return false
+        }
+        guard event.type == .keyDown, let first = pendingSyntheticEvents.first else {
+            return false
+        }
+        switch first {
+        case .keyCode(let expected):
+            guard expected == code else { return false }
+            pendingSyntheticEvents.removeFirst()
+            lastConsumedSyntheticKeyCode = code
+            return true
+        case .unicode(let chunk):
+            guard event.characters == chunk else { return false }
+            pendingSyntheticEvents.removeFirst()
+            lastConsumedSyntheticKeyCode = code
+            return true
+        }
+    }
+
+    /// Splits a string into chunks of at most 16 UTF-16 code units (below
+    /// macOS `CGEventKeyboardSetUnicodeString`'s 20-UniChar limit) without
+    /// breaking grapheme clusters or surrogate pairs.
+    private static func unicodeChunks(_ text: String, maxUtf16Units: Int = 16) -> [String] {
+        guard !text.isEmpty else { return [] }
+        var chunks: [String] = []
+        var current = ""
+        var currentUnits = 0
+        for ch in text {
+            let units = ch.utf16.count
+            if currentUnits > 0 && currentUnits + units > maxUtf16Units {
+                chunks.append(current)
+                current = ""
+                currentUnits = 0
+            }
+            current.append(ch)
+            currentUnits += units
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    private static func postHostUnicodeChunks(_ chunks: [String], to host: NSRunningApplication) -> Bool {
+        for chunk in chunks {
+            let utf16 = Array(chunk.utf16)
+            guard !utf16.isEmpty,
+                  let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+                return false
+            }
+            down.flags = []
+            up.flags = []
+            down.setIntegerValueField(.eventSourceUserData, value: syntheticCorrectionEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: syntheticCorrectionEventTag)
+            utf16.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: base)
+                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: base)
+            }
+            down.postToPid(host.processIdentifier)
+            up.postToPid(host.processIdentifier)
+        }
+        return true
+    }
+
+    private static func postHostKey(
+        _ key: Int,
+        count: Int,
+        flags: CGEventFlags = [],
+        to host: NSRunningApplication
+    ) -> Bool {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: false) else { return false }
         for event in [down, up] {
-            event.flags = []
+            event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: syntheticCorrectionEventTag)
         }
         for _ in 0..<count {
@@ -1553,24 +1777,22 @@ final class KeyTaoInputController: IMKInputController {
                 completion("请授权辅助功能后重试。")
                 return
             }
-            let generation = inputContextGeneration.current
-            guard Self.postHostKey(key, count: count, to: host) else {
+            pendingCorrectionToken &+= 1
+            let chunks = Self.unicodeChunks(result)
+            let isTerminal = InlineCorrection.isTerminalHost(bundleID: client.bundleIdentifier())
+                || InlineCorrection.isTerminalHost(bundleID: host.bundleIdentifier)
+            let navKey = (replacing && !isTerminal && key == kVK_Delete) ? kVK_LeftArrow : key
+            let navFlags: CGEventFlags = (navKey == kVK_LeftArrow) ? .maskShift : []
+            var expected: [PendingSyntheticEvent] = Array(repeating: .keyCode(navKey), count: count)
+            expected.append(contentsOf: chunks.map { .unicode($0) })
+            armPendingSyntheticEvents(expected, window: max(InlineCorrection.backspaceInsertDelay(deleteCount: count) + 0.25, 0.45))
+            guard Self.postHostKey(navKey, count: count, flags: navFlags, to: host),
+                  Self.postHostUnicodeChunks(chunks, to: host) else {
+                clearPendingSyntheticKeys()
                 completion("无法向原输入框发送按键。")
                 return
             }
-            let delay = InlineCorrection.backspaceInsertDelay(deleteCount: count)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                let expected = replacing ? source?.range.location : NSMaxRange(selection)
-                guard self.canWriteAiResult(to: client, host: host),
-                      self.inputContextGeneration.isCurrent(generation),
-                      let expected,
-                      client.selectedRange() == NSRange(location: expected, length: 0) else {
-                    completion(changed)
-                    return
-                }
-                client.insertText(result, replacementRange: plain)
-                completion(nil)
-            }
+            completion(nil)
         } else {
             client.insertText(result, replacementRange: replacement)
             completion(nil)

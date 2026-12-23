@@ -2464,16 +2464,28 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard pendingHostInsert == nil, markedTextOwnership.text.isEmpty,
               proxy.selectedText?.isEmpty != false,
               let original = state.replaceOriginal else { return false }
-        let count = original.count
         if let context = proxy.documentContextBeforeInput {
-            guard context.suffix(count).utf16.elementsEqual(original.utf16) else { return false }
-        } else if count != state.deleteBefore {
+            guard context.hasSuffix(original) else { return false }
+        } else if original.unicodeScalars.count != state.deleteBefore {
             return false
         }
+        // Trim the longest shared grapheme-cluster prefix so UITextDocumentProxy
+        // deletes and inserts only the differing suffix (minimal IPC & flicker).
+        var origIdx = original.startIndex
+        var commIdx = state.committed.startIndex
+        while origIdx < original.endIndex && commIdx < state.committed.endIndex
+                && original[origIdx] == state.committed[commIdx] {
+            origIdx = original.index(after: origIdx)
+            commIdx = state.committed.index(after: commIdx)
+        }
+        let deleteCount = original[origIdx...].count
+        let insertSuffix = String(state.committed[commIdx...])
         backspaceRestoreStack.removeAll()
         withHostTextMutation {
-            for _ in 0..<count { proxy.deleteBackward() }
-            proxy.insertText(state.committed)
+            for _ in 0..<deleteCount { proxy.deleteBackward() }
+            if !insertSuffix.isEmpty {
+                proxy.insertText(insertSuffix)
+            }
         }
         return true
     }

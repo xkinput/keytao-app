@@ -30,11 +30,15 @@ use windows::{
             MONITOR_DEFAULTTONEAREST,
         },
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
+        },
         UI::TextServices::*,
         UI::WindowsAndMessaging::{
             GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GA_ROOTOWNER,
-            GUITHREADINFO,
+            GetMessageExtraInfo, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            GA_ROOT, GA_ROOTOWNER, GUITHREADINFO,
         },
     },
 };
@@ -2238,62 +2242,86 @@ fn apply_ime_state(
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
                 let committed_len = committed.chars().count();
-                let delete_utf16 = if ime_state_clone.delete_before > 0 {
-                    ime_state_clone
-                        .replace_original
-                        .as_deref()
-                        .map(|text| text.encode_utf16().count())
-                        .unwrap_or(ime_state_clone.delete_before)
-                } else {
-                    0
-                };
+                let mut commit_text_override: Option<&str> = None;
                 let mut replaced_surrounding = false;
-                if delete_utf16 > 0 && composition.is_none() {
-                    append_key_diagnostic!(
-                        "commit path=replace-surrounding delete_utf16={delete_utf16} len={committed_len}"
-                    );
-                    finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
-                    let mut selection = [TF_SELECTION::default()];
-                    let mut fetched = 0u32;
-                    let ok = unsafe {
-                        ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
-                            .is_ok()
-                            && fetched > 0
-                            && selection[0].range.as_ref().is_some_and(|sel_range| {
-                                let Ok(range) = sel_range.Clone() else {
-                                    return false;
-                                };
-                                let _ = range.Collapse(ec, TF_ANCHOR_START);
-                                let requested = -(delete_utf16 as i32);
-                                let mut shifted = 0;
-                                if range
-                                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
-                                    .is_err()
-                                    || shifted != requested
+                if ime_state_clone.delete_before > 0 && composition.is_none() {
+                    let (full_utf16, prefix_utf16, delete_chars, insert_text) =
+                        match ime_state_clone.replace_original.as_deref() {
+                            Some(original) => {
+                                let (prefix_utf16, del_suffix, ins_suffix) =
+                                    minimal_inline_replacement(original, committed);
+                                (
+                                    original.encode_utf16().count(),
+                                    prefix_utf16,
+                                    del_suffix.chars().count(),
+                                    ins_suffix,
+                                )
+                            }
+                            None => (
+                                ime_state_clone.delete_before,
+                                0,
+                                ime_state_clone.delete_before,
+                                committed,
+                            ),
+                        };
+                    if delete_chars == 0 {
+                        if insert_text.is_empty() {
+                            replaced_surrounding = true;
+                        } else {
+                            commit_text_override = Some(insert_text);
+                        }
+                    } else {
+                        append_key_diagnostic!(
+                            "commit path=replace-surrounding full_utf16={full_utf16} delete_chars={delete_chars} len={}",
+                            insert_text.chars().count()
+                        );
+                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
+                        let outcome = try_replace_surrounding_tsf(
+                            ec,
+                            ctx,
+                            full_utf16,
+                            prefix_utf16,
+                            ime_state_clone.replace_original.as_deref(),
+                            insert_text,
+                        );
+                        match outcome {
+                            SurroundingReplaceOutcome::Replaced => {
+                                committed_written_for_session.set(true);
+                                replaced_surrounding = true;
+                            }
+                            SurroundingReplaceOutcome::Mismatch => {
+                                append_key_diagnostic!(
+                                    "commit path=replace-surrounding-mismatch"
+                                );
+                                replaced_surrounding = true;
+                            }
+                            SurroundingReplaceOutcome::Unavailable => {
+                                // Hosts that do not expose surrounding text over TSF
+                                // (Chromium/Electron, Qt/WeChat, Flutter, terminals)
+                                // receive one atomic Win32 SendInput batch of minimal
+                                // Backspaces followed by Unicode UTF-16 events.
+                                if delete_chars <= 24
+                                    && send_atomic_backspace_and_unicode(delete_chars, insert_text)
                                 {
-                                    return false;
+                                    append_key_diagnostic!(
+                                        "commit path=replace-sendinput delete_chars={delete_chars} len={}",
+                                        insert_text.chars().count()
+                                    );
+                                    committed_written_for_session.set(true);
+                                } else {
+                                    append_key_diagnostic!(
+                                        "commit path=replace-sendinput-skipped delete_chars={delete_chars}"
+                                    );
                                 }
-                                let wide = to_wide(&normalize_commit_newlines(committed));
-                                if range.SetText(ec, 0, &wide).is_err() {
-                                    return false;
-                                }
-                                let _ = range.Collapse(ec, TF_ANCHOR_END);
-                                let mut next = [TF_SELECTION::default()];
-                                next[0].range = std::mem::ManuallyDrop::new(Some(range));
-                                next[0].style.ase = TF_AE_END;
-                                next[0].style.fInterimChar = BOOL::from(false);
-                                let _ = ctx.SetSelection(ec, &next);
-                                std::mem::ManuallyDrop::drop(&mut next[0].range);
-                                true
-                            })
-                    };
-                    unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
-                    if ok {
-                        committed_written_for_session.set(true);
-                        replaced_surrounding = true;
+                                // Never fall through and append duplicate text after
+                                // an un-deleted wrong word.
+                                replaced_surrounding = true;
+                            }
+                        }
                     }
                 }
                 if !replaced_surrounding {
+                    let committed = commit_text_override.unwrap_or(committed);
                     if composition.is_some() {
                         append_key_diagnostic!("commit path=composition len={committed_len}");
                     } else {
@@ -3010,6 +3038,178 @@ pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
     has_visible_state(state) || state.prediction_loading
 }
 
+const KEYTAO_SYNTHETIC_INPUT_TAG: usize = 0x4B54_4352; // "KTCR"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurroundingReplaceOutcome {
+    Replaced,
+    Mismatch,
+    Unavailable,
+}
+
+/// Trims the longest shared Unicode-scalar prefix between `original` and
+/// `committed`, returning `(prefix_utf16_len, delete_suffix, insert_suffix)`.
+fn minimal_inline_replacement<'a>(original: &'a str, committed: &'a str) -> (usize, &'a str, &'a str) {
+    let mut byte_prefix = 0usize;
+    for (o, c) in original.chars().zip(committed.chars()) {
+        if o != c {
+            break;
+        }
+        byte_prefix += o.len_utf8();
+    }
+    let prefix_utf16 = original[..byte_prefix].encode_utf16().count();
+    (prefix_utf16, &original[byte_prefix..], &committed[byte_prefix..])
+}
+
+fn try_replace_surrounding_tsf(
+    ec: u32,
+    ctx: &ITfContext,
+    full_utf16: usize,
+    prefix_utf16: usize,
+    expected_original: Option<&str>,
+    insert_text: &str,
+) -> SurroundingReplaceOutcome {
+    let mut selection = [TF_SELECTION::default()];
+    let mut fetched = 0u32;
+    let outcome = unsafe {
+        if ctx
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            .is_err()
+            || fetched == 0
+        {
+            SurroundingReplaceOutcome::Unavailable
+        } else if let Some(sel_range) = selection[0].range.as_ref() {
+            // Never overwrite an active user selection.
+            if sel_range.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool()) {
+                SurroundingReplaceOutcome::Mismatch
+            } else if let Ok(range) = sel_range.Clone() {
+                let _ = range.Collapse(ec, TF_ANCHOR_START);
+                let requested = -(full_utf16 as i32);
+                let mut shifted = 0;
+                if range
+                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
+                    .is_err()
+                    || shifted != requested
+                {
+                    SurroundingReplaceOutcome::Unavailable
+                } else {
+                    // Verify the text before the caret still matches `expected_original`
+                    // whenever the host allows reading it back.
+                    let mut verified = true;
+                    if let Some(expected) = expected_original {
+                        let expected_wide: Vec<u16> = expected.encode_utf16().collect();
+                        if !expected_wide.is_empty() {
+                            let mut actual = vec![0u16; expected_wide.len()];
+                            let mut actual_len = 0u32;
+                            if range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok()
+                                && actual_len > 0
+                                && actual[..actual_len as usize] != expected_wide[..]
+                            {
+                                verified = false;
+                            }
+                        }
+                    }
+                    if !verified {
+                        SurroundingReplaceOutcome::Mismatch
+                    } else {
+                        if prefix_utf16 > 0 {
+                            let mut adv = 0;
+                            let _ = range.ShiftStart(
+                                ec,
+                                prefix_utf16 as i32,
+                                &mut adv,
+                                std::ptr::null(),
+                            );
+                        }
+                        let wide = to_wide(&normalize_commit_newlines(insert_text));
+                        if range.SetText(ec, 0, &wide).is_err() {
+                            SurroundingReplaceOutcome::Unavailable
+                        } else {
+                            let _ = range.Collapse(ec, TF_ANCHOR_END);
+                            let mut next = [TF_SELECTION::default()];
+                            next[0].range = std::mem::ManuallyDrop::new(Some(range));
+                            next[0].style.ase = TF_AE_END;
+                            next[0].style.fInterimChar = BOOL::from(false);
+                            let _ = ctx.SetSelection(ec, &next);
+                            std::mem::ManuallyDrop::drop(&mut next[0].range);
+                            SurroundingReplaceOutcome::Replaced
+                        }
+                    }
+                }
+            } else {
+                SurroundingReplaceOutcome::Unavailable
+            }
+        } else {
+            SurroundingReplaceOutcome::Unavailable
+        }
+    };
+    unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
+    outcome
+}
+
+fn send_atomic_backspace_and_unicode(delete_chars: usize, insert_text: &str) -> bool {
+    let normalized = normalize_commit_newlines(insert_text);
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    let mut inputs = Vec::with_capacity((delete_chars + units.len()) * 2);
+    for _ in 0..delete_chars {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+    }
+    for unit in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+    }
+    if inputs.is_empty() {
+        return true;
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
+}
+
 fn has_commit(state: &ImeState) -> bool {
     state
         .committed
@@ -3453,6 +3653,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(BOOL::from(false));
             };
+            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+                return Ok(BOOL::from(false));
+            }
             if input_engine_paused(&state) {
                 return Ok(BOOL::from(false));
             }
@@ -3493,7 +3696,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 )
             };
             if schema_shortcut.is_none() && !chord_key && !should_eat_key(vk, composing, mods) {
-                if !composing {
+                if !composing
+                    && unsafe { GetMessageExtraInfo().0 as usize } != KEYTAO_SYNTHETIC_INPUT_TAG
+                {
                     dismiss_idle_prediction_loading(&state);
                 }
                 return Ok(BOOL::from(false));
@@ -3623,6 +3828,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(BOOL::from(false));
             };
+            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+                return Ok(BOOL::from(false));
+            }
             if input_engine_paused(&state) {
                 return Ok(BOOL::from(false));
             }
@@ -4341,6 +4549,26 @@ mod tests {
             &empty_state(),
             false
         ));
+    }
+
+    #[test]
+    fn minimal_inline_replacement_trims_shared_prefix() {
+        assert_eq!(
+            super::minimal_inline_replacement("我要去吃反", "我要去吃饭"),
+            (4, "反", "饭")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("我门明天去吃反", "我们明天去吃饭"),
+            (1, "门明天去吃反", "们明天去吃饭")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("hello", "hello!"),
+            (5, "", "!")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("格试", "格试"),
+            (2, "", "")
+        );
     }
 
     #[test]

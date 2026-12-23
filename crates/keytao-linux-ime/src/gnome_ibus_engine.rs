@@ -384,14 +384,28 @@ impl IBusEngine {
                 )
                 .await;
                 if ime_state.delete_before > 0 {
-                    let _ = IBusEngine::delete_surrounding_text(
-                        ctxt,
-                        -(ime_state.delete_before as i32),
-                        ime_state.delete_before as u32,
-                    )
-                    .await;
+                    let (delete_chars, commit_slice) = match ime_state.replace_original.as_deref() {
+                        Some(original) if !original.is_empty() => {
+                            let (del_suffix, ins_suffix) =
+                                crate::surrounding::minimal_inline_replacement(original, text);
+                            (del_suffix.chars().count(), ins_suffix)
+                        }
+                        _ => (ime_state.delete_before, text.as_str()),
+                    };
+                    if delete_chars > 0 {
+                        let _ = IBusEngine::delete_surrounding_text(
+                            ctxt,
+                            -(delete_chars as i32),
+                            delete_chars as u32,
+                        )
+                        .await;
+                    }
+                    if !commit_slice.is_empty() {
+                        let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(commit_slice)).await;
+                    }
+                } else {
+                    let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
                 }
-                let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
             }
         }
 

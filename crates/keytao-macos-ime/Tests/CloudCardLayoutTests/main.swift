@@ -165,4 +165,24 @@ precondition(InlineCorrection.aiPanelEscapeAction(
 precondition(InlineCorrection.aiPanelEscapeAction(
     hasComposition: false, hasVisibleImePopup: false, hasExternalMarkedText: false, isRepeat: true
 ) == .ignore)
+precondition(InlineCorrection.isTerminalHost(bundleID: "com.googlecode.iterm2"))
+precondition(InlineCorrection.isTerminalHost(bundleID: "com.apple.Terminal"))
+precondition(InlineCorrection.isTerminalHost(bundleID: "com.mitchellh.ghostty"))
+precondition(!InlineCorrection.isTerminalHost(bundleID: "com.tencent.xinWeChat"))
+precondition(!InlineCorrection.isTerminalHost(bundleID: "ink.rea.keytao-app"))
+
+let minimalCjk = InlineCorrection.minimalReplacement(original: "我要去吃反", committed: "我要去吃饭")
+precondition(minimalCjk.prefixUtf16Count == 4)
+precondition(minimalCjk.deleteOriginal == "反")
+precondition(minimalCjk.insertText == "饭")
+precondition(minimalCjk.deleteCharCount == 1)
+
+let minimalMid = InlineCorrection.minimalReplacement(original: "我门明天去吃反", committed: "我们明天去吃饭")
+precondition(minimalMid.prefixUtf16Count == 1)
+precondition(minimalMid.deleteOriginal == "门明天去吃反")
+precondition(minimalMid.insertText == "们明天去吃饭")
+
+let minimalAppend = InlineCorrection.minimalReplacement(original: "hello", committed: "hello!")
+precondition(minimalAppend.deleteCharCount == 0 && minimalAppend.insertText == "!")
+
 print("Inline correction range tests passed")

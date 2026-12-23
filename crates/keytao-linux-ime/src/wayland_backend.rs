@@ -463,6 +463,11 @@ impl App {
     /// `zwp_input_method_v2.commit` prescribes.  Every path that produces a
     /// state goes through here so none of them can forget the preedit.
     fn apply_state_to_input_method(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
+        let surrounding_mismatch = state.delete_before > 0
+            && state
+                .replace_original
+                .as_deref()
+                .is_some_and(|orig| self.surrounding_text.matches_before_cursor(orig) == Some(false));
         if state
             .committed
             .as_deref()
@@ -479,18 +484,32 @@ impl App {
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
                 if state.delete_before > 0 {
-                    if let Some(before_bytes) = state
+                    if surrounding_mismatch {
+                        tracing::debug!("Wayland inline correction skipped: surrounding text mismatch");
+                    } else if let Some(original) = state
                         .replace_original
                         .as_deref()
-                        .map(str::len)
-                        .filter(|&len| len > 0)
+                        .filter(|s| !s.is_empty())
                     {
-                        im.delete_surrounding_text(before_bytes as u32, 0);
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, committed);
+                        if !del_suffix.is_empty() {
+                            im.delete_surrounding_text(del_suffix.len() as u32, 0);
+                        }
+                        if !ins_suffix.is_empty() {
+                            tracing::debug!(
+                                "Wayland commit_string (correction): del={}B ins={} chars",
+                                del_suffix.len(),
+                                ins_suffix.chars().count()
+                            );
+                            im.commit_string(ins_suffix.to_owned());
+                        }
                     }
+                } else {
+                    tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
+                    tracing::trace!("Wayland commit_string: {committed:?}");
+                    im.commit_string(committed.clone());
                 }
-                tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
-                tracing::trace!("Wayland commit_string: {committed:?}");
-                im.commit_string(committed.clone());
             }
         }
         let has_floating_panel =

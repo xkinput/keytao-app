@@ -28,7 +28,7 @@ private final class DraggableAppTileView: NSView, NSDraggingSource {
             iconView.heightAnchor.constraint(equalToConstant: 34),
         ])
 
-        let nameLabel = NSTextField(labelWithString: "KeyTao 输入法（按住此处拖动到「辅助功能」列表）")
+        let nameLabel = NSTextField(labelWithString: "KeyTao 输入法（按住此处拖动到权限列表，仅需授权此项）")
         nameLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         nameLabel.textColor = .labelColor
         nameLabel.lineBreakMode = .byTruncatingTail
@@ -400,9 +400,9 @@ final class AccessibilityPermissionHelper: NSObject, NSWindowDelegate {
         } else {
             updateStatusBadge(text: "未授权", color: .systemOrange)
             if manualCheck {
-                panelMessage?.stringValue = "\(checkedAt) 已检查：系统仍返回未授权。若列表中已有 KeyTao 且开关已打开（升级版本后常见），请先选中旧条目点「−」移除，再把上方 KeyTao 拖入列表并勾选，然后点击「检查状态」或「重启输入法」。"
+                panelMessage?.stringValue = "\(checkedAt) 已检查：系统仍返回未授权。若列表（macOS 27 为「设备控制与数据访问」）中已有旧的 KeyTao 且开关已打开，请先选中旧条目点「−」移除，再把上方灰色星星图标的 KeyTao 拖入列表并勾选，然后点击「检查状态」或「重启输入法」。"
             } else {
-                panelMessage?.stringValue = "在浏览器、Electron 等应用中使用 Tab 一键纠错需要系统「辅助功能」权限。点击「前往授权」打开系统设置后，可直接把上方 KeyTao 拖入列表并勾选；若更新后已勾选仍不生效，请先移除旧条目再重新拖入，授权后重启输入法进程即可生效。"
+                panelMessage?.stringValue = "在浏览器、Electron 等应用中使用 Tab 一键纠错需要系统「辅助功能」（macOS 27 为「设备控制与数据访问」）权限。只需授权上方灰色星星图标的 KeyTao 输入法（无需授权主 App）；点击「前往授权」后可直接把上方卡片拖入列表并勾选，授权后重启输入法进程即可生效。"
             }
             restartButton?.keyEquivalent = ""
             restartButton?.bezelColor = nil

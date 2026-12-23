@@ -556,18 +556,31 @@ impl App {
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
             if state.delete_before > 0 {
-                if let Some(before_bytes) = state
+                if let Some(original) = state
                     .replace_original
                     .as_deref()
-                    .map(str::len)
-                    .filter(|&len| len > 0)
+                    .filter(|s| !s.is_empty())
                 {
-                    ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                    let (del_suffix, ins_suffix) =
+                        crate::surrounding::minimal_inline_replacement(original, committed);
+                    if !del_suffix.is_empty() {
+                        let before_bytes = del_suffix.len();
+                        ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                    }
+                    if !ins_suffix.is_empty() {
+                        tracing::debug!(
+                            "KDE commit_string (correction): del={}B ins={} chars",
+                            del_suffix.len(),
+                            ins_suffix.chars().count()
+                        );
+                        ctx.commit_string(self.serial, ins_suffix.to_owned());
+                    }
                 }
+            } else {
+                tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
+                tracing::trace!("KDE commit_string: {committed:?}");
+                ctx.commit_string(self.serial, committed.clone());
             }
-            tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
-            tracing::trace!("KDE commit_string: {committed:?}");
-            ctx.commit_string(self.serial, committed.clone());
         }
         let has_floating_panel = self.kimpanel.is_some()
             || (self.renderer.is_some()

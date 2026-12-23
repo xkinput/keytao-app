@@ -4164,15 +4164,53 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (text.isNotEmpty()) keyboardView?.onDirectTextCommitted()
     }
 
-    private fun prepareInlineCorrection(connection: InputConnection, state: KeytaoImeState): Boolean {
+    private fun sharedCodePointPrefixLength(a: String, b: String): Int {
+        var idx = 0
+        val limit = minOf(a.length, b.length)
+        while (idx < limit) {
+            val cpA = Character.codePointAt(a, idx)
+            val cpB = Character.codePointAt(b, idx)
+            if (cpA != cpB) break
+            idx += Character.charCount(cpA)
+        }
+        return idx
+    }
+
+    private data class InlineCorrectionPlan(
+        val deleteUtf16: Int,
+        val commitText: String,
+    )
+
+    /**
+     * Verifies the full original span before the cursor, trims any shared
+     * code-point prefix so only the differing suffix is deleted/re-inserted,
+     * and returns the minimal edit plan inside the active batch edit
+     * (or `null` when the correction must be aborted safely).
+     */
+    private fun prepareInlineCorrection(connection: InputConnection, state: KeytaoImeState): InlineCorrectionPlan? {
         if (composing || state.committed.isEmpty() ||
             selectionModeActive || !connection.getSelectedText(0).isNullOrEmpty()
-        ) return false
+        ) return null
         val original = state.replaceOriginal
-        val length = original?.length ?: state.deleteBefore
-        val actual = connection.getTextBeforeCursor(length, 0)?.toString()
-        if (actual != null && original != null && actual != original) return false
-        return connection.deleteSurroundingText(length, 0)
+        if (original != null) {
+            val actual = connection.getTextBeforeCursor(original.length, 0)?.toString()
+            if (actual != null && actual != original) return null
+            val prefixLen = sharedCodePointPrefixLength(original, state.committed)
+            val deleteUtf16 = original.length - prefixLen
+            val insertSuffix = state.committed.substring(prefixLen)
+            connection.finishComposingText()
+            if (deleteUtf16 > 0 && !connection.deleteSurroundingText(deleteUtf16, 0)) {
+                return null
+            }
+            return InlineCorrectionPlan(deleteUtf16, insertSuffix)
+        }
+        connection.finishComposingText()
+        val deleted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
+        } else {
+            connection.deleteSurroundingText(state.deleteBefore, 0)
+        }
+        return if (deleted) InlineCorrectionPlan(state.deleteBefore, state.committed) else null
     }
 
     private fun applyState(state: KeytaoImeState) {
@@ -4204,12 +4242,22 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     // commitText replaces the composing region, so the next composition
                     // starts where the committed text ends.
                     var regionStart = composingRegionStart
-                    val correctionReady = state.deleteBefore == 0 || prepareInlineCorrection(connection, state)
+                    val correctionPlan = if (state.deleteBefore > 0) {
+                        prepareInlineCorrection(connection, state)
+                    } else {
+                        InlineCorrectionPlan(0, state.committed)
+                    }
+                    val correctionReady = correctionPlan != null
                     if (!correctionReady) engine.invalidatePredictionContext()
                     if (correctionReady && state.committed.isNotEmpty()) {
+                        val plan = correctionPlan!!
                         backspaceRestoreStack.clear()
                         restoreAllOnNextDirectionalRestore = false
-                        val inserted = connection.commitText(state.committed, 1)
+                        val inserted = if (plan.commitText.isEmpty()) {
+                            true
+                        } else {
+                            connection.commitText(plan.commitText, 1)
+                        }
                         if (state.deleteBefore > 0 && !inserted) {
                             engine.invalidatePredictionContext()
                         } else {
@@ -4217,7 +4265,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         }
                         composing = false
                         selectionModeActive = false
-                        if (regionStart >= 0) regionStart += state.committed.length
+                        if (regionStart >= 0) {
+                            regionStart = (regionStart - plan.deleteUtf16 + plan.commitText.length).coerceAtLeast(0)
+                        }
                     }
 
                     if (state.preedit.isNotEmpty() && !state.isPackageSwitcher) {

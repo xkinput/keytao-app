@@ -34,6 +34,48 @@ enum InlineCorrection {
         "com.wpsoffice", "com.kingsoft.wpsoffice",
     ]
 
+    private static let terminalHostBundleTokens: [String] = [
+        "com.googlecode.iterm2", "com.apple.terminal",
+        "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+        "org.alacritty", "com.github.wez.wezterm",
+        "dev.warp.",
+    ]
+
+    static func isTerminalHost(bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        let lower = bundleID.lowercased()
+        return terminalHostBundleTokens.contains { lower.contains($0) }
+    }
+
+    struct MinimalDelta: Equatable {
+        let prefixUtf16Count: Int
+        let deleteOriginal: String
+        let insertText: String
+
+        var deleteCharCount: Int { deleteOriginal.count }
+        var deleteUtf16Count: Int { deleteOriginal.utf16.count }
+    }
+
+    /// Trims the longest shared grapheme-cluster prefix between `original` and
+    /// `committed` so hosts delete and re-insert only the differing suffix
+    /// (e.g. "我要去吃反" -> "我要去吃饭" deletes 1 char "反" and inserts "饭")
+    /// while callers still verify the full `original` before mutating.
+    static func minimalReplacement(original: String, committed: String) -> MinimalDelta {
+        var origIdx = original.startIndex
+        var commIdx = committed.startIndex
+        while origIdx < original.endIndex && commIdx < committed.endIndex
+                && original[origIdx] == committed[commIdx] {
+            origIdx = original.index(after: origIdx)
+            commIdx = committed.index(after: commIdx)
+        }
+        let prefixUtf16 = original[..<origIdx].utf16.count
+        return MinimalDelta(
+            prefixUtf16Count: prefixUtf16,
+            deleteOriginal: String(original[origIdx...]),
+            insertText: String(committed[commIdx...])
+        )
+    }
+
     /// Hosts whose `NSTextInputClient.insertText(_:replacementRange:)` ignores or
     /// mis-handles a non-NSNotFound replacement range (Chromium/Electron, Qt such as
     /// macOS WeChat 4.x / Telegram, Flutter, JetBrains, terminals) and must use

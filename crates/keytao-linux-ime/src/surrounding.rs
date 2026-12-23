@@ -35,6 +35,14 @@ impl SurroundingText {
         self.pending = None;
     }
 
+    /// Verify that the authoritative surrounding text immediately before the
+    /// cursor ends with `expected`. Returns `None` when the host has not
+    /// provided a valid collapsed snapshot.
+    pub fn matches_before_cursor(&self, expected: &str) -> Option<bool> {
+        let snapshot = self.current.as_ref()?;
+        Some(snapshot.text[..snapshot.cursor].ends_with(expected))
+    }
+
     /// Consume one authoritative snapshot. Repeats must wait for a new one;
     /// otherwise a delayed reply could make us cut into a multibyte scalar.
     pub fn take_delete(&mut self, backward: bool) -> Option<(u32, u32)> {
@@ -49,9 +57,23 @@ impl SurroundingText {
     }
 }
 
+/// Trim the longest shared Unicode-scalar prefix between `original` and
+/// `committed` so surrounding-text deletions and commits touch only the
+/// differing suffix (e.g. "我要去吃反" -> "我要去吃饭" deletes "反" and commits "饭").
+pub fn minimal_inline_replacement<'a>(original: &'a str, committed: &'a str) -> (&'a str, &'a str) {
+    let mut byte_prefix = 0usize;
+    for (o, c) in original.chars().zip(committed.chars()) {
+        if o != c {
+            break;
+        }
+        byte_prefix += o.len_utf8();
+    }
+    (&original[byte_prefix..], &committed[byte_prefix..])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SurroundingText;
+    use super::{minimal_inline_replacement, SurroundingText};
 
     fn snapshot(text: &str, cursor: u32) -> SurroundingText {
         let mut state = SurroundingText::default();
@@ -113,6 +135,27 @@ mod tests {
         assert_eq!(SurroundingText::default().take_delete(true), None);
         assert_eq!(snapshot("中", 0).take_delete(true), None);
         assert_eq!(snapshot("中", 3).take_delete(false), None);
+    }
+
+    #[test]
+    fn surrounding_match_and_minimal_inline_replacement() {
+        let text = "我要去吃反";
+        let state = snapshot(text, text.len() as u32);
+        assert_eq!(state.matches_before_cursor("我要去吃反"), Some(true));
+        assert_eq!(state.matches_before_cursor("吃反"), Some(true));
+        assert_eq!(state.matches_before_cursor("吃饭"), Some(false));
+        assert_eq!(SurroundingText::default().matches_before_cursor("吃反"), None);
+
+        assert_eq!(
+            minimal_inline_replacement("我要去吃反", "我要去吃饭"),
+            ("反", "饭")
+        );
+        assert_eq!(
+            minimal_inline_replacement("我门明天去吃反", "我们明天去吃饭"),
+            ("门明天去吃反", "们明天去吃饭")
+        );
+        assert_eq!(minimal_inline_replacement("hello", "hello!"), ("", "!"));
+        assert_eq!(minimal_inline_replacement("格试", "格试"), ("", ""));
     }
 
     #[test]
