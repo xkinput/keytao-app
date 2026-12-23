@@ -1039,7 +1039,8 @@ impl CandidateWindow {
         let started = (!self.visible && runtime_log::enabled(Level::Info)).then(Instant::now);
         let has_content = deployment_hint.is_some()
             || !ime_state.candidates.is_empty()
-            || !ime_state.preedit.is_empty();
+            || !ime_state.preedit.is_empty()
+            || ime_state.prediction_loading;
         if !has_content {
             self.hide();
             return false;

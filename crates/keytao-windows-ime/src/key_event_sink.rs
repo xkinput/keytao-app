@@ -1999,7 +1999,7 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     }
 
     if !update.reposition_only {
-        if has_visible_state(&update.ime_state) {
+        if has_visible_panel_state(&update.ime_state) {
             ensure_layout_sink(shared_state, &update.context);
         } else {
             clear_layout_sink(shared_state);
@@ -2011,7 +2011,7 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     let (has_visible_panel, skip_accessibility) = {
         let st = shared_state.borrow();
         let has_visible_panel =
-            has_visible_state(&update.ime_state) || st.deployment_hint.is_some();
+            has_visible_panel_state(&update.ime_state) || st.deployment_hint.is_some();
         // On background layout retries, avoid repeating MSAA/UIA queries when
         // a real Accessibility/System caret is already displayed; only let a
         // fresh TSF Probe upgrade the position.
@@ -2048,8 +2048,9 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
             st.caret_retry_active = false;
         }
         st.caret_retry_mode_hint = update.show_mode_hint && should_arm_caret_reprobe(caret_source);
-        st.panel_context = (has_visible_state(&update.ime_state) || st.deployment_hint.is_some())
-            .then(|| update.context.clone());
+        st.panel_context =
+            (has_visible_panel_state(&update.ime_state) || st.deployment_hint.is_some())
+                .then(|| update.context.clone());
     }
     if caret_source == Some(CaretSource::Probe) {
         crate::state::stop_caret_reprobe(shared_state);
@@ -2217,7 +2218,7 @@ fn apply_ime_state(
         // commit/inline path, and never run the preedit range-clearing helper.
         if plan.target != CompositionTarget::None
             || committed.is_some()
-            || !has_visible_state(&ime_state_clone)
+            || !has_visible_panel_state(&ime_state_clone)
         {
             finish_panel_anchor(ec, panel_anchor.take(), client_id, &state_arc_for_session);
         }
@@ -2499,9 +2500,9 @@ fn apply_ime_state(
             // and while continuing a non-embedded composition in the same
             // context (no document edit moved the caret).
             let mode_only_update = (mode_changed || ime_state_clone.switch_hint.is_some())
-                && !has_visible_state(&ime_state_clone);
+                && !has_visible_panel_state(&ime_state_clone);
             if committed.is_some()
-                || (!has_visible_state(&ime_state_clone) && !mode_only_update)
+                || (!has_visible_panel_state(&ime_state_clone) && !mode_only_update)
                 || (composition.is_none() && !mode_only_update && !same_panel_context)
             {
                 st.last_caret = None;
@@ -2540,7 +2541,7 @@ fn apply_ime_state(
         }
         Ok(())
     };
-    if has_visible_state(&ime_state) {
+    if has_visible_panel_state(&ime_state) {
         ensure_layout_sink(&state_arc, context);
     }
     state_arc.borrow_mut().pending_ime_apply = Some(PendingImeApply {
@@ -2596,35 +2597,50 @@ fn apply_ime_state(
     } else {
         flush_pending_ime_ui(&state_arc);
         let should_poll_prediction = committed_for_retry.is_some()
+            || ime_state.prediction_loading
             || (!ime_state.preedit.is_empty()
                 && !ime_state.prediction
                 && ime_state.cloud_start.is_none());
-        let mut st = state_arc.borrow_mut();
         if should_poll_prediction {
-            st.prediction_poll_ticks = 48;
+            {
+                let mut st = state_arc.borrow_mut();
+                st.prediction_poll_ticks = PREDICTION_POLL_INITIAL_TICKS;
+                st.prediction_context = Some(context.clone());
+            }
             let weak = std::rc::Rc::downgrade(&state_arc);
-            if let Some(win) = st.candidate_win.as_mut() {
+            let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
                 win.arm_prediction_poll(&weak);
-            }
+            });
         } else if ime_state.prediction || ime_state.cloud_start.is_some() {
-            st.prediction_poll_ticks = 0;
-            if let Some(win) = st.candidate_win.as_mut() {
-                win.disarm_prediction_poll();
+            {
+                let mut st = state_arc.borrow_mut();
+                st.prediction_poll_ticks = 0;
+                st.prediction_context = None;
             }
+            let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
+                win.disarm_prediction_poll();
+            });
         }
     }
     session_result
 }
 
+/// 50ms/tick × 140 = 7.0s — covers adaptive post-commit debounce (650ms–1100ms)
+/// plus cloud prediction round-trip latency before giving up.
+const PREDICTION_POLL_INITIAL_TICKS: u16 = 140;
+/// Floor of 4.0s remaining ticks whenever the backend reports active loading.
+const PREDICTION_POLL_LOADING_MIN_TICKS: u16 = 80;
+
 /// Bounded poll called by `PREDICTION_POLL_TIMER_ID` after a key or commit so
 /// asynchronously arriving cloud predictions from `keytao-windows-ime-server`
 /// appear in the candidate window without spawning threads inside TSF.
 pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
-    let (runtime, context, client_id, prev_sig) = {
+    let (runtime, context, client_id, input_generation, prev_sig) = {
         let Ok(mut st) = shared_state.try_borrow_mut() else {
             return true;
         };
         if st.prediction_poll_ticks == 0 {
+            st.prediction_context = None;
             return false;
         }
         st.prediction_poll_ticks -= 1;
@@ -2637,14 +2653,18 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         }
         let Some(runtime) = st.runtime.clone() else {
             st.prediction_poll_ticks = 0;
+            st.prediction_context = None;
             return false;
         };
         let Some(context) = st
             .panel_context
             .clone()
             .or_else(|| st.composition_context.clone())
+            .or_else(|| st.prediction_context.clone())
+            .or_else(|| st.key_context.clone())
         else {
             st.prediction_poll_ticks = 0;
+            st.prediction_context = None;
             return false;
         };
         let sig = st.ime_state.as_ref().map(|ime| {
@@ -2657,10 +2677,17 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
                 ime.candidates.last().map(|c| c.text.clone()),
             )
         });
-        (runtime, context, st.client_id, sig)
+        (runtime, context, st.client_id, st.input_generation, sig)
     };
     let latest = runtime.state();
-    let has_cloud_update = latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
+    if shared_state
+        .try_borrow()
+        .is_ok_and(|st| st.input_generation != input_generation)
+    {
+        return false;
+    }
+    let has_cloud_update =
+        latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
     let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.1);
     if has_cloud_update || was_loading {
         let next_sig = Some((
@@ -2673,9 +2700,13 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         ));
         if next_sig != prev_sig {
             let keep_polling = latest.prediction_loading;
-            if !keep_polling {
-                if let Ok(mut st) = shared_state.try_borrow_mut() {
+            if let Ok(mut st) = shared_state.try_borrow_mut() {
+                if keep_polling {
+                    st.prediction_poll_ticks =
+                        st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
+                } else {
                     st.prediction_poll_ticks = 0;
+                    st.prediction_context = None;
                 }
             }
             let _ = apply_ime_state(&context, client_id, shared_state, latest, false, true, None);
@@ -2684,18 +2715,58 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
             }
         } else if latest.prediction_loading {
             if let Ok(mut st) = shared_state.try_borrow_mut() {
-                if st.prediction_poll_ticks < 20 {
-                    st.prediction_poll_ticks = 20;
-                }
-                if let Some(win) = st.candidate_win.as_mut() {
-                    win.refresh_pointer();
-                }
+                st.prediction_poll_ticks =
+                    st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
             }
+            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                win.refresh_pointer();
+            });
         }
     }
-    shared_state
+    let keep_alive = shared_state
         .try_borrow()
-        .is_ok_and(|st| st.prediction_poll_ticks > 0)
+        .is_ok_and(|st| st.prediction_poll_ticks > 0);
+    if !keep_alive {
+        if let Ok(mut st) = shared_state.try_borrow_mut() {
+            st.prediction_context = None;
+        }
+    }
+    keep_alive
+}
+
+fn dismiss_idle_prediction_loading(shared_state: &SharedState) {
+    let hide_loading_only = {
+        let Ok(mut st) = shared_state.try_borrow_mut() else {
+            return;
+        };
+        if st.prediction_poll_ticks == 0
+            && !st
+                .ime_state
+                .as_ref()
+                .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime))
+        {
+            return;
+        }
+        st.prediction_poll_ticks = 0;
+        st.prediction_context = None;
+        let loading_only = st
+            .ime_state
+            .as_ref()
+            .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime));
+        if loading_only {
+            if let Some(ime) = st.ime_state.as_mut() {
+                ime.prediction_loading = false;
+            }
+            st.panel_context = None;
+        }
+        loading_only
+    };
+    let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+        win.disarm_prediction_poll();
+        if hide_loading_only {
+            win.hide();
+        }
+    });
 }
 
 /// Re-run the caret query for the context the panel is anchored to.
@@ -2731,7 +2802,7 @@ pub(crate) fn reposition_ime_windows(
         return true;
     };
     if client_id == 0
-        || (!has_visible_state(&ime_state)
+        || (!has_visible_panel_state(&ime_state)
             && !show_mode_hint
             && shared_state.borrow().deployment_hint.is_none())
     {
@@ -2850,7 +2921,7 @@ pub(crate) fn flush_layout_reposition(shared_state: &SharedState) {
     let context = {
         let mut st = shared_state.borrow_mut();
         if !std::mem::take(&mut st.layout_reposition_pending)
-            || !st.ime_state.as_ref().is_some_and(has_visible_state)
+            || !st.ime_state.as_ref().is_some_and(has_visible_panel_state)
         {
             return;
         }
@@ -2909,7 +2980,7 @@ fn input_engine_paused(shared_state: &SharedState) -> bool {
             || state.panel_anchor.is_some()
             || state.deferred_context.is_some()
             || state.pending_ime_apply.is_some()
-            || state.ime_state.as_ref().is_some_and(has_visible_state);
+            || state.ime_state.as_ref().is_some_and(has_visible_panel_state);
         (has_input, state.reload_needed_cached())
     };
     if has_input {
@@ -2933,6 +3004,10 @@ fn poll_pending_key_state(shared_state: &SharedState) {
 
 pub(crate) fn has_visible_state(state: &ImeState) -> bool {
     !state.preedit.is_empty() || !state.candidates.is_empty()
+}
+
+pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
+    has_visible_state(state) || state.prediction_loading
 }
 
 fn has_commit(state: &ImeState) -> bool {
@@ -2997,7 +3072,7 @@ fn should_hold_panel_anchor(
     has_caret: bool,
 ) -> bool {
     target == CompositionTarget::None
-        && has_visible_state(state)
+        && has_visible_panel_state(state)
         && (state.is_package_switcher() || !has_caret)
 }
 
@@ -3418,6 +3493,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 )
             };
             if schema_shortcut.is_none() && !chord_key && !should_eat_key(vk, composing, mods) {
+                if !composing {
+                    dismiss_idle_prediction_loading(&state);
+                }
                 return Ok(BOOL::from(false));
             }
             if input_is_blocked(&state, pic) {
@@ -3910,7 +3988,7 @@ impl ITfTextLayoutSink_Impl for TextLayoutSink_Impl {
                 let mut st = state.borrow_mut();
                 // A first GetTextExt can return TF_E_NOLAYOUT before a popup
                 // has ever been shown. Its later layout event must recover it.
-                let has_content = st.ime_state.as_ref().is_some_and(has_visible_state)
+                let has_content = st.ime_state.as_ref().is_some_and(has_visible_panel_state)
                     && st
                         .panel_context
                         .as_ref()
@@ -4262,6 +4340,24 @@ mod tests {
             CompositionTarget::None,
             &empty_state(),
             false
+        ));
+    }
+
+    #[test]
+    fn prediction_loading_shows_panel_and_anchor_without_marking_composing() {
+        let mut loading = empty_state();
+        loading.prediction_loading = true;
+        assert!(!super::has_visible_state(&loading));
+        assert!(super::has_visible_panel_state(&loading));
+        assert!(should_hold_panel_anchor(
+            CompositionTarget::None,
+            &loading,
+            false
+        ));
+        assert!(!should_hold_panel_anchor(
+            CompositionTarget::None,
+            &loading,
+            true
         ));
     }
 

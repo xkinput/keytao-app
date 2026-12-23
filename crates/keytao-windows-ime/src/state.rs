@@ -145,7 +145,8 @@ pub struct TsfState {
     pub panel_context: Option<ITfContext>,
     pub embedded_mode_cached: bool,
     pub layout_reposition_pending: bool,
-    pub(crate) prediction_poll_ticks: u8,
+    pub(crate) prediction_poll_ticks: u16,
+    pub(crate) prediction_context: Option<ITfContext>,
     pub ime_state: Option<ImeState>,
     deployment_state: DeploymentState,
     pub(crate) deployment_hint: Option<String>,
@@ -333,6 +334,7 @@ impl TsfState {
             embedded_mode_cached: false,
             layout_reposition_pending: false,
             prediction_poll_ticks: 0,
+            prediction_context: None,
             ime_state: None,
             deployment_state: DeploymentState::default(),
             deployment_hint: None,
@@ -1932,7 +1934,8 @@ pub(crate) fn update_ime_windows(
     with_detached_windows(shared_state, false, |candidate_win, mode_hint_win| {
         let show = deployment_hint.is_some()
             || !ime_state.candidates.is_empty()
-            || !ime_state.preedit.is_empty();
+            || !ime_state.preedit.is_empty()
+            || ime_state.prediction_loading;
         if show && allow_candidate_window {
             if let Some((caret, source)) = caret {
                 if candidate_win.show(
@@ -2054,9 +2057,11 @@ pub(crate) fn refresh_deployment_hint(shared_state: &SharedState) {
             st.deployment_hint.is_some(),
             changed,
             st.key_context.clone().or_else(|| st.panel_context.clone()),
-            st.ime_state
-                .as_ref()
-                .is_some_and(|state| !state.preedit.is_empty() || !state.candidates.is_empty()),
+            st.ime_state.as_ref().is_some_and(|state| {
+                !state.preedit.is_empty()
+                    || !state.candidates.is_empty()
+                    || state.prediction_loading
+            }),
         )
     };
     if !has_hint && !changed {
@@ -2195,11 +2200,12 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         st.prediction_poll_ticks = 0;
-        if let Some(win) = st.candidate_win.as_mut() {
-            win.disarm_prediction_poll();
-        }
+        st.prediction_context = None;
         (st.panel_anchor.take(), st.client_id)
     };
+    let _ = with_detached_windows(shared_state, false, |win, _| {
+        win.disarm_prediction_poll();
+    });
     let active_composition = take_active_composition(shared_state);
     if let Some(anchor) = anchor {
         request_panel_anchor_end(shared_state, anchor, client_id);
@@ -2265,6 +2271,8 @@ fn take_active_composition(
         .map(|(composition, context)| (context, composition, st.client_id));
     st.ime_state = None;
     st.panel_context = None;
+    st.prediction_poll_ticks = 0;
+    st.prediction_context = None;
     st.last_caret = None;
     st.last_shown_caret = None;
     st.layout_reposition_pending = false;
