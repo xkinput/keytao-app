@@ -660,4 +660,44 @@ void main() {
     expect(androidCalls, isEmpty);
     expect(c.error, isNull);
   });
+
+  test(
+    'cloud prediction settings load and toggle on Linux, Windows, and macOS',
+    () async {
+      for (final platform in [
+        BridgePlatform.linux,
+        BridgePlatform.windows,
+        BridgePlatform.macOs,
+      ]) {
+        core.cloudPredictionSettings = const CloudPredictionSettingsDto(
+          enabled: false,
+          composing: true,
+          trigger: CloudPredictionTriggerDto.auto,
+          delayMs: 650,
+          digitSelect: false,
+          contextChars: 24,
+        );
+        final c = create(platform)
+          ..accountUser = const AccountUserDto(id: 1, name: 'tester');
+
+        expect(await c.refreshState(), isTrue);
+        await settle();
+
+        expect(
+          c.cloudPredictionSettings,
+          isNotNull,
+          reason: 'cloudPredictionSettings should load on $platform',
+        );
+        expect(c.cloudPredictionSettings!.enabled, isFalse);
+
+        expect(
+          await c.saveCloudPrediction(enabled: true),
+          isTrue,
+          reason: 'saveCloudPrediction should work on $platform',
+        );
+        expect(c.cloudPredictionSettings!.enabled, isTrue);
+        expect(core.cloudPredictionSettings.enabled, isTrue);
+      }
+    },
+  );
 }

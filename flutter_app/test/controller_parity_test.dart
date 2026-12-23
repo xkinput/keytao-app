@@ -136,6 +136,15 @@ class FakeCore implements RustLibApi {
   bool inputEngineEnabled = true;
   SchemaListDto previewSchemaList = const SchemaListDto(current: null, schemas: []);
   int? configuredCandidatePageSize;
+  CloudPredictionSettingsDto cloudPredictionSettings =
+      const CloudPredictionSettingsDto(
+        enabled: false,
+        composing: true,
+        trigger: CloudPredictionTriggerDto.auto,
+        delayMs: 650,
+        digitSelect: false,
+        contextChars: 24,
+      );
   String? previewResult;
   int previewCalls = 0;
   int onboardingWrites = 0;
@@ -199,6 +208,16 @@ class FakeCore implements RustLibApi {
       configuredCandidatePageSize;
   @override
   Future<int?> crateApiCoreSetCandidatePageSize({int? size}) async => size;
+  @override
+  Future<CloudPredictionSettingsDto>
+  crateApiCoreGetCloudPredictionSettings() async => cloudPredictionSettings;
+  @override
+  Future<CloudPredictionSettingsDto> crateApiCoreSetCloudPredictionSettings({
+    required CloudPredictionSettingsDto settings,
+  }) async {
+    cloudPredictionSettings = settings;
+    return settings;
+  }
   @override
   Future<List<InstalledPackageDto>> crateApiCoreListInstalledPackages() async =>
       [];
