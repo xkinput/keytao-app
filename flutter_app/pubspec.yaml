@@ -1,7 +1,7 @@
 name: keytao
 description: "KeyTao cross-platform input method and scheme manager."
 publish_to: 'none'
-version: 3.0.4-alpha.6+3000004
+version: 3.0.4-alpha.7+3000004
 
 environment:
   sdk: ^3.13.4
