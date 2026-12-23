@@ -1719,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-app-core"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "crc32fast",
  "dirs",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-linux-ime"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "dirs",
  "freetype-rs",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-schema-logo"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "image",
  "resvg",
@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-setup-helper"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "embed-resource",
  "fontdb",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime-server"
-version = "3.0.4-alpha.5"
+version = "3.0.4-alpha.6"
 dependencies = [
  "keytao-app-core",
  "keytao-core",
