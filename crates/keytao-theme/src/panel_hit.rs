@@ -211,9 +211,14 @@ pub fn layout(g: &PanelGeometry) -> PanelHitAreas {
         if !g.vertical {
             x += g.gap;
         }
+        let button_y = if g.vertical {
+            y
+        } else {
+            y + ((g.option_height - g.nav_button) * 0.5).max(0.0)
+        };
         let button = |x| PanelRect {
             x,
-            y,
+            y: button_y,
             width: g.nav_button,
             height: g.nav_button,
         };
@@ -476,9 +481,10 @@ mod tests {
     #[test]
     fn next_page_button_follows_the_last_candidate() {
         let areas = horizontal(&[50.0], 1.0, true);
-        // Candidate 10..60, then gap + extra gap: button at 68..88.
-        assert_eq!(areas.click_at(66.0, 10.0), None);
-        assert_eq!(areas.click_at(70.0, 10.0), Some(PanelClick::NextPage));
+        // Candidate 10..60 (y 8..38), then gap + extra gap: button at x 68..88, centered y 13..33.
+        assert_eq!(areas.click_at(66.0, 20.0), None);
+        assert_eq!(areas.click_at(70.0, 10.0), None);
+        assert_eq!(areas.click_at(70.0, 20.0), Some(PanelClick::NextPage));
         assert_eq!(areas.previous_page, None);
     }
 

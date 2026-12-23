@@ -1228,7 +1228,7 @@ impl PanelRenderer {
         let mut y = panel_pad_top;
         if let Some(preedit) = model.preedit.as_ref() {
             let preedit_top = y + (header_row_height - preedit_size) * 0.5;
-            let baseline = preedit_top + preedit_size;
+            let baseline = self.centered_line_baseline(y, header_row_height, preedit_size);
             if theme.ui.hide_candidate_panel {
                 draw_rounded_rect(
                     &mut pm,
@@ -1522,7 +1522,7 @@ impl PanelRenderer {
                 top + stacked.comment_baseline,
             )
         } else {
-            let baseline = y + (height + font_size) * 0.5 - self.s(4.0);
+            let baseline = self.centered_line_baseline(y, height, font_size);
             (
                 label_x + self.text_width(&candidate.label, label_size) + inline_gap,
                 baseline,
@@ -1627,15 +1627,30 @@ impl PanelRenderer {
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
     ) {
-        let baseline = rect.y + (rect.height + font_size) * 0.5 - self.s(4.0);
+        let (left, top, right, bottom) = self.text_bounds(glyph, font_size);
+        let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
+        let baseline = (rect.y + (rect.height - (bottom - top)) * 0.5 - top).round();
         self.draw_text(
             pm,
             glyph,
-            rect.x + rect.width * 0.35,
+            x,
             baseline,
             bgra(theme.navigation.foreground),
             font_size,
         );
+    }
+
+    fn centered_line_baseline(&self, y: f32, height: f32, size: f32) -> f32 {
+        for sample in ['中', '候', 'H'] {
+            if let Some(layout) = self.layout_glyph(sample, size) {
+                if layout.width > 0 && layout.rows > 0 {
+                    let top = -layout.top;
+                    let bottom = top + layout.rows as f32;
+                    return (y + (height - (bottom - top)) * 0.5 - top).round();
+                }
+            }
+        }
+        (y + height * 0.5 + size * 0.38).round()
     }
 
     fn ellipsis(&self) -> &'static str {
@@ -2494,5 +2509,104 @@ mod tests {
 
         assert!(scaled_width > normal_width);
         assert!(scaled_height > normal_height);
+    }
+
+    #[test]
+    fn inline_candidate_and_navigation_glyphs_are_vertically_centered() {
+        let Some(source) = load_font() else {
+            eprintln!("skipping vertical alignment test: no CJK font found");
+            return;
+        };
+        let color = |red, green, blue| RgbaColor {
+            red,
+            green,
+            blue,
+            alpha: 255,
+        };
+        let mut state = ImeState::empty();
+        state.candidates = vec![
+            Candidate {
+                text: "这".into(),
+                comment: None,
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "只能".into(),
+                comment: Some("~a".into()),
+                ..Candidate::default()
+            },
+        ];
+        state.is_last_page = false;
+
+        for scale in [1.0_f32, 2.0] {
+            let Some(mut renderer) = PanelRenderer::with_scale(source.clone(), scale) else {
+                eprintln!("skipping vertical alignment test: font source could not be reopened");
+                return;
+            };
+            for font_size in [14.0_f32, 17.0, 22.0] {
+                let mut theme = keytao_theme::ResolvedImeTheme::default();
+                theme.panel.shadow = false;
+                theme.panel.orientation = PanelOrientation::Horizontal;
+                theme.candidate.comment_position = CommentPosition::Inline;
+                theme.candidate.min_height = 28.0;
+                theme.candidate.padding_y = 4.0;
+                theme.font.size = font_size;
+                theme.panel.background = color(20, 24, 30);
+                theme.candidate.selected_background = color(40, 60, 80);
+                theme.candidate.selected_foreground = color(0, 255, 0);
+                theme.navigation.foreground = color(255, 0, 255);
+
+                let (pixels, width, _, areas) =
+                    renderer.render_themed(&state, 1920.0 * scale, &theme, false);
+                let rect = areas.candidates[0];
+                let nav_rect = areas.next_page.expect("next page button should be visible");
+
+                let y_span = |target: RgbaColor, bounds: PanelRect| {
+                    let min_x = bounds.x.floor() as usize;
+                    let max_x = (bounds.x + bounds.width).ceil() as usize;
+                    let min_y = bounds.y.floor() as usize;
+                    let max_y = (bounds.y + bounds.height).ceil() as usize;
+                    let mut top = usize::MAX;
+                    let mut bottom = 0usize;
+                    for py in min_y..max_y {
+                        for px in min_x..max_x {
+                            let off = (py * width as usize + px) * 4;
+                            let p = &pixels[off..off + 4];
+                            // Identify glyphs blended toward the bright channel-distinct foreground.
+                            let matches = if target.green == 255 {
+                                p[1] > 180 && p[2] < 100
+                            } else {
+                                p[2] > 160 && p[0] > 160 && p[1] < 100
+                            };
+                            if matches {
+                                top = top.min(py);
+                                bottom = bottom.max(py);
+                            }
+                        }
+                    }
+                    assert!(
+                        top <= bottom,
+                        "expected visible glyph pixels at scale={scale} font_size={font_size}"
+                    );
+                    (top as f32, bottom as f32)
+                };
+
+                let (word_top, word_bottom) = y_span(theme.candidate.selected_foreground, rect);
+                let word_top_gap = word_top - rect.y;
+                let word_bottom_gap = (rect.y + rect.height - 1.0) - word_bottom;
+                assert!(
+                    (word_top_gap - word_bottom_gap).abs() <= 2.5 * scale,
+                    "candidate glyph off-center at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
+                );
+
+                let (nav_top, nav_bottom) = y_span(theme.navigation.foreground, nav_rect);
+                let nav_top_gap = nav_top - rect.y;
+                let nav_bottom_gap = (rect.y + rect.height - 1.0) - nav_bottom;
+                assert!(
+                    (nav_top_gap - nav_bottom_gap).abs() <= 2.0 * scale,
+                    "navigation glyph off-center at scale={scale} font_size={font_size}: top_gap={nav_top_gap}, bottom_gap={nav_bottom_gap}"
+                );
+            }
+        }
     }
 }
