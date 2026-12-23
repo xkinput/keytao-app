@@ -2613,10 +2613,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let canShowCloud = keyboardVisible && predictionAccess && inputAvailable
             && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
         let candidates = canShowCloud ? currentState.cloudCandidates : []
-        let loading = aiPanel == nil && canShowCloud && currentState.predictionLoading && candidates.isEmpty
-        let postCommit = aiPanel == nil
-            && ((currentState.prediction && !candidates.isEmpty) || (loading && !currentState.hasComposition))
-        let fused = aiPanel == nil && !postCommit && (!candidates.isEmpty || loading)
+        let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
+        let fused = aiPanel == nil && !postCommit && !candidates.isEmpty
         let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
         let delta = inset - keyboardCloudInset.constant
         let visible = postCommit || fused
@@ -2624,11 +2622,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         cloudBarVisible = visible
         keyboardView.replacesToolbarWithCloudBar = postCommit
         if visible {
-            cloudBar.update(candidates: candidates, loading: loading, postCommit: postCommit, theme: currentTheme)
+            cloudBar.update(candidates: candidates, postCommit: postCommit, theme: currentTheme)
             if cloudBar.isHidden { cloudBar.alpha = animate ? 0 : 1 }
             cloudBar.isHidden = false
         } else if !animate {
-            cloudBar.update(candidates: [], loading: false, postCommit: false, theme: currentTheme)
+            cloudBar.update(candidates: [], postCommit: false, theme: currentTheme)
             cloudBar.isHidden = true
         }
         cloudBar.isUserInteractionEnabled = visible && !candidates.isEmpty
@@ -2648,7 +2646,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.view.layoutIfNeeded()
             }, completion: { [weak self] _ in
                 guard let self, !self.cloudBarVisible else { return }
-                self.cloudBar.update(candidates: [], loading: false, postCommit: false, theme: self.currentTheme)
+                self.cloudBar.update(candidates: [], postCommit: false, theme: self.currentTheme)
                 self.cloudBar.isHidden = true
             })
         } else {

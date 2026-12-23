@@ -432,6 +432,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
     private var toolbarRects: [ToolbarRect] = []
     private var candidateExpandRect: CGRect?
+    private var aiSparkleDisplayLink: CADisplayLink?
+    private var aiSparkleStartTime: CFTimeInterval = 0
     private var inlineCandidateViewport: CGRect = .zero
     private var candidateScrollX: CGFloat = 0
     private var candidateContentWidth: CGFloat = 0
@@ -821,6 +823,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             navigate(to: .emptyCandidates)
         }
         self.state = state
+        syncAiSparkleAnimation()
         invalidateLayoutAndDisplay()
         prunePressFxSnapshots()
         if pressFxLayer?.markSnapshotsStale() == true { startPressFxDisplayLink() }
@@ -1422,9 +1425,47 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyPressAnimations.removeAll()
             keyPressLastTimestamp = 0
             stopMotionDisplayLink()
+            stopAiSparkleAnimation()
             contentTransitionProgress = 1
             tabIndicatorFromRect = nil
+        } else {
+            syncAiSparkleAnimation()
         }
+    }
+
+    private func syncAiSparkleAnimation() {
+        let shouldAnimate = state.predictionLoading && window != nil && !UIAccessibility.isReduceMotionEnabled
+        if shouldAnimate {
+            if aiSparkleDisplayLink == nil {
+                aiSparkleStartTime = CACurrentMediaTime()
+                let link = CADisplayLink(target: self, selector: #selector(tickAiSparkleAnimation))
+                link.preferredFramesPerSecond = 30
+                link.add(to: .main, forMode: .common)
+                aiSparkleDisplayLink = link
+            }
+        } else {
+            stopAiSparkleAnimation()
+        }
+    }
+
+    private func stopAiSparkleAnimation() {
+        aiSparkleDisplayLink?.invalidate()
+        aiSparkleDisplayLink = nil
+    }
+
+    @objc private func tickAiSparkleAnimation() {
+        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+    }
+
+    private func aiSparklePhase() -> CGFloat? {
+        guard state.predictionLoading else { return nil }
+        if UIAccessibility.isReduceMotionEnabled { return 0.5 }
+        let elapsed = CACurrentMediaTime() - aiSparkleStartTime
+        return CGFloat((elapsed / 1.3).truncatingRemainder(dividingBy: 1.0))
+    }
+
+    private func aiSparkleAccentColor() -> UIColor {
+        theme.mobile.candidateBar.selectedForeground.uiColor
     }
 
     override func draw(_ rect: CGRect) {
@@ -3344,9 +3385,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .fullHeightSymbolKeyboard:
             return
         case .candidates:
+            let aiBadgeReserve: CGFloat = state.predictionLoading ? 28 : 0
             if let context = UIGraphicsGetCurrentContext() {
                 context.saveGState()
-                UIBezierPath(rect: inlineCandidateViewport).addClip()
+                let clipRect = CGRect(
+                    x: inlineCandidateViewport.minX,
+                    y: inlineCandidateViewport.minY,
+                    width: max(0, inlineCandidateViewport.width - aiBadgeReserve),
+                    height: inlineCandidateViewport.height
+                )
+                UIBezierPath(rect: clipRect).addClip()
                 let items = candidateDrawItems(inlineOnly: true)
                 let stacked = items.contains { belowComment($0) != nil }
                 for candidate in items {
@@ -3358,6 +3406,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                     drawCandidateOption(candidate, rect: layout.drawingRect ?? layout.rect, pressed: pressed, stacked: stacked)
                 }
                 context.restoreGState()
+            }
+            if state.predictionLoading {
+                let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
+                let badgeRect = CGRect(
+                    x: max(inlineCandidateViewport.minX, inlineCandidateViewport.maxX - 14 - badgeSize / 2),
+                    y: (config.candidateBarHeightDp - badgeSize) / 2,
+                    width: badgeSize,
+                    height: badgeSize
+                )
+                drawAiSparkle(in: badgeRect, color: aiSparkleAccentColor(), loadingPhase: aiSparklePhase())
             }
             for button in toolbarRects {
                 let context = UIGraphicsGetCurrentContext()
@@ -5026,13 +5084,84 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func drawAiSparkle(in rect: CGRect, color: UIColor, loadingPhase: CGFloat?) {
+        let size = min(rect.width, rect.height)
+        guard size > 0 else { return }
+        let unit = size / 24.0
+        let ox = rect.midX - size * 0.5
+        let oy = rect.midY - size * 0.5
+        func wave(_ p: CGFloat) -> CGFloat { 0.5 - 0.5 * cos(p * 2.0 * .pi) }
+
+        let glowAlpha: CGFloat
+        let mainScale: CGFloat
+        let mainAlpha: CGFloat
+        let sub1Scale: CGFloat
+        let sub1Alpha: CGFloat
+        let sub2Scale: CGFloat
+        let sub2Alpha: CGFloat
+        if let phase = loadingPhase {
+            let mainW = wave(phase)
+            let sub1W = wave((phase * 1.18).truncatingRemainder(dividingBy: 1.0))
+            let sub2W = wave((phase * 1.18 + 0.5).truncatingRemainder(dividingBy: 1.0))
+            glowAlpha = 0.08 + 0.18 * mainW
+            mainScale = 0.90 + 0.16 * mainW
+            mainAlpha = 0.55 + 0.45 * mainW
+            sub1Scale = 0.45 + 0.77 * sub1W
+            sub1Alpha = 0.14 + 0.86 * sub1W
+            sub2Scale = 0.45 + 0.77 * sub2W
+            sub2Alpha = 0.14 + 0.86 * sub2W
+        } else {
+            glowAlpha = 0
+            mainScale = 1
+            mainAlpha = 1
+            sub1Scale = 1
+            sub1Alpha = 0.65
+            sub2Scale = 1
+            sub2Alpha = 0.45
+        }
+
+        if glowAlpha > 0.005 {
+            let r = size * (0.48 + 0.08 * wave(loadingPhase ?? 0))
+            color.withAlphaComponent(glowAlpha).setFill()
+            UIBezierPath(ovalIn: CGRect(x: rect.midX - r, y: rect.midY - r, width: r * 2, height: r * 2)).fill()
+        }
+
+        func drawStar(sx: CGFloat, sy: CGFloat, baseR: CGFloat, insetRatio: CGFloat, scale: CGFloat, opacity: CGFloat) {
+            let r = baseR * unit * scale
+            guard r > 0.1 else { return }
+            let i = r * insetRatio
+            let cx = ox + sx * unit
+            let cy = oy + sy * unit
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: cx, y: cy - r))
+            path.addLine(to: CGPoint(x: cx + i, y: cy - i))
+            path.addLine(to: CGPoint(x: cx + r, y: cy))
+            path.addLine(to: CGPoint(x: cx + i, y: cy + i))
+            path.addLine(to: CGPoint(x: cx, y: cy + r))
+            path.addLine(to: CGPoint(x: cx - i, y: cy + i))
+            path.addLine(to: CGPoint(x: cx - r, y: cy))
+            path.addLine(to: CGPoint(x: cx - i, y: cy - i))
+            path.close()
+            color.withAlphaComponent(opacity).setFill()
+            path.fill()
+        }
+
+        drawStar(sx: 10.5, sy: 11.5, baseR: 8.0, insetRatio: 0.28, scale: mainScale, opacity: mainAlpha)
+        drawStar(sx: 18.5, sy: 5.5, baseR: 3.2, insetRatio: 0.30, scale: sub1Scale, opacity: sub1Alpha)
+        drawStar(sx: 18.0, sy: 18.0, baseR: 2.7, insetRatio: 0.30, scale: sub2Scale, opacity: sub2Alpha)
+    }
+
     private func drawToolbarIcon(_ icon: KeyTaoToolbarIcon, in rect: CGRect, color: UIColor) {
         let glyph: String
         switch icon {
         case .ai:
-            let size = min(18, rect.width, rect.height)
-            UIImage(systemName: "sparkles")?.withTintColor(color, renderingMode: .alwaysOriginal)
-                .draw(in: CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size))
+            let size = min(20, rect.width - 8, rect.height - 6)
+            let activeColor = state.predictionLoading ? aiSparkleAccentColor() : color
+            drawAiSparkle(
+                in: CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size),
+                color: activeColor,
+                loadingPhase: aiSparklePhase()
+            )
             return
         case .function: glyph = "\u{edba}"
         case .selection: glyph = "\u{ee6d}"

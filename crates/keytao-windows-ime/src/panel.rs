@@ -19,9 +19,51 @@ use std::{
 };
 use tiny_skia::*;
 
+#[path = "../../keytao-theme/src/ai_sparkle.rs"]
+mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
 use panel_background::{draw_rounded_rect, PanelBackground};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AiPanelBadge {
+    #[default]
+    None,
+    Loading {
+        leading: bool,
+    },
+    Ready {
+        leading: bool,
+    },
+}
+
+impl AiPanelBadge {
+    pub(crate) fn from_state(state: &ImeState) -> Self {
+        if state.prediction_loading {
+            Self::Loading {
+                leading: state.prediction,
+            }
+        } else if state.prediction || state.cloud_start.is_some() {
+            Self::Ready {
+                leading: state.prediction,
+            }
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn is_visible(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn is_loading(self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    fn is_leading(self) -> bool {
+        matches!(self, Self::Loading { leading: true } | Self::Ready { leading: true })
+    }
+}
 
 use crate::{
     color_emoji::{
@@ -282,6 +324,7 @@ impl PanelRenderer {
             preedit_caret,
             None,
             None,
+            AiPanelBadge::None,
         )
     }
 
@@ -295,6 +338,7 @@ impl PanelRenderer {
         preedit_caret: Option<usize>,
         hovered: Option<PanelClick>,
         pressed: Option<PanelClick>,
+        ai_badge: AiPanelBadge,
     ) -> RenderedPanel {
         let mut theme = scaled_candidate_panel(theme);
         let scale = scale_candidate_ui_metrics(&mut theme, scale);
@@ -379,6 +423,67 @@ impl PanelRenderer {
                 .max(content_height + option_pad_y * 2.0)
         };
         let option_height = padded_height(row_content_height);
+        let show_ai_badge = ai_badge.is_visible();
+        let ai_phase = ai_badge.is_loading().then(ai_sparkle::ai_sparkle_phase);
+        let ai_color = ai_sparkle::ai_accent_color(&theme);
+        if ai_badge.is_loading() && model.candidates.is_empty() && model.preedit.is_none() {
+            let pill_h = (option_height + panel_pad_top + panel_pad_bottom)
+                .ceil()
+                .max(1.0) as u32;
+            let pill_w = (pill_h as f32 + 8.0 * scale).ceil().max(1.0) as u32;
+            let Some(mut pm) = Pixmap::new(pill_w, pill_h) else {
+                return RenderedPanel::empty();
+            };
+            pm.fill(Color::from_rgba8(0, 0, 0, 0));
+            self.background.borrow_mut().draw(
+                &mut pm,
+                theme.panel.background_image.as_deref(),
+                pill_h as f32 * 0.5,
+                theme.panel.background,
+                theme.panel.border_color,
+                theme.panel.border_width,
+                None,
+                theme.panel.material,
+            );
+            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            ai_sparkle::draw_ai_sparkle(
+                &mut pm,
+                pill_w as f32 * 0.5,
+                pill_h as f32 * 0.5,
+                icon_size,
+                ai_color,
+                ai_phase,
+            );
+            let (pm, inset) = self.with_panel_shadow(pm, pill_h as f32 * 0.5, theme.panel.shadow, scale);
+            let (width, height) = (pm.width(), pm.height());
+            let mut out = pm.take();
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            return RenderedPanel {
+                pixels: out,
+                width,
+                height,
+                hit_areas: PanelHitAreas::default(),
+                shadow_inset: inset,
+            };
+        }
+        let ai_badge_slot = if show_ai_badge { 24.0 * scale } else { 0.0 };
+        let ai_divider_w = scale.max(1.0);
+        let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
+            panel_gap + ai_divider_w + panel_gap
+        } else {
+            0.0
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let ai_leading = show_ai_badge
+            && ai_badge.is_leading()
+            && model.orientation == PanelOrientation::Horizontal;
         let option_heights = (model.orientation == PanelOrientation::Vertical).then(|| {
             measurements
                 .iter()
@@ -394,19 +499,28 @@ impl PanelRenderer {
             nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
         };
         let has_preedit = model.preedit.is_some();
+        let vertical_ai_header =
+            show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let header_row_height = if has_preedit {
-            if nav_in_header {
+            let base = if nav_in_header {
                 preedit_size.max(nav_button)
             } else {
                 preedit_size
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_slot)
+            } else {
+                base
             }
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
         let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit {
+        let preedit_height = if has_preedit || vertical_ai_header {
             header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
         } else {
             0.0
@@ -432,8 +546,10 @@ impl PanelRenderer {
         let natural_widths: Vec<_> = measurements.iter().map(|measure| measure.width).collect();
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let count = natural_widths.len();
-            let budget =
-                inner_width - navigation_space(count) - count.saturating_sub(1) as f32 * panel_gap;
+            let budget = inner_width
+                - navigation_space(count)
+                - ai_horizontal_extra
+                - count.saturating_sub(1) as f32 * panel_gap;
             if natural_widths.iter().sum::<f32>() <= budget {
                 natural_widths
             } else {
@@ -481,11 +597,16 @@ impl PanelRenderer {
             .map(|preedit| self.text_width(preedit, preedit_size))
             .unwrap_or(0.0);
         let header_width = if has_preedit {
-            if nav_in_header {
-                preedit_width + panel_gap + nav_width
-            } else {
-                preedit_width
+            let mut width = preedit_width;
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                width += panel_gap + ai_badge_slot;
             }
+            if nav_in_header {
+                width += panel_gap + nav_width;
+            }
+            width
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
@@ -512,7 +633,7 @@ impl PanelRenderer {
             let candidate_width =
                 option_widths.iter().sum::<f32>() + count.saturating_sub(1) as f32 * panel_gap;
             (
-                candidate_width + navigation_space(count),
+                candidate_width + ai_horizontal_extra + navigation_space(count),
                 preedit_height + option_height,
             )
         };
@@ -558,6 +679,8 @@ impl PanelRenderer {
                     .map(|index| (index, bgra(preedit_caret_color(theme.candidate.foreground)))),
             );
             y += preedit_height;
+        } else if vertical_ai_header {
+            y += preedit_height;
         }
 
         let header_right_x = panel_pad_left
@@ -565,9 +688,14 @@ impl PanelRenderer {
                 .max(header_width)
                 .max((theme.panel.min_width - panel_pad_left - panel_pad_right).max(0.0))
                 .min(inner_width);
+        let candidates_pad_x = if ai_leading {
+            panel_pad_left + ai_badge_slot + ai_divider_slot
+        } else {
+            panel_pad_left
+        };
         let mut hit_areas = layout(&PanelGeometry {
             vertical: model.orientation == PanelOrientation::Vertical,
-            pad_x: panel_pad_left,
+            pad_x: candidates_pad_x,
             top: y,
             gap: panel_gap,
             option_widths: &option_widths,
@@ -580,6 +708,62 @@ impl PanelRenderer {
                 .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
         });
         let last_visible = option_widths.iter().rposition(|width| *width > 0.0);
+        if show_ai_badge && model.orientation == PanelOrientation::Horizontal && !ai_leading {
+            for rect in hit_areas
+                .previous_page
+                .iter_mut()
+                .chain(hit_areas.next_page.iter_mut())
+            {
+                rect.x += ai_horizontal_extra;
+            }
+        }
+        let draw_divider = |pm: &mut Pixmap, x: f32, cy: f32| {
+            let h = (option_height * 0.56).max(12.0 * scale);
+            let color = RgbaColor {
+                red: theme.candidate.foreground.red,
+                green: theme.candidate.foreground.green,
+                blue: theme.candidate.foreground.blue,
+                alpha: 38,
+            };
+            draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
+        };
+        if show_ai_badge {
+            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            if model.orientation == PanelOrientation::Vertical {
+                let cy = panel_pad_top + header_row_height * 0.5;
+                let cx = if vertical_ai_header {
+                    panel_pad_left + ai_badge_slot * 0.5
+                } else if nav_in_header {
+                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                } else {
+                    header_right_x - ai_badge_slot * 0.5
+                };
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            } else if ai_leading {
+                let cy = y + option_height * 0.5;
+                ai_sparkle::draw_ai_sparkle(
+                    &mut pm,
+                    panel_pad_left + ai_badge_slot * 0.5,
+                    cy,
+                    icon_size,
+                    ai_color,
+                    ai_phase,
+                );
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                }
+            } else {
+                let cy = y + option_height * 0.5;
+                let tail_x = last_visible
+                    .map(|idx| hit_areas.candidates[idx].x + hit_areas.candidates[idx].width)
+                    .unwrap_or(panel_pad_left);
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                }
+                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            }
+        }
         for (index, ((candidate, measure), rect)) in model
             .candidates
             .iter()
@@ -1416,7 +1600,7 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
     } else {
         state.cloud_start
     };
-    let mut candidates: Vec<ThemeCandidate> = state
+    let candidates: Vec<ThemeCandidate> = state
         .candidates
         .iter()
         .enumerate()
@@ -1426,9 +1610,9 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
                 if !is_cloud {
                     None
                 } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                    Some("☁ Tab".into())
+                    Some("Tab".into())
                 } else {
-                    Some("☁".into())
+                    None
                 }
             });
             ThemeCandidate {
@@ -1441,15 +1625,6 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
         })
         .collect();
     let loading_only = state.prediction_loading && cloud_start.is_none() && state.candidates.is_empty();
-    if state.prediction_loading && cloud_start.is_none() {
-        candidates.push(ThemeCandidate {
-            text: "联想中…".into(),
-            comment: Some("☁".into()),
-            replace: None,
-            delete_chars: None,
-            replace_tail: None,
-        });
-    }
     CandidatePanelInput {
         preedit: if embedded {
             String::new()

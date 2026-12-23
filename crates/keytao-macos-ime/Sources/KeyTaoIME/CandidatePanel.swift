@@ -16,13 +16,10 @@ class CandidatePanel: NSPanel {
     private let cloudCard = NSView()
     private let cloudContent = NSView()
     private let cloudBackdrop = PanelBackdrop()
-    private let cloudIcon = NSImageView()
-    private let cloudGlyph = NSTextField(labelWithString: "☁")
+    private let cloudSparkle = AiSparkleIndicatorView()
     private let cloudTabKeycap = NSView()
     private let cloudTabHint = NSTextField(labelWithString: "Tab")
     private let cloudDivider = NSView()
-    private let cloudSpinner = NSProgressIndicator()
-    private let cloudLoadingLabel = NSTextField(labelWithString: "联想中…")
     private var cloudOptions: [CandidateOptionView] = []
     private let shadowBackdrop = PanelShadowBackdropView()
     private let preeditField = NSTextField(labelWithString: "")
@@ -70,9 +67,7 @@ class CandidatePanel: NSPanel {
         cloudCard.wantsLayer = true
         cloudCard.isHidden = true
         cloudBackdrop.attach(to: cloudCard, content: cloudContent)
-        cloudIcon.image = NSImage(systemSymbolName: "cloud.fill", accessibilityDescription: "Cloud prediction")
-        cloudContent.addSubview(cloudIcon)
-        cloudContent.addSubview(cloudGlyph)
+        cloudContent.addSubview(cloudSparkle)
         cloudTabHint.alignment = .center
         cloudTabKeycap.wantsLayer = true
         cloudTabKeycap.layer?.cornerRadius = 5
@@ -81,15 +76,6 @@ class CandidatePanel: NSPanel {
         cloudContent.addSubview(cloudTabKeycap)
         cloudDivider.wantsLayer = true
         cloudContent.addSubview(cloudDivider)
-        cloudSpinner.style = .spinning
-        cloudSpinner.controlSize = .mini
-        cloudSpinner.isIndeterminate = true
-        cloudSpinner.isDisplayedWhenStopped = false
-        cloudSpinner.isHidden = true
-        cloudContent.addSubview(cloudSpinner)
-        cloudLoadingLabel.lineBreakMode = .byClipping
-        cloudLoadingLabel.isHidden = true
-        cloudContent.addSubview(cloudLoadingLabel)
         rootView.addSubview(cloudCard)
         panelContent.addSubview(preeditField)
         panelContent.addSubview(candidateContent)
@@ -405,18 +391,14 @@ class CandidatePanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
-        cloudSpinner.stopAnimation(nil)
-        cloudSpinner.isHidden = true
-        cloudLoadingLabel.isHidden = true
+        cloudSparkle.stopAnimating()
         super.orderOut(sender)
     }
 
     private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int, focused: Bool, tabInHeader: Bool,
                              maxWidth: CGFloat, theme: ImeTheme) -> NSSize {
         guard !candidates.isEmpty || loading else {
-            cloudSpinner.stopAnimation(nil)
-            cloudSpinner.isHidden = true
-            cloudLoadingLabel.isHidden = true
+            cloudSparkle.stopAnimating()
             return .zero
         }
         let ink = theme.candidate.foreground
@@ -425,9 +407,10 @@ class CandidatePanel: NSPanel {
         font.size *= 0.84
         font.labelSize *= 0.85
         let fonts = CandidatePanelFonts(font)
-        let iconWidth: CGFloat = max(14, min(font.size, 24))
+        let iconWidth: CGFloat = max(16, min(font.size + 2, 24))
         let foreground = ink.nsColor
         let tint = foreground.withAlphaComponent(0.65)
+        let aiColor = aiAccentColor(theme: theme)
         cloudDivider.layer?.backgroundColor = foreground.withAlphaComponent(0.14).cgColor
 
         if candidates.isEmpty {
@@ -435,18 +418,11 @@ class CandidatePanel: NSPanel {
                 option.isHidden = true
             }
             cloudTabKeycap.isHidden = true
-            cloudLoadingLabel.font = fonts.text
-            cloudLoadingLabel.textColor = tint
-            cloudLoadingLabel.isHidden = false
-            let labelSize = cloudLoadingLabel.intrinsicContentSize
-            let spinnerSize: CGFloat = 12
-            let rowHeight = ceil(max(iconWidth, spinnerSize, labelSize.height, 22))
-            let dividerX = CloudCardLayout.padX + iconWidth + CloudCardLayout.itemGap
-            let spinnerX = dividerX + 1 + CloudCardLayout.itemGap
-            let labelX = spinnerX + spinnerSize + 5
-            let width = min(min(maxWidth, CloudCardLayout.maximumWidth), ceil(labelX + labelSize.width + CloudCardLayout.padX))
+            cloudDivider.isHidden = true
+            let rowHeight = ceil(max(iconWidth + 4, 24))
+            let width = min(min(maxWidth, CloudCardLayout.maximumWidth), ceil(rowHeight + CloudCardLayout.padX * 2))
             let height = rowHeight + CloudCardLayout.padY * 2
-            let radius = min(theme.panel.cornerRadius, height / 2)
+            let radius = height / 2
             let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
                 isLiquidMaterial: theme.panel.material == .liquid,
                 isLightScheme: theme.ui.effectiveColorScheme == .light,
@@ -462,33 +438,13 @@ class CandidatePanel: NSPanel {
             cloudCard.layer?.masksToBounds = !cloudBackdrop.usesNativeGlass
             cloudCard.layer?.borderColor = theme.panel.borderColor.cgColor
             cloudCard.layer?.borderWidth = theme.panel.borderWidth
-            let rowY = CloudCardLayout.padY
-            let iconFrame = NSRect(x: CloudCardLayout.padX, y: rowY + (rowHeight - iconWidth) / 2,
-                                   width: iconWidth, height: iconWidth)
-            cloudIcon.isHidden = cloudIcon.image == nil
-            cloudGlyph.isHidden = !cloudIcon.isHidden
-            cloudIcon.contentTintColor = tint
-            cloudIcon.frame = iconFrame
-            cloudGlyph.textColor = tint
-            cloudGlyph.font = fonts.label
-            cloudGlyph.frame = iconFrame
-            let dividerHeight = (rowHeight * 0.52).rounded()
-            cloudDivider.frame = NSRect(x: dividerX, y: rowY + (rowHeight - dividerHeight) / 2,
-                                        width: 1, height: dividerHeight)
-            cloudSpinner.isHidden = false
-            cloudSpinner.frame = NSRect(x: spinnerX, y: rowY + (rowHeight - spinnerSize) / 2,
-                                        width: spinnerSize, height: spinnerSize)
-            cloudSpinner.startAnimation(nil)
-            cloudLoadingLabel.frame = cloudLoadingLabel.frame(forAlignmentRect: NSRect(
-                x: labelX, y: rowY + (rowHeight - labelSize.height) / 2,
-                width: max(0, width - labelX - CloudCardLayout.padX), height: labelSize.height
-            ))
+            cloudSparkle.frame = NSRect(x: (width - iconWidth) / 2, y: (height - iconWidth) / 2,
+                                        width: iconWidth, height: iconWidth)
+            cloudSparkle.update(color: aiColor, loading: true)
             return NSSize(width: width, height: height)
         }
 
-        cloudSpinner.stopAnimation(nil)
-        cloudSpinner.isHidden = true
-        cloudLoadingLabel.isHidden = true
+        cloudDivider.isHidden = false
         var style = theme.candidate
         style.minHeight = max(24, style.minHeight * 0.78)
         style.paddingX = 8
@@ -554,13 +510,8 @@ class CandidatePanel: NSPanel {
         let rowY = layout.topRowY
         let iconFrame = NSRect(x: CloudCardLayout.padX, y: rowY + (rowHeight - iconWidth) / 2,
                                width: iconWidth, height: iconWidth)
-        cloudIcon.isHidden = cloudIcon.image == nil
-        cloudGlyph.isHidden = !cloudIcon.isHidden
-        cloudIcon.contentTintColor = tint
-        cloudIcon.frame = iconFrame
-        cloudGlyph.textColor = tint
-        cloudGlyph.font = fonts.label
-        cloudGlyph.frame = iconFrame
+        cloudSparkle.frame = iconFrame
+        cloudSparkle.update(color: aiColor, loading: loading)
         cloudTabKeycap.isHidden = layout.tabOrigin == nil
         if let origin = layout.tabOrigin {
             cloudTabKeycap.frame = NSRect(x: origin.x, y: origin.y + (rowHeight - hintHeight) / 2,
@@ -1064,5 +1015,157 @@ private final class CandidateNavigationButton: NSControl {
         layer?.backgroundColor = hovered ? style.hoverBackground.cgColor : NSColor.clear.cgColor
         layer?.cornerRadius = style.cornerRadius
         label.textColor = style.foreground.nsColor
+    }
+}
+
+private func aiAccentColor(theme: ImeTheme) -> NSColor {
+    let pick = theme.candidate.selectedBorderColor.alpha >= 120
+        ? theme.candidate.selectedBorderColor
+        : (theme.candidate.selectedLabelColor.alpha >= 120
+            ? theme.candidate.selectedLabelColor
+            : theme.candidate.foreground)
+    return NSColor(
+        srgbRed: CGFloat(pick.red) / 255,
+        green: CGFloat(pick.green) / 255,
+        blue: CGFloat(pick.blue) / 255,
+        alpha: 1
+    )
+}
+
+/// Vector 3-star AI sparkle badge with Scheme B twinkle animation (main star breathe + 2 sub-stars alternating twinkle).
+private final class AiSparkleIndicatorView: NSView {
+    private let glowLayer = CALayer()
+    private let mainStar = CAShapeLayer()
+    private let subStar1 = CAShapeLayer()
+    private let subStar2 = CAShapeLayer()
+    private var isLoading = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        glowLayer.opacity = 0
+        layer?.addSublayer(glowLayer)
+        for star in [mainStar, subStar1, subStar2] {
+            star.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            layer?.addSublayer(star)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        updateGeometry()
+    }
+
+    func update(color: NSColor, loading: Bool) {
+        let cgColor = color.cgColor
+        glowLayer.backgroundColor = cgColor
+        mainStar.fillColor = cgColor
+        subStar1.fillColor = cgColor
+        subStar2.fillColor = cgColor
+        updateGeometry()
+        if loading {
+            startAnimating()
+        } else {
+            stopAnimating()
+        }
+    }
+
+    func startAnimating() {
+        if isLoading { return }
+        isLoading = true
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            glowLayer.opacity = 0.22
+            mainStar.opacity = 1
+            subStar1.opacity = 0.82
+            subStar2.opacity = 0.62
+            return
+        }
+        let now = CACurrentMediaTime()
+        glowLayer.opacity = 0.22
+        glowLayer.add(Self.pulseAnimation(fromOpacity: 0.08, toOpacity: 0.28, fromScale: 0.86, toScale: 1.14, duration: 0.65, offset: 0, now: now), forKey: "twinkle")
+        mainStar.add(Self.pulseAnimation(fromOpacity: 0.55, toOpacity: 1.0, fromScale: 0.90, toScale: 1.06, duration: 0.65, offset: 0, now: now), forKey: "twinkle")
+        subStar1.add(Self.pulseAnimation(fromOpacity: 0.14, toOpacity: 1.0, fromScale: 0.45, toScale: 1.22, duration: 0.55, offset: 0, now: now), forKey: "twinkle")
+        subStar2.add(Self.pulseAnimation(fromOpacity: 0.14, toOpacity: 1.0, fromScale: 0.45, toScale: 1.22, duration: 0.55, offset: 0.55, now: now), forKey: "twinkle")
+    }
+
+    func stopAnimating() {
+        isLoading = false
+        for sub in [glowLayer, mainStar, subStar1, subStar2] {
+            sub.removeAnimation(forKey: "twinkle")
+        }
+        glowLayer.opacity = 0
+        mainStar.opacity = 1.0
+        subStar1.opacity = 0.78
+        subStar2.opacity = 0.55
+    }
+
+    private func updateGeometry() {
+        let size = min(bounds.width, bounds.height)
+        guard size > 0 else { return }
+        let unit = size / 24.0
+        let ox = (bounds.width - size) / 2
+        let oy = (bounds.height - size) / 2
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glowLayer.frame = CGRect(x: ox, y: oy, width: size, height: size)
+        glowLayer.cornerRadius = size / 2
+
+        // AppKit layer coordinates are bottom-up, so flip Y from 24x24 top-down space.
+        placeStar(mainStar, cx: ox + 10.5 * unit, cy: oy + (24.0 - 11.5) * unit, radius: 8.0 * unit, insetRatio: 0.28)
+        placeStar(subStar1, cx: ox + 18.5 * unit, cy: oy + (24.0 - 5.5) * unit, radius: 3.2 * unit, insetRatio: 0.30)
+        placeStar(subStar2, cx: ox + 18.0 * unit, cy: oy + (24.0 - 18.0) * unit, radius: 2.7 * unit, insetRatio: 0.30)
+        CATransaction.commit()
+    }
+
+    private func placeStar(_ layer: CAShapeLayer, cx: CGFloat, cy: CGFloat, radius: CGFloat, insetRatio: CGFloat) {
+        let diameter = radius * 2
+        layer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+        layer.position = CGPoint(x: cx, y: cy)
+        layer.path = Self.starPath(radius: radius, insetRatio: insetRatio)
+    }
+
+    private static func starPath(radius: CGFloat, insetRatio: CGFloat) -> CGPath {
+        let r = radius
+        let i = r * insetRatio
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: r, y: r - r))
+        path.addLine(to: CGPoint(x: r + i, y: r - i))
+        path.addLine(to: CGPoint(x: r + r, y: r))
+        path.addLine(to: CGPoint(x: r + i, y: r + i))
+        path.addLine(to: CGPoint(x: r, y: r + r))
+        path.addLine(to: CGPoint(x: r - i, y: r + i))
+        path.addLine(to: CGPoint(x: r - r, y: r))
+        path.addLine(to: CGPoint(x: r - i, y: r - i))
+        path.closeSubpath()
+        return path
+    }
+
+    private static func pulseAnimation(
+        fromOpacity: Float,
+        toOpacity: Float,
+        fromScale: CGFloat,
+        toScale: CGFloat,
+        duration: CFTimeInterval,
+        offset: CFTimeInterval,
+        now: CFTimeInterval
+    ) -> CAAnimationGroup {
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = fromOpacity
+        opacity.toValue = toOpacity
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = fromScale
+        scale.toValue = toScale
+        let group = CAAnimationGroup()
+        group.animations = [opacity, scale]
+        group.duration = duration
+        group.autoreverses = true
+        group.repeatCount = .infinity
+        group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        group.beginTime = now - offset
+        return group
     }
 }

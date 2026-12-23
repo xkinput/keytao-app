@@ -539,18 +539,28 @@ impl App {
         self.key_repeat.advance(key);
     }
 
+    fn is_prediction_loading(&self) -> bool {
+        self.panel_visible
+            && self
+                .ime_state
+                .as_ref()
+                .is_some_and(|state| state.prediction_loading)
+    }
+
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let timeout = poll_timeout_ms([
+        let mut timeout = poll_timeout_ms([
             self.mode_hint_until,
             self.deactivate_deadline,
             self.key_repeat.next_deadline(),
         ]);
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            250
-        } else {
-            timeout
+        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
+            timeout = 50;
         }
+        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
+            timeout = 250;
+        }
+        timeout
     }
 
     fn refresh_deployment_hint(
@@ -581,7 +591,11 @@ impl App {
             return;
         }
         let state = self.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() {
+        if state.prediction
+            || state.cloud_start.is_some()
+            || state.prediction_loading
+            || self.panel_visible
+        {
             let theme = self.theme_resolver.current();
             self.show_panel(state, &theme, qh);
         }
@@ -1614,6 +1628,11 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
         if app.key_repeat.due() {
             app.fire_key_repeat(&qh);
+        }
+
+        if app.is_prediction_loading() {
+            let theme = app.theme_resolver.current();
+            app.redraw_panel_with_theme(&theme, &qh);
         }
 
         let write_blocked = match queue.flush() {

@@ -810,7 +810,8 @@ void main() {
     await tester.ensureVisible(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
     await tester.tap(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
     await tester.pumpAndSettle();
-    expect(find.text('联想中…'), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
+    expect(find.text('联想中…'), findsNothing);
 
     final mobile = _Controller(platform: BridgePlatform.android, status: 'ACTIVE');
     await _pump(

@@ -69,7 +69,7 @@ use crate::{
     globals::DLL_INSTANCE,
     guard,
     key_event_sink::{handle_panel_click, PanelClick},
-    panel::{candidate_panel_model, PanelRenderer},
+    panel::{candidate_panel_model, AiPanelBadge, PanelRenderer},
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
 
@@ -255,6 +255,7 @@ struct CachedPanel {
     available_width: f32,
     preedit_caret: Option<usize>,
     position: POINT,
+    ai_badge: AiPanelBadge,
 }
 
 fn refresh_pointer(hwnd: HWND) {
@@ -988,7 +989,7 @@ impl CandidateWindow {
         {
             return false;
         }
-        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 120, None) != 0 }
+        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 50, None) != 0 }
     }
 
     pub(crate) fn disarm_prediction_poll(&mut self) {
@@ -1082,8 +1083,13 @@ impl CandidateWindow {
         let available_width = (work.right - work.left) as f32;
         let hovered = click_target(self.hwnd).and_then(|target| target.hovered.get());
         let pressed = click_target(self.hwnd).and_then(|target| target.pressed.get());
+        let ai_badge = if deployment_hint.is_some() {
+            AiPanelBadge::None
+        } else {
+            AiPanelBadge::from_state(ime_state)
+        };
         let mut signature = PanelUploadSignature {
-            model: value_signature(&(&model, available_width, preedit_caret, hovered, pressed)),
+            model: value_signature(&(&model, available_width, preedit_caret, hovered, pressed, ai_badge)),
             position: (0, 0),
             scale: scale.to_bits(),
             theme: theme_signature,
@@ -1097,19 +1103,21 @@ impl CandidateWindow {
             self.visible = false;
         }
         let gap = (4.0 * scale).round() as i32;
-        if let Some(previous) = self.last_upload {
-            if previous.model == signature.model
-                && previous.scale == signature.scale
-                && previous.theme == signature.theme
-            {
-                let (w, h, inset) = self.last_upload_geometry;
-                let position = popup_position_in(work, caret_x, caret_y, w, h, gap, inset);
-                signature.position = (position.x, position.y);
-                if can_skip_panel_upload(self.visible, self.last_upload, signature) {
-                    unsafe {
-                        self.raise_topmost(false);
+        if !ai_badge.is_loading() {
+            if let Some(previous) = self.last_upload {
+                if previous.model == signature.model
+                    && previous.scale == signature.scale
+                    && previous.theme == signature.theme
+                {
+                    let (w, h, inset) = self.last_upload_geometry;
+                    let position = popup_position_in(work, caret_x, caret_y, w, h, gap, inset);
+                    signature.position = (position.x, position.y);
+                    if can_skip_panel_upload(self.visible, self.last_upload, signature) {
+                        unsafe {
+                            self.raise_topmost(false);
+                        }
+                        return self.has_live_window();
                     }
-                    return self.has_live_window();
                 }
             }
         }
@@ -1124,6 +1132,7 @@ impl CandidateWindow {
             preedit_caret,
             hovered,
             pressed,
+            ai_badge,
         );
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
@@ -1161,6 +1170,7 @@ impl CandidateWindow {
             available_width,
             preedit_caret,
             position,
+            ai_badge,
         });
         let was_visible = self.visible;
         unsafe {
@@ -1225,7 +1235,7 @@ impl CandidateWindow {
         }
     }
 
-    fn refresh_pointer(&mut self) {
+    pub(crate) fn refresh_pointer(&mut self) {
         let (position, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
@@ -1242,6 +1252,7 @@ impl CandidateWindow {
                     cached.preedit_caret,
                     target.hovered.get(),
                     target.pressed.get(),
+                    cached.ai_badge,
                 ),
             )
         };

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
 
@@ -75,7 +77,7 @@ class AiFeatureShowcase extends StatelessWidget {
           icon: AppIcons.cloud,
           title: '云端智能联想',
           badge: '悬浮云条',
-          summary: '结合上下文实时预测下文词句，加载过程可见「联想中…」，未弹出绝不扣额度。',
+          summary: '结合上下文实时预测下文词句，加载时 AI 图标闪烁提示，未弹出绝不扣额度。',
           usage: isIos
               ? '用法：开启「云端联想与纠错」及系统「允许完全访问」，上屏或组字停顿时轻点上方云条胶囊即可上屏。'
               : '用法：开启「云端联想与纠错」后，上屏或组字停顿时键盘上方自动滑出云条，轻点胶囊即可补全。',
@@ -102,7 +104,7 @@ class AiFeatureShowcase extends StatelessWidget {
         icon: AppIcons.cloud,
         title: '云端联想与续写',
         badge: 'Tab 一键上屏',
-        summary: '结合上下文实时推荐词组与整句，请求时显示「联想中…」，未展示绝不扣额度。',
+        summary: '结合上下文实时推荐词组与整句，请求时显示 AI 星标闪烁动画，未展示绝不扣额度。',
         usage: '用法：上屏后停顿自动浮出（或高级调节改为按空格触发），按 Tab 上屏首位、数字键选词、Esc 关闭。',
         demo: _DemoKind.desktopPredict,
         stageLabels: ['上屏上文', '悬浮加载中', '弹出云联想', '按 Tab 上屏'],
@@ -586,22 +588,9 @@ class _DemoStageViewport extends StatelessWidget {
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
           child: switch (stage) {
-            1 => _CloudCapsule(
-              key: const ValueKey('loading'),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  _MiniSpinner(color: colors.mutedForeground),
-                  Text(
-                    '联想中…',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                ],
-              ),
+            1 => const _CloudCapsule(
+              key: ValueKey('loading'),
+              loading: true,
             ),
             2 => _CloudCapsule(
               key: const ValueKey('items'),
@@ -635,7 +624,6 @@ class _DemoStageViewport extends StatelessWidget {
   }
 
   Widget _buildDesktopCorrection(BuildContext context) {
-    final colors = context.theme.colors;
     final palette = AppPalette.of(context);
     final fixed = stage == 3;
     return Column(
@@ -646,22 +634,9 @@ class _DemoStageViewport extends StatelessWidget {
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
           child: switch (stage) {
-            1 => _CloudCapsule(
-              key: const ValueKey('corr-loading'),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  _MiniSpinner(color: colors.mutedForeground),
-                  Text(
-                    '联想中…',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                ],
-              ),
+            1 => const _CloudCapsule(
+              key: ValueKey('corr-loading'),
+              loading: true,
             ),
             2 => _CloudCapsule(
               key: const ValueKey('corr-card'),
@@ -723,22 +698,9 @@ class _DemoStageViewport extends StatelessWidget {
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
           child: switch (stage) {
-            1 => _CloudCapsule(
-              key: const ValueKey('pre-loading'),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  _MiniSpinner(color: colors.mutedForeground),
-                  Text(
-                    '联想中…',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                ],
-              ),
+            1 => const _CloudCapsule(
+              key: ValueKey('pre-loading'),
+              loading: true,
             ),
             2 => _CloudCapsule(
               key: const ValueKey('pre-corr'),
@@ -1078,21 +1040,21 @@ class _DemoStageViewport extends StatelessWidget {
             1 => _MobileBarMock(
               key: const ValueKey('mp-1'),
               children: [
-                const Text('☁', style: TextStyle(fontSize: 12)),
-                _MiniSpinner(color: colors.mutedForeground),
-                Text(
-                  '联想中…',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: colors.mutedForeground,
-                  ),
+                Text('K', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Text('中', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                _AiSparkleIndicator(
+                  key: const ValueKey('ai-sparkle-loading'),
+                  color: colors.primary,
+                  loading: true,
+                  size: 16,
                 ),
+                Text('✎', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
               ],
             ),
             2 => _MobileBarMock(
               key: const ValueKey('mp-2'),
               children: [
-                const Text('☁', style: TextStyle(fontSize: 12)),
+                _AiSparkleIndicator(color: colors.primary, loading: false, size: 15),
                 _CandidateChip('哪玩'),
                 _CandidateChip('露营', selected: true),
                 _CandidateChip('看电影'),
@@ -1155,21 +1117,20 @@ class _DemoStageViewport extends StatelessWidget {
             1 => _MobileBarMock(
               key: const ValueKey('mc-1'),
               children: [
-                const Text('☁', style: TextStyle(fontSize: 12)),
-                _MiniSpinner(color: colors.mutedForeground),
-                Text(
-                  '联想中…',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: colors.mutedForeground,
-                  ),
+                Text('K', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Text('中', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                _AiSparkleIndicator(
+                  color: colors.primary,
+                  loading: true,
+                  size: 16,
                 ),
+                Text('✎', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
               ],
             ),
             2 => _MobileBarMock(
               key: const ValueKey('mc-2'),
               children: [
-                const Text('☁', style: TextStyle(fontSize: 12)),
+                _AiSparkleIndicator(color: colors.primary, loading: false, size: 15),
                 _CorrectionChip(wrong: '吃反', fixed: '吃饭', selected: true),
               ],
             ),
@@ -1259,18 +1220,20 @@ class _EditorLine extends StatelessWidget {
 class _CloudCapsule extends StatelessWidget {
   const _CloudCapsule({
     super.key,
-    required this.child,
+    this.child,
     this.showTabKeycap = false,
+    this.loading = false,
   });
 
-  final Widget child;
+  final Widget? child;
   final bool showTabKeycap;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.theme.colors;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      padding: EdgeInsets.symmetric(horizontal: child == null ? 9 : 8, vertical: 5),
       decoration: BoxDecoration(
         color: colors.card,
         border: Border.all(color: colors.primary.withValues(alpha: 0.28)),
@@ -1287,26 +1250,33 @@ class _CloudCapsule extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         spacing: 5,
         children: [
-          Icon(AppIcons.cloud, size: 12, color: colors.mutedForeground),
-          if (showTabKeycap)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-              decoration: BoxDecoration(
-                color: colors.secondary,
-                border: Border.all(color: colors.border),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                'Tab',
-                style: TextStyle(
-                  fontSize: 9.5,
-                  fontWeight: FontWeight.w600,
-                  color: colors.mutedForeground,
+          _AiSparkleIndicator(
+            key: loading ? const ValueKey('ai-sparkle-loading') : null,
+            color: colors.primary,
+            loading: loading,
+            size: 15,
+          ),
+          if (child != null) ...[
+            if (showTabKeycap)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: colors.secondary,
+                  border: Border.all(color: colors.border),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  'Tab',
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                    color: colors.mutedForeground,
+                  ),
                 ),
               ),
-            ),
-          Container(width: 1, height: 12, color: colors.border),
-          Flexible(child: child),
+            Container(width: 1, height: 12, color: colors.border),
+            Flexible(child: child!),
+          ],
         ],
       ),
     );
@@ -1518,6 +1488,158 @@ class _HintChip extends StatelessWidget {
       ),
     ],
   );
+}
+
+class _AiSparkleIndicator extends StatefulWidget {
+  const _AiSparkleIndicator({
+    super.key,
+    required this.color,
+    required this.loading,
+    this.size = 16,
+  });
+
+  final Color color;
+  final bool loading;
+  final double size;
+
+  @override
+  State<_AiSparkleIndicator> createState() => _AiSparkleIndicatorState();
+}
+
+class _AiSparkleIndicatorState extends State<_AiSparkleIndicator>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1300),
+  );
+
+  bool get _canAnimate =>
+      widget.loading &&
+      WidgetsBinding.instance is WidgetsFlutterBinding &&
+      !MediaQuery.disableAnimationsOf(context);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AiSparkleIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.loading != widget.loading) {
+      _syncAnimation();
+    }
+  }
+
+  void _syncAnimation() {
+    if (_canAnimate) {
+      if (!_controller.isAnimating) _controller.repeat();
+    } else {
+      _controller.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (_, _) => CustomPaint(
+        size: Size.square(widget.size),
+        painter: _AiSparklePainter(
+          color: widget.color,
+          loadingPhase: widget.loading ? (_canAnimate ? _controller.value : 0.5) : null,
+        ),
+      ),
+    );
+  }
+}
+
+class _AiSparklePainter extends CustomPainter {
+  const _AiSparklePainter({required this.color, required this.loadingPhase});
+
+  final Color color;
+  final double? loadingPhase;
+
+  static double _wave(double p) => 0.5 - 0.5 * math.cos(p * 2 * math.pi);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = math.min(size.width, size.height);
+    if (s <= 0) return;
+    final unit = s / 24.0;
+    final left = (size.width - s) * 0.5;
+    final top = (size.height - s) * 0.5;
+    final paint = Paint()..style = PaintingStyle.fill;
+
+    final double glowAlpha;
+    final double mainScale, mainAlpha;
+    final double sub1Scale, sub1Alpha;
+    final double sub2Scale, sub2Alpha;
+    if (loadingPhase case final phase?) {
+      final mainW = _wave(phase);
+      final sub1W = _wave((phase * 1.18) % 1.0);
+      final sub2W = _wave((phase * 1.18 + 0.5) % 1.0);
+      glowAlpha = 0.08 + 0.18 * mainW;
+      mainScale = 0.90 + 0.16 * mainW;
+      mainAlpha = 0.55 + 0.45 * mainW;
+      sub1Scale = 0.45 + 0.77 * sub1W;
+      sub1Alpha = 0.14 + 0.86 * sub1W;
+      sub2Scale = 0.45 + 0.77 * sub2W;
+      sub2Alpha = 0.14 + 0.86 * sub2W;
+    } else {
+      glowAlpha = 0;
+      mainScale = 1;
+      mainAlpha = 1;
+      sub1Scale = 1;
+      sub1Alpha = 0.78;
+      sub2Scale = 1;
+      sub2Alpha = 0.55;
+    }
+
+    if (glowAlpha > 0.005) {
+      paint.color = color.withValues(alpha: glowAlpha);
+      canvas.drawCircle(
+        Offset(size.width * 0.5, size.height * 0.5),
+        s * (0.48 + 0.08 * _wave(loadingPhase ?? 0)),
+        paint,
+      );
+    }
+
+    void drawStar(double sx, double sy, double baseR, double insetRatio, double scale, double alpha) {
+      final r = baseR * unit * scale;
+      if (r <= 0.1) return;
+      final i = r * insetRatio;
+      final cx = left + sx * unit;
+      final cy = top + sy * unit;
+      final path = Path()
+        ..moveTo(cx, cy - r)
+        ..lineTo(cx + i, cy - i)
+        ..lineTo(cx + r, cy)
+        ..lineTo(cx + i, cy + i)
+        ..lineTo(cx, cy + r)
+        ..lineTo(cx - i, cy + i)
+        ..lineTo(cx - r, cy)
+        ..lineTo(cx - i, cy - i)
+        ..close();
+      paint.color = color.withValues(alpha: alpha);
+      canvas.drawPath(path, paint);
+    }
+
+    drawStar(10.5, 11.5, 8.0, 0.28, mainScale, mainAlpha);
+    drawStar(18.5, 5.5, 3.2, 0.30, sub1Scale, sub1Alpha);
+    drawStar(18.0, 18.0, 2.7, 0.30, sub2Scale, sub2Alpha);
+  }
+
+  @override
+  bool shouldRepaint(covariant _AiSparklePainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.loadingPhase != loadingPhase;
 }
 
 class _MiniSpinner extends StatelessWidget {

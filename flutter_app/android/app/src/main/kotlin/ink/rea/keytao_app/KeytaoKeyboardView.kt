@@ -972,8 +972,45 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     var onCloudStateChanged: ((KeytaoImeState) -> Unit)? = null
+    private var predictionLoadingActive = false
+    private var aiSparkleAnimator: ValueAnimator? = null
+    private var aiSparklePhase = 0f
+
+    private fun updatePredictionLoading(loading: Boolean) {
+        if (predictionLoadingActive == loading) return
+        predictionLoadingActive = loading
+        if (loading) {
+            val animEnabled = if (Build.VERSION.SDK_INT >= 26) {
+                ValueAnimator.areAnimatorsEnabled()
+            } else {
+                android.provider.Settings.Global.getFloat(
+                    context.contentResolver,
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                ) != 0f
+            }
+            if (animEnabled && aiSparkleAnimator == null) {
+                aiSparkleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1300L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = android.view.animation.LinearInterpolator()
+                    addUpdateListener { anim ->
+                        aiSparklePhase = anim.animatedValue as Float
+                        postInvalidateOnAnimation()
+                    }
+                    start()
+                }
+            }
+        } else {
+            aiSparkleAnimator?.cancel()
+            aiSparkleAnimator = null
+            aiSparklePhase = 0f
+        }
+        invalidate()
+    }
 
     fun updateState(fullState: KeytaoImeState) {
+        updatePredictionLoading(fullState.predictionLoading)
         onCloudStateChanged?.invoke(fullState)
         val next = if (fullState.prediction || fullState.cloudStart != null) {
             fullState.copy(
@@ -1917,6 +1954,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         removeCallbacks(hideStatusMessage)
         clearRecentClipboardSuggestion()
         scrollIndicatorFadeAnimator?.cancel()
+        aiSparkleAnimator?.cancel()
+        aiSparkleAnimator = null
+        predictionLoadingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
         customKeySoundPlayer.release()
@@ -2376,8 +2416,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val items = inlineCandidateItems()
         val stacked = items.any { belowComment(it) != null }
+        val aiBadgeReserve = if (predictionLoadingActive) dp(28f) else 0f
         canvas.save()
-        canvas.clipRect(candidateViewport)
+        canvas.clipRect(
+            candidateViewport.left,
+            candidateViewport.top,
+            (candidateViewport.right - aiBadgeReserve).coerceAtLeast(candidateViewport.left),
+            candidateViewport.bottom,
+        )
         for (item in items) {
             val layout = candidateRects.firstOrNull { it.pageIndex == item.index } ?: continue
             val pressed = pressedInlineCandidate?.pageIndex == item.index &&
@@ -2385,6 +2431,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawCandidateOption(canvas, item, layout.drawingRect, pressed, stacked)
         }
         canvas.restore()
+        if (predictionLoadingActive) {
+            val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
+            val cx = (candidateViewport.right - dp(14f)).coerceAtLeast(candidateViewport.left + badgeSize * 0.5f)
+            drawAiSparkle(canvas, cx, centerY, badgeSize, aiSparkleAccentColor(), aiSparklePhase)
+        }
     }
 
     private fun drawCandidateMenu(
@@ -4612,27 +4663,92 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.drawText(glyph, x, baseline, iconPaint)
     }
 
-    private fun drawToolbarIcon(canvas: Canvas, icon: ToolbarIcon, rect: RectF, color: Int) {
-        val size = minOf(dp(21f), rect.width() - dp(16f), rect.height() - dp(11f)).coerceAtLeast(dp(14f))
-        if (icon == ToolbarIcon.AI) {
-            val x = rect.centerX()
-            val y = rect.centerY()
-            val radius = size * 0.45f
-            val inset = radius * 0.3f
-            val sparkle = Path().apply {
-                moveTo(x, y - radius)
+    private fun aiSparkleAccentColor(): Int {
+        val accent = theme.candidateSelectedForeground.toArgb()
+        return if (Color.alpha(accent) >= 120) accent else theme.toolbar.themeColor("foreground").toArgb()
+    }
+
+    private fun drawAiSparkle(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        color: Int,
+        loadingPhase: Float?,
+    ) {
+        val unit = size / 24f
+        val left = cx - size * 0.5f
+        val top = cy - size * 0.5f
+        fun wave(p: Float): Float = (0.5 - 0.5 * kotlin.math.cos(p * 2.0 * kotlin.math.PI)).toFloat()
+
+        val glowAlpha: Float
+        val mainScale: Float
+        val mainAlpha: Float
+        val sub1Scale: Float
+        val sub1Alpha: Float
+        val sub2Scale: Float
+        val sub2Alpha: Float
+        if (loadingPhase != null) {
+            val mainW = wave(loadingPhase)
+            val sub1W = wave((loadingPhase * 1.18f) % 1f)
+            val sub2W = wave((loadingPhase * 1.18f + 0.5f) % 1f)
+            glowAlpha = 0.08f + 0.18f * mainW
+            mainScale = 0.90f + 0.16f * mainW
+            mainAlpha = 0.55f + 0.45f * mainW
+            sub1Scale = 0.45f + 0.77f * sub1W
+            sub1Alpha = 0.14f + 0.86f * sub1W
+            sub2Scale = 0.45f + 0.77f * sub2W
+            sub2Alpha = 0.14f + 0.86f * sub2W
+        } else {
+            glowAlpha = 0f
+            mainScale = 1f
+            mainAlpha = 1f
+            sub1Scale = 1f
+            sub1Alpha = 0.65f
+            sub2Scale = 1f
+            sub2Alpha = 0.45f
+        }
+
+        paint.style = Paint.Style.FILL
+        if (glowAlpha > 0.005f) {
+            val a = (Color.alpha(color) * glowAlpha).roundToInt().coerceIn(0, 255)
+            paint.color = (color and 0x00FFFFFF) or (a shl 24)
+            canvas.drawCircle(cx, cy, size * (0.48f + 0.08f * wave(loadingPhase ?: 0f)), paint)
+        }
+
+        fun drawStar(sx: Float, sy: Float, baseR: Float, insetRatio: Float, scale: Float, opacity: Float) {
+            val r = baseR * unit * scale
+            if (r <= 0.1f) return
+            val inset = r * insetRatio
+            val x = left + sx * unit
+            val y = top + sy * unit
+            val path = Path().apply {
+                moveTo(x, y - r)
                 lineTo(x + inset, y - inset)
-                lineTo(x + radius, y)
+                lineTo(x + r, y)
                 lineTo(x + inset, y + inset)
-                lineTo(x, y + radius)
+                lineTo(x, y + r)
                 lineTo(x - inset, y + inset)
-                lineTo(x - radius, y)
+                lineTo(x - r, y)
                 lineTo(x - inset, y - inset)
                 close()
             }
-            paint.style = Paint.Style.FILL
-            paint.color = color
-            canvas.drawPath(sparkle, paint)
+            val a = (Color.alpha(color) * opacity).roundToInt().coerceIn(0, 255)
+            paint.color = (color and 0x00FFFFFF) or (a shl 24)
+            canvas.drawPath(path, paint)
+        }
+
+        drawStar(10.5f, 11.5f, 8.0f, 0.28f, mainScale, mainAlpha)
+        drawStar(18.5f, 5.5f, 3.2f, 0.30f, sub1Scale, sub1Alpha)
+        drawStar(18.0f, 18.0f, 2.7f, 0.30f, sub2Scale, sub2Alpha)
+    }
+
+    private fun drawToolbarIcon(canvas: Canvas, icon: ToolbarIcon, rect: RectF, color: Int) {
+        val size = minOf(dp(21f), rect.width() - dp(16f), rect.height() - dp(11f)).coerceAtLeast(dp(14f))
+        if (icon == ToolbarIcon.AI) {
+            val activeColor = if (predictionLoadingActive) aiSparkleAccentColor() else color
+            val phase = if (predictionLoadingActive) aiSparklePhase else null
+            drawAiSparkle(canvas, rect.centerX(), rect.centerY(), size, activeColor, phase)
         } else {
             drawIcon(canvas, icon.glyph, rect.centerX(), rect.centerY(), size, color)
         }

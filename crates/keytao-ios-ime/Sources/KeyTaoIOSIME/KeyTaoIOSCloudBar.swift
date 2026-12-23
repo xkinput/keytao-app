@@ -6,12 +6,8 @@ final class KeyTaoIOSCloudBar: UIView {
     var onSelect: ((KeyTaoCandidate) -> Void)?
     var onDismiss: (() -> Void)?
 
-    private let cloud = UIImageView(image: UIImage(systemName: "cloud.fill"))
-    private let fallback = UILabel()
+    private let sparkle = KeyTaoIOSAiSparkleView()
     private let divider = UIView()
-    private let loadingSpinner = UIActivityIndicatorView(style: .medium)
-    private let loadingLabel = UILabel()
-    private let loadingView = UIStackView()
     private let scroll = UIScrollView()
     private let chips = UIStackView()
     private let dismiss = UIButton(type: .system)
@@ -23,38 +19,20 @@ final class KeyTaoIOSCloudBar: UIView {
         clipsToBounds = true
         accessibilityIdentifier = "keytao-cloud-predictions"
 
-        cloud.contentMode = .scaleAspectFit
-        fallback.text = "☁"
-        fallback.textAlignment = .center
-        fallback.font = .systemFont(ofSize: 16)
-        fallback.isHidden = cloud.image != nil
-        cloud.isAccessibilityElement = cloud.image != nil
-        cloud.accessibilityLabel = "云联想"
-        fallback.accessibilityLabel = cloud.accessibilityLabel
+        sparkle.isAccessibilityElement = true
+        sparkle.accessibilityLabel = "AI 联想"
         scroll.showsHorizontalScrollIndicator = false
         scroll.isDirectionalLockEnabled = true
         chips.spacing = 5
-        loadingSpinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
-        loadingSpinner.hidesWhenStopped = true
-        loadingLabel.text = "联想中…"
-        loadingLabel.font = .systemFont(ofSize: 13, weight: .regular)
-        loadingView.axis = .horizontal
-        loadingView.alignment = .center
-        loadingView.spacing = 4
-        loadingView.isHidden = true
-        loadingView.addArrangedSubview(loadingSpinner)
-        loadingView.addArrangedSubview(loadingLabel)
         dismiss.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
         dismiss.accessibilityLabel = "关闭云联想"
         dismiss.addTarget(self, action: #selector(dismissPredictions), for: .touchUpInside)
 
-        let row = UIStackView(arrangedSubviews: [cloud, divider, loadingView, scroll, dismiss])
+        let row = UIStackView(arrangedSubviews: [sparkle, divider, scroll, dismiss])
         row.spacing = 6
         row.alignment = .center
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
-        fallback.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(fallback)
         chips.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(chips)
         NSLayoutConstraint.activate([
@@ -62,10 +40,8 @@ final class KeyTaoIOSCloudBar: UIView {
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
             row.heightAnchor.constraint(equalToConstant: Self.height),
-            cloud.widthAnchor.constraint(equalToConstant: 20),
-            cloud.heightAnchor.constraint(equalToConstant: 16),
-            fallback.centerXAnchor.constraint(equalTo: cloud.centerXAnchor),
-            fallback.centerYAnchor.constraint(equalTo: cloud.centerYAnchor),
+            sparkle.widthAnchor.constraint(equalToConstant: 20),
+            sparkle.heightAnchor.constraint(equalToConstant: 18),
             divider.widthAnchor.constraint(equalToConstant: 1),
             divider.heightAnchor.constraint(equalToConstant: 16),
             scroll.heightAnchor.constraint(equalToConstant: Self.height),
@@ -85,26 +61,17 @@ final class KeyTaoIOSCloudBar: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(candidates: [KeyTaoCandidate], loading: Bool = false, postCommit: Bool, theme: KeyTaoImeTheme) {
-        let showLoading = loading && candidates.isEmpty
-        dismiss.isHidden = !postCommit || showLoading
+    func update(candidates: [KeyTaoCandidate], postCommit: Bool, theme: KeyTaoImeTheme) {
+        dismiss.isHidden = !postCommit
         let style = theme.mobile.candidateBar
         backgroundColor = KeyTaoColorMath.compositeOver(
             style.background.rgba, background: theme.mobile.keyboard.background.rgba
         ).uiColor
-        cloud.tintColor = style.foreground.uiColor
-        fallback.textColor = cloud.tintColor
-        divider.backgroundColor = cloud.tintColor.withAlphaComponent(0.24)
-        dismiss.tintColor = cloud.tintColor
-        loadingSpinner.color = cloud.tintColor.withAlphaComponent(0.75)
-        loadingLabel.textColor = cloud.tintColor.withAlphaComponent(0.75)
-        loadingView.isHidden = !showLoading
-        scroll.isHidden = showLoading
-        if showLoading {
-            loadingSpinner.startAnimating()
-        } else {
-            loadingSpinner.stopAnimating()
-        }
+        let fg = style.foreground.uiColor
+        let accent = style.selectedForeground.uiColor
+        sparkle.tintColor = accent
+        divider.backgroundColor = fg.withAlphaComponent(0.24)
+        dismiss.tintColor = fg
         if candidates != self.candidates {
             self.candidates = candidates
             for chip in chips.arrangedSubviews { chip.removeFromSuperview() }
@@ -143,4 +110,47 @@ final class KeyTaoIOSCloudBar: UIView {
     }
 
     @objc private func dismissPredictions() { onDismiss?() }
+}
+
+private final class KeyTaoIOSAiSparkleView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        let size = min(bounds.width, bounds.height)
+        guard size > 0 else { return }
+        let unit = size / 24.0
+        let ox = (bounds.width - size) * 0.5
+        let oy = (bounds.height - size) * 0.5
+        let base = tintColor ?? .label
+        drawStar(cx: ox + 10.5 * unit, cy: oy + 11.5 * unit, radius: 8.0 * unit, insetRatio: 0.28, color: base.withAlphaComponent(1.0))
+        drawStar(cx: ox + 18.5 * unit, cy: oy + 5.5 * unit, radius: 3.2 * unit, insetRatio: 0.30, color: base.withAlphaComponent(0.78))
+        drawStar(cx: ox + 18.0 * unit, cy: oy + 18.0 * unit, radius: 2.7 * unit, insetRatio: 0.30, color: base.withAlphaComponent(0.55))
+    }
+
+    private func drawStar(cx: CGFloat, cy: CGFloat, radius: CGFloat, insetRatio: CGFloat, color: UIColor) {
+        let i = radius * insetRatio
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: cx, y: cy - radius))
+        path.addLine(to: CGPoint(x: cx + i, y: cy - i))
+        path.addLine(to: CGPoint(x: cx + radius, y: cy))
+        path.addLine(to: CGPoint(x: cx + i, y: cy + i))
+        path.addLine(to: CGPoint(x: cx, y: cy + radius))
+        path.addLine(to: CGPoint(x: cx - i, y: cy + i))
+        path.addLine(to: CGPoint(x: cx - radius, y: cy))
+        path.addLine(to: CGPoint(x: cx - i, y: cy - i))
+        path.close()
+        color.setFill()
+        path.fill()
+    }
 }

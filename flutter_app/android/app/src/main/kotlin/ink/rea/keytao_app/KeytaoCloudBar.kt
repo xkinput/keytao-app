@@ -7,7 +7,10 @@ import android.text.style.StrikethroughSpan
 
 import android.animation.ValueAnimator
 import android.content.Context
-import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
@@ -15,7 +18,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import kotlin.math.roundToInt
 
@@ -31,22 +33,8 @@ internal fun cloudBarBounds(
 }
 
 internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
-    private val icon = label("☁").apply { contentDescription = "云预测" }
+    private val icon = AiSparkleBadgeView(context).apply { contentDescription = "AI 联想" }
     private val divider = View(context)
-    private val loadingSpinner = ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
-        isIndeterminate = true
-    }
-    private val loadingLabel = label("联想中…").apply {
-        textSize = 13f
-    }
-    private val loadingRow = LinearLayout(context).apply {
-        visibility = GONE
-        gravity = Gravity.CENTER_VERTICAL
-        addView(loadingSpinner, LayoutParams(dp(14), dp(14)))
-        addView(loadingLabel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(6)
-        })
-    }
     private val chips = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
     private val scroll = HorizontalScrollView(context).apply {
         isHorizontalFadingEdgeEnabled = true
@@ -74,7 +62,6 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
             marginStart = dp(5)
             marginEnd = dp(6)
         })
-        addView(loadingRow, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(scroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(close, LayoutParams(dp(28), LayoutParams.MATCH_PARENT))
     }
@@ -83,11 +70,10 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         if (theme === value) return
         theme = value
         val muted = value.commentColor.toArgb()
+        val accent = value.candidateSelectedForeground.toArgb()
         background = capsule(value.panelBackground.toArgb(), value.candidateBorderColor.toArgb())
-        icon.setTextColor(muted)
+        icon.setColor(accent)
         close.setTextColor(muted)
-        loadingLabel.setTextColor(muted)
-        loadingSpinner.indeterminateTintList = ColorStateList.valueOf(muted)
         divider.setBackgroundColor(value.candidateBorderColor.toArgb())
         renderChips()
     }
@@ -95,11 +81,8 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     fun updateState(state: KeytaoImeState) {
         val next = state.cloudCandidates
         val selected = state.highlightedCandidateIndex.takeIf { state.cloudFocused }
-        val loading = state.predictionLoading && next.isEmpty()
-        val show = next.isNotEmpty() || loading
+        val show = next.isNotEmpty()
         val wasVisible = visibility == VISIBLE
-        loadingRow.visibility = if (loading) VISIBLE else GONE
-        scroll.visibility = if (loading) GONE else VISIBLE
         if (next != candidates || selected != selectedIndex) {
             val resetScroll = next != candidates
             candidates = next
@@ -169,4 +152,44 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+}
+
+private class AiSparkleBadgeView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val path = Path()
+    private var baseColor: Int = Color.WHITE
+
+    fun setColor(color: Int) {
+        baseColor = color
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val size = minOf(width, height).toFloat().coerceAtMost(18f * resources.displayMetrics.density)
+        if (size <= 0f) return
+        val unit = size / 24f
+        val left = (width - size) * 0.5f
+        val top = (height - size) * 0.5f
+        drawStar(canvas, left + 10.5f * unit, top + 11.5f * unit, 8.0f * unit, 0.28f, 1.0f)
+        drawStar(canvas, left + 18.5f * unit, top + 5.5f * unit, 3.2f * unit, 0.30f, 0.78f)
+        drawStar(canvas, left + 18.0f * unit, top + 18.0f * unit, 2.7f * unit, 0.30f, 0.55f)
+    }
+
+    private fun drawStar(canvas: Canvas, cx: Float, cy: Float, radius: Float, insetRatio: Float, opacity: Float) {
+        val inset = radius * insetRatio
+        path.reset()
+        path.moveTo(cx, cy - radius)
+        path.lineTo(cx + inset, cy - inset)
+        path.lineTo(cx + radius, cy)
+        path.lineTo(cx + inset, cy + inset)
+        path.lineTo(cx, cy + radius)
+        path.lineTo(cx - inset, cy + inset)
+        path.lineTo(cx - radius, cy)
+        path.lineTo(cx - inset, cy - inset)
+        path.close()
+        val alpha = (Color.alpha(baseColor) * opacity).roundToInt().coerceIn(0, 255)
+        paint.color = (baseColor and 0x00FFFFFF) or (alpha shl 24)
+        canvas.drawPath(path, paint)
+    }
 }

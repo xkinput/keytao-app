@@ -2601,7 +2601,7 @@ fn apply_ime_state(
                 && ime_state.cloud_start.is_none());
         let mut st = state_arc.borrow_mut();
         if should_poll_prediction {
-            st.prediction_poll_ticks = 20;
+            st.prediction_poll_ticks = 48;
             let weak = std::rc::Rc::downgrade(&state_arc);
             if let Some(win) = st.candidate_win.as_mut() {
                 win.arm_prediction_poll(&weak);
@@ -2681,6 +2681,15 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
             let _ = apply_ime_state(&context, client_id, shared_state, latest, false, true, None);
             if !keep_polling {
                 return false;
+            }
+        } else if latest.prediction_loading {
+            if let Ok(mut st) = shared_state.try_borrow_mut() {
+                if st.prediction_poll_ticks < 20 {
+                    st.prediction_poll_ticks = 20;
+                }
+                if let Some(win) = st.candidate_win.as_mut() {
+                    win.refresh_pointer();
+                }
             }
         }
     }
