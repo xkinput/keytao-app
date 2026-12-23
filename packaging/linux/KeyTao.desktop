@@ -1,7 +1,8 @@
 [Desktop Entry]
 Categories=
 Comment=KeyTao input method app
-Exec=keytao-app
+Exec=keytao-app %u
+MimeType=x-scheme-handler/keytao;
 StartupWMClass=keytao-app
 Icon=keytao-app
 Name=KeyTao

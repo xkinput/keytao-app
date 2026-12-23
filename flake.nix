@@ -212,6 +212,8 @@
             runHook preInstall
             mkdir -p "$out"
             cp -a usr/bin usr/lib usr/share etc "$out/"
+            install -Dm644 ${./packaging/linux/KeyTao.desktop} \
+              "$out/share/applications/KeyTao.desktop"
             substituteInPlace "$out/share/applications/KeyTao.desktop" \
               --replace-fail 'Exec=keytao-app' "Exec=$out/bin/keytao-app"
             substituteInPlace "$out/share/applications/keytao-wayland-launcher.desktop" \

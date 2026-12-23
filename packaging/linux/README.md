@@ -11,7 +11,7 @@ the tree and `packaging/linux/key-tao.spec` packages it as rpm.
 - `/usr/bin/keytao-app`, `/usr/bin/keytao-ime`: relative symlinks into
   `/usr/lib/KeyTao`, so `current_exe()` and Dart `resolvedExecutable` find the
   bundle root.
-- `/usr/share/applications/KeyTao.desktop`: app entry (`StartupWMClass=keytao-app`).
+- `/usr/share/applications/KeyTao.desktop`: app entry (`StartupWMClass=keytao-app`, registers `x-scheme-handler/keytao`).
 - `/usr/share/applications/keytao-wayland-launcher.desktop`: KDE virtual
   keyboard entry.
 - `/usr/share/ibus/component/keytao.xml`: IBus component.
