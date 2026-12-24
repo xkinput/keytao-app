@@ -84,8 +84,6 @@ Function ${Prefix}CheckRunningProcesses
       StrCpy $PreflightReport "$PreflightReport$1"
     ${Loop}
     FileClose $0
-  ${ElseIf} $PreflightReport != ""
-    ${NSD_LB_AddString} $PreflightList "$PreflightReport"
   ${EndIf}
 FunctionEnd
 
