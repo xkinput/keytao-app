@@ -356,6 +356,17 @@ if (-not $env:RUSTFLAGS) {
     $env:RUSTFLAGS = "$($env:RUSTFLAGS) $staticCrtFlag"
 }
 
+$previousWin7Thunks = $env:KEYTAO_WIN7_THUNKS_OBJ
+if ($Arch -in @("x64", "x86")) {
+    $yyThunksObj = & (Join-Path $repoRoot "scripts\fetch-yy-thunks.ps1") -Arch $Arch
+    if ($LASTEXITCODE -ne 0 -or -not $yyThunksObj) {
+        throw "Failed to fetch YY-Thunks for Windows 7 ($Arch)."
+    }
+    $env:KEYTAO_WIN7_THUNKS_OBJ = "$yyThunksObj"
+} else {
+    Remove-Item Env:KEYTAO_WIN7_THUNKS_OBJ -ErrorAction SilentlyContinue
+}
+
 Push-Location $repoRoot
 try {
     & cargo @cargoArgs
@@ -363,6 +374,11 @@ try {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 } finally {
+    if ($null -eq $previousWin7Thunks) {
+        Remove-Item Env:KEYTAO_WIN7_THUNKS_OBJ -ErrorAction SilentlyContinue
+    } else {
+        $env:KEYTAO_WIN7_THUNKS_OBJ = $previousWin7Thunks
+    }
     Pop-Location
 }
 

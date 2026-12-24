@@ -321,6 +321,16 @@ $imeLmCmakeSource = (Join-Path $imeLmSource "integrations\rime").Replace('\', '/
 $ffiInclude = (Join-Path $imeLmSource "reference\ffi\include").Replace('\', '/')
 $imeLmPlugin = Join-Path $sourceDir "plugins\ime-lm"
 New-Item -ItemType Directory -Force -Path $imeLmPlugin | Out-Null
+$yyThunksPluginObj = ""
+if ($Arch -in @("x64", "x86")) {
+    $yyThunksObj = & (Join-Path $repoRoot "scripts\fetch-yy-thunks.ps1") -Arch $Arch
+    if ($LASTEXITCODE -ne 0 -or -not $yyThunksObj) {
+        throw "Failed to fetch YY-Thunks for Windows 7 ($Arch)."
+    }
+    $yyThunksLocal = Join-Path $imeLmPlugin "YY_Thunks_for_Win7.obj"
+    Copy-Item -Force -LiteralPath "$yyThunksObj" -Destination $yyThunksLocal
+    $yyThunksPluginObj = "`"$($yyThunksLocal.Replace('\', '/'))`""
+}
 # Keep upstream's object and module declarations and include rustc's Windows
 # native-static-libs when linking the plugin directly into librime.
 @"
@@ -328,7 +338,7 @@ set(CIMELM_FFI_LIBRARY "$ffiLibrary" CACHE FILEPATH "" FORCE)
 set(CIMELM_FFI_INCLUDE_DIR "$ffiInclude" CACHE PATH "" FORCE)
 add_subdirectory("$imeLmCmakeSource" upstream)
 set(plugin_name `${plugin_name} PARENT_SCOPE)
-set(plugin_objs `${plugin_objs} PARENT_SCOPE)
+set(plugin_objs `${plugin_objs} $yyThunksPluginObj PARENT_SCOPE)
 set(plugin_modules `${plugin_modules} PARENT_SCOPE)
 set(plugin_deps `${plugin_deps} kernel32 ntdll userenv ws2_32 dbghelp PARENT_SCOPE)
 "@ | Set-Content -LiteralPath (Join-Path $imeLmPlugin "CMakeLists.txt") -Encoding UTF8

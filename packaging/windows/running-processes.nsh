@@ -58,17 +58,22 @@ Function ${Prefix}CheckRunningProcesses
   ; sets --stop-owned-processes; never infer ownership from loaded DLLs.
   nsExec::ExecToStack /TIMEOUT=60000 '"$PLUGINSDIR\keytao-setup-helper.exe" --install-dir "$INSTDIR\." --report-path "$PLUGINSDIR\running-processes.txt" $PreflightStopArg'
   Pop $PreflightStatus
-  Pop $0
+  Pop $1
+  StrCpy $2 "$PreflightStatus"
   ${If} $PreflightStatus != 0
   ${AndIf} $PreflightStatus != 10
     StrCpy $PreflightStatus 20
-    DetailPrint "$0"
+    DetailPrint "keytao-setup-helper exit=$2 $1"
   ${EndIf}
   ClearErrors
   FileOpen $0 "$PLUGINSDIR\running-processes.txt" r
   ${If} ${Errors}
     StrCpy $PreflightStatus 20
-    StrCpy $PreflightReport "$(PreflightFailed)"
+    ${If} $1 != ""
+      StrCpy $PreflightReport "$(PreflightFailed) (exit $2: $1)"
+    ${Else}
+      StrCpy $PreflightReport "$(PreflightFailed) (exit $2)"
+    ${EndIf}
   ${Else}
     ${Do}
       ClearErrors
@@ -79,6 +84,8 @@ Function ${Prefix}CheckRunningProcesses
       StrCpy $PreflightReport "$PreflightReport$1"
     ${Loop}
     FileClose $0
+  ${ElseIf} $PreflightReport != ""
+    ${NSD_LB_AddString} $PreflightList "$PreflightReport"
   ${EndIf}
 FunctionEnd
 
@@ -105,6 +112,8 @@ Function ${Prefix}UpdateRunningProcessesPage
       ${NSD_LB_AddString} $PreflightList $1
     ${Loop}
     FileClose $0
+  ${ElseIf} $PreflightReport != ""
+    ${NSD_LB_AddString} $PreflightList "$PreflightReport"
   ${EndIf}
   ${If} $PreflightStatus == 0
     ${NSD_SetText} $PreflightSummary "$(PreflightClear)"

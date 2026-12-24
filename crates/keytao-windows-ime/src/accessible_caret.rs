@@ -4,14 +4,15 @@
 //! `AccessibleObjectFromWindow`, `accLocation`, and UIA providers can call back into the host.
 //! https://devblogs.microsoft.com/oldnewthing/20260108-00/?p=111973
 
-use std::{cell::Cell, mem::MaybeUninit};
+use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
 use windows::{
-    core::{Interface, HRESULT, VARIANT},
+    core::{s, w, Interface, HRESULT, VARIANT},
     Win32::{
         Foundation::{BOOL, HWND, POINT, RECT, S_OK},
         System::{
             Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, SAFEARRAY},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Ole::{
                 SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayUnaccessData,
@@ -24,10 +25,7 @@ use windows::{
                 IUIAutomationTextPattern2, IUIAutomationTextRange, TextUnit_Character,
                 UIA_TextPattern2Id,
             },
-            HiDpi::{
-                PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
-                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-            },
+            HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
             WindowsAndMessaging::{
                 GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
                 GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, CHILDID_SELF,
@@ -151,8 +149,37 @@ unsafe fn usable_window(window: HWND) -> bool {
         && !IsIconic(window).as_bool()
 }
 
+type PhysicalToLogicalFn = unsafe extern "system" fn(HWND, *mut POINT) -> BOOL;
+type SetThreadDpiAwarenessContextFn =
+    unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
+
+struct DynamicCaretDpiApis {
+    physical_to_logical: Option<PhysicalToLogicalFn>,
+    set_thread_dpi_awareness_context: Option<SetThreadDpiAwarenessContextFn>,
+}
+
+fn dynamic_caret_dpi_apis() -> &'static DynamicCaretDpiApis {
+    static APIS: OnceLock<DynamicCaretDpiApis> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok();
+        let physical_to_logical = user32
+            .and_then(|m| GetProcAddress(m, s!("PhysicalToLogicalPointForPerMonitorDPI")))
+            .map(|p| std::mem::transmute::<_, PhysicalToLogicalFn>(p));
+        let set_thread_dpi_awareness_context = user32
+            .and_then(|m| GetProcAddress(m, s!("SetThreadDpiAwarenessContext")))
+            .map(|p| std::mem::transmute::<_, SetThreadDpiAwarenessContextFn>(p));
+        DynamicCaretDpiApis {
+            physical_to_logical,
+            set_thread_dpi_awareness_context,
+        }
+    })
+}
+
 /// Convert physical screen coordinates (MSAA/UIA) into the host window's DPI coordinate space.
 fn physical_rect_to_window_logical(window: HWND, rect: RECT) -> RECT {
+    let Some(convert) = dynamic_caret_dpi_apis().physical_to_logical else {
+        return rect;
+    };
     unsafe {
         let mut top_left = POINT {
             x: rect.left,
@@ -162,8 +189,8 @@ fn physical_rect_to_window_logical(window: HWND, rect: RECT) -> RECT {
             x: rect.right,
             y: rect.bottom,
         };
-        if PhysicalToLogicalPointForPerMonitorDPI(window, &mut top_left).as_bool()
-            && PhysicalToLogicalPointForPerMonitorDPI(window, &mut bottom_right).as_bool()
+        if convert(window, &mut top_left).as_bool()
+            && convert(window, &mut bottom_right).as_bool()
             && bottom_right.x >= top_left.x
             && bottom_right.y > top_left.y
         {
@@ -178,24 +205,33 @@ fn physical_rect_to_window_logical(window: HWND, rect: RECT) -> RECT {
     rect
 }
 
-struct PhysicalGeometryGuard(DPI_AWARENESS_CONTEXT);
+struct PhysicalGeometryGuard(Option<DPI_AWARENESS_CONTEXT>);
 
 impl PhysicalGeometryGuard {
     fn enter() -> Option<Self> {
-        let previous =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let Some(set_context) = dynamic_caret_dpi_apis().set_thread_dpi_awareness_context else {
+            // Windows 7 / 8.1 lacks per-thread DPI awareness context; system metrics
+            // already match MSAA/UIA coordinates in the host's DPI space.
+            return Some(Self(None));
+        };
+        let previous = unsafe { set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if previous.0.is_null() {
             None
         } else {
-            Some(Self(previous))
+            Some(Self(Some(previous)))
         }
     }
 }
 
 impl Drop for PhysicalGeometryGuard {
     fn drop(&mut self) {
-        unsafe {
-            SetThreadDpiAwarenessContext(self.0);
+        if let (Some(previous), Some(set_context)) = (
+            self.0,
+            dynamic_caret_dpi_apis().set_thread_dpi_awareness_context,
+        ) {
+            unsafe {
+                set_context(previous);
+            }
         }
     }
 }

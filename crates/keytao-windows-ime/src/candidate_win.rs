@@ -15,7 +15,7 @@ use std::{
     fmt::{self, Debug, Write},
     hash::Hasher,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ use keytao_theme::{
     CandidatePanelModel, ResolvedImeTheme,
 };
 use windows::{
-    core::{w, Result},
+    core::{s, w, HRESULT, Result},
     Win32::{
         Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Dwm::{
@@ -37,15 +37,16 @@ use windows::{
         },
         Graphics::Gdi::{
             ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush,
-            GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA,
-            AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-            HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
+            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+            DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
         },
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         UI::Accessibility::NotifyWinEvent,
         UI::Controls::{MARGINS, WM_MOUSELEAVE},
-        UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        UI::HiDpi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
         UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         UI::Shell::{FrameworkInputPane, IFrameworkInputPane},
         UI::WindowsAndMessaging::{
@@ -148,21 +149,85 @@ fn display_topology_signature() -> DisplayTopologySignature {
     }
 }
 
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+type GetDpiForMonitorFn =
+    unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> HRESULT;
+
+struct DynamicDpiApis {
+    get_dpi_for_window: Option<GetDpiForWindowFn>,
+    get_dpi_for_system: Option<GetDpiForSystemFn>,
+    get_dpi_for_monitor: Option<GetDpiForMonitorFn>,
+}
+
+fn dynamic_dpi_apis() -> &'static DynamicDpiApis {
+    static APIS: OnceLock<DynamicDpiApis> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok();
+        let get_dpi_for_window = user32
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForWindow")))
+            .map(|p| std::mem::transmute::<_, GetDpiForWindowFn>(p));
+        let get_dpi_for_system = user32
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForSystem")))
+            .map(|p| std::mem::transmute::<_, GetDpiForSystemFn>(p));
+        let shcore = LoadLibraryW(w!("shcore.dll")).ok();
+        let get_dpi_for_monitor = shcore
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForMonitor")))
+            .map(|p| std::mem::transmute::<_, GetDpiForMonitorFn>(p));
+        DynamicDpiApis {
+            get_dpi_for_window,
+            get_dpi_for_system,
+            get_dpi_for_monitor,
+        }
+    })
+}
+
+fn legacy_system_dpi() -> u32 {
+    unsafe {
+        let hdc = GetDC(HWND::default());
+        if hdc.is_invalid() {
+            return 96;
+        }
+        let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(HWND::default(), hdc);
+        if dpi > 0 {
+            dpi as u32
+        } else {
+            96
+        }
+    }
+}
+
 fn dpi_scale(owner_hwnd: HWND, point: POINT) -> f32 {
+    let apis = dynamic_dpi_apis();
     let dpi = unsafe {
-        if !owner_hwnd.0.is_null() {
-            GetDpiForWindow(owner_hwnd)
+        let window_dpi = if !owner_hwnd.0.is_null() {
+            apis.get_dpi_for_window.map(|f| f(owner_hwnd)).unwrap_or(0)
+        } else {
+            0
+        };
+        if window_dpi > 0 {
+            window_dpi
         } else {
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let mut dpi_x = 0u32;
             let mut dpi_y = 0u32;
             if !monitor.0.is_null()
-                && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && apis
+                    .get_dpi_for_monitor
+                    .is_some_and(|f| f(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok())
                 && dpi_x > 0
             {
                 dpi_x
+            } else if let Some(get_system_dpi) = apis.get_dpi_for_system {
+                let system_dpi = get_system_dpi();
+                if system_dpi > 0 {
+                    system_dpi
+                } else {
+                    legacy_system_dpi()
+                }
             } else {
-                GetDpiForSystem()
+                legacy_system_dpi()
             }
         }
     };

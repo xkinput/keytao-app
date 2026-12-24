@@ -98,6 +98,48 @@ function Require-NoCrtDependency([string]$Dll) {
     }
 }
 
+function Require-Win7CompatibleImports([string]$Binary) {
+    $dumpbin = Find-OnPath "dumpbin.exe"
+    if (-not $dumpbin) {
+        Write-Warning "dumpbin.exe was not found; skipping Windows 7 import verification for $Binary."
+        return
+    }
+
+    $output = & $dumpbin /imports $Binary 2>$null | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "dumpbin.exe failed while checking Windows 7 imports for $Binary"
+    }
+    $forbiddenDlls = @(
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "bcryptprimitives.dll",
+        "api-ms-win-shcore-scaling-l1-1-1.dll",
+        "shcore.dll"
+    )
+    foreach ($dll in $forbiddenDlls) {
+        if ($output -match "(?im)^\s*$([regex]::Escape($dll))\s*$") {
+            throw "$Binary statically imports Win8+ DLL $dll; link YY_Thunks_for_Win7.obj or load dynamically."
+        }
+    }
+    $forbiddenFuncs = @(
+        "WaitOnAddress",
+        "WakeByAddressSingle",
+        "WakeByAddressAll",
+        "ProcessPrng",
+        "GetSystemTimePreciseAsFileTime",
+        "CreateFile2",
+        "GetDpiForWindow",
+        "GetDpiForSystem",
+        "GetDpiForMonitor",
+        "SetThreadDpiAwarenessContext",
+        "PhysicalToLogicalPointForPerMonitorDPI"
+    )
+    foreach ($func in $forbiddenFuncs) {
+        if ($output -match "(?m)\b$([regex]::Escape($func))\b") {
+            throw "$Binary statically imports Win8+/Win10+ symbol $func; link YY_Thunks_for_Win7.obj or load dynamically."
+        }
+    }
+}
+
 function Require-Arm64X([string]$Dll) {
     $dumpbin = Find-OnPath "dumpbin.exe"
     if (-not $dumpbin) {
@@ -319,9 +361,18 @@ if (-not $LayoutOnly) {
         $dependency = if ($relative -like "*_arm64.dll") { "rime-arm64.dll" } else { "rime.dll" }
         Require-DelayLoadedDependency $dll $dependency
         Require-NoCrtDependency $dll
+        if ($relative -notlike "*_arm64.dll") { Require-Win7CompatibleImports $dll }
         Require-Exports $dll @("DllCanUnloadNow", "DllGetClassObject", "DllRegisterServer", "DllUnregisterServer")
         foreach ($id in @(1, 2, 3)) { Require-EmbeddedIcon $dll $id }
         Verify-AuthenticodeSignature $dll
+    }
+    foreach ($win7Relative in @("current\keytao-windows-ime-server.exe", "current\rime.dll", "x86\rime.dll")) {
+        Require-Win7CompatibleImports (Join-Path $tsfRoot $win7Relative)
+    }
+    $setupHelperX64 = Join-Path $repoRoot "target\keytao-windows-tools\keytao-setup-helper-x64.exe"
+    if (Test-Path -LiteralPath $setupHelperX64 -PathType Leaf) {
+        Require-NoCrtDependency $setupHelperX64
+        Require-Win7CompatibleImports $setupHelperX64
     }
     $forwarder = Join-Path $tsfRoot "arm64x\keytao_windows_ime.dll"
     Require-Arm64X $forwarder

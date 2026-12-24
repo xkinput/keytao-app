@@ -196,7 +196,7 @@ jobs:
             vendor/librime/windows-arm64
             vendor/librime/windows-x64
             vendor/librime/windows-x86
-          key: windows-librime-${{ runner.os }}-${{ runner.arch }}-${{ steps.windows-image.outputs.os }}-${{ steps.windows-image.outputs.version }}-${{ env.LIBRIME_VERSION }}-${{ hashFiles('scripts/build-librime-windows.ps1', 'scripts/build-windows-ime-lm.sh', 'scripts/prepare-ime-lm.sh', 'scripts/fetch-librime-windows.ps1', 'scripts/build-windows-ime.ps1', 'scripts/librime-versions.env', 'rust-toolchain.toml') }}
+          key: windows-librime-${{ runner.os }}-${{ runner.arch }}-${{ steps.windows-image.outputs.os }}-${{ steps.windows-image.outputs.version }}-${{ env.LIBRIME_VERSION }}-${{ hashFiles('scripts/build-librime-windows.ps1', 'scripts/build-windows-ime-lm.sh', 'scripts/prepare-ime-lm.sh', 'scripts/fetch-librime-windows.ps1', 'scripts/fetch-yy-thunks.ps1', 'scripts/build-windows-ime.ps1', 'scripts/librime-versions.env', 'rust-toolchain.toml') }}
 
       - name: Refresh cached Windows data
         if: matrix.os_name == 'windows' && steps.windows-librime.outputs.cache-hit == 'true'
@@ -255,6 +255,7 @@ jobs:
         if: matrix.os_name == 'windows'
         shell: pwsh
         run: |
+          $env:KEYTAO_WIN7_THUNKS_OBJ = & ./scripts/fetch-yy-thunks.ps1 -Arch x64
           $env:RUSTFLAGS = "$env:RUSTFLAGS -C target-feature=+crt-static".Trim()
           cargo build --locked -p keytao-setup-helper --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Setup helper build failed" }
