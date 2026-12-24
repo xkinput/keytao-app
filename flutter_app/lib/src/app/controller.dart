@@ -65,6 +65,20 @@ class AiWorkbenchRequest {
   final int nonce;
 }
 
+class AiQuotaNotice {
+  const AiQuotaNotice({
+    required this.reason,
+    required this.title,
+    required this.detail,
+    required this.actionLabel,
+  });
+
+  final AiSubscriptionEntryReason reason;
+  final String title;
+  final String detail;
+  final String actionLabel;
+}
+
 class AiTransformOutcome {
   const AiTransformOutcome({
     this.result,
@@ -154,8 +168,10 @@ class AiEntitlementState {
     final remaining = usage['remaining'] as Map<String, dynamic>;
     final bonus = usage['bonus'] as Map<String, dynamic>;
     bool exhausted(String period) =>
-        (remaining['${period}Predict'] == 0 && bonus['predict'] == 0) ||
-        (remaining['${period}Transform'] == 0 && bonus['transform'] == 0);
+        (((remaining['${period}Predict'] as num?) ?? 0) <= 0 &&
+            ((bonus['predict'] as num?) ?? 0) <= 0) ||
+        (((remaining['${period}Transform'] as num?) ?? 0) <= 0 &&
+            ((bonus['transform'] as num?) ?? 0) <= 0);
     if (exhausted('monthly')) {
       return trial
           ? AiSubscriptionEntryReason.trialExhausted
@@ -5002,6 +5018,7 @@ class AppController extends ChangeNotifier {
     if (previous == value?.id) return;
     aiEntitlement = null;
     aiEntitlementError = null;
+    _dismissedAiQuotaNotice = null;
     _aiRefreshGeneration++;
     if (value != null) unawaited(refreshAiEntitlement());
     _dictionaryPullCooldown?.cancel();
@@ -5039,6 +5056,61 @@ class AppController extends ChangeNotifier {
   String? aiEntitlementError;
   int _aiRefreshGeneration = 0;
   AiSubscriptionEntryReason? _aiSubscriptionRequested;
+  (int, AiSubscriptionEntryReason)? _dismissedAiQuotaNotice;
+
+  AiQuotaNotice? get aiQuotaNotice {
+    if (accountUser == null) return null;
+    final entitlement = aiEntitlement;
+    if (entitlement == null) return null;
+    return switch (entitlement.exhaustionReason) {
+      AiSubscriptionEntryReason.trialExhausted => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExhausted,
+        title: 'AI 体验用量已用完',
+        detail: '云端联想与纠错已暂停，订阅会员后可继续使用',
+        actionLabel: '继续订阅',
+      ),
+      AiSubscriptionEntryReason.trialExpired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExpired,
+        title: '3 天免费体验已结束',
+        detail: '云端联想与纠错已暂停，订阅会员后可继续使用',
+        actionLabel: '继续订阅',
+      ),
+      AiSubscriptionEntryReason.dailyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.dailyQuotaExceeded,
+        title: '今日 AI 额度已用完',
+        detail: '云端联想与纠错今日已达上限，次日重置或升级额度后继续使用',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        title: '本月 AI 额度已用完',
+        detail: '云端联想与纠错当前周期已达上限，升级或购买额度包后继续使用',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.subscriptionRequired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.subscriptionRequired,
+        title: 'AI 订阅已到期',
+        detail: '云端联想与纠错已暂停，续费或购买额度包后继续使用',
+        actionLabel: '前往订阅',
+      ),
+      AiSubscriptionEntryReason.general => null,
+    };
+  }
+
+  bool get showGlobalAiQuotaBanner {
+    final user = accountUser;
+    final notice = aiQuotaNotice;
+    if (user == null || notice == null) return false;
+    return _dismissedAiQuotaNotice != (user.id, notice.reason);
+  }
+
+  void dismissGlobalAiQuotaBanner() {
+    final user = accountUser;
+    final notice = aiQuotaNotice;
+    if (user == null || notice == null) return;
+    _dismissedAiQuotaNotice = (user.id, notice.reason);
+    _changed();
+  }
 
   BillingChannel get billingChannel => BillingChannel.resolve(
     const String.fromEnvironment('KEYTAO_BILLING_CHANNEL', defaultValue: 'direct'),
@@ -5095,6 +5167,7 @@ class AppController extends ChangeNotifier {
       final state = AiEntitlementState(await core.fetchAiEntitlement());
       if (generation != _aiRefreshGeneration || _disposed) return;
       aiEntitlement = state;
+      if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
       billingService.listenForUpdates();
       aiEntitlementError = null;
     } catch (failure) {
@@ -5234,6 +5307,7 @@ class AppController extends ChangeNotifier {
     _changed();
     try {
       _setAccountUser(await exchangePkceCode(code, verifier));
+      await _enableCloudPredictionByDefaultAfterLogin();
       pendingDictionarySync = null;
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
@@ -5258,6 +5332,7 @@ class AppController extends ChangeNotifier {
     _changed();
     try {
       _setAccountUser(await core.accountLogin(name: name, password: password));
+      await _enableCloudPredictionByDefaultAfterLogin();
       pendingDictionarySync = null;
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
@@ -5270,6 +5345,35 @@ class AppController extends ChangeNotifier {
     } finally {
       loggingIn = false;
       _changed();
+    }
+  }
+
+  Future<void> _enableCloudPredictionByDefaultAfterLogin() async {
+    if (_disposed || accountUser == null) return;
+    if (isAndroid && !storageReady) return;
+    try {
+      final current =
+          cloudPredictionSettings ?? await core.getCloudPredictionSettings();
+      if (_disposed || accountUser == null) return;
+      if (current.enabled) {
+        cloudPredictionSettings = current;
+        return;
+      }
+      cloudPredictionSettings = await core.setCloudPredictionSettings(
+        settings: CloudPredictionSettingsDto(
+          enabled: true,
+          composing: current.composing,
+          trigger: current.trigger,
+          delayMs: current.delayMs,
+          digitSelect: current.digitSelect,
+          contextChars: current.contextChars,
+        ),
+      );
+      _changed();
+    } catch (failure) {
+      debugPrint(
+        'Default-enable cloud prediction after login failed: ${errorText(failure)}',
+      );
     }
   }
 

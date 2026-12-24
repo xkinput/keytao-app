@@ -1376,3 +1376,96 @@ public enum KeyTaoPanelTypography {
         min(max(10.5 * scale(candidateFontScale: candidateFontScale, themeFontScale: themeFontScale), 9.5), 12.0)
     }
 }
+
+/// Tracks clipboard suggestion observation and single-offer/dismissal state so
+/// iOS keyboard reloads never resurrect expired or dismissed paste prompts.
+struct KeyTaoClipboardSuggestionTracker: Equatable {
+    struct Stamp: Equatable {
+        let changeCount: Int
+        let fingerprint: String
+    }
+
+    private(set) var observed: Stamp?
+    private(set) var observedAt: TimeInterval = 0
+    private(set) var offered: Stamp?
+
+    static func fingerprint(_ text: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return "\(text.utf8.count):\(String(hash, radix: 16))"
+    }
+
+    mutating func observe(text: String, changeCount: Int, now: TimeInterval) -> TimeInterval {
+        let stamp = Stamp(changeCount: changeCount, fingerprint: Self.fingerprint(text))
+        if observed != stamp {
+            observed = stamp
+            observedAt = now
+        }
+        return observedAt
+    }
+
+    mutating func evaluateOffer(
+        text: String,
+        changeCount: Int,
+        now: TimeInterval,
+        timeoutSec: Int,
+        enabled: Bool
+    ) -> (text: String, copiedAt: TimeInterval)? {
+        let copiedAt = observe(text: text, changeCount: changeCount, now: now)
+        guard enabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let stamp = Stamp(changeCount: changeCount, fingerprint: Self.fingerprint(text))
+        if offered == stamp {
+            return nil
+        }
+        let window = TimeInterval(max(5, min(120, timeoutSec)))
+        let elapsed = now - copiedAt
+        guard elapsed >= 0, elapsed < window else {
+            return nil
+        }
+        offered = stamp
+        return (text, copiedAt)
+    }
+
+    mutating func markDismissedCurrent() {
+        if let observed {
+            offered = observed
+        }
+    }
+
+    mutating func load(from defaults: UserDefaults?) {
+        guard let defaults else { return }
+        if let fp = defaults.string(forKey: "clipboardSuggestionObservedFp"), !fp.isEmpty,
+           defaults.object(forKey: "clipboardSuggestionObservedChangeCount") != nil {
+            observed = Stamp(
+                changeCount: defaults.integer(forKey: "clipboardSuggestionObservedChangeCount"),
+                fingerprint: fp
+            )
+            observedAt = defaults.double(forKey: "clipboardSuggestionObservedAt")
+        }
+        if let fp = defaults.string(forKey: "clipboardSuggestionOfferedFp"), !fp.isEmpty,
+           defaults.object(forKey: "clipboardSuggestionOfferedChangeCount") != nil {
+            offered = Stamp(
+                changeCount: defaults.integer(forKey: "clipboardSuggestionOfferedChangeCount"),
+                fingerprint: fp
+            )
+        }
+    }
+
+    func save(to defaults: UserDefaults?) {
+        guard let defaults else { return }
+        if let observed {
+            defaults.set(observed.changeCount, forKey: "clipboardSuggestionObservedChangeCount")
+            defaults.set(observed.fingerprint, forKey: "clipboardSuggestionObservedFp")
+            defaults.set(observedAt, forKey: "clipboardSuggestionObservedAt")
+        }
+        if let offered {
+            defaults.set(offered.changeCount, forKey: "clipboardSuggestionOfferedChangeCount")
+            defaults.set(offered.fingerprint, forKey: "clipboardSuggestionOfferedFp")
+        }
+    }
+}

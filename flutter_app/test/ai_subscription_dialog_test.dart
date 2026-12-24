@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/ai_page.dart';
 import 'package:keytao/src/ui/ai_subscription_dialog.dart';
@@ -943,5 +944,39 @@ void main() {
     expect(find.text('200 词'), findsOneWidget);
     expect(find.text('空格 150 · Tab 50'), findsOneWidget);
     expect(find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'), findsOneWidget);
+  });
+
+  testWidgets('AppShell shows global AI quota exhaustion banner and tab badge', (
+    tester,
+  ) async {
+    final controller = _Controller(
+      platform: BridgePlatform.ios,
+      status: 'ACTIVE',
+    );
+    await _pump(
+      tester,
+      controller,
+      size: const Size(420, 840),
+      body: AppShell(controller: controller),
+    );
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
+    expect(find.text('本月 AI 额度已用完'), findsOneWidget);
+
+    // Switching to AI tab hides the global duplicate banner while keeping the tab indicator.
+    controller.selectPage(AppPage.ai);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
+    expect(find.text('本月 AI 额度已用完'), findsOneWidget);
+
+    // Dismissing on another tab hides the banner for the session until quota recovers.
+    controller.selectPage(AppPage.input);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ai-quota-banner-dismiss')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
   });
 }

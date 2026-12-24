@@ -149,6 +149,23 @@ class PlatformCore extends FakeCore {
   }) async => null;
 
   @override
+  Future<AccountUserDto> crateApiCoreAccountLogin({
+    required String name,
+    required String password,
+  }) async {
+    calls.add('accountLogin:$name');
+    return AccountUserDto(id: 42, name: name);
+  }
+
+  @override
+  Future<String> crateApiCoreAccountGetSchemeSyncState() async =>
+      '{"follow_account_sync":false,"synced_schemes":[]}';
+
+  @override
+  Future<String> crateApiCoreFetchAiEntitlement() async =>
+      '{"status":"ACTIVE","usage":{"remaining":{"dailyPredict":300,"dailyTransform":20,"monthlyPredict":6000,"monthlyTransform":300},"limits":{"dailyPredict":300,"dailyTransform":20,"monthlyPredict":6000,"monthlyTransform":300},"bonus":{"predict":0,"transform":0}},"channels":{},"plans":[]}';
+
+  @override
   Future<InstallResultDto> crateApiCoreInstallSchemeFromUrl({
     required String url,
     required String schemeKey,
@@ -698,6 +715,50 @@ void main() {
         expect(c.cloudPredictionSettings!.enabled, isTrue);
         expect(core.cloudPredictionSettings.enabled, isTrue);
       }
+    },
+  );
+
+  test(
+    'logging in enables cloud prediction by default on all platforms',
+    () async {
+      for (final platform in [
+        BridgePlatform.linux,
+        BridgePlatform.windows,
+        BridgePlatform.macOs,
+        BridgePlatform.ios,
+      ]) {
+        core.cloudPredictionSettings = const CloudPredictionSettingsDto(
+          enabled: false,
+          composing: true,
+          trigger: CloudPredictionTriggerDto.auto,
+          delayMs: 650,
+          digitSelect: false,
+          contextChars: 24,
+        );
+        final c = create(platform);
+        expect(await c.login('tester', 'secret'), isTrue);
+        expect(
+          c.cloudPredictionSettings?.enabled,
+          isTrue,
+          reason: 'login should enable cloud prediction on $platform',
+        );
+        expect(core.cloudPredictionSettings.enabled, isTrue);
+      }
+
+      // Android also enables cloud prediction once storage is ready.
+      core.cloudPredictionSettings = const CloudPredictionSettingsDto(
+        enabled: false,
+        composing: true,
+        trigger: CloudPredictionTriggerDto.auto,
+        delayMs: 650,
+        digitSelect: false,
+        contextChars: 24,
+      );
+      final android = create(BridgePlatform.android)
+        ..storage = {'granted': true, 'writable': true};
+      expect(await android.login('tester', 'secret'), isTrue);
+      expect(android.cloudPredictionSettings?.enabled, isTrue);
+      expect(core.cloudPredictionSettings.enabled, isTrue);
     },
   );
 }

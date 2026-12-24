@@ -35,10 +35,20 @@ public struct KeyTaoCandidate: Codable, Equatable {
         case replaceTail = "replace_tail"
     }
 
-    public init(text: String, comment: String?, index: Int? = nil) {
+    public init(
+        text: String,
+        comment: String?,
+        index: Int? = nil,
+        replace: String? = nil,
+        deleteChars: Int? = nil,
+        replaceTail: String? = nil
+    ) {
         self.text = text
         self.comment = comment
         self.index = index
+        self.replace = replace
+        self.deleteChars = deleteChars
+        self.replaceTail = replaceTail
     }
 }
 
@@ -111,7 +121,10 @@ public struct KeyTaoImeState: Codable, Equatable {
         guard let start = prediction ? 0 : cloudStart,
               candidates.indices.contains(start) else { return [] }
         return candidates[start...].enumerated().map { offset, candidate in
-            KeyTaoCandidate(text: candidate.text, comment: nil, index: start + offset)
+            var item = candidate
+            item.comment = nil
+            item.index = start + offset
+            return item
         }
     }
 

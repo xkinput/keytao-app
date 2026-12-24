@@ -58,6 +58,13 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
     private static let prepareTimeout: TimeInterval = 5
     private static let claimTimeout: TimeInterval = 3
     private static let deadlineMs = 4500
+    private static let clientVersionHeader = "X-KeyTao-Client-Version"
+    private static let clientVersion: String = {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty { return raw }
+        return "3.0.4"
+    }()
 
     private struct PrepareResponse: Decodable {
         let ready: Bool?
@@ -121,6 +128,7 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         request.httpBody = try? JSONEncoder().encode(body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(auth.auth_token)", forHTTPHeaderField: "Authorization")
+        request.setValue(Self.clientVersion, forHTTPHeaderField: Self.clientVersionHeader)
         let task = transformSession.dataTask(with: request) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode
             let result: Result<AiTransformResult, AiTransformFailure>
@@ -200,6 +208,7 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
             headers: [
                 "X-KeyTao-Predict-Protocol": "2",
                 "X-KeyTao-Predict-Deadline-Ms": "\(Self.deadlineMs)",
+                Self.clientVersionHeader: Self.clientVersion,
             ],
             generation: generation
         ) else { return nil }
@@ -224,7 +233,10 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
                   let (claimFlight, claimAuth) = start(
                       path: "predict",
                       body: claimBody,
-                      headers: ["X-KeyTao-Predict-Protocol": "2"],
+                      headers: [
+                          "X-KeyTao-Predict-Protocol": "2",
+                          Self.clientVersionHeader: Self.clientVersion,
+                      ],
                       generation: generation
                   ),
                   claimAuth == auth
@@ -275,6 +287,7 @@ final class KeyTaoIOSCloudPredictionClient: NSObject, URLSessionDataDelegate, @u
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(auth.auth_token)", forHTTPHeaderField: "Authorization")
+        request.setValue(Self.clientVersion, forHTTPHeaderField: Self.clientVersionHeader)
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }

@@ -52,7 +52,30 @@ bool _showSchemeUpdateIndicator(AppPage page, AppController controller) =>
 
 Widget _navigationIcon(AppPage page, AppController controller, double size) {
   if (page == AppPage.ai) {
-    return AiSparkleIcon(size: size);
+    final notice = controller.aiQuotaNotice;
+    if (notice == null) return AiSparkleIcon(size: size);
+    return Semantics(
+      label: notice.title,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          AiSparkleIcon(size: size),
+          Positioned(
+            top: -2,
+            right: -3,
+            child: Container(
+              key: const ValueKey('ai-quota-exhausted-indicator'),
+              width: 7,
+              height: 7,
+              decoration: const BoxDecoration(
+                color: Color(0xFFD97706),
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
   return _showSchemeUpdateIndicator(page, controller)
       ? Semantics(
@@ -351,6 +374,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ],
             ),
           );
+          final aiQuotaBanner =
+              c.showGlobalAiQuotaBanner && c.activePage != AppPage.ai
+              ? _AiQuotaNoticeBanner(
+                  controller: c,
+                  notice: c.aiQuotaNotice!,
+                  wide: wide,
+                )
+              : null;
           return FScaffold(
             scaffoldStyle: FScaffoldStyleDelta.delta(
               backgroundColor: palette.ground,
@@ -463,19 +494,118 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                         child: Column(
                           children: [
                             header,
+                            if (aiQuotaBanner != null) aiQuotaBanner,
                             Expanded(child: deck),
                           ],
                         ),
                       ),
                     ],
                   )
-                : deck,
+                : aiQuotaBanner == null
+                ? deck
+                : Column(
+                    children: [
+                      aiQuotaBanner,
+                      Expanded(child: deck),
+                    ],
+                  ),
           );
         },
       );
       return c.isAndroid ? AppSystemBars(child: shell) : shell;
     },
   );
+}
+
+class _AiQuotaNoticeBanner extends StatelessWidget {
+  const _AiQuotaNoticeBanner({
+    required this.controller,
+    required this.notice,
+    required this.wide,
+  });
+
+  final AppController controller;
+  final AiQuotaNotice notice;
+  final bool wide;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final dark = colors.brightness == Brightness.dark;
+    const amber = Color(0xFFD97706);
+    final iconColor = dark ? const Color(0xFFFBBF24) : amber;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        wide ? 24 : 16,
+        wide ? 0 : 8,
+        wide ? 24 : 16,
+        8,
+      ),
+      child: Container(
+        key: const ValueKey('ai-quota-exhausted-banner'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: amber.withValues(alpha: dark ? .18 : .10),
+          border: Border.all(
+            color: amber.withValues(alpha: dark ? .45 : .32),
+          ),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          spacing: 10,
+          children: [
+            Icon(AppIcons.alertCircle, size: 16, color: iconColor),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                spacing: 2,
+                children: [
+                  Text(
+                    notice.title,
+                    style: typography.sm.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  Text(
+                    notice.detail,
+                    style: typography.xs.copyWith(
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            ActionButton(
+              notice.actionLabel,
+              key: const ValueKey('ai-quota-banner-action'),
+              primary: true,
+              compact: true,
+              onPress: () => showAiSubscriptionDialog(
+                context,
+                controller,
+                reason: notice.reason,
+              ),
+            ),
+            FButton.raw(
+              key: const ValueKey('ai-quota-banner-dismiss'),
+              variant: FButtonVariant.ghost,
+              semanticsLabel: '关闭提示',
+              onPress: controller.dismissGlobalAiQuotaBanner,
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  AppIcons.x,
+                  size: 14,
+                  color: colors.mutedForeground,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _PageDeck extends StatefulWidget {

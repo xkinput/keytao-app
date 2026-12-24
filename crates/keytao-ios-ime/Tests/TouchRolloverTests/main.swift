@@ -114,6 +114,27 @@ expect(KeyTaoImeState.decode(json: "{}")?.chordComposer == false, "older state J
 expect(KeyTaoImeState.decode(json: #"{"chordComposer":true}"#)?.chordComposer == true, "state JSON must enable chord mode")
 expect(KeyTaoImeState.decode(json: #"{"chordComposer":false}"#)?.chordComposer == false, "state JSON must disable chord mode")
 
+do {
+    let correctionJson = #"""
+    {
+      "candidates": [
+        {"text":"吃饭","comment":"ai","replace":"吃反","delete_chars":2,"replace_tail":"吃反"},
+        {"text":"了","comment":null}
+      ],
+      "prediction": true,
+      "cloud_start": 0
+    }
+    """#
+    let decoded = KeyTaoImeState.decode(json: correctionJson)
+    let cloud = decoded?.cloudCandidates ?? []
+    expect(cloud.count == 2, "cloudCandidates must decode all post-commit candidates")
+    expect(cloud.first?.text == "吃饭", "cloudCandidates must preserve candidate text")
+    expect(cloud.first?.replace == "吃反", "cloudCandidates must preserve correction replace target")
+    expect(cloud.first?.deleteChars == 2, "cloudCandidates must preserve correction delete_chars")
+    expect(cloud.first?.replaceTail == "吃反", "cloudCandidates must preserve correction replace_tail")
+    expect(cloud.first?.index == 0 && cloud.first?.comment == nil, "cloudCandidates must keep index and omit comment")
+}
+
 struct TouchKeySpec {
     var command: KeyTaoKeyCommand
     var stack: [Int]? = nil
@@ -239,6 +260,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     func scheduleLongPressIfNeeded(for identifier: ObjectIdentifier) { longPressPending.insert(identifier) }
     func stopLongPressAndRepeat(for identifier: ObjectIdentifier) { longPressPending.remove(identifier) }
     func resetKeyboardScroll() {}
+    func clearClipboardSuggestion(consume: Bool = true) {}
     func clearActiveTouches() {
         _ = activeTouches.removeAll()
         _ = chordTouches.releaseAll()

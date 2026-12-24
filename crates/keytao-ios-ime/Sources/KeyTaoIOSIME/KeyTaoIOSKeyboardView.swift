@@ -24,6 +24,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewCanUndo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView)
 }
 
 private final class KeyTaoActivatingAccessibilityElement: UIAccessibilityElement {
@@ -1034,12 +1035,32 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(clipboardSuggestion: String?, copiedAt: TimeInterval) {
-        guard self.clipboardSuggestion != clipboardSuggestion || clipboardSuggestionCopiedAt != copiedAt else { return }
-        self.clipboardSuggestion = clipboardSuggestion?.isEmpty == false && copiedAt != consumedClipboardSuggestionCopiedAt
-            ? clipboardSuggestion : nil
-        clipboardSuggestionCopiedAt = copiedAt
-        scheduleClipboardSuggestionExpiry()
-        invalidateLayoutAndDisplay()
+        if let suggestion = clipboardSuggestion, !suggestion.isEmpty, copiedAt != consumedClipboardSuggestionCopiedAt {
+            guard self.clipboardSuggestion != suggestion || clipboardSuggestionCopiedAt != copiedAt else { return }
+            self.clipboardSuggestion = suggestion
+            clipboardSuggestionCopiedAt = copiedAt
+            scheduleClipboardSuggestionExpiry()
+            invalidateLayoutAndDisplay()
+        } else {
+            clearClipboardSuggestion(consume: false)
+        }
+    }
+
+    func clearClipboardSuggestion(consume: Bool = true) {
+        clipboardSuggestionExpiryWorkItem?.cancel()
+        clipboardSuggestionExpiryWorkItem = nil
+        if consume, clipboardSuggestionCopiedAt > 0 {
+            consumedClipboardSuggestionCopiedAt = clipboardSuggestionCopiedAt
+        }
+        let hadSuggestion = clipboardSuggestion != nil
+        clipboardSuggestion = nil
+        clipboardSuggestionCopiedAt = 0
+        if hadSuggestion {
+            if consume {
+                delegate?.keyboardViewDidDismissClipboardSuggestion(self)
+            }
+            invalidateLayoutAndDisplay()
+        }
     }
 
     private func scheduleClipboardSuggestionExpiry() {
@@ -1049,13 +1070,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         let remaining = clipboardSuggestionCopiedAt + TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
             - Date().timeIntervalSince1970
         guard remaining > 0 else {
-            clipboardSuggestion = nil
+            clearClipboardSuggestion(consume: true)
             return
         }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.clipboardSuggestion = nil
-            self?.clipboardSuggestionExpiryWorkItem = nil
-            self?.invalidateLayoutAndDisplay()
+            self?.clearClipboardSuggestion(consume: true)
         }
         clipboardSuggestionExpiryWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
@@ -2443,12 +2462,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 text: command.value,
                 enabled: [KeyTaoCommandType.input, KeyTaoCommandType.rimeInput].contains(command.type)
             ) {
+                clearClipboardSuggestion()
                 delegate?.keyboardView(self, didTriggerChordKey: event)
                 return
             }
         }
         if isBackspace {
             if !selectionBackspace {
+                clearClipboardSuggestion()
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("begin"))
                 delegate?.keyboardView(self, didTrigger: actionForMode(key.spec))
             }
@@ -3001,20 +3022,18 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         dismissKeyboardButton.isHidden = replacesToolbarWithCloudBar || barContent == .fullHeightSymbolKeyboard
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
-        toolbarRects = !replacesToolbarWithCloudBar && (barContent == .functionPanel || barContent == .toolbar)
-            ? toolbarLayout() : []
+        toolbarRects = if replacesToolbarWithCloudBar {
+            []
+        } else if barContent == .clipboardSuggestion {
+            clipboardSuggestionToolbarLayout()
+        } else if barContent == .functionPanel || barContent == .toolbar {
+            toolbarLayout()
+        } else {
+            []
+        }
         switch barContent {
         case .candidates:
             layoutInlineCandidateBar()
-        case .clipboardSuggestion:
-            let rect = CGRect(x: panelGap * 1.5, y: 4,
-                              width: max(0, candidateBarContentWidth - panelGap * 3),
-                              height: max(0, config.candidateBarHeightDp - 8))
-            inlineCandidateRects = [CandidateRect(identifierIndex: -6000, selectIndex: -6000,
-                rect: rect, global: false, command: .panel("pasteClipboardSuggestion"),
-                label: "粘贴：\(visibleClipboardSuggestion ?? "")")]
-            candidateContentWidth = rect.width
-            candidateViewportWidth = rect.width
         default:
             inlineCandidateRects = []
             candidateContentWidth = 0
@@ -3460,11 +3479,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawBackspaceDeletionPreview()
             return
         case .clipboardSuggestion:
-            if let suggestion = inlineCandidateRects.first {
-                keyBackgroundColor().setFill()
-                UIBezierPath(roundedRect: suggestion.rect, cornerRadius: candidateCornerRadius()).fill()
-                drawTruncatedText(suggestion.label, in: suggestion.rect.insetBy(dx: candidatePaddingX(), dy: 0),
-                                  color: theme.mobile.candidateBar.foreground.uiColor, size: candidateTextSize(), alignment: .left)
+            if let paste = toolbarRects.first {
+                drawClipboardPasteChip(paste)
+            }
+            if toolbarRects.count > 1 {
+                let back = toolbarRects[1]
+                let pressed = pressedToolbar?.action.command == back.action.command && pressedToolbar?.action.label == back.action.label
+                drawBannerBackButton(back.drawingRect ?? back.rect, pressed: pressed)
             }
             return
         case .toolbar:
@@ -4980,6 +5001,63 @@ final class KeyTaoIOSKeyboardView: UIView {
                 size: commentSize,
                 alignment: .left
             )
+        }
+    }
+
+    private func clipboardSuggestionToolbarLayout() -> [ToolbarRect] {
+        guard let text = visibleClipboardSuggestion else { return [] }
+        let barHeight = config.candidateBarHeightDp
+        let leftPadding = panelGap * 1.5
+        let chipHeight = min(36, max(24, barHeight - 10))
+        let top = (barHeight - chipHeight) / 2
+        let gap: CGFloat = 6
+        let contentRight = max(leftPadding, candidateBarContentWidth - leftPadding)
+        let backWidth = min(40, max(0, contentRight - leftPadding))
+        let backLeft = max(leftPadding, contentRight - backWidth)
+        let pasteWidth = max(0, backLeft - gap - leftPadding)
+        let pasteRect = CGRect(x: leftPadding, y: top, width: pasteWidth, height: chipHeight)
+        let backRect = CGRect(x: backLeft, y: top, width: backWidth, height: chipHeight)
+        let preview = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let paste = ToolbarRect(
+            action: ToolbarAction(
+                label: "粘贴",
+                command: .panel("pasteClipboardSuggestion"),
+                secondaryLabel: preview
+            ),
+            rect: pasteRect
+        )
+        let back = ToolbarRect(
+            action: ToolbarAction(label: "返回", command: .panel("dismissClipboardSuggestion"), icon: .back),
+            rect: backRect
+        )
+        return [paste, back]
+    }
+
+    private func drawClipboardPasteChip(_ item: ToolbarRect) {
+        let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
+        let rect = item.drawingRect ?? item.rect
+        drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
+        let toolbar = theme.mobile.keyboard.toolbar
+        let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+        let padding: CGFloat = 13
+        let inlineGap: CGFloat = 8
+        let labelFont = themedFont(size: labelSize, weight: theme.font.weight)
+        let labelWidth = ceil((item.action.label as NSString).size(withAttributes: [.font: labelFont]).width)
+        let labelRect = CGRect(
+            x: rect.minX + padding,
+            y: rect.minY,
+            width: min(labelWidth, max(0, rect.width - padding * 2)),
+            height: rect.height
+        )
+        drawText(item.action.label, in: labelRect, color: color, font: labelFont, alignment: .left)
+        let preview = item.action.secondaryLabel ?? ""
+        let previewX = labelRect.maxX + inlineGap
+        let previewWidth = rect.maxX - padding - previewX
+        if !preview.isEmpty, previewWidth > 4 {
+            let previewRect = CGRect(x: previewX, y: rect.minY, width: previewWidth, height: rect.height)
+            drawTruncatedText(preview, in: previewRect, color: color, size: commentSize, alignment: .left)
         }
     }
 
@@ -7720,6 +7798,11 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func dispatchKeyCommand(_ command: KeyTaoKeyCommand) {
+        let isClipboardSuggestionCommand = command.type == KeyTaoCommandType.panel
+            && (command.value == "pasteClipboardSuggestion" || command.value == "dismissClipboardSuggestion")
+        if command.type != KeyTaoCommandType.shift && !isClipboardSuggestionCommand {
+            clearClipboardSuggestion()
+        }
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
             && config.clipboardReturnAfterPaste && command.type == KeyTaoCommandType.edit && command.value == "paste"
         if command.type == KeyTaoCommandType.keyboardMode {
@@ -7778,10 +7861,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                 delegate?.keyboardView(self, didTrigger: command)
             case "clipboard":
                 openFunctionPanel(.clipboard)
+            case "dismissClipboardSuggestion":
+                clearClipboardSuggestion()
             case "pasteClipboardSuggestion":
                 if let text = visibleClipboardSuggestion {
-                    consumedClipboardSuggestionCopiedAt = clipboardSuggestionCopiedAt
-                    update(clipboardSuggestion: nil, copiedAt: 0)
+                    clearClipboardSuggestion()
                     delegate?.keyboardView(self, didTrigger: .directInput(text))
                 }
             case "phrases":

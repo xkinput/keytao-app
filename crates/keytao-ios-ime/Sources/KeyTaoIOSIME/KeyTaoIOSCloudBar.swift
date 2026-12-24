@@ -22,8 +22,19 @@ final class KeyTaoIOSCloudBar: UIView {
         sparkle.isAccessibilityElement = true
         sparkle.accessibilityLabel = "AI 联想"
         scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
         scroll.isDirectionalLockEnabled = true
+        scroll.contentInsetAdjustmentBehavior = .never
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scroll.topEdgeEffect.isHidden = true
+            scroll.bottomEdgeEffect.isHidden = true
+            scroll.leftEdgeEffect.isHidden = true
+            scroll.rightEdgeEffect.isHidden = true
+        }
+        #endif
         chips.spacing = 5
+        chips.alignment = .center
         dismiss.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
         dismiss.accessibilityLabel = "关闭云联想"
         dismiss.addTarget(self, action: #selector(dismissPredictions), for: .touchUpInside)
@@ -106,6 +117,7 @@ final class KeyTaoIOSCloudBar: UIView {
                     return attributes
                 }
                 chip.configuration = config
+                chip.heightAnchor.constraint(equalToConstant: Self.height - 6).isActive = true
                 chip.setContentCompressionResistancePriority(.required, for: .horizontal)
                 chip.addAction(UIAction { [weak self] _ in self?.onSelect?(candidate) }, for: .touchUpInside)
                 chips.addArrangedSubview(chip)

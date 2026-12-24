@@ -467,6 +467,15 @@ final class KeyTaoIOSAiPanel: UIView {
 
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scroll.topEdgeEffect.isHidden = true
+            scroll.bottomEdgeEffect.isHidden = true
+            scroll.leftEdgeEffect.isHidden = true
+            scroll.rightEdgeEffect.isHidden = true
+        }
+        #endif
         preview.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(preview)
         card.addSubview(scroll)
@@ -620,6 +629,16 @@ final class KeyTaoIOSAiPanel: UIView {
     private func addScrollRow(_ buttons: [UIButton]) {
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scroll.topEdgeEffect.isHidden = true
+            scroll.bottomEdgeEffect.isHidden = true
+            scroll.leftEdgeEffect.isHidden = true
+            scroll.rightEdgeEffect.isHidden = true
+        }
+        #endif
         let row = UIStackView(arrangedSubviews: buttons)
         row.spacing = 6
         row.alignment = .center

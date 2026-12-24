@@ -58,15 +58,9 @@ class _AiServiceSectionState extends State<AiServiceSection> {
     final isMacOs = c.info.platform == BridgePlatform.macOs;
     final settings = c.cloudPredictionSettings;
     final editable = settings != null && c.accountUser != null && !c.busy;
-    final reason =
-        c.aiEntitlement?.exhaustionReason ?? AiSubscriptionEntryReason.general;
-    final exhaustion = switch (reason) {
-      AiSubscriptionEntryReason.trialExhausted => '体验用量已用完',
-      AiSubscriptionEntryReason.trialExpired => '3 天免费体验已结束',
-      AiSubscriptionEntryReason.dailyQuotaExceeded => '今日 AI 用量已用完',
-      AiSubscriptionEntryReason.monthlyQuotaExceeded => '本月 AI 用量已用完',
-      _ => null,
-    };
+    final notice = c.aiQuotaNotice;
+    final reason = notice?.reason ?? AiSubscriptionEntryReason.general;
+    final exhaustion = notice?.title;
     final compatibility = c.aiEntitlement?.data['clientCompatibility'];
     final upgradeRequired =
         compatibility is Map && compatibility['upgradeRequired'] == true;

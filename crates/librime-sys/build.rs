@@ -115,6 +115,7 @@ fn link_ios_static_dependencies(lib_dir: &str) {
         "boost_system",
         "boost_atomic",
         "spdlog",
+        "glog",
         "leveldb",
         "marisa",
         "opencc",

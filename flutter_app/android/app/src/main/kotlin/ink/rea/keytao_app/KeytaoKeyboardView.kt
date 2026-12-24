@@ -4428,8 +4428,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawClipboardSuggestionBar(canvas: Canvas, barHeight: Float, leftPadding: Float) {
         val text = recentClipboardSuggestion ?: return
-        toolbarRects.getOrNull(0)?.let { drawToolbarChip(canvas, it) }
-        toolbarRects.getOrNull(1)?.let { drawClipboardPasteChip(canvas, it, it.secondaryLabel ?: text) }
+        toolbarRects.getOrNull(0)?.let { drawClipboardPasteChip(canvas, it, it.secondaryLabel ?: text) }
+        toolbarRects.getOrNull(1)?.let { drawBannerBackButton(canvas, it.rect, isToolbarPressed(it)) }
     }
 
     private fun clipboardSuggestionToolbarLayout(barHeight: Float, leftPadding: Float): List<ToolbarRect> {
@@ -4437,19 +4437,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val chipHeight = minOf(dp(36f), barHeight - dp(10f))
         val top = (barHeight - chipHeight) / 2f
         val gap = dp(6f)
-        val backWidth = dp(72f)
-        val back = ToolbarRect(
-            "返回",
-            KeyCommand.panel("dismissClipboard"),
-            RectF(leftPadding, top, leftPadding + backWidth, top + chipHeight),
-        )
+        val backWidth = dp(40f).coerceAtMost((width - leftPadding * 2f).coerceAtLeast(0f))
+        val backLeft = (width - leftPadding - backWidth).coerceAtLeast(leftPadding)
+        val pasteRight = (backLeft - gap).coerceAtLeast(leftPadding)
         val paste = ToolbarRect(
             "粘贴",
             KeyCommand.edit("pasteText", text),
-            RectF(back.rect.right + gap, top, width - leftPadding, top + chipHeight),
+            RectF(leftPadding, top, pasteRight, top + chipHeight),
             secondaryLabel = text.replace(whitespaceRegex, " ").trim(),
         )
-        return listOf(back, paste)
+        val back = ToolbarRect(
+            "返回",
+            KeyCommand.panel("dismissClipboard"),
+            RectF(backLeft, top, backLeft + backWidth, top + chipHeight),
+            icon = ToolbarIcon.BACK,
+        )
+        return listOf(paste, back)
     }
 
     private fun drawClipboardPasteChip(canvas: Canvas, item: ToolbarRect, preview: String) {
