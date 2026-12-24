@@ -21,6 +21,9 @@ pub(crate) enum AppAction {
     OpenApp,
     Redeploy,
     WordWindow,
+    AiAssistant,
+    AiLiveTranslate,
+    AiLivePolish,
 }
 
 impl AppAction {
@@ -29,6 +32,9 @@ impl AppAction {
             Self::OpenApp => "keytao://ime/open",
             Self::Redeploy => "keytao://ime/redeploy",
             Self::WordWindow => "keytao://ime/quick-add",
+            Self::AiAssistant => "keytao://ime/ai-assistant",
+            Self::AiLiveTranslate => "keytao://ime/ai-assistant?mode=translate&live=1",
+            Self::AiLivePolish => "keytao://ime/ai-assistant?mode=polish&live=1",
         }
     }
 }

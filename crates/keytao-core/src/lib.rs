@@ -396,6 +396,16 @@ impl InputContextPolicy {
     pub fn allows_candidate_word_actions(self) -> bool {
         self.composing && (self.learning || self.allow_explicit_word_actions)
     }
+
+    /// Whether AI cloud prediction and usage metrics may run in this context.
+    ///
+    /// Password (`sensitive`) and incognito (`private`) editors stay blocked,
+    /// while ordinary editors that only set `TYPE_TEXT_FLAG_NO_SUGGESTIONS`
+    /// (e.g., QQ, WeChat, browsers, custom editors) set
+    /// `allow_explicit_word_actions: true` and keep AI prediction available.
+    pub fn allows_ai_prediction(self) -> bool {
+        self.composing && (self.learning || self.allow_explicit_word_actions)
+    }
 }
 
 /// Recording a sensitive context must never wait for deployment or be lost
@@ -8517,8 +8527,7 @@ impl ImeRuntimeSession {
         let mut pending = lock_ignore_poison(&self.pending);
         if let Some(overlay) = &pending.prediction.composing {
             if let Some(candidates) = overlay.candidates_for(state).filter(|_| {
-                policy.composing
-                    && policy.learning
+                policy.allows_ai_prediction()
                     && engine.raw_input().as_deref() == Some(overlay.input.as_str())
             }) {
                 overlay.append_to(state, candidates);
@@ -8526,7 +8535,7 @@ impl ImeRuntimeSession {
             }
             pending.prediction.composing = None;
         }
-        if !policy.composing || !policy.learning {
+        if !policy.allows_ai_prediction() {
             return;
         }
         match &pending.prediction.loading {
@@ -8602,7 +8611,7 @@ impl ImeRuntimeSession {
             .committed
             .as_deref()
             .is_some_and(|text| !text.trim().is_empty());
-        if policy.composing && policy.learning && committed_non_empty && !commits.ai_commit_recorded
+        if policy.allows_ai_prediction() && committed_non_empty && !commits.ai_commit_recorded
         {
             metrics.word_commits = metrics.word_commits.saturating_add(1);
             if commits.had_space_press {
@@ -8611,7 +8620,7 @@ impl ImeRuntimeSession {
                 metrics.tab_word_commits = metrics.tab_word_commits.saturating_add(1);
             }
         }
-        if !policy.composing || !policy.learning || !context.settings.enabled {
+        if !policy.allows_ai_prediction() || !context.settings.enabled {
             drop(pending);
             if !metrics.is_empty() {
                 self.prediction.record_metrics(metrics);
@@ -8688,7 +8697,7 @@ impl ImeRuntimeSession {
     fn request_composing_prediction(&self, generation: u64, navigated: bool) {
         let request = self
             .with_engine_access_mode(false, false, false, |engine, policy, _, _, _| {
-                if !policy.composing || !policy.learning {
+                if !policy.allows_ai_prediction() {
                     return None;
                 }
                 let state = engine.state();
@@ -9058,8 +9067,7 @@ impl ImeRuntimeSession {
                 let mut state = engine.state();
                 let pending = lock_ignore_poison(&self.pending);
                 if pending.prediction.generation != generation
-                    || !policy.composing
-                    || !policy.learning
+                    || !policy.allows_ai_prediction()
                     || engine.raw_input().as_deref() != Some(overlay.input.as_str())
                     || overlay.candidates_for(&state).is_none()
                 {
@@ -9963,8 +9971,7 @@ impl ImeRuntimeSession {
             .with_engine_and_mode(|engine, policy, mode, _, _| {
                 let pending = lock_ignore_poison(&self.pending);
                 if pending.prediction.generation != generation
-                    || !policy.composing
-                    || !policy.learning
+                    || !policy.allows_ai_prediction()
                     || engine.raw_input().as_deref() != Some(overlay.input.as_str())
                     || overlay.candidates_for(&engine.state()).is_none()
                 {
@@ -10071,7 +10078,7 @@ impl ImeRuntimeSession {
         let mut pending = lock_ignore_poison(&self.pending);
         let policy = self.input_policy();
         let context = &mut pending.prediction;
-        if !policy.composing || !policy.learning || !self.prediction.has_provider() {
+        if !policy.allows_ai_prediction() || !self.prediction.has_provider() {
             return false;
         }
         let Some(state) = context.armed.take() else {

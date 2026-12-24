@@ -434,6 +434,24 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var candidateExpandRect: CGRect?
     private var aiSparkleDisplayLink: CADisplayLink?
     private var aiSparkleStartTime: CFTimeInterval = 0
+    private var aiPanelLoading = false
+    private var isAiWorking: Bool { state.predictionLoading || aiPanelLoading }
+
+    func setAiPanelLoading(_ loading: Bool) {
+        guard aiPanelLoading != loading else { return }
+        aiPanelLoading = loading
+        syncAiSparkleAnimation()
+        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+    }
+
+    func aiToolbarAnchorCenter() -> CGPoint? {
+        if let item = toolbarRects.first(where: { $0.action.icon == .ai || $0.action.command.value == "ai" }) {
+            let rect = item.drawingRect ?? item.rect
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        guard bounds.width > 0 else { return nil }
+        return CGPoint(x: bounds.width * 0.35, y: config.candidateBarHeightDp * 0.5)
+    }
     private var inlineCandidateViewport: CGRect = .zero
     private var candidateScrollX: CGFloat = 0
     private var candidateContentWidth: CGFloat = 0
@@ -1434,7 +1452,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func syncAiSparkleAnimation() {
-        let shouldAnimate = state.predictionLoading && window != nil && !UIAccessibility.isReduceMotionEnabled
+        let shouldAnimate = isAiWorking && window != nil && !UIAccessibility.isReduceMotionEnabled
         if shouldAnimate {
             if aiSparkleDisplayLink == nil {
                 aiSparkleStartTime = CACurrentMediaTime()
@@ -1458,14 +1476,24 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func aiSparklePhase() -> CGFloat? {
-        guard state.predictionLoading else { return nil }
+        guard isAiWorking else { return nil }
         if UIAccessibility.isReduceMotionEnabled { return 0.5 }
         let elapsed = CACurrentMediaTime() - aiSparkleStartTime
         return CGFloat((elapsed / 1.3).truncatingRemainder(dividingBy: 1.0))
     }
 
     private func aiSparkleAccentColor() -> UIColor {
-        theme.mobile.candidateBar.selectedForeground.uiColor
+        let style = theme.mobile.candidateBar
+        let pick = theme.ui.accentColor
+            ?? (style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor : nil)
+            ?? (style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor : nil)
+            ?? theme.mobile.keyboard.toolbar.foreground
+        return UIColor(
+            red: CGFloat(pick.red) / 255,
+            green: CGFloat(pick.green) / 255,
+            blue: CGFloat(pick.blue) / 255,
+            alpha: 1
+        )
     }
 
     override func draw(_ rect: CGRect) {
@@ -3385,7 +3413,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .fullHeightSymbolKeyboard:
             return
         case .candidates:
-            let aiBadgeReserve: CGFloat = state.predictionLoading ? 28 : 0
+            let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
             if let context = UIGraphicsGetCurrentContext() {
                 context.saveGState()
                 let clipRect = CGRect(
@@ -3407,7 +3435,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 context.restoreGState()
             }
-            if state.predictionLoading {
+            if isAiWorking {
                 let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
                 let badgeRect = CGRect(
                     x: max(inlineCandidateViewport.minX, inlineCandidateViewport.maxX - 14 - badgeSize / 2),
@@ -4960,7 +4988,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         let selected = pressed || item.action.selected
         let toolbar = theme.mobile.keyboard.toolbar
         let rect = item.drawingRect ?? item.rect
-        drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action), selected: item.action.selected)
+        let aiActive = item.action.icon == .ai && isAiWorking
+        drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action) || aiActive, selected: item.action.selected)
         if item.action.command == Self.emojiSearchFieldCommand {
             drawEmojiSearchQuery(item.action.label, in: rect)
             return
@@ -5156,7 +5185,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         switch icon {
         case .ai:
             let size = min(20, rect.width - 8, rect.height - 6)
-            let activeColor = state.predictionLoading ? aiSparkleAccentColor() : color
+            let activeColor = isAiWorking ? aiSparkleAccentColor() : color
             drawAiSparkle(
                 in: CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size),
                 color: activeColor,

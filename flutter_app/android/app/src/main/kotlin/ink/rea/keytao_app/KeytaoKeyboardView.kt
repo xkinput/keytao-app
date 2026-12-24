@@ -973,13 +973,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     var onCloudStateChanged: ((KeytaoImeState) -> Unit)? = null
     private var predictionLoadingActive = false
+    private var aiPanelWorkingActive = false
+    private val aiWorkingActive: Boolean get() = predictionLoadingActive || aiPanelWorkingActive
     private var aiSparkleAnimator: ValueAnimator? = null
     private var aiSparklePhase = 0f
+
+    internal fun setAiPanelWorking(working: Boolean) {
+        if (aiPanelWorkingActive == working) return
+        aiPanelWorkingActive = working
+        syncAiSparkleAnimator()
+    }
+
+    internal fun aiToolbarAnchorCenter(): android.graphics.PointF? {
+        val item = toolbarRects.firstOrNull {
+            it.icon == ToolbarIcon.AI || (it.command.type == KeyCommandTypes.PANEL && it.command.value == "ai")
+        }
+        if (item != null) {
+            val r = item.drawingRect
+            return android.graphics.PointF(r.centerX(), r.centerY())
+        }
+        if (width <= 0) return null
+        return android.graphics.PointF(width * 0.35f, dp(config.candidateBarHeightDp) * 0.5f)
+    }
 
     private fun updatePredictionLoading(loading: Boolean) {
         if (predictionLoadingActive == loading) return
         predictionLoadingActive = loading
-        if (loading) {
+        syncAiSparkleAnimator()
+    }
+
+    private fun syncAiSparkleAnimator() {
+        val active = aiWorkingActive
+        if (active) {
             val animEnabled = if (Build.VERSION.SDK_INT >= 26) {
                 ValueAnimator.areAnimatorsEnabled()
             } else {
@@ -1957,6 +1982,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiSparkleAnimator?.cancel()
         aiSparkleAnimator = null
         predictionLoadingActive = false
+        aiPanelWorkingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
         customKeySoundPlayer.release()
@@ -2416,7 +2442,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val items = inlineCandidateItems()
         val stacked = items.any { belowComment(it) != null }
-        val aiBadgeReserve = if (predictionLoadingActive) dp(28f) else 0f
+        val aiBadgeReserve = if (aiWorkingActive) dp(28f) else 0f
         canvas.save()
         canvas.clipRect(
             candidateViewport.left,
@@ -2431,7 +2457,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawCandidateOption(canvas, item, layout.drawingRect, pressed, stacked)
         }
         canvas.restore()
-        if (predictionLoadingActive) {
+        if (aiWorkingActive) {
             val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
             val cx = (candidateViewport.right - dp(14f)).coerceAtLeast(candidateViewport.left + badgeSize * 0.5f)
             drawAiSparkle(canvas, cx, centerY, badgeSize, aiSparkleAccentColor(), aiSparklePhase)
@@ -4567,7 +4593,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawToolbarChip(canvas: Canvas, item: ToolbarRect) {
         val pressed = isToolbarPressed(item)
-        drawToolbarSurface(canvas, item.rect, pressed, isSoftAccentToolbar(item), item.selected)
+        val aiActive = item.icon == ToolbarIcon.AI && aiWorkingActive
+        drawToolbarSurface(canvas, item.rect, pressed, isSoftAccentToolbar(item) || aiActive, item.selected)
 
         textPaint.textAlign = Paint.Align.CENTER
         val secondary = item.secondaryLabel?.takeIf { it.isNotBlank() }
@@ -4664,8 +4691,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun aiSparkleAccentColor(): Int {
-        val accent = theme.candidateSelectedForeground.toArgb()
-        return if (Color.alpha(accent) >= 120) accent else theme.toolbar.themeColor("foreground").toArgb()
+        val pick = when {
+            theme.accentColor.alpha >= 120 -> theme.accentColor
+            theme.candidateSelectedBorderColor.alpha >= 120 -> theme.candidateSelectedBorderColor
+            theme.selectedLabelColor.alpha >= 120 -> theme.selectedLabelColor
+            else -> theme.toolbar.themeColor("foreground")
+        }
+        return Color.rgb(pick.red, pick.green, pick.blue)
     }
 
     private fun drawAiSparkle(
@@ -4746,8 +4778,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawToolbarIcon(canvas: Canvas, icon: ToolbarIcon, rect: RectF, color: Int) {
         val size = minOf(dp(21f), rect.width() - dp(16f), rect.height() - dp(11f)).coerceAtLeast(dp(14f))
         if (icon == ToolbarIcon.AI) {
-            val activeColor = if (predictionLoadingActive) aiSparkleAccentColor() else color
-            val phase = if (predictionLoadingActive) aiSparklePhase else null
+            val activeColor = if (aiWorkingActive) aiSparkleAccentColor() else color
+            val phase = if (aiWorkingActive) aiSparklePhase else null
             drawAiSparkle(canvas, rect.centerX(), rect.centerY(), size, activeColor, phase)
         } else {
             drawIcon(canvas, icon.glyph, rect.centerX(), rect.centerY(), size, color)

@@ -70,7 +70,13 @@ internal class KeytaoCloudBar(context: Context) : LinearLayout(context) {
         if (theme === value) return
         theme = value
         val muted = value.commentColor.toArgb()
-        val accent = value.candidateSelectedForeground.toArgb()
+        val accentPick = when {
+            value.accentColor.alpha >= 120 -> value.accentColor
+            value.candidateSelectedBorderColor.alpha >= 120 -> value.candidateSelectedBorderColor
+            value.selectedLabelColor.alpha >= 120 -> value.selectedLabelColor
+            else -> value.candidateForeground
+        }
+        val accent = Color.rgb(accentPick.red, accentPick.green, accentPick.blue)
         background = capsule(value.panelBackground.toArgb(), value.candidateBorderColor.toArgb())
         icon.setColor(accent)
         close.setTextColor(muted)

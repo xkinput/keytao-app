@@ -804,8 +804,8 @@ void main() {
     expect(find.text('云端联想与续写'), findsOneWidget);
     expect(find.text('AI 错字修复（原地纠错）'), findsOneWidget);
     expect(find.text('输入中预编辑纠错与英文纠偏'), findsOneWidget);
-    expect(find.text('AI 润色与翻译浮窗'), findsOneWidget);
-    expect(find.text('边打边译（输入即译）'), findsNothing);
+    expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsOneWidget);
+    expect(find.text('边输边译 / 边输边润色'), findsNothing);
 
     await tester.ensureVisible(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
     await tester.tap(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
@@ -821,11 +821,33 @@ void main() {
       body: AiPage(controller: mobile),
     );
     expect(find.text('移动端功能一览'), findsOneWidget);
-    expect(find.text('边打边译（输入即译）'), findsOneWidget);
+    expect(find.text('边输边译 / 边输边润色'), findsOneWidget);
     expect(find.text('AI 润色与翻译'), findsOneWidget);
     expect(find.text('云端智能联想'), findsOneWidget);
     expect(find.text('AI 错字修复'), findsOneWidget);
-    expect(find.text('AI 润色与翻译浮窗'), findsNothing);
+    expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsNothing);
+  });
+
+  testWidgets('ai-assistant URL launches workbench in requested live mode', (
+    tester,
+  ) async {
+    final desktop = _Controller(platform: BridgePlatform.windows, status: 'ACTIVE');
+    expect(
+      desktop.handleLuaActionUrl('keytao://ime/ai-assistant?mode=translate&live=1'),
+      isTrue,
+    );
+    expect(desktop.aiWorkbenchRequest?.translate, isTrue);
+    expect(desktop.aiWorkbenchRequest?.live, isTrue);
+
+    await _pump(
+      tester,
+      desktop,
+      size: const Size(1024, 1400),
+      body: AiPage(controller: desktop),
+    );
+    expect(find.byKey(const ValueKey('ai-transform-workbench')), findsOneWidget);
+    expect(find.text('立即翻译'), findsOneWidget);
+    expect(find.text('英语 EN'), findsOneWidget);
   });
 
   testWidgets('AiPage displays upgrade banner when server flags clientCompatibility.upgradeRequired', (

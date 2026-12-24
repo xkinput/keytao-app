@@ -1389,7 +1389,7 @@ final class KeyTaoInputController: IMKInputController {
     }
 
     private func predictionDidArrive() {
-        guard !Self.shuttingDown, isActive, Self.focusedController === self, let session else { return }
+        guard !Self.shuttingDown, isActive, Self.focusedController === self, !isLiveBarActiveOnSelf, let session else { return }
         let generation = inputContextGeneration.current
         let client = client()
         guard inputContextGeneration.isCurrent(generation), Self.focusedController === self,
@@ -1736,8 +1736,22 @@ final class KeyTaoInputController: IMKInputController {
     private func applyAiResult(_ result: String, replacing: Bool, source: AiSource?, original: String,
                                selection: NSRange, client: IMKTextInput, host: NSRunningApplication,
                                completion: @escaping (String?) -> Void) {
+        if hasMarkedText && !hasComposition {
+            dismissVisiblePredictionPopup()
+        }
         let changed = "原输入位置或文本已变化。可复制结果，或重新打开助手。"
-        guard canWriteAiResult(to: client, host: host), client.selectedRange() == selection else {
+        let currentSelection = client.selectedRange()
+        guard canWriteAiResult(to: client, host: host), currentSelection == selection else {
+            NSLog(
+                "KeyTao: applyAiResult aborted (active=%d sameClient=%d marked=%d frontPid=%d hostPid=%d sel=%d/%d expected=%d/%d)",
+                isActive ? 1 : 0,
+                activeClient === client ? 1 : 0,
+                hasMarkedText ? 1 : 0,
+                NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1,
+                host.processIdentifier,
+                currentSelection.location, currentSelection.length,
+                selection.location, selection.length
+            )
             completion(changed)
             return
         }
@@ -1833,8 +1847,11 @@ final class KeyTaoInputController: IMKInputController {
             preferAbove: hasComposition || candidatePanel?.isVisible == true,
             capture: { [weak self, weak client] in
                 guard let self, let client, !IsSecureEventInputEnabled(),
-                      self.isActive, self.activeClient === client, !self.hasComposition, !self.hasMarkedText else {
+                      self.isActive, self.activeClient === client, !self.hasComposition else {
                     return nil
+                }
+                if self.hasMarkedText {
+                    self.dismissVisiblePredictionPopup()
                 }
                 let selection = client.selectedRange()
                 let (text, source) = Self.aiSource(client: client, selection: selection)
@@ -1868,38 +1885,56 @@ final class KeyTaoInputController: IMKInputController {
         )
     }
 
-    @objc private func openAiAssistant() {
+    @objc func openAiAssistant(_ sender: Any? = nil) {
         if let client = activeClient ?? client() {
             toggleAiAssistant(client: client)
         }
     }
 
-    @objc private func toggleLiveTranslate() {
+    @objc func toggleLiveTranslate(_ sender: Any? = nil) {
         if let client = activeClient ?? client() {
             toggleAiLiveBar(mode: .translate, client: client)
         }
     }
 
-    @objc private func toggleLivePolish() {
+    @objc func toggleLivePolish(_ sender: Any? = nil) {
         if let client = activeClient ?? client() {
             toggleAiLiveBar(mode: .polish, client: client)
         }
     }
 
-    override func menu() -> NSMenu! {
-        let menu = NSMenu()
+    private var cachedInputMenu: NSMenu?
 
-        let assistant = NSMenuItem(title: "AI 润色与翻译 (⌃⌥A)", action: #selector(openAiAssistant), keyEquivalent: "")
+    override func menu() -> NSMenu! {
+        let menu = NSMenu(title: "KeyTao")
+        menu.autoenablesItems = false
+
+        let assistant = NSMenuItem(
+            title: "AI 润色与翻译 (⌃⌥A)",
+            action: #selector(openAiAssistant(_:)),
+            keyEquivalent: ""
+        )
         assistant.target = self
+        assistant.isEnabled = true
         menu.addItem(assistant)
 
-        let liveTranslate = NSMenuItem(title: "⚡ 边输边译 (⌃⌥T)", action: #selector(toggleLiveTranslate), keyEquivalent: "")
+        let liveTranslate = NSMenuItem(
+            title: "边输边译 (⌃⌥T)",
+            action: #selector(toggleLiveTranslate(_:)),
+            keyEquivalent: ""
+        )
         liveTranslate.target = self
+        liveTranslate.isEnabled = true
         liveTranslate.state = (Self.aiLiveBar?.isVisible == true && Self.aiLiveBar?.liveMode == .translate) ? .on : .off
         menu.addItem(liveTranslate)
 
-        let livePolish = NSMenuItem(title: "✨ 边输边润色 (⌃⌥P)", action: #selector(toggleLivePolish), keyEquivalent: "")
+        let livePolish = NSMenuItem(
+            title: "边输边润色 (⌃⌥P)",
+            action: #selector(toggleLivePolish(_:)),
+            keyEquivalent: ""
+        )
         livePolish.target = self
+        livePolish.isEnabled = true
         livePolish.state = (Self.aiLiveBar?.isVisible == true && Self.aiLiveBar?.liveMode == .polish) ? .on : .off
         menu.addItem(livePolish)
 
@@ -1907,24 +1942,27 @@ final class KeyTaoInputController: IMKInputController {
 
         let redeploy = NSMenuItem(
             title: NSLocalizedString("Redeploy KeyTao", comment: "Input menu item"),
-            action: #selector(redeployKeyTao),
+            action: #selector(redeployKeyTao(_:)),
             keyEquivalent: ""
         )
         redeploy.target = self
+        redeploy.isEnabled = true
         menu.addItem(redeploy)
 
         let openApp = NSMenuItem(
             title: NSLocalizedString("Open KeyTao App", comment: "Input menu item"),
-            action: #selector(openKeyTaoApp),
+            action: #selector(openKeyTaoApp(_:)),
             keyEquivalent: ""
         )
         openApp.target = self
+        openApp.isEnabled = true
         menu.addItem(openApp)
 
+        cachedInputMenu = menu
         return menu
     }
 
-    @objc private func redeployKeyTao() {
+    @objc func redeployKeyTao(_ sender: Any? = nil) {
         KeyTaoRuntime.shared.reloadNow { succeeded in
             guard succeeded else {
                 NSLog("KeyTao: manual runtime redeployment failed")
@@ -1934,7 +1972,7 @@ final class KeyTaoInputController: IMKInputController {
         }
     }
 
-    @objc private func openKeyTaoApp() {
+    @objc func openKeyTaoApp(_ sender: Any? = nil) {
         let workspace = NSWorkspace.shared
         let appURL = workspace.urlForApplication(withBundleIdentifier: "ink.rea.keytao-app")
             ?? URL(fileURLWithPath: "/Applications/KeyTao.app")

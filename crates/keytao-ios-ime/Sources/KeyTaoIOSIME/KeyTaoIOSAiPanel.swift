@@ -28,6 +28,7 @@ final class KeyTaoIOSAiPanel: UIView {
     private let modeChanged: () -> Void
     private let openSubscription: (String) -> Void
     private let close: () -> Void
+    private let onLoadingChanged: (Bool) -> Void
     private var theme: KeyTaoImeTheme
     private let languages = [
         ("en", "英语", "EN"), ("zh", "中文", "中文"), ("ja", "日语", "日语"), ("ko", "韩语", "韩语"),
@@ -60,7 +61,8 @@ final class KeyTaoIOSAiPanel: UIView {
         hasFullAccess: @escaping () -> Bool,
         modeChanged: @escaping () -> Void,
         openSubscription: @escaping (String) -> Void,
-        close: @escaping () -> Void
+        close: @escaping () -> Void,
+        onLoadingChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self.theme = theme
         self.capture = capture
@@ -69,6 +71,7 @@ final class KeyTaoIOSAiPanel: UIView {
         self.modeChanged = modeChanged
         self.openSubscription = openSubscription
         self.close = close
+        self.onLoadingChanged = onLoadingChanged
         super.init(frame: .zero)
         clipsToBounds = true
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -109,9 +112,15 @@ final class KeyTaoIOSAiPanel: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: refresh)
     }
 
+    private func setLoading(_ active: Bool) {
+        guard loading != active else { return }
+        loading = active
+        onLoadingChanged(active)
+    }
+
     func cancel() {
         generation += 1
-        loading = false
+        setLoading(false)
         pendingRefresh?.cancel()
         pendingCopyReset?.cancel()
         request?.cancel()
@@ -119,6 +128,10 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func targetMeta() -> (code: String, name: String, short: String) {
         languages.first { $0.0 == target } ?? ("en", "英语", "EN")
+    }
+
+    private func styleName() -> String {
+        styles.first { $0.0 == style }?.1 ?? "自然"
     }
 
     private func load(force: Bool = true) {
@@ -130,23 +143,25 @@ final class KeyTaoIOSAiPanel: UIView {
         copied = false
         subscription = nil
         if !hasFullAccess() {
-            loading = false
+            setLoading(false)
             status = "请在系统设置中允许 KeyTao 完全访问"
             render()
             return
         }
         guard let next else {
-            loading = false
+            setLoading(false)
             status = live
-                ? "输入内容自动译为\(targetMeta().name)…"
+                ? (translates ? "输入内容自动译为\(targetMeta().name)…" : "输入内容自动生成\(styleName())润色建议…")
                 : "先在输入框选中文字，或输入一句话后再使用 AI"
             render()
             return
         }
-        loading = true
-        status = translates ? "正在译为\(targetMeta().name)…" : "正在润色…"
+        setLoading(true)
+        status = translates ? "正在译为\(targetMeta().name)…" : "正在生成\(styleName())润色建议…"
         render()
         let revision = generation
+        let isLivePolish = live && !translates
+        let originalTrimmed = next.text.trimmingCharacters(in: .whitespacesAndNewlines)
         request = KeyTaoIOSCloudPredictionClient.shared.transform(
             mode: translates ? "translate" : "polish",
             text: next.text,
@@ -155,11 +170,17 @@ final class KeyTaoIOSAiPanel: UIView {
             hasFullAccess: hasFullAccess()
         ) { [weak self] response in
             guard let self, generation == revision else { return }
-            loading = false
+            setLoading(false)
             switch response {
             case .success(let value):
-                result = value
-                status = ""
+                let outputTrimmed = value.result.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isLivePolish && outputTrimmed == originalTrimmed {
+                    result = nil
+                    status = "当前表达已很通顺，无需修改"
+                } else {
+                    result = value
+                    status = ""
+                }
             case .failure(let error):
                 status = error.guidance?.message ?? error.message
                 if let action = error.guidance?.action, let code = error.code {
@@ -199,9 +220,6 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func setLive(_ value: Bool) {
         live = value
-        if value {
-            translates = true
-        }
         modeChanged()
         if value {
             load()
@@ -325,8 +343,8 @@ final class KeyTaoIOSAiPanel: UIView {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let liveBtn = tintedPillButton(
-            "边打边译",
-            systemImage: "bolt.fill",
+            translates ? "边输边译" : "边输边润色",
+            systemImage: nil,
             colors: colors
         ) { [weak self] in
             self?.setLive(true)
@@ -432,7 +450,11 @@ final class KeyTaoIOSAiPanel: UIView {
                 let quickLiveRow = UIStackView()
                 quickLiveRow.axis = .horizontal
                 quickLiveRow.alignment = .center
-                let quickLive = tintedPillButton("开启边打边译（输入即译）", systemImage: "bolt.fill", colors: colors) { [weak self] in
+                let quickLive = tintedPillButton(
+                    translates ? "开启边输边译（输入即译）" : "开启边输边润色（输入即润色）",
+                    systemImage: nil,
+                    colors: colors
+                ) { [weak self] in
                     self?.setLive(true)
                 }
                 let filler = UIView()
@@ -534,8 +556,15 @@ final class KeyTaoIOSAiPanel: UIView {
     }
 
     private func renderLiveBar(colors: Palette) {
-        let dismiss = iconButton(systemName: "xmark", accessibilityLabel: "关闭边打边译", size: 26, colors: colors, action: close)
-        let modePill = tintedPillButton("译→\(targetMeta().short) ▾", systemImage: nil, colors: colors) { [weak self] in
+        let dismiss = iconButton(
+            systemName: "xmark",
+            accessibilityLabel: translates ? "关闭边输边译" : "关闭边输边润色",
+            size: 26,
+            colors: colors,
+            action: close
+        )
+        let modeLabel = translates ? "译→\(targetMeta().short) ▾" : "润色·\(styleName()) ▾"
+        let modePill = tintedPillButton(modeLabel, systemImage: nil, colors: colors) { [weak self] in
             self?.setLive(false)
         }
 
@@ -568,7 +597,7 @@ final class KeyTaoIOSAiPanel: UIView {
                 self?.openSubscription(entry.reason)
             }
         } ?? (result == nil
-            ? pillButton("翻译", selected: false, prominent: false, enabled: !loading && source != nil, compact: true, colors: colors) { [weak self] in self?.load() }
+            ? pillButton(translates ? "翻译" : "润色", selected: false, prominent: false, enabled: !loading && source != nil, compact: true, colors: colors) { [weak self] in self?.load() }
             : pillButton("替换上屏", selected: true, prominent: true, compact: true, colors: colors) { [weak self] in self?.apply(replace: true) })
 
         for view in [dismiss, modePill, previewContainer, action] as [UIView] {

@@ -112,6 +112,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     )
     private var currentTheme: KeyTaoImeTheme = .fallback
     private var aiPanel: KeyTaoIOSAiPanel?
+    private var departingAiPanel: KeyTaoIOSAiPanel?
+    private var aiPanelAnchorInContainer: CGPoint?
     private var aiLiveHeight: CGFloat { aiPanel?.live == true ? 38 : 0 }
     private var currentThemeCacheKey: String?
     private var rimeOptionsReloadStamp: String?
@@ -2490,20 +2492,57 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         return true
     }
 
+    private func aiPanelCollapsedTransform(for panel: UIView, anchor: CGPoint?) -> CGAffineTransform {
+        let sx: CGFloat = 0.18
+        let sy: CGFloat = 0.12
+        let target = anchor ?? CGPoint(x: panel.bounds.width * 0.35, y: 20)
+        let dx = target.x - panel.center.x
+        let dy = target.y - panel.center.y - 6
+        return CGAffineTransform(translationX: dx, y: dy).scaledBy(x: sx, y: sy)
+    }
+
     private func layoutAiPanel() {
         guard let aiPanel, let keyboardView, let container = keyboardView.superview else { return }
+        let savedTransform = aiPanel.transform
+        aiPanel.transform = .identity
         aiPanel.frame = aiPanel.live
             ? CGRect(x: 0, y: 0, width: container.bounds.width, height: aiLiveHeight)
             : container.bounds
+        aiPanel.transform = savedTransform
     }
 
-    private func closeAiPanel() {
+    private func closeAiPanel(animated: Bool = false) {
+        departingAiPanel?.layer.removeAllAnimations()
+        departingAiPanel?.removeFromSuperview()
+        departingAiPanel = nil
+        keyboardView?.setAiPanelLoading(false)
         guard let aiPanel else { return }
         aiPanel.cancel()
-        aiPanel.removeFromSuperview()
         self.aiPanel = nil
         keyboardView?.accessibilityElementsHidden = false
         updateCloudBar()
+        if animated && !aiPanel.live && !UIAccessibility.isReduceMotionEnabled {
+            departingAiPanel = aiPanel
+            let anchor = aiPanelAnchorInContainer
+            let collapsed = aiPanelCollapsedTransform(for: aiPanel, anchor: anchor)
+            UIView.animate(
+                withDuration: 0.17,
+                delay: 0,
+                options: [.curveEaseIn, .beginFromCurrentState],
+                animations: {
+                    aiPanel.transform = collapsed
+                    aiPanel.alpha = 0
+                },
+                completion: { [weak self] _ in
+                    aiPanel.removeFromSuperview()
+                    if self?.departingAiPanel === aiPanel {
+                        self?.departingAiPanel = nil
+                    }
+                }
+            )
+        } else {
+            aiPanel.removeFromSuperview()
+        }
     }
 
     private func captureAiSource() -> KeyTaoIOSAiSource? {
@@ -2524,7 +2563,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             showMessage("当前输入框不支持 AI")
             return
         }
-        closeAiPanel()
+        let anchor = keyboardView.aiToolbarAnchorCenter().map { keyboardView.convert($0, to: container) }
+        aiPanelAnchorInContainer = anchor
+        closeAiPanel(animated: false)
         let generation = inputContextGeneration
         let document = currentDocumentIdentifier()
         let panel = KeyTaoIOSAiPanel(
@@ -2559,13 +2600,31 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             openSubscription: { [weak self] reason in
                 self?.openContainingApp(page: "ai-subscribe", aiReason: reason)
             },
-            close: { [weak self] in self?.closeAiPanel() }
+            close: { [weak self] in self?.closeAiPanel(animated: true) },
+            onLoadingChanged: { [weak self] loading in
+                self?.keyboardView?.setAiPanelLoading(loading)
+            }
         )
         aiPanel = panel
         keyboardView.accessibilityElementsHidden = true
         container.addSubview(panel)
         updateCloudBar()
         layoutAiPanel()
+        if !UIAccessibility.isReduceMotionEnabled {
+            panel.transform = aiPanelCollapsedTransform(for: panel, anchor: anchor)
+            panel.alpha = 0
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0.4,
+                options: [.curveEaseOut, .allowUserInteraction],
+                animations: {
+                    panel.transform = .identity
+                    panel.alpha = 1
+                }
+            )
+        }
         panel.open()
     }
 

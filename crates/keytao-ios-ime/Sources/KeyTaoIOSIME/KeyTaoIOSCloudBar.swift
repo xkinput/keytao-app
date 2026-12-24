@@ -68,7 +68,16 @@ final class KeyTaoIOSCloudBar: UIView {
             style.background.rgba, background: theme.mobile.keyboard.background.rgba
         ).uiColor
         let fg = style.foreground.uiColor
-        let accent = style.selectedForeground.uiColor
+        let accentPick = theme.ui.accentColor
+            ?? (style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor : nil)
+            ?? (style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor : nil)
+            ?? style.foreground
+        let accent = UIColor(
+            red: CGFloat(accentPick.red) / 255,
+            green: CGFloat(accentPick.green) / 255,
+            blue: CGFloat(accentPick.blue) / 255,
+            alpha: 1
+        )
         sparkle.tintColor = accent
         divider.backgroundColor = fg.withAlphaComponent(0.24)
         dismiss.tintColor = fg

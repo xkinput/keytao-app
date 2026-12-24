@@ -29,7 +29,6 @@ class _AiFeatureSpec {
     required this.usage,
     required this.demo,
     required this.stageLabels,
-    this.note,
   });
 
   final String id;
@@ -40,7 +39,6 @@ class _AiFeatureSpec {
   final String usage;
   final _DemoKind demo;
   final List<String> stageLabels;
-  final String? note;
 }
 
 class AiFeatureShowcase extends StatelessWidget {
@@ -55,12 +53,12 @@ class AiFeatureShowcase extends StatelessWidget {
         const _AiFeatureSpec(
           id: 'mobile-live-translate',
           icon: AppIcons.activity,
-          title: '边打边译（输入即译）',
-          badge: '移动端专属',
-          summary: '在键盘内打中文，停顿半秒自动实时译为目标外语，点一下直接替换发送。',
-          usage: '用法：点键盘工具栏「AI」→ 点「⚡ 边打边译」→ 正常打字即可实时出译文，点「替换」上屏。',
+          title: '边输边译 / 边输边润色',
+          badge: '输入即译即润',
+          summary: '在键盘内正常打字，停顿片刻自动实时生成外语译文或润色建议，点一下直接替换上屏。',
+          usage: '用法：点键盘工具栏「AI」→ 选择「润色 / 翻译」后点「边输边译」或「边输边润色」→ 正常打字即可实时出建议，点「替换上屏」即可。',
           demo: _DemoKind.mobileLiveTranslate,
-          stageLabels: ['开启边打边译', '输入中文', '实时译为英文', '一键替换上屏'],
+          stageLabels: ['开启边输模式', '输入中文', '实时生成结果', '一键替换上屏'],
         ),
         const _AiFeatureSpec(
           id: 'mobile-transform',
@@ -134,15 +132,18 @@ class AiFeatureShowcase extends StatelessWidget {
       _AiFeatureSpec(
         id: 'desktop-assistant',
         icon: AppIcons.pencil,
-        title: 'AI 润色与翻译浮窗',
-        badge: isMacOs ? '⌃⌥T 边译 · ⌃⌥P 边润 · ⌃⌥A' : 'macOS 已支持',
-        summary: '支持边输边译、边输边润色实时条，以及 ⌃⌥A 完整浮窗；4 种润色风格与 8 国语言互译，原地一键替换。',
+        title: 'AI 润色与翻译 · 边输边译 / 边输边润色',
+        badge: isMacOs ? '⌃⌥T 边译 · ⌃⌥P 边润 · ⌃⌥A' : '右键输入法图标直达',
+        summary: isMacOs
+            ? '支持边输边译、边输边润色实时条，以及 ⌃⌥A 完整浮窗；4 种润色风格与 8 国语言互译，按 Ctrl+回车 原地替换。'
+            : '支持 4 种润色风格与 8 国语言互译，以及边输边译、边输边润色；右键状态栏输入法图标即可一键直达工作台。',
         usage: isMacOs
-            ? '用法：按 ⌃⌥T 开启「边输边译」或按 ⌃⌥P 开启「边输边润色」，停顿后自动给出建议，按 ⌃⌥↩ 直接替换当前句；也可按 ⌃⌥A 打开完整浮窗。'
-            : '用法：当前平台已完整支持云端联想与纠错，桌面端边输边译/润色与 AI 浮窗将陆续适配 Windows / Linux。',
+            ? '用法：按 ⌃⌥T 开启「边输边译」或按 ⌃⌥P 开启「边输边润色」（也可在菜单栏输入法菜单开启），停顿后自动给出建议，按 ⌃↩（Ctrl+回车）直接替换当前句；也可按 ⌃⌥A 打开完整浮窗。'
+            : '用法：右键任务栏/托盘中的 KeyTao 输入法图标，选择「AI 润色与翻译」「边输边译」或「边输边润色」即可立即使用。',
         demo: _DemoKind.desktopAssistant,
-        stageLabels: ['边输入/选中', '实时生成建议', '润色或译文就绪', '⌃⌥↩ 原地替换'],
-        note: isMacOs ? null : 'Windows / Linux 边输边译/润色适配中',
+        stageLabels: isMacOs
+            ? ['边输入/选中', '实时生成建议', '润色或译文就绪', '⌃↩ 原地替换']
+            : ['右键输入法图标', '输入或开启边输', '润色或译文就绪', '一键复制使用'],
       ),
     ];
   }
@@ -440,34 +441,36 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               for (var i = 0; i < spec.stageLabels.length; i++)
-                                InkWell(
-                                  key: ValueKey('demo-step-${spec.id}-$i'),
-                                  borderRadius: BorderRadius.circular(999),
-                                  onTap: () => _selectStage(i),
-                                  child: AnimatedContainer(
-                                    duration: const Duration(milliseconds: 180),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: i == stage
-                                          ? colors.primary.withValues(
-                                              alpha: 0.14,
-                                            )
-                                          : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(999),
-                                    ),
-                                    child: Text(
-                                      '${i + 1}.${spec.stageLabels[i]}',
-                                      style: typography.xs.copyWith(
-                                        fontSize: 10.5,
-                                        fontWeight: i == stage
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    key: ValueKey('demo-step-${spec.id}-$i'),
+                                    onTap: () => _selectStage(i),
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 180),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
                                         color: i == stage
-                                            ? colors.primary
-                                            : colors.mutedForeground,
+                                            ? colors.primary.withValues(
+                                                alpha: 0.14,
+                                              )
+                                            : Colors.transparent,
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
+                                      child: Text(
+                                        '${i + 1}.${spec.stageLabels[i]}',
+                                        style: typography.xs.copyWith(
+                                          fontSize: 10.5,
+                                          fontWeight: i == stage
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: i == stage
+                                              ? colors.primary
+                                              : colors.mutedForeground,
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -477,15 +480,17 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                         ),
                         Tooltip(
                           message: playing ? '暂停演示' : '播放下一步',
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: _togglePlay,
-                            child: Padding(
-                              padding: const EdgeInsets.all(4),
-                              child: Icon(
-                                playing ? AppIcons.dots : AppIcons.playerPlay,
-                                size: 13,
-                                color: colors.mutedForeground,
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            child: GestureDetector(
+                              onTap: _togglePlay,
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Icon(
+                                  playing ? AppIcons.dots : AppIcons.playerPlay,
+                                  size: 13,
+                                  color: colors.mutedForeground,
+                                ),
                               ),
                             ),
                           ),
@@ -503,14 +508,6 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                 height: 1.45,
               ),
             ),
-            if (spec.note != null)
-              Text(
-                spec.note!,
-                style: typography.xs.copyWith(
-                  fontSize: 11,
-                  color: const Color(0xFFD97706),
-                ),
-              ),
           ],
         ),
       ),
@@ -861,7 +858,7 @@ class _DemoStageViewport extends StatelessWidget {
                     ),
                   )
                 : TextSpan(
-                    text: stage == 0 ? '点键盘工具栏 AI → ⚡ 边打边译' : '明天下午三点开会',
+                    text: stage == 0 ? '点键盘工具栏 AI → 边输边译 / 边输边润色' : '明天下午三点开会',
                     style: stage == 0
                         ? TextStyle(color: colors.mutedForeground)
                         : null,
@@ -877,13 +874,13 @@ class _DemoStageViewport extends StatelessWidget {
               children: [
                 _MiniPill('AI', highlighted: true),
                 const Icon(AppIcons.arrowRight, size: 11),
-                _MiniPill('⚡ 边打边译', highlighted: true),
+                _MiniPill('边输边译', highlighted: true),
               ],
             ),
             1 => _MobileBarMock(
               key: const ValueKey('ml-1'),
               children: [
-                _MiniPill('⚡ EN ▾', highlighted: true),
+                _MiniPill('译→EN ▾', highlighted: true),
                 _MiniSpinner(color: colors.primary),
                 Expanded(
                   child: Text(
@@ -900,7 +897,7 @@ class _DemoStageViewport extends StatelessWidget {
             2 => _MobileBarMock(
               key: const ValueKey('ml-2'),
               children: [
-                _MiniPill('⚡ EN'),
+                _MiniPill('译→EN'),
                 Expanded(
                   child: Text(
                     'Meeting at 3 PM tomorrow.',
@@ -912,13 +909,13 @@ class _DemoStageViewport extends StatelessWidget {
                     ),
                   ),
                 ),
-                _MiniPill('替换', highlighted: true),
+                _MiniPill('替换上屏', highlighted: true),
               ],
             ),
             _ => _HintChip(
               key: const ValueKey('ml-3'),
               icon: AppIcons.check,
-              label: '边打中文边出外语译文，点一下直接替换发送',
+              label: '边打字边出译文或润色建议，点一下直接替换上屏',
               accent: palette.successForeground,
             ),
           },
@@ -1048,7 +1045,7 @@ class _DemoStageViewport extends StatelessWidget {
                   loading: true,
                   size: 16,
                 ),
-                Text('✎', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Icon(AppIcons.pencil, size: 12, color: colors.mutedForeground),
               ],
             ),
             2 => _MobileBarMock(
@@ -1124,7 +1121,7 @@ class _DemoStageViewport extends StatelessWidget {
                   loading: true,
                   size: 16,
                 ),
-                Text('✎', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Icon(AppIcons.pencil, size: 12, color: colors.mutedForeground),
               ],
             ),
             2 => _MobileBarMock(

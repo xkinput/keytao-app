@@ -53,6 +53,34 @@ enum AiSubscriptionEntryReason {
   };
 }
 
+class AiWorkbenchRequest {
+  const AiWorkbenchRequest({
+    required this.translate,
+    required this.live,
+    required this.nonce,
+  });
+
+  final bool translate;
+  final bool live;
+  final int nonce;
+}
+
+class AiTransformOutcome {
+  const AiTransformOutcome({
+    this.result,
+    this.detectedLang,
+    this.error,
+    this.subscriptionReason,
+    this.upgradeRequired = false,
+  });
+
+  final String? result;
+  final String? detectedLang;
+  final String? error;
+  final AiSubscriptionEntryReason? subscriptionReason;
+  final bool upgradeRequired;
+}
+
 class AiEntitlementState {
   AiEntitlementState(String response)
     : data = jsonDecode(response) as Map<String, dynamic>;
@@ -455,6 +483,9 @@ class AppController extends ChangeNotifier {
   bool _disposed = false;
   final _pendingLuaActions = Queue<core.LuaActionDto>();
   bool _luaActionPollInFlight = false;
+  AiWorkbenchRequest? _aiWorkbenchRequest;
+  int _aiWorkbenchNonce = 0;
+  AiWorkbenchRequest? get aiWorkbenchRequest => _aiWorkbenchRequest;
   bool get hasPendingLuaAction => _pendingLuaActions.isNotEmpty;
   core.LuaActionDto? takePendingLuaAction() =>
       hasPendingLuaAction ? _pendingLuaActions.removeFirst() : null;
@@ -475,6 +506,18 @@ class AppController extends ChangeNotifier {
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'ai') {
       selectPage(AppPage.ai);
+      return true;
+    }
+    if (normalizedPath == 'ai-assistant') {
+      final mode = uri.queryParameters['mode']?.trim().toLowerCase();
+      final liveParam = uri.queryParameters['live']?.trim().toLowerCase();
+      _aiWorkbenchRequest = AiWorkbenchRequest(
+        translate: mode == 'translate',
+        live: liveParam == '1' || liveParam == 'true',
+        nonce: ++_aiWorkbenchNonce,
+      );
+      selectPage(AppPage.ai);
+      _changed();
       return true;
     }
     if (normalizedPath == 'ai-subscribe') {
@@ -542,6 +585,146 @@ class AppController extends ChangeNotifier {
     ));
     _changed();
     return true;
+  }
+
+  Future<String?> _readAuthTokenFromStateFile() async {
+    try {
+      String? dataDir;
+      switch (info.platform) {
+        case BridgePlatform.macOs:
+          final home = Platform.environment['HOME'];
+          if (home != null && home.startsWith('/')) {
+            dataDir = '$home/Library/Application Support/ink.rea.keytao-app';
+          }
+        case BridgePlatform.windows:
+          final local = Platform.environment['LOCALAPPDATA'];
+          if (local != null && local.isNotEmpty) {
+            dataDir = '$local\\ink.rea.keytao-app';
+          }
+        case BridgePlatform.linux:
+          final xdg = Platform.environment['XDG_DATA_HOME'];
+          final home = Platform.environment['HOME'];
+          if (xdg != null && xdg.startsWith('/')) {
+            dataDir = '$xdg/ink.rea.keytao-app';
+          } else if (home != null && home.startsWith('/')) {
+            dataDir = '$home/.local/share/ink.rea.keytao-app';
+          }
+        case BridgePlatform.android:
+          final paths = await const AndroidHost().paths();
+          dataDir = paths['dataDir'] as String?;
+        case BridgePlatform.ios:
+          final paths = await const IosHost().paths();
+          dataDir = paths['dataDir'] as String?;
+      }
+      if (dataDir == null || dataDir.isEmpty) return null;
+      final file = File('$dataDir${Platform.pathSeparator}app-state.json');
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return null;
+      final token = (decoded['auth_token'] as String?)?.trim();
+      if (token == null || token.isEmpty) return null;
+      return token;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<AiTransformOutcome> runAiTransform({
+    required String text,
+    required bool translate,
+    String style = 'natural',
+    String targetLang = 'en',
+  }) async {
+    final cleaned = text
+        .replaceAll(RegExp(r'[\u200B\u200E\u200F\u2060\uFEFF\u00AD\uFFFC]'), '')
+        .replaceAll(RegExp(r'[\u2028\u2029]'), '\n')
+        .trim();
+    if (cleaned.isEmpty || cleaned.runes.length > 500) {
+      return const AiTransformOutcome(error: '请输入 1–500 个字符。');
+    }
+    final token = await _readAuthTokenFromStateFile();
+    if (token == null) {
+      return const AiTransformOutcome(error: '请先登录 KeyTao 账号后再使用 AI 润色与翻译。');
+    }
+    final apiOrigin = (info.websiteOrigin?.trim().isNotEmpty == true)
+        ? info.websiteOrigin!.trim().replaceAll(RegExp(r'/+$'), '')
+        : keytaoWordPlatformUrl;
+    final endpoint = Uri.parse('$apiOrigin/api/ai/transform');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final request = await client
+          .postUrl(endpoint)
+          .timeout(const Duration(seconds: 12));
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      request.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+      request.headers.set('X-KeyTao-Client-Version', info.appVersion);
+      final payload = translate
+          ? <String, dynamic>{
+              'mode': 'translate',
+              'text': cleaned,
+              'targetLang': targetLang,
+            }
+          : <String, dynamic>{
+              'mode': 'polish',
+              'text': cleaned,
+              'style': style,
+            };
+      request.add(utf8.encode(jsonEncode(payload)));
+      final response = await request.close().timeout(const Duration(seconds: 12));
+      final bodyText = await utf8.decodeStream(response).timeout(
+        const Duration(seconds: 12),
+      );
+      Map<String, dynamic>? decoded;
+      try {
+        final parsed = jsonDecode(bodyText);
+        if (parsed is Map<String, dynamic>) decoded = parsed;
+      } catch (_) {}
+      if (response.statusCode == 200) {
+        final result = (decoded?['result'] as String?)?.trim() ?? '';
+        if (result.isEmpty) {
+          return const AiTransformOutcome(error: 'AI 服务返回为空，请重试。');
+        }
+        return AiTransformOutcome(
+          result: result,
+          detectedLang: decoded?['detectedLang'] as String?,
+        );
+      }
+      final code = decoded?['code'] as String?;
+      final message = (decoded?['error'] as String?)?.trim();
+      if (response.statusCode == 426 || code == 'UPGRADE_REQUIRED') {
+        return AiTransformOutcome(
+          error: (message?.isNotEmpty == true)
+              ? message
+              : 'AI 接口已升级，请更新至最新版 KeyTao App。',
+          upgradeRequired: true,
+        );
+      }
+      if (response.statusCode == 401) {
+        return const AiTransformOutcome(error: '登录已过期，请重新登录 KeyTao 账号。');
+      }
+      final reason = switch (code) {
+        'TRIAL_EXHAUSTED' => AiSubscriptionEntryReason.trialExhausted,
+        'TRIAL_EXPIRED' => AiSubscriptionEntryReason.trialExpired,
+        'SUBSCRIPTION_REQUIRED' => AiSubscriptionEntryReason.subscriptionRequired,
+        'DAILY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.dailyQuotaExceeded,
+        'MONTHLY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        _ => null,
+      };
+      return AiTransformOutcome(
+        error: (message?.isNotEmpty == true)
+            ? message
+            : (response.statusCode == 429
+                ? '请求过于频繁或额度不足，请稍后重试。'
+                : 'AI 服务暂时不可用（${response.statusCode}）。'),
+        subscriptionReason: reason,
+      );
+    } on TimeoutException {
+      return const AiTransformOutcome(error: 'AI 请求超时，请重试。');
+    } catch (_) {
+      return const AiTransformOutcome(error: '无法连接 AI 服务，请检查网络后重试。');
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<String?> resolveLuaActionPackage(core.LuaActionDto action) async {

@@ -1127,6 +1127,29 @@ fn prediction_loading_clears_on_empty_response_context_clear_and_unauthenticated
 }
 
 #[test]
+fn no_suggestions_policy_keeps_prediction_while_private_blocks_it() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    let no_suggestions = InputContextPolicy {
+        composing: true,
+        learning: false,
+        allow_explicit_word_actions: true,
+    };
+    fixture.session.set_input_policy(no_suggestions);
+    fixture.commit_word(0);
+    let req = fixture.request("甲");
+    assert!(fixture.session.peek_state().prediction_loading);
+    req.reply.send(items(&["预测词"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let state = fixture.session.peek_state();
+    assert!(state.prediction);
+    assert_eq!(state.candidates[0].text, "预测词");
+
+    fixture.session.set_input_policy(InputContextPolicy::private());
+    fixture.commit_word(1);
+    fixture.expect_no_request();
+}
+
+#[test]
 fn input_metrics_track_space_and_tab_commits_and_ai_adoption_without_text() {
     let fixture = Fixture::new(Some(AUTO), false);
     let (req_tx, req_rx) = mpsc::channel();

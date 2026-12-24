@@ -276,7 +276,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
                         ],
                       )
                     : Text(
-                        '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色、翻译与⚡边打边译。',
+                        '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色、翻译、边输边译与边输边润色。',
                         style: muted,
                       ),
               ),

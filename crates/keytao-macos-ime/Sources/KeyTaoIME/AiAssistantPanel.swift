@@ -93,9 +93,9 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     private let language = NSPopUpButton()
     private let detected = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
-    private lazy var liveModeButton = button("✨ 边输边润色", #selector(switchToLive))
+    private lazy var liveModeButton = button("边输边润色", #selector(switchToLive))
     private lazy var runButton = button("润色", #selector(run))
-    private lazy var replaceButton = button("替换原文", #selector(replace))
+    private lazy var replaceButton = button("替换原文 ⌃↩", #selector(replace))
     private lazy var insertButton = button("插入", #selector(insert))
     private lazy var copyButton = button("复制", #selector(copyResult))
     private lazy var subscriptionButton = button("订阅", #selector(openSubscription))
@@ -269,6 +269,10 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter else { return false }
+        if flags == [.control], replaceButton.isEnabled {
+            replace()
+            return true
+        }
         if flags == [.command], firstResponder === source {
             run()
             return true
@@ -324,7 +328,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     private func updateOptions() {
         style.isHidden = translating
         language.isHidden = !translating
-        liveModeButton.title = translating ? "⚡ 边输边译" : "✨ 边输边润色"
+        liveModeButton.title = translating ? "边输边译" : "边输边润色"
     }
 
     @objc private func switchToLive() {
@@ -459,7 +463,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
 /// Compact non-activating floating bar for macOS inline Live Translate (⌃⌥T)
 /// and Live Polish (⌃⌥P). Follows the user's cursor while typing without
 /// stealing keyboard focus, debounces until the user pauses, and replaces the
-/// current sentence in-place via ⌃⌥↩ or one click.
+/// current sentence in-place via ⌃↩ or one click.
 final class AiLiveBarPanel: NSPanel {
     struct CapturedSource {
         let text: String
@@ -479,7 +483,7 @@ final class AiLiveBarPanel: NSPanel {
     private let modeButton = NSButton(title: "", target: nil, action: nil)
     private let spinner = NSProgressIndicator()
     private let previewLabel = NSTextField(wrappingLabelWithString: "")
-    private let actionButton = NSButton(title: "替换 ⌃⌥↩", target: nil, action: nil)
+    private let actionButton = NSButton(title: "替换 ⌃↩", target: nil, action: nil)
     private let closeButton = NSButton(title: "×", target: nil, action: nil)
 
     private(set) var liveMode: AiLiveMode = .translate
@@ -591,7 +595,7 @@ final class AiLiveBarPanel: NSPanel {
     static func isApplyShortcut(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags == [.control, .option] else { return false }
+        guard flags == [.control] else { return false }
         return event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter
     }
 
@@ -730,9 +734,9 @@ final class AiLiveBarPanel: NSPanel {
     private func updateModeButtonTitle() {
         switch liveMode {
         case .translate:
-            modeButton.title = "⚡ 译→\(AiTransformShared.languageShort(for: targetLanguage)) ▾"
+            modeButton.title = "译→\(AiTransformShared.languageShort(for: targetLanguage)) ▾"
         case .polish:
-            modeButton.title = "✨ 润色·\(AiTransformShared.styleName(for: polishStyle)) ▾"
+            modeButton.title = "润色·\(AiTransformShared.styleName(for: polishStyle)) ▾"
         }
     }
 
@@ -762,7 +766,7 @@ final class AiLiveBarPanel: NSPanel {
             actionButton.isHidden = false
             return
         }
-        actionButton.title = "替换 ⌃⌥↩"
+        actionButton.title = "替换 ⌃↩"
         actionButton.isHidden = false
         actionButton.isEnabled = hasReadyResult
     }
@@ -875,12 +879,12 @@ final class AiLiveBarPanel: NSPanel {
 
     @objc private func openModeMenu() {
         let menu = NSMenu()
-        let translateItem = NSMenuItem(title: "⚡ 边输边译 (⌃⌥T)", action: #selector(selectTranslateMode), keyEquivalent: "")
+        let translateItem = NSMenuItem(title: "边输边译 (⌃⌥T)", action: #selector(selectTranslateMode), keyEquivalent: "")
         translateItem.target = self
         translateItem.state = liveMode == .translate ? .on : .off
         menu.addItem(translateItem)
 
-        let polishItem = NSMenuItem(title: "✨ 边输边润色 (⌃⌥P)", action: #selector(selectPolishMode), keyEquivalent: "")
+        let polishItem = NSMenuItem(title: "边输边润色 (⌃⌥P)", action: #selector(selectPolishMode), keyEquivalent: "")
         polishItem.target = self
         polishItem.state = liveMode == .polish ? .on : .off
         menu.addItem(polishItem)

@@ -50,6 +50,7 @@ internal class KeytaoAiPanel(
     private val onModeChanged: () -> Unit,
     private val openSubscription: (String) -> Unit,
     private val close: () -> Unit,
+    private val onLoadingChanged: (Boolean) -> Unit = {},
 ) : LinearLayout(context) {
     private data class LanguageOption(val code: String, val name: String, val shortLabel: String)
     private data class Palette(
@@ -134,15 +135,22 @@ internal class KeytaoAiPanel(
         handler.postDelayed(refresh, 550)
     }
 
+    private fun setLoading(active: Boolean) {
+        if (loading == active) return
+        loading = active
+        onLoadingChanged(active)
+    }
+
     fun cancel() {
         generation++
-        loading = false
+        setLoading(false)
         handler.removeCallbacks(refresh)
         handler.removeCallbacks(resetCopied)
         request?.cancel(true)
     }
 
     private fun targetOption() = languages.firstOrNull { it.code == target } ?: languages.first()
+    private fun styleName() = styles[style] ?: "自然"
 
     private fun load(force: Boolean = true) {
         val next = capture()
@@ -154,17 +162,17 @@ internal class KeytaoAiPanel(
         copied = false
         subscription = null
         if (next == null) {
-            loading = false
+            setLoading(false)
             status = if (live) {
-                "输入内容自动译为${targetOption().name}…"
+                if (translate) "输入内容自动译为${targetOption().name}…" else "输入内容自动生成${styleName()}润色建议…"
             } else {
                 "先在输入框选中文字，或输入一句话后再使用 AI"
             }
             render()
             return
         }
-        loading = true
-        status = if (translate) "正在译为${targetOption().name}…" else "正在润色…"
+        setLoading(true)
+        status = if (translate) "正在译为${targetOption().name}…" else "正在生成${styleName()}润色建议…"
         render()
         val payload = JSONObject()
             .put("mode", if (translate) "translate" else "polish")
@@ -180,12 +188,17 @@ internal class KeytaoAiPanel(
             }.getOrNull()
             handler.post {
                 if (generation != revision) return@post
-                loading = false
+                setLoading(false)
                 val data = response?.takeIf { it.optBoolean("ok") }?.optJSONObject("data")
-                result = data?.optString("result")?.takeIf { it.isNotBlank() }
+                val rawResult = data?.optString("result")?.trim()?.takeIf { it.isNotBlank() }
+                val unchangedPolish = live && !translate && rawResult != null && rawResult == next.text.trim()
+                result = if (unchangedPolish) null else rawResult
                 detected = data?.optString("detectedLang").orEmpty()
-                status = if (result != null) "" else response?.optString("error")
-                    ?.takeIf { it.isNotBlank() } ?: "处理失败，请重试"
+                status = when {
+                    unchangedPolish -> "当前表达已很通顺，无需修改"
+                    result != null -> ""
+                    else -> response?.optString("error")?.takeIf { it.isNotBlank() } ?: "处理失败，请重试"
+                }
                 val code = response?.optString("code").orEmpty()
                 val guidance = when (code) {
                     "AUTH_REQUIRED" -> "请先登录 KeyTao App" to "前往登录"
@@ -233,7 +246,6 @@ internal class KeytaoAiPanel(
 
     private fun setLiveMode(enabled: Boolean) {
         live = enabled
-        if (enabled) translate = true
         onModeChanged()
         if (enabled) {
             load()
@@ -335,7 +347,7 @@ internal class KeytaoAiPanel(
             addView(segmentWrap, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply { marginStart = dp(8) })
             addView(View(context), LayoutParams(0, 1, 1f))
             addView(
-                tintedPillButton("⚡ 边打边译", colors) { setLiveMode(true) },
+                tintedPillButton(if (translate) "边输边译" else "边输边润色", colors) { setLiveMode(true) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)),
             )
         }
@@ -464,7 +476,10 @@ internal class KeytaoAiPanel(
                     setTextColor(colors.muted)
                 })
                 if (source == null && subscription == null) {
-                    val quickBtn = tintedPillButton("⚡ 开启边打边译（输入即译）", colors) { setLiveMode(true) }
+                    val quickBtn = tintedPillButton(
+                        if (translate) "开启边输边译（输入即译）" else "开启边输边润色（输入即润色）",
+                        colors,
+                    ) { setLiveMode(true) }
                     cardContent.addView(quickBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply {
                         topMargin = dp(10)
                     })
@@ -530,11 +545,14 @@ internal class KeytaoAiPanel(
         val bar = row().apply {
             setPadding(dp(8), 0, dp(8), 0)
             addView(
-                iconButton("×", "关闭边打边译", dp(26), colors) { close() },
+                iconButton("×", if (translate) "关闭边输边译" else "关闭边输边润色", dp(26), colors) { close() },
                 LayoutParams(dp(26), dp(26)),
             )
             addView(
-                tintedPillButton("译→${targetOption().shortLabel} ▾", colors) { setLiveMode(false) },
+                tintedPillButton(
+                    if (translate) "译→${targetOption().shortLabel} ▾" else "润色·${styleName()} ▾",
+                    colors,
+                ) { setLiveMode(false) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(6) },
             )
             if (loading) {
@@ -563,7 +581,7 @@ internal class KeytaoAiPanel(
                 result != null -> pillButton("替换上屏", selected = true, compact = true, colors = colors) {
                     apply(true)
                 }
-                else -> pillButton("翻译", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
+                else -> pillButton(if (translate) "翻译" else "润色", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
                     load()
                 }
             }

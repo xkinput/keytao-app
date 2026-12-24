@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
@@ -245,38 +246,41 @@ class _AiServiceSectionState extends State<AiServiceSection> {
                     ),
                   ),
                   Divider(height: 1, color: colors.border),
-                  InkWell(
-                    key: const ValueKey('ai-prediction-advanced-toggle'),
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () =>
-                        setState(() => _showAdvanced = !_showAdvanced),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '高级调节',
-                              style: typography.sm.copyWith(
-                                fontWeight: FontWeight.w500,
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      key: const ValueKey('ai-prediction-advanced-toggle'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () =>
+                          setState(() => _showAdvanced = !_showAdvanced),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '高级调节',
+                                style: typography.sm.copyWith(
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
                             ),
-                          ),
-                          Text(
-                            '${settings.trigger == CloudPredictionTriggerDto.auto ? '自动' : '空格'} · ${settings.delayMs} ms',
-                            style: typography.xs.copyWith(
+                            Text(
+                              '${settings.trigger == CloudPredictionTriggerDto.auto ? '自动' : '空格'} · ${settings.delayMs} ms',
+                              style: typography.xs.copyWith(
+                                color: colors.mutedForeground,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              _showAdvanced
+                                  ? AppIcons.chevronUp
+                                  : AppIcons.chevronDown,
+                              size: 16,
                               color: colors.mutedForeground,
                             ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            _showAdvanced
-                                ? AppIcons.chevronUp
-                                : AppIcons.chevronDown,
-                            size: 16,
-                            color: colors.mutedForeground,
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -310,6 +314,7 @@ class _AiServiceSectionState extends State<AiServiceSection> {
             ),
           ),
         ),
+        _AiTransformWorkbenchCard(controller: c),
         AiFeatureShowcase(controller: c),
         AiSetupGuide(
             controller: c,
@@ -577,27 +582,29 @@ class _AiAdoptionStatsCardState extends State<_AiAdoptionStatsCard> {
 
     Widget periodChip(String key, String label) {
       final selected = _period == key;
-      return InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: () => setState(() => _period = key),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: selected
-                ? colors.primary.withValues(alpha: .14)
-                : colors.secondary,
-            border: Border.all(
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () => setState(() => _period = key),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
               color: selected
-                  ? colors.primary.withValues(alpha: .35)
-                  : colors.border,
+                  ? colors.primary.withValues(alpha: .14)
+                  : colors.secondary,
+              border: Border.all(
+                color: selected
+                    ? colors.primary.withValues(alpha: .35)
+                    : colors.border,
+              ),
+              borderRadius: BorderRadius.circular(999),
             ),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            label,
-            style: typography.xs.copyWith(
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: selected ? colors.primary : colors.mutedForeground,
+            child: Text(
+              label,
+              style: typography.xs.copyWith(
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: selected ? colors.primary : colors.mutedForeground,
+              ),
             ),
           ),
         ),
@@ -698,6 +705,402 @@ class _AiAdoptionStatsCardState extends State<_AiAdoptionStatsCard> {
             Text(
               '仅统计选词与采用次数，绝不记录或上传任何输入词条内容。',
               style: typography.xs.copyWith(color: colors.mutedForeground),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AiTransformWorkbenchCard extends StatefulWidget {
+  const _AiTransformWorkbenchCard({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_AiTransformWorkbenchCard> createState() =>
+      _AiTransformWorkbenchCardState();
+}
+
+class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
+  static const _styles = [
+    ('natural', '自然'),
+    ('formal', '正式'),
+    ('concise', '简洁'),
+    ('casual', '口语'),
+  ];
+  static const _languages = [
+    ('en', '英语 EN'),
+    ('zh', '中文'),
+    ('ja', '日语'),
+    ('ko', '韩语'),
+    ('fr', '法语'),
+    ('de', '德语'),
+    ('es', '西班牙语'),
+    ('ru', '俄语'),
+  ];
+
+  final TextEditingController _inputController = TextEditingController();
+  final FocusNode _inputFocus = FocusNode();
+  bool _translate = false;
+  bool _liveMode = false;
+  String _style = 'natural';
+  String _targetLang = 'en';
+  bool _loading = false;
+  String? _output;
+  String? _error;
+  AiSubscriptionEntryReason? _subscriptionReason;
+  bool _copied = false;
+  Timer? _liveDebounce;
+  Timer? _copiedTimer;
+  int _requestId = 0;
+  int _lastHandledNonce = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncLaunchRequest);
+    _syncLaunchRequest();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AiTransformWorkbenchCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncLaunchRequest);
+      widget.controller.addListener(_syncLaunchRequest);
+    }
+    _syncLaunchRequest();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncLaunchRequest);
+    _liveDebounce?.cancel();
+    _copiedTimer?.cancel();
+    _inputController.dispose();
+    _inputFocus.dispose();
+    super.dispose();
+  }
+
+  void _syncLaunchRequest() {
+    final req = widget.controller.aiWorkbenchRequest;
+    if (req == null || req.nonce == _lastHandledNonce) return;
+    _lastHandledNonce = req.nonce;
+    if (!mounted) return;
+    setState(() {
+      _translate = req.translate;
+      _liveMode = req.live;
+      _error = null;
+      _subscriptionReason = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _inputFocus.requestFocus();
+    });
+    if (_inputController.text.trim().isNotEmpty) {
+      unawaited(_runTransform());
+    }
+  }
+
+  void _onInputChanged(String value) {
+    _liveDebounce?.cancel();
+    if (!_liveMode) return;
+    if (value.trim().isEmpty) {
+      setState(() {
+        _loading = false;
+        _output = null;
+        _error = null;
+        _subscriptionReason = null;
+      });
+      return;
+    }
+    _liveDebounce = Timer(const Duration(milliseconds: 750), () {
+      if (mounted && _liveMode) unawaited(_runTransform());
+    });
+  }
+
+  Future<void> _runTransform() async {
+    _liveDebounce?.cancel();
+    final text = _inputController.text.trim();
+    if (text.isEmpty) {
+      setState(() {
+        _output = null;
+        _error = '请输入需要处理的内容。';
+        _subscriptionReason = null;
+      });
+      return;
+    }
+    final reqId = ++_requestId;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _subscriptionReason = null;
+      _copied = false;
+    });
+    final outcome = await widget.controller.runAiTransform(
+      text: text,
+      translate: _translate,
+      style: _style,
+      targetLang: _targetLang,
+    );
+    if (!mounted || reqId != _requestId) return;
+    setState(() {
+      _loading = false;
+      if (outcome.result != null) {
+        _output = !_translate && outcome.result == text
+            ? null
+            : outcome.result;
+        _error = !_translate && outcome.result == text
+            ? '当前表达已很通顺，无需修改。'
+            : null;
+        _subscriptionReason = null;
+      } else {
+        _output = null;
+        _error = outcome.error ?? 'AI 服务暂时不可用，请重试。';
+        _subscriptionReason = outcome.subscriptionReason;
+      }
+    });
+  }
+
+  Future<void> _copyResult() async {
+    final text = _output;
+    if (text == null || text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final colors = context.theme.colors;
+    final typography = context.theme.typography.body;
+    final isMacOs = c.info.platform == BridgePlatform.macOs;
+    final signedIn = c.accountUser != null;
+
+    Widget chip(String label, {required bool selected, required VoidCallback onTap}) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: selected ? colors.primary : colors.secondary,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              label,
+              style: typography.xs.copyWith(
+                color: selected ? colors.primaryForeground : colors.foreground,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return DecoratedBox(
+      key: const ValueKey('ai-transform-workbench'),
+      decoration: BoxDecoration(
+        color: colors.card,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: EdgeInsets.all(c.isMobile ? 14 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 10,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  'AI 润色与翻译工作台',
+                  style: typography.sm.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    chip(
+                      '润色',
+                      selected: !_translate,
+                      onTap: () {
+                        setState(() => _translate = false);
+                        if (_inputController.text.trim().isNotEmpty) {
+                          unawaited(_runTransform());
+                        }
+                      },
+                    ),
+                    chip(
+                      '翻译',
+                      selected: _translate,
+                      onTap: () {
+                        setState(() => _translate = true);
+                        if (_inputController.text.trim().isNotEmpty) {
+                          unawaited(_runTransform());
+                        }
+                      },
+                    ),
+                    chip(
+                      _translate ? '边输边译' : '边输边润色',
+                      selected: _liveMode,
+                      onTap: () {
+                        final next = !_liveMode;
+                        setState(() => _liveMode = next);
+                        if (next && _inputController.text.trim().isNotEmpty) {
+                          unawaited(_runTransform());
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: _translate
+                  ? _languages
+                        .map(
+                          (item) => chip(
+                            item.$2,
+                            selected: _targetLang == item.$1,
+                            onTap: () {
+                              setState(() => _targetLang = item.$1);
+                              if (_inputController.text.trim().isNotEmpty) {
+                                unawaited(_runTransform());
+                              }
+                            },
+                          ),
+                        )
+                        .toList()
+                  : _styles
+                        .map(
+                          (item) => chip(
+                            item.$2,
+                            selected: _style == item.$1,
+                            onTap: () {
+                              setState(() => _style = item.$1);
+                              if (_inputController.text.trim().isNotEmpty) {
+                                unawaited(_runTransform());
+                              }
+                            },
+                          ),
+                        )
+                        .toList(),
+            ),
+            FTextField.multiline(
+              control: FTextFieldControl.managed(
+                controller: _inputController,
+                onChange: (value) => _onInputChanged(value.text),
+              ),
+              focusNode: _inputFocus,
+              minLines: 2,
+              maxLines: 4,
+              enabled: signedIn,
+              hint: !signedIn
+                  ? '请先登录 KeyTao 账号以使用 AI 润色、翻译、边输边译与边输边润色'
+                  : _liveMode
+                  ? (_translate
+                        ? '输入内容后停顿片刻，将自动实时译为目标语言…'
+                        : '输入内容后停顿片刻，将自动按所选风格实时润色…')
+                  : (_translate ? '输入要翻译的文字…' : '输入要润色的文字…'),
+            ),
+            if (_loading || _output != null || _error != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: colors.secondary.withValues(alpha: 0.6),
+                  border: Border.all(color: colors.border),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: _loading
+                    ? Row(
+                        spacing: 8,
+                        children: [
+                          const SizedBox.square(
+                            dimension: 14,
+                            child: FCircularProgress(),
+                          ),
+                          Text(
+                            _translate ? '正在生成译文…' : '正在生成润色建议…',
+                            style: typography.xs.copyWith(
+                              color: colors.mutedForeground,
+                            ),
+                          ),
+                        ],
+                      )
+                    : _output != null
+                    ? Text(
+                        _output!,
+                        style: typography.sm.copyWith(
+                          color: colors.foreground,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      )
+                    : Text(
+                        _error ?? '',
+                        style: typography.xs.copyWith(
+                          color: colors.mutedForeground,
+                        ),
+                      ),
+              ),
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  isMacOs
+                      ? 'macOS 也可在任意输入框按 ⌃⌥T 边译 / ⌃⌥P 边润，按 Ctrl+回车 直接替换。'
+                      : c.isMobile
+                      ? '移动端也可在系统键盘工具栏点击 AI，直接开启边输边译或边输边润色。'
+                      : '桌面端可随时右键状态栏输入法图标，快速打开 AI 润色与翻译、边输边译或边输边润色。',
+                  style: typography.xs.copyWith(color: colors.mutedForeground),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 8,
+                  children: [
+                    if (_subscriptionReason != null)
+                      ActionButton(
+                        '升级额度',
+                        primary: true,
+                        compact: true,
+                        onPress: () => showAiSubscriptionDialog(
+                          context,
+                          c,
+                          reason: _subscriptionReason!,
+                        ),
+                      ),
+                    if (_output != null)
+                      ActionButton(
+                        _copied ? '已复制' : '复制结果',
+                        compact: true,
+                        onPress: _copyResult,
+                      ),
+                    ActionButton(
+                      _translate ? '立即翻译' : '立即润色',
+                      primary: true,
+                      compact: true,
+                      onPress: signedIn && !_loading ? _runTransform : null,
+                    ),
+                  ],
+                ),
+              ],
             ),
           ],
         ),
