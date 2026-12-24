@@ -19,7 +19,9 @@ pub(super) fn ai_sparkle_phase() -> f32 {
 }
 
 pub(super) fn ai_accent_color(theme: &ResolvedImeTheme) -> RgbaColor {
-    let pick = if theme.candidate.selected_border_color.alpha >= 120 {
+    let pick = if let Some(accent) = theme.ui.accent_color.filter(|c| c.alpha >= 120) {
+        accent
+    } else if theme.candidate.selected_border_color.alpha >= 120 {
         theme.candidate.selected_border_color
     } else if theme.candidate.selected_label_color.alpha >= 120 {
         theme.candidate.selected_label_color

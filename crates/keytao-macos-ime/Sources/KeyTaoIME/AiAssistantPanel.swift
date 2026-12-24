@@ -86,13 +86,18 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     private let backdrop = PanelBackdrop()
     private let root = NSView()
     private let body = NSView()
+    private let titleField = NSTextField(labelWithString: "AI 润色与翻译")
     private let source = NSTextView()
     private let preview = NSTextView()
+    private var sourceCardView: NSScrollView?
+    private var resultCardView: NSScrollView?
+    private var currentTheme: ImeTheme = .default
     private let mode = NSSegmentedControl(labels: ["润色", "翻译"], trackingMode: .selectOne, target: nil, action: nil)
     private let style = NSSegmentedControl(labels: ["自然", "正式", "精简", "友好"], trackingMode: .selectOne, target: nil, action: nil)
     private let language = NSPopUpButton()
     private let detected = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
+    private lazy var closeButton = button("关闭", #selector(dismiss))
     private lazy var liveModeButton = button("边输边润色", #selector(switchToLive))
     private lazy var runButton = button("润色", #selector(run))
     private lazy var replaceButton = button("替换原文 ⌃↩", #selector(replace))
@@ -153,16 +158,16 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         detected.font = .systemFont(ofSize: 11)
         detected.textColor = .secondaryLabelColor
 
-        let close = button("关闭", #selector(dismiss))
-        close.setAccessibilityLabel("关闭 AI 助手")
-        let title = NSTextField(labelWithString: "AI 润色与翻译")
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
-        let header = row([title, NSView(), liveModeButton, close])
+        closeButton.setAccessibilityLabel("关闭 AI 助手")
+        titleField.font = .systemFont(ofSize: 15, weight: .semibold)
+        let header = row([titleField, NSView(), liveModeButton, closeButton])
         let options = row([style, language, detected, NSView(), spinner])
         let actions = row([runButton, subscriptionButton, NSView(), copyButton, insertButton, replaceButton])
         subscriptionButton.isHidden = true
         let sourceCard = textCard(source, height: 70)
         let resultCard = textCard(preview, height: 88)
+        sourceCardView = sourceCard
+        resultCardView = resultCard
         let stack = NSStackView(views: [header, mode, sourceCard, options, resultCard, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -176,7 +181,85 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         ] + [header, sourceCard, options, resultCard, actions].map {
             $0.widthAnchor.constraint(equalTo: stack.widthAnchor)
         })
-        replaceButton.bezelColor = .controlAccentColor
+        applyTheme(.default)
+    }
+
+    private func resolvedAccentColor(_ theme: ImeTheme) -> NSColor {
+        if let accent = theme.ui.accentColor, accent.alpha >= 120 { return accent.nsColor }
+        if theme.candidate.selectedBorderColor.alpha >= 120 { return theme.candidate.selectedBorderColor.nsColor }
+        if theme.candidate.selectedLabelColor.alpha >= 120 { return theme.candidate.selectedLabelColor.nsColor }
+        if theme.candidate.selectedBackground.alpha >= 120 { return theme.candidate.selectedBackground.nsColor }
+        return theme.candidate.foreground.nsColor
+    }
+
+    private func resolvedCardSurface(_ theme: ImeTheme) -> NSColor {
+        if theme.candidate.background.alpha >= 24 { return theme.candidate.background.nsColor }
+        if theme.candidate.hoverBackground.alpha >= 24 {
+            return theme.candidate.hoverBackground.nsColor.withAlphaComponent(0.75)
+        }
+        return theme.candidate.foreground.nsColor.withAlphaComponent(
+            theme.ui.effectiveColorScheme == .dark ? 0.08 : 0.05
+        )
+    }
+
+    private func applyTheme(_ theme: ImeTheme) {
+        currentTheme = theme
+        let radius = max(12, theme.panel.cornerRadius)
+        appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
+        root.layer?.cornerRadius = radius
+        root.layer?.borderColor = theme.panel.borderColor.alpha > 0 ? theme.panel.borderColor.cgColor : nil
+        root.layer?.borderWidth = theme.panel.borderColor.alpha > 0 ? max(0.5, theme.panel.borderWidth) : 0
+        backdrop.apply(
+            theme.panel.backgroundImage,
+            fill: theme.panel.background,
+            material: theme.panel.material,
+            radius: radius,
+            scheme: theme.ui.effectiveColorScheme,
+            showsGlassRim: true
+        )
+
+        let fg = theme.candidate.foreground.nsColor
+        let muted = theme.candidate.commentColor.alpha > 0
+            ? theme.candidate.commentColor.nsColor
+            : fg.withAlphaComponent(0.65)
+        let accent = resolvedAccentColor(theme)
+        let selectedBg = theme.candidate.selectedBackground.alpha > 0
+            ? theme.candidate.selectedBackground.nsColor
+            : accent
+        let cardSurface = resolvedCardSurface(theme)
+        let cardBorder = theme.panel.borderColor.alpha > 0
+            ? theme.panel.borderColor.cgColor
+            : fg.withAlphaComponent(0.16).cgColor
+        let cardRadius = max(6, theme.candidate.cornerRadius)
+
+        titleField.textColor = fg
+        detected.textColor = muted
+        source.drawsBackground = false
+        source.textColor = fg
+        source.insertionPointColor = theme.candidate.preeditCaretColor.alpha > 0
+            ? theme.candidate.preeditCaretColor.nsColor
+            : accent
+        preview.drawsBackground = false
+        preview.textColor = result != nil ? fg : muted
+
+        for card in [sourceCardView, resultCardView].compactMap({ $0 }) {
+            card.drawsBackground = true
+            card.backgroundColor = cardSurface
+            card.wantsLayer = true
+            card.layer?.cornerRadius = cardRadius
+            card.layer?.borderColor = cardBorder
+            card.layer?.borderWidth = max(0.5, theme.panel.borderWidth)
+            card.layer?.masksToBounds = true
+        }
+
+        mode.selectedSegmentBezelColor = selectedBg
+        style.selectedSegmentBezelColor = selectedBg
+        replaceButton.bezelColor = accent
+        subscriptionButton.bezelColor = accent
+        liveModeButton.contentTintColor = accent
+        closeButton.contentTintColor = theme.navigation.foreground.alpha > 0
+            ? theme.navigation.foreground.nsColor
+            : muted
     }
 
     private func row(_ views: [NSView]) -> NSStackView {
@@ -195,9 +278,10 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
         text.font = .systemFont(ofSize: 13)
         text.isRichText = false
+        text.drawsBackground = false
         text.textContainerInset = NSSize(width: 7, height: 6)
         text.isVerticallyResizable = true
         text.autoresizingMask = [.width]
@@ -213,9 +297,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         self.canReplace = canReplace
         self.canInsert = canInsert
         applyToHost = apply
-        appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
-        backdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background, material: theme.panel.material,
-                       radius: 16, scheme: theme.ui.effectiveColorScheme, showsGlassRim: true)
+        applyTheme(theme)
         let usableAnchor = anchor.isUsableTextInputRect ? anchor : NSRect(origin: NSEvent.mouseLocation, size: .zero)
         if let screen = NSScreen.screen(containing: usableAnchor) ?? NSScreen.main {
             let area = screen.visibleFrame.insetBy(dx: 8, dy: 8)
@@ -353,7 +435,9 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
         detected.stringValue = ""
         spinner.stopAnimation(nil)
         preview.string = prompt
-        preview.textColor = .secondaryLabelColor
+        preview.textColor = currentTheme.candidate.commentColor.alpha > 0
+            ? currentTheme.candidate.commentColor.nsColor
+            : currentTheme.candidate.foreground.nsColor.withAlphaComponent(0.65)
         runButton.title = actionTitle
         updateActions()
     }
@@ -388,7 +472,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
                 if let reply, reply.ok, let data = reply.data, !data.result.isEmpty {
                     self.result = data.result
                     self.preview.string = data.result
-                    self.preview.textColor = .labelColor
+                    self.preview.textColor = self.currentTheme.candidate.foreground.nsColor
                     if self.translating, let code = data.detectedLang, !code.isEmpty {
                         let name = Self.languages.firstIndex(of: code).map { Self.languageNames[$0] } ?? code
                         self.detected.stringValue = "自动检测：\(name)"
@@ -497,6 +581,7 @@ final class AiLiveBarPanel: NSPanel {
     private var lastAppliedResult: String?
     private var subscriptionReason: String?
     private var isApplying = false
+    private var currentTheme: ImeTheme = .default
     private var lastAnchor: NSRect = .zero
     private var preferAbove = false
 
@@ -551,7 +636,6 @@ final class AiLiveBarPanel: NSPanel {
         actionButton.bezelStyle = .rounded
         actionButton.controlSize = .small
         actionButton.font = .systemFont(ofSize: 12, weight: .medium)
-        actionButton.bezelColor = .controlAccentColor
         actionButton.target = self
         actionButton.action = #selector(primaryAction)
         actionButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -560,7 +644,6 @@ final class AiLiveBarPanel: NSPanel {
         closeButton.bezelStyle = .inline
         closeButton.isBordered = false
         closeButton.font = .systemFont(ofSize: 14, weight: .medium)
-        closeButton.contentTintColor = .secondaryLabelColor
         closeButton.target = self
         closeButton.action = #selector(dismiss)
         closeButton.setAccessibilityLabel("关闭实时 AI 条")
@@ -629,16 +712,48 @@ final class AiLiveBarPanel: NSPanel {
         triggerRefresh(force: true)
     }
 
+    private var livePrimaryTextColor: NSColor {
+        currentTheme.candidate.foreground.nsColor
+    }
+
+    private var liveMutedTextColor: NSColor {
+        currentTheme.candidate.commentColor.alpha > 0
+            ? currentTheme.candidate.commentColor.nsColor
+            : currentTheme.candidate.foreground.nsColor.withAlphaComponent(0.65)
+    }
+
+    private func liveAccentColor(_ theme: ImeTheme) -> NSColor {
+        if let accent = theme.ui.accentColor, accent.alpha >= 120 { return accent.nsColor }
+        if theme.candidate.selectedBorderColor.alpha >= 120 { return theme.candidate.selectedBorderColor.nsColor }
+        if theme.candidate.selectedLabelColor.alpha >= 120 { return theme.candidate.selectedLabelColor.nsColor }
+        if theme.candidate.selectedBackground.alpha >= 120 { return theme.candidate.selectedBackground.nsColor }
+        return theme.candidate.foreground.nsColor
+    }
+
     func applyTheme(_ theme: ImeTheme) {
+        currentTheme = theme
+        let radius = max(10, theme.panel.cornerRadius)
         appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
+        root.layer?.cornerRadius = radius
+        root.layer?.borderColor = theme.panel.borderColor.alpha > 0 ? theme.panel.borderColor.cgColor : nil
+        root.layer?.borderWidth = theme.panel.borderColor.alpha > 0 ? max(0.5, theme.panel.borderWidth) : 0
         backdrop.apply(
             theme.panel.backgroundImage,
             fill: theme.panel.background,
             material: theme.panel.material,
-            radius: 13,
+            radius: radius,
             scheme: theme.ui.effectiveColorScheme,
             showsGlassRim: true
         )
+        let accent = liveAccentColor(theme)
+        actionButton.bezelColor = accent
+        modeButton.contentTintColor = theme.candidate.selectedLabelColor.alpha >= 120
+            ? theme.candidate.selectedLabelColor.nsColor
+            : accent
+        closeButton.contentTintColor = theme.navigation.foreground.alpha > 0
+            ? theme.navigation.foreground.nsColor
+            : liveMutedTextColor
+        previewLabel.textColor = currentResult != nil ? livePrimaryTextColor : liveMutedTextColor
     }
 
     func reposition(near anchor: NSRect, preferAbove: Bool) {
@@ -713,7 +828,7 @@ final class AiLiveBarPanel: NSPanel {
             self.isApplying = false
             if let error {
                 self.previewLabel.stringValue = error
-                self.previewLabel.textColor = .secondaryLabelColor
+                self.previewLabel.textColor = self.liveMutedTextColor
                 self.currentResult = nil
                 self.updateActionButton()
                 self.updateFrame()
@@ -724,7 +839,7 @@ final class AiLiveBarPanel: NSPanel {
                 self.currentResult = nil
                 self.subscriptionReason = nil
                 self.previewLabel.stringValue = "已替换 · 继续输入下一句将自动\(self.liveMode == .translate ? "翻译" : "建议润色")"
-                self.previewLabel.textColor = .secondaryLabelColor
+                self.previewLabel.textColor = self.liveMutedTextColor
                 self.updateActionButton()
                 self.updateFrame()
             }
@@ -742,7 +857,7 @@ final class AiLiveBarPanel: NSPanel {
 
     private func setIdlePrompt() {
         spinner.stopAnimation(nil)
-        previewLabel.textColor = .secondaryLabelColor
+        previewLabel.textColor = liveMutedTextColor
         switch liveMode {
         case .translate:
             previewLabel.stringValue = "边输边译已开启 · 停顿后自动译为\(AiTransformShared.languageName(for: targetLanguage))"
@@ -808,7 +923,7 @@ final class AiLiveBarPanel: NSPanel {
         }
         if trimmed.unicodeScalars.count > 500 {
             previewLabel.stringValue = "当前句超过 500 字符，暂不自动处理"
-            previewLabel.textColor = .secondaryLabelColor
+            previewLabel.textColor = liveMutedTextColor
             currentResult = nil
             updateActionButton()
             updateFrame()
@@ -828,7 +943,7 @@ final class AiLiveBarPanel: NSPanel {
             : ["mode": "polish", "text": trimmed, "style": polishStyle]
 
         spinner.startAnimation(nil)
-        previewLabel.textColor = .secondaryLabelColor
+        previewLabel.textColor = liveMutedTextColor
         previewLabel.stringValue = mode == .translate
             ? "正在译为\(AiTransformShared.languageName(for: targetLanguage))…"
             : "正在生成\(AiTransformShared.styleName(for: polishStyle))润色建议…"
@@ -845,18 +960,18 @@ final class AiLiveBarPanel: NSPanel {
                     if mode == .polish && output == trimmed {
                         self.currentResult = nil
                         self.previewLabel.stringValue = "当前表达已经很通顺，无需修改"
-                        self.previewLabel.textColor = .secondaryLabelColor
+                        self.previewLabel.textColor = self.liveMutedTextColor
                     } else {
                         self.currentResult = output
                         self.previewLabel.stringValue = output
-                        self.previewLabel.textColor = .labelColor
+                        self.previewLabel.textColor = self.livePrimaryTextColor
                     }
                 } else {
                     let guidance = AiTransformShared.guidance(for: reply)
                     self.currentResult = nil
                     self.subscriptionReason = guidance == nil ? nil : reply?.code
                     self.previewLabel.stringValue = guidance?.0 ?? reply?.error ?? "暂时无法生成建议，请稍后重试"
-                    self.previewLabel.textColor = .secondaryLabelColor
+                    self.previewLabel.textColor = self.liveMutedTextColor
                 }
                 self.updateActionButton()
                 self.updateFrame()

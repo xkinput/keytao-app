@@ -74,34 +74,128 @@ final class KeyTaoIOSCloudBar: UIView {
 
     func update(candidates: [KeyTaoCandidate], postCommit: Bool, theme: KeyTaoImeTheme) {
         dismiss.isHidden = !postCommit
+        let keyboard = theme.mobile.keyboard
+        let toolbar = keyboard.toolbar
         let style = theme.mobile.candidateBar
-        backgroundColor = KeyTaoColorMath.compositeOver(
-            style.background.rgba, background: theme.mobile.keyboard.background.rgba
-        ).uiColor
-        let fg = style.foreground.uiColor
-        let accentPick = theme.ui.accentColor
-            ?? (style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor : nil)
-            ?? (style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor : nil)
-            ?? style.foreground
-        let accent = UIColor(
-            red: CGFloat(accentPick.red) / 255,
-            green: CGFloat(accentPick.green) / 255,
-            blue: CGFloat(accentPick.blue) / 255,
-            alpha: 1
+        let pixel = 1.0 / UIScreen.main.scale
+        let fallbackBase = theme.mobile.isDark
+            ? KeyTaoRgba(red: 28, green: 30, blue: 38, alpha: 255)
+            : KeyTaoRgba(red: 236, green: 239, blue: 244, alpha: 255)
+        let keyboardBase = KeyTaoColorMath.compositeOver(keyboard.background.rgba, background: fallbackBase)
+        let rawBarBg = postCommit && toolbar.background.alpha > 0 ? toolbar.background.rgba : style.background.rgba
+        let barBase = KeyTaoColorMath.compositeOver(rawBarBg, background: keyboardBase)
+        backgroundColor = barBase.uiColor
+
+        let fgRgba = KeyTaoColorMath.readableForeground(
+            preferred: (postCommit && toolbar.foreground.alpha > 0 ? toolbar.foreground : style.foreground).rgba,
+            over: barBase,
+            fallbacks: [style.foreground.rgba, toolbar.foreground.rgba, keyboard.key.foreground.rgba],
+            minRatio: 4.5
         )
-        sparkle.tintColor = accent
-        divider.backgroundColor = fg.withAlphaComponent(0.24)
-        dismiss.tintColor = fg
+        let accentCandidates = [
+            theme.ui.accentColor?.rgba,
+            style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor.rgba : nil,
+            toolbar.activeBorderColor.alpha >= 120 ? toolbar.activeBorderColor.rgba : nil,
+            style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor.rgba : nil,
+            fgRgba,
+        ].compactMap { $0 }
+        let accentRgba = KeyTaoColorMath.readableAccent(
+            candidates: accentCandidates,
+            over: barBase,
+            fallbackForeground: fgRgba,
+            minRatio: 3.0
+        )
+        sparkle.tintColor = accentRgba.uiColor
+        let dividerColor: UIColor = if style.borderColor.alpha >= 30 {
+            style.borderColor.uiColor
+        } else if toolbar.buttonBorderColor.alpha >= 30 {
+            toolbar.buttonBorderColor.uiColor
+        } else {
+            fgRgba.uiColor.withAlphaComponent(0.24)
+        }
+        divider.backgroundColor = dividerColor
+        dismiss.tintColor = fgRgba.uiColor
+
+        let chipHeight = Self.height - 6
+        let cornerRadius = min(max(6, style.cornerRadius), chipHeight / 2)
+        let fontSize = 14.5 * max(0.85, min(1.2, style.fontScale))
+        let chipFont: UIFont = {
+            let weight: UIFont.Weight = switch theme.font.weight {
+            case .ultraLight: .ultraLight
+            case .thin: .thin
+            case .light: .light
+            case .regular: .regular
+            case .medium: .medium
+            case .semiBold: .semibold
+            case .bold: .bold
+            case .heavy: .heavy
+            case .black: .black
+            }
+            if let family = theme.font.effectiveFamily, !family.isEmpty,
+               let custom = UIFont(name: family, size: fontSize) {
+                return custom
+            }
+            return .systemFont(ofSize: fontSize, weight: weight)
+        }()
+
+        let rawSelectedBg = style.selectedBackground.alpha > 0
+            ? style.selectedBackground.rgba
+            : (toolbar.selectedBackground.alpha > 0 ? toolbar.selectedBackground.rgba : toolbar.activeBackground.rgba)
+        let selectedBg = KeyTaoColorMath.compositeOver(rawSelectedBg, background: barBase)
+        let selectedFg = KeyTaoColorMath.readableForeground(
+            preferred: (style.selectedForeground.alpha > 0 ? style.selectedForeground : toolbar.selectedForeground).rgba,
+            over: selectedBg,
+            fallbacks: [toolbar.selectedForeground.rgba, fgRgba],
+            minRatio: 4.5
+        )
+        let selectedBorder: UIColor = if style.selectedBorderColor.alpha > 0 {
+            style.selectedBorderColor.uiColor
+        } else if toolbar.activeBorderColor.alpha > 0 {
+            toolbar.activeBorderColor.uiColor
+        } else {
+            .clear
+        }
+        let selectedBorderWidth: CGFloat = selectedBorder == .clear
+            ? 0
+            : max(pixel, style.selectedBorderWidth > 0 ? style.selectedBorderWidth : toolbar.buttonBorderWidth)
+
+        let rawItemBg: KeyTaoRgba = if style.itemBackground.alpha >= 20 {
+            style.itemBackground.rgba
+        } else if toolbar.buttonBackground.alpha >= 20 {
+            toolbar.buttonBackground.rgba
+        } else {
+            keyboard.key.background.rgba
+        }
+        let itemBg = KeyTaoColorMath.compositeOver(rawItemBg, background: barBase)
+        let itemFg = KeyTaoColorMath.readableForeground(
+            preferred: style.foreground.rgba,
+            over: itemBg,
+            fallbacks: [toolbar.foreground.rgba, keyboard.key.foreground.rgba, fgRgba],
+            minRatio: 4.5
+        )
+        let itemBorder: UIColor = if style.borderColor.alpha >= 16 {
+            style.borderColor.uiColor
+        } else if toolbar.buttonBorderColor.alpha >= 16 {
+            toolbar.buttonBorderColor.uiColor
+        } else {
+            .clear
+        }
+        let itemBorderWidth: CGFloat = itemBorder == .clear
+            ? 0
+            : max(pixel, style.borderWidth > 0 ? style.borderWidth : toolbar.buttonBorderWidth)
+
         if candidates != self.candidates {
             self.candidates = candidates
             for chip in chips.arrangedSubviews { chip.removeFromSuperview() }
-            for candidate in candidates {
+            for (position, candidate) in candidates.enumerated() {
+                let highlighted = position == 0 && (postCommit || candidate.replace != nil)
                 let chip = UIButton(type: .system)
-                var config = UIButton.Configuration.plain()
+                var config = UIButton.Configuration.filled()
                 if let wrong = candidate.replace {
+                    let strikeColor = (highlighted ? selectedFg : itemFg).uiColor.withAlphaComponent(0.58)
                     let diff = NSMutableAttributedString(string: wrong, attributes: [
                         .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                        .foregroundColor: UIColor.systemRed.withAlphaComponent(0.75),
+                        .foregroundColor: strikeColor,
                     ])
                     diff.append(NSAttributedString(string: " " + candidate.text))
                     config.attributedTitle = AttributedString(diff)
@@ -110,23 +204,37 @@ final class KeyTaoIOSCloudBar: UIView {
                 }
                 config.titleLineBreakMode = .byClipping
                 config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 11, bottom: 0, trailing: 11)
-                config.cornerStyle = .capsule
+                config.background.cornerRadius = cornerRadius
                 config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
                     var attributes = attributes
-                    attributes.font = .systemFont(ofSize: 15, weight: .medium)
+                    attributes.font = chipFont
                     return attributes
                 }
                 chip.configuration = config
-                chip.heightAnchor.constraint(equalToConstant: Self.height - 6).isActive = true
+                chip.heightAnchor.constraint(equalToConstant: chipHeight).isActive = true
                 chip.setContentCompressionResistancePriority(.required, for: .horizontal)
                 chip.addAction(UIAction { [weak self] _ in self?.onSelect?(candidate) }, for: .touchUpInside)
                 chips.addArrangedSubview(chip)
             }
             scroll.setContentOffset(.zero, animated: false)
         }
-        for case let chip as UIButton in chips.arrangedSubviews {
-            chip.configuration?.baseForegroundColor = style.selectedForeground.uiColor
-            chip.configuration?.background.backgroundColor = style.selectedBackground.uiColor
+        for (position, view) in chips.arrangedSubviews.enumerated() {
+            guard let chip = view as? UIButton, position < candidates.count else { continue }
+            let highlighted = position == 0 && (postCommit || candidates[position].replace != nil)
+            chip.configuration?.baseForegroundColor = (highlighted ? selectedFg : itemFg).uiColor
+            chip.configuration?.baseBackgroundColor = (highlighted ? selectedBg : itemBg).uiColor
+            chip.configuration?.background.cornerRadius = cornerRadius
+            chip.configuration?.background.strokeColor = highlighted ? selectedBorder : itemBorder
+            chip.configuration?.background.strokeWidth = highlighted ? selectedBorderWidth : itemBorderWidth
+            if let wrong = candidates[position].replace {
+                let strikeColor = (highlighted ? selectedFg : itemFg).uiColor.withAlphaComponent(0.58)
+                let diff = NSMutableAttributedString(string: wrong, attributes: [
+                    .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                    .foregroundColor: strikeColor,
+                ])
+                diff.append(NSAttributedString(string: " " + candidates[position].text))
+                chip.configuration?.attributedTitle = AttributedString(diff)
+            }
         }
     }
 
