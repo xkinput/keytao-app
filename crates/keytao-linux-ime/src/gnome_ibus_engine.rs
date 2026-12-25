@@ -21,14 +21,14 @@ use crate::{
     ibus_shared::{
         self, ibus_engine_desc, ibus_lookup_table_value, ibus_preedit_text_variant,
         ibus_text_as_variant, ibus_text_variant, state_to_panel_model, ContentTypeState,
-        KeyOutcome, ModeIndicator,
+        CursorLocation, KeyOutcome, ModeIndicator,
     },
     panel::{spawn_x11_overlay_panel, OverlayPanelMessage},
 };
 use keytao_core::{runtime_log, ImeState};
 use keytao_theme::ThemeResolver;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -206,16 +206,14 @@ impl IBusFactory {
         let session = crate::engine::create_session(&self.engine)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         let signal_ctxt = SignalContext::new(connection, path.clone()).ok();
-        let cursor_x = Arc::new(AtomicI32::new(0));
-        let cursor_y = Arc::new(AtomicI32::new(0));
+        let cursor = Arc::new(CursorLocation::default());
         let deployment = ibus_shared::IbusDeploymentHint::new(
             session.clone(),
             signal_ctxt.clone(),
             None,
             "org.freedesktop.IBus.Engine",
             self.x11_panel_tx.clone(),
-            cursor_x.clone(),
-            cursor_y.clone(),
+            cursor.clone(),
         );
         server
             .at(
@@ -224,8 +222,7 @@ impl IBusFactory {
                     session: session.clone(),
                     control_alt_tap: ControlAltTap::default(),
                     theme_resolver: self.theme_resolver.clone(),
-                    cursor_x,
-                    cursor_y,
+                    cursor,
                     deployment: deployment.clone(),
                     mode: ModeIndicator::new(),
                     x11_panel_tx: self.x11_panel_tx.clone(),
@@ -294,8 +291,7 @@ pub struct IBusEngine {
     control_alt_tap: ControlAltTap,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     theme_resolver: Arc<ThemeResolver>,
-    cursor_x: Arc<AtomicI32>,
-    cursor_y: Arc<AtomicI32>,
+    cursor: Arc<CursorLocation>,
     mode: ModeIndicator,
     /// `None` when the desktop already runs its own IBus panel at startup or no
     /// X11 display is available.
@@ -332,12 +328,9 @@ impl IBusEngine {
     }
 
     fn show_mode_hint(&self, ascii_mode: bool) {
-        let cx = self.cursor_x.load(Ordering::Relaxed);
-        let cy = self.cursor_y.load(Ordering::Relaxed);
         self.overlay(OverlayPanelMessage::ModeHint {
             ascii_mode,
-            x: cx,
-            y: cy + 24,
+            anchor: self.cursor.anchor(),
         });
     }
 
@@ -443,8 +436,7 @@ impl IBusEngine {
                     menu: self.deployment.word_menu.clone(),
                     session: self.session.clone(),
                     state: ime_state.clone(),
-                    x: self.cursor_x.load(Ordering::Relaxed),
-                    y: self.cursor_y.load(Ordering::Relaxed) + 24,
+                    anchor: self.cursor.anchor(),
                 }
             } else {
                 OverlayPanelMessage::Hide
@@ -652,9 +644,11 @@ impl IBusEngine {
         runtime_log::drain_key_stats();
     }
 
-    async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, _h: i32) {
-        self.cursor_x.store(x, Ordering::Relaxed);
-        self.cursor_y.store(y, Ordering::Relaxed);
+    async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
+        let anchor = self.cursor.set(x, y, h);
+        if self.draws_candidates() {
+            self.overlay(OverlayPanelMessage::Move { anchor });
+        }
     }
     async fn set_capabilities(&self, _caps: u32) {}
     async fn set_surrounding_text(&self, _text: zvariant::Value<'_>, _cursor: u32, _anchor: u32) {}

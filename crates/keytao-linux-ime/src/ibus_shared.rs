@@ -22,10 +22,43 @@ use keytao_theme::{
     CandidateOptionModel, CandidatePanelModel, PanelOrientation, ThemeResolver, UiCapabilities,
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use zbus::zvariant;
+
+/// Thread-safe snapshot of the active IBus cursor rectangle.
+#[derive(Default)]
+pub struct CursorLocation {
+    anchor: Mutex<crate::panel::CursorAnchor>,
+}
+
+impl CursorLocation {
+    pub fn set(&self, x: i32, y: i32, height: i32) -> crate::panel::CursorAnchor {
+        let anchor = crate::panel::CursorAnchor {
+            x,
+            y,
+            height: height.max(0),
+        };
+        *self
+            .anchor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = anchor;
+        anchor
+    }
+
+    pub fn anchor(&self) -> crate::panel::CursorAnchor {
+        *self
+            .anchor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn kimpanel_spot(&self) -> (i32, i32) {
+        let anchor = self.anchor();
+        (anchor.x, anchor.y + anchor.height)
+    }
+}
 
 pub struct IbusDeploymentHint {
     session: ImeSession,
@@ -36,8 +69,7 @@ pub struct IbusDeploymentHint {
     aux_context: Option<zbus::object_server::SignalContext<'static>>,
     interface: &'static str,
     overlay: Option<crate::panel::OverlaySender>,
-    cursor_x: Arc<AtomicI32>,
-    cursor_y: Arc<AtomicI32>,
+    cursor: Arc<CursorLocation>,
     normal_state: Mutex<Option<PanelComposition>>,
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
@@ -58,8 +90,7 @@ impl IbusDeploymentHint {
         aux_context: Option<zbus::object_server::SignalContext<'static>>,
         interface: &'static str,
         overlay: Option<crate::panel::OverlaySender>,
-        cursor_x: Arc<AtomicI32>,
-        cursor_y: Arc<AtomicI32>,
+        cursor: Arc<CursorLocation>,
     ) -> Arc<Self> {
         Arc::new(Self {
             session,
@@ -70,8 +101,7 @@ impl IbusDeploymentHint {
             aux_context,
             interface,
             overlay,
-            cursor_x,
-            cursor_y,
+            cursor,
             normal_state: Mutex::new(None),
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
@@ -203,8 +233,7 @@ impl IbusDeploymentHint {
             {
                 let _ = overlay.send(crate::panel::OverlayPanelMessage::SwitchHint {
                     text: text.clone(),
-                    x: self.cursor_x.load(Ordering::Relaxed),
-                    y: self.cursor_y.load(Ordering::Relaxed) + 24,
+                    anchor: self.cursor.anchor(),
                 });
             }
         }
@@ -292,16 +321,14 @@ impl IbusDeploymentHint {
             let _ = crate::kimpanel::Kimpanel::show_aux(context, visible).await;
         }
         if let Some(overlay) = &self.overlay {
-            let x = self.cursor_x.load(Ordering::Relaxed);
-            let y = self.cursor_y.load(Ordering::Relaxed) + 24;
+            let anchor = self.cursor.anchor();
             let message = match hint {
-                Some(text) => crate::panel::OverlayPanelMessage::DeploymentHint { text, x, y },
+                Some(text) => crate::panel::OverlayPanelMessage::DeploymentHint { text, anchor },
                 None if has_content => crate::panel::OverlayPanelMessage::Show {
                     menu: self.word_menu.clone(),
                     session: self.session.clone(),
                     state: state.unwrap().state,
-                    x,
-                    y,
+                    anchor,
                 },
                 None => crate::panel::OverlayPanelMessage::Hide,
             };
@@ -1029,5 +1056,27 @@ mod tests {
             ibus_text_variant("你").value_signature().as_str(),
             "(sa{sv}sv)"
         );
+    }
+
+    #[test]
+    fn cursor_location_clamps_negative_height_and_offsets_kimpanel_spot() {
+        let cursor = super::CursorLocation::default();
+        assert_eq!(cursor.anchor(), crate::panel::CursorAnchor::default());
+        assert_eq!(cursor.kimpanel_spot(), (0, 0));
+
+        let anchor = cursor.set(420, 300, 28);
+        assert_eq!(
+            anchor,
+            crate::panel::CursorAnchor {
+                x: 420,
+                y: 300,
+                height: 28,
+            }
+        );
+        assert_eq!(cursor.kimpanel_spot(), (420, 328));
+
+        let negative = cursor.set(100, 200, -10);
+        assert_eq!(negative.height, 0);
+        assert_eq!(cursor.kimpanel_spot(), (100, 200));
     }
 }

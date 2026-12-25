@@ -8,7 +8,7 @@ use crate::engine::{client_preedit, panel_has_composition, ControlAltTap, CoreEn
 use crate::ibus_shared::{
     self, candidate_display_text, ibus_engine_desc, ibus_lookup_table_value,
     ibus_preedit_text_variant, ibus_text_variant, state_to_panel_model, ContentTypeState,
-    KeyOutcome, ModeIndicator,
+    CursorLocation, KeyOutcome, ModeIndicator,
 };
 use crate::kimpanel::{mode_property as kimpanel_mode_property, Kimpanel};
 use crate::panel::{spawn_x11_overlay_panel, OverlayPanelMessage};
@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     sync::{
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -52,8 +52,7 @@ struct InputContext {
     control_alt_tap: ControlAltTap,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     kimpanel_ctxt: Option<SignalContext<'static>>,
-    cursor_x: Arc<AtomicI32>,
-    cursor_y: Arc<AtomicI32>,
+    cursor: Arc<CursorLocation>,
     mode: ModeIndicator,
     x11_panel_tx: crate::panel::OverlaySender,
     theme_resolver: Arc<ThemeResolver>,
@@ -125,12 +124,9 @@ impl InputContext {
     }
 
     fn show_mode_hint(&self, ascii_mode: bool) {
-        let cx = self.cursor_x.load(Ordering::Relaxed);
-        let cy = self.cursor_y.load(Ordering::Relaxed);
         let _ = self.x11_panel_tx.send(OverlayPanelMessage::ModeHint {
             ascii_mode,
-            x: cx,
-            y: cy + 24,
+            anchor: self.cursor.anchor(),
         });
     }
 
@@ -269,12 +265,8 @@ impl InputContext {
                 )
                 .await;
                 let _ = Kimpanel::show_lookup_table(kctxt, true).await;
-                let _ = Kimpanel::update_spot_location(
-                    kctxt,
-                    self.cursor_x.load(Ordering::Relaxed),
-                    self.cursor_y.load(Ordering::Relaxed),
-                )
-                .await;
+                let (spot_x, spot_y) = self.cursor.kimpanel_spot();
+                let _ = Kimpanel::update_spot_location(kctxt, spot_x, spot_y).await;
             }
         }
 
@@ -286,8 +278,7 @@ impl InputContext {
                 menu: self.deployment.word_menu.clone(),
                 session: self.session.clone(),
                 state: ime_state.clone(),
-                x: self.cursor_x.load(Ordering::Relaxed),
-                y: self.cursor_y.load(Ordering::Relaxed) + 24,
+                anchor: self.cursor.anchor(),
             }
         } else {
             OverlayPanelMessage::Hide
@@ -362,12 +353,19 @@ impl InputContext {
         self.reset_ui(Some(&ctxt), false).await;
     }
 
-    async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, _h: i32) {
-        self.cursor_x.store(x, Ordering::Relaxed);
-        self.cursor_y.store(y, Ordering::Relaxed);
-        if let Some(kctxt) = &self.kimpanel_ctxt {
-            let _ = Kimpanel::update_spot_location(kctxt, x, y).await;
+    async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
+        let anchor = self.cursor.set(x, y, h);
+        let active = self.active.lock().await;
+        if !self.is_active(&active) {
+            return;
         }
+        if let Some(kctxt) = &self.kimpanel_ctxt {
+            let (spot_x, spot_y) = self.cursor.kimpanel_spot();
+            let _ = Kimpanel::update_spot_location(kctxt, spot_x, spot_y).await;
+        }
+        let _ = self
+            .x11_panel_tx
+            .send(OverlayPanelMessage::Move { anchor });
     }
     async fn set_cursor_location_relative(&self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     async fn set_capabilities(&self, _caps: u32) {}
@@ -673,8 +671,7 @@ impl IBusBus {
 
         let session = crate::engine::create_session(&self.engine)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let cursor_x = Arc::new(AtomicI32::new(0));
-        let cursor_y = Arc::new(AtomicI32::new(0));
+        let cursor = Arc::new(CursorLocation::default());
         let signal_ctxt = SignalContext::new(connection, path_str.clone()).ok();
         let deployment = ibus_shared::IbusDeploymentHint::new(
             session.clone(),
@@ -682,8 +679,7 @@ impl IBusBus {
             self.kimpanel_ctxt.clone(),
             "org.freedesktop.IBus.InputContext",
             self.x11_panel_available.then(|| self.x11_panel_tx.clone()),
-            cursor_x.clone(),
-            cursor_y.clone(),
+            cursor.clone(),
         );
         let ctx = InputContext {
             id: n,
@@ -693,8 +689,7 @@ impl IBusBus {
             control_alt_tap: ControlAltTap::default(),
             deployment: deployment.clone(),
             kimpanel_ctxt: self.kimpanel_ctxt.clone(),
-            cursor_x,
-            cursor_y,
+            cursor,
             mode: ModeIndicator::new(),
             x11_panel_tx: self.x11_panel_tx.clone(),
             theme_resolver: self.theme_resolver.clone(),

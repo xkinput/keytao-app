@@ -28,7 +28,10 @@ use xim::{
 use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
-    panel::{load_font, x11_panel_position, x11_panel_visual, PanelRenderer},
+    panel::{
+        load_font, x11_monitor_rect_for_point, x11_panel_position_for_caret, x11_panel_visual,
+        PanelRenderer,
+    },
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
 };
@@ -399,11 +402,18 @@ impl KeyTaoHandler {
             .renderer
             .as_ref()
             .map_or(0, PanelRenderer::screen_margin);
-        let (x, y) = x11_panel_position(
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
             (x, y),
+            (self.screen_width, self.screen_height),
+        );
+        let (x, y) = x11_panel_position_for_caret(
+            (x, y),
+            0,
             (w, h),
             inset,
-            (self.screen_width, self.screen_height),
+            monitor,
             margin,
             PANEL_CARET_GAP,
         );
