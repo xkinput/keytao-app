@@ -162,7 +162,6 @@ struct App {
 
 impl App {
     fn new(session: ImeSession, kimpanel: Option<KimpanelHandle>) -> Self {
-        let renderer = load_font().and_then(PanelRenderer::new);
         Self {
             session,
             control_alt_tap: ControlAltTap::default(),
@@ -192,7 +191,7 @@ impl App {
             clear_kimpanel: true,
             globals_seen: Vec::new(),
 
-            renderer,
+            renderer: None,
             panel_scale: WaylandPanelScale::default(),
             compositor: None,
             shm: None,
@@ -1356,9 +1355,8 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
     let kimpanel_runtime =
         tokio::runtime::Runtime::new().map_err(|e| format!("Kimpanel runtime: {e}"))?;
-    let kimpanel = kimpanel_runtime.block_on(KimpanelHandle::new());
 
-    let mut app = App::new(session, kimpanel);
+    let mut app = App::new(session, None);
     app.panel_scale.bind_initial(&globals, &qh);
     app.compositor = Some(compositor);
     app.shm = Some(shm);
@@ -1373,7 +1371,19 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
     }
 
     tracing::info!("KDE Wayland IME running (input-method-v1)");
+    // Report readiness immediately after Wayland globals are bound so slow cold-boot
+    // fontconfig scans or early-login D-Bus delays cannot trip startup timeout and
+    // make KWin hit its 5-crash permanent shutdown limit.
     frontend.connected();
+
+    app.renderer = load_font().and_then(PanelRenderer::new);
+    app.kimpanel = kimpanel_runtime
+        .block_on(tokio::time::timeout(
+            Duration::from_secs(2),
+            KimpanelHandle::new(),
+        ))
+        .ok()
+        .flatten();
     run_event_loop(&conn, &mut queue, &mut app, &kimpanel_runtime)
 }
 

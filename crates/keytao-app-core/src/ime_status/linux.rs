@@ -107,6 +107,209 @@ fn is_kde_session() -> bool {
     desktop.split(':').any(|s| s == "kde")
 }
 
+fn is_wayland_session() -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|v| v.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+}
+
+pub fn is_kde_wayland_session() -> bool {
+    is_kde_session() && is_wayland_session()
+}
+
+const KDE_WAYLAND_LAUNCHER_DESKTOP: &str = "keytao-wayland-launcher.desktop";
+
+fn parse_kwin_input_method_value(content: &str) -> Option<String> {
+    let mut in_wayland_group = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_wayland_group = trimmed == "[Wayland]";
+            continue;
+        }
+        if !in_wayland_group {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key == "InputMethod" || (key.starts_with("InputMethod[") && key.ends_with(']')) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_keytao_kde_input_method(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == KDE_WAYLAND_LAUNCHER_DESKTOP
+        || trimmed.ends_with(&format!("/{KDE_WAYLAND_LAUNCHER_DESKTOP}"))
+}
+
+fn find_desktop_in_dirs(data_dirs: &[PathBuf]) -> Option<PathBuf> {
+    data_dirs
+        .iter()
+        .map(|dir| dir.join("applications").join(KDE_WAYLAND_LAUNCHER_DESKTOP))
+        .find(|candidate| candidate.is_file())
+}
+
+fn find_kde_wayland_launcher_desktop() -> Option<PathBuf> {
+    let mut dirs_to_search = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs_to_search.push(PathBuf::from(data_home));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs_to_search.push(PathBuf::from(home).join(".local").join("share"));
+    }
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        dirs_to_search.extend(std::env::split_paths(&data_dirs));
+    }
+    dirs_to_search.push(PathBuf::from("/usr/local/share"));
+    dirs_to_search.push(PathBuf::from("/usr/share"));
+    find_desktop_in_dirs(&dirs_to_search)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KdeVirtualKeyboardOutcome {
+    NotKdeWayland,
+    AlreadyRunning(u32),
+    OtherConfigured(String),
+    LauncherMissing,
+    Activated(u32),
+    ConfiguredPending(String),
+    ToolUnavailable,
+}
+
+impl KdeVirtualKeyboardOutcome {
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            Self::NotKdeWayland => None,
+            Self::AlreadyRunning(pid) => {
+                Some(format!("KDE Wayland 原生输入法已在运行（pid={pid}），未重复启动"))
+            }
+            Self::OtherConfigured(other) => Some(format!(
+                "KDE 虚拟键盘当前已配置为其他输入法（{other}），未自动覆盖；如需切换请在系统设置 → 键盘 → 虚拟键盘中选择键道输入法"
+            )),
+            Self::LauncherMissing => Some(
+                "未找到 keytao-wayland-launcher.desktop，无法自动配置 KDE 虚拟键盘"
+                    .to_string(),
+            ),
+            Self::Activated(pid) => {
+                Some(format!("已自动启用并拉起 KDE Wayland 虚拟键盘（pid={pid}）"))
+            }
+            Self::ConfiguredPending(_) => Some(
+                "已自动写入 KDE 虚拟键盘配置，若输入法未立即生效请在系统设置 → 键盘 → 虚拟键盘确认"
+                    .to_string(),
+            ),
+            Self::ToolUnavailable => Some(
+                "未找到 kwriteconfig6/kwriteconfig5，请在系统设置 → 键盘 → 虚拟键盘中手动选择键道输入法"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+fn find_kwriteconfig_command() -> Option<&'static str> {
+    ["kwriteconfig6", "kwriteconfig5"].into_iter().find(|cmd| {
+        std::process::Command::new(cmd)
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    })
+}
+
+fn write_kwin_input_method(tool: &str, value: &str) -> bool {
+    std::process::Command::new(tool)
+        .args([
+            "--notify",
+            "--file",
+            "kwinrc",
+            "--group",
+            "Wayland",
+            "--key",
+            "InputMethod",
+            value,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Ensures KDE Wayland's KWin Virtual Keyboard is configured and running for
+/// KeyTao without ever spawning a duplicate instance or overwriting another
+/// user-chosen input method (such as Fcitx5 or Maliit).
+pub fn ensure_kde_wayland_virtual_keyboard() -> KdeVirtualKeyboardOutcome {
+    if !is_kde_wayland_session() {
+        return KdeVirtualKeyboardOutcome::NotKdeWayland;
+    }
+
+    let processes = keytao_ime_process_entries();
+    if let Some(pid) = ready_keytao_ime_pid(&processes, true) {
+        return KdeVirtualKeyboardOutcome::AlreadyRunning(pid);
+    }
+    // If KWin already spawned a native keytao-ime process that is still warming
+    // up, wait briefly for readiness instead of disturbing it.
+    if processes.iter().any(|p| p.kde_native) {
+        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < wait_until {
+            let current = keytao_ime_process_entries();
+            if let Some(pid) = ready_keytao_ime_pid(&current, true) {
+                return KdeVirtualKeyboardOutcome::AlreadyRunning(pid);
+            }
+            if !current.iter().any(|p| p.kde_native) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    let Some(launcher_path) = find_kde_wayland_launcher_desktop() else {
+        return KdeVirtualKeyboardOutcome::LauncherMissing;
+    };
+    let current = kde_input_method_config();
+    if let Some(other) = current
+        .as_deref()
+        .filter(|value| !is_keytao_kde_input_method(value))
+    {
+        return KdeVirtualKeyboardOutcome::OtherConfigured(other.to_owned());
+    }
+
+    let Some(tool) = find_kwriteconfig_command() else {
+        return KdeVirtualKeyboardOutcome::ToolUnavailable;
+    };
+
+    let launcher_str = launcher_path.to_string_lossy().into_owned();
+    // KWin's InputMethod::setInputMethodCommand() ignores writes whose command
+    // matches m_inputMethodCommand; if kwinrc already points to KeyTao while
+    // no KWin process is alive, toggle through empty once to wake KWin.
+    if current.is_some() {
+        let _ = write_kwin_input_method(tool, "");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    if !write_kwin_input_method(tool, &launcher_str) {
+        return KdeVirtualKeyboardOutcome::ToolUnavailable;
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        let current_procs = keytao_ime_process_entries();
+        if let Some(pid) = ready_keytao_ime_pid(&current_procs, true) {
+            return KdeVirtualKeyboardOutcome::Activated(pid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    KdeVirtualKeyboardOutcome::ConfiguredPending(launcher_str)
+}
+
 fn cleanup_kde_legacy_ime_files() {
     if !is_kde_session() {
         return;
@@ -155,32 +358,19 @@ fn kde_input_method_config() -> Option<String> {
         }
     }
 
-    let home = std::env::var_os("HOME")?;
-    let kwinrc = std::path::Path::new(&home).join(".config").join("kwinrc");
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    let kwinrc = config_dir.join("kwinrc");
     let content = std::fs::read_to_string(kwinrc).ok()?;
-    let mut in_wayland_group = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_wayland_group = trimmed == "[Wayland]";
-            continue;
-        }
-        if in_wayland_group {
-            if let Some(value) = trimmed.strip_prefix("InputMethod=") {
-                let value = value.trim().to_string();
-                if !value.is_empty() {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
+    parse_kwin_input_method_value(&content)
 }
 
 fn is_kde_input_method_configured() -> bool {
     kde_input_method_config()
         .as_deref()
-        .is_some_and(|value| value == "keytao-wayland-launcher.desktop")
+        .is_some_and(is_keytao_kde_input_method)
 }
 
 fn linux_ime_status_with_message(
@@ -191,14 +381,17 @@ fn linux_ime_status_with_message(
     let (_, command) = resolve_keytao_ime_command(core);
     let managed_pid = refresh_managed_ime_helper(host);
     let process_entries = keytao_ime_process_entries();
-    let running = [false, true]
-        .into_iter()
-        .any(|kde_native| ready_keytao_ime_pid(&process_entries, kde_native).is_some());
+    let kde_wayland = is_kde_wayland_session();
+    let running = if kde_wayland {
+        ready_keytao_ime_pid(&process_entries, true).is_some()
+    } else {
+        ready_keytao_ime_pid(&process_entries, false).is_some()
+    };
     let kde_native_processes = process_entries.iter().filter(|p| p.kde_native).count();
     let fallback_processes = process_entries.iter().filter(|p| !p.kde_native).count();
     LinuxImeStatus {
-        kde_session: is_kde_session(),
-        kde_configured: is_kde_input_method_configured(),
+        kde_session: kde_wayland,
+        kde_configured: kde_wayland && is_kde_input_method_configured(),
         running,
         managed_pid,
         command,
@@ -546,6 +739,12 @@ pub fn launch_keytao_ime(
     restart: bool,
 ) -> Result<LinuxImeStatus, String> {
     cleanup_kde_legacy_ime_files();
+    let kde_outcome = if !restart {
+        ensure_kde_wayland_virtual_keyboard()
+    } else {
+        KdeVirtualKeyboardOutcome::NotKdeWayland
+    };
+    let kde_note = kde_outcome.describe();
     let (mut ime_cmd, ime_display) = resolve_keytao_ime_command(core);
 
     let ready_path =
@@ -553,7 +752,11 @@ pub fn launch_keytao_ime(
     let processes = keytao_ime_process_entries();
     let ready_pid = ready_keytao_ime_pid(&processes, false);
     if !restart && ready_pid.is_some_and(|pid| running_ime_matches_command(pid, &ime_cmd)) {
-        let message = format!("keytao-ime 已在运行：{ime_display}");
+        let pid = ready_pid.unwrap();
+        let message = match kde_note {
+            Some(note) => format!("{note}；后台服务已在运行（pid={pid}），未重复启动"),
+            None => format!("keytao-ime 已在运行（pid={pid}），未重复启动：{ime_display}"),
+        };
         return Ok(linux_ime_status_with_message(core, host, message));
     }
     if restart || processes.iter().any(|process| !process.kde_native) {
@@ -572,7 +775,7 @@ pub fn launch_keytao_ime(
     let pid = child.id();
     tracing::info!("keytao-ime spawned from {ime_display} pid={pid}");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let failure = loop {
         match child.try_wait() {
             Ok(Some(status)) => break format!("启动 keytao-ime 失败（pid={pid}）：{status}"),
@@ -588,11 +791,11 @@ pub fn launch_keytao_ime(
                 Ok(mut slot) => *slot = Some(child),
                 Err(_) => break format!("无法管理 keytao-ime（pid={pid}）"),
             }
-            return Ok(linux_ime_status_with_message(
-                core,
-                host,
-                format!("已启动 keytao-ime pid={pid}"),
-            ));
+            let message = match kde_note {
+                Some(note) => format!("{note}；已启动后台服务（pid={pid}）"),
+                None => format!("已启动 keytao-ime pid={pid}"),
+            };
+            return Ok(linux_ime_status_with_message(core, host, message));
         }
         if std::time::Instant::now() >= deadline {
             break format!("启动 keytao-ime 超时（pid={pid}）");
@@ -679,5 +882,53 @@ mod tests {
             assert!(!is_upgrade_deploy_command_line(other_args.as_bytes()));
         }
         assert!(!is_upgrade_deploy_command_line(b"/usr/bin/keytao-ime\0"));
+    }
+
+    #[test]
+    fn kwinrc_parser_supports_plasma5_and_plasma6_input_method_entries() {
+        let plasma6 = "[General]\nFoo=1\n\n[Wayland]\nInputMethod[$e]=/usr/share/applications/keytao-wayland-launcher.desktop\n";
+        let value = super::parse_kwin_input_method_value(plasma6);
+        assert_eq!(
+            value.as_deref(),
+            Some("/usr/share/applications/keytao-wayland-launcher.desktop")
+        );
+        assert!(super::is_keytao_kde_input_method(value.as_deref().unwrap()));
+
+        let plasma5 = "[Wayland]\nInputMethod=keytao-wayland-launcher.desktop\n";
+        let value5 = super::parse_kwin_input_method_value(plasma5);
+        assert!(super::is_keytao_kde_input_method(
+            value5.as_deref().unwrap()
+        ));
+
+        let nixos = "[Wayland]\nInputMethod[$e]=/run/current-system/sw/share/applications/keytao-wayland-launcher.desktop\n";
+        let value_nix = super::parse_kwin_input_method_value(nixos);
+        assert!(super::is_keytao_kde_input_method(
+            value_nix.as_deref().unwrap()
+        ));
+
+        let other = "[Wayland]\nInputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop\n";
+        let value_other = super::parse_kwin_input_method_value(other);
+        assert!(!super::is_keytao_kde_input_method(
+            value_other.as_deref().unwrap()
+        ));
+
+        let empty = "[Wayland]\nInputMethod=\n";
+        assert_eq!(super::parse_kwin_input_method_value(empty), None);
+    }
+
+    #[test]
+    fn kde_launcher_discovery_prefers_first_existing_xdg_data_dir() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let expected = dir2
+            .path()
+            .join("applications")
+            .join(super::KDE_WAYLAND_LAUNCHER_DESKTOP);
+        std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        std::fs::write(&expected, "[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            super::find_desktop_in_dirs(&[dir1.path().to_path_buf(), dir2.path().to_path_buf()]),
+            Some(expected)
+        );
     }
 }

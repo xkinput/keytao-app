@@ -183,16 +183,12 @@ struct App {
 
 impl App {
     fn new(session: ImeSession) -> Self {
-        let renderer = load_font().and_then(PanelRenderer::new);
-        if renderer.is_none() {
-            tracing::warn!("panel renderer unavailable: no font found");
-        }
         Self {
             session,
             control_alt_tap: ControlAltTap::default(),
             deployment: crate::engine::DeploymentHint::default(),
             deployment_text: None,
-            renderer,
+            renderer: None,
             panel_scale: WaylandPanelScale::default(),
             theme_resolver: ThemeResolver::from_default_locations(),
             compositor: None,
@@ -1598,6 +1594,10 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
         return Ok(());
     }
     frontend.connected();
+    app.renderer = load_font().and_then(PanelRenderer::new);
+    if app.renderer.is_none() {
+        tracing::warn!("panel renderer unavailable: no font found");
+    }
 
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();

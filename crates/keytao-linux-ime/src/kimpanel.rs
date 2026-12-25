@@ -133,17 +133,24 @@ impl KimpanelHandle {
                 return None;
             }
         };
-        let impanel = match Proxy::new(
-            &conn,
-            IMPANEL_BUS_NAME,
-            IMPANEL_OBJECT_PATH,
-            IMPANEL2_INTERFACE,
-        )
-        .await
+        // Do not fetch/cache properties on construction: during early KWin
+        // startup, plasmashell's org.kde.impanel service is not on the bus yet
+        // and a synchronous GetAll probe would stall or fail startup.
+        let impanel = match zbus::proxy::Builder::new(&conn)
+            .destination(IMPANEL_BUS_NAME)
+            .and_then(|b| b.path(IMPANEL_OBJECT_PATH))
+            .and_then(|b| b.interface(IMPANEL2_INTERFACE))
+            .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
         {
-            Ok(impanel) => impanel,
+            Ok(builder) => match builder.build().await {
+                Ok(impanel) => impanel,
+                Err(e) => {
+                    tracing::warn!("Kimpanel: failed to create impanel2 proxy: {e}");
+                    return None;
+                }
+            },
             Err(e) => {
-                tracing::warn!("Kimpanel: failed to create impanel2 proxy: {e}");
+                tracing::warn!("Kimpanel: failed to configure impanel2 proxy: {e}");
                 return None;
             }
         };
