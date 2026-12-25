@@ -1641,6 +1641,9 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
 
 /// `ImeState::cursor` counts Unicode scalar values.
 fn preedit_with_caret(state: &ImeState) -> String {
+    if state.preedit.is_empty() {
+        return String::new();
+    }
     let mut text = state.preedit.clone();
     let byte = state
         .preedit
@@ -2230,6 +2233,17 @@ mod tests {
         state.cursor = 10;
 
         assert_eq!(state_to_panel_input(&state, false).preedit, "ni|");
+    }
+
+    #[test]
+    fn loading_only_state_leaves_preedit_empty_when_not_embedded() {
+        let mut state = ImeState::empty();
+        state.prediction_loading = true;
+
+        let input = state_to_panel_input(&state, false);
+        assert!(input.preedit.is_empty());
+        assert!(input.candidates.is_empty());
+        assert!(input.is_last_page);
     }
 
     #[test]

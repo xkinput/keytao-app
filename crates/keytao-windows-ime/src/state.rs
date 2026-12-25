@@ -1861,6 +1861,29 @@ pub(crate) fn set_english_mode_from_language_bar(shared_state: &SharedState, eng
     update_language_bar_mode(shared_state, english_mode);
 }
 
+fn allow_candidate_window_for_state(
+    ime_state: &ImeState,
+    ui_allowed: bool,
+    allow_fallback_window: bool,
+    hide_candidate_panel: bool,
+    has_deployment_hint: bool,
+) -> bool {
+    let loading_only = ime_state.prediction_loading
+        && ime_state.preedit.is_empty()
+        && ime_state.candidates.is_empty();
+    let allowed_by_host = if loading_only {
+        allow_fallback_window
+    } else {
+        ui_allowed
+    };
+    allowed_by_host
+        && (!hide_candidate_panel
+            || ime_state.is_package_switcher()
+            || ime_state.prediction
+            || ime_state.prediction_loading
+            || has_deployment_hint)
+}
+
 pub(crate) fn update_ime_windows(
     shared_state: &SharedState,
     ime_state: &ImeState,
@@ -1895,7 +1918,7 @@ pub(crate) fn update_ime_windows(
         let uiless = host_is_uiless(&st);
         (st.thread_mgr.clone(), !uiless)
     };
-    let allow_candidate_window = with_detached_candidate_ui(shared_state, |candidate_ui| {
+    let ui_allowed = with_detached_candidate_ui(shared_state, |candidate_ui| {
         let allow = candidate_ui.update(
             thread_mgr.as_ref(),
             document_mgr,
@@ -1908,13 +1931,20 @@ pub(crate) fn update_ime_windows(
         {
             drop(st);
             candidate_ui.end();
-            false
+            None
         } else {
-            allow
+            Some(allow)
         }
-    }) && (!with_current_theme(|theme| theme.ui.hide_candidate_panel)
-        || ime_state.is_package_switcher()
-        || deployment_hint.is_some());
+    });
+    let allow_candidate_window = ui_allowed.is_some_and(|allowed| {
+        allow_candidate_window_for_state(
+            ime_state,
+            allowed,
+            allow_fallback_window,
+            with_current_theme(|theme| theme.ui.hide_candidate_panel),
+            deployment_hint.is_some(),
+        )
+    });
     {
         let st = shared_state.borrow();
         if st.input_generation != input_generation
@@ -3051,5 +3081,57 @@ mod tests {
         assert!(st.english_mode);
         assert!(st.ascii_mode);
         assert_eq!(*engine.calls.lock().unwrap(), vec![Some(true), None]);
+    }
+
+    #[test]
+    fn prediction_loading_allows_desktop_window_without_breaking_uiless() {
+        let mut loading_only = keytao_core::ImeState::empty();
+        loading_only.prediction_loading = true;
+        // Post-commit loading has no preedit/candidates, so CandidateUiManager::update
+        // ends its TSF UI element and returns false; desktop hosts must still show
+        // the animated loading pill (even when hide_candidate_panel is enabled).
+        assert!(super::allow_candidate_window_for_state(
+            &loading_only,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(super::allow_candidate_window_for_state(
+            &loading_only,
+            false,
+            true,
+            true,
+            false,
+        ));
+        // UILess hosts (allow_fallback_window == false) must not show a desktop window.
+        assert!(!super::allow_candidate_window_for_state(
+            &loading_only,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Non-loading states keep respecting ui_allowed and hide_candidate_panel.
+        let mut prediction_ready = keytao_core::ImeState::empty();
+        prediction_ready.prediction = true;
+        prediction_ready.candidates.push(keytao_core::Candidate {
+            text: "测试".into(),
+            ..keytao_core::Candidate::default()
+        });
+        assert!(super::allow_candidate_window_for_state(
+            &prediction_ready,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(!super::allow_candidate_window_for_state(
+            &prediction_ready,
+            false,
+            true,
+            false,
+            false,
+        ));
     }
 }

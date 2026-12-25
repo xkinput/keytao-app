@@ -1302,6 +1302,9 @@ impl CandidateWindow {
     }
 
     pub(crate) fn refresh_pointer(&mut self) {
+        if !self.visible {
+            return;
+        }
         let (position, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
