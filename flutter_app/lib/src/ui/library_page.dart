@@ -1,4 +1,3 @@
-// ignore: deprecated_member_use
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 

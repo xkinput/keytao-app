@@ -1,6 +1,5 @@
 import 'dart:io' show exit;
 
-// ignore: deprecated_member_use
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
