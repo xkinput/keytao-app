@@ -335,7 +335,7 @@ jobs:
 
       - uses: actions/setup-java@v6
         with:
-          java-version: 17
+          java-version: 21
           distribution: temurin
 
       - uses: android-actions/setup-android@v4
