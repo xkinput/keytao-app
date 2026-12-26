@@ -4,12 +4,10 @@ use keytao_theme::{ResolvedImeTheme, RgbaColor};
 use std::{
     f32::consts::TAU,
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-#[allow(dead_code)]
-pub(super) const AI_SPARKLE_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 const CYCLE_SECS: f32 = 1.3;
 
 pub(super) fn ai_sparkle_phase() -> f32 {
