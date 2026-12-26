@@ -747,7 +747,8 @@ fn plan_sentence_from_choices(
     }
 }
 
-pub fn plan_sentence_with_codes(
+#[cfg(test)]
+fn plan_sentence_with_codes(
     scheme_key: &str,
     text: &str,
     word_codes: &HashMap<String, Vec<String>>,

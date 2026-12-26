@@ -16,10 +16,6 @@ use std::{
 pub(crate) enum Staging {
     Metadata,
     ImportArchive,
-    #[cfg(test)]
-    Pending,
-    #[cfg(test)]
-    ActiveManifest,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -276,10 +272,6 @@ impl<'a> PackageStore<'a> {
         let prefix = match staging {
             Staging::Metadata => ".meta-",
             Staging::ImportArchive => ".import-",
-            #[cfg(test)]
-            Staging::Pending => ".pending-",
-            #[cfg(test)]
-            Staging::ActiveManifest => ".active-",
         };
         let stage = self.stage().map_err(std::io::Error::other)?;
         let file = tempfile::Builder::new()
@@ -1352,7 +1344,7 @@ mod tests {
             fs::read_dir(store.root().join(".staging")).unwrap().count(),
             0
         );
-        for kind in [Staging::Metadata, Staging::Pending, Staging::ActiveManifest] {
+        for kind in [Staging::Metadata, Staging::ImportArchive] {
             let staged = store.staging_file(kind).unwrap();
             let parent = staged.path().parent().unwrap();
             assert_eq!(parent.parent().unwrap(), store.root().join(".staging"));

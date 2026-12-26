@@ -457,14 +457,6 @@ pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub fn grammar_status(root: &Path) -> Result<GrammarStatus, CoreError> {
-    grammar_status_from_manifest(
-        root,
-        read_manifest(root).map_err(CoreError::Other)?,
-        GRAMMAR_FILE,
-    )
-}
-
 pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, CoreError> {
     let result = || -> Result<_, String> {
         let enabled_packages: Vec<String> = crate::runtime_materialize::wanxiang_grammar_packages(root)
@@ -511,36 +503,6 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
             installed,
             version,
             size,
-            enabled_packages,
-        })
-    };
-    result().map_err(CoreError::Other)
-}
-
-fn grammar_status_from_manifest(
-    root: &Path,
-    manifest: Option<Manifest>,
-    relative: &str,
-) -> Result<GrammarStatus, CoreError> {
-    let result = || -> Result<_, String> {
-        let path = safe_target(root, relative)?;
-        let size = match fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => metadata.len(),
-            Ok(_) => return Err("万象语法模型路径不是文件".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(format!("读取万象语法模型失败：{error}")),
-        };
-        let model = manifest.and_then(|manifest| manifest.grammar);
-        let installed = size > 0 && (relative == GRAMMAR_FILE || model.is_some());
-        let enabled_packages: Vec<String> = crate::runtime_materialize::wanxiang_grammar_packages(root)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .collect();
-        Ok(GrammarStatus {
-            available: grammar_supported(),
-            installed,
-            version: model.map_or_else(String::new, |model| model.version),
-            size: if installed { size } else { GRAMMAR_SIZE },
             enabled_packages,
         })
     };

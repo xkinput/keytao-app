@@ -75,7 +75,6 @@ fn missing_file_returns_default_without_writing() {
     let data_dir = dir.path().join("missing");
     let core = open_core(&data_dir).unwrap();
     assert!(core.state() == AppState::default());
-    assert!(core.recovered_state_file().is_none());
     assert!(!data_dir.exists());
 }
 
@@ -94,6 +93,19 @@ fn corrupt_file_returns_parse_error_and_is_untouched() {
     }
 }
 
+fn quarantined_state(data_dir: &Path) -> PathBuf {
+    fs::read_dir(data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("app-state.json.corrupt-")
+        })
+        .unwrap()
+}
+
 #[test]
 fn core_recovers_corrupt_state_and_can_save_again() {
     for bytes in [b"{invalid".as_slice(), b"{}", b"null", b""] {
@@ -104,8 +116,7 @@ fn core_recovers_corrupt_state_and_can_save_again() {
         let core = open_core(dir.path()).unwrap();
         assert!(core.state() == AppState::default());
         assert!(!path.exists());
-        let recovered = core.recovered_state_file().unwrap();
-        assert_eq!(recovered.parent(), Some(dir.path()));
+        let recovered = quarantined_state(dir.path());
         assert!(
             recovered
                 .file_name()
@@ -126,7 +137,6 @@ fn core_recovers_corrupt_state_and_can_save_again() {
         assert!(saved.onboarding_completed);
         let reopened = open_core(dir.path()).unwrap();
         assert!(reopened.state() == saved);
-        assert!(reopened.recovered_state_file().is_none());
         assert_eq!(fs::read(&recovered).unwrap(), bytes);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
@@ -243,7 +253,7 @@ fn recovered_state_reapplies_old_user_onboarding_rule() {
     let path = dir.path().join("app-state.json");
     fs::write(&path, "{invalid").unwrap();
     let core = open_core(dir.path()).unwrap();
-    let quarantine = core.recovered_state_file().unwrap();
+    let quarantine = quarantined_state(dir.path());
     core.initialize_onboarding(Some(schema_dir)).unwrap();
     assert!(core.onboarding().completed);
     assert!(open_core(dir.path()).unwrap().onboarding().completed);

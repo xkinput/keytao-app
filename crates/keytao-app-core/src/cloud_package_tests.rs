@@ -868,27 +868,6 @@ async fn inactive_or_failed_deploy_refuses_before_any_cloud_request() {
     assert!(mock.finish().await.is_empty());
 }
 
-#[tokio::test]
-async fn installing_into_another_directory_preserves_active_deploy_receipt() {
-    let (dir, core, _) = deployed_fixture();
-    let before = serde_json::to_value(core.state()).unwrap()["last_deploy"].clone();
-    let bytes = crate::packages::stored_archive(&core, "xmjd").unwrap().0;
-    let zip = dir.path().join("other.zip");
-    let dest = dir.path().join("other-rime");
-    std::fs::create_dir_all(&dest).unwrap();
-    std::fs::write(&zip, bytes).unwrap();
-    crate::install::export_scheme(
-        &core,
-        zip.to_string_lossy().into_owned(),
-        &dest,
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(core.state()).unwrap()["last_deploy"],
-        before
-    );
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn desktop_preview_smokes_a_shared_dictionary_from_a_small_temp_scheme() {

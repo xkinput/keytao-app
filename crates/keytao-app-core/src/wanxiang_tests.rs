@@ -95,13 +95,11 @@ fn grammar_install_remove_and_rollback_use_tiny_root_model_and_manifest_receipt(
     install_grammar_fixture(&root.path).finish().unwrap();
     let model = root.path.join(GRAMMAR_FILE);
     assert_eq!(fs::read(&model).unwrap(), b"tiny fake grammar fixture");
-    let status = grammar_status(&root.path).unwrap();
-    assert!(status.installed);
-    assert_eq!(status.version, "LTS@fixture");
-    assert_eq!(status.size, 25);
     let manifest = read_manifest(&root.path).unwrap().unwrap();
     assert!(manifest.includes_grammar);
-    assert_eq!(manifest.grammar.unwrap().size, 25);
+    let grammar = manifest.grammar.unwrap();
+    assert_eq!(grammar.version, "LTS@fixture");
+    assert_eq!(grammar.size, 25);
     let original_schema = fs::read(root.path.join("wanxiang.schema.yaml")).unwrap();
     let original_manifest = fs::read(root.path.join(MANIFEST)).unwrap();
     for finish in [false, true] {
@@ -132,7 +130,7 @@ fn grammar_install_remove_and_rollback_use_tiny_root_model_and_manifest_receipt(
             );
         }
     }
-    assert!(!grammar_status(&root.path).unwrap().installed);
+    assert!(!model.exists());
 }
 
 #[test]
@@ -208,7 +206,7 @@ fn grammar_updates_keep_model_and_receipt_and_uninstall_removes_both() {
     assert!(!root.path.join(GRAMMAR_FILE).exists());
     assert!(!root.path.join(MANIFEST).exists());
     removal.rollback().unwrap();
-    assert!(grammar_status(&root.path).unwrap().installed);
+    assert!(root.path.join(GRAMMAR_FILE).is_file());
     uninstall(&root.path).unwrap().finish().unwrap();
     assert!(!root.path.join(GRAMMAR_FILE).exists());
     assert!(!root.path.join(MANIFEST).exists());

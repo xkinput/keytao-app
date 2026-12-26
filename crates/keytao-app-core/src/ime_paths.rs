@@ -64,16 +64,6 @@ pub fn shared_data_status(packaged: Option<String>) -> (Option<String>, String) 
         )
     }
 }
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub fn write_keytao_ime_reload_stamp() -> Result<(), String> {
-    #[cfg(test)]
-    if let Some(root) = TEST_IME_DATA_ROOT.with(|root| root.borrow().clone()) {
-        return keytao_core::ReloadStamp::write(&root).map(|_| ());
-    }
-    keytao_core::ReloadStamp::write_default()
-        .map(|_| ())
-        .map_err(|e| format!("写入 keytao-ime 重载标记失败: {e}"))
-}
 #[cfg(target_os = "android")]
 pub fn android_reload_stamp_path(root: &Path) -> PathBuf {
     keytao_core::ReloadStamp::path(root)
