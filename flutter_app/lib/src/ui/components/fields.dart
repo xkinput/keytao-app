@@ -51,6 +51,9 @@ class _Labelled extends StatelessWidget {
   }
 }
 
+/// What the Material field adds before and after its text.
+const _fieldGap = 4.0;
+
 /// A text field with one line, or with [lines] lines.
 ///
 /// [onSubmitted] waits for the input method: Enter that only commits a
@@ -151,12 +154,14 @@ class AppTextField extends StatelessWidget {
               },
             ),
             cursorColor: palette.accentUi,
-            constraints: BoxConstraints(minHeight: density.control),
+            constraints: BoxConstraints(
+              minHeight: multiline ? 80 : density.control,
+            ),
             contentPadding: EdgeInsetsGeometryDelta.value(
               EdgeInsets.symmetric(
-                horizontal: AppSpace.s12,
+                horizontal: AppSpace.s12 + 1 - _fieldGap,
                 vertical: multiline
-                    ? AppSpace.s8
+                    ? AppSpace.s8 + 1
                     : (density.control - lineHeight) / 2,
               ),
             ),
@@ -166,8 +171,8 @@ class AppTextField extends StatelessWidget {
               ? null
               : (context, _, _) => Padding(
                   padding: const EdgeInsetsDirectional.only(
-                    start: AppSpace.s12,
-                    end: AppSpace.s8,
+                    start: AppSpace.s12 + 1,
+                    end: AppSpace.s8 - _fieldGap,
                   ),
                   child: Icon(icon, size: density.icon, color: palette.muted),
                 ),

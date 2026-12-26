@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
+import '../theme/breakpoints.dart';
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
@@ -228,9 +229,9 @@ class NoticeBanner extends StatelessWidget {
       container: true,
       liveRegion: true,
       child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpace.s16,
-          vertical: AppSpace.s12,
+        padding: EdgeInsets.only(
+          left: AppSpace.s16,
+          right: onDismiss == null ? AppSpace.s16 : AppSpace.s8,
         ),
         decoration: AppDecoration(
           color: fill,
@@ -241,40 +242,40 @@ class NoticeBanner extends StatelessWidget {
         child: PaletteScope(
           palette: palette.onTint,
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: WidthClass.of(context) == WidthClass.compact
+                ? CrossAxisAlignment.start
+                : CrossAxisAlignment.center,
             spacing: AppSpace.s12,
             children: [
-              Icon(icon ?? symbol, size: AppIconSize.normal, color: ink),
               Expanded(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    if (actions.isEmpty) return text;
-                    final bar = ActionBar(children: actions);
-                    // The text keeps 200; a button with two words takes 76.
-                    final inline =
-                        constraints.maxWidth >= 216 + 76 * actions.length;
-                    return inline
-                        ? Row(
-                            spacing: AppSpace.s16,
-                            children: [
-                              Expanded(child: text),
-                              bar,
-                            ],
-                          )
-                        : Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            spacing: AppSpace.s8,
-                            children: [text, bar],
-                          );
-                  },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: AppSpace.s12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: AppSpace.s12,
+                    children: [
+                      Icon(
+                        icon ?? symbol,
+                        size: AppIconSize.normal,
+                        color: ink,
+                      ),
+                      Expanded(child: _content(text)),
+                    ],
+                  ),
                 ),
               ),
               if (onDismiss case final onDismiss?)
-                AppIconButton(
-                  AppIcons.x,
-                  label: dismissLabel,
-                  color: palette.ink,
-                  onPress: onDismiss,
+                Padding(
+                  // Its icon lines up with the title.
+                  padding: EdgeInsets.symmetric(
+                    vertical: AppDensity.of(context).isTouch ? 0 : AppSpace.s8,
+                  ),
+                  child: AppIconButton(
+                    AppIcons.x,
+                    label: dismissLabel,
+                    color: palette.ink,
+                    onPress: onDismiss,
+                  ),
                 ),
             ],
           ),
@@ -282,6 +283,27 @@ class NoticeBanner extends StatelessWidget {
       ),
     );
   }
+
+  Widget _content(Widget text) => LayoutBuilder(
+    builder: (context, constraints) {
+      if (actions.isEmpty) return text;
+      final bar = ActionBar(children: actions);
+      // The text keeps 200; a button with two words takes 76.
+      return constraints.maxWidth >= 216 + 76 * actions.length
+          ? Row(
+              spacing: AppSpace.s16,
+              children: [
+                Expanded(child: text),
+                bar,
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: AppSpace.s8,
+              children: [text, bar],
+            );
+    },
+  );
 }
 
 /// What a list shows when it has nothing.

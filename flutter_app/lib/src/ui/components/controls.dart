@@ -204,6 +204,7 @@ class AppButton extends StatelessWidget {
     this.rank = ButtonRank.secondary,
     this.icon,
     this.iconEnd,
+    this.iconColor,
     this.busy = false,
     this.small = false,
     this.block = false,
@@ -218,6 +219,9 @@ class AppButton extends StatelessWidget {
 
   /// For a button that opens something: a chevron.
   final IconData? iconEnd;
+
+  /// Replaces the colour of [icon], for the star button.
+  final Color? iconColor;
 
   /// Shows a spinner and takes no press, but keeps its colours.
   final bool busy;
@@ -270,7 +274,11 @@ class AppButton extends StatelessWidget {
                 if (busy)
                   Spinner(size: iconSize, color: ink)
                 else if (icon case final icon?)
-                  Icon(icon, size: iconSize, color: ink),
+                  Icon(
+                    icon,
+                    size: iconSize,
+                    color: off ? ink : iconColor ?? ink,
+                  ),
                 Flexible(
                   child: Text(
                     label,

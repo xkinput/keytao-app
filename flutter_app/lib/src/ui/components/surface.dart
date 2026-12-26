@@ -386,8 +386,9 @@ class GlassSurface extends StatelessWidget {
               child: AnimatedContainer(
                 duration: AppMotion.of(context, AppMotion.mid),
                 decoration: AppDecoration(
-                  color: !active && idleColor != null
-                      ? idleColor
+                  // Without blur text behind the fill would show through.
+                  color: !active
+                      ? idleColor ?? palette.chromeFill
                       : blurs
                       ? palette.chromeFill
                       : palette.opaque.chromeFill,
@@ -452,9 +453,14 @@ class FloatingSurface extends StatelessWidget {
             opacity: animation,
             child: PaletteScope(
               palette: palette,
-              child: DecoratedBox(
+              child: Container(
                 decoration: decoration(palette, modal: true),
-                child: ClipRRect(borderRadius: radius, child: child),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(
+                    AppRadius.xl - AppDecoration.borderWidth,
+                  ),
+                  child: child,
+                ),
               ),
             ),
           ),

@@ -400,13 +400,22 @@ class PageColumns extends StatelessWidget {
         children: children,
       );
     }
-    return _ColumnsRow(
-      equal: equal,
-      spacing: width.gutter,
-      children: [
-        for (final (index, child) in children.indexed)
-          Expanded(flex: flex[index], child: child),
-      ],
+    final gap = width.gutter;
+    final parts = flex.fold(0, (sum, part) => sum + part);
+    return LayoutBuilder(
+      builder: (context, box) => _ColumnsRow(
+        equal: equal,
+        spacing: gap,
+        children: [
+          for (final (index, child) in children.indexed)
+            Expanded(
+              // On the grid of the page: a share spans its own gaps too.
+              flex: (((box.maxWidth + gap) * flex[index] / parts - gap) * 100)
+                  .round(),
+              child: child,
+            ),
+        ],
+      ),
     );
   }
 }

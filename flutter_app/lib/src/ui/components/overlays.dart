@@ -191,7 +191,8 @@ class _MenuList extends StatelessWidget with FItemGroupMixin {
   }
 }
 
-/// The lines of a menu without its surface, for the sheet of a select.
+/// The lines of a menu without its surface, for the sheet of a select. Their
+/// text lines up with the title of the [DialogPane].
 class MenuLines extends StatelessWidget {
   const MenuLines({super.key, required this.entries});
   final List<MenuEntry> entries;
@@ -206,14 +207,24 @@ class MenuLines extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (final entry in entries)
-          _MenuLine(entry: entry, onPick: (entry) => entry.onPress!()),
+          _MenuLine(
+            entry: entry,
+            side: AppSpace.s8,
+            onPick: (entry) => entry.onPress!(),
+          ),
       ],
     ),
   );
 }
 
 class _MenuLine extends StatelessWidget {
-  const _MenuLine({required this.entry, this.focusNode, required this.onPick});
+  const _MenuLine({
+    required this.entry,
+    this.focusNode,
+    this.side,
+    required this.onPick,
+  });
+  final double? side;
   final MenuEntry entry;
   final FocusNode? focusNode;
   final ValueChanged<MenuEntry> onPick;
@@ -223,6 +234,7 @@ class _MenuLine extends StatelessWidget {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     final touch = density.isTouch;
+    final radius = side == null ? AppRadius.sm : density.controlRadius;
     final iconSize = touch ? AppIconSize.normal : AppIconSize.small;
     return Pressable(
       label: entry.label,
@@ -234,6 +246,7 @@ class _MenuLine extends StatelessWidget {
       exclusive: entry.checked == null ? null : true,
       bounce: false,
       ringInside: true,
+      radius: radius,
       focusNode: focusNode,
       onPress: entry.onPress == null ? null : () => onPick(entry),
       builder: (context, state) {
@@ -248,14 +261,14 @@ class _MenuLine extends StatelessWidget {
         return Container(
           constraints: BoxConstraints(minHeight: touch ? 48 : 32),
           padding: EdgeInsets.symmetric(
-            horizontal: touch ? AppSpace.s12 : AppSpace.s8,
+            horizontal: side ?? (touch ? AppSpace.s12 : AppSpace.s8),
             vertical: AppSpace.s4,
           ),
           decoration: AppDecoration(
             color: state == PressState.hovered || state == PressState.pressed
                 ? palette.control
                 : null,
-            radius: AppRadius.sm,
+            radius: radius,
           ),
           child: Row(
             spacing: touch ? AppSpace.s12 : AppSpace.s8,
@@ -518,10 +531,10 @@ class DialogPane extends StatelessWidget {
               fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
               child: SingleChildScrollView(
                 padding: EdgeInsets.fromLTRB(
-                  side,
+                  side - (child is MenuLines ? AppSpace.s8 : 0),
                   AppSpace.s4,
-                  side,
-                  alert ? AppSpace.s8 : AppSpace.s24,
+                  side - (child is MenuLines ? AppSpace.s8 : 0),
+                  alert && dialog ? AppSpace.s8 : AppSpace.s24,
                 ),
                 child: child,
               ),
