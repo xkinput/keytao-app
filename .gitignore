@@ -2,7 +2,6 @@
 logs
 *.log
 *.local
-scripts/cache/
 .cache/
 vendor/librime/
 
@@ -28,11 +27,9 @@ result-*
 # Rust / Cargo build outputs
 dist/
 target/
-/target-linux/
 **/*.rs.bk
 
 # Linux build output
-*.AppImage
 *.deb
 
 # Test / coverage
@@ -43,8 +40,6 @@ coverage/
 crates/keytao-macos-ime/build/
 crates/keytao-macos-ime/.build/
 crates/keytao-macos-ime/Sources/CKeytaoCore/
-crates/keytao-macos-ime/Resources/appex_Info.plist
-crates/keytao-macos-ime/Resources/container_Info.plist
 
 # iOS IME build artefacts
 crates/keytao-ios-ime/build/

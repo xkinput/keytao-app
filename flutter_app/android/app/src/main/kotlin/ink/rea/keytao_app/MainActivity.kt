@@ -47,7 +47,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
         val methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "keytao/android")
-        val channel = KeytaoAndroidChannel(this, methodChannel)
+        val channel = KeytaoAndroidChannel(this)
         androidChannel = channel
         methodChannel.setMethodCallHandler(channel)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, QuickAddActivity.channelName)

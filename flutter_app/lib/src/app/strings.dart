@@ -3,7 +3,6 @@ import 'dart:ui' show Locale;
 // Keep dynamic copy here so both platform layouts share the same wording.
 abstract final class AppStrings {
   static const title = 'KeyTao 键道';
-  static const tagline = '键道，基于 librime 的跨平台原生输入法';
   static const migratingPackageDirs = '正在迁移方案目录…';
   static const retryPackageMigration = '迁移失败，重试';
   static const appUpdate = 'KeyTao 有新版本可用';
@@ -14,10 +13,6 @@ abstract final class AppStrings {
   static const library = '词库与设置';
   static const selectSchemas = '选择方案';
   static const about = '关于';
-  static const localSchemeTitle = '本地方案';
-  static const addonTitle = '附加功能';
-  static const schemesSectionTitle = '方案';
-  static const modelsTitle = '模型';
   static const imeSettings = '输入法设置';
   static const username = '用户名';
   static const password = '密码';
@@ -50,7 +45,6 @@ abstract final class AppStrings {
   static const iosAddKeyboard = '进入 设置 > 通用 > 键盘 > 键盘 > 添加新键盘。';
   static const iosChooseKeyboard = '在第三方键盘中选择 KeyTao 输入法。';
   static const iosEnableFullAccess = '请为 KeyTao 开启“允许完全访问”。';
-  static const iosInstallDeploy = '回到 KeyTao 主 App，安装方案并执行部署。';
   static const iosGlobe = '打开任意普通文本框，长按地球键并选择 KeyTao 输入法。';
   static const iosFullAccessDescription = '允许完全访问后，键盘才能使用主 App 中的方案和主题。';
   static const iosKeyboardStatusRefresh = '打开一次 KeyTao 键盘即可刷新状态。';
@@ -60,19 +54,14 @@ abstract final class AppStrings {
   static const wanxiang = '万象拼音';
   static const wanxiangUpdateTitle = '更新万象拼音';
   static const wanxiangUpdateMessage = '更新后方案将切换到上游完整版，旧版学习记录不会保留。';
-  static const wanxiangGrammar = '语法模型';
   static const grammarModelMenu = '语法模型';
   static const grammarModelOff = '关闭';
-  static const wanxiangModelTitle = '万象语法模型（简体）';
-  static const enableWanxiangGrammar = '启用万象模型';
-  static const wanxiangGrammarNeedDownload = '请先在「附加功能 → 模型」中下载万象语法模型';
   static const wanxiangGrammarUnavailable = '语法模型不可用';
   static const rimeIce = '雾凇拼音';
   static const rimeMint = '薄荷拼音';
   static const rimeFrost = '白霜拼音';
   static const rimeSnow = '冰雪键道';
   static const rimeLssp = '李氏三拼';
-  static const wanxiangVariant = '万象拼音版本';
   static const wanxiangVariants = {
     'base': '基础版',
     'pure': '纯净',
@@ -89,15 +78,11 @@ abstract final class AppStrings {
   };
   static const checking = '检测中';
   static const notInstalled = '未安装';
-  static const install = '安装';
   static const download = '下载';
-  static const replace = '替换';
   static const installScheme = download;
   static const updateScheme = '更新方案';
   static const update = '更新';
-  static const deployed = '已部署';
   static const unknownVersion = '未知版本';
-  static const redeploy = '重新部署';
   static const algorithmEngine = '算法引擎';
   static const algorithmEngineHint = '关闭后暂停组字与候选，重新开启即可恢复。';
   static const macosAlgorithmEngineHint = '关闭后退出 KeyTao 输入法，开启后可在系统菜单重新选择。';
@@ -128,7 +113,6 @@ abstract final class AppStrings {
   static const systemLocation = '系统位置';
   static const directory = '目录';
   static const selection = '选择';
-  static const checkLocal = '检查本地';
   static const checkUpdate = '检查新版本';
   static const changelog = '更新内容';
   static const releaseFailure = '获取版本信息失败：';
@@ -143,7 +127,6 @@ abstract final class AppStrings {
   static const apply = '应用';
   static const refresh = '刷新';
   static const embedded = '嵌入模式';
-  static const on = '开启';
   static const off = '关闭';
   static const englishMode = '英文模式';
   static const englishSwitchKey = '切换中英键';
@@ -181,7 +164,6 @@ abstract final class AppStrings {
   static const openTheme = '打开主题配置';
   static const ibusThemeUnsupported = 'IBus 主题不支持修改';
   static const ibusUnsupported = '不支持 IBus';
-  static const gestures = '手势与时序';
   static const layout = '布局';
   static const longPressDelay = '长按延迟';
   static const keyboardHeight = '键盘高度';

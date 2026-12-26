@@ -1,11 +1,8 @@
 package ink.rea.keytao_app
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -50,7 +47,7 @@ class KeytaoRimeDeployWorkerService : Service() {
 
         try {
             // A dictionary compile must survive the app moving to the background.
-            startDeploymentForeground()
+            startDeploymentForeground(tag)
             Thread(
                 {
                     try {
@@ -93,64 +90,6 @@ class KeytaoRimeDeployWorkerService : Service() {
         return DeploymentResult(error = error.message ?: "Android RIME 部署失败")
     }
 
-    private fun startDeploymentForeground() {
-        runCatching {
-            ensureNotificationChannel()
-            val notification = buildNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    KeytaoRimeDeployContract.notificationId,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } else {
-                startForeground(KeytaoRimeDeployContract.notificationId, notification)
-            }
-        }.onFailure { error ->
-            runCatching { Log.w(tag, "Failed to enter foreground for deployment", error) }
-        }
-    }
-
-    private fun stopDeploymentForeground() {
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-        }
-    }
-
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(notificationChannelId) != null) return
-        manager.createNotificationChannel(
-            NotificationChannel(
-                notificationChannelId,
-                getString(R.string.keytao_deploy_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
-            )
-        )
-    }
-
-    private fun buildNotification(progressMessage: String? = null): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, notificationChannelId)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
-            .setContentTitle(getString(R.string.keytao_deploy_notification_title))
-            .setContentText(progressMessage ?: getString(R.string.keytao_deploy_notification_text))
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .build()
-    }
-
     private fun runDeployment(): DeploymentResult {
         val root = KeytaoAndroidPaths.userRoot(applicationContext).absolutePath
         val handler = Handler(Looper.getMainLooper())
@@ -164,7 +103,7 @@ class KeytaoRimeDeployWorkerService : Service() {
                 if (message != null && message != lastMessage) {
                     runCatching {
                         notificationManager?.notify(
-                            KeytaoRimeDeployContract.notificationId, buildNotification(message),
+                            KeytaoRimeDeployContract.notificationId, buildDeploymentNotification(message),
                         )
                     }
                     lastMessage = message
@@ -214,6 +153,5 @@ class KeytaoRimeDeployWorkerService : Service() {
         private val deploymentOwner = AtomicReference<KeytaoRimeDeployWorkerService?>(null)
         private const val tag = "KeytaoRimeDeployWorker"
         private const val processExitDelayMs = 150L
-        private const val notificationChannelId = "keytao_rime_deploy"
     }
 }

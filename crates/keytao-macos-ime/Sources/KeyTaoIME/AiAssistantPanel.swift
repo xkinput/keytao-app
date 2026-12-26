@@ -123,13 +123,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 420, height: 324),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        isFloatingPanel = true
-        level = .popUpMenu
-        hidesOnDeactivate = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        configureFloatingPanel()
         root.wantsLayer = true
         root.layer?.cornerRadius = 16
         root.layer?.masksToBounds = true
@@ -204,19 +198,7 @@ final class AiAssistantPanel: NSPanel, NSTextViewDelegate {
 
     private func applyTheme(_ theme: ImeTheme) {
         currentTheme = theme
-        let radius = max(12, theme.panel.cornerRadius)
-        appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
-        root.layer?.cornerRadius = radius
-        root.layer?.borderColor = theme.panel.borderColor.alpha > 0 ? theme.panel.borderColor.cgColor : nil
-        root.layer?.borderWidth = theme.panel.borderColor.alpha > 0 ? max(0.5, theme.panel.borderWidth) : 0
-        backdrop.apply(
-            theme.panel.backgroundImage,
-            fill: theme.panel.background,
-            material: theme.panel.material,
-            radius: radius,
-            scheme: theme.ui.effectiveColorScheme,
-            showsGlassRim: true
-        )
+        applyPanelTheme(theme, root: root, backdrop: backdrop, minimumRadius: 12)
 
         let fg = theme.candidate.foreground.nsColor
         let muted = theme.candidate.commentColor.alpha > 0
@@ -600,13 +582,7 @@ final class AiLiveBarPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        isFloatingPanel = true
-        level = .popUpMenu
-        hidesOnDeactivate = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        configureFloatingPanel()
 
         root.wantsLayer = true
         root.layer?.cornerRadius = 13
@@ -732,19 +708,7 @@ final class AiLiveBarPanel: NSPanel {
 
     func applyTheme(_ theme: ImeTheme) {
         currentTheme = theme
-        let radius = max(10, theme.panel.cornerRadius)
-        appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
-        root.layer?.cornerRadius = radius
-        root.layer?.borderColor = theme.panel.borderColor.alpha > 0 ? theme.panel.borderColor.cgColor : nil
-        root.layer?.borderWidth = theme.panel.borderColor.alpha > 0 ? max(0.5, theme.panel.borderWidth) : 0
-        backdrop.apply(
-            theme.panel.backgroundImage,
-            fill: theme.panel.background,
-            material: theme.panel.material,
-            radius: radius,
-            scheme: theme.ui.effectiveColorScheme,
-            showsGlassRim: true
-        )
+        applyPanelTheme(theme, root: root, backdrop: backdrop, minimumRadius: 10)
         let accent = liveAccentColor(theme)
         actionButton.bezelColor = accent
         modeButton.contentTintColor = theme.candidate.selectedLabelColor.alpha >= 120
@@ -781,8 +745,7 @@ final class AiLiveBarPanel: NSPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.debounceInterval, execute: work)
     }
 
-    func notifySentenceBoundaryReset() {
-        guard isVisible, !isApplying else { return }
+    private func resetRequestState() {
         pendingRefresh?.cancel()
         pendingRefresh = nil
         requestID = UUID()
@@ -792,19 +755,16 @@ final class AiLiveBarPanel: NSPanel {
         lastRequestedText = nil
         lastAppliedResult = nil
         subscriptionReason = nil
+    }
+
+    func notifySentenceBoundaryReset() {
+        guard isVisible, !isApplying else { return }
+        resetRequestState()
         setIdlePrompt()
     }
 
     @objc func dismiss() {
-        pendingRefresh?.cancel()
-        pendingRefresh = nil
-        requestID = UUID()
-        spinner.stopAnimation(nil)
-        currentSource = nil
-        currentResult = nil
-        lastRequestedText = nil
-        lastAppliedResult = nil
-        subscriptionReason = nil
+        resetRequestState()
         isApplying = false
         captureSource = nil
         expandHandler = nil
@@ -1080,5 +1040,33 @@ final class AiLiveBarPanel: NSPanel {
         let handler = expandHandler
         dismiss()
         handler?()
+    }
+}
+
+private extension NSPanel {
+    func configureFloatingPanel() {
+        isFloatingPanel = true
+        level = .popUpMenu
+        hidesOnDeactivate = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    func applyPanelTheme(_ theme: ImeTheme, root: NSView, backdrop: PanelBackdrop, minimumRadius: CGFloat) {
+        let radius = max(minimumRadius, theme.panel.cornerRadius)
+        appearance = NSAppearance(named: theme.ui.effectiveColorScheme == .dark ? .darkAqua : .aqua)
+        root.layer?.cornerRadius = radius
+        root.layer?.borderColor = theme.panel.borderColor.alpha > 0 ? theme.panel.borderColor.cgColor : nil
+        root.layer?.borderWidth = theme.panel.borderColor.alpha > 0 ? max(0.5, theme.panel.borderWidth) : 0
+        backdrop.apply(
+            theme.panel.backgroundImage,
+            fill: theme.panel.background,
+            material: theme.panel.material,
+            radius: radius,
+            scheme: theme.ui.effectiveColorScheme,
+            showsGlassRim: true
+        )
     }
 }

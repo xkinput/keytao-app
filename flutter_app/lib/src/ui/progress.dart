@@ -10,18 +10,15 @@ import 'widgets.dart';
 class InstallProgressView extends StatelessWidget {
   const InstallProgressView({
     super.key,
-    required this.active,
     this.progress,
     this.fraction,
     this.message,
   });
-  final bool active;
   final InstallProgressDto? progress;
   final double? fraction;
   final String? message;
   @override
   Widget build(BuildContext context) {
-    if (!active) return const SizedBox.shrink();
     final value = progress == null
         ? fraction
         : progress!.percent.clamp(0, 100) / 100;

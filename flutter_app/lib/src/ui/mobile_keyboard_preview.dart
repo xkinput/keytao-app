@@ -145,82 +145,6 @@ class _KeyGlowPainter extends BoxPainter {
   }
 }
 
-enum KeyboardPreviewGesture {
-  tap,
-  longPress,
-  swipeUp,
-  swipeDown,
-  swipeLeft,
-  swipeRight,
-}
-
-/// The command [gesture] fires on [key], following the runtime chains
-/// (design B4). Null on a vertical swipe means the key's tap action; null on a
-/// horizontal swipe means nothing fires.
-Map<String, dynamic>? keyGestureCommand(
-  Map<String, dynamic> key,
-  KeyboardPreviewGesture gesture, {
-  required bool ascii,
-  bool flickKeysEnabled = true,
-}) {
-  Map<String, dynamic>? command(Object? raw) =>
-      raw is Map ? Map<String, dynamic>.from(raw) : null;
-  final hint = key['hint'];
-  return switch (gesture) {
-    KeyboardPreviewGesture.swipeLeft || KeyboardPreviewGesture.swipeRight =>
-      command(key[gesture.name]),
-    KeyboardPreviewGesture.swipeUp || KeyboardPreviewGesture.swipeDown =>
-      command(key[gesture.name]) ??
-          (gesture == KeyboardPreviewGesture.swipeDown && !flickKeysEnabled
-              ? null
-              : (ascii ? command(key['asciiLongPress']) : null) ??
-                    command(key['longPress']) ??
-                    (hint is String && hint.length == 1
-                        ? {'type': 'input', 'value': hint}
-                        : null)),
-    _ => null,
-  };
-}
-
-/// Resolves a released drag on [key] with the runtime direction rule (design
-/// B8). A drag that ends in the key's tap action reports [KeyboardPreviewGesture.tap].
-({KeyboardPreviewGesture gesture, Map<String, dynamic>? command})
-resolveKeyDrag(
-  Map<String, dynamic> key,
-  double dx,
-  double dy, {
-  required bool ascii,
-  bool flickKeysEnabled = true,
-  double threshold = 18,
-}) {
-  const tap = (gesture: KeyboardPreviewGesture.tap, command: null);
-  final horizontal = key['swipeLeft'] is Map || key['swipeRight'] is Map;
-  final KeyboardPreviewGesture gesture;
-  if (horizontal && dx.abs() >= threshold && dx.abs() > dy.abs()) {
-    gesture = dx < 0
-        ? KeyboardPreviewGesture.swipeLeft
-        : KeyboardPreviewGesture.swipeRight;
-  } else if (dy.abs() >= threshold) {
-    gesture = dy < 0
-        ? KeyboardPreviewGesture.swipeUp
-        : KeyboardPreviewGesture.swipeDown;
-  } else {
-    return tap;
-  }
-  final command = keyGestureCommand(
-    key,
-    gesture,
-    ascii: ascii,
-    flickKeysEnabled: flickKeysEnabled,
-  );
-  final vertical =
-      gesture == KeyboardPreviewGesture.swipeUp ||
-      gesture == KeyboardPreviewGesture.swipeDown;
-  return command == null && vertical
-      ? tap
-      : (gesture: gesture, command: command);
-}
-
 class MobileKeyboardPreview extends StatelessWidget {
   const MobileKeyboardPreview({
     super.key,
@@ -243,8 +167,6 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.selectedKey,
     this.selectedKeyColor,
     this.onKeyTap,
-    this.onKeyGesture,
-    this.onStackItemTap,
     this.mnemonicHintsOverride,
     this.fontFamily,
     this.highlightPath,
@@ -274,9 +196,6 @@ class MobileKeyboardPreview extends StatelessWidget {
   final (int, int)? selectedKey;
   final Color? selectedKeyColor;
   final void Function(int row, int col)? onKeyTap;
-  final ValueChanged<Map<String, dynamic>>? onStackItemTap;
-  final void Function(int row, int col, KeyboardPreviewGesture gesture)?
-  onKeyGesture;
   final bool? mnemonicHintsOverride;
   final String? fontFamily;
   final String? highlightPath;
@@ -692,7 +611,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         ? path.substring(candidatePath.length)
         : null;
     final fxActive =
-        (onKeyGesture != null || onEditField != null || pressFxDemoNonce > 0) &&
+        (onEditField != null || pressFxDemoNonce > 0) &&
         candidateField != 'expandedBackground' &&
         (onEditField != null || _hasKeyboardPressFx(baseKey, types, classes));
     final fallbackFxColor = switch (theme['ui']?['accentColor']) {
@@ -811,7 +730,6 @@ class MobileKeyboardPreview extends StatelessWidget {
       bool pressFxKey = false,
       _PressFx? fx,
       String? glyph,
-      Map<String, dynamic>? keySource,
       bool plainTap = false,
       double pressRadius = 0,
     }) {
@@ -849,22 +767,6 @@ class MobileKeyboardPreview extends StatelessWidget {
         );
       }
 
-      if (onKeyGesture != null) {
-        return _InteractivePreviewKey(
-          key: ValueKey('keyboard-interactive-key-$layerRow-$layerCol'),
-          onGesture: (g) => onKeyGesture!(layerRow, layerCol, g),
-          buildChild: buildChild,
-          pressFxKey: pressFxKey,
-          fx: fx,
-          glyph: glyph,
-          keySource: keySource,
-          plainTap: plainTap,
-          asciiMode: asciiMode,
-          pressRadius: pressRadius,
-          layerRow: layerRow,
-          layerCol: layerCol,
-        );
-      }
       if (pressFxKey) {
         final previewKey = _PressFxPreviewKey(
           key: ValueKey('keyboard-fx-preview-key-$layerRow-$layerCol'),
@@ -1073,27 +975,21 @@ class MobileKeyboardPreview extends StatelessWidget {
                 final item = spec.stack[index];
                 final label =
                     (asciiMode ? item['asciiLabel'] : null) ?? item['label'];
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: onStackItemTap == null
-                      ? null
-                      : () => onStackItemTap!(item),
-                  child: Center(
-                    child: Text(
-                      label as String,
-                      textScaler: TextScaler.noScaling,
-                      style: textStyle(
-                        15 * fontScale,
-                        foreground,
-                        _weight(style['fontWeight']),
-                      ),
+                return Center(
+                  child: Text(
+                    label as String,
+                    textScaler: TextScaler.noScaling,
+                    style: textStyle(
+                      15 * fontScale,
+                      foreground,
+                      _weight(style['fontWeight']),
                     ),
                   ),
                 );
               },
             ),
           ),
-          onStackItemTap == null ? layerRow : null,
+          layerRow,
           layerCol,
         );
       }
@@ -1402,13 +1298,6 @@ class MobileKeyboardPreview extends StatelessWidget {
               alwaysParse: onEditField != null,
             )
           : null;
-      final keySource =
-          nativeRows != null &&
-              nativeRows.isNotEmpty &&
-              layerRow != null &&
-              layerCol != null
-          ? (nativeRows[layerRow] as List)[layerCol] as Map<String, dynamic>
-          : null;
       final highlightBorder = themePreviewBorder(
         field != null && !legend && !hintHighlighted ||
             pressed ||
@@ -1474,7 +1363,6 @@ class MobileKeyboardPreview extends StatelessWidget {
         pressFxKey: fxActive,
         fx: fx,
         glyph: fx == null ? null : label,
-        keySource: keySource,
         plainTap:
             fx != null &&
             (action == null || _plainPressActions.contains(action)),
@@ -2312,11 +2200,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         child: content,
       );
     }
-    final interactive =
-        onEditField != null ||
-        onKeyTap != null ||
-        onKeyGesture != null ||
-        onStackItemTap != null;
+    final interactive = onEditField != null || onKeyTap != null;
     return Semantics(
       container: true,
       label: 'KeyTao 键盘预览，$schemeName${interactive ? '' : '，静态展示'}',
@@ -2324,150 +2208,6 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? content
           : ExcludeSemantics(child: IgnorePointer(child: content)),
     );
-  }
-}
-
-class _InteractivePreviewKey extends StatefulWidget {
-  const _InteractivePreviewKey({
-    super.key,
-    required this.onGesture,
-    required this.buildChild,
-    required this.pressFxKey,
-    this.fx,
-    this.glyph,
-    this.keySource,
-    required this.plainTap,
-    required this.asciiMode,
-    required this.pressRadius,
-    this.layerRow,
-    this.layerCol,
-  });
-
-  final ValueChanged<KeyboardPreviewGesture> onGesture;
-  final Widget Function(bool, [_PressFrame?]) buildChild;
-  final bool pressFxKey;
-  final _PressFx? fx;
-  final String? glyph;
-  final Map<String, dynamic>? keySource;
-  final bool plainTap;
-  final bool asciiMode;
-  final double pressRadius;
-  final int? layerRow;
-  final int? layerCol;
-
-  @override
-  State<_InteractivePreviewKey> createState() => _InteractivePreviewKeyState();
-}
-
-class _InteractivePreviewKeyState extends State<_InteractivePreviewKey> {
-  bool _pressed = false;
-  Offset _dragDelta = Offset.zero;
-  bool _swiped = false;
-  _PressFxKeyBinding? _effect;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _bindEffect();
-  }
-
-  @override
-  void didUpdateWidget(_InteractivePreviewKey oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.pressFxKey != widget.pressFxKey) _bindEffect();
-  }
-
-  void _bindEffect() {
-    final controller = widget.pressFxKey ? _PressFxScope.of(context) : null;
-    if (_effect?.controller == controller) return;
-    _effect?.dispose();
-    _effect = controller == null
-        ? null
-        : _PressFxKeyBinding(controller, context);
-  }
-
-  @override
-  void dispose() {
-    _effect?.dispose();
-    super.dispose();
-  }
-
-  void _gesture(KeyboardPreviewGesture gesture) {
-    final effect = _effect;
-    if (effect == null) {
-      widget.onGesture(gesture);
-      return;
-    }
-    effect.dispatch(widget, gesture);
-  }
-
-  void _setPressed(bool pressed) {
-    if (widget.fx == null && pressed != _pressed) {
-      setState(() => _pressed = pressed);
-    }
-  }
-
-  void _finishDrag() {
-    if (!_swiped) {
-      _swiped = true;
-      _gesture(
-        resolveKeyDrag(
-          widget.keySource ?? const {},
-          _dragDelta.dx,
-          _dragDelta.dy,
-          ascii: widget.asciiMode,
-        ).gesture,
-      );
-    }
-    _setPressed(false);
-    _dragDelta = Offset.zero;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final fx = widget.fx;
-    final effect = _effect;
-    effect?.configure(
-      fx: fx,
-      radius: widget.pressRadius,
-      glyph: widget.glyph,
-      plainTap: widget.plainTap,
-      layerRow: widget.layerRow,
-      layerCol: widget.layerCol,
-    );
-    final idle = fx == null
-        ? AnimatedOpacity(
-            duration: const Duration(milliseconds: 60),
-            opacity: _pressed ? 0.65 : 1.0,
-            child: widget.buildChild(_pressed),
-          )
-        : widget.buildChild(false);
-    final detector = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: (_) => _setPressed(true),
-      onTapCancel: () => _setPressed(false),
-      onTapUp: (_) => _setPressed(false),
-      onTap: () => _gesture(KeyboardPreviewGesture.tap),
-      onLongPress: () {
-        _setPressed(false);
-        _gesture(KeyboardPreviewGesture.longPress);
-      },
-      onPanStart: (_) {
-        _dragDelta = Offset.zero;
-        _swiped = false;
-        _setPressed(true);
-      },
-      onPanUpdate: (details) => _dragDelta += details.delta,
-      onPanEnd: (_) => _finishDrag(),
-      onPanCancel: () {
-        _dragDelta = Offset.zero;
-        _setPressed(false);
-      },
-      child: effect?.buildKey(idle, widget.buildChild) ?? idle,
-    );
-    return effect == null
-        ? detector
-        : effect.listen(detector, fx, widget.pressRadius);
   }
 }
 

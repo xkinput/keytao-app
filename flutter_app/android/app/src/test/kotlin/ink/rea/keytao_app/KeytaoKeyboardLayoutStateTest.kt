@@ -53,7 +53,10 @@ class KeytaoKeyboardLayoutStateTest {
         ).normalized(isLandscape = true)
 
         assertEquals(KeyboardLayoutState.MIN_LANDSCAPE_FLOATING_SCALE, state.floatingScale)
-        assertEquals(KeyboardLayoutState.MIN_LANDSCAPE_HEIGHT_SCALE, state.floatingHeightScale(true))
+        assertEquals(
+            KeyboardLayoutState.MIN_LANDSCAPE_HEIGHT_SCALE,
+            KeyboardLayoutState.heightScaleForFloatingWidth(state.floatingScale, isLandscape = true),
+        )
         assertEquals(0.25f, state.floatingHorizontalPosition)
         assertEquals(0.75f, state.floatingVerticalPosition)
     }

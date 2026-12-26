@@ -30,17 +30,6 @@ enum GlassBackdropPolicy {
         isLiquidMaterial && isLightScheme && min(foregroundRed, foregroundGreen, foregroundBlue) >= 208
     }
 
-    /// Keeps floating non-activating IME panels on `.clear` Liquid Glass so macOS 26/27
-    /// `NSGlassEffectView` stays live and refractive while the host text app keeps key focus
-    /// (instead of collapsing into `.regular`'s inactive muted grey `#F1F1F1` fallback).
-    static func prefersRegularGlass(
-        isDarkGlass: Bool,
-        hasBackgroundImage: Bool,
-        strongGlassTint: Bool
-    ) -> Bool {
-        false
-    }
-
     /// Computes the `NSGlassEffectView.tintColor` alpha from the theme fill, or `nil`
     /// when the fill is completely transparent.
     ///
@@ -63,11 +52,5 @@ enum GlassBackdropPolicy {
             return baseAlpha * 0.16
         }
         return isDarkGlass ? min(baseAlpha * 1.1, 0.44) : baseAlpha * 0.24
-    }
-
-    /// Borderless `.clear` Liquid Glass keeps a subtle optical rim on both light
-    /// (top specular glass sheen + hairline 0.75pt meniscus rim) and dark glass.
-    static func showsSyntheticOuterRim(requested: Bool, isDarkGlass: Bool) -> Bool {
-        requested
     }
 }

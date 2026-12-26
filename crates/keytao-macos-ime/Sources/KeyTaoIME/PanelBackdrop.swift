@@ -109,19 +109,12 @@ final class PanelBackdrop {
         }
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView {
-            let preferredStyle: NSGlassEffectView.Style = GlassBackdropPolicy.prefersRegularGlass(
-                isDarkGlass: usesDarkGlass,
-                hasBackgroundImage: image != nil,
-                strongGlassTint: strongGlassTint
-            ) ? .regular : .clear
-            if glass.style != preferredStyle { glass.style = preferredStyle }
+            // `.clear` stays live and refractive while the host text app keeps key focus;
+            // `.regular` collapses into its inactive muted grey in non-activating panels.
+            if glass.style != .clear { glass.style = .clear }
             if glass.cornerRadius != radius { glass.cornerRadius = radius }
             if layer.cornerRadius != radius { layer.cornerRadius = radius }
-            let showsRim = GlassBackdropPolicy.showsSyntheticOuterRim(
-                requested: showsGlassRim,
-                isDarkGlass: usesDarkGlass
-            )
-            glassRim.isHidden = !showsRim
+            glassRim.isHidden = !showsGlassRim
             if glassRim.radius != radius { glassRim.radius = radius }
             glassRim.appearanceStyle = usesDarkGlass ? .darkOuterRim : .lightOuterGlass
             let tint: NSColor?

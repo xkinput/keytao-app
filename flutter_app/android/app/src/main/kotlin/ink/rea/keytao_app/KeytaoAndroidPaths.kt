@@ -64,8 +64,7 @@ object KeytaoAndroidPaths {
     }
 
     internal fun isUnlockedAndMounted(context: Context): Boolean =
-        (Build.VERSION.SDK_INT < Build.VERSION_CODES.N ||
-            context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) &&
+        context.getSystemService(UserManager::class.java)?.isUserUnlocked == true &&
             Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
 
     fun status(context: Context): StorageStatus {

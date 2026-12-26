@@ -2437,11 +2437,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun deleteSurroundingCodePoints(connection: android.view.inputmethod.InputConnection, count: Int): Boolean {
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-            connection.deleteSurroundingTextInCodePoints(count.coerceAtLeast(1), 0)
-        } else {
-            connection.deleteSurroundingText(count.coerceAtLeast(1), 0)
-        }
+        return connection.deleteSurroundingTextInCodePoints(count.coerceAtLeast(1), 0)
     }
 
     private fun discardRecentCommittedSuffix(deletedUnits: List<String>) {
@@ -3944,6 +3940,18 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         mainHandler.postDelayed(runnable, KeytaoVoiceInput.NO_SPEECH_TIMEOUT_MS)
     }
 
+    private fun retryVoiceAfterSilence(recognizer: SpeechRecognizer, token: Long): Boolean {
+        val remainingMs = voiceInput.consumePrematureNoSpeechRetry(token, SystemClock.elapsedRealtime()) ?: return false
+        refreshVoiceInput()
+        return try {
+            recognizer.startListening(createVoiceRecognitionIntent(remainingMs))
+            true
+        } catch (_: RuntimeException) {
+            // The engine rejected the immediate restart; the caller ends the session.
+            false
+        }
+    }
+
     private fun createVoiceRecognitionIntent(
         noSpeechWindowMs: Long = KeytaoVoiceInput.NO_SPEECH_TIMEOUT_MS,
     ): Intent {
@@ -4054,18 +4062,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 override fun onError(error: Int) = voiceInput.runIfCurrent(token) {
                     val isSilenceOrNoMatch = error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                         error == SpeechRecognizer.ERROR_NO_MATCH
-                    if (isSilenceOrNoMatch) {
-                        val remainingMs = voiceInput.consumePrematureNoSpeechRetry(token, SystemClock.elapsedRealtime())
-                        if (remainingMs != null) {
-                            refreshVoiceInput()
-                            try {
-                                recognizer.startListening(createVoiceRecognitionIntent(remainingMs))
-                                return@runIfCurrent
-                            } catch (_: RuntimeException) {
-                                // Fall through to cleanly stop if the engine rejects immediate restart.
-                            }
-                        }
-                    }
+                    if (isSilenceOrNoMatch && retryVoiceAfterSilence(recognizer, token)) return@runIfCurrent
                     cancelVoiceInput()
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                         KeytaoVoicePermissionActivity.hasPermission(this@KeytaoInputMethodService)
@@ -4078,18 +4075,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
                 override fun onResults(results: Bundle?) = voiceInput.runIfCurrent(token) {
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (text.isNullOrEmpty()) {
-                        val remainingMs = voiceInput.consumePrematureNoSpeechRetry(token, SystemClock.elapsedRealtime())
-                        if (remainingMs != null) {
-                            refreshVoiceInput()
-                            try {
-                                recognizer.startListening(createVoiceRecognitionIntent(remainingMs))
-                                return@runIfCurrent
-                            } catch (_: RuntimeException) {
-                                // Fall through to finish/cancel below.
-                            }
-                        }
-                    }
+                    if (text.isNullOrEmpty() && retryVoiceAfterSilence(recognizer, token)) return@runIfCurrent
                     val target = currentVoiceInputConnection()
                     val finalText = voiceInput.finish(token, target, text)
                     cancelVoiceInput()
@@ -4216,11 +4202,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return InlineCorrectionPlan(deleteUtf16, insertSuffix)
         }
         connection.finishComposingText()
-        val deleted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
-        } else {
-            connection.deleteSurroundingText(state.deleteBefore, 0)
-        }
+        val deleted = connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
         return if (deleted) InlineCorrectionPlan(state.deleteBefore, state.committed) else null
     }
 

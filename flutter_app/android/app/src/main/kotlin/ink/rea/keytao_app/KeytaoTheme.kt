@@ -245,14 +245,12 @@ class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
     }
     val isDark = mobile.getBoolean("isDark")
     val uiColorScheme = ui.getString("colorScheme")
-    val effectiveColorScheme = ui.getString("effectiveColorScheme")
     val accentColor = ui.optJSONObject("accentColor")?.toKeytaoColor()
         ?: candidateBar.themeColor("selectedLabelColor")
     val panelBackground = keyboard.themeColor("background")
     val panelBorder = key.borderColor
     val keyBackground = key.background
     val keyPressedBackground = key.pressedBackground
-    val keyPressedForeground = key.pressedForeground
     val keySelectedBackground = keyboard.getJSONObject("keyStates").getJSONObject("selected").themeColor("background")
     val keyForeground = key.foreground
     val keySelectedForeground = keyboard.getJSONObject("keyStates").getJSONObject("selected").themeColor("foreground")

@@ -10,13 +10,11 @@ class KeytaoRimeDeploymentQueueTest {
         val joined = mutableListOf<String>()
         assertTrue(harness.request(first))
         assertFalse(harness.request(joined))
-        assertTrue(harness.queue.rerun)
 
         harness.complete("original result")
         assertEquals(listOf("original result"), first)
         assertTrue(joined.isEmpty())
         assertTrue(harness.queue.running)
-        assertFalse(harness.queue.rerun)
 
         harness.complete("rerun result")
         assertEquals(listOf("rerun result"), joined)
@@ -51,7 +49,6 @@ class KeytaoRimeDeploymentQueueTest {
 
         assertEquals(listOf("success"), result)
         assertFalse(harness.queue.running)
-        assertFalse(harness.queue.rerun)
         assertTrue(harness.queue.requests.isEmpty())
         assertEquals(1, harness.runs)
         assertTrue(harness.request(mutableListOf()))
@@ -70,7 +67,6 @@ class KeytaoRimeDeploymentQueueTest {
             assertEquals(listOf(failure), first)
             assertTrue(joined.isEmpty())
             assertTrue(harness.queue.running)
-            assertFalse(harness.queue.rerun)
             harness.complete(failure)
 
             assertEquals(listOf(failure), joined)

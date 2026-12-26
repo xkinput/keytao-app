@@ -205,7 +205,6 @@ JNI 方法和通用层映射：
 | JNI 方法 | 通用层方法 |
 | --- | --- |
 | `nativeInit(userDir, sharedDir)` | `ImeRuntime::with_dirs()` + `init()` |
-| `nativeReload()` | `ImeRuntime::reload()` |
 | `nativeCreateSession()` | `ImeRuntime::create_session()` |
 | `nativeDestroySession(session)` | drop `ImeRuntimeSession` |
 | `nativeSessionState(session)` | `ImeRuntimeSession::state()` |
@@ -213,7 +212,6 @@ JNI 方法和通用层映射：
 | `nativeSelectCandidate(session, index)` | `ImeRuntimeSession::select_candidate()` |
 | `nativeChangePage(session, backward)` | `ImeRuntimeSession::change_page()` |
 | `nativeReset(session)` | `ImeRuntimeSession::reset()` |
-| `nativeGetAsciiMode(session)` | `ImeRuntimeSession::is_ascii_mode()` |
 | `nativeSetAsciiMode(session, enabled)` | `ImeRuntimeSession::set_ascii_mode()` |
 
 Rust 返回 JSON，Kotlin 只反序列化：
@@ -282,7 +280,7 @@ Rime 拒绝一个按键之前，往往已经把上一段组字提交掉了（`as
 
 硬键 solo Shift release 当前按通用基线处理：
 
-1. 无 Ctrl / Alt / Meta 的 Shift key down 记录 `shiftPressedWithoutKey=true`；release 也复核修饰键。输入框切换和结束输入会清除 pending，敏感或直通输入框不切换引擎模式。
+1. 无 Ctrl / Alt / Meta 的 Shift key down 记录到 `pendingModifierTap`；release 也复核修饰键。输入框切换和结束输入会清除 pending，敏感或直通输入框不切换引擎模式。
 2. 如果期间没有其它 keyDown，Shift key up 先发送对应 `XK_Shift_L` / `XK_Shift_R` 的 press（mask `0`）并应用可能的 commit，再发送 release（`RIME_RELEASE_MASK`）。`ascii_composer` 必须先观察到 press 才会执行 schema 的 `commit_code` 等切换规则，只有 release 会绕过这条路径。
 3. 如果 Rime 接受或返回的模式已变化，应用返回状态。不能在已切换的模式上再次执行 fallback，否则带 commit 的拒绝结果可能切换两次。
 4. 如果 Rime 不接受且模式没变，先应用可能存在的 commit，再调用 `setAsciiMode(!currentState.asciiMode)` 作为 fallback。
@@ -452,12 +450,12 @@ Android 只在部署全部成功后写入该文件。安装解压阶段只更新
 Flutter platform channel 调用 `KeytaoAndroidChannel.deployImeData()`，实际部署过程如下：
 
 1. App 主进程立即返回 UI 控制权并显示部署状态，不在 UI 线程运行 librime。
-2. `KeytaoRimeDeployClient` 先部署 `default.yaml`，再读取选中 schema 和编译后的 dependency graph。
-3. 每个 schema 都由 Manifest 中的 `:rime_deployer` Service 进程单独编译；该服务在 `onStartCommand` 立刻 `startForeground(dataSync)` 并显示「正在编译词库」通知，避免用户切走后被系统回收成一次假超时。结果通过 `ResultReceiver` 回到 App，进程随后退出。
+2. `KeytaoRimeDeployClient` 启动 `:rime_deploy_coordinator` 进程中的 `KeytaoRimeDeployService`；它合并排队的请求，每批只启动一次 `KeytaoRimeDeployWorkerService`。
+3. worker 在 `:rime_deployer` 进程中调用一次 `nativeDeployPackages()`，按 App 写好的计划文件部署全部方案包；两个服务都立刻 `startForeground(dataSync)` 并显示「正在编译词库」通知，避免用户切走后被系统回收成一次假超时。结果通过 `ResultReceiver` 回到 App，worker 进程随后退出。
 
    **偏离项**：编译结束后服务先 `stopForeground(STOP_FOREGROUND_REMOVE)` + `stopSelfResult()`，再 `Process.killProcess(myPid())`。原因是 librime 的词典编译器分配器在 `RimeFinalize()` 之后仍持有大块 native heap，主动结束这个专用进程是唯一能可靠归还内存的方式。影响范围仅限 `:rime_deployer` 进程，不影响 `:ime` 与 App 主进程；`KeytaoRimeDeployClient` 已经为进程退出留了 350ms 宽限。
 4. 星猫键道与天行键共用的 `liangfen` 只用于拆字反查。部署时临时关闭它无效的 essay preset，编译完成后恢复上游源文件，避免低内存设备为反查表加载整套短语语料。
-5. 所有主 schema 和依赖都完成后才写 `keytao-ime.reload` 并向前端返回真实方案名。
+5. 当前方案包部署成功后才写 `keytao-ime.reload`；返回给前端的只有成败、stamp 路径和错误信息，不含方案名。
 
 IME 侧在 `onStartInputView()` 调用 `engine.reloadIfNeeded()`：
 
@@ -472,16 +470,10 @@ IME 侧在 `onStartInputView()` 调用 `engine.reloadIfNeeded()`：
 
 ## 方案安装合并
 
-`KeytaoAndroidChannel.smartExtractZipToPrivate()` 保留兼容命令名，复用已有 Android 安装合并规则，目标目录仅为 `/sdcard/keytao`：
+`KeytaoAndroidChannel.smartExtractZipToPrivate()` 保留兼容命令名，只检查 `/sdcard/keytao` 可写并返回 `coreInstall`、`packageZipPath` 和 `packageRoot`。
+解压、生成文件和失败回滚由 Rust 核心作为一个事务完成；reload stamp 由后续成功部署写入。
 
-1. 打开传入 zip。
-2. 查找 `default.custom.yaml` / `default-custom.yaml`，和用户目录已有配置合并。
-3. 查找根目录 `rime.lua`，和用户目录已有 `rime.lua` 合并。
-4. 保留因 Lua 合并产生的重命名文件。
-5. 解压其它文件到用户目录。
-6. 返回 `mergedSchemas`、`logs` 和关键文件校验；reload stamp 由后续成功部署统一写入。
-
-写用户目录时使用 `safePrivateFile(root, relativePath)` 防止 zip slip。这里仍是 Android 文件安装 adapter；Rime 部署和 session 刷新仍由通用 runtime 完成。
+导入本地方案时使用 `safePrivateFile(root, relativePath)` 防止 zip slip。这里仍是 Android 文件安装 adapter；Rime 部署和 session 刷新仍由通用 runtime 完成。
 
 ### Easy English 附加方案体积
 
@@ -491,8 +483,7 @@ IME 侧在 `onStartInputView()` 调用 `engine.reloadIfNeeded()`：
 
 Flutter 主 App 相关命令：
 
-- `smartExtractZipToPrivate`：安装方案到唯一根目录 `/sdcard/keytao`。
-- `smartExtractZip`：仅向用户明确选择的 SAF 目录导出安装包，不再额外向 KeyTao 根目录写一份。
+- `smartExtractZipToPrivate`：检查唯一根目录 `/sdcard/keytao` 可写并返回安装参数，由 Rust 核心安装方案。
 - `deployImeData`：在短命部署进程中按 dependency graph 编译方案，全部成功后写 reload stamp，让 IME 下次激活时无部署重载。
 - `openPage` 软键动作：启动 `MainActivity`，通过 `keytao_page` extra 指定页面，例如 `settings` 或 `theme`。
 
@@ -533,7 +524,7 @@ Android 特有部分是软键盘布局、hint、上下滑手势和打开 App 页
 - 自绘键盘的无障碍虚拟节点（`ExploreByTouchHelper`）：键帽、候选、展开候选、工具栏都可被 TalkBack 触摸探索并双击激活。
 - 输入法切换出口：功能面板「切换输入法」/「输入法列表」，字母层 `123` 键长按切下一个输入法。
 - 剪贴板监听只在输入会话期间注册，并尊重 `ClipDescription.EXTRA_IS_SENSITIVE`。
-- 唯一共享数据目录 `/sdcard/keytao` + App 后台迁入旧应用目录，Manifest 声明所需文件访问权限。
+- 唯一共享数据目录 `/sdcard/keytao`，不迁移旧应用目录，Manifest 声明所需文件访问权限。
 - 部署服务以 `dataSync` 前台服务承载长耗时词库编译。
 - 生命周期回调不做 librime 初始化：目录探测、`nativeInit`、reload 检测在后台线程，配置与主题按签名缓存；剪贴板媒体的有界目录清理是隐私擦除所需的同步磁盘操作，媒体复制与解码仍在后台。
 - 硬键 solo Shift release 中英切换和 fallback。
@@ -615,7 +606,7 @@ cd flutter_app/android
 
 ### 方案源从哪来（种子化）
 
-生产代码在全新安装时**不会**种子化方案源，这是设计而不是 bug：Android 上方案由用户在 App 里安装（下载 release zip → `KeytaoAndroidChannel.smartExtractZipToPrivate()` 合并进用户目录）。APK 里的 `assets/keytao-rime-data` 只是 librime 的 **shared data**（`default.yaml`、`essay.txt`、`opencc/`、luna_pinyin 等），`KeytaoImeEngine.ensureBundledSharedData()` 把它复制到 `<userRoot>/rime-data` 当 shared data 用，它不含 `default.custom.yaml` 和 `keytao*.schema.yaml`，因此 `KeytaoAndroidPaths.hasInstalledSchema()` 依然是 false。
+生产代码在全新安装时**不会**种子化方案源，这是设计而不是 bug：Android 上方案由用户在 App 里安装（下载 release zip → `KeytaoAndroidChannel.smartExtractZipToPrivate()` 返回安装参数 → Rust 核心装入用户目录）。APK 里的 `assets/keytao-rime-data` 只是 librime 的 **shared data**（`default.yaml`、`essay.txt`、`opencc/`、luna_pinyin 等），`KeytaoImeEngine.ensureBundledSharedData()` 把它复制到 `<userRoot>/rime-data` 当 shared data 用，它不含 `default.custom.yaml` 和 `keytao*.schema.yaml`，因此 `KeytaoAndroidPaths.hasInstalledSchema()` 依然是 false。
 
 所以仪器化测试必须自己重建「装完方案」的状态，这件事收在 `androidTest/java/.../KeytaoSchemaFixture.kt`，按下面顺序取源：
 
@@ -653,7 +644,7 @@ cd flutter_app/android
 
 还可以继续收敛的部分：
 
-- `shouldBypassHardwareKey()` 与 solo Shift 规则目前在 Kotlin 中按通用规范实现；未来可以暴露 `keytao-core::key_policy` 的 JNI policy helper，避免每个平台重复维护 bypass 表。
+- solo Shift 规则（`pendingModifierTap`）目前在 Kotlin 中按通用规范实现；bypass 表已经由 `nativeShouldBypassKey()` 统一提供。
 - reload stamp 的路径与签名已经收敛到通用层（`nativeReloadStampPath` / `nativeReloadStampSignature`）；Kotlin 只负责在何时去问。
 - shared data/runtime 查找可以随 Android 发行闭包落成后收敛到 `keytao-core::default_shared_data_dir()` 或一个 Android 专用 Rust helper，减少 Kotlin 目录猜测。
 - Android 诊断 JSON 应尽量由 Rust 返回 core/runtime 状态，Kotlin 只补 Android framework 状态。
@@ -663,7 +654,7 @@ cd flutter_app/android
 - Android 分享将 `keytao-runtime-log-<yyyyMMdd-HHmm>.zip` 保存到公共 `Download/KeyTao`：API 29+ 使用 MediaStore Downloads 的 pending 握手，API 24–28 在用户授予旧版存储权限后写入并扫描；仅 MediaStore 插入失败时回退 FileProvider，每次分享清理本应用超过 7 天的导出，App 显示实际保存路径供手动附加。
 - 日志页已移除“复制最近 200 行”及大文本复制调用；保留分享、清空、刷新、开关与级别，桌面保留打开目录/复制路径，iOS 保留系统分享面板。
 
-Android 粗粒度事件经 `KeytaoRuntimeLog` → `KeytaoNativeBridge.rtLog` → `nativeLogEnabled` / `nativeLogEvent` 写入公共 NDJSON 日志。已有 `nativeInit` / `nativeReinitialize` 通过 core 的 `init_for_engine()` 初始化日志，进程命令行中的 `:ime` 映射为 `android-ime`；已有 `nativeDeployStep` 的 config/schema 部署入口显式使用 `android-deploy`。Flutter 初始化 Rust bridge 后通过 `adoptAppLogger` 让 Kotlin 使用现成日志实例，不为写日志额外初始化或部署 Rime。
+Android 粗粒度事件经 `KeytaoRuntimeLog` → `KeytaoNativeBridge.rtLog` → `nativeLogEnabled` / `nativeLogEvent` 写入公共 NDJSON 日志。已有 `nativeInit` / `nativeReinitialize` 通过 core 的 `init_for_engine()` 初始化日志，进程命令行中的 `:ime` 映射为 `android-ime`，`:rime_deployer` 映射为 `android-deploy`。Flutter 初始化 Rust bridge 后通过 `adoptAppLogger` 让 Kotlin 使用现成日志实例，不为写日志额外初始化或部署 Rime。
 
 | 挂点 | 事件与数据 |
 | --- | --- |
@@ -673,11 +664,11 @@ Android 粗粒度事件经 `KeytaoRuntimeLog` → `KeytaoNativeBridge.rtLog` →
 | `onTrimMemory` / `onLowMemory` | `mem_trim` 含系统 level；`mem_low` 只记录回调。内存快照只在 `onStartInputView`、`onFinishInputView`、`onTrimMemory` 采集 native heap、Java 已用 heap、`ActivityManager.MemoryInfo`；没有内存定时器 |
 | 输入与宿主 IPC | 硬键 down/up、软键 command.type、退格手势、direct commit、剪贴板读取/写入仅累计次数；`applyState` 仅记录本地耗时直方图 |
 | engine | `engine_warmup` 总耗时及 bundled data/defaults/config/theme 四个 `runCatching` 是否抛错；`engine_init` 含 deploy/reinitialize/success；`create_session`、`schema_switch` 耗时及成功标志；`stableSchemaState` 按 schema ID 缓存显示名，deploy/reload/select_schema 失效，`schema_name_resolve` 仅在实际解析时进入本地直方图 |
-| 部署 | client `start` → `finish` 的 `deploy` 总耗时、每次 `startStep` → `handleStepResult` 的 `deploy_step`（含失败/超时收尾）；service `runDeployment` 的 `deploy_step` 含 success/config_step/schema_count，不记录方案名或错误对象 |
+| 部署 | `KeytaoRimeDeployClient.runDeployment` 的 `deploy` 总耗时（含失败/超时收尾）和 success，不记录方案名或错误对象 |
 | 绘制与触摸 | `onDraw` 的 11 桶本地直方图；`ACTION_DOWN` 的 `rebuildInteractiveRects` 记录为本地 `touch_down_rebuild` 直方图；不增加 Choreographer |
 | 界面 | 面板打开/关闭、键盘层切换、完成的内容过渡分别记录 `panel_open` / `panel_close` / `layer_switch` / `content_transition` 耗时 |
 | 主题回退 | 空或无法解析的 resolved JSON 记录 `error/theme_resolve_failed` 后使用默认主题，不携带异常内容或路径 |
-| 原生库与 App | 加载库失败以固定 Logcat JSON 记录 `error/native_lib_missing`，不携带异常消息或路径；`MainActivity.onCreate` 记录 `app_create`，在 `super.onCreate` 之后及 `onResume` 检查现成原生日志是否已启用，满足时重放待发送事件，并保留固定 Logcat 回退 |
+| 原生库与 App | 加载库失败以固定 Logcat JSON 记录 `error/native_lib_missing`，不携带异常消息或路径；`MainActivity` 在 `super.onCreate` 之后及 `onResume` 检查现成原生日志是否已启用，满足时重放待发送事件，并保留固定 Logcat 回退 |
 
 `onFinishInputView` 汇总并清空输入计数、`apply_state`、`draw`、`touch_down_rebuild` 和 engine 的 `schema_name_resolve`；`onFinishInput` 补充收尾但不会重复已清空的汇总。engine 直方图使用自己的短锁，在会话结束当下截取并清零，随后在锁外发送汇总，不等待后台 reload 持有的 engine 锁，也不延迟到下一会话。汇总含 n/p50_ms/p95_ms/max_ms，draw 另含 frames/jank_gt_16ms；百分位是 11 桶估算值，max 为实际最大值。逐键、逐帧、逐触摸不跨 JNI，不输出逐键明细；command.type 采用固定白名单，未知类型只计入 other。
 
@@ -685,7 +676,7 @@ Android 粗粒度事件经 `KeytaoRuntimeLog` → `KeytaoNativeBridge.rtLog` →
 
 `KeytaoRuntimeLog.flush(200)` 通过 `nativeLogFlush` 调用 `runtime_log::flush_blocking`，在部署步骤最后事件之后、`Process.killProcess` 紧前及 IME `onDestroy` 收尾时最多等待 200 ms；helper 不抛异常、不为 flush 加载原生库，不执行 fsync，超时仍可能丢失尾部日志。
 
-App 的异步 setup 若晚于 `onCreate` / `onResume`，或日志当时为 Off，单一 `nativeLogEnabled` 不能区分“尚未初始化”和“已关闭”；Kotlin 会继续保留最多 32 条待发送事件，等下一个 App 粗粒度生命周期检查成功再重放，不加计时器、不触发 Rime 初始化、也不在 IME 初次 `onCreate` 提前加载原生库。因此早期 `app_create` 写入仍受 setup 与生命周期时序影响；三进程日志文件及实际落盘需要设备验证，不能从 Kotlin 构建通过推断。
+App 的异步 setup 若晚于 `onCreate` / `onResume`，或日志当时为 Off，单一 `nativeLogEnabled` 不能区分“尚未初始化”和“已关闭”；Kotlin 会继续保留最多 32 条待发送事件，等下一个 App 粗粒度生命周期检查成功再重放，不加计时器、不触发 Rime 初始化、也不在 IME 初次 `onCreate` 提前加载原生库。因此早期 App 事件的写入仍受 setup 与生命周期时序影响；三进程日志文件及实际落盘需要设备验证，不能从 Kotlin 构建通过推断。
 
 ## 排查入口
 

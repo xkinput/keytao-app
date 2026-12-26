@@ -90,14 +90,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test('page IDs stay stable and legacy debug IDs open about', () {
-    expect(AppPage.fromId('debug'), AppPage.about);
-    for (final page in AppPage.values) {
-      expect(AppPage.fromId(page.id), page);
-    }
-    expect(AppPage.fromId('unknown'), isNull);
-  });
-
   for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {
     const nextPage = AppPage.skin;
     testWidgets('tabs are visible in order on ${platform.name}', (
@@ -242,8 +234,7 @@ void main() {
       }
 
 
-      expect(AppPage.fromId('scheme'), AppPage.scheme);
-      controller.selectPage(AppPage.fromId('scheme')!);
+      controller.selectPage(AppPage.scheme);
       await tester.pumpAndSettle();
       expect(controller.activePage, AppPage.input);
       expect(find.byKey(const PageStorageKey('ime')), findsOneWidget);

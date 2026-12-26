@@ -36,7 +36,6 @@ Unicode true
 ; Match Tauri's perMachine x64 defaults. The publisher defaults to the
 ; second component of ink.rea.keytao-app, not the Cargo authors field.
 !define PRODUCTNAME "KeyTao"
-!define MANUFACTURER "rea"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KeyTao"
 !define MANUPRODUCTKEY "Software\rea\KeyTao"
 !define KEYTAO_IME_SERVER_EXE "keytao-windows-ime-server.exe"

@@ -476,7 +476,7 @@ class _DeploymentActivity extends StatelessWidget {
         if (_showActiveDeploySteps(c))
           DeploySteps(controller: c)
         else if (c.startupStatus case final label?)
-          InstallProgressView(active: true, message: label),
+          InstallProgressView(message: label),
         if (failure != null) ...[
           ErrorMessage(failure),
           Align(
@@ -1012,12 +1012,6 @@ class _CurrentSchemeHero extends StatelessWidget {
                               ),
                             ),
                           ),
-                          contentStyle: const FButtonContentStyleDelta.delta(
-                            constraints: BoxConstraints(
-                              minWidth: 44,
-                              minHeight: 44,
-                            ),
-                          ),
                         ),
                         child: Icon(
                           AppIcons.dots,
@@ -1078,7 +1072,6 @@ class _CurrentSchemeHero extends StatelessWidget {
           ],
           if (c.isImportingLibjd)
             InstallProgressView(
-              active: true,
               progress: c.installProgress,
               fraction: c.installFraction,
               message: c.progress,

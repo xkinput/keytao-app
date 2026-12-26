@@ -527,10 +527,6 @@ data class KeytaoAndroidImeConfig(
             }.getOrDefault(false)
         }
 
-        private fun parse(json: String, defaultJson: String): KeytaoAndroidImeConfig {
-            return parseRoot(JSONObject(json), JSONObject(defaultJson))
-        }
-
         private fun parseRoot(
             root: JSONObject,
             fallbackRoot: JSONObject?,

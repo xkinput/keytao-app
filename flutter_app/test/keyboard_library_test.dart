@@ -335,7 +335,7 @@ class _RecommendationCore extends FakeCore {
 
 void main() {
   testWidgets(
-    'a symbol strip scrolls without typing and taps the visible item',
+    'a symbol strip scrolls to its last item',
     (tester) async {
       final controller = ViewController(BridgePlatform.android);
       addTearDown(controller.dispose);
@@ -345,7 +345,6 @@ void main() {
         fontSize: 20,
         systemDark: false,
       );
-      final typed = <String>[];
       await tester.pumpWidget(
         _testApp(
           MobileKeyboardPreview(
@@ -368,19 +367,18 @@ void main() {
                 ],
               ],
             },
-            onStackItemTap: (item) => typed.add(item['value'] as String),
+            onKeyTap: (_, _) {},
           ),
         ),
       );
-      await tester.tap(find.text('s0'));
+      expect(find.text('s0').hitTestable(), findsOneWidget);
+      expect(find.text('s7').hitTestable(), findsNothing);
       await tester.drag(
         find.byKey(const ValueKey('keyboard-preview-key-strip')),
         const Offset(0, -550),
       );
       await tester.pumpAndSettle();
-      expect(typed, ['0']);
-      await tester.tap(find.text('s7').hitTestable());
-      expect(typed, ['0', '7']);
+      expect(find.text('s7').hitTestable(), findsOneWidget);
     },
   );
   test(

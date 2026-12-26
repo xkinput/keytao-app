@@ -187,18 +187,6 @@ source=$source
 EOF
 }
 
-write_opencc_metadata() {
-    local destination="$1"
-    local version="$2"
-    local source="$3"
-    version="$(normalize_version_tag "$version")"
-    [ -n "$version" ] || return 0
-    cat > "$destination/opencc-release.txt" <<EOF
-version=$version
-source=$source
-EOF
-}
-
 metadata_root_for_data_dir() {
     local data_dir="$1"
     dirname "$(dirname "$data_dir")"
@@ -876,10 +864,6 @@ import_fcitx5_rime() {
     import_apk "${args[@]}"
 }
 
-import_trime() {
-    die "import-trime is disabled: Trime ships librime_jni.so, a Trime Java JNI wrapper. Use import-fcitx5-rime or import-sdk with a pure Android librime.so."
-}
-
 sync_one() {
     local abi="$1"
     verify_one "$abi"
@@ -1083,7 +1067,6 @@ case "$COMMAND" in
     import-sdk) import_sdk "$@" ;;
     import-apk) import_apk "$@" ;;
     import-fcitx5-rime) import_fcitx5_rime "$@" ;;
-    import-trime) import_trime "$@" ;;
     sync) sync_runtime "$@" ;;
     verify) verify_runtime "$@" ;;
     env) print_env "$@" ;;

@@ -73,7 +73,6 @@ void main() {
         AppStrings.iosKeyboardStatusRefresh,
         AppStrings.iosKeyboardReady,
         AppStrings.iosGlobe,
-        AppStrings.iosInstallDeploy,
       ]) {
         expect(
           find.text(text),

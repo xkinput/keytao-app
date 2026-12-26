@@ -113,8 +113,8 @@ read-only previews, Continue/section stopping,
 upgrade recovery, loaded-DLL replacement, Unicode reports and silent exit codes.
 The replacement test also requires LLVM/clang and leaves the system reboot
 deletion queue untouched. The fixtures never
-launch the real installer or stop a user application. All checks also run in
-the Windows release workflow.
+launch the real installer or stop a user application. The three PowerShell
+tests also run in the Windows release workflow; the two offline checks do not.
 
 ## Required Windows CI and device acceptance
 

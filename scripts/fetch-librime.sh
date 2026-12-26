@@ -678,8 +678,6 @@ EOF
         echo "  note: Android IME now links native librime through keytao-core."
         echo "  note: this script only prepares rime-data."
         echo "  note: import/sync Android ABI native libraries with scripts/android-librime-runtime.sh."
-    else
-        echo "  note: the current iOS app path does not link a native librime SDK."
     fi
 }
 

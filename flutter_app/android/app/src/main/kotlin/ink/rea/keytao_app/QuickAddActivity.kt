@@ -73,7 +73,7 @@ class QuickAddActivity : Activity() {
             val popupEngine = FlutterEngine(this).also { engine = it }
             val messenger = popupEngine.dartExecutor.binaryMessenger
             val host = MethodChannel(messenger, "keytao/android")
-            androidChannel = KeytaoAndroidChannel(this, host).also { host.setMethodCallHandler(it) }
+            androidChannel = KeytaoAndroidChannel(this).also { host.setMethodCallHandler(it) }
             var request: Map<String, String>? =
                 fields.mapNotNull { field -> intent.getStringExtra(field)?.let { field to it } }.toMap()
             MethodChannel(messenger, channelName).setMethodCallHandler { call, result ->

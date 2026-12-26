@@ -10,51 +10,43 @@ import 'app_icons.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-const _defaultLearningSentences = <({String id, String title, String text, String source})>[
+const _defaultLearningSentences = <({String title, String text, String source})>[
   (
-    id: 'builtin:1',
     title: '夜色与节奏',
     text: '夜色落下来时，桌前只剩下屏幕的光和键盘轻微的回声。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:2',
     title: '呼吸与专注',
     text: '输入更像是在整理呼吸、整理节奏，也整理自己看待错误的方式。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:3',
     title: '稳步重复',
     text: '看准字词，确认编码，按下去，再检查自己是不是在急躁里偷了步骤。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:4',
     title: '没有迟疑',
     text: '眼睛知道自己在看什么，手指知道下一步应该去哪里。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:5',
     title: '安静推进',
     text: '今天比昨天更稳一点，明天又比今天更完整一点。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:6',
     title: '春风词组',
     text: '春风吹过山野，清晨的阳光照亮了远方的路途。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:7',
     title: '高效沟通',
     text: '先理解编码规则，再通过高频词组建立自然的肌肉记忆。',
     source: 'builtin',
   ),
   (
-    id: 'builtin:8',
     title: '常用短句',
     text: '收到消息后会尽快处理，有新的进展我第一时间同步给你。',
     source: 'builtin',
@@ -63,13 +55,11 @@ const _defaultLearningSentences = <({String id, String title, String text, Strin
 
 class _LearningSentenceItem {
   const _LearningSentenceItem({
-    required this.id,
     required this.title,
     required this.text,
     required this.source,
   });
 
-  final String id;
   final String title;
   final String text;
   final String source;
@@ -83,8 +73,6 @@ class _LearningSegmentItem {
     required this.codes,
     required this.isPhrase,
     required this.missing,
-    required this.autoCommit,
-    required this.candidateIndex,
   });
 
   final String text;
@@ -93,18 +81,14 @@ class _LearningSegmentItem {
   final List<String> codes;
   final bool isPhrase;
   final bool missing;
-  final bool autoCommit;
-  final int candidateIndex;
 }
 
 class _VisibleWordEntry {
   const _VisibleWordEntry({
-    required this.learnableIndex,
     required this.segment,
     required this.trailingPunct,
   });
 
-  final int learnableIndex;
   final _LearningSegmentItem segment;
   final String trailingPunct;
 }
@@ -220,11 +204,6 @@ Future<void> showLearningPage(
   ),
 );
 
-Future<void> openLearningPage(
-  BuildContext context, {
-  required AppController controller,
-}) => showLearningPage(context, controller: controller);
-
 class LearningPage extends StatefulWidget {
   const LearningPage({super.key, required this.controller});
 
@@ -273,7 +252,6 @@ class _LearningPageState extends State<LearningPage> {
     _sentences = [
       for (final item in _defaultLearningSentences)
         _LearningSentenceItem(
-          id: item.id,
           title: item.title,
           text: item.text,
           source: item.source,
@@ -403,8 +381,6 @@ class _LearningPageState extends State<LearningPage> {
                   .toList(),
               isPhrase: m['isPhrase'] == true,
               missing: m['missing'] == true,
-              autoCommit: m['autoCommit'] == true,
-              candidateIndex: (m['candidateIndex'] as num?)?.toInt() ?? 0,
             ),
           )
           .toList();
@@ -425,7 +401,6 @@ class _LearningPageState extends State<LearningPage> {
         }
         entries.add(
           _VisibleWordEntry(
-            learnableIndex: entries.length,
             segment: seg,
             trailingPunct: punct.toString(),
           ),
@@ -529,7 +504,7 @@ class _LearningPageState extends State<LearningPage> {
 
     if (_sentenceCompleted) {
       if (keyId == ' ' || keyId == 'enter') {
-        _switchSentence(next: true);
+        _switchSentence();
       }
       return;
     }
@@ -682,7 +657,7 @@ class _LearningPageState extends State<LearningPage> {
     return null;
   }
 
-  void _switchSentence({required bool next, bool randomPick = false}) {
+  void _switchSentence({bool randomPick = false}) {
     _autoNextSentenceTimer?.cancel();
     if (_sentences.length <= 1) {
       unawaited(_planCurrentSentence());
@@ -694,14 +669,13 @@ class _LearningPageState extends State<LearningPage> {
         target = _random.nextInt(_sentences.length);
       }
     } else {
-      target = (_sentenceIndex + (next ? 1 : -1)) % _sentences.length;
-      if (target < 0) target += _sentences.length;
+      target = (_sentenceIndex + 1) % _sentences.length;
     }
     setState(() => _sentenceIndex = target);
     unawaited(_planCurrentSentence());
   }
 
-  Future<void> _fetchRemoteSentences({bool refresh = false}) async {
+  Future<void> _fetchRemoteSentences() async {
     if (_fetchingRemote) return;
     setState(() {
       _fetchingRemote = true;
@@ -709,14 +683,13 @@ class _LearningPageState extends State<LearningPage> {
     });
     try {
       final raw = await widget.controller.fetchLearningSentences(
-        refresh: refresh,
+        refresh: true,
       );
       if (!mounted) return;
       final list = (raw['sentences'] as List? ?? const [])
           .whereType<Map>()
           .map(
             (m) => _LearningSentenceItem(
-              id: m['id'] as String? ?? '',
               title: m['title'] as String? ?? '练习句子',
               text: m['text'] as String? ?? '',
               source: m['source'] as String? ?? 'builtin',
@@ -770,7 +743,6 @@ class _LearningPageState extends State<LearningPage> {
     );
     if (!mounted || submitted == null || submitted.isEmpty) return;
     final item = _LearningSentenceItem(
-      id: 'custom:${DateTime.now().millisecondsSinceEpoch}',
       title: '自定义句子',
       text: submitted,
       source: 'custom',
@@ -798,15 +770,13 @@ class _LearningPageState extends State<LearningPage> {
         '换一句',
         key: const ValueKey('learning-random-sentence'),
         compact: true,
-        onPress: () => _switchSentence(next: true, randomPick: true),
+        onPress: () => _switchSentence(randomPick: true),
       ),
       ActionButton(
         _fetchingRemote ? '拉取中…' : '在线句库',
         key: const ValueKey('learning-fetch-remote'),
         compact: true,
-        onPress: _fetchingRemote
-            ? null
-            : () => _fetchRemoteSentences(refresh: true),
+        onPress: _fetchingRemote ? null : _fetchRemoteSentences,
       ),
       ActionButton(
         '自定义',

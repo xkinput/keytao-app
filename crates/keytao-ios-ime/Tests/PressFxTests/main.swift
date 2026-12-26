@@ -194,7 +194,7 @@ neighbors.start(shake, keyIndex: 0, origin: origin, keyRect: source, keyboardRec
                 allowsShake: false)
 expect(neighbors.shake?.started == 12.01, "slide retarget does not restart shake")
 neighbors.clearSnapshots()
-expect(neighbors.snapshotExpiry == nil && neighbors.shake != nil, "snapshot teardown leaves shake live")
+expect(neighbors.near.isEmpty && neighbors.wave == nil && neighbors.domino == nil && neighbors.shake != nil, "snapshot teardown leaves shake live")
 neighbors.prune(now: 13)
 expect(neighbors.shake == nil, "the finished shake leaves no live timeline")
 

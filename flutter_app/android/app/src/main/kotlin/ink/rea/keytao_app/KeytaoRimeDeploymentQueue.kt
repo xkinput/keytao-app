@@ -7,7 +7,6 @@ internal class KeytaoRimeDeploymentQueue<T> {
 
     val running: Boolean get() = current.isNotEmpty()
     val requests: List<T> get() = current
-    val rerun: Boolean get() = pending.isNotEmpty()
 
     fun enqueue(request: T): Boolean {
         if (running) {

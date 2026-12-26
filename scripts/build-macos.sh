@@ -65,7 +65,6 @@ find_rime_prefix() {
     for prefix in \
         "${RIME_PREFIX:-}" \
         "$VENDOR_DIR" \
-        "/tmp/keytao-librime" \
         "/opt/homebrew/opt/librime" \
         "/usr/local/opt/librime" \
         "/run/current-system/sw"; do
@@ -84,7 +83,6 @@ find_rime_data_dir() {
         "${RIME_SHARED_DATA_DIR:-}" \
         "${RIME_DATA_DIR:-}" \
         "$VENDOR_DIR/rime-data" \
-        "$PROJECT_DIR/vendor/rime-data" \
         "/Library/Input Methods/Squirrel.app/Contents/SharedSupport" \
         "/opt/homebrew/share/rime-data" \
         "/usr/local/share/rime-data"; do

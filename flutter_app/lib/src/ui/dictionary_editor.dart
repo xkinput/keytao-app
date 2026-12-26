@@ -15,21 +15,9 @@ import 'widgets.dart';
 
 Future<void> openDictionaryEditor(
   BuildContext context,
-  AppController controller, {
-  String? packageKey,
-  String? schema,
-  String? code,
-  String? word,
-}) => Navigator.of(context).push<void>(
-  MaterialPageRoute(
-    builder: (_) => DictionaryEditor(
-      controller: controller,
-      initialPackage: packageKey,
-      initialSchema: schema,
-      initialCode: code,
-      initialWord: word,
-    ),
-  ),
+  AppController controller,
+) => Navigator.of(context).push<void>(
+  MaterialPageRoute(builder: (_) => DictionaryEditor(controller: controller)),
 );
 
 Future<void> showShortcutWordEditor(

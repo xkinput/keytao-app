@@ -430,7 +430,6 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                     _DemoStageViewport(
                       kind: spec.demo,
                       stage: stage,
-                      phase: _controller.value,
                     ),
                     Row(
                       children: [
@@ -516,15 +515,10 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
 }
 
 class _DemoStageViewport extends StatelessWidget {
-  const _DemoStageViewport({
-    required this.kind,
-    required this.stage,
-    required this.phase,
-  });
+  const _DemoStageViewport({required this.kind, required this.stage});
 
   final _DemoKind kind;
   final int stage;
-  final double phase;
 
   @override
   Widget build(BuildContext context) {
@@ -638,7 +632,7 @@ class _DemoStageViewport extends StatelessWidget {
             2 => _CloudCapsule(
               key: const ValueKey('corr-card'),
               showTabKeycap: true,
-              child: _CorrectionChip(wrong: '格试', fixed: '格式', selected: true),
+              child: _CorrectionChip(wrong: '格试', fixed: '格式'),
             ),
             3 => _HintChip(
               key: const ValueKey('corr-done'),
@@ -702,11 +696,7 @@ class _DemoStageViewport extends StatelessWidget {
             2 => _CloudCapsule(
               key: const ValueKey('pre-corr'),
               showTabKeycap: true,
-              child: _CorrectionChip(
-                wrong: 'Documetn',
-                fixed: 'Document',
-                selected: true,
-              ),
+              child: _CorrectionChip(wrong: 'Documetn', fixed: 'Document'),
             ),
             3 => _HintChip(
               key: const ValueKey('pre-done'),
@@ -1128,7 +1118,7 @@ class _DemoStageViewport extends StatelessWidget {
               key: const ValueKey('mc-2'),
               children: [
                 _AiSparkleIndicator(color: colors.primary, loading: false, size: 15),
-                _CorrectionChip(wrong: '吃反', fixed: '吃饭', selected: true),
+                _CorrectionChip(wrong: '吃反', fixed: '吃饭'),
               ],
             ),
             3 => _HintChip(
@@ -1379,15 +1369,10 @@ class _CandidateChip extends StatelessWidget {
 }
 
 class _CorrectionChip extends StatelessWidget {
-  const _CorrectionChip({
-    required this.wrong,
-    required this.fixed,
-    this.selected = false,
-  });
+  const _CorrectionChip({required this.wrong, required this.fixed});
 
   final String wrong;
   final String fixed;
-  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -1395,9 +1380,7 @@ class _CorrectionChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: selected
-            ? colors.primary.withValues(alpha: 0.14)
-            : colors.secondary,
+        color: colors.primary.withValues(alpha: 0.14),
         borderRadius: BorderRadius.circular(6),
       ),
       child: RichText(

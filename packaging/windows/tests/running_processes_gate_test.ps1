@@ -12,12 +12,8 @@ $nsisCommand = Get-Command $MakeNsis -ErrorAction SilentlyContinue
 if ($nsisCommand) {
     $MakeNsis = $nsisCommand.Source
 } elseif ($MakeNsis -eq 'makensis.exe') {
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
-        (Join-Path $env:LOCALAPPDATA 'tauri\NSIS\makensis.exe')
-    )
-    $MakeNsis = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (-not $MakeNsis) { throw 'NSIS was not found. Pass -MakeNsis with its executable path.' }
+    $MakeNsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+    if (-not (Test-Path -LiteralPath $MakeNsis)) { throw 'NSIS was not found. Pass -MakeNsis with its executable path.' }
 } else {
     throw "NSIS was not found: $MakeNsis"
 }

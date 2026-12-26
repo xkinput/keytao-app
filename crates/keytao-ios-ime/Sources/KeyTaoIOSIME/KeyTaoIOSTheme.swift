@@ -503,16 +503,6 @@ enum KeyTaoIOSThemeResolver {
     ) -> KeyTaoImeTheme {
         decode(json: resolveJson(userThemePath: userThemePath, systemColorScheme: systemColorScheme)) ?? .fallback
     }
-
-    private static func withOptionalCString<Result>(
-        _ value: String?,
-        _ body: (UnsafePointer<CChar>?) -> Result
-    ) -> Result {
-        if let value {
-            return value.withCString { body($0) }
-        }
-        return body(nil)
-    }
 }
 
 extension UIFont {

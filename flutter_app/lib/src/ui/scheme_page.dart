@@ -9,14 +9,14 @@ import '../app/builtin_schemes.dart';
 import '../app/controller.dart';
 import '../app/options.dart';
 import '../rust/api/core.dart' show GrammarModelItemDto;
-import '../rust/api/types.dart' show BridgePlatform, PackageSchemaDto;
+import '../rust/api/types.dart' show PackageSchemaDto;
 import 'git_scheme_dialog.dart';
 import 'model_parameter_dialog.dart';
 import 'progress.dart';
 import 'package_orphans.dart';
 import 'package_schema_selection.dart';
 import 'app_icons.dart';
-import 'settings.dart' show SchemaSwitchesSection, showCloudPackageTransfer;
+import 'settings.dart' show showCloudPackageTransfer;
 import 'theme.dart';
 import 'user_words.dart';
 import 'widgets.dart';
@@ -142,124 +142,6 @@ void showChangelog(BuildContext context, AppController c, String body) {
       ),
     ),
   );
-}
-
-class SchemePage extends StatelessWidget {
-  const SchemePage({super.key, required this.controller});
-  final AppController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = controller;
-    final grid = HairlineGridSection(
-      columnCount: 1,
-      children: [
-        if (c.deployWarning case final warning?)
-          HairlineGridCell(
-            child: StatusMessage(
-              warning,
-              icon: AppIcons.alertTriangle,
-              color: warningColor(context),
-            ),
-          ),
-        if (c.userWordsReport != null || c.userWordsReportError != null)
-          UserWordsNotice(controller: c),
-        if (c.info.platform != BridgePlatform.macOs)
-          SchemeLibrarySections(controller: c),
-        HairlineGridCell(
-          child: Section(
-            title: c.prefersLibjd ? '词库转换' : AppStrings.deploy,
-            children: [
-              if (c.packageError case final error?) ErrorMessage(error),
-              if (c.schemeSyncError case final error?) ErrorMessage(error),
-              if (!c.prefersLibjd)
-                ValueRow(AppStrings.directory, c.activeSchemeDir),
-              if (c.prefersLibjd)
-                StatusMessage(c.isUsingLibjd ? '当前方案已转换' : '下载或导入方案后自动转换')
-              else if (c.localStatusLine case final status?)
-                StatusMessage(
-                  '$status${c.localSchemaIds == null ? '' : ' ${c.localSchemaIds}'}',
-                  icon: c.local!.deployed
-                      ? AppIcons.circleCheck
-                      : c.local!.installed
-                      ? AppIcons.alertTriangle
-                      : AppIcons.infoCircle,
-                  color: c.local!.deployed
-                      ? successColor(context)
-                      : c.local!.installed
-                      ? warningColor(context)
-                      : null,
-                ),
-              ActionRow(
-                children: [
-                  if (c.canCancelDownload && !c.isManagingLibjd)
-                    ActionButton(AppStrings.cancel, onPress: c.cancelDownload),
-                  if (!c.prefersLibjd)
-                    ActionButton(
-                      c.isDeploying ? AppStrings.deploying : AppStrings.deploy,
-                      icon: AppIcons.playerPlay,
-                      loading: c.isDeploying,
-                      tooltip: c.deployTooltip,
-                      onPress: c.canDeploy ? c.deploy : null,
-                    ),
-                  ActionButton(
-                    AppStrings.checkLocal,
-                    icon: AppIcons.refresh,
-                    onPress: c.busyOutsideDeployment ? null : c.refreshWorkspace,
-                  ),
-                  ActionButton(
-                    AppStrings.openDirectory,
-                    icon: AppIcons.folderOpen,
-                    onPress: c.isAndroid || c.busyOutsideDeployment
-                        ? null
-                        : c.openActiveSchemeDirectory,
-                  ),
-                  if (!c.isMobile && !c.prefersLibjd)
-                    ActionButton(
-                      AppStrings.dictManager,
-                      onPress: c.canOpenDictionaryManager
-                          ? c.openDictionaryManager
-                          : null,
-                    ),
-                ],
-              ),
-              if (c.installError case final error?) ErrorMessage(error),
-              if (c.isInstalling || c.checkingStorage)
-                InstallProgressView(
-                  active: true,
-                  progress: c.installProgress,
-                  fraction: c.installFraction,
-                  message: c.progress,
-                ),
-              if (!c.prefersLibjd && c.deploySteps.isNotEmpty)
-                DeploySteps(controller: c),
-              if (c.operationLogCount > 0)
-                ActionRow(children: [OperationLogButton(controller: c)]),
-            ],
-          ),
-        ),
-        if (c.info.platform != BridgePlatform.macOs &&
-            c.hasUsableBuild &&
-            !c.usesLibjd(c.activeSchemeKey) &&
-            (c.schemaSwitches.isNotEmpty || c.schemaSwitchError != null))
-          HairlineGridCell(child: SchemaSwitchesSection(controller: c)),
-        HairlineGridCell(
-          child: const FTextField(
-            hint: AppStrings.testInput,
-            minLines: 3,
-            maxLines: 5,
-          ),
-        ),
-      ],
-    );
-    return AppPageBody(
-      controller: c,
-      page: AppPage.scheme,
-      fullWidth: true,
-      spacing: 0,
-      children: [grid],
-    );
-  }
 }
 
 class SchemeLibrarySections extends StatefulWidget {
@@ -678,7 +560,6 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
       return SchemePackageRow(
         controller: c,
         schemeKey: key,
-        showSource: false,
         onActivate: () => _activate(key),
       );
     }
@@ -1365,14 +1246,10 @@ class SchemePackageRow extends StatelessWidget {
     required this.controller,
     required this.schemeKey,
     this.onActivate,
-    this.compact = false,
-    this.showSource = true,
   });
   final AppController controller;
   final String schemeKey;
   final VoidCallback? onActivate;
-  final bool compact;
-  final bool showSource;
 
   @override
   Widget build(BuildContext context) =>
@@ -1488,13 +1365,12 @@ class SchemePackageRow extends StatelessWidget {
     final installingDownload = installing && !c.isImportingLibjd;
     final installPercent = c.installProgress?.percent;
     final actions = ActionRow(
-      keepPairTogether: mobile && !compact,
+      keepPairTogether: mobile,
       children: [
-        if (schemeKey == 'keytao' && showSource) _SchemeSource(controller: c),
         if (update != null && !installingDownload && !removing)
           ActionButton(
             '更新',
-            compact: mobile && !compact,
+            compact: mobile,
             primary: !needsDeploy,
             icon: AppIcons.circleArrowUp,
             iconOnly: mobile,
@@ -1503,7 +1379,7 @@ class SchemePackageRow extends StatelessWidget {
         if (removing)
           ActionButton(
             '正在卸载…',
-            compact: mobile && !compact,
+            compact: mobile,
             iconOnly: mobile,
             loading: true,
           )
@@ -1516,7 +1392,7 @@ class SchemePackageRow extends StatelessWidget {
                 : (installPercent != null && installPercent > 0
                       ? '${AppStrings.installing} $installPercent%'
                       : AppStrings.installing),
-            compact: mobile && !compact,
+            compact: mobile,
             icon: c.canCancelDownload ? AppIcons.x : null,
             loading: !c.canCancelDownload,
             onPress: c.canCancelDownload ? c.cancelDownload : null,
@@ -1525,13 +1401,13 @@ class SchemePackageRow extends StatelessWidget {
           ActionButton(
             deployLabel,
             primary: true,
-            compact: mobile && !compact,
+            compact: mobile,
             loading: deploying,
           )
         else if (!isLocal && package == null)
           ActionButton(
             '下载',
-            compact: mobile && !compact,
+            compact: mobile,
             primary: false,
             icon: AppIcons.download,
             iconOnly: mobile,
@@ -1547,7 +1423,7 @@ class SchemePackageRow extends StatelessWidget {
                 ? AppStrings.deploy
                 : '使用',
             primary: !inUse && (needsDeploy || update == null),
-            compact: mobile && !compact,
+            compact: mobile,
             success: inUse,
             icon: inUse ? AppIcons.check : AppIcons.playerPlay,
             iconOnly: mobile,
@@ -1560,7 +1436,7 @@ class SchemePackageRow extends StatelessWidget {
         else if (package != null && !isLocal)
           ActionButton(
             '下载',
-            compact: mobile && !compact,
+            compact: mobile,
             icon: AppIcons.download,
             iconOnly: mobile,
             onPress: c.busy ? null : () => c.downloadSchemePackage(schemeKey),
@@ -1811,7 +1687,7 @@ class SchemePackageRow extends StatelessWidget {
         fontSize: 17,
         height: 1.1,
         fontWeight: FontWeight.w700,
-        letterSpacing: compact ? 0 : -.34,
+        letterSpacing: -.34,
       ),
     );
     final title = xmjdVariant == null
@@ -1861,128 +1737,75 @@ class SchemePackageRow extends StatelessWidget {
         : !inUse && deployLabel == null && update != null
         ? StatusPill('可更新', color: ChromeAccent.of(context))
         : null;
-    final metadata = Wrap(
+    final heading = Row(
       spacing: 6,
-      runSpacing: 4,
-      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        ?sourceLabel,
-        if (version != null && version.isNotEmpty)
-          Text(
-            version,
-            style: context.theme.typography.body.sm.copyWith(
-              color: palette.muted,
-            ),
-          ),
-        if (package == null && schemeAssets[schemeKey] != null)
-          Text(
-            schemeAssets[schemeKey]!,
-            style: context.theme.typography.body.sm.copyWith(
-              color: palette.muted,
-            ),
-          ),
-        if (update != null)
-          Text(
-            '→ ${update.latestVersion}',
-            style: context.theme.typography.body.sm.copyWith(
-              color: palette.muted,
-            ),
-          ),
-        if (compact && state != null) state,
+        Flexible(child: title),
+        if (!mobile) ?state,
       ],
     );
-    final heading = compact
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                spacing: 8,
-                children: [
-                  if (hasLogo)
-                    SchemaLogo(
-                      controller: c,
-                      size: 24,
-                      schemeKey: schemeKey,
-                      appLogoFallback: false,
-                    ),
-                  Flexible(child: title),
-                ],
-              ),
-              metadata,
-            ],
-          )
-        : Row(
-            spacing: 6,
-            children: [
-              Flexible(child: title),
-              if (!mobile) ?state,
-            ],
-          );
     return Column(
       key: ValueKey('scheme-package-$schemeKey'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (compact)
-          heading
-        else
-          _SchemeCardHeader(
-            heading: heading,
-            metadata: Row(
-              children: [
-                _CardStamp(
-                  label: name.characters.first,
-                  child: hasLogo
-                      ? SchemaLogo(
-                          controller: c,
-                          size: 28,
-                          schemeKey: schemeKey,
-                          appLogoFallback: false,
-                        )
-                      : null,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Wrap(
-                    alignment: WrapAlignment.end,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      ?sourceLabel,
-                      if (version != null && version.isNotEmpty)
-                        Text(
-                          version,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: context.theme.typography.body.sm.copyWith(
-                            color: inUse && !mobile
-                                ? ChromeAccent.readableOn(
-                                    ChromeAccent.of(context),
-                                    palette.surface,
-                                  )
-                                : palette.muted,
-                            fontSize: mobile ? 12 : 13,
-                            fontWeight: inUse && !mobile
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                          ),
+        _SchemeCardHeader(
+          heading: heading,
+          metadata: Row(
+            children: [
+              _CardStamp(
+                label: name.characters.first,
+                child: hasLogo
+                    ? SchemaLogo(
+                        controller: c,
+                        size: 28,
+                        schemeKey: schemeKey,
+                        appLogoFallback: false,
+                      )
+                    : null,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    ?sourceLabel,
+                    if (version != null && version.isNotEmpty)
+                      Text(
+                        version,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.theme.typography.body.sm.copyWith(
+                          color: inUse && !mobile
+                              ? ChromeAccent.readableOn(
+                                  ChromeAccent.of(context),
+                                  palette.surface,
+                                )
+                              : palette.muted,
+                          fontSize: mobile ? 12 : 13,
+                          fontWeight: inUse && !mobile
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                         ),
-                      if (update != null)
-                        Text(
-                          '→ ${update.latestVersion}',
-                          style: context.theme.typography.body.sm.copyWith(
-                            color: palette.muted,
-                            fontSize: mobile ? 12 : 13,
-                          ),
+                      ),
+                    if (update != null)
+                      Text(
+                        '→ ${update.latestVersion}',
+                        style: context.theme.typography.body.sm.copyWith(
+                          color: palette.muted,
+                          fontSize: mobile ? 12 : 13,
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
+        ),
         SizedBox(height: mobile ? 6 : 10),
-        if (!compact && !desktop && !mobile && active && !showSource)
+        if (!desktop && !mobile && active)
           Row(
             spacing: 8,
             children: [
@@ -1995,7 +1818,7 @@ class SchemePackageRow extends StatelessWidget {
           )
         else
           actions,
-        if (mobile && !compact && state != null) ...[
+        if (mobile && state != null) ...[
           const SizedBox(height: 6),
           Align(alignment: Alignment.centerLeft, child: state),
         ],
@@ -2011,7 +1834,6 @@ class SchemePackageRow extends StatelessWidget {
         if (installing && c.isImportingLibjd) ...[
           const SizedBox(height: 8),
           InstallProgressView(
-            active: true,
             progress: c.installProgress,
             fraction: c.installFraction,
             message: c.progress,
@@ -2175,13 +1997,8 @@ class SchemeSelection extends StatelessWidget {
 }
 
 class VersionPicker extends StatelessWidget {
-  const VersionPicker({
-    super.key,
-    required this.controller,
-    this.showScheme = false,
-  });
+  const VersionPicker({super.key, required this.controller});
   final AppController controller;
-  final bool showScheme;
   @override
   Widget build(BuildContext context) {
     final c = controller;
@@ -2202,7 +2019,7 @@ class VersionPicker extends StatelessWidget {
           const SizedBox(height: 12),
         ],
         SettingRow(
-          showScheme ? '${schemeDisplayName(c.scheme)} · 最新版本' : '最新版本',
+          '最新版本',
           child: ActionRow(
             children: [
               if (c.scheme == 'keytao' &&
@@ -2250,31 +2067,6 @@ class VersionPicker extends StatelessWidget {
       ],
     );
   }
-}
-
-class AddonCard extends StatelessWidget {
-  const AddonCard({super.key, required this.controller});
-  final AppController controller;
-  @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const Padding(
-        padding: EdgeInsets.only(bottom: 8),
-        child: EyebrowLabel(AppStrings.schemesSectionTitle),
-      ),
-      HairlineGridSection(
-        minCellWidth: 320,
-        columnCount: controller.isMobile ? 2 : null,
-        children: _addonCells(context, controller).values.toList(),
-      ),
-      if (controller.showModelLibrary) ...[
-        const SizedBox(height: 16),
-        _ModelsSection(controller: controller),
-      ],
-    ],
-  );
 }
 
 FItem _checkSchemeUpdateItem(
@@ -3191,7 +2983,6 @@ Map<String, Widget> _addonCells(BuildContext context, AppController c) {
             if (importing) ...[
               const SizedBox(height: 12),
               InstallProgressView(
-                active: true,
                 progress: c.installProgress,
                 message: c.progress,
               ),
