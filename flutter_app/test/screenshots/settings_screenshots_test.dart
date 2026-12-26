@@ -368,13 +368,11 @@ void main() {
                 ),
               );
             }
-            final skin = await controller.getThemeEditor();
             await tester.pumpWidget(
               RepaintBoundary(
                 key: _captureKey,
                 child: KeyTaoTheme(
                   platform: device.platform,
-                  skin: skin,
                   scheme: controller.uiSettings!.colorScheme,
                   home: Builder(
                     builder: (context) {

@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -32,73 +30,6 @@ void main() {
     expect(find.descendant(of: hint, matching: find.text('英')), findsWidgets);
     expect(find.descendant(of: hint, matching: find.text('中')), findsNothing);
     expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('the active skin background anchors to the current card corner', (
-    tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    final root = Directory('../docs/themes/recipes').absolute.path;
-    for (final (platform, width, id) in [
-      (BridgePlatform.macOs, 960.0, 'ink-mist'),
-      (BridgePlatform.android, 390.0, 'tidal-blue'),
-    ]) {
-      final controller = ViewController(platform, userRoot: root)
-        ..appUpdate = null;
-      addTearDown(controller.dispose);
-      final skin = await controller.getThemeEditor();
-      final light = skin['resolvedLight'];
-      light['panel']['backgroundImage'] = 'ink-mist';
-      light['mobile']['keyboard']['backgroundImage'] = 'tidal-blue';
-      tester.view.physicalSize = Size(width, 1000);
-      Future<void> show(UiColorSchemeDto scheme) async {
-        await tester.pumpWidget(
-          KeyTaoTheme(
-            platform: platform,
-            skin: skin,
-            scheme: scheme,
-            home: FScaffold(child: InputPage(controller: controller)),
-          ),
-        );
-        await tester.pumpAndSettle();
-      }
-
-      final card = find.byKey(const ValueKey('workbench-current-card'));
-      final background = find.descendant(
-        of: card,
-        matching: find.byWidgetPredicate(
-          (w) => w is Image && w.image is FileImage,
-        ),
-      );
-      await show(UiColorSchemeDto.light);
-      final layer = tester.widget<Image>(background);
-      expect(
-        (layer.image as FileImage).file.uri.pathSegments.reversed.take(2),
-        ['$id.png', 'theme-backgrounds'],
-      );
-      expect(layer.excludeFromSemantics, isTrue);
-      final bounds = tester.getRect(card);
-      expect(tester.getRect(background), bounds);
-      expect(
-        find.byKey(const ValueKey('input-deploy-button')).hitTestable(),
-        findsOneWidget,
-      );
-      if (width >= 720) {
-        final trial = finderRect(tester, 'workbench-trial-card');
-        expect(bounds.top, trial.top);
-        expect(bounds.bottom, trial.bottom);
-        expect(
-          bounds.bottom - finderRect(tester, 'current-scheme-actions').bottom,
-          closeTo(16, .01),
-        );
-      }
-
-      await show(UiColorSchemeDto.dark);
-      expect(background, findsNothing);
-      expect(tester.takeException(), isNull);
-    }
   });
 
   for (final platform in [

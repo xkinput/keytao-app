@@ -4,7 +4,6 @@ import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../rust/api/types.dart';
-import '../ui/color_picker.dart' show parseAccentColor;
 import '../ui/dictionary_editor.dart';
 import '../ui/menus.dart';
 import '../ui/onboarding.dart';
@@ -14,82 +13,6 @@ import '../ui/theme.dart';
 import '../ui/user_words.dart';
 import 'controller.dart';
 import 'options.dart';
-
-class ActiveSkinTheme extends StatefulWidget {
-  const ActiveSkinTheme({
-    super.key,
-    required this.controller,
-    required this.home,
-  });
-  final AppController controller;
-  final Widget home;
-
-  @override
-  State<ActiveSkinTheme> createState() => _ActiveSkinThemeState();
-}
-
-class _ActiveSkinThemeState extends State<ActiveSkinTheme> {
-  (ImeUiSettingsDto?, int)? _selection;
-  Future<Map<String, dynamic>?>? _snapshot;
-
-  Future<Map<String, dynamic>?> _readSkin(AppController controller) async {
-    try {
-      return await controller.getThemeEditor();
-    } catch (error) {
-      debugPrint('Could not read active skin: $error');
-      return null;
-    }
-  }
-
-  void _refresh() {
-    final c = widget.controller;
-    final selection = (c.uiSettings, c.skinRevision);
-    if (selection == _selection) return;
-    _selection = selection;
-    setState(() {
-      _snapshot = c.uiSettings == null ? null : _readSkin(c);
-    });
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    widget.controller.addListener(_refresh);
-    _refresh();
-  }
-
-  @override
-  void didUpdateWidget(ActiveSkinTheme oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.controller == oldWidget.controller) return;
-    oldWidget.controller.removeListener(_refresh);
-    widget.controller.addListener(_refresh);
-    _selection = null;
-    _refresh();
-  }
-
-  @override
-  void dispose() {
-    widget.controller.removeListener(_refresh);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder<Map<String, dynamic>?>(
-    future: _snapshot,
-    builder: (context, snapshot) => KeyTaoTheme(
-      platform: widget.controller.info.platform,
-      home: widget.home,
-      skin: _snapshot == null ? null : snapshot.data,
-      accent: switch (widget.controller.uiSettings?.accentColor) {
-        final color? => parseAccentColor(color),
-        null => ChromeAccent.defaultColor,
-      },
-      scheme:
-          widget.controller.uiSettings?.colorScheme ?? UiColorSchemeDto.auto,
-    ),
-  );
-}
 
 class KeyTaoApp extends StatefulWidget {
   const KeyTaoApp({
@@ -105,6 +28,7 @@ class KeyTaoApp extends StatefulWidget {
 
 class _KeyTaoAppState extends State<KeyTaoApp> {
   late bool? _completed = widget.initialOnboarding?.completed;
+  late UiColorSchemeDto _scheme = _currentScheme;
   late final AppLifecycleListener _lifecycle;
 
   @override
@@ -119,8 +43,12 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
     );
   }
 
+  UiColorSchemeDto get _currentScheme =>
+      widget.controller.uiSettings?.colorScheme ?? UiColorSchemeDto.auto;
+
   void _onStartupChanged() {
     final c = widget.controller;
+    if (_currentScheme != _scheme) setState(() => _scheme = _currentScheme);
     if (_completed == null &&
         c.startupStatus == null &&
         c.startupError == null &&
@@ -156,8 +84,9 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
         child: child!,
       );
     },
-    child: ActiveSkinTheme(
-      controller: widget.controller,
+    child: KeyTaoTheme(
+      platform: widget.controller.info.platform,
+      scheme: _scheme,
       home: AppMenus(
         platform: widget.controller.info.platform,
         controller: widget.controller,

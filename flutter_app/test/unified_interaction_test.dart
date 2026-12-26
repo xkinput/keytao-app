@@ -261,7 +261,7 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
-  testWidgets('applying a keyboard theme on the skin page tints app colors', (
+  testWidgets('applying a keyboard theme leaves the app colors alone', (
     tester,
   ) async {
     final api = _ThemePresetApi();
@@ -272,8 +272,10 @@ void main() {
     await _pump(tester, controller, const Size(390, 844));
     final library = find.byType(ThemeLibrarySection);
     final originalContext = tester.element(library);
-    expect(ChromeAccent.of(originalContext), ChromeAccent.defaultColor);
-    final originalGround = AppPalette.of(originalContext).ground;
+    expect(
+      AppPalette.of(originalContext),
+      same(AppPalette.resolve(Brightness.light)),
+    );
     final mint = find.descendant(of: library, matching: find.text('薄荷'));
     await tester.ensureVisible(mint);
     await tester.tap(mint);
@@ -281,9 +283,12 @@ void main() {
     expect(api.current, 'mint');
     expect(controller.uiSettings?.accentColor, '#178E73');
     final context = tester.element(library);
-    expect(ChromeAccent.of(context), const Color(0xFF178E73));
-    expect(AppPalette.of(context).ground, isNot(originalGround));
-    expect(Theme.of(context).brightness, Brightness.dark);
+    // The mock saves 外观 = dark along with the theme; only that shows.
+    expect(
+      AppPalette.of(context),
+      same(AppPalette.resolve(Brightness.dark)),
+    );
+    expect(context.theme.colors.primary, ChromeAccent.defaultColor);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 

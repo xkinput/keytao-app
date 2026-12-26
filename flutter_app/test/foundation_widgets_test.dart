@@ -471,17 +471,17 @@ void main() {
     await _finish(tester);
   });
 
-  testWidgets('dialogs retain the user accent and action callbacks', (
+  testWidgets('dialogs drop a local palette and keep action callbacks', (
     tester,
   ) async {
-    const accent = Color(0xFF0F9F8F);
-    Color? dialogAccent;
+    final page = AppPalette.resolve(Brightness.light);
+    AppPalette? dialogPalette;
     Future<bool?>? result;
     var confirmations = 0;
     await _pump(
       tester,
-      ChromeAccent(
-        color: accent,
+      PaletteScope(
+        palette: page.onTint,
         child: Builder(
           builder: (context) => ActionButton(
             'Open',
@@ -489,7 +489,7 @@ void main() {
               result = showFDialog<bool>(
                 context: context,
                 builder: (context, _, animation) {
-                  dialogAccent = ChromeAccent.of(context);
+                  dialogPalette = AppPalette.of(context);
                   return AppDialog(
                     title: 'Dialog',
                     animation: animation,
@@ -513,7 +513,7 @@ void main() {
     );
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
-    expect(dialogAccent, accent);
+    expect(dialogPalette, same(page));
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     expect(confirmations, 1);
@@ -523,11 +523,10 @@ void main() {
   });
 
   for (final brightness in Brightness.values) {
-    testWidgets('palette follows $brightness and preserves the user accent', (
+    testWidgets('palette follows $brightness with the brand accent', (
       tester,
     ) async {
       addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
-      const accent = Color(0xFF0F9F8F);
       tester.platformDispatcher.platformBrightnessTestValue = brightness;
       final probe = GlobalKey();
       final home = Center(
@@ -538,49 +537,37 @@ void main() {
           icon: AppIcons.check,
         ),
       );
-      final grounds = <Color>{};
-      final fills = <Color>{};
-      final strokes = <Color>{};
-      for (final color in [ChromeAccent.defaultColor, accent]) {
-        await tester.pumpWidget(
-          KeyTaoTheme(
-            platform: BridgePlatform.macOs,
-            accent: color,
-            home: home,
-          ),
-        );
-        await tester.pumpAndSettle();
-        final context = probe.currentContext!;
-        final palette = AppPalette.of(context);
-        grounds.add(palette.ground);
-        expect(ChromeAccent.of(context), color);
-        expect(Theme.of(context).scaffoldBackgroundColor, palette.ground);
-        expect(Theme.of(context).colorScheme.surface, palette.surface);
-        expect(context.theme.colors.brightness, brightness);
-        expect(context.theme.colors.background, palette.ground);
-        expect(context.theme.colors.card, palette.surface);
-        final shape = tester
-            .widgetList<DecoratedBox>(
-              find.descendant(
-                of: find.byType(FButton),
-                matching: find.byType(DecoratedBox),
-              ),
-            )
-            .map((box) => box.decoration)
-            .whereType<ShapeDecoration>()
-            .singleWhere((decoration) => decoration.color != null);
-        final fill = shape.color!;
-        fills.add(fill);
-        strokes.add((shape.shape as RoundedRectangleBorder).side.color);
-        final textContext = tester.element(find.text('使用中'));
-        expect(
-          DefaultTextStyle.of(textContext).style.color,
-          ChromeAccent.readableOn(color, fill),
-        );
-      }
-      expect(grounds, hasLength(2));
-      expect(fills, hasLength(2));
-      expect(strokes, hasLength(2));
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: home,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final context = probe.currentContext!;
+      final palette = AppPalette.of(context);
+      expect(palette, same(AppPalette.resolve(brightness)));
+      expect(Theme.of(context).scaffoldBackgroundColor, palette.ground);
+      expect(Theme.of(context).colorScheme.surface, palette.surface);
+      expect(context.theme.colors.brightness, brightness);
+      expect(context.theme.colors.background, palette.ground);
+      expect(context.theme.colors.card, palette.surface);
+      final shape = tester
+          .widgetList<DecoratedBox>(
+            find.descendant(
+              of: find.byType(FButton),
+              matching: find.byType(DecoratedBox),
+            ),
+          )
+          .map((box) => box.decoration)
+          .whereType<ShapeDecoration>()
+          .singleWhere((decoration) => decoration.color != null);
+      final fill = shape.color!;
+      final textContext = tester.element(find.text('使用中'));
+      expect(
+        DefaultTextStyle.of(textContext).style.color,
+        ChromeAccent.readableOn(ChromeAccent.defaultColor, fill),
+      );
       await _finish(tester);
     });
   }

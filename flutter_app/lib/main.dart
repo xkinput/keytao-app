@@ -8,7 +8,7 @@ import 'src/app/app.dart';
 import 'src/app/bootstrap.dart';
 import 'src/app/controller.dart';
 import 'src/rust/api/core.dart' as core;
-import 'src/rust/api/types.dart' show BridgeInfo;
+import 'src/rust/api/types.dart' show BridgeInfo, UiColorSchemeDto;
 import 'src/rust/frb_generated.dart';
 import 'src/ui/dictionary_editor.dart';
 import 'src/ui/theme.dart';
@@ -47,10 +47,11 @@ Future<void> quickAddMain() async {
   AppController? activeController;
   void show(Widget body) {
     final home = Scaffold(resizeToAvoidBottomInset: false, body: body);
-    runApp(switch (activeController) {
-      final c? => ActiveSkinTheme(controller: c, home: home),
-      null => KeyTaoTheme(platform: platform, home: home),
-    });
+    runApp(KeyTaoTheme(
+      platform: platform,
+      scheme: activeController?.uiSettings?.colorScheme ?? UiColorSchemeDto.auto,
+      home: home,
+    ));
   }
   show(const Center(child: SizedBox(width: 180, child: FProgress())));
   try {

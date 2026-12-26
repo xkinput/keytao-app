@@ -6,7 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
-import 'package:keytao/src/app/app.dart';
+import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/app/controller.dart' show formatLogBytes;
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart'
@@ -242,8 +242,9 @@ void main() {
       await tester.pumpWidget(
         RepaintBoundary(
           key: _captureKey,
-          child: ActiveSkinTheme(
-            controller: controller,
+          child: KeyTaoTheme(
+            platform: controller.info.platform,
+            scheme: controller.uiSettings!.colorScheme,
             home: Builder(
               builder: (context) {
                 final theme = context.theme;
