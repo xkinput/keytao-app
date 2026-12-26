@@ -1344,7 +1344,8 @@ mod desktop {
                     .output()
                     .unwrap();
                 assert!(
-                    output.status.success(),
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
                     "case {index}: {}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
@@ -13775,7 +13776,8 @@ mod tests {
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
