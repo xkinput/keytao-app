@@ -1,0 +1,1013 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
+import {
+  DEFAULT_CDN_BASE_URL,
+  IMMUTABLE_CACHE_CONTROL,
+  MANIFEST_CACHE_CONTROL,
+  createAwsCliStorage,
+  downloadUrlToFile,
+  hashFileSha256,
+  inferContentType,
+  readZipComment,
+  resolveR2Config,
+} from "./lib/r2-storage.mjs"
+
+export const SCHEMES_MANIFEST_KEY = "schemes/manifest.json"
+
+export const WANXIANG_VARIANTS = [
+  "base",
+  "pure",
+  "lite",
+  "flypy",
+  "hanxin",
+  "moqi",
+  "shouyou",
+  "shyplus",
+  "tiger",
+  "wubi",
+  "wx",
+  "zrm",
+]
+
+export const RECOMMENDED_GIT_REPOS = [
+  { repoUrl: "https://github.com/rime/rime-wubi", owner: "rime", repo: "rime-wubi", branch: "master" },
+  { repoUrl: "https://github.com/lotem/rime-wubi98", owner: "lotem", repo: "rime-wubi98", branch: "master" },
+  { repoUrl: "https://github.com/CNMan/rime-data", owner: "CNMan", repo: "rime-data", branch: "master" },
+  { repoUrl: "https://github.com/rime/rime-double-pinyin", owner: "rime", repo: "rime-double-pinyin", branch: "master" },
+  { repoUrl: "https://github.com/rime/rime-pinyin-simp", owner: "rime", repo: "rime-pinyin-simp", branch: "master" },
+]
+
+export const RERANKER_PINS = {
+  "metasequoia-4m": {
+    version: "model-v1",
+    fileName: "sentence-model.safetensors",
+    source:
+      "https://github.com/metasequoiaime/chinese-ime-lm/releases/download/model-v1/sentence-model.safetensors",
+    downloadUrl:
+      "https://github.com/metasequoiaime/chinese-ime-lm/releases/download/model-v1/sentence-model.safetensors",
+    expectedSize: 4_486_280,
+    expectedSha256: "86ac529510cb3b4968a5e6ade83ec8080f5b34a0a681e75c362accbbd387d1c1",
+  },
+  "metasequoia-25m": {
+    version: "6f0fcec",
+    fileName: "sentence-model-25m.safetensors",
+    source:
+      "https://huggingface.co/msime/pinyin-ime-reranker-25M/resolve/6f0fcec3563ddf0441d5d000bbc2d5bca5111f36/sentence-model.safetensors",
+    downloadUrl:
+      "https://huggingface.co/msime/pinyin-ime-reranker-25M/resolve/6f0fcec3563ddf0441d5d000bbc2d5bca5111f36/sentence-model.safetensors",
+    expectedSize: 25_480_184,
+    expectedSha256: "0a6ecba69bf1d39c7eb49549c716477dd6c03fdf05757773e1f50435262fb469",
+  },
+}
+
+export function wanxiangAssetName(variant) {
+  const pro = !["base", "pure", "lite"].includes(variant)
+  return `rime-wanxiang-${variant}${pro ? "-fuzhu" : ""}.zip`
+}
+
+export function isValidRimeIceVersion(tag) {
+  if (typeof tag !== "string" || !/^\d{4}\.\d{2}\.\d{2}$/.test(tag)) return false
+  const month = Number(tag.slice(5, 7))
+  const day = Number(tag.slice(8, 10))
+  return month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+function sanitizeSegment(value) {
+  return String(value)
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "_")
+}
+
+function buildGithubHeaders(githubToken) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "KeyTao-CDN-Sync/1.0",
+  }
+  if (githubToken) {
+    headers.Authorization = `Bearer ${githubToken}`
+  }
+  return headers
+}
+
+async function fetchJson(fetchImpl, url, headers = {}) {
+  const response = await fetchImpl(url, { headers })
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} fetching ${url}`)
+  }
+  return response.json()
+}
+
+async function ensureMirroredBlob({
+  storage,
+  cdnBaseUrl,
+  key,
+  upstreamUrl,
+  previousEntry,
+  tempDir,
+  downloadImpl,
+  expectedSize = null,
+  expectedSha256 = null,
+  verifyBuffer = null,
+}) {
+  // Reuse already-mirrored immutable object when the exact key already exists in R2
+  if (
+    previousEntry &&
+    previousEntry.key === key &&
+    previousEntry.sha256 &&
+    previousEntry.size > 0
+  ) {
+    const head = await storage.headObject(key)
+    if (
+      head &&
+      head.size === previousEntry.size &&
+      (!expectedSize || head.size === expectedSize) &&
+      (!expectedSha256 || previousEntry.sha256 === expectedSha256)
+    ) {
+      return {
+        key,
+        url: `${cdnBaseUrl}/${key}`,
+        fallbackUrl: upstreamUrl,
+        size: previousEntry.size,
+        sha256: previousEntry.sha256,
+        reused: true,
+      }
+    }
+  }
+
+  const head = await storage.headObject(key)
+  if (
+    head &&
+    head.size > 0 &&
+    head.sha256 &&
+    !verifyBuffer &&
+    (!expectedSize || head.size === expectedSize) &&
+    (!expectedSha256 || head.sha256 === expectedSha256)
+  ) {
+    return {
+      key,
+      url: `${cdnBaseUrl}/${key}`,
+      fallbackUrl: upstreamUrl,
+      size: head.size,
+      sha256: head.sha256,
+      reused: true,
+    }
+  }
+
+  const localFile = path.join(
+    tempDir,
+    `${Date.now()}-${Math.random().toString(36).slice(2)}-${path.basename(key)}`
+  )
+  await downloadImpl(upstreamUrl, localFile)
+  try {
+    let extra = {}
+    if (verifyBuffer) {
+      const buf = fs.readFileSync(localFile)
+      extra = (await verifyBuffer(buf)) || {}
+    }
+    const { sha256, size } = await hashFileSha256(localFile)
+    if (size <= 0) {
+      throw new Error(`Downloaded empty file from ${upstreamUrl}`)
+    }
+    if (expectedSize !== null && size !== expectedSize) {
+      throw new Error(
+        `Size mismatch for ${upstreamUrl}: expected ${expectedSize}, got ${size}`
+      )
+    }
+    if (expectedSha256 !== null && sha256 !== expectedSha256) {
+      throw new Error(
+        `SHA-256 mismatch for ${upstreamUrl}: expected ${expectedSha256}, got ${sha256}`
+      )
+    }
+    const finalKey = extra.overrideKey || key
+    await storage.putFile(finalKey, localFile, {
+      contentType: inferContentType(finalKey),
+      cacheControl: IMMUTABLE_CACHE_CONTROL,
+      sha256,
+    })
+    return {
+      key: finalKey,
+      url: `${cdnBaseUrl}/${finalKey}`,
+      fallbackUrl: upstreamUrl,
+      size,
+      sha256,
+      reused: false,
+      ...extra,
+    }
+  } finally {
+    fs.rmSync(localFile, { force: true })
+  }
+}
+
+export function collectManifestKeys(manifest) {
+  const keys = new Set([SCHEMES_MANIFEST_KEY])
+  if (!manifest || typeof manifest !== "object") return keys
+
+  for (const entry of Object.values(manifest.schemes || {})) {
+    if (entry?.key) keys.add(entry.key)
+  }
+  for (const [addonId, entry] of Object.entries(manifest.addons || {})) {
+    if (addonId === "wanxiang") {
+      for (const variant of Object.values(entry?.variants || {})) {
+        if (variant?.key) keys.add(variant.key)
+      }
+    } else if (entry?.key) {
+      keys.add(entry.key)
+    }
+  }
+  for (const entry of Object.values(manifest.models || {})) {
+    if (entry?.key) keys.add(entry.key)
+  }
+  for (const entry of Object.values(manifest.git || {})) {
+    if (entry?.key) keys.add(entry.key)
+  }
+  for (const entry of Object.values(manifest.mirrors || {})) {
+    if (entry?.key) keys.add(entry.key)
+  }
+  return keys
+}
+
+export async function syncSchemesCdn({
+  storage,
+  githubToken = process.env.GITHUB_TOKEN || "",
+  includeModels = true,
+  pruneOldBlobs = true,
+  fetchImpl = globalThis.fetch,
+  downloadImpl = (url, dest) =>
+    downloadUrlToFile(
+      url,
+      dest,
+      githubToken && url.includes("github")
+        ? { Authorization: `Bearer ${githubToken}` }
+        : {}
+    ),
+  now = () => new Date().toISOString(),
+  logger = console,
+}) {
+  const cdnBaseUrl = (storage.cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
+  const ghHeaders = buildGithubHeaders(githubToken)
+  const previous = (await storage.getJson(SCHEMES_MANIFEST_KEY)) || {}
+  const prevSchemes = previous.schemes || {}
+  const prevAddons = previous.addons || {}
+  const prevModels = previous.models || {}
+  const prevGit = previous.git || {}
+  const prevMirrors = previous.mirrors || {}
+
+  const nextManifest = {
+    schemaVersion: 1,
+    generatedAt: now(),
+    cdnBaseUrl,
+    schemes: { ...prevSchemes },
+    addons: { ...prevAddons },
+    models: { ...prevModels },
+    git: { ...prevGit },
+    mirrors: {},
+  }
+
+  const standaloneDepUrls = [
+    "https://github.com/amzxyz/rime-wanxiang/releases/download/v17.0.0/rime-wanxiang-base.zip",
+    "https://codeload.github.com/rime/rime-stroke/zip/refs/heads/master",
+  ]
+  for (const depUrl of standaloneDepUrls) {
+    if (prevMirrors[depUrl]) {
+      nextManifest.mirrors[depUrl] = prevMirrors[depUrl]
+    }
+  }
+
+  const registerMirror = (upstreamUrl, entry) => {
+    if (!upstreamUrl || !entry?.url) return
+    nextManifest.mirrors[upstreamUrl] = {
+      key: entry.key,
+      url: entry.url,
+      fallbackUrl: upstreamUrl,
+      size: entry.size,
+      sha256: entry.sha256,
+      ...(entry.version ? { version: entry.version } : {}),
+    }
+  }
+
+  const runStep = async (label, fn) => {
+    try {
+      await fn()
+    } catch (error) {
+      logger.warn?.(`[sync-schemes-cdn] ${label} failed (preserving previous CDN entry): ${error.message || error}`)
+    }
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-schemes-cdn-"))
+  try {
+    // =========================================================================
+    // 1. Built-in KeyTao Family Schemes
+    // =========================================================================
+    await runStep("scheme:keytao", async () => {
+      const rel = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/xkinput/KeyTao/releases/latest",
+        ghHeaders
+      )
+      const tag = String(rel.tag_name || "").trim()
+      const assetName = `keytao-${tag}.zip`
+      const asset = (rel.assets || []).find(a => a.name === assetName)
+      if (!tag || !asset?.browser_download_url) {
+        throw new Error(`Missing ${assetName} in xkinput/KeyTao latest release`)
+      }
+      const key = `schemes/packages/schemes/keytao/${sanitizeSegment(tag)}/${assetName}`
+      const giteeFallbackUrl = `https://gitee.com/xkinput/KeyTao/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl: asset.browser_download_url,
+        previousEntry: prevSchemes.keytao,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version: tag,
+        name: rel.name || `KeyTao ${tag}`,
+        publishedAt: rel.published_at || rel.created_at || "",
+        body: rel.body || "",
+        assetName,
+        source: rel.html_url || `https://github.com/xkinput/KeyTao/releases/tag/${tag}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: asset.browser_download_url,
+        giteeFallbackUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.schemes.keytao = entry
+      registerMirror(asset.browser_download_url, entry)
+      registerMirror(giteeFallbackUrl, entry)
+    })
+
+    for (const item of [
+      { id: "xmjd", repo: "hugh7007/xmjd6-rere", assetName: "xmjd6.zip" },
+      { id: "xmjd-feiding", repo: "hugh7007/xmjd6-rere", assetName: "feiding-xmjd6.zip" },
+      { id: "txjx", repo: "wzxmer/rime-txjx", assetName: "txjx.zip" },
+      { id: "snow_jiandao", repo: "rimeinn/rime-snow-pinyin", assetName: "snow-pinyin.zip" },
+    ]) {
+      await runStep(`scheme:${item.id}`, async () => {
+        const rel = await fetchJson(
+          fetchImpl,
+          `https://api.github.com/repos/${item.repo}/releases/latest`,
+          ghHeaders
+        )
+        const tag = String(rel.tag_name || "").trim()
+        const asset = (rel.assets || []).find(a => a.name === item.assetName)
+        const upstreamUrl =
+          asset?.browser_download_url ||
+          `https://github.com/${item.repo}/releases/download/${tag}/${item.assetName}`
+        if (!tag) throw new Error(`Missing tag_name for ${item.repo}`)
+        const key = `schemes/packages/schemes/${item.id}/${sanitizeSegment(tag)}/${item.assetName}`
+        const blob = await ensureMirroredBlob({
+          storage,
+          cdnBaseUrl,
+          key,
+          upstreamUrl,
+          previousEntry: prevSchemes[item.id],
+          tempDir,
+          downloadImpl,
+        })
+        const entry = {
+          version: tag,
+          name: rel.name || tag,
+          publishedAt: rel.published_at || rel.created_at || null,
+          assetName: item.assetName,
+          source: `https://github.com/${item.repo}/releases/tag/${tag}`,
+          key: blob.key,
+          url: blob.url,
+          fallbackUrl: upstreamUrl,
+          size: blob.size,
+          sha256: blob.sha256,
+        }
+        nextManifest.schemes[item.id] = entry
+        registerMirror(upstreamUrl, entry)
+      })
+    }
+
+    await runStep("scheme:keydo", async () => {
+      const releases = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/pingshunhuangalex/rime-keydo/releases?per_page=10",
+        ghHeaders
+      )
+      const rel = (Array.isArray(releases) ? releases : []).find(
+        r => r && r.prerelease === true && r.draft !== true
+      )
+      if (!rel) throw new Error("No prerelease found for rime-keydo")
+      const tag = String(rel.tag_name || "").trim()
+      const asset = (rel.assets || []).find(
+        a => typeof a.name === "string" && a.name.toLowerCase().endsWith(".zip")
+      )
+      if (!tag || !asset?.browser_download_url) {
+        throw new Error("No .zip asset found in rime-keydo prerelease")
+      }
+      const key = `schemes/packages/schemes/keydo/${sanitizeSegment(tag)}/${sanitizeSegment(asset.name)}`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl: asset.browser_download_url,
+        previousEntry: prevSchemes.keydo,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version: tag,
+        name: rel.name || tag,
+        publishedAt: rel.published_at || rel.created_at || null,
+        assetName: asset.name,
+        source: `https://github.com/pingshunhuangalex/rime-keydo/releases/tag/${tag}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: asset.browser_download_url,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.schemes.keydo = entry
+      registerMirror(asset.browser_download_url, entry)
+    })
+
+    // =========================================================================
+    // 2. Built-in Addons (Wanxiang 12 variants, Rime Ice, Frost, Mint, LSSP, EasyEn + LSSP deps)
+    // =========================================================================
+    await runStep("addon:wanxiang", async () => {
+      const rel = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/amzxyz/rime-wanxiang/releases/latest",
+        ghHeaders
+      )
+      const tag = String(rel.tag_name || "").trim()
+      if (!tag) throw new Error("Missing tag_name for amzxyz/rime-wanxiang")
+      const prevVariants = prevAddons.wanxiang?.variants || {}
+      const variants = {}
+
+      for (const variant of WANXIANG_VARIANTS) {
+        const assetName = wanxiangAssetName(variant)
+        const ghAsset = (rel.assets || []).find(a => a.name === assetName)
+        const upstreamUrl =
+          ghAsset?.browser_download_url ||
+          `https://github.com/amzxyz/rime-wanxiang/releases/download/${tag}/${assetName}`
+        const key = `schemes/packages/addons/wanxiang/${sanitizeSegment(tag)}/${assetName}`
+        const blob = await ensureMirroredBlob({
+          storage,
+          cdnBaseUrl,
+          key,
+          upstreamUrl,
+          previousEntry: prevVariants[variant],
+          tempDir,
+          downloadImpl,
+        })
+        const variantEntry = {
+          assetName,
+          key: blob.key,
+          url: blob.url,
+          fallbackUrl: upstreamUrl,
+          size: blob.size,
+          sha256: blob.sha256,
+        }
+        variants[variant] = variantEntry
+        registerMirror(upstreamUrl, { ...variantEntry, version: tag })
+      }
+
+      nextManifest.addons.wanxiang = {
+        version: tag,
+        source: `https://github.com/amzxyz/rime-wanxiang/releases/tag/${tag}`,
+        variants,
+      }
+    })
+
+    await runStep("addon:rime_ice", async () => {
+      const releases = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/iDvel/rime-ice/releases?per_page=20",
+        ghHeaders
+      )
+      const candidates = (Array.isArray(releases) ? releases : [])
+        .filter(
+          r =>
+            r &&
+            r.draft !== true &&
+            r.prerelease !== true &&
+            isValidRimeIceVersion(r.tag_name) &&
+            (r.assets || []).some(a => a.name === "full.zip")
+        )
+        .sort((a, b) => String(b.tag_name).localeCompare(String(a.tag_name)))
+      const best = candidates[0]
+      if (!best) throw new Error("No valid YYYY.MM.DD full.zip release for iDvel/rime-ice")
+      const version = best.tag_name
+      const upstreamUrl = `https://github.com/iDvel/rime-ice/releases/download/${version}/full.zip`
+      const key = `schemes/packages/addons/rime_ice/${sanitizeSegment(version)}/full.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevAddons.rime_ice,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version,
+        assetName: "full.zip",
+        source: `https://github.com/iDvel/rime-ice/tree/${version}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.addons.rime_ice = entry
+      registerMirror(upstreamUrl, entry)
+    })
+
+    await runStep("addon:rime_frost", async () => {
+      const rel = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/gaboolic/rime-frost/releases/latest",
+        ghHeaders
+      )
+      const tag = String(rel.tag_name || "").trim()
+      if (!tag) throw new Error("Missing tag_name for gaboolic/rime-frost")
+      const upstreamUrl = `https://github.com/gaboolic/rime-frost/releases/download/${tag}/rime-frost-schemas.zip`
+      const key = `schemes/packages/addons/rime_frost/${sanitizeSegment(tag)}/rime-frost-schemas.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevAddons.rime_frost,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version: tag,
+        assetName: "rime-frost-schemas.zip",
+        source: `https://github.com/gaboolic/rime-frost/releases/tag/${tag}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.addons.rime_frost = entry
+      registerMirror(upstreamUrl, entry)
+    })
+
+    // Mint Pinyin: preserve untouched codeload main zip so ZIP comment === 40-char commit SHA!
+    await runStep("addon:rime_mint", async () => {
+      const commitInfo = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/Mintimate/oh-my-rime/commits/main",
+        ghHeaders
+      )
+      let sha = String(commitInfo.sha || "").trim().toLowerCase()
+      let date = String(
+        commitInfo.commit?.committer?.date || commitInfo.commit?.author?.date || ""
+      ).slice(0, 10)
+      if (!/^[0-9a-f]{40}$/.test(sha) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        throw new Error("Invalid commit metadata for Mintimate/oh-my-rime")
+      }
+      const upstreamUrl = "https://codeload.github.com/Mintimate/oh-my-rime/zip/refs/heads/main"
+      const key = `schemes/packages/addons/rime_mint/${sha.slice(0, 12)}/oh-my-rime-main.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry:
+          prevAddons.rime_mint?.commit === sha ? prevAddons.rime_mint : null,
+        tempDir,
+        downloadImpl,
+        verifyBuffer: async buf => {
+          const comment = readZipComment(buf)
+          if (!comment || !/^[0-9a-f]{40}$/.test(comment)) {
+            throw new Error(
+              `Mintimate/oh-my-rime archive missing 40-hex commit ZIP comment (got ${JSON.stringify(comment)})`
+            )
+          }
+          if (comment !== sha) {
+            // Upstream main moved during download; adopt the archive's exact embedded commit SHA
+            const exactCommit = await fetchJson(
+              fetchImpl,
+              `https://api.github.com/repos/Mintimate/oh-my-rime/commits/${comment}`,
+              ghHeaders
+            )
+            sha = comment
+            date =
+              String(
+                exactCommit.commit?.committer?.date ||
+                  exactCommit.commit?.author?.date ||
+                  date
+              ).slice(0, 10) || date
+            return {
+              overrideKey: `schemes/packages/addons/rime_mint/${sha.slice(0, 12)}/oh-my-rime-main.zip`,
+            }
+          }
+          return {}
+        },
+      })
+      const entry = {
+        version: `${sha.slice(0, 12)} (${date})`,
+        commit: sha,
+        source: `https://github.com/Mintimate/oh-my-rime/commit/${sha}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.addons.rime_mint = entry
+      registerMirror(upstreamUrl, entry)
+    })
+
+    // LSSP Triple Pinyin: must download refs/heads/main so root prefix is rime-triple-pinyin-lssp-main/
+    await runStep("addon:triple_pinyin_lssp", async () => {
+      const commitInfo = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/arsenali/rime-triple-pinyin-lssp/commits/main",
+        ghHeaders
+      )
+      const sha = String(commitInfo.sha || "").trim().toLowerCase()
+      const date = String(
+        commitInfo.commit?.committer?.date || commitInfo.commit?.author?.date || ""
+      ).slice(0, 10)
+      if (!/^[0-9a-f]{40}$/.test(sha) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        throw new Error("Invalid commit metadata for arsenali/rime-triple-pinyin-lssp")
+      }
+      const upstreamUrl =
+        "https://codeload.github.com/arsenali/rime-triple-pinyin-lssp/zip/refs/heads/main"
+      const key = `schemes/packages/addons/triple_pinyin_lssp/${sha.slice(0, 12)}/rime-triple-pinyin-lssp-main.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry:
+          prevAddons.triple_pinyin_lssp?.commit === sha
+            ? prevAddons.triple_pinyin_lssp
+            : null,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version: `${sha.slice(0, 12)} (${date})`,
+        commit: sha,
+        source: `https://github.com/arsenali/rime-triple-pinyin-lssp/commit/${sha}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.addons.triple_pinyin_lssp = entry
+      registerMirror(upstreamUrl, entry)
+    })
+
+    // LSSP extra archives: pinned Wanxiang v17.0.0 base + rime-stroke master
+    await runStep("dep:wanxiang-v17.0.0-base", async () => {
+      const upstreamUrl =
+        "https://github.com/amzxyz/rime-wanxiang/releases/download/v17.0.0/rime-wanxiang-base.zip"
+      const key = "schemes/packages/deps/wanxiang-v17.0.0/v17.0.0/rime-wanxiang-base.zip"
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevMirrors[upstreamUrl],
+        tempDir,
+        downloadImpl,
+      })
+      registerMirror(upstreamUrl, { ...blob, version: "v17.0.0" })
+    })
+
+    await runStep("dep:rime-stroke", async () => {
+      const commitInfo = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/rime/rime-stroke/commits/master",
+        ghHeaders
+      )
+      const sha = String(commitInfo.sha || "").trim().toLowerCase()
+      if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Invalid commit SHA for rime-stroke")
+      const upstreamUrl = "https://codeload.github.com/rime/rime-stroke/zip/refs/heads/master"
+      const key = `schemes/packages/deps/rime-stroke/${sha.slice(0, 12)}/rime-stroke-master.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevMirrors[upstreamUrl],
+        tempDir,
+        downloadImpl,
+      })
+      registerMirror(upstreamUrl, { ...blob, version: sha.slice(0, 12) })
+    })
+
+    // Easy English addon (BlindingDark/rime-easy-en)
+    await runStep("addon:easy_en", async () => {
+      const commitInfo = await fetchJson(
+        fetchImpl,
+        "https://api.github.com/repos/BlindingDark/rime-easy-en/commits/master",
+        ghHeaders
+      )
+      const sha = String(commitInfo.sha || "").trim().toLowerCase()
+      if (!/^[0-9a-f]{40}$/.test(sha)) {
+        throw new Error("Invalid commit SHA for BlindingDark/rime-easy-en")
+      }
+      const upstreamUrl =
+        "https://codeload.github.com/BlindingDark/rime-easy-en/zip/refs/heads/master"
+      const commitZipUrl = `https://codeload.github.com/BlindingDark/rime-easy-en/zip/${sha}`
+      const key = `schemes/packages/addons/easy_en/${sha.slice(0, 12)}/rime-easy-en-master.zip`
+      const blob = await ensureMirroredBlob({
+        storage,
+        cdnBaseUrl,
+        key,
+        upstreamUrl,
+        previousEntry: prevAddons.easy_en?.commit === sha ? prevAddons.easy_en : null,
+        tempDir,
+        downloadImpl,
+      })
+      const entry = {
+        version: sha.slice(0, 12),
+        commit: sha,
+        source: `https://github.com/BlindingDark/rime-easy-en/commit/${sha}`,
+        key: blob.key,
+        url: blob.url,
+        fallbackUrl: upstreamUrl,
+        size: blob.size,
+        sha256: blob.sha256,
+      }
+      nextManifest.addons.easy_en = entry
+      registerMirror(upstreamUrl, entry)
+      registerMirror(commitZipUrl, entry)
+    })
+
+    // =========================================================================
+    // 3. Grammar (.gram) & Metasequoia Neural Reranker (.safetensors) Models
+    // =========================================================================
+    if (includeModels) {
+      await runStep("models:wanxiang-lts", async () => {
+        const rel = await fetchJson(
+          fetchImpl,
+          "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
+          ghHeaders
+        )
+        for (const spec of [
+          { id: "wanxiang-lts-zh-hans", fileName: "wanxiang-lts-zh-hans.gram" },
+          { id: "wanxiang-lts-zh-hant", fileName: "wanxiang-lts-zh-hant.gram" },
+        ]) {
+          await runStep(`model:${spec.id}`, async () => {
+            const asset = (rel.assets || []).find(a => a.name === spec.fileName)
+            if (!asset) throw new Error(`Missing ${spec.fileName} in rime-wanxiang-data LTS`)
+            const updatedAt = String(asset.updated_at || "unknown")
+            const version = `LTS@${updatedAt}`
+            const upstreamUrl = `https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/${spec.fileName}`
+            const key = `schemes/packages/models/${spec.id}/${sanitizeSegment(version)}/${spec.fileName}`
+            const blob = await ensureMirroredBlob({
+              storage,
+              cdnBaseUrl,
+              key,
+              upstreamUrl,
+              previousEntry: prevModels[spec.id],
+              tempDir,
+              downloadImpl,
+              expectedSize: Number(asset.size) || null,
+            })
+            const entry = {
+              version,
+              fileName: spec.fileName,
+              source: "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS",
+              key: blob.key,
+              url: blob.url,
+              fallbackUrl: upstreamUrl,
+              size: blob.size,
+              sha256: blob.sha256,
+            }
+            nextManifest.models[spec.id] = entry
+            registerMirror(upstreamUrl, entry)
+          })
+        }
+      })
+
+      for (const spec of [
+        {
+          id: "zh-hans-t-essay-bgw",
+          branch: "hans",
+          fileName: "zh-hans-t-essay-bgw.gram",
+        },
+        {
+          id: "zh-hant-t-essay-bgw",
+          branch: "hant",
+          fileName: "zh-hant-t-essay-bgw.gram",
+        },
+      ]) {
+        await runStep(`model:${spec.id}`, async () => {
+          const commitInfo = await fetchJson(
+            fetchImpl,
+            `https://api.github.com/repos/lotem/rime-octagram-data/commits/${spec.branch}`,
+            ghHeaders
+          )
+          const sha = String(commitInfo.sha || "").trim().toLowerCase()
+          if (!/^[0-9a-f]{40}$/.test(sha)) {
+            throw new Error(`Invalid commit SHA for rime-octagram-data/${spec.branch}`)
+          }
+          const upstreamUrl = `https://raw.githubusercontent.com/lotem/rime-octagram-data/${spec.branch}/${spec.fileName}`
+          const key = `schemes/packages/models/${spec.id}/${spec.branch}-${sha.slice(0, 12)}/${spec.fileName}`
+          const blob = await ensureMirroredBlob({
+            storage,
+            cdnBaseUrl,
+            key,
+            upstreamUrl,
+            previousEntry: prevModels[spec.id],
+            tempDir,
+            downloadImpl,
+          })
+          const entry = {
+            version: spec.branch,
+            commit: sha,
+            fileName: spec.fileName,
+            source: upstreamUrl,
+            key: blob.key,
+            url: blob.url,
+            fallbackUrl: upstreamUrl,
+            size: blob.size,
+            sha256: blob.sha256,
+          }
+          nextManifest.models[spec.id] = entry
+          registerMirror(upstreamUrl, entry)
+        })
+      }
+
+      for (const [id, pin] of Object.entries(RERANKER_PINS)) {
+        await runStep(`model:${id}`, async () => {
+          const key = `schemes/packages/models/${id}/${sanitizeSegment(pin.version)}/${pin.fileName}`
+          const blob = await ensureMirroredBlob({
+            storage,
+            cdnBaseUrl,
+            key,
+            upstreamUrl: pin.downloadUrl,
+            previousEntry: prevModels[id],
+            tempDir,
+            downloadImpl,
+            expectedSize: pin.expectedSize,
+            expectedSha256: pin.expectedSha256,
+          })
+          const entry = {
+            version: pin.version,
+            fileName: pin.fileName,
+            source: pin.source,
+            key: blob.key,
+            url: blob.url,
+            fallbackUrl: pin.downloadUrl,
+            size: blob.size,
+            sha256: blob.sha256,
+          }
+          nextManifest.models[id] = entry
+          registerMirror(pin.downloadUrl, entry)
+        })
+      }
+    }
+
+    // =========================================================================
+    // 4. Recommended Git-Import Templates + Lookup Dependency
+    // =========================================================================
+    for (const item of RECOMMENDED_GIT_REPOS) {
+      await runStep(`git:${item.owner}/${item.repo}`, async () => {
+        const commitInfo = await fetchJson(
+          fetchImpl,
+          `https://api.github.com/repos/${item.owner}/${item.repo}/commits/${item.branch}`,
+          ghHeaders
+        )
+        const sha = String(commitInfo.sha || "").trim().toLowerCase()
+        if (!/^[0-9a-f]{40}$/.test(sha)) {
+          throw new Error(`Invalid commit SHA for ${item.owner}/${item.repo}`)
+        }
+        const upstreamUrl = `https://codeload.github.com/${item.owner}/${item.repo}/zip/refs/heads/${item.branch}`
+        const slug = `${sanitizeSegment(item.owner)}__${sanitizeSegment(item.repo)}`
+        const key = `schemes/packages/git/${slug}/${sha.slice(0, 12)}/${item.repo}-${item.branch}.zip`
+        const blob = await ensureMirroredBlob({
+          storage,
+          cdnBaseUrl,
+          key,
+          upstreamUrl,
+          previousEntry: prevGit[item.repoUrl],
+          tempDir,
+          downloadImpl,
+        })
+        const entry = {
+          repoUrl: item.repoUrl,
+          branch: item.branch,
+          commit: sha,
+          version: sha.slice(0, 12),
+          key: blob.key,
+          url: blob.url,
+          fallbackUrl: upstreamUrl,
+          size: blob.size,
+          sha256: blob.sha256,
+        }
+        nextManifest.git[item.repoUrl] = entry
+        registerMirror(upstreamUrl, entry)
+      })
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+
+  // Rebuild canonical mirrors index from all active entries (including any preserved fallback entries)
+  for (const entry of Object.values(nextManifest.schemes)) {
+    if (entry?.fallbackUrl) registerMirror(entry.fallbackUrl, entry)
+    if (entry?.giteeFallbackUrl) registerMirror(entry.giteeFallbackUrl, entry)
+  }
+  for (const [addonId, entry] of Object.entries(nextManifest.addons)) {
+    if (addonId === "wanxiang") {
+      for (const variant of Object.values(entry?.variants || {})) {
+        if (variant?.fallbackUrl) {
+          registerMirror(variant.fallbackUrl, { ...variant, version: entry.version })
+        }
+      }
+    } else if (entry?.fallbackUrl) {
+      registerMirror(entry.fallbackUrl, entry)
+      if (addonId === "easy_en" && entry.commit) {
+        registerMirror(
+          `https://codeload.github.com/BlindingDark/rime-easy-en/zip/${entry.commit}`,
+          entry
+        )
+      }
+    }
+  }
+  for (const entry of Object.values(nextManifest.models)) {
+    if (entry?.fallbackUrl) registerMirror(entry.fallbackUrl, entry)
+  }
+  for (const entry of Object.values(nextManifest.git)) {
+    if (entry?.fallbackUrl) registerMirror(entry.fallbackUrl, entry)
+  }
+
+  // Write updated manifest.json FIRST so clients switch to new immutable keys before old blobs are deleted
+  await storage.putJson(SCHEMES_MANIFEST_KEY, nextManifest, {
+    cacheControl: MANIFEST_CACHE_CONTROL,
+  })
+
+  if (pruneOldBlobs && typeof storage.deleteObject === "function") {
+    const activeKeys = collectManifestKeys(nextManifest)
+    const candidateKeys = collectManifestKeys(previous)
+    if (typeof storage.listKeys === "function") {
+      for (const key of await storage.listKeys("schemes/packages/")) {
+        candidateKeys.add(key)
+      }
+    }
+    for (const candidate of candidateKeys) {
+      if (!activeKeys.has(candidate) && candidate.startsWith("schemes/packages/")) {
+        await storage.deleteObject(candidate)
+      }
+    }
+  }
+
+  return nextManifest
+}
+
+function parseCliArgs(argv) {
+  const options = {
+    includeModels: true,
+    skipIfUnconfigured: false,
+  }
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === "--skip-models") options.includeModels = false
+    else if (arg === "--skip-if-unconfigured") options.skipIfUnconfigured = true
+    else throw new Error(`Unknown argument: ${arg}`)
+  }
+  return options
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2))
+  const config = resolveR2Config(process.env)
+  if (!config.configured) {
+    if (args.skipIfUnconfigured) {
+      console.log("::notice::Skipping CDN scheme sync because R2 credentials are not configured.")
+      return
+    }
+    throw new Error(
+      "R2 credentials are not configured (set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)"
+    )
+  }
+
+  const storage = createAwsCliStorage(config)
+  const manifest = await syncSchemesCdn({
+    storage,
+    includeModels: args.includeModels,
+  })
+  console.log(
+    `Synced ${Object.keys(manifest.schemes).length} schemes, ${Object.keys(manifest.addons).length} addons, ${Object.keys(manifest.models).length} models, ${Object.keys(manifest.git).length} git repos to ${config.cdnBaseUrl}/${SCHEMES_MANIFEST_KEY}`
+  )
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(error.message || error)
+    process.exitCode = 1
+  })
+}

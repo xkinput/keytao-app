@@ -59,6 +59,9 @@ async fn latest_package() -> Result<RemotePackage, String> {
 }
 
 pub(crate) async fn latest_release(repo: &str, asset: &str) -> Result<RemotePackage, String> {
+    if let Some(package) = crate::cdn::release_package_by_repo_asset(repo, asset).await {
+        return Ok(package);
+    }
     let response = crate::wanxiang::addon_client(Duration::from_secs(30), false)?
         .get(format!("https://github.com/{repo}/releases/latest"))
         .send()

@@ -189,31 +189,52 @@ fn package_asset(
 
 fn client() -> Result<Client, String> {
     cached_client(ClientProfile::UpdatePackage, || {
-        Client::builder()
+        let builder = Client::builder()
             .user_agent("keytao-app-updater")
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(30))
-            .https_only(true)
+            .https_only(cfg!(not(test)))
             .redirect(Policy::custom(|attempt| {
-                let url = attempt.url();
                 if attempt.previous().len() < 5
-                    && url.scheme() == "https"
-                    && url.port_or_known_default() == Some(443)
-                    && matches!(
-                        url.host_str(),
-                        Some(
-                            "github.com"
-                                | "release-assets.githubusercontent.com"
-                                | "objects.githubusercontent.com"
-                        )
-                    )
+                    && crate::cdn::is_allowed_update_redirect_host(attempt.url())
                 {
                     attempt.follow()
                 } else {
                     attempt.error("Unexpected KeyTao update redirect")
                 }
-            }))
+            }));
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
     })
+}
+
+fn cdn_package_asset_for_runtime(
+    index: &crate::cdn::AppReleaseIndex,
+    cdn_base: &str,
+    tag: &str,
+    runtime: AppRuntime,
+    version: &Version,
+    suffix: &str,
+) -> Option<(String, [u8; 32], String)> {
+    let release = index.releases.iter().find(|rel| rel.tag == tag)?;
+    let prefix = runtime.asset_prefix();
+    let preferred = format!("{prefix}{version}-{suffix}");
+    let asset = release
+        .assets
+        .iter()
+        .find(|item| item.name == preferred)
+        .or_else(|| {
+            matches!(suffix, "macos-arm64.dmg" | "macos-x86_64.dmg").then(|| {
+                let universal = format!("{prefix}{version}-macos.dmg");
+                release.assets.iter().find(|item| item.name == universal)
+            })?
+        })?;
+    let digest = crate::cdn::parse_sha256_hex(&asset.sha256)?;
+    if !crate::cdn::is_allowed_cdn_asset_url(&asset.url, cdn_base) {
+        return None;
+    }
+    Some((asset.name.clone(), digest, asset.url.clone()))
 }
 
 async fn fetch_package_asset(
@@ -471,6 +492,32 @@ pub(crate) fn prune_app_update_cache(core: &Core) {
     }
 }
 
+async fn download_update_from_url(
+    core: &Core,
+    client: &Client,
+    target_url: String,
+    cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    let mut last_percent = 0;
+    download_with_progress(
+        core,
+        client.get(target_url),
+        cancel_rx,
+        None,
+        Some(MAX_PACKAGE_BYTES),
+        |received, total| {
+            if total != 0 {
+                let percent = (received.saturating_mul(100) / total).min(100) as u32;
+                if percent != last_percent {
+                    last_percent = percent;
+                    emit_progress(core, "app_update_downloading", percent, "正在下载升级包");
+                }
+            }
+        },
+    )
+    .await
+}
+
 pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, String> {
     let _operation = AppOperation::start("download_app_update");
     let mut package = core.app_update_package.lock().await;
@@ -502,10 +549,21 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
     };
     let client = client()?;
     let tag = target_runtime.format_tag(&version);
-    let Some((filename, digest)) =
-        fetch_package_asset(&client, &tag, target_runtime, &version, suffix).await?
-    else {
-        return Ok(false);
+    let resolved_cdn = if let Some((cdn_base, index)) = crate::cdn::fetch_app_release_index().await {
+        cdn_package_asset_for_runtime(&index, &cdn_base, &tag, target_runtime, &version, suffix)
+    } else {
+        None
+    };
+    let (filename, digest, cdn_url) = match resolved_cdn {
+        Some((filename, digest, cdn_url)) => (filename, digest, Some(cdn_url)),
+        None => {
+            let Some((filename, digest)) =
+                fetch_package_asset(&client, &tag, target_runtime, &version, suffix).await?
+            else {
+                return Ok(false);
+            };
+            (filename, digest, None)
+        }
     };
     let cache_root = &core.env().cache_dir;
     let cache = cache_root.join("app-updates");
@@ -525,26 +583,20 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
         None
     } else {
         let (_cancel_sender, mut cancel) = tokio::sync::watch::channel(0);
-        let url = format!("{RELEASES}/download/{tag}/{filename}");
-        let mut last_percent = 0;
+        let github_url = format!("{RELEASES}/download/{tag}/{filename}");
         emit_progress(core, "app_update_downloading", 0, "正在下载升级包");
-        let (temp, _) = download_with_progress(
-            core,
-            client.get(url),
-            &mut cancel,
-            None,
-            Some(MAX_PACKAGE_BYTES),
-            |received, total| {
-                if total != 0 {
-                    let percent = (received.saturating_mul(100) / total).min(100) as u32;
-                    if percent != last_percent {
-                        last_percent = percent;
-                        emit_progress(core, "app_update_downloading", percent, "正在下载升级包");
-                    }
+        let (temp, _) = if let Some(primary_cdn_url) = cdn_url {
+            match download_update_from_url(core, &client, primary_cdn_url, &mut cancel).await {
+                Ok(done) => done,
+                Err(error) if error == crate::download::DOWNLOAD_CANCELLED => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "CDN app update download failed; retrying from GitHub Releases");
+                    download_update_from_url(core, &client, github_url, &mut cancel).await?
                 }
-            },
-        )
-        .await?;
+            }
+        } else {
+            download_update_from_url(core, &client, github_url, &mut cancel).await?
+        };
         emit_progress(core, "app_update_verifying", 100, "正在校验升级包");
         Some(temp)
     };

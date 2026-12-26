@@ -191,6 +191,9 @@ fn commit_sha_from_atom(feed: &str) -> Result<&str, String> {
 }
 
 async fn latest_package() -> Result<RemotePackage, String> {
+    if let Some(package) = crate::cdn::addon_package(EASY_EN_ADDON_ID).await {
+        return Ok(package);
+    }
     let feed = wanxiang::github_text(COMMITS_ATOM).await?;
     package_from_commit(commit_sha_from_atom(&feed)?)
 }

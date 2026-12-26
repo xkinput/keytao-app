@@ -17,6 +17,9 @@ pub(crate) fn package_from_atom(feed: &str) -> Result<RemotePackage, String> {
 }
 
 async fn latest_package() -> Result<RemotePackage, String> {
+    if let Some(package) = crate::cdn::addon_package(SCHEMA_ID).await {
+        return Ok(package);
+    }
     package_from_atom(
         &wanxiang::github_text(&format!("https://github.com/{REPO}/commits/main.atom")).await?,
     )

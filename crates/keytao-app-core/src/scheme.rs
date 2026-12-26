@@ -140,6 +140,52 @@ pub(crate) async fn fetch_latest_release_with(
         }
 
         let fetched = async {
+            if let Some((cdn_base, manifest)) = crate::cdn::fetch_schemes_manifest().await
+                && let Some(entry) = manifest.schemes.get("keytao")
+                && !entry.version.trim().is_empty()
+                && crate::cdn::is_allowed_cdn_asset_url(&entry.url, &cdn_base)
+            {
+                let empty_urls = DownloadUrls {
+                    macos: None,
+                    windows: None,
+                    linux: None,
+                    android: None,
+                    ios: None,
+                };
+                let github_url = entry.fallback_url.clone().unwrap_or_else(|| {
+                    format!(
+                        "https://github.com/xkinput/KeyTao/releases/download/{0}/keytao-{0}.zip",
+                        entry.version
+                    )
+                });
+                let gitee_url = entry.gitee_fallback_url.clone().unwrap_or_else(|| {
+                    format!(
+                        "https://gitee.com/xkinput/KeyTao/releases/download/{0}/keytao-{0}.zip",
+                        entry.version
+                    )
+                });
+                return Ok(ReleaseInfo {
+                    version: entry.version.clone(),
+                    name: if entry.name.is_empty() {
+                        format!("KeyTao {}", entry.version)
+                    } else {
+                        entry.name.clone()
+                    },
+                    published_at: entry.published_at.clone().unwrap_or_default(),
+                    body: entry.body.clone(),
+                    github: Some(PlatformRelease {
+                        version: entry.version.clone(),
+                        download_url: Some(github_url),
+                        download_urls: empty_urls.clone(),
+                    }),
+                    gitee: Some(PlatformRelease {
+                        version: entry.version.clone(),
+                        download_url: Some(gitee_url),
+                        download_urls: empty_urls,
+                    }),
+                });
+            }
+
             let client = build_client(core)?;
             let (github, gitee) = futures_util::future::join(
                 release_json(&client, KEYTAO_GITHUB_API, "获取版本信息失败"),
@@ -270,6 +316,33 @@ fn keydo_asset(list: &Value) -> Option<(String, String)> {
 }
 
 async fn keydo_release(core: &Core) -> Result<SchemeReleaseInfo, String> {
+    if let Some((cdn_base, manifest)) = crate::cdn::fetch_schemes_manifest().await
+        && let Some(entry) = manifest.schemes.get("keydo")
+        && !entry.version.trim().is_empty()
+        && crate::cdn::is_allowed_cdn_asset_url(&entry.url, &cdn_base)
+    {
+        let download_url = entry.fallback_url.clone().unwrap_or_else(|| entry.url.clone());
+        let asset_name = if entry.asset_name.is_empty() {
+            download_url.rsplit('/').next().unwrap_or_default().to_owned()
+        } else {
+            entry.asset_name.clone()
+        };
+        return Ok(SchemeReleaseInfo {
+            scheme: "keydo".into(),
+            source_type: Some("github".into()),
+            label: "keydo".into(),
+            version: entry.version.clone(),
+            name: if entry.name.is_empty() {
+                entry.version.clone()
+            } else {
+                entry.name.clone()
+            },
+            published_at: entry.published_at.clone(),
+            download_url,
+            asset_name,
+        });
+    }
+
     let client = build_client(core)?;
     // ponytail: one REST call per check (prereleases are invisible to /releases/latest); add a 5-min cache if rate-limit warnings appear
     let releases = release_json(&client, KEYDO_RELEASES_API, "获取方案版本失败").await?;

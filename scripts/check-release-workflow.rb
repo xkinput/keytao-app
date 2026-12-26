@@ -18,7 +18,7 @@ check(input && input['default'] == '' && input['required'] == false, 'Dispatch d
 check(workflow['permissions'] == { 'contents' => 'read' }, 'Builds must have read-only repository access')
 check(!source.match?(/tauri|pnpm|macos-15-intel/i), 'No legacy Tauri build legs')
 builds = %w[build-desktop build-android build-ios]
-check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release]).sort, 'Unexpected job set')
+check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release sync-cdn-release]).sort, 'Unexpected job set')
 nix = jobs.fetch('build-nix')
 check(nix['if'] == "github.event_name == 'workflow_dispatch'", 'Nix must run only during dispatch pre-runs')
 check(nix['runs-on'] == 'ubuntu-latest' && !nix.key?('needs'), 'Nix must independently repackage the published release')
@@ -64,6 +64,15 @@ check(sync_commit && !sync_commit.key?('if'), 'Nix release sync must push the ch
 ].each do |command|
   check(sync_commit['run'].include?(command), "Missing Nix sync check/commit command: #{command}")
 end
+
+sync_cdn = jobs.fetch('sync-cdn-release')
+check(sync_cdn['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'CDN release sync must be tag-push-only')
+check(sync_cdn['needs'].sort == %w[prepare create-release].sort, 'CDN release sync must wait for published Release')
+check(sync_cdn['runs-on'] == 'ubuntu-latest', 'CDN release sync needs ubuntu-latest runner')
+check(sync_cdn['permissions'] == { 'contents' => 'read' }, 'CDN release sync needs only contents read access')
+check(sync_cdn['concurrency'] == { 'group' => 'sync-cdn-release', 'cancel-in-progress' => false }, 'Serialize CDN release index updates')
+check(sync_cdn['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v4' && s.dig('with', 'merge-multiple') }, 'CDN release sync must collect release artifacts')
+check(sync_cdn['steps'].any? { |s| s.fetch('run', '').include?('node scripts/sync-release-cdn.mjs ') }, 'CDN release sync must run sync-release-cdn.mjs')
 
 paths = source.scan(%r{scripts/[\w.-]+\.(?:sh|ps1|mjs)\b}).uniq
 paths.each { |path| check(File.file?(path), "Missing referenced script: #{path}") }

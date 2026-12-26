@@ -30,24 +30,56 @@ pub(crate) fn emit_progress(core: &Core, stage: &str, percent: u32, message: &st
     }));
 }
 
+pub(crate) fn is_snow_pinyin_archive_url(url: &str) -> bool {
+    (url.starts_with("https://github.com/rimeinn/rime-snow-pinyin/releases/download/")
+        || url.contains("/schemes/packages/schemes/snow_jiandao/"))
+        && url.ends_with("/snow-pinyin.zip")
+}
+
 pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreError> {
     let _operation = AppOperation::start("download_scheme_archive");
     let mut cancel = core.download_cancel.subscribe();
     cancel.borrow_and_update();
     let result: Result<_, String> = async {
         let client = build_client(core)?;
-        let (mut temp, _) = download_to_temp_with(
-            core,
-            client.get(&url),
-            &mut cancel,
-            None,
-            Some(DEFAULT_MAX_EXPANDED_BYTES),
-        )
-        .await?;
-
-        if url.starts_with("https://github.com/rimeinn/rime-snow-pinyin/releases/download/")
-            && url.ends_with("/snow-pinyin.zip")
+        let (mut temp, _) = if let Some(mirror) = crate::cdn::resolve_mirror(&url).await
+            && mirror.cdn_url != url
         {
+            match download_to_temp_with(
+                core,
+                client.get(&mirror.cdn_url),
+                &mut cancel,
+                mirror.size,
+                Some(DEFAULT_MAX_EXPANDED_BYTES),
+            )
+            .await
+            {
+                Ok(done) => done,
+                Err(error) if error == DOWNLOAD_CANCELLED => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "CDN scheme archive download failed; falling back to upstream");
+                    download_to_temp_with(
+                        core,
+                        client.get(&mirror.fallback_url),
+                        &mut cancel,
+                        None,
+                        Some(DEFAULT_MAX_EXPANDED_BYTES),
+                    )
+                    .await?
+                }
+            }
+        } else {
+            download_to_temp_with(
+                core,
+                client.get(&url),
+                &mut cancel,
+                None,
+                Some(DEFAULT_MAX_EXPANDED_BYTES),
+            )
+            .await?
+        };
+
+        if is_snow_pinyin_archive_url(&url) {
             let bytes = crate::rime_snow::prepare_archive(
                 core,
                 std::fs::read(temp.path()).map_err(|e| e.to_string())?,
@@ -462,6 +494,19 @@ mod tests {
         assert!(cache.join("app-state.json").is_file());
         assert!(cache.join("release_cache.json").is_file());
         assert!(logs_dir.join("payload").is_file());
+    }
+
+    #[test]
+    fn snow_pinyin_detection_matches_both_github_and_cdn_paths() {
+        assert!(is_snow_pinyin_archive_url(
+            "https://github.com/rimeinn/rime-snow-pinyin/releases/download/v0.9.3/snow-pinyin.zip"
+        ));
+        assert!(is_snow_pinyin_archive_url(
+            "https://dl.keytao.rea.ink/schemes/packages/schemes/snow_jiandao/v0.9.3/snow-pinyin.zip"
+        ));
+        assert!(!is_snow_pinyin_archive_url(
+            "https://dl.keytao.rea.ink/schemes/packages/schemes/keytao/v1.4.2/keytao-v1.4.2.zip"
+        ));
     }
 
     #[cfg(unix)]
