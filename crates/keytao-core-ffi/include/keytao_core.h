@@ -39,16 +39,6 @@
 #define KEYTAO_CAP_NATIVE_PAGING 16
 
 /**
- * Bit 5. `RimeCommitComposition`. Without it, committing sends `Return`.
- */
-#define KEYTAO_CAP_COMMIT_COMPOSITION 32
-
-/**
- * Bit 6. `RimeClearComposition`. Without it, discarding sends `Escape`.
- */
-#define KEYTAO_CAP_CLEAR_COMPOSITION 64
-
-/**
  * Whether a runtime log level is enabled (0 = off, 1 = info, 2 = verbose).
  * Invalid levels are disabled.
  */
@@ -294,11 +284,6 @@ char *keytao_session_candidate_word_action_global_json(void *session, uintptr_t 
  * Free the returned string with keytao_free_string().
  */
 char *keytao_session_raw_input(void *session);
-
-/**
- * Return the live candidate package key. Free the result with keytao_free_string().
- */
-char *keytao_session_loaded_package_key(void *session);
 
 /**
  * Return whether a per-client session is in ASCII mode.
