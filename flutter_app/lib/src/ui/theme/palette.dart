@@ -39,7 +39,10 @@ class AppPalette {
       accentText = look.accentText,
       accentSoft = _onCard(look, look.soft.$1),
       onAccentSoft = look.onAccentSoft,
-      error = look.errorText,
+      // The blue of a light hero card needs a darker red.
+      error = _on == _On.tint && brightness == Brightness.light
+          ? Color.lerp(look.errorText, const Color(0xFF000000), .14)!
+          : look.errorText,
       errorSoft = _onCard(look, look.error),
       errorSoftHover = _onCard(look, look.errorHover),
       success = look.successText,
@@ -332,7 +335,7 @@ const _Look _light = (
   warn: Color(0x26E08A12),
   warnUi: Color(0xFFB96509),
   warnText: Color(0xFF8A4B06),
-  star: Color(0xFFB45309),
+  star: Color(0xFFA34B08),
   ambient: [
     (
       size: Size(0.9, 0.58),

@@ -68,6 +68,16 @@ void main() {
               paintGlows(canvas, rect, page.ambientGlows);
             }, from: from),
         ];
+        final bar = [
+          for (final size in const [Size(390, 56), Size(1200, 72)])
+            ...await _pixels(size, (canvas, rect) {
+              // The top of the window that [size] belongs to.
+              final window =
+                  Offset.zero & Size(size.width, size.width < 600 ? 844 : 820);
+              canvas.drawRect(window, Paint()..color = page.ground);
+              paintGlows(canvas, window, page.ambientGlows);
+            }),
+        ];
         final hero = [
           for (final size in const [Size(358, 190), Size(536, 178)])
             ...await _pixels(
@@ -182,6 +192,15 @@ void main() {
           ...info,
           ...floating,
         ], 3);
+        for (final (name, on) in [
+          ('hero', mesh),
+          ('selected card', selected),
+          ('info banner', info),
+        ]) {
+          check('error text on $name', tint.error, on);
+          check('success dot on $name', tint.success, on, 3);
+          check('danger button on $name', tint.error, [tint.errorSoft]);
+        }
         check('danger button', page.error, [
           page.errorSoft,
           page.errorSoftHover,
@@ -196,7 +215,15 @@ void main() {
         check('success dot', page.success, [...card, ...mesh], 3);
         check('warning icon', page.warning, [page.warningSoft, ...card], 3);
         check('error icon', page.error, [page.errorSoft], 3);
-        check('star', page.star, [...base, ...card], 3);
+        // Both sit in the page header, alone and on a grey button.
+        final top = ends(bar);
+        check('star', page.star, [
+          ...top,
+          ..._over(top, page.control),
+          ...header,
+          ..._over(header, page.control),
+        ], 3);
+        check('title', page.ink, top);
         for (final fill in [
           AppPalette.accentFill,
           AppPalette.accentFillHover,

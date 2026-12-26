@@ -114,55 +114,61 @@ class _PageScaffoldState extends State<PageScaffold> {
     return SafeArea(
       top: false,
       bottom: false,
-      child: LayoutBuilder(
-        builder: (context, box) {
-          final side = math.max(
-            width.margin,
-            (box.maxWidth - AppWidth.page) / 2,
-          );
-          // A pinned stage would leave a low window no room for the page.
-          final pinned = widget.sticky != null && box.maxHeight >= 600;
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              NotificationListener<ScrollMetricsNotification>(
-                onNotification: (note) =>
-                    note.depth == 0 && _sync(note.metrics),
-                child: NotificationListener<ScrollUpdateNotification>(
+      // The page ends above the keyboard of a phone.
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final side = math.max(
+              width.margin,
+              (box.maxWidth - AppWidth.page) / 2,
+            );
+            // A pinned stage would leave a low window no room for the page.
+            final pinned = widget.sticky != null && box.maxHeight >= 600;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                NotificationListener<ScrollMetricsNotification>(
                   onNotification: (note) =>
-                      note.depth == 0 &&
-                      _sync(note.metrics, note.scrollDelta ?? 0),
-                  child: CustomScrollView(
-                    slivers: _slivers(
-                      bar: bar,
-                      side: side,
-                      inset: inset,
-                      pinned: pinned,
-                      end: phone ? AppSpace.s32 : AppSpace.s48,
+                      note.depth == 0 && _sync(note.metrics),
+                  child: NotificationListener<ScrollUpdateNotification>(
+                    onNotification: (note) =>
+                        note.depth == 0 &&
+                        _sync(note.metrics, note.scrollDelta ?? 0),
+                    child: CustomScrollView(
+                      slivers: _slivers(
+                        bar: bar,
+                        side: side,
+                        inset: inset,
+                        pinned: pinned,
+                        end: phone ? AppSpace.s32 : AppSpace.s48,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Positioned(
-                left: 0,
-                right: 0,
-                top: 0,
-                child: ListenableBuilder(
-                  listenable: Listenable.merge([_scrolled, _collapse]),
-                  builder: (context, _) => _header(
-                    context,
-                    bar: bar,
-                    side: side,
-                    top: inset.top,
-                    phone: phone,
-                    // Closes the gap above a pinned stage.
-                    foot: pinned ? AppSpace.s8 : 0,
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  child: ListenableBuilder(
+                    listenable: Listenable.merge([_scrolled, _collapse]),
+                    builder: (context, _) => _header(
+                      context,
+                      bar: bar,
+                      side: side,
+                      top: inset.top,
+                      phone: phone,
+                      // Closes the gap above a pinned stage.
+                      foot: pinned ? AppSpace.s8 : 0,
+                    ),
                   ),
                 ),
-              ),
-            ],
-          );
-        },
+              ],
+            );
+          },
+        ),
       ),
     );
   }

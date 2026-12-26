@@ -31,7 +31,8 @@ class MenuEntry {
   /// Set for entries that exclude each other.
   final bool? checked;
 
-  /// Null means disabled. Runs after the menu has closed.
+  /// Null means disabled. Runs while the menu closes; a dialog opened here
+  /// gets the focus.
   final VoidCallback? onPress;
 }
 

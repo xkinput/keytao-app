@@ -540,59 +540,63 @@ void main() {
     });
   });
 
-  testWidgets('reduced motion: nothing moves and nothing repeats', (
-    tester,
-  ) async {
-    var value = false;
-    late StateSetter set;
-    Widget page() => StatefulBuilder(
-      builder: (context, setState) {
-        set = setState;
-        return SizedBox(
-          width: 400,
-          child: Column(
-            children: [
-              AppSwitch(label: '开关', value: value, onChanged: (_) {}),
-              Segmented(
-                label: '排列',
-                options: const {false: '横排', true: '竖排'},
-                value: value,
-                onChanged: (_) {},
-              ),
-              const AppProgress(label: '正在部署'),
-              const Skeleton(),
-              const Spinner(size: 16),
-              PreviewStage.candidate(loading: true, child: null),
-            ],
-          ),
-        );
-      },
-    );
-    await show(tester, page());
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(tester.binding.hasScheduledFrame, isTrue);
+  for (final (flag, features) in const [
+    ('disableAnimations', FakeAccessibilityFeatures(disableAnimations: true)),
+    ('reduceMotion', FakeAccessibilityFeatures(reduceMotion: true)),
+  ]) {
+    testWidgets('$flag: nothing moves and nothing repeats', (tester) async {
+      var value = false;
+      late StateSetter set;
+      Widget page() => StatefulBuilder(
+        builder: (context, setState) {
+          set = setState;
+          return SizedBox(
+            width: 400,
+            child: Column(
+              children: [
+                AppSwitch(label: '开关', value: value, onChanged: (_) {}),
+                Segmented(
+                  label: '排列',
+                  options: const {false: '横排', true: '竖排'},
+                  value: value,
+                  onChanged: (_) {},
+                ),
+                const AppProgress(label: '正在部署'),
+                const Skeleton(),
+                const Spinner(size: 16),
+                PreviewStage.candidate(loading: true, child: null),
+              ],
+            ),
+          );
+        },
+      );
+      await show(tester, page());
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.binding.hasScheduledFrame, isTrue);
 
-    tester.platformDispatcher.accessibilityFeaturesTestValue =
-        const FakeAccessibilityFeatures(disableAnimations: true);
-    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
-    await tester.pumpWidget(const SizedBox());
-    await show(tester, page());
-    await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      tester.platformDispatcher.accessibilityFeaturesTestValue = features;
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, page());
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
 
-    final thumb = find.descendant(
-      of: find.byType(AnimatedAlign),
-      matching: find.byType(AnimatedContainer),
-    );
-    final off = tester.getCenter(thumb);
-    set(() => value = true);
-    await tester.pump();
-    await tester.pump();
-    final on = tester.getCenter(thumb);
-    expect(on.dx, greaterThan(off.dx + 10));
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(tester.getCenter(thumb), on);
-    expect(tester.binding.hasScheduledFrame, isFalse);
-  });
+      final thumb = find.descendant(
+        of: find.byType(AnimatedAlign),
+        matching: find.byType(AnimatedContainer),
+      );
+      final off = tester.getCenter(thumb);
+      set(() => value = true);
+      await tester.pump();
+      await tester.pump();
+      final on = tester.getCenter(thumb);
+      expect(on.dx, greaterThan(off.dx + 10));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.getCenter(thumb), on);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    });
+  }
 
   group('page', () {
     Iterable<BackdropFilter> blurs(WidgetTester tester) => tester
@@ -666,6 +670,35 @@ void main() {
       final title = find.text('组件演示');
       expect(tester.getRect(title).center.dy, 28);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the keyboard of a phone never covers the field', (
+      tester,
+    ) async {
+      window(tester, const Size(390, 844));
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.ios,
+          home: AmbientGround(
+            child: PageScaffold(
+              title: '试打',
+              children: [
+                const SizedBox(height: 600),
+                AppTextField(label: '试打', controller: controller),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.showKeyboard(find.byType(EditableText));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      await settle(tester);
+      expect(
+        tester.getRect(find.byType(AppTextField)).bottom,
+        lessThanOrEqualTo(844 - 320),
+      );
     });
 
     testWidgets('a low window does not pin the stage', (tester) async {
@@ -778,6 +811,49 @@ void main() {
     expect(find.text('已保存'), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
     expect(find.text('已保存'), findsNothing);
+  });
+
+  testWidgets('a dialog opened from a menu keeps the focus', (tester) async {
+    bool? answer;
+    await show(
+      tester,
+      Builder(
+        builder: (context) => AppMenuButton(
+          label: '更多',
+          groups: [
+            [MenuEntry('更新', onPress: () {})],
+            [
+              MenuEntry(
+                '卸载',
+                danger: true,
+                onPress: () async => answer = await confirm(
+                  context,
+                  title: '卸载？',
+                  text: '文件会被删除。',
+                  ok: '确定卸载',
+                  danger: true,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+    await tab(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('确定卸载'), findsOneWidget);
+    // Goes to 取消, not to the button behind the dialog.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(answer, isFalse);
+    expect(find.text('更新'), findsNothing);
+    // The tooltip timer of the trigger.
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('confirm: only the ok button says yes', (tester) async {

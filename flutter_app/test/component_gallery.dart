@@ -188,14 +188,16 @@ class ComponentGalleryState extends State<ComponentGallery> {
     final page = PageScaffold(
       title: '组件演示',
       actions: [
-        if (phone)
-          AppIconButton(
-            AppIcons.star,
-            label: 'GitHub Star',
-            color: AppPalette.of(context).star,
+        if (phone) ...[
+          AppButton(
+            'Star',
+            rank: ButtonRank.ghost,
+            icon: AppIcons.star,
+            iconColor: AppPalette.of(context).star,
             onPress: () {},
-          )
-        else
+          ),
+          AppIconButton(AppIcons.user, label: '账号', onPress: () {}),
+        ] else
           AppButton(
             'GitHub Star',
             icon: AppIcons.star,
