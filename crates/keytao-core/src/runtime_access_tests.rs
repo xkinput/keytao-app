@@ -1,6 +1,7 @@
 //! Exercise reloads and contention with isolated native fixtures and runtime locks.
 
 use super::*;
+use serde_yaml::Value;
 use std::sync::mpsc;
 
 #[path = "../tests/support/smoke_fixture.rs"]
@@ -253,7 +254,7 @@ fn package_stamp_reloads_live_sessions_and_preserves_each_schema() {
     assert!(gate.pending().is_none());
     assert!(runtime.generation() > generation);
     assert_eq!(
-        desktop::initialized_user_dir().unwrap().unwrap(),
+        rime::initialized_user_dir().unwrap().unwrap(),
         addon_dirs.user_data_dir
     );
     assert_eq!(session.current_schema().unwrap().id, "keytao_c");
@@ -627,7 +628,7 @@ fn lua_file_regeneration_does_not_wait_for_librime() {
         .to_string(),
     )
     .unwrap();
-    let rime = desktop::rime_api_lock();
+    let rime = rime::rime_api_lock();
     let (sent, received) = mpsc::channel();
     let root = dir.clone();
     let worker = std::thread::spawn(move || {

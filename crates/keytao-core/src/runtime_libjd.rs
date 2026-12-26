@@ -37,7 +37,7 @@ impl ProcessRimeState {
 
     pub(super) fn finalize_backend(&self) -> Result<(), String> {
         self.clear_libjd();
-        desktop::finalize_rime()
+        rime::finalize_rime()
     }
 
     pub(super) fn create_backend(&self, root: &Path) -> Result<Box<dyn ImeBackend>, String> {
@@ -54,7 +54,7 @@ impl ProcessRimeState {
         if self.using_libjd() {
             root.to_path_buf()
         } else {
-            desktop::loaded_schema_root(root)
+            rime::loaded_schema_root(root)
         }
     }
 }
@@ -141,11 +141,11 @@ impl ImeRuntime {
         {
             return Err(PACKAGE_SWITCH_PENDING.into());
         }
-        desktop::initialized_user_dir()?;
+        rime::initialized_user_dir()?;
         if initialized.is_some() {
             PROCESS_RIME.shutdown_for_dir_change(&mut initialized, dirs, true)?;
-        } else if desktop::loaded_runtime().is_some() {
-            desktop::finalize_rime()?;
+        } else if rime::loaded_runtime().is_some() {
+            rime::finalize_rime()?;
         }
         // Without a converted scheme the host remains in passthrough mode.
         if let Some(backend) = backend {

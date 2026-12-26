@@ -28,11 +28,11 @@ fn with_schema_switch_config<T>(
             user: user_dir.into(),
             shared: default_shared_data_dir(),
         });
-    desktop::initialized_user_dir()?;
+    rime::initialized_user_dir()?;
     let runtime = RuntimeDirs::resolve(user_dir, Path::new(&dirs.shared))?;
-    let changed = PROCESS_RIME.using_libjd() || desktop::loaded_package_changed(&runtime);
+    let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
     PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
-    desktop::setup_switch_config(user_dir, &runtime)?;
+    rime::setup_switch_config(user_dir, &runtime)?;
     *initialized = Some(dirs);
     action(&runtime)
 }
@@ -66,7 +66,7 @@ pub fn release_idle_rime_config(user_dir: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    desktop::initialized_user_dir()?;
+    rime::initialized_user_dir()?;
     PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, true)
 }
 
@@ -94,7 +94,7 @@ pub fn list_schema_switches(user_dir: &Path) -> Result<Vec<SchemaSwitchSetting>,
         return Ok(Vec::new());
     }
     with_schema_switch_config(user_dir, |dirs| {
-        desktop::list_switch_settings(user_dir, dirs, &schema_id)
+        rime::list_switch_settings(user_dir, dirs, &schema_id)
     })
 }
 
@@ -122,7 +122,7 @@ pub fn set_schema_switch(
         return Err("Rime schema is no longer deployed or selected".into());
     }
     with_schema_switch_config(user_dir, |dirs| {
-        desktop::set_switch_setting(user_dir, dirs, schema_id, switch_name, value)
+        rime::set_switch_setting(user_dir, dirs, schema_id, switch_name, value)
     })
 }
 
@@ -137,7 +137,7 @@ pub fn set_schema_switch(
     target_os = "ios"
 ))]
 pub fn engine_capabilities() -> EngineCapabilities {
-    desktop::engine_capabilities()
+    rime::engine_capabilities()
 }
 
 #[cfg(not(any(

@@ -1220,7 +1220,7 @@ mod tests {
         let dir = TempDir::new();
         // Engine startup may still be loading its DLL or holding its API lock.
         // Logging must neither call the native API nor wait for that work.
-        let engine_guard = crate::desktop::rime_api_lock();
+        let engine_guard = crate::rime::rime_api_lock();
         let logger = Arc::new(local_logger());
         let handle = logger
             .start(dir.0.clone(), "windows-ime".into(), None, |root| {

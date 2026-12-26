@@ -1,11 +1,12 @@
 use super::*;
+use serde_yaml::Value;
 use std::fs;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
     const CHILD: &str = "KEYTAO_LISTED_SCHEMA_TEST_ROOT";
-    const NAME: &str = "desktop::listed_schema_tests::listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs";
+    const NAME: &str = "rime::deploy::listed_schema_tests::listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs";
     let Some(root) = std::env::var_os(CHILD) else {
         let root = std::env::temp_dir().join(format!(
             "keytao-listed-schema-{}-{}",

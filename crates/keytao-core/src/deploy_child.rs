@@ -237,7 +237,7 @@ pub fn run_preview_child_main() -> i32 {
             let snapshot_ready = (std::env::var(PREVIEW_SNAPSHOT_PROGRESS_ENV).as_deref()
                 == Ok("1"))
                 .then_some(snapshot_ready);
-            crate::desktop::preview_deployed_candidates(&user_dir, request, snapshot_ready)
+            crate::rime::preview_deployed_candidates(&user_dir, request, snapshot_ready)
         },
     )
 }
@@ -835,7 +835,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             if mode == "changed-model" {
                 let model = directory.join(crate::WANXIANG_GRAMMAR_FILE);
-                let result = crate::desktop::preview_deployed_candidates(
+                let result = crate::rime::preview_deployed_candidates(
                     &directory,
                     &PreviewRequest::default(),
                     Some(&mut || std::fs::write(&model, b"new model").map_err(|e| e.to_string())),
@@ -846,12 +846,12 @@ mod tests {
                 exit_deploy_child(0);
             }
             let preview = if mode == "live" {
-                crate::desktop::setup_only(
+                crate::rime::setup_only(
                     directory.to_string_lossy().into_owned(),
                     directory.to_string_lossy().into_owned(),
                 )
                 .unwrap();
-                crate::desktop::preview_session(
+                crate::rime::preview_session(
                     "keytao_preview",
                     &PreviewRequest { page_size: Some(3) },
                     false,
@@ -870,7 +870,7 @@ mod tests {
                         &mut input.as_bytes(),
                         &mut output,
                         |request, _| {
-                            crate::desktop::preview_deployed_candidates(&directory, request, None)
+                            crate::rime::preview_deployed_candidates(&directory, request, None)
                         },
                     ),
                     0,

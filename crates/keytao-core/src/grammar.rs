@@ -58,7 +58,7 @@ pub(crate) fn prune_rime_logs(log_dir: &Path) {
     target_os = "ios"
 ))]
 pub fn librime_runtime_version() -> Option<String> {
-    let _rime = desktop::rime_api_lock();
+    let _rime = rime::rime_api_lock();
     unsafe {
         let api = librime_sys::rime_get_api();
         let get_version = (*api).get_version?;
@@ -96,8 +96,8 @@ pub fn librime_lua_available() -> bool {
         target_os = "ios"
     ))]
     {
-        let _rime = desktop::rime_api_lock();
-        unsafe { desktop::lua_module_registered() }
+        let _rime = rime::rime_api_lock();
+        unsafe { rime::lua_module_registered() }
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -126,8 +126,8 @@ pub fn octagram_available() -> bool {
         target_os = "android"
     ))]
     {
-        let _rime = desktop::rime_api_lock();
-        unsafe { desktop::octagram_available() }
+        let _rime = rime::rime_api_lock();
+        unsafe { rime::octagram_available() }
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -162,8 +162,8 @@ pub fn ime_lm_available() -> bool {
         target_os = "ios",
     ))]
     {
-        let _rime = desktop::rime_api_lock();
-        unsafe { desktop::require_ime_lm_module() }
+        let _rime = rime::rime_api_lock();
+        unsafe { rime::require_ime_lm_module() }
     }
     #[cfg(not(any(
         target_os = "macos",
