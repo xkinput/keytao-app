@@ -319,6 +319,7 @@ impl App {
             || self.panel_visible
         {
             let theme = self.theme_resolver.current();
+            self.update_kimpanel(&state, &theme);
             self.show_panel(state, &theme, qh);
         }
     }

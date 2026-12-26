@@ -126,6 +126,7 @@
             libxcb
             libx11
             dbus
+            zlib
           ];
           doCheck = false;
           RIME_INCLUDE_DIR = "${pkgs.librime}/include";

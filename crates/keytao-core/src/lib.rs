@@ -9892,12 +9892,6 @@ impl ImeRuntimeSession {
             if self.input_policy() != policy {
                 self.prediction.cancel_queued(&self.pending);
                 pending.prediction.clear();
-            } else if pending.prediction.settings.enabled
-                && pending.prediction.settings.composing
-                && self.prediction.has_provider()
-            {
-                self.prediction.cancel_queued(&self.pending);
-                pending.prediction.advance();
             }
             self.policy.set(policy);
         }

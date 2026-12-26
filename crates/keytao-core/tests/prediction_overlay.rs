@@ -1222,3 +1222,38 @@ fn input_metrics_track_space_and_tab_commits_and_ai_adoption_without_text() {
     assert_eq!(totals.ai_accepted_space_count, 0);
     assert_eq!(totals.ai_accepted_other_count, 0);
 }
+
+#[test]
+fn unchanged_input_policy_echo_preserves_queued_composing_and_post_commit_predictions() {
+    let fixture = Fixture::new(Some(COMPOSING), false);
+
+    // Wayland text-input-v3 and IBus clients echo an unchanged ContentType event
+    // immediately after every preedit/commit update. Re-applying the identical
+    // InputContextPolicy must not cancel queued composing predictions.
+    fixture.type_code();
+    fixture
+        .session
+        .set_input_policy(InputContextPolicy::default());
+    let composing_req = fixture.composing_request("", &smoke_fixture::WORDS[..5]);
+    assert!(fixture
+        .publish_state(composing_req, &["云联想"])
+        .cloud_start
+        .is_some());
+
+    // Re-applying the identical policy after commit must not cancel queued
+    // post-commit predictions either.
+    fixture.session.clear_composition().unwrap();
+    fixture.commit_word(0);
+    fixture
+        .session
+        .set_input_policy(InputContextPolicy::default());
+    let post_commit_req = fixture.request("甲");
+    fixture.publish(post_commit_req, &["后续词"]);
+    assert!(fixture.session.peek_state().prediction);
+
+    // Actually switching to a restricted policy must still cancel and clear.
+    fixture.session.set_input_policy(InputContextPolicy::private());
+    assert!(!fixture.session.peek_state().prediction);
+    fixture.commit_word(1);
+    fixture.expect_no_request();
+}
