@@ -382,12 +382,16 @@ async fn fetch_json_bounded<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|e| format!("解析 CDN 清单失败：{e}"))
 }
 
-pub async fn fetch_app_release_index_at(cdn_base: &str) -> Result<AppReleaseIndex, String> {
+async fn fetch_manifest_cached<T: Clone + Default + serde::de::DeserializeOwned>(
+    cache: &Mutex<HashMap<String, BaseCache<T>>>,
+    cdn_base: &str,
+    path: &str,
+) -> Result<T, String> {
     let base = cdn_base.trim_end_matches('/');
     if !is_valid_cdn_base(base) {
         return Err("CDN 地址格式无效".into());
     }
-    let mut guard = RELEASES_CACHE.lock().await;
+    let mut guard = cache.lock().await;
     let entry = guard.entry(base.to_owned()).or_default();
     let now = Instant::now();
     if let Some(ref snap) = entry.snapshot
@@ -402,21 +406,25 @@ pub async fn fetch_app_release_index_at(cdn_base: &str) -> Result<AppReleaseInde
     }
 
     let client = cdn_client(Duration::from_secs(6))?;
-    let url = format!("{base}/{APP_RELEASE_INDEX_PATH}");
-    match fetch_json_bounded::<AppReleaseIndex>(&client, &url).await {
-        Ok(index) => {
+    let url = format!("{base}/{path}");
+    match fetch_json_bounded::<T>(&client, &url).await {
+        Ok(value) => {
             entry.snapshot = Some(CachedSnapshot {
                 fetched_at: Instant::now(),
-                value: index.clone(),
+                value: value.clone(),
             });
             entry.failed_at = None;
-            Ok(index)
+            Ok(value)
         }
         Err(error) => {
             entry.failed_at = Some(Instant::now());
             Err(error)
         }
     }
+}
+
+pub async fn fetch_app_release_index_at(cdn_base: &str) -> Result<AppReleaseIndex, String> {
+    fetch_manifest_cached(&RELEASES_CACHE, cdn_base, APP_RELEASE_INDEX_PATH).await
 }
 
 pub async fn fetch_app_release_index() -> Option<(String, AppReleaseIndex)> {
@@ -431,40 +439,7 @@ pub async fn fetch_app_release_index() -> Option<(String, AppReleaseIndex)> {
 }
 
 pub async fn fetch_schemes_manifest_at(cdn_base: &str) -> Result<SchemesManifest, String> {
-    let base = cdn_base.trim_end_matches('/');
-    if !is_valid_cdn_base(base) {
-        return Err("CDN 地址格式无效".into());
-    }
-    let mut guard = SCHEMES_CACHE.lock().await;
-    let entry = guard.entry(base.to_owned()).or_default();
-    let now = Instant::now();
-    if let Some(ref snap) = entry.snapshot
-        && now.duration_since(snap.fetched_at) < MANIFEST_CACHE_TTL
-    {
-        return Ok(snap.value.clone());
-    }
-    if let Some(failed_at) = entry.failed_at
-        && now.duration_since(failed_at) < FAILURE_BACKOFF_TTL
-    {
-        return Err("CDN 暂时不可用（退避期内）".into());
-    }
-
-    let client = cdn_client(Duration::from_secs(6))?;
-    let url = format!("{base}/{SCHEMES_MANIFEST_PATH}");
-    match fetch_json_bounded::<SchemesManifest>(&client, &url).await {
-        Ok(manifest) => {
-            entry.snapshot = Some(CachedSnapshot {
-                fetched_at: Instant::now(),
-                value: manifest.clone(),
-            });
-            entry.failed_at = None;
-            Ok(manifest)
-        }
-        Err(error) => {
-            entry.failed_at = Some(Instant::now());
-            Err(error)
-        }
-    }
+    fetch_manifest_cached(&SCHEMES_CACHE, cdn_base, SCHEMES_MANIFEST_PATH).await
 }
 
 pub async fn fetch_schemes_manifest() -> Option<(String, SchemesManifest)> {

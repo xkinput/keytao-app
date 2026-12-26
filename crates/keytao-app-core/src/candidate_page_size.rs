@@ -1,18 +1,7 @@
+use crate::managed_custom::decode;
 use std::{fs, path::Path};
 
 const MARKER: &str = " # keytao-candidate-page-size v1 ";
-
-fn decode(content: &str) -> Result<String, String> {
-    if !content.len().is_multiple_of(2) || !content.is_ascii() {
-        return Err("Invalid managed candidate page size marker".into());
-    }
-    let bytes = (0..content.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&content[offset..offset + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "Invalid managed candidate page size marker")?;
-    String::from_utf8(bytes).map_err(|error| error.to_string())
-}
 
 pub(crate) fn strip_legacy(content: &str) -> Result<String, String> {
     let mut updated = content.to_owned();

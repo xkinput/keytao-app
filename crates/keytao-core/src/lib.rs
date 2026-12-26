@@ -2373,19 +2373,6 @@ mod desktop {
         (!id.is_empty()).then(|| id.to_owned())
     }
 
-    fn yaml_inline_comment(line: &str) -> &str {
-        line.match_indices('#')
-            .find(|(offset, _)| {
-                line[..*offset]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace)
-                    && serde_yaml::from_str::<serde_yaml::Value>(&line[..*offset]).is_ok()
-            })
-            .map(|(offset, _)| &line[offset..])
-            .unwrap_or_default()
-    }
-
     fn patch_installation_id_yaml(
         text: &str,
         mapping: &serde_yaml::Mapping,
@@ -11359,6 +11346,20 @@ fn resolved_schema_name(dirs: &RuntimeDirs, schema_id: &str) -> Option<String> {
     .into_iter()
     .filter_map(|path| std::fs::read_to_string(path).ok())
     .find_map(|content| parse_schema_name(&content))
+}
+
+/// The trailing `# comment` of a YAML line, or an empty string.
+pub fn yaml_inline_comment(line: &str) -> &str {
+    line.match_indices('#')
+        .find(|(offset, _)| {
+            line[..*offset]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+                && serde_yaml::from_str::<serde_yaml::Value>(&line[..*offset]).is_ok()
+        })
+        .map(|(offset, _)| &line[offset..])
+        .unwrap_or_default()
 }
 
 pub fn parse_schema_dependencies(content: &str) -> Vec<String> {

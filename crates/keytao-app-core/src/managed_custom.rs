@@ -421,7 +421,7 @@ fn encode(content: &str) -> String {
     encoded
 }
 
-fn decode(content: &str) -> Result<String, String> {
+pub(crate) fn decode(content: &str) -> Result<String, String> {
     if !content.len().is_multiple_of(2) || !content.is_ascii() {
         return Err("Invalid managed candidate page size marker".into());
     }
