@@ -50,9 +50,6 @@ class Win32Window {
   // window properties. Returns nullptr if the window has been destroyed.
   HWND GetHandle();
 
-  // If true, closing this window will quit the application.
-  void SetQuitOnClose(bool quit_on_close);
-
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
@@ -90,8 +87,6 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
-
-  bool quit_on_close_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;
