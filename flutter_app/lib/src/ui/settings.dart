@@ -1885,8 +1885,6 @@ class _SettingsCardState extends State<SettingsCard> {
             value: soundOn,
             hint: c.isIos
                 ? '自定义音频需开启键盘“完全访问”，关闭时使用系统按键音'
-                : !c.isMobile
-                ? '配置并试听移动端按键音效（5 套内置音色与自定义音频库）'
                 : '支持 5 套内置音色与自定义音频库，各按键可从列表自由选择',
             onChanged: enabled
                 ? (v) => c.saveMobileKeySounds(

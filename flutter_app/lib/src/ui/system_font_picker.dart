@@ -49,11 +49,8 @@ class SystemFontCatalog {
   Future<List<SystemFontFamilyDto>>? _listing;
   List<SystemFontFamilyDto>? families;
   final _loads = <String, Future<String?>>{};
-  final _aliases = <String, String>{};
 
   bool get usesFontLoader => controller.isMobile;
-
-  String? alias(String family) => _aliases[family];
 
   List<String>? supportedWeights(String family) => family.isEmpty
       ? null
@@ -78,7 +75,6 @@ class SystemFontCatalog {
           final loader = FontLoader(alias)
             ..addFont(Future.value(ByteData.sublistView(bytes)));
           await loader.load();
-          _aliases[family] = alias;
           return alias;
         }),
       );

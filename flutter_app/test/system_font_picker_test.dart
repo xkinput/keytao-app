@@ -207,8 +207,7 @@ void main() {
       final load = catalog.load('Font 0')!;
       expect(catalog.usesFontLoader, isTrue);
       expect(catalog.load('Font 0'), same(load));
-      final alias = await load;
-      expect(catalog.alias('Font 0'), alias);
+      expect(await load, isNotNull);
       expect(controller.loads, ['Font 0']);
     });
     expect(tester.takeException(), isNull);
