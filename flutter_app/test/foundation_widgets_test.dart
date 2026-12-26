@@ -57,6 +57,13 @@ void main() {
     }
   });
 
+  testWidgets('section labels are headings', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await _pump(tester, const EyebrowLabel('外观'));
+    expect(tester.getSemantics(find.text('外观')).headingLevel, 2);
+    semantics.dispose();
+  });
+
   testWidgets('accent swatches wrap at a fixed width and gap', (tester) async {
     final controller = ViewController(BridgePlatform.macOs);
     addTearDown(controller.dispose);
