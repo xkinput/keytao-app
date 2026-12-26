@@ -554,7 +554,6 @@ Android 特有部分是软键盘布局、hint、上下滑手势和打开 App 页
 
 2. Gradle 测试需要完整的 Flutter/Android 构建环境
    入口为 `flutter_app/android/gradlew`；先在 `flutter_app` 准备依赖和本地 SDK 配置。JNI 仪器化测试还需要设备或模拟器、对应 ABI 的 runtime 和真实方案 fixture。
-   Release 构建使用 JDK 21：AGP 9.3.1 的 `lintVital` 在 JDK 17 上会因缺少 `List.removeLast()` 失败。
 
 3. preedit 内部选区还没有视觉呈现
    `ImeState.cursor` 已经通过 `composingRegionStart` + `nativeUtf16OffsetFromChars()` + `setSelection()` 精确落点（见「Composition 与提交」），但编辑器不上报 `candidatesStart` 时仍退回末尾光标，需要逐个宿主实测。`sel_start` / `sel_end`（librime 的当前未转换段）只解析进 `KeytaoImeState`，还没有做成 composing 文本上的 span。
