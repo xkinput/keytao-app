@@ -169,27 +169,14 @@ fn archive_at(kind: Package, path: &Path, extra: &[(&str, &str)]) {
     fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
 }
 
-fn stage(kind: Package, root: &Path, version: &str) -> InstallReceipt {
-    stage_receipt(kind, InstallReceipt::new(root).unwrap(), version)
-}
-
-fn stage_receipt(kind: Package, mut receipt: InstallReceipt, version: &str) -> InstallReceipt {
+fn stage(kind: Package, receipt: &InstallReceipt, version: &str) -> Vec<InstalledFile> {
     let archive = receipt.work.join("fixture.zip");
     archive_at(kind, &archive, &[]);
-    let package = package(kind, version);
     let files = kind
-        .extract(&archive, &receipt.work.join("files"), &package)
+        .extract(&archive, &receipt.work.join("files"), &package(kind, version))
         .unwrap();
     assert!(files.iter().all(|file| kind.installable(&file.path)));
-    kind.addon()
-        .commit_files(
-            &mut receipt,
-            files,
-            &package,
-            wanxiang::fingerprint(&archive).unwrap().0,
-        )
-        .unwrap();
-    receipt
+    files
 }
 
 #[test]
@@ -256,14 +243,14 @@ fn mint_branch_archive_must_match_the_advertised_commit() {
 }
 
 #[test]
-fn both_packages_preserve_generic_rime_layout_in_isolated_roots() {
+fn both_packages_preserve_generic_rime_layout() {
     for kind in [Package::Mint, Package::Frost] {
         let root = TestRoot::new();
-        stage(kind, root.path(), "first").finish().unwrap();
+        let receipt = InstallReceipt::new(root.path()).unwrap();
+        stage(kind, &receipt, "first");
+        let files = receipt.work.join("files");
         let addon = kind.addon();
-        assert!(addon.status_at(root.path()).installed);
-        let schema =
-            fs::read_to_string(root.path().join(format!("{}.schema.yaml", addon.id))).unwrap();
+        let schema = fs::read_to_string(files.join(format!("{}.schema.yaml", addon.id))).unwrap();
         for expected in [
             format!("schema_id: {}", addon.id),
             "dictionary: melt_eng".into(),
@@ -274,158 +261,69 @@ fn both_packages_preserve_generic_rime_layout_in_isolated_roots() {
         ] {
             assert!(schema.contains(&expected), "missing {expected}: {schema}");
         }
-        for name in ["default.yaml", "squirrel.yaml", "weasel.yaml"] {
-            assert!(!root.path().join(name).exists(), "{name}");
+        for name in ["squirrel.yaml", "weasel.yaml"] {
+            assert!(!files.join(name).exists(), "{name}");
         }
         assert!(
-            fs::read_to_string(root.path().join(format!("{}-NOTICE.txt", addon.id)))
+            fs::read_to_string(files.join(format!("{}-NOTICE.txt", addon.id)))
                 .unwrap()
                 .contains("GPL-3.0-only")
         );
         if matches!(kind, Package::Mint) {
             assert!(schema.contains("import_preset: symbols"));
             assert!(schema.contains("dictionary: stroke"));
-            assert!(root.path().join("dicts/rime_mint.base.dict.yaml").is_file());
+            assert!(files.join("dicts/rime_mint.base.dict.yaml").is_file());
             assert!(
-                fs::read_to_string(root.path().join("opencc/emoji.json"))
+                fs::read_to_string(files.join("opencc/emoji.json"))
                     .unwrap()
                     .contains("spoken.txt")
             );
         } else {
             assert!(schema.contains("symbols_v:/symbols") && schema.contains("custom_phrase"));
-            assert!(root.path().join("zh-moqi.gram").is_file());
+            assert!(files.join("zh-moqi.gram").is_file());
             assert!(
-                fs::read_to_string(root.path().join("lua/corrector.lua"))
+                fs::read_to_string(files.join("lua/corrector.lua"))
                     .unwrap()
                     .contains("/cn_dicts/corrections.dict.yaml")
             );
             assert!(
-                fs::read_to_string(root.path().join("lua/aux_lookup_filter.lua"))
+                fs::read_to_string(files.join("lua/aux_lookup_filter.lua"))
                     .unwrap()
                     .contains("/lua/aux_code/moqi_aux_code.txt")
             );
         }
-        addon.uninstall(root.path()).unwrap().finish().unwrap();
-        assert!(!addon.status_at(root.path()).installed);
     }
 }
 
 #[test]
-fn update_uninstall_and_registration_roll_back_and_preserve_private_files() {
-    let root = TestRoot::new();
-    for kind in [Package::Mint, Package::Frost] {
-        let addon = kind.addon();
-        stage(kind, root.path(), "first").finish().unwrap();
-        let manifest = fs::read(root.path().join(addon.manifest)).unwrap();
-        fs::write(
-            root.path().join("default.custom.yaml"),
-            "patch:\n  schema_list:\n    - schema: keytao\n    - schema: rime_ice\n",
-        )
-        .unwrap();
-        let config = fs::read(root.path().join("default.custom.yaml")).unwrap();
-        {
-            let mut receipt = stage(kind, root.path(), "second");
-            write_schema_list_transaction(&mut receipt, addon.id, true, root.path()).unwrap();
-            assert_eq!(addon.status_at(root.path()).version, "second");
-        }
-        assert_eq!(
-            fs::read(root.path().join(addon.manifest)).unwrap(),
-            manifest
-        );
-        assert_eq!(
-            fs::read(root.path().join("default.custom.yaml")).unwrap(),
-            config
-        );
-        {
-            let _receipt = addon.uninstall(root.path()).unwrap();
-            assert!(!addon.status_at(root.path()).installed);
-        }
-        assert!(addon.status_at(root.path()).installed);
-        stage(kind, root.path(), "second").finish().unwrap();
-        let custom = format!("{}.custom.yaml", addon.id);
-        let learned = format!("{}.userdb", addon.id);
-        fs::write(root.path().join(&custom), "private settings").unwrap();
-        fs::create_dir(root.path().join(&learned)).unwrap();
-        let notice = format!("{}-NOTICE.txt", addon.id);
-        fs::write(root.path().join(&notice), "private changes").unwrap();
-        addon.uninstall(root.path()).unwrap().finish().unwrap();
-        assert_eq!(
-            fs::read_to_string(root.path().join(custom)).unwrap(),
-            "private settings"
-        );
-        assert!(root.path().join(learned).is_dir());
-        assert_eq!(
-            fs::read_to_string(root.path().join(notice)).unwrap(),
-            "private changes"
-        );
-        assert!(!root.path().join(addon.manifest).exists());
-    }
-}
-
-#[test]
-fn modified_owned_sources_prevent_update_writes() {
+fn flat_installs_from_older_releases_keep_their_status() {
     for kind in [Package::Mint, Package::Frost] {
         let root = TestRoot::new();
-        stage(kind, root.path(), "first").finish().unwrap();
+        let host = crate::scheme_host::tests::AddonHost::new(root.path());
         let addon = kind.addon();
-        let manifest = fs::read(root.path().join(addon.manifest)).unwrap();
-        fs::write(
-            root.path().join(format!("{}-NOTICE.txt", addon.id)),
-            "private changes",
-        )
-        .unwrap();
         let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let archive = receipt.work.join("fixture.zip");
-        archive_at(kind, &archive, &[]);
-        let package = package(kind, "second");
-        let files = kind
-            .extract(&archive, &receipt.work.join("files"), &package)
+        let mut files = stage(kind, &receipt, "first");
+        files.retain(|file| file.path != "default.yaml");
+        addon
+            .commit_files(&mut receipt, files.clone(), &package(kind, "first"), "a".repeat(64))
             .unwrap();
-        assert!(
-            addon
-                .commit_files(&mut receipt, files, &package, "a".repeat(64))
-                .unwrap_err()
-                .contains("冲突")
-        );
-        drop(receipt);
-        assert_eq!(
-            fs::read(root.path().join(addon.manifest)).unwrap(),
-            manifest
-        );
-    }
-}
-
-#[test]
-fn unowned_source_conflicts_leave_every_existing_file_untouched() {
-    for kind in [Package::Mint, Package::Frost] {
-        let root = TestRoot::new();
-        let schema = format!("{}.schema.yaml", kind.addon().id);
-        fs::write(root.path().join(&schema), "private source").unwrap();
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let archive = receipt.work.join("fixture.zip");
-        archive_at(kind, &archive, &[]);
-        let package = package(kind, "first");
-        let files = kind
-            .extract(&archive, &receipt.work.join("files"), &package)
-            .unwrap();
-        assert!(
-            kind.addon()
-                .commit_files(&mut receipt, files, &package, "a".repeat(64))
-                .unwrap_err()
-                .contains("冲突")
-        );
-        drop(receipt);
-        assert_eq!(
-            fs::read_to_string(root.path().join(schema)).unwrap(),
-            "private source"
-        );
-        assert!(!root.path().join(kind.addon().manifest).exists());
-        assert!(
-            !root
-                .path()
-                .join(format!("{}-NOTICE.txt", kind.addon().id))
-                .exists()
-        );
+        receipt.install_flat(&files);
+        write_schema_list_transaction(&mut receipt, addon.id, true, root.path()).unwrap();
+        receipt.finish().unwrap();
+        let status = addon.status(&host.core, root.path()).unwrap();
+        assert!(status.installed && !status.deployed);
+        assert_eq!(status.version, "first");
+        fs::create_dir(root.path().join("build")).unwrap();
+        for name in [
+            format!("{}.schema.yaml", addon.id),
+            format!("{}.table.bin", addon.dictionary),
+        ] {
+            assert!(!addon.status(&host.core, root.path()).unwrap().deployed);
+            fs::write(root.path().join("build").join(name), "built").unwrap();
+        }
+        assert!(addon.status(&host.core, root.path()).unwrap().deployed);
+        fs::remove_file(root.path().join(format!("{}.schema.yaml", addon.id))).unwrap();
+        assert!(!addon.status(&host.core, root.path()).unwrap().installed);
     }
 }
 
@@ -631,11 +529,12 @@ fn official_deploy(kind: Package) {
     kind.addon()
         .commit_files(
             &mut receipt,
-            files,
+            files.clone(),
             &package,
             wanxiang::fingerprint(&archive).unwrap().0,
         )
         .unwrap();
+    receipt.install_flat(&files);
     write_schema_list_transaction(&mut receipt, kind.addon().id, true, &shared).unwrap();
     receipt.finish().unwrap();
     let path = root.keep();
@@ -645,7 +544,8 @@ fn official_deploy(kind: Package) {
         shared.to_string_lossy().into_owned(),
     )
     .unwrap();
-    assert!(kind.addon().status_at(&path).deployed);
+    let table = format!("build/{}.table.bin", kind.addon().dictionary);
+    assert!(path.join(table).is_file());
     drop(serial);
 }
 

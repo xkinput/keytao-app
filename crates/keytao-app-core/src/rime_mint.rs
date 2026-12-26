@@ -5,7 +5,7 @@ use crate::{
     events::InstallProgress,
     pinyin_addons::MINT,
     scheme_host::SchemeHost,
-    wanxiang::{self, InstallReceipt, RemotePackage, Status},
+    wanxiang::{self, RemotePackage, Status},
 };
 use std::{path::Path, sync::Arc};
 
@@ -63,27 +63,12 @@ pub async fn latest_version() -> Result<String, String> {
     Ok(latest_package().await?.version)
 }
 
-pub fn status_at(root: &Path) -> Status {
-    MINT.status_at(root)
-}
-
 pub(crate) async fn reinstall_store_only(core: &Core, root: &Path) -> Result<(), String> {
     MINT.reinstall_store_only(core, root, latest_package()).await
 }
 
 pub fn rime_mint_status(core: &Core, root: &Path) -> Result<Status, CoreError> {
     MINT.status(core, root)
-}
-
-pub async fn install(
-    root: &Path,
-    progress: impl Fn(u8, &str) + Send + Sync + 'static,
-) -> Result<InstallReceipt, String> {
-    MINT.install(root, latest_package(), progress).await
-}
-
-pub fn uninstall(root: &Path) -> Result<InstallReceipt, String> {
-    MINT.uninstall(root)
 }
 
 pub async fn manage_rime_mint(

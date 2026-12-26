@@ -8,9 +8,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::Read,
+    collections::BTreeSet,
+    fs,
     path::Path,
 };
 
@@ -35,20 +34,6 @@ pub(crate) struct Manifest {
 }
 
 impl Addon {
-    pub(crate) fn read_manifest(&self, root: &Path) -> Result<Option<Manifest>, String> {
-        let path = wanxiang::safe_target(root, self.manifest)?;
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        let mut bytes = Vec::new();
-        file.take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        self.parse_manifest(root, &bytes).map(Some)
-    }
-
     fn parse_manifest(&self, root: &Path, bytes: &[u8]) -> Result<Manifest, String> {
         if bytes.len() > 1024 * 1024 {
             return Err(format!("{}安装记录过大", self.name));
@@ -77,11 +62,6 @@ impl Addon {
             }
         }
         Ok(manifest)
-    }
-
-    pub(crate) fn status_at(&self, root: &Path) -> Status {
-        let manifest = self.read_manifest(root).ok().flatten();
-        self.status_with_manifest(root, manifest)
     }
 
     pub(crate) fn status(&self, core: &Core, root: &Path) -> Result<Status, CoreError> {
@@ -150,85 +130,6 @@ impl Addon {
         package: &RemotePackage,
         archive_sha256: String,
     ) -> Result<(), String> {
-        if receipt.is_isolated() {
-            return self.record_manifest(receipt, files, package, archive_sha256);
-        }
-        let files: Vec<InstalledFile> = files
-            .into_iter()
-            .filter(|file| {
-                !matches!(
-                    file.path.as_str(),
-                    "default.yaml" | "default.custom.yaml" | "default-custom.yaml" | "grammar.custom.yaml"
-                )
-            })
-            .collect();
-        #[cfg(windows)]
-        {
-            receipt.public_sources = files.iter().map(|file| file.path.clone()).collect();
-        }
-        let previous: BTreeMap<_, _> = receipt
-            .manifest_bytes(self.manifest)?
-            .map(|bytes| self.parse_manifest(&receipt.root, &bytes))
-            .transpose()?
-            .into_iter()
-            .flat_map(|manifest| manifest.files)
-            .map(|file| (file.path.clone(), file))
-            .collect();
-        let mut owned = Vec::new();
-        let mut replacements = Vec::new();
-        for file in files {
-            receipt.preflight_owner(&file.path)?;
-            let destination = wanxiang::safe_target(&receipt.root, &file.path)?;
-            if destination.exists() {
-                let hash = wanxiang::fingerprint(&destination)?.0;
-                if hash == file.sha256 {
-                    if previous.contains_key(&file.path) {
-                        owned.push(file);
-                    }
-                    continue;
-                }
-                if previous
-                    .get(&file.path)
-                    .is_none_or(|old| old.sha256 != hash)
-                {
-                    return Err(format!(
-                        "已有文件 {} 与{}冲突，已保留原文件；请先备份并移走该文件",
-                        file.path, self.name
-                    ));
-                }
-            }
-            owned.push(file.clone());
-            replacements.push(file);
-        }
-        for (name, old) in previous {
-            if !owned.iter().any(|file| file.path == name) {
-                let path = wanxiang::safe_target(&receipt.root, &name)?;
-                if path.is_file() && wanxiang::fingerprint(&path)?.0 == old.sha256 {
-                    receipt.move_original(&name)?;
-                }
-            }
-        }
-        for file in replacements {
-            let source = receipt.work.join("files").join(&file.path);
-            #[cfg(windows)]
-            let source = {
-                let copy = receipt.work.join("commit").join(&file.path);
-                fs::create_dir_all(copy.parent().unwrap()).map_err(|e| e.to_string())?;
-                fs::copy(&source, &copy).map_err(|e| e.to_string())?;
-                copy
-            };
-            receipt.replace(&file.path, &source, file.sha256)?;
-        }
-        self.record_manifest(receipt, owned, package, archive_sha256)
-    }
-
-    fn record_manifest(
-        &self,
-        receipt: &mut InstallReceipt,
-        files: Vec<InstalledFile>,
-        package: &RemotePackage,
-        archive_sha256: String,
-    ) -> Result<(), String> {
         let manifest = Manifest {
             format: 1,
             version: package.version.clone(),
@@ -243,16 +144,6 @@ impl Addon {
         )
         .map_err(|e| e.to_string())?;
         receipt.replace_manifest(self.manifest, &source)
-    }
-
-    pub(crate) async fn install(
-        &'static self,
-        root: &Path,
-        package: impl std::future::Future<Output = Result<RemotePackage, String>>,
-        progress: impl Fn(u8, &str) + Send + Sync + 'static,
-    ) -> Result<InstallReceipt, String> {
-        self.install_receipt(InstallReceipt::new(root)?, package, progress)
-            .await
     }
 
     pub(crate) async fn install_receipt(
@@ -300,26 +191,6 @@ impl Addon {
         })
         .await
         .map_err(|e| format!("{}安装任务失败：{e}", self.name))?
-    }
-
-    pub(crate) fn uninstall(&self, root: &Path) -> Result<InstallReceipt, String> {
-        let mut receipt = InstallReceipt::new(root)?;
-        self.uninstall_receipt(&mut receipt)?;
-        Ok(receipt)
-    }
-
-    fn uninstall_receipt(&self, receipt: &mut InstallReceipt) -> Result<(), String> {
-        if let Some(bytes) = receipt.manifest_bytes(self.manifest)? {
-            let manifest = self.parse_manifest(&receipt.root, &bytes)?;
-            for file in manifest.files {
-                let path = wanxiang::safe_target(&receipt.root, &file.path)?;
-                if path.is_file() && wanxiang::fingerprint(&path)?.0 == file.sha256 {
-                    receipt.move_original(&file.path)?;
-                }
-            }
-            receipt.move_original(self.manifest)?;
-        }
-        Ok(())
     }
 
     #[cfg(test)]

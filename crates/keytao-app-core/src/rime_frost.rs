@@ -5,7 +5,7 @@ use crate::{
     events::InstallProgress,
     pinyin_addons::FROST,
     scheme_host::SchemeHost,
-    wanxiang::{InstallReceipt, RemotePackage, Status},
+    wanxiang::{RemotePackage, Status},
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -87,27 +87,12 @@ pub async fn latest_version() -> Result<String, String> {
     Ok(latest_package().await?.version)
 }
 
-pub fn status_at(root: &Path) -> Status {
-    FROST.status_at(root)
-}
-
 pub(crate) async fn reinstall_store_only(core: &Core, root: &Path) -> Result<(), String> {
     FROST.reinstall_store_only(core, root, latest_package()).await
 }
 
 pub fn rime_frost_status(core: &Core, root: &Path) -> Result<Status, CoreError> {
     FROST.status(core, root)
-}
-
-pub async fn install(
-    root: &Path,
-    progress: impl Fn(u8, &str) + Send + Sync + 'static,
-) -> Result<InstallReceipt, String> {
-    FROST.install(root, latest_package(), progress).await
-}
-
-pub fn uninstall(root: &Path) -> Result<InstallReceipt, String> {
-    FROST.uninstall(root)
 }
 
 pub async fn manage_rime_frost(

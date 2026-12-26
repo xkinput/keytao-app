@@ -370,13 +370,6 @@ pub fn default_package_name(key: &str) -> &str {
     }
 }
 
-pub fn package_display_name(root: &Path, key: &str) -> String {
-    let normalized = key.strip_prefix("builtin/").unwrap_or(key);
-    installed_packages(root)
-        .remove(normalized)
-        .unwrap_or_else(|| default_package_name(normalized).into())
-}
-
 pub fn has_deployed_builtin(root: &Path, shared: &Path) -> bool {
     RuntimeDirs::for_package(root, shared, "builtin/keytao").is_some_and(|dirs| {
         dirs.shared_data_dir.join("default.yaml").is_file()

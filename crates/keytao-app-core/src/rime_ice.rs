@@ -1,7 +1,5 @@
 //! Runtime-downloaded Rime Ice sources, isolated in its own Rime directory.
 
-#[cfg(test)]
-use crate::addon::write_schema_list_transaction;
 use crate::{
     Core, CoreError, CoreEvent,
     downloaded_addon::Addon,
@@ -131,10 +129,6 @@ pub(crate) fn installable(name: &str) -> bool {
     generic_rime::is_installable_path(name)
 }
 
-pub fn status_at(root: &Path) -> Status {
-    ADDON.status_at(root)
-}
-
 fn extract(
     archive: &Path,
     stage: &Path,
@@ -157,27 +151,6 @@ fn extract(
     );
     generic_rime::append_notice(stage, &mut files, NOTICE, &notice)?;
     Ok(files)
-}
-
-#[cfg(test)]
-fn commit_files(
-    receipt: &mut InstallReceipt,
-    files: Vec<InstalledFile>,
-    package: &RemotePackage,
-    archive_sha256: String,
-) -> Result<(), String> {
-    ADDON.commit_files(receipt, files, package, archive_sha256)
-}
-
-pub async fn install(
-    root: &Path,
-    progress: impl Fn(u8, &str) + Send + Sync + 'static,
-) -> Result<InstallReceipt, String> {
-    ADDON.install(root, latest_package(), progress).await
-}
-
-pub fn uninstall(root: &Path) -> Result<InstallReceipt, String> {
-    ADDON.uninstall(root)
 }
 
 pub async fn manage_rime_ice(
