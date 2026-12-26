@@ -2,9 +2,11 @@
 
 pub mod engine_config;
 mod framing;
+mod pipe_io;
 
 pub use engine_config::{pipe_name, EngineMode};
 pub use framing::{read_frame, read_response, write_frame, MAX_FRAME_SIZE};
+pub use pipe_io::classify_read;
 use keytao_core::{DeployProgress, ImeState, InputContextPolicy, KeyProcessResult};
 use serde::{Deserialize, Serialize};
 

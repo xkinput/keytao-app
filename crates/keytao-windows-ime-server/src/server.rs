@@ -258,7 +258,7 @@ impl Read for DeadlinePipe {
                 )
             }
             .map_err(|error| error.code().0 & 0xffff);
-            match crate::pipe_io::classify_read(result, bytes_read)? {
+            match keytao_ime_ipc::classify_read(result, bytes_read)? {
                 Some(count) => return Ok(count),
                 None => self.wait()?,
             }
