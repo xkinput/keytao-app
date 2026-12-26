@@ -83,7 +83,7 @@ fn desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely() {
         deploy_for_process(
             root.to_string_lossy().into_owned(),
             root.to_string_lossy().into_owned(),
-            DeployProcess::DeployChild,
+            DeployProcess::PublicDeploy,
         )
         .unwrap()
     };

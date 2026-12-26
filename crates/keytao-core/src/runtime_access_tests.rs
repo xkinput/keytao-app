@@ -1489,8 +1489,8 @@ fn ui_session_operations_do_not_wait_for_a_deployment_write_lock() {
         let enter_forwarded = ui_session.process_enter().is_none();
         let empty = ui_session.state();
         let candidates_hidden = empty.preedit.is_empty() && empty.candidates.is_empty();
-        let paging_disabled = !ui_session.supports_native_paging();
-        let selection_disabled = !ui_session.supports_candidate_selection();
+        let paging_disabled = !ui_session.capabilities().native_paging;
+        let selection_disabled = !ui_session.capabilities().candidate_selection;
         let policy_deferred = ui_session
             .set_input_policy(InputContextPolicy::sensitive())
             .is_none();

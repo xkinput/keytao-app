@@ -1238,7 +1238,6 @@ mod tests {
         assert!(!key_policy::should_bypass_empty_composition(
             0x31, 0, &state
         ));
-        assert_eq!(key_policy::candidate_index_for_char('1', &state), None);
     }
 
     #[test]

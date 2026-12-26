@@ -68,27 +68,6 @@ use crate::{install::*, addon::*, scheme_files::*};
     }
 
     #[test]
-    fn test_parse_requires_basic() {
-        let content = "keytao_filter = require(\"keytao_filter\")\nfoo = require('bar')\n";
-        let r = keytao_core::parse_rime_lua_requires(content);
-        assert_eq!(r, vec!["keytao_filter", "bar"]);
-    }
-
-    #[test]
-    fn test_parse_requires_skips_single_line_comments() {
-        let content = "-- foo = require(\"foo\")\nreal = require(\"real\")\n";
-        let r = keytao_core::parse_rime_lua_requires(content);
-        assert_eq!(r, vec!["real"]);
-    }
-
-    #[test]
-    fn test_parse_requires_skips_block_comment_content() {
-        let content = "--[[\n  foo = require(\"bar\")\n--]]\nreal = require(\"real\")\n";
-        let r = keytao_core::parse_rime_lua_requires(content);
-        assert_eq!(r, vec!["real"]);
-    }
-
-    #[test]
     fn test_update_addon_schema_list_appends_after_package_schemas_and_preserves_patch() {
         let existing = concat!(
             "patch:\n",
@@ -222,27 +201,6 @@ use crate::{install::*, addon::*, scheme_files::*};
         assert!(merged.contains("- schema: txjx"));
         assert!(merged.contains("- schema: keytao"));
         assert!(merged.contains("- schema: xmjd6"));
-    }
-
-    #[test]
-    fn test_parse_requires_keytao_rime_lua() {
-        // Block comment contains `foo = require("bar")` which must NOT be included.
-        let requires = keytao_core::parse_rime_lua_requires(KEYTAO_RIME_LUA);
-        assert_eq!(
-            requires,
-            vec![
-                "date_time",
-                "keytao_filter",
-                "for_topup",
-                "for_hint",
-                "xnumber",
-                "smart_2"
-            ]
-        );
-        assert!(
-            !requires.contains(&"bar".to_string()),
-            "in-comment require must not be parsed"
-        );
     }
 
 

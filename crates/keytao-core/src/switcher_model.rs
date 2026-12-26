@@ -29,13 +29,6 @@ pub fn default_hotkeys() -> Vec<SchemaShortcut> {
         .collect()
 }
 
-pub fn is_hotkey(key: u32, mask: u32) -> bool {
-    matches!(
-        (key, rime_modifier_mask(mask)),
-        (XK_F4 | OPEN_PACKAGE_MENU, 0) | (0x60, RIME_MOD_CONTROL)
-    )
-}
-
 /// User-configurable override for the desktop package/schema switcher menu hotkey.
 ///
 /// `Schema` (default) follows the active Rime schema's `switcher/hotkeys` (or
@@ -1093,9 +1086,6 @@ mod tests {
 
     #[test]
     fn disabled_does_not_load_or_intercept_the_package_menu() {
-        assert!(is_hotkey(XK_F4, 0));
-        assert!(is_hotkey(0x60, RIME_MOD_CONTROL));
-        assert!(!is_hotkey(XK_F4, RIME_RELEASE_MASK));
         assert!(
             Menu::open(
                 false,

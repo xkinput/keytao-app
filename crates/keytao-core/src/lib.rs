@@ -75,7 +75,9 @@ pub use runtime_dirs::RuntimeDirs;
 ))]
 pub mod switcher_model;
 mod schema_inputs;
-pub use schema_inputs::{record_schema_input_fingerprints, schema_input_fingerprints};
+#[cfg(test)]
+pub(crate) use schema_inputs::record_schema_input_fingerprints;
+pub use schema_inputs::schema_input_fingerprints;
 mod schema_shortcuts;
 pub use schema_shortcuts::SchemaShortcut;
 mod rime_lua;
@@ -101,7 +103,7 @@ use runtime_log::Level;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -114,8 +116,6 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum DeployProcess {
     InProcess,
-    DeployChild,
-    AndroidDeployer,
     PublicDeploy,
 }
 
@@ -499,26 +499,6 @@ impl EngineCapabilities {
             clear_composition: false,
         }
     }
-
-    /// Whether a frontend may offer page up/down controls.
-    pub const fn supports_native_paging(&self) -> bool {
-        self.native_paging
-    }
-
-    /// Whether a frontend may offer click-to-select on the candidate list.
-    pub const fn supports_candidate_selection(&self) -> bool {
-        self.candidate_selection
-    }
-
-    /// Whether a frontend may offer hover/arrow highlighting.
-    pub const fn supports_candidate_highlight(&self) -> bool {
-        self.candidate_highlight
-    }
-
-    /// Whether a frontend may offer "forget this phrase".
-    pub const fn supports_candidate_deletion(&self) -> bool {
-        self.candidate_deletion
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -811,6 +791,7 @@ pub fn octagram_available() -> bool {
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
 const WANXIANG_GRAMMAR_FILE: &str = "wanxiang-lts-zh-hans.gram";
 #[cfg(target_os = "macos")]
 const SENTENCE_MODEL_FILE: &str = "sentence-model.safetensors";
@@ -1487,10 +1468,12 @@ mod desktop {
         fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
     }
 
+    #[cfg(test)]
     pub fn setup_only(user_data_dir: String, shared_data_dir: String) -> Result<(), String> {
         setup_only_for_process(user_data_dir, shared_data_dir, DeployProcess::InProcess)
     }
 
+    #[cfg(test)]
     fn setup_only_for_process(
         user_data_dir: String,
         shared_data_dir: String,
@@ -5975,7 +5958,7 @@ mod desktop {
     target_os = "android",
     target_os = "ios"
 ))]
-pub use desktop::{deploy, deploy_for_process, setup_only};
+pub use desktop::{deploy, deploy_for_process};
 
 #[cfg(any(
     target_os = "linux",
@@ -6144,8 +6127,7 @@ pub const RIME_RELEASE_MASK: u32 = 1 << 30;
 /// Candidate label fallback when a schema publishes no `menu/select_keys`.
 ///
 /// Labels only: intercepting these characters as selection keys would steal
-/// digits from schemas that spell codes with them, so key handling uses
-/// [`key_policy::candidate_index_for_char`], which has no fallback.
+/// digits from schemas that spell codes with them.
 pub const DEFAULT_SELECT_KEYS: &str = "1234567890";
 
 pub mod key_policy {
@@ -6313,10 +6295,6 @@ pub mod key_policy {
             && !is_configured_schema_shortcut(sym, mods, state)
     }
 
-    pub fn is_configured_switcher_hotkey(sym: u32, mods: u32, state: &ImeState) -> bool {
-        state.schema_shortcuts.iter().any(|shortcut| shortcut.matches_switcher(sym, mods))
-    }
-
     pub fn is_configured_schema_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
         !is_system_reserved_modifier(mods)
             && state.schema_shortcuts.iter().any(|shortcut| {
@@ -6357,26 +6335,6 @@ pub mod key_policy {
                     .min(state.candidates.len().saturating_sub(1)),
             )
         }
-    }
-
-    /// Map a typed character to a candidate index.
-    ///
-    /// Only the select keys the schema actually published count. There is no
-    /// `1234567890` fallback here: that fallback belongs to candidate labels,
-    /// and using it for key handling would swallow digits that a schema spells
-    /// codes with. When a schema publishes no select keys, the key belongs to
-    /// librime's own selector.
-    pub fn candidate_index_for_char(ch: char, state: &ImeState) -> Option<usize> {
-        if state.candidates.is_empty() {
-            return None;
-        }
-        let keys = state.select_keys.as_deref()?;
-        keys.chars().position(|candidate_key| candidate_key == ch)
-    }
-
-    pub fn candidate_index_for_select_key(sym: u32, state: &ImeState) -> Option<usize> {
-        let ch = char_for_keysym(sym)?;
-        candidate_index_for_char(ch, state)
     }
 
     /// The X11 keysym for a character, or `None` for characters that cannot be
@@ -6447,14 +6405,6 @@ pub mod key_policy {
             ch.to_ascii_lowercase()
         };
         (folded as u32, mods)
-    }
-
-    pub fn candidate_index_for_space_or_select_key(sym: u32, state: &ImeState) -> Option<usize> {
-        if is_space_key(sym) {
-            highlighted_candidate_index(state)
-        } else {
-            candidate_index_for_select_key(sym, state)
-        }
     }
 
     pub fn should_forward_consumed_shortcut(sym: u32, mods: u32) -> bool {
@@ -6744,42 +6694,6 @@ mod ime_runtime_tests {
             0,
             &english
         ));
-    }
-
-    #[test]
-    fn key_policy_candidate_selection_requires_candidates() {
-        let mut state = ImeState::empty();
-        state.preedit = "ab".to_owned();
-        assert_eq!(
-            key_policy::candidate_index_for_space_or_select_key(key_policy::XK_SPACE, &state),
-            None
-        );
-
-        let mut state = state_with_candidates(Some("12"));
-        state.highlighted_candidate_index = 9;
-        assert_eq!(
-            key_policy::candidate_index_for_space_or_select_key(key_policy::XK_SPACE, &state),
-            Some(1)
-        );
-        assert_eq!(
-            key_policy::candidate_index_for_select_key(b'2' as u32, &state),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn key_policy_candidate_selection_requires_published_select_keys() {
-        // Without select_keys the digit belongs to the schema's speller, so the
-        // frontend must not steal it; librime's own selector still handles it.
-        let state = state_with_candidates(None);
-        assert_eq!(
-            key_policy::candidate_index_for_select_key(b'2' as u32, &state),
-            None
-        );
-        assert_eq!(
-            key_policy::candidate_index_for_space_or_select_key(b'2' as u32, &state),
-            None
-        );
     }
 
     #[test]
@@ -7582,12 +7496,6 @@ pub(crate) fn with_rime_finalized(
     PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
     PROCESS_RIME.finalize_backend()?;
     action()
-}
-
-/// Release every session and mapped build before a deployment child writes them.
-#[cfg(target_os = "windows")]
-pub fn prepare_server_deploy() -> Result<(), String> {
-    with_rime_finalized(|| Ok(()))
 }
 
 #[cfg(any(
@@ -10468,18 +10376,6 @@ impl ImeRuntimeSession {
             .unwrap_or_else(EngineCapabilities::none)
     }
 
-    /// Whether [`ImeRuntimeSession::change_page`] pages through librime instead
-    /// of replaying the `-`/`=` bindings a schema may not have.
-    pub fn supports_native_paging(&self) -> bool {
-        self.capabilities().supports_native_paging()
-    }
-
-    /// Whether [`ImeRuntimeSession::select_candidate_on_page`] selects through
-    /// librime instead of sending a select key the schema may not have.
-    pub fn supports_candidate_selection(&self) -> bool {
-        self.capabilities().supports_candidate_selection()
-    }
-
     /// Run `action` on an engine that matches the current generation,
     /// rebuilding it first when a reload invalidated the previous one.
     /// Lock order: reload barrier → session → librime.
@@ -12029,34 +11925,6 @@ fn resolved_schema_install_state(dirs: &RuntimeDirs) -> SchemaInstallState {
     }
 }
 
-fn collect_schema_dictionary_ids(value: &Value, dictionary_ids: &mut HashSet<String>) {
-    match value {
-        Value::Mapping(mapping) => {
-            for (key, value) in mapping {
-                let is_dictionary = key
-                    .as_str()
-                    .is_some_and(|key| key == "dictionary" || key.ends_with("/dictionary"));
-                if is_dictionary {
-                    if let Some(id) = value
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|id| valid_rime_build_id(id))
-                    {
-                        dictionary_ids.insert(id.to_string());
-                    }
-                }
-                collect_schema_dictionary_ids(value, dictionary_ids);
-            }
-        }
-        Value::Sequence(values) => {
-            for value in values {
-                collect_schema_dictionary_ids(value, dictionary_ids);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Remove compiled outputs owned by schemas and dictionaries that are about to
 /// be replaced. librime will recreate them during the next app-owned deploy.
 pub fn invalidate_rime_build_artifacts(
@@ -12132,56 +12000,12 @@ pub fn windows_rime_build_repair_required(user_data_dir: &Path) -> bool {
         })
 }
 
-pub fn clear_windows_rime_build_repair_marker(user_data_dir: &Path) -> Result<(), String> {
-    let marker = user_data_dir.join(WINDOWS_RIME_BUILD_REPAIR_MARKER);
-    match std::fs::remove_file(&marker) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("remove {}: {error}", marker.display())),
-    }
-}
-
 pub fn mark_windows_rime_build_repair_complete(user_data_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(user_data_dir)
         .map_err(|error| format!("create {}: {error}", user_data_dir.display()))?;
     let marker = user_data_dir.join(WINDOWS_RIME_BUILD_REPAIR_MARKER);
     write_file_atomic(&marker, WINDOWS_RIME_BUILD_REPAIR_MARKER_CONTENT.as_bytes())
         .map_err(|error| format!("write {}: {error}", marker.display()))
-}
-
-/// Invalidate the selected managed schemas and their dependency graph before a
-/// one-time Windows repair deployment.
-pub fn invalidate_active_windows_rime_build(user_data_dir: &Path) -> Result<Vec<String>, String> {
-    let mut pending: VecDeque<String> = configured_schema_list_from_dir(user_data_dir)
-        .into_iter()
-        .filter(|schema| is_keytao_managed_schema(schema))
-        .collect();
-    let mut schema_ids = HashSet::new();
-    let mut dictionary_ids = HashSet::new();
-
-    while let Some(schema_id) = pending.pop_front() {
-        if !valid_rime_build_id(&schema_id) || !schema_ids.insert(schema_id.clone()) {
-            continue;
-        }
-        let source = user_data_dir.join(format!("{schema_id}.schema.yaml"));
-        let Ok(content) = std::fs::read_to_string(&source) else {
-            continue;
-        };
-        if let Ok(value) = serde_yaml::from_str::<Value>(&content) {
-            collect_schema_dictionary_ids(&value, &mut dictionary_ids);
-        }
-        for dependency in parse_schema_dependencies(&content) {
-            if !schema_ids.contains(&dependency) {
-                pending.push_back(dependency);
-            }
-        }
-    }
-
-    let mut schemas: Vec<String> = schema_ids.into_iter().collect();
-    schemas.sort();
-    let mut dictionaries: Vec<String> = dictionary_ids.into_iter().collect();
-    dictionaries.sort();
-    invalidate_rime_build_artifacts(user_data_dir, &schemas, &dictionaries)
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -12463,33 +12287,6 @@ fn extract_lua_require(line: &str) -> Option<String> {
     let content = &after[1..];
     let end = content.find(quote)?;
     Some(content[..end].to_string())
-}
-
-pub fn parse_rime_lua_requires(content: &str) -> Vec<String> {
-    let mut requires = Vec::new();
-    let mut in_block_comment = false;
-    for line in content.lines() {
-        let t = line.trim();
-        if in_block_comment {
-            if t.contains("--]]") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if t.starts_with("--[[") {
-            in_block_comment = true;
-            continue;
-        }
-        if t.is_empty() || t.starts_with("--") {
-            continue;
-        }
-        if let Some(module) = extract_lua_require(t) {
-            if !requires.contains(&module) {
-                requires.push(module);
-            }
-        }
-    }
-    requires
 }
 
 fn parse_rime_lua_require_bindings(content: &str) -> HashMap<String, String> {
@@ -13339,10 +13136,9 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        caret_extent_is_usable, clear_windows_rime_build_repair_marker, generate_rime_lua_content,
-        invalidate_active_windows_rime_build, invalidate_rime_build_artifacts,
+        caret_extent_is_usable, generate_rime_lua_content, invalidate_rime_build_artifacts,
         mark_windows_rime_build_repair_complete, merge_default_custom_content,
-        parse_rime_lua_requires, parse_schema_dependencies, parse_schema_list, parse_schema_name,
+        parse_rime_lua_require_bindings, parse_schema_dependencies, parse_schema_list, parse_schema_name,
         patch_android_auxiliary_dictionary, patch_windows_lua_compatibility,
         preferred_schema_from_list, preferred_schema_id_from_dir, rime_build_dirs, rime_log_dir,
         schema_install_state, windows_rime_build_repair_required, ReloadStamp, ReloadStampGate,
@@ -13910,60 +13706,23 @@ mod tests {
     }
 
     #[test]
-    fn windows_build_repair_invalidates_selected_schema_graph() {
+    fn windows_build_repair_is_required_until_marked_complete() {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("keytao-windows-repair-test-{suffix}"));
-        let build = dir.join("build");
-        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("default.custom.yaml"),
             "patch:\n  schema_list:\n    - schema: keydo\n",
         )
         .unwrap();
-        std::fs::write(
-            dir.join("keydo.schema.yaml"),
-            concat!(
-                "schema:\n",
-                "  schema_id: keydo\n",
-                "  dependencies: [pinyin_simp]\n",
-                "translator:\n",
-                "  dictionary: keydo\n",
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("pinyin_simp.schema.yaml"),
-            "schema:\n  schema_id: pinyin_simp\ntranslator:\n  dictionary: pinyin_simp\n",
-        )
-        .unwrap();
-        for name in [
-            "default.yaml",
-            "keydo.schema.yaml",
-            "keydo.prism.bin",
-            "keydo.table.bin",
-            "keydo.reverse.bin",
-            "pinyin_simp.schema.yaml",
-            "pinyin_simp.prism.bin",
-            "pinyin_simp.table.bin",
-            "pinyin_simp.reverse.bin",
-            "unrelated.table.bin",
-        ] {
-            std::fs::write(build.join(name), name).unwrap();
-        }
+        std::fs::write(dir.join("keydo.schema.yaml"), "schema:\n  schema_id: keydo\n").unwrap();
 
         assert!(windows_rime_build_repair_required(&dir));
-        let removed = invalidate_active_windows_rime_build(&dir).unwrap();
-        assert!(removed.contains(&"build/keydo.table.bin".to_string()));
-        assert!(removed.contains(&"build/pinyin_simp.table.bin".to_string()));
-        assert!(build.join("unrelated.table.bin").is_file());
-
         mark_windows_rime_build_repair_complete(&dir).unwrap();
         assert!(!windows_rime_build_repair_required(&dir));
-        clear_windows_rime_build_repair_marker(&dir).unwrap();
-        assert!(windows_rime_build_repair_required(&dir));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -14231,9 +13990,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_rime_lua_requires_skips_block_comments() {
-        let content = "--[[\nfoo = require(\"bar\")\n--]]\nreal = require(\"real\")\n";
-        assert_eq!(parse_rime_lua_requires(content), vec!["real"]);
+    fn parse_rime_lua_require_bindings_skips_comments() {
+        let content = "--[[\nfoo = require(\"bar\")\n--]]\n-- baz = require(\"baz\")\nreal = require(\"real\")\n";
+        assert_eq!(
+            parse_rime_lua_require_bindings(content),
+            [("real".to_string(), "real".to_string())].into()
+        );
     }
 
     #[test]

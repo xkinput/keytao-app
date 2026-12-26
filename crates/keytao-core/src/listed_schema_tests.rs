@@ -87,7 +87,7 @@ fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
     setup_only_for_process(
         root.to_string_lossy().into_owned(),
         shared.to_string_lossy().into_owned(),
-        DeployProcess::AndroidDeployer,
+        DeployProcess::PublicDeploy,
     )
     .unwrap();
     // Android setup loads these task modules before its per-schema worker runs.

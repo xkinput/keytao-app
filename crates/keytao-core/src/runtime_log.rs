@@ -1005,21 +1005,6 @@ impl DurationHistogram {
         };
         Some(kv)
     }
-
-    pub fn drain_into(&self, ev: &str) {
-        if !enabled(Level::Info) {
-            return;
-        }
-        if let Some(kv) = self.take() {
-            log_event(
-                Level::Info,
-                if ev == "draw" { "render" } else { "rime" },
-                ev,
-                None,
-                kv,
-            );
-        }
-    }
 }
 
 // ponytail: shortcut: One process-wide schema slot misattributes concurrent sessions
