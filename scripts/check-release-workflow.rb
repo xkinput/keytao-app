@@ -80,7 +80,7 @@ version = '${{ needs.prepare.outputs.version }}'
 rust = '${{ needs.prepare.outputs.rust-toolchain }}'
 check(File.read('rust-toolchain.toml').include?('channel = "1.98.1"'), 'Unexpected Rust toolchain pin')
 docker = File.read('scripts/Dockerfile.linux-builder')
-check(docker.include?('ARG FLUTTER_VERSION=3.47.5') && docker.include?('COPY rust-toolchain.toml'), 'Linux must use pinned Flutter and workspace Rust')
+check(docker.include?('ARG FLUTTER_VERSION=3.50.4') && docker.include?('COPY rust-toolchain.toml'), 'Linux must use pinned Flutter and workspace Rust')
 
 builds.each do |name|
   job = jobs.fetch(name)
@@ -91,7 +91,7 @@ builds.each do |name|
   sync = steps.find { |s| s.fetch('run', '').include?('node scripts/sync-version.mjs --set "$VERSION"') }
   check(sync && !sync.key?('if') && sync['run'].include?('cargo update --workspace'), "#{name}: sync version and workspace lock for --locked builds")
   flutter = steps.find { |s| s['uses'] == 'subosito/flutter-action@v2' }
-  check(flutter && flutter.dig('with', 'flutter-version') == '3.47.5', "#{name}: wrong Flutter pin")
+  check(flutter && flutter.dig('with', 'flutter-version') == '3.50.4', "#{name}: wrong Flutter pin")
   toolchain = steps.find { |s| s['uses'] == 'dtolnay/rust-toolchain@master' }
   check(toolchain && toolchain.dig('with', 'toolchain') == rust, "#{name}: wrong Rust toolchain")
   upload = steps.find { |s| s['uses'] == 'actions/upload-artifact@v4' }

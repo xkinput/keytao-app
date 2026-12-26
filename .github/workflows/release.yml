@@ -128,7 +128,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         if: matrix.os_name != 'linux'
         with:
-          flutter-version: '3.47.5'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
 
@@ -320,7 +320,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.5'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
 
@@ -506,7 +506,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.5'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
 
