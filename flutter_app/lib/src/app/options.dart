@@ -1,5 +1,6 @@
+import 'package:flutter/services.dart' show FlutterVersion;
+
 import '../rust/api/types.dart';
-import 'bootstrap.dart' show flutterVersion;
 import 'controller.dart';
 import 'strings.dart';
 export 'strings.dart';
@@ -216,7 +217,7 @@ extension AppViewOptions on AppController {
   String get installButtonTitle => installButtonLabel;
   Map<String, String> get aboutValues => {
     'KeyTao': versions?.appVersion ?? info.appVersion,
-    'Flutter': flutterVersion,
+    'Flutter': FlutterVersion.version ?? '—',
     'librime': versions?.librimeVersion ?? '—',
     'OpenCC': versions?.openccVersion ?? '—',
     '平台': switch (info.platform) {
