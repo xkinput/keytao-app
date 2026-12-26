@@ -27,7 +27,7 @@ macOS 入口是 `Sources/KeyTaoIME/main.swift`：
 - AppKit 模式提示：`Sources/KeyTaoIME/ModeIndicatorPanel.swift`
 - FFI 契约手动冒烟：`Smoke/main.swift` + `smoke.sh`
 - C FFI：`crates/keytao-core-ffi/src/lib.rs`，per-session API 复用 `ImeRuntimeSession`
-- 通用 librime runtime/wrapper：`crates/keytao-core/src/lib.rs`
+- 通用 librime runtime/wrapper：`crates/keytao-core/src/runtime/` / `crates/keytao-core/src/rime/`
 - librime 调用点：`keytao_core::deploy()` 里的 `setup()`、`initialize()`、`full_deploy_and_wait()`，以及 `Engine::process_key_result()` 里的 `session.process_key(KeyEvent::new(...))`
 
 macOS IMK 层只是 AppKit/InputMethodKit adapter：Swift 通过 FFI 创建 session、发送 X11 keysym + Rime modifier mask、接收状态 JSON，不直接访问 librime context/menu/status，也不自己实现候选 label、高亮和翻页可用性。
@@ -89,7 +89,7 @@ flowchart TD
 | 候选窗 | `Sources/KeyTaoIME/CandidatePanel.swift` | 把 `CandidatePanelModel` 映射到 AppKit `NSPanel`：候选展示、点击选词、翻页按钮、主题渲染 |
 | 模式提示 | `Sources/KeyTaoIME/ModeIndicatorPanel.swift` | 中/英提示和主题渲染 |
 | FFI | `crates/keytao-core-ffi/src/lib.rs` | 给 Swift 暴露 per-session C ABI，并复用 `ImeRuntimeSession` |
-| 通用层 | `crates/keytao-core/src/lib.rs` | librime deploy/runtime/session/state wrapper |
+| 通用层 | `crates/keytao-core/src/` | librime deploy/runtime/session/state wrapper |
 
 ## 数据流
 

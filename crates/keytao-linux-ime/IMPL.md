@@ -108,7 +108,7 @@ Linux 把“可完全主题化”和“受系统限制”的通道分开：
 - deb/rpm：`/usr/lib/KeyTao/runtime/rime-data`。
 - fallback：显式环境变量、Nix/system profile、`/usr/local/share/rime-data`、`/usr/share/rime-data`。
 
-`CoreEngine` 是 `keytao_core::ImeRuntime` 的 Linux 侧别名，真实 runtime 行为在 `crates/keytao-core/src/lib.rs`：
+`CoreEngine` 是 `keytao_core::ImeRuntime` 的 Linux 侧别名，真实 runtime 行为在 `crates/keytao-core/src/runtime/`：
 
 1. daemon 使用 `init_without_deploy()`，避免在输入进程里持有全局 Rime 锁执行完整部署；`init()` 仍会调用 `deploy(user_data_dir, shared_data_dir)`。
 2. `create_session()` 为每个输入上下文创建独立 `Engine`。
