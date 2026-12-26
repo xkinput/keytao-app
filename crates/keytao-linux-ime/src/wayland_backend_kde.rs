@@ -1377,14 +1377,25 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
     frontend.connected();
 
     app.renderer = load_font().and_then(PanelRenderer::new);
-    app.kimpanel = kimpanel_runtime
-        .block_on(tokio::time::timeout(
-            Duration::from_secs(2),
-            KimpanelHandle::new(),
-        ))
-        .ok()
-        .flatten();
+    app.kimpanel =
+        block_on_optional_with_timeout(&kimpanel_runtime, KIMPANEL_INIT_TIMEOUT, KimpanelHandle::new());
     run_event_loop(&conn, &mut queue, &mut app, &kimpanel_runtime)
+}
+
+const KIMPANEL_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn block_on_optional_with_timeout<T, F>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+    future: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    runtime
+        .block_on(async move { tokio::time::timeout(timeout, future).await })
+        .ok()
+        .flatten()
 }
 
 fn run_event_loop(
@@ -1524,9 +1535,39 @@ mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type_policy, FALLBACK_REPEAT_DELAY, FALLBACK_REPEAT_RATE};
+    use super::{
+        block_on_optional_with_timeout, content_type_policy, FALLBACK_REPEAT_DELAY,
+        FALLBACK_REPEAT_RATE,
+    };
     use crate::wayland_common::repeat_timings;
     use std::time::Duration;
+
+    #[test]
+    fn kimpanel_startup_timeout_runs_inside_tokio_runtime() {
+        // Calling tokio::time::timeout as an eager argument to Runtime::block_on
+        // evaluates on the caller thread before entering the runtime and panics
+        // with "there is no reactor running".
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        assert_eq!(
+            block_on_optional_with_timeout(&runtime, Duration::from_millis(100), async {
+                Some(42)
+            }),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn kimpanel_startup_timeout_returns_none_when_deadline_elapses() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        assert_eq!(
+            block_on_optional_with_timeout(
+                &runtime,
+                Duration::from_millis(20),
+                std::future::pending::<Option<i32>>(),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn the_v1_fallback_actually_enables_repeating() {
