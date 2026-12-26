@@ -883,7 +883,6 @@ final class KeyTaoInputController: IMKInputController {
                     insertText: insertText,
                     beforeSelection: selection,
                     marked: marked,
-                    client: client,
                     host: host,
                     clientBundle: clientBundle
                 )
@@ -894,7 +893,6 @@ final class KeyTaoInputController: IMKInputController {
                 insertText: insertText,
                 beforeSelection: selection,
                 marked: marked,
-                client: client,
                 host: host,
                 clientBundle: clientBundle,
                 chromium: true
@@ -1004,7 +1002,6 @@ final class KeyTaoInputController: IMKInputController {
             insertText: insertText,
             beforeSelection: selection,
             marked: marked,
-            client: client,
             host: host,
             clientBundle: clientBundle,
             chromium: false
@@ -1017,7 +1014,6 @@ final class KeyTaoInputController: IMKInputController {
         insertText: String,
         beforeSelection: NSRange,
         marked: NSRange,
-        client: IMKTextInput,
         host: NSRunningApplication,
         clientBundle: String
     ) -> Bool {
@@ -1043,7 +1039,6 @@ final class KeyTaoInputController: IMKInputController {
         insertText: String,
         beforeSelection: NSRange,
         marked: NSRange,
-        client: IMKTextInput,
         host: NSRunningApplication,
         clientBundle: String,
         chromium: Bool
@@ -1485,10 +1480,6 @@ final class KeyTaoInputController: IMKInputController {
         pendingSyntheticEvents = events
         lastConsumedSyntheticKeyCode = nil
         pendingSyntheticKeyDeadline = ProcessInfo.processInfo.systemUptime + max(window, 0.05)
-    }
-
-    private func armPendingSyntheticKeys(keyCode: Int, count: Int, window: TimeInterval) {
-        armPendingSyntheticEvents(Array(repeating: .keyCode(keyCode), count: max(count, 0)), window: window)
     }
 
     private func clearPendingSyntheticKeys() {
