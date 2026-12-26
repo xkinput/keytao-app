@@ -130,12 +130,12 @@ flutter {
 
 dependencies {
     if (googlePlayDistribution) implementation("com.android.billingclient:billing:7.1.1")
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.customview:customview:1.1.0")
-    implementation("androidx.documentfile:documentfile:1.0.0")
+    implementation("androidx.core:core-ktx:1.18.0")
+    implementation("androidx.customview:customview:1.2.0")
+    implementation("androidx.documentfile:documentfile:1.1.0")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
-    androidTestImplementation("androidx.test.ext:junit:1.1.4")
+    testImplementation("org.json:json:20261213")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
 tasks.register<Exec>("syncKeytaoAndroidAssets") {
