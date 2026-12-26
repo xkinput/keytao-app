@@ -40,7 +40,7 @@ class KeytaoRimeDeployService : Service() {
             intent.getStringExtra(KeytaoRimeDeployContract.extraTestRoot),
         )
         if (deployments.enqueue(request)) {
-            startDeploymentForeground()
+            startDeploymentForeground(tag)
             startBatch()
         } else {
             // Each waiter gets the remaining current run plus its own run budget.
@@ -104,49 +104,6 @@ class KeytaoRimeDeployService : Service() {
             .onFailure { Log.w(tag, "Failed to deliver deployment result", it) }
     }
 
-    private fun startDeploymentForeground() {
-        runCatching {
-            ensureNotificationChannel()
-            val notification = buildNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(KeytaoRimeDeployContract.notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(KeytaoRimeDeployContract.notificationId, notification)
-            }
-        }.onFailure { Log.w(tag, "Failed to enter foreground for deployment", it) }
-    }
-
-    private fun stopDeploymentForeground() {
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-    }
-
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(notificationChannelId) != null) return
-        manager.createNotificationChannel(NotificationChannel(
-            notificationChannelId,
-            getString(R.string.keytao_deploy_channel_name),
-            NotificationManager.IMPORTANCE_LOW,
-        ))
-    }
-
-    private fun buildNotification(): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, notificationChannelId)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
-            .setContentTitle(getString(R.string.keytao_deploy_notification_title))
-            .setContentText(getString(R.string.keytao_deploy_notification_text))
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .build()
-    }
-
     @Suppress("DEPRECATION")
     private fun Intent.resultReceiver(): ResultReceiver? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -158,6 +115,53 @@ class KeytaoRimeDeployService : Service() {
     companion object {
         private const val tag = "KeytaoRimeDeploy"
         private const val resultGraceMs = 1_000L
-        private const val notificationChannelId = "keytao_rime_deploy"
     }
+}
+
+private const val notificationChannelId = "keytao_rime_deploy"
+
+// Shared by the coordinator and worker services, which run in separate processes.
+internal fun Service.startDeploymentForeground(tag: String) {
+    runCatching {
+        ensureNotificationChannel()
+        val notification = buildDeploymentNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(KeytaoRimeDeployContract.notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(KeytaoRimeDeployContract.notificationId, notification)
+        }
+    }.onFailure { error ->
+        runCatching { Log.w(tag, "Failed to enter foreground for deployment", error) }
+    }
+}
+
+internal fun Service.stopDeploymentForeground() {
+    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
+}
+
+private fun Service.ensureNotificationChannel() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val manager = getSystemService(NotificationManager::class.java) ?: return
+    if (manager.getNotificationChannel(notificationChannelId) != null) return
+    manager.createNotificationChannel(NotificationChannel(
+        notificationChannelId,
+        getString(R.string.keytao_deploy_channel_name),
+        NotificationManager.IMPORTANCE_LOW,
+    ))
+}
+
+internal fun Service.buildDeploymentNotification(progressMessage: String? = null): Notification {
+    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Notification.Builder(this, notificationChannelId)
+    } else {
+        @Suppress("DEPRECATION")
+        Notification.Builder(this)
+    }
+    return builder
+        .setContentTitle(getString(R.string.keytao_deploy_notification_title))
+        .setContentText(progressMessage ?: getString(R.string.keytao_deploy_notification_text))
+        .setSmallIcon(android.R.drawable.stat_notify_sync)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .build()
 }
