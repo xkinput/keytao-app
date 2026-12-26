@@ -6,6 +6,7 @@ import 'package:forui/forui.dart';
 import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'components/overlays.dart' show ToastHost;
 import 'theme/palette.dart';
 import 'theme_reveal.dart';
 
@@ -335,7 +336,9 @@ class KeyTaoTheme extends StatelessWidget {
                   // The bridge resets the icon theme to the Material default.
                   child: IconTheme(
                     data: Theme.of(context).iconTheme,
-                    child: _MotionBridge(child: FToaster(child: child!)),
+                    child: _MotionBridge(
+                      child: ToastHost(child: FToaster(child: child!)),
+                    ),
                   ),
                 ),
               ),

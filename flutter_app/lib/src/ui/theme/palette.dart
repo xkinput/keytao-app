@@ -109,6 +109,9 @@ class AppPalette {
   static const accent = Color(0xFF3B73D9);
   static const onAccent = Color(0xFFFFFFFF);
 
+  /// Light along the top edge of an accent fill.
+  static const accentLight = Color(0x42FFFFFF);
+
   /// 135 degree gradients. White text is 4.5:1 or better on every stop.
   static const accentFill = (accent, Color(0xFF5558DC));
   static final accentFillHover = _darker(.1);

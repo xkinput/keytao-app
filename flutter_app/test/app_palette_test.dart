@@ -109,7 +109,7 @@ void main() {
 
   test('width classes change at 600, 840 and 1200', () {
     expect(
-      [0.0, 599.9, 600.0, 839.9, 840.0, 1199.9, 1200.0].map(WidthClass.of),
+      [0.0, 599.9, 600.0, 839.9, 840.0, 1199.9, 1200.0].map(WidthClass.from),
       [
         WidthClass.compact,
         WidthClass.compact,

@@ -1,0 +1,465 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../app_icons.dart';
+import '../theme/breakpoints.dart';
+import '../theme/palette.dart';
+import '../theme/tokens.dart';
+import 'controls.dart';
+import 'overlays.dart' show AppMenuButton;
+import 'preview_stage.dart' show StickySlot;
+import 'surface.dart';
+
+/// Shares how far the header of a phone page has scrolled away, from 0 to 1,
+/// with the bottom navigation. The shell puts it above both.
+class PageChrome extends InheritedNotifier<ValueNotifier<double>> {
+  const PageChrome({
+    super.key,
+    required ValueNotifier<double> collapse,
+    required super.child,
+  }) : super(notifier: collapse);
+
+  static ValueNotifier<double>? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PageChrome>()?.notifier;
+}
+
+/// A page: header, optional banner, optional pinned preview, content.
+///
+/// The header is transparent until content lies below it, then glass. Content
+/// scrolls under it and ends above `MediaQuery.padding.bottom`, where the
+/// shell counts its bottom navigation.
+class PageScaffold extends StatefulWidget {
+  const PageScaffold({
+    super.key,
+    required this.title,
+    this.onBack,
+    this.actions = const [],
+    this.banner,
+    this.sticky,
+    this.form = false,
+    this.children = const [],
+    this.sliver,
+  });
+
+  final String title;
+
+  /// Set on sub-pages: shows the back button.
+  final VoidCallback? onBack;
+  final List<Widget> actions;
+
+  /// A `NoticeBanner` for the whole page.
+  final Widget? banner;
+
+  /// A `PreviewStage` that stays below the header while the page scrolls.
+  final Widget? sticky;
+
+  /// Keeps the content at 720 wide, for pages with settings only.
+  final bool form;
+
+  /// Sections of the page, 32 apart.
+  final List<Widget> children;
+
+  /// A long list that is built while it scrolls, below [children].
+  final Widget? sliver;
+
+  @override
+  State<PageScaffold> createState() => _PageScaffoldState();
+}
+
+class _PageScaffoldState extends State<PageScaffold> {
+  final _scrolled = ValueNotifier(false);
+  final _ownCollapse = ValueNotifier(0.0);
+  final _sticky = GlobalKey();
+  late ValueNotifier<double> _collapse;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _collapse = PageChrome.maybeOf(context) ?? _ownCollapse;
+    // The page before this one may have scrolled the header away.
+    if (_collapse.value > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _collapse.value = 0;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrolled.dispose();
+    _ownCollapse.dispose();
+    super.dispose();
+  }
+
+  bool _sync(ScrollMetrics metrics, [double delta = 0]) {
+    if (metrics.axis != Axis.vertical) return false;
+    final top = metrics.pixels;
+    _scrolled.value = top > 4;
+    if (WidthClass.of(context) != WidthClass.compact || top <= 0) {
+      _collapse.value = 0;
+    } else if (top <= metrics.maxScrollExtent) {
+      _collapse.value = (_collapse.value + delta / 96).clamp(0, 1);
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final width = WidthClass.of(context);
+    final phone = width == WidthClass.compact;
+    final bar = phone ? 56.0 : 72.0;
+    final inset = MediaQuery.paddingOf(context);
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final side = math.max(
+            width.margin,
+            (box.maxWidth - AppWidth.page) / 2,
+          );
+          // A pinned stage would leave a low window no room for the page.
+          final pinned = widget.sticky != null && box.maxHeight >= 600;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              NotificationListener<ScrollMetricsNotification>(
+                onNotification: (note) =>
+                    note.depth == 0 && _sync(note.metrics),
+                child: NotificationListener<ScrollUpdateNotification>(
+                  onNotification: (note) =>
+                      note.depth == 0 &&
+                      _sync(note.metrics, note.scrollDelta ?? 0),
+                  child: CustomScrollView(
+                    slivers: _slivers(
+                      bar: bar,
+                      side: side,
+                      inset: inset,
+                      pinned: pinned,
+                      end: phone ? AppSpace.s32 : AppSpace.s48,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([_scrolled, _collapse]),
+                  builder: (context, _) => _header(
+                    context,
+                    bar: bar,
+                    side: side,
+                    top: inset.top,
+                    phone: phone,
+                    // Closes the gap above a pinned stage.
+                    foot: pinned ? AppSpace.s8 : 0,
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  List<Widget> _slivers({
+    required double bar,
+    required double side,
+    required EdgeInsets inset,
+    required bool pinned,
+    required double end,
+  }) {
+    final banner = widget.banner, sticky = widget.sticky;
+    final stage = sticky == null
+        ? null
+        : Padding(
+            key: _sticky,
+            padding: EdgeInsets.fromLTRB(side, AppSpace.s8, side, 0),
+            child: ValueListenableBuilder(
+              valueListenable: _scrolled,
+              builder: (context, scrolled, child) =>
+                  StickySlot(scrolled: scrolled && pinned, child: child!),
+              child: sticky,
+            ),
+          );
+    return [
+      _HeaderSpace(bar: bar, top: inset.top, collapse: _collapse),
+      if (banner != null)
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(
+            side,
+            AppSpace.s8,
+            side,
+            stage == null ? AppSpace.s24 : AppSpace.s16,
+          ),
+          sliver: SliverToBoxAdapter(child: banner),
+        ),
+      if (stage != null)
+        pinned
+            ? PinnedHeaderSliver(child: stage)
+            : SliverToBoxAdapter(child: stage),
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(
+          side,
+          stage != null
+              ? AppSpace.s32
+              : banner != null
+              ? 0
+              : AppSpace.s8,
+          side,
+          end + inset.bottom,
+        ),
+        sliver: SliverMainAxisGroup(
+          slivers: [
+            SliverToBoxAdapter(
+              child: Align(
+                alignment: AlignmentDirectional.topStart,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: widget.form ? AppWidth.form : double.infinity,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s32,
+                    children: widget.children,
+                  ),
+                ),
+              ),
+            ),
+            if (widget.sliver case final sliver?)
+              SliverPadding(
+                padding: EdgeInsets.only(
+                  top: widget.children.isEmpty ? 0 : AppSpace.s32,
+                ),
+                sliver: sliver,
+              ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _header(
+    BuildContext context, {
+    required double bar,
+    required double side,
+    required double top,
+    required bool phone,
+    required double foot,
+  }) {
+    final shown = 1 - _collapse.value;
+    final last = widget.actions.lastOrNull;
+    final flush = phone && (last is AppIconButton || last is AppMenuButton);
+    return SizedBox(
+      height: top + bar * shown + foot,
+      child: GlassSurface(
+        active: _scrolled.value,
+        idleColor: const Color(0x00000000),
+        child: Stack(
+          children: [
+            Positioned(
+              left: side - (widget.onBack == null ? 0 : AppSpace.s12),
+              right: side - (flush ? AppSpace.s12 : 0),
+              bottom: foot,
+              height: bar,
+              child: Opacity(
+                opacity: shown,
+                child: Row(
+                  spacing: AppSpace.s8,
+                  children: [
+                    if (widget.onBack case final onBack?)
+                      AppIconButton(
+                        AppIcons.arrowLeft,
+                        label: '返回',
+                        onPress: onBack,
+                      ),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: phone ? AppType.pagePhone : AppType.page,
+                        ),
+                      ),
+                    ),
+                    ...widget.actions,
+                  ],
+                ),
+              ),
+            ),
+            if (_scrolled.value)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 1,
+                child: ColoredBox(color: AppPalette.of(context).line),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Keeps the place of the header, which is painted above the scroll view, and
+/// tells pinned slivers and `ensureVisible` how much of the top it covers.
+class _HeaderSpace extends LeafRenderObjectWidget {
+  const _HeaderSpace({
+    required this.bar,
+    required this.top,
+    required this.collapse,
+  });
+  final double bar, top;
+  final ValueNotifier<double> collapse;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderHeaderSpace(this);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderHeaderSpace renderObject,
+  ) => renderObject.space = this;
+}
+
+class _RenderHeaderSpace extends RenderSliver {
+  _RenderHeaderSpace(this._space);
+
+  _HeaderSpace _space;
+  set space(_HeaderSpace value) {
+    if (attached && value.collapse != _space.collapse) {
+      _space.collapse.removeListener(markNeedsLayout);
+      value.collapse.addListener(markNeedsLayout);
+    }
+    _space = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _space.collapse.addListener(markNeedsLayout);
+  }
+
+  @override
+  void detach() {
+    _space.collapse.removeListener(markNeedsLayout);
+    super.detach();
+  }
+
+  @override
+  void performLayout() {
+    final full = _space.top + _space.bar;
+    final room = constraints.remainingPaintExtent;
+    final layout = (full - constraints.scrollOffset).clamp(0.0, room);
+    final covered = _space.top + _space.bar * (1 - _space.collapse.value);
+    geometry = SliverGeometry(
+      scrollExtent: full,
+      paintOrigin: constraints.overlap,
+      paintExtent: math.max(layout, math.min(covered, room)),
+      layoutExtent: layout,
+      maxPaintExtent: full,
+      maxScrollObstructionExtent: full,
+    );
+  }
+}
+
+/// Parts of a page side by side from 840 on, below each other before that.
+class PageColumns extends StatelessWidget {
+  const PageColumns({
+    super.key,
+    this.flex = const [1, 1],
+    this.equal = false,
+    required this.children,
+  });
+
+  /// Shares of the width, such as `[7, 5]`.
+  final List<int> flex;
+
+  /// Cards next to each other end on one line.
+  final bool equal;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = WidthClass.of(context);
+    if (!(width >= WidthClass.expanded)) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: width.gutter,
+        children: children,
+      );
+    }
+    return _ColumnsRow(
+      equal: equal,
+      spacing: width.gutter,
+      children: [
+        for (final (index, child) in children.indexed)
+          Expanded(flex: flex[index], child: child),
+      ],
+    );
+  }
+}
+
+/// [IntrinsicHeight] cannot be used here: a [LayoutBuilder] has no intrinsic
+/// size. The columns are laid out a second time instead.
+class _ColumnsRow extends Row {
+  const _ColumnsRow({
+    required this.equal,
+    required super.spacing,
+    required super.children,
+  }) : super(crossAxisAlignment: CrossAxisAlignment.start);
+  final bool equal;
+
+  @override
+  RenderFlex createRenderObject(BuildContext context) => _RenderColumns(
+    equal,
+    textDirection: getEffectiveTextDirection(context),
+    crossAxisAlignment: crossAxisAlignment,
+    spacing: spacing,
+  );
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderColumns renderObject) {
+    super.updateRenderObject(context, renderObject);
+    renderObject.equal = equal;
+  }
+}
+
+class _RenderColumns extends RenderFlex {
+  _RenderColumns(
+    this._equal, {
+    super.textDirection,
+    super.crossAxisAlignment,
+    super.spacing,
+  });
+
+  bool _equal;
+  set equal(bool value) {
+    if (value == _equal) return;
+    _equal = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    if (!_equal) return;
+    for (final child in getChildrenAsList()) {
+      child.layout(
+        BoxConstraints.tight(Size(child.size.width, size.height)),
+        parentUsesSize: true,
+      );
+    }
+  }
+}

@@ -1,0 +1,456 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../app_icons.dart';
+import '../theme/palette.dart';
+import '../theme/tokens.dart';
+import 'controls.dart';
+import 'fields.dart' show paintBar;
+import 'surface.dart';
+
+enum Tone { neutral, accent, success, warning, error }
+
+/// Repeats while it is on screen. Under reduced motion it stays at [rest].
+class _Loop extends StatefulWidget {
+  const _Loop({
+    required this.period,
+    this.rest = 0,
+    required this.builder,
+    this.child,
+  });
+  final Duration period;
+  final double rest;
+  final ValueWidgetBuilder<double> builder;
+  final Widget? child;
+
+  @override
+  State<_Loop> createState() => _LoopState();
+}
+
+class _LoopState extends State<_Loop> with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: widget.period,
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppMotion.reduced(context)) {
+      _controller.value = widget.rest;
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: _controller,
+    builder: widget.builder,
+    child: widget.child,
+  );
+}
+
+/// A turning circle inside a control.
+class Spinner extends StatelessWidget {
+  const Spinner({super.key, required this.size, this.color});
+  final double size;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) => _Loop(
+    period: const Duration(seconds: 1),
+    builder: (_, turn, child) =>
+        Transform.rotate(angle: turn * 6.283185307179586, child: child),
+    child: Icon(AppIcons.loader2, size: size, color: color),
+  );
+}
+
+/// Fades its child to half and back, for content that is still loading.
+class LoadingPulse extends StatelessWidget {
+  const LoadingPulse({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => _Loop(
+    period: const Duration(milliseconds: 1600),
+    builder: (_, value, child) => Opacity(
+      opacity: 1 - .5 * Curves.easeInOut.transform(1 - (2 * value - 1).abs()),
+      child: child,
+    ),
+    child: child,
+  );
+}
+
+/// A short state next to a title.
+class StatusBadge extends StatelessWidget {
+  const StatusBadge(
+    this.label, {
+    super.key,
+    this.tone = Tone.neutral,
+    this.icon,
+  });
+  final String label;
+  final Tone tone;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final (fill, ink) = switch (tone) {
+      Tone.neutral => (
+        palette.tinted ? palette.tint : palette.control,
+        palette.muted,
+      ),
+      Tone.accent => (
+        palette.tinted ? palette.tint : null,
+        palette.onAccentSoft,
+      ),
+      Tone.success => (palette.successBackground, palette.successForeground),
+      Tone.warning => (palette.warningSoft, palette.warningText),
+      Tone.error => (palette.errorSoft, palette.error),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpace.s4,
+        vertical: AppSpace.s2,
+      ),
+      decoration: AppDecoration(
+        color: fill,
+        gradient: fill == null ? palette.softFill : null,
+        radius: AppRadius.xs,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: AppSpace.s4,
+        children: [
+          if (icon case final icon?) Icon(icon, size: 12, color: ink),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppType.label.copyWith(color: ink),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A coloured dot with its state in words.
+class StatusDot extends StatelessWidget {
+  const StatusDot(this.label, {super.key, this.tone = Tone.neutral});
+  final String label;
+  final Tone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: AppSpace.s8,
+      children: [
+        Container(
+          width: 8,
+          height: 8,
+          decoration: AppDecoration(
+            color: switch (tone) {
+              Tone.neutral => palette.controlBorder,
+              Tone.accent => palette.accentUi,
+              Tone.success => palette.success,
+              Tone.warning => palette.warning,
+              Tone.error => palette.error,
+            },
+            radius: AppRadius.full,
+          ),
+        ),
+        Flexible(child: Text(label, style: AppType.body)),
+      ],
+    );
+  }
+}
+
+/// News or trouble for a whole page or section: one action and a way to
+/// close it. [tone] is accent for news, warning or error for trouble.
+class NoticeBanner extends StatelessWidget {
+  const NoticeBanner({
+    super.key,
+    this.tone = Tone.accent,
+    this.icon,
+    required this.title,
+    this.description,
+    this.child,
+    this.actions = const [],
+    this.onDismiss,
+    this.dismissLabel = '关闭提示',
+  });
+
+  final Tone tone;
+  final IconData? icon;
+  final String title;
+  final String? description;
+
+  /// Below the text, such as an [AppProgress].
+  final Widget? child;
+  final List<Widget> actions;
+  final VoidCallback? onDismiss;
+  final String dismissLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final (fill, ink, symbol) = switch (tone) {
+      Tone.error => (palette.errorSoft, palette.error, AppIcons.alertCircle),
+      Tone.warning => (
+        palette.warningSoft,
+        palette.warning,
+        AppIcons.alertTriangle,
+      ),
+      _ => (palette.infoFill, palette.accentUi, AppIcons.infoCircle),
+    };
+    final text = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, style: AppType.strong),
+        if (description case final text?) Text(text, style: AppType.body),
+        ?child,
+      ],
+    );
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s16,
+          vertical: AppSpace.s12,
+        ),
+        decoration: AppDecoration(
+          color: fill,
+          border: palette.line,
+          highlight: palette.highlight,
+          radius: AppRadius.lg,
+        ),
+        child: PaletteScope(
+          palette: palette.onTint,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s12,
+            children: [
+              Icon(icon ?? symbol, size: AppIconSize.normal, color: ink),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    if (actions.isEmpty) return text;
+                    final bar = ActionBar(children: actions);
+                    // The text keeps 200; a button with two words takes 76.
+                    final inline =
+                        constraints.maxWidth >= 216 + 76 * actions.length;
+                    return inline
+                        ? Row(
+                            spacing: AppSpace.s16,
+                            children: [
+                              Expanded(child: text),
+                              bar,
+                            ],
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: AppSpace.s8,
+                            children: [text, bar],
+                          );
+                  },
+                ),
+              ),
+              if (onDismiss case final onDismiss?)
+                AppIconButton(
+                  AppIcons.x,
+                  label: dismissLabel,
+                  color: palette.ink,
+                  onPress: onDismiss,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// What a list shows when it has nothing.
+class EmptyState extends StatelessWidget {
+  const EmptyState({
+    super.key,
+    this.icon = AppIcons.search,
+    required this.title,
+    this.description,
+    this.actions = const [],
+  });
+  final IconData icon;
+  final String title;
+  final String? description;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpace.s16,
+        vertical: AppSpace.s32,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: AppSpace.s8,
+        children: [
+          Icon(icon, size: AppIconSize.large, color: palette.muted),
+          Text(title, textAlign: TextAlign.center, style: AppType.strong),
+          if (description case final text?)
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: AppType.body.copyWith(color: palette.muted),
+            ),
+          if (actions.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: AppSpace.s8),
+              child: ActionBar(
+                alignment: WrapAlignment.center,
+                children: actions,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Lines in place of text that is still loading.
+class Skeleton extends StatelessWidget {
+  const Skeleton({super.key, this.lines = 3, this.label = '加载中'});
+  final int lines;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Semantics(
+      container: true,
+      label: label,
+      child: LoadingPulse(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: AppSpace.s8,
+          children: [
+            for (var line = 0; line < lines; line++)
+              FractionallySizedBox(
+                widthFactor: line > 0 && line == lines - 1 ? .6 : 1,
+                child: Container(
+                  height: 12,
+                  decoration: AppDecoration(
+                    color: palette.control,
+                    radius: AppRadius.xs,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Work with a name. [value] is 0 to 1, or null while the end is unknown.
+class AppProgress extends StatelessWidget {
+  const AppProgress({super.key, required this.label, this.value});
+  final String label;
+  final double? value;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final value = this.value?.clamp(0.0, 1.0);
+    final percent = value == null ? null : '${(value * 100).round()}%';
+    final style = AppType.caption
+        .merge(AppType.tabular)
+        .copyWith(color: palette.muted);
+    return Semantics(
+      container: true,
+      label: label,
+      value: percent,
+      child: ExcludeSemantics(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s8,
+          children: [
+            Row(
+              spacing: AppSpace.s12,
+              children: [
+                Expanded(child: Text(label, style: style)),
+                if (percent != null) Text(percent, style: style),
+              ],
+            ),
+            SizedBox(
+              height: 4,
+              child: value == null
+                  ? _Loop(
+                      period: const Duration(milliseconds: 1400),
+                      // Where the piece touches the left end.
+                      rest: .4 / 1.4,
+                      builder: (_, turn, _) => _bar(
+                        palette,
+                        AppMotion.ease.transform(turn) * 1.4 - .4,
+                        .4,
+                      ),
+                    )
+                  : TweenAnimationBuilder<double>(
+                      tween: Tween(end: value),
+                      duration: AppMotion.of(context, AppMotion.mid),
+                      curve: AppMotion.ease,
+                      builder: (_, value, _) => _bar(palette, 0, value),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _bar(AppPalette palette, double start, double length) => CustomPaint(
+    painter: _BarPainter(palette, start, length),
+    size: Size.infinite,
+  );
+}
+
+class _BarPainter extends CustomPainter {
+  _BarPainter(this.palette, this.start, this.length);
+  final AppPalette palette;
+  final double start, length;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final track = Offset.zero & size;
+    canvas.clipRRect(
+      RRect.fromRectAndRadius(track, Radius.circular(size.height / 2)),
+    );
+    paintBar(
+      canvas,
+      track,
+      Rect.fromLTWH(size.width * start, 0, size.width * length, size.height),
+      palette,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_BarPainter old) =>
+      palette != old.palette || start != old.start || length != old.length;
+}

@@ -1,0 +1,766 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/semantics.dart';
+import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../app_icons.dart';
+import '../theme/breakpoints.dart';
+import '../theme/palette.dart';
+import '../theme/tokens.dart';
+import 'controls.dart';
+import 'surface.dart';
+
+/// One line of an [AppMenu].
+@immutable
+class MenuEntry {
+  const MenuEntry(
+    this.label, {
+    this.icon,
+    this.danger = false,
+    this.checked,
+    required this.onPress,
+  });
+
+  final String label;
+  final IconData? icon;
+  final bool danger;
+
+  /// Set for entries that exclude each other.
+  final bool? checked;
+
+  /// Null means disabled. Runs after the menu has closed.
+  final VoidCallback? onPress;
+}
+
+typedef MenuTrigger = Widget Function(
+  BuildContext context, {
+  required bool open,
+  required VoidCallback toggle,
+  required FocusNode focusNode,
+});
+
+/// A menu below the widget that [trigger] builds. [groups] are separated by a
+/// line; put danger last.
+class AppMenu extends StatefulWidget {
+  const AppMenu({super.key, required this.groups, required this.trigger});
+
+  final List<List<MenuEntry>> groups;
+  final MenuTrigger trigger;
+
+  @override
+  State<AppMenu> createState() => _AppMenuState();
+}
+
+class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
+  late final _popover = FPopoverController(vsync: this);
+  final _trigger = FocusNode(debugLabel: 'AppMenu trigger');
+  final _scope = FocusScopeNode(
+    debugLabel: 'AppMenu',
+    traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+  );
+  final _start = FocusNode(debugLabel: 'AppMenu first entry');
+  double _width = 0;
+
+  @override
+  void dispose() {
+    _popover.dispose();
+    _trigger.dispose();
+    _scope.dispose();
+    _start.dispose();
+    super.dispose();
+  }
+
+  void _toggle() {
+    _width = _trigger.size.width;
+    unawaited(_popover.toggle());
+    if (!_popover.status.isForwardOrCompleted) return;
+    // Opened by keyboard: start on an entry. By pointer: only the arrow keys
+    // are ready, and no ring shows.
+    final next = _trigger.hasPrimaryFocus ? _start : _scope;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) next.requestFocus();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context).onGlass;
+    final groups = [
+      for (final group in widget.groups)
+        if (group.isNotEmpty) group,
+    ];
+    return FPopoverMenu(
+      control: FPopoverControl.managed(
+        controller: _popover,
+        onChange: (_) => setState(() {}),
+      ),
+      style: FPopoverMenuStyleDelta.delta(
+        itemGroupStyle: const FItemGroupStyleDelta.delta(
+          decoration: DecorationDelta.value(BoxDecoration()),
+        ),
+        decoration: DecorationDelta.value(FloatingSurface.decoration(palette)),
+        backgroundFilter: () => palette.glass
+            ? (context, value) => ui.ImageFilter.blur(
+                sigmaX: FloatingSurface.blur * value,
+                sigmaY: FloatingSurface.blur * value,
+              )
+            : null,
+        minWidth: math.max(176, _width),
+        maxWidth: math.max(320, _width),
+      ),
+      menuAnchor: AlignmentDirectional.topStart,
+      childAnchor: AlignmentDirectional.bottomStart,
+      maxHeight: math.min(400, MediaQuery.sizeOf(context).height * .6),
+      focusNode: _scope,
+      childFocusNode: _trigger,
+      divider: FItemDivider.none,
+      menu: [
+        _MenuList(
+          groups: groups,
+          palette: palette,
+          start: _start,
+          onPick: _pick,
+        ),
+      ],
+      builder: (context, _, _) => widget.trigger(
+        context,
+        open: _popover.status.isForwardOrCompleted,
+        toggle: _toggle,
+        focusNode: _trigger,
+      ),
+    );
+  }
+
+  void _pick(MenuEntry entry) {
+    unawaited(_popover.hide());
+    entry.onPress!();
+  }
+}
+
+class _MenuList extends StatelessWidget with FItemGroupMixin {
+  const _MenuList({
+    required this.groups,
+    required this.palette,
+    required this.start,
+    required this.onPick,
+  });
+  final List<List<MenuEntry>> groups;
+  final AppPalette palette;
+  final FocusNode start;
+  final ValueChanged<MenuEntry> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = groups.expand((group) => group);
+    final first =
+        entries.where((e) => e.checked == true).firstOrNull ??
+        entries.where((e) => e.onPress != null).firstOrNull;
+    return FloatingLayer(
+      child: PaletteScope(
+        palette: palette,
+        child: Padding(
+          padding: const EdgeInsets.all(
+            AppSpace.s4 + AppDecoration.borderWidth,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, group) in groups.indexed) ...[
+                if (index > 0)
+                  Container(
+                    height: 1,
+                    margin: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+                    color: palette.line,
+                  ),
+                for (final entry in group)
+                  _MenuLine(
+                    entry: entry,
+                    focusNode: entry == first ? start : null,
+                    onPick: onPick,
+                  ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The lines of a menu without its surface, for the sheet of a select.
+class MenuLines extends StatelessWidget {
+  const MenuLines({super.key, required this.entries});
+  final List<MenuEntry> entries;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    role: SemanticsRole.menu,
+    container: true,
+    explicitChildNodes: true,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final entry in entries)
+          _MenuLine(entry: entry, onPick: (entry) => entry.onPress!()),
+      ],
+    ),
+  );
+}
+
+class _MenuLine extends StatelessWidget {
+  const _MenuLine({required this.entry, this.focusNode, required this.onPick});
+  final MenuEntry entry;
+  final FocusNode? focusNode;
+  final ValueChanged<MenuEntry> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final touch = density.isTouch;
+    final iconSize = touch ? AppIconSize.normal : AppIconSize.small;
+    return Pressable(
+      label: entry.label,
+      role: entry.checked == null
+          ? SemanticsRole.menuItem
+          : SemanticsRole.menuItemRadio,
+      button: false,
+      checked: entry.checked,
+      exclusive: entry.checked == null ? null : true,
+      bounce: false,
+      ringInside: true,
+      focusNode: focusNode,
+      onPress: entry.onPress == null ? null : () => onPick(entry),
+      builder: (context, state) {
+        final ink = state == PressState.disabled
+            ? palette.unselected
+            : entry.danger
+            ? palette.error
+            : palette.ink;
+        final iconInk = state == PressState.disabled || entry.danger
+            ? ink
+            : palette.muted;
+        return Container(
+          constraints: BoxConstraints(minHeight: touch ? 48 : 32),
+          padding: EdgeInsets.symmetric(
+            horizontal: touch ? AppSpace.s12 : AppSpace.s8,
+            vertical: AppSpace.s4,
+          ),
+          decoration: AppDecoration(
+            color: state == PressState.hovered || state == PressState.pressed
+                ? palette.control
+                : null,
+            radius: AppRadius.sm,
+          ),
+          child: Row(
+            spacing: touch ? AppSpace.s12 : AppSpace.s8,
+            children: [
+              if (entry.icon case final icon?)
+                Icon(icon, size: iconSize, color: iconInk),
+              Expanded(
+                child: Text(
+                  entry.label,
+                  style: density.labelStyle.copyWith(
+                    color: ink,
+                    fontWeight: entry.checked == true ? FontWeight.w600 : null,
+                  ),
+                ),
+              ),
+              if (entry.checked == true)
+                Icon(AppIcons.check, size: iconSize, color: palette.accentUi),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// The "…" button with a menu.
+class AppMenuButton extends StatelessWidget {
+  const AppMenuButton({
+    super.key,
+    required this.label,
+    required this.groups,
+    this.icon = AppIcons.dots,
+    this.rank = ButtonRank.ghost,
+    this.small = false,
+  });
+
+  final String label;
+  final List<List<MenuEntry>> groups;
+  final IconData icon;
+  final ButtonRank rank;
+  final bool small;
+
+  @override
+  Widget build(BuildContext context) => AppMenu(
+    groups: groups,
+    trigger: (context, {required open, required toggle, required focusNode}) =>
+        AppIconButton(
+          icon,
+          label: label,
+          rank: rank,
+          small: small,
+          expanded: open,
+          focusNode: focusNode,
+          onPress: toggle,
+        ),
+  );
+}
+
+enum _PaneKind { dialog, sheet, page }
+
+class _PaneScope extends InheritedWidget {
+  const _PaneScope({
+    required this.kind,
+    required this.alert,
+    required super.child,
+  });
+  final _PaneKind kind;
+  final bool alert;
+
+  static _PaneScope of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_PaneScope>()!;
+
+  @override
+  bool updateShouldNotify(_PaneScope oldWidget) => kind != oldWidget.kind;
+}
+
+/// Opens a dialog, or a bottom sheet on a phone. [builder] returns a
+/// [DialogPane], directly or from a widget with its own state.
+///
+/// With [fullPage] a phone shows it as a whole page. Close it with
+/// `Navigator.pop(context, result)`.
+Future<T?> showAppDialog<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+  bool large = false,
+  bool dismissible = true,
+  bool fullPage = false,
+  bool alert = false,
+}) {
+  final palette = AppPalette.of(context);
+  final phone =
+      AppDensity.of(context).isTouch &&
+      WidthClass.of(context) == WidthClass.compact;
+  if (phone) {
+    // The sheet route takes the top inset away.
+    final top = MediaQuery.paddingOf(context).top;
+    final kind = fullPage ? _PaneKind.page : _PaneKind.sheet;
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: dismissible,
+      enableDrag: dismissible,
+      showDragHandle: false,
+      backgroundColor: const Color(0x00000000),
+      barrierColor: palette.scrim,
+      elevation: 0,
+      constraints: const BoxConstraints(),
+      sheetAnimationStyle: AppMotion.reduced(context)
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: AppMotion.slow,
+              reverseDuration: AppMotion.mid,
+              curve: AppMotion.ease,
+            ),
+      builder: (context) {
+        final media = MediaQuery.of(context);
+        final pane = _PaneScope(
+          kind: kind,
+          alert: alert,
+          child: Builder(builder: builder),
+        );
+        if (fullPage) {
+          return SizedBox(
+            height: media.size.height,
+            child: FloatingLayer(
+              child: PaletteScope(
+                palette: palette.onGlass,
+                child: ColoredBox(
+                  color: palette.opaque.floatFill,
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      top: top,
+                      bottom: math.max(
+                        media.padding.bottom,
+                        media.viewInsets.bottom,
+                      ),
+                    ),
+                    child: pane,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            AppSpace.s8,
+            0,
+            AppSpace.s8,
+            math.max(AppSpace.s8, media.padding.bottom) +
+                media.viewInsets.bottom,
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: media.size.height * .9),
+            child: FloatingSurface(child: pane),
+          ),
+        );
+      },
+    );
+  }
+  return showGeneralDialog<T>(
+    context: context,
+    useRootNavigator: false,
+    barrierDismissible: dismissible,
+    barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+    barrierColor: palette.scrim,
+    transitionDuration: AppMotion.of(context, AppMotion.mid),
+    // The surface fades itself: a fade around it would switch its blur off.
+    transitionBuilder: (context, animation, _, child) => child,
+    pageBuilder: (context, animation, _) {
+      final eased = CurvedAnimation(parent: animation, curve: AppMotion.ease);
+      return SafeArea(
+        child: Padding(
+          padding:
+              const EdgeInsets.all(AppSpace.s24) +
+              EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: large ? 640 : 480),
+              child: ScaleTransition(
+                scale: Tween(begin: AppMotion.press, end: 1.0).animate(eased),
+                child: FloatingSurface(
+                  animation: eased,
+                  child: _PaneScope(
+                    kind: _PaneKind.dialog,
+                    alert: alert,
+                    child: Builder(builder: builder),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// Title, scrolling content and actions of a dialog or sheet.
+class DialogPane extends StatelessWidget {
+  const DialogPane({
+    super.key,
+    required this.title,
+    this.actions = const [],
+    required this.child,
+  });
+
+  final String title;
+
+  /// Cancel first, the main action last.
+  final List<Widget> actions;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final scope = _PaneScope.of(context);
+    final kind = scope.kind, alert = scope.alert;
+    final dialog = kind == _PaneKind.dialog;
+    final side = dialog ? AppSpace.s24 : AppSpace.s16;
+    return Semantics(
+      role: alert ? SemanticsRole.alertDialog : SemanticsRole.dialog,
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: title,
+      child: DefaultTextStyle.merge(
+        style: AppType.body.copyWith(color: palette.ink),
+        child: Column(
+          mainAxisSize: kind == _PaneKind.page
+              ? MainAxisSize.max
+              : MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (kind == _PaneKind.sheet)
+              Center(
+                child: Container(
+                  width: 32,
+                  height: 4,
+                  margin: const EdgeInsets.only(top: AppSpace.s8),
+                  decoration: AppDecoration(
+                    color: palette.controlBorder,
+                    radius: AppRadius.full,
+                  ),
+                ),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                side,
+                dialog ? AppSpace.s24 : AppSpace.s12,
+                side,
+                AppSpace.s8,
+              ),
+              child: Semantics(
+                header: true,
+                child: Text(title, style: AppType.title),
+              ),
+            ),
+            Flexible(
+              fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(
+                  side,
+                  AppSpace.s4,
+                  side,
+                  alert ? AppSpace.s8 : AppSpace.s24,
+                ),
+                child: child,
+              ),
+            ),
+            if (actions.isNotEmpty)
+              ToastDock(
+                child: Container(
+                  padding: dialog
+                      ? const EdgeInsets.symmetric(
+                          horizontal: AppSpace.s24,
+                          vertical: AppSpace.s16,
+                        )
+                      : const EdgeInsets.fromLTRB(
+                          AppSpace.s16,
+                          AppSpace.s12,
+                          AppSpace.s16,
+                          AppSpace.s16,
+                        ),
+                  decoration: BoxDecoration(
+                    border: alert
+                        ? null
+                        : Border(top: BorderSide(color: palette.line)),
+                  ),
+                  child: dialog
+                      ? ActionBar(
+                          alignment: WrapAlignment.end,
+                          children: actions,
+                        )
+                      : Row(
+                          spacing: AppSpace.s8,
+                          children: [
+                            for (final action in actions)
+                              Expanded(child: action),
+                          ],
+                        ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Asks before work that cannot be undone. True only for the ok button.
+Future<bool> confirm(
+  BuildContext context, {
+  required String title,
+  required String text,
+  String ok = '确定',
+  String cancel = '取消',
+  bool danger = false,
+}) async =>
+    await showAppDialog<bool>(
+      context,
+      alert: true,
+      builder: (context) => DialogPane(
+        title: title,
+        actions: [
+          AppButton(
+            cancel,
+            autofocus: danger,
+            onPress: () => Navigator.pop(context, false),
+          ),
+          AppButton(
+            ok,
+            rank: danger ? ButtonRank.danger : ButtonRank.primary,
+            autofocus: !danger,
+            onPress: () => Navigator.pop(context, true),
+          ),
+        ],
+        child: Text(text),
+      ),
+    ) ??
+    false;
+
+/// Shows a short message for four seconds. The same message starts again
+/// instead of piling up. It never takes a tap from what is below it.
+void showToast(BuildContext context, String message) =>
+    context.findAncestorStateOfType<_ToastHostState>()?._show(message);
+
+/// Holds the toasts above every page and dialog. KeyTaoTheme has one.
+class ToastHost extends StatefulWidget {
+  const ToastHost({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<ToastHost> createState() => _ToastHostState();
+}
+
+class _ToastHostState extends State<ToastHost> {
+  static const _time = Duration(seconds: 4);
+  final _toasts = <String, Timer>{};
+  final _docks = <_ToastDockState>{};
+  double _bottom = 0;
+
+  void _show(String message) {
+    _toasts.remove(message)?.cancel();
+    if (MediaQuery.supportsAnnounceOf(context)) {
+      unawaited(
+        SemanticsService.sendAnnouncement(
+          View.of(context),
+          message,
+          Directionality.of(context),
+        ),
+      );
+    }
+    setState(() {
+      _bottom = _clearOfDocks();
+      _toasts[message] = Timer(_time, () {
+        if (mounted) setState(() => _toasts.remove(message));
+      });
+    });
+  }
+
+  /// Above the bars that lie where a toast would appear.
+  double _clearOfDocks() {
+    final host = context.findRenderObject()! as RenderBox;
+    final bars = [
+      for (final dock in _docks)
+        if (dock.context.findRenderObject()
+            case RenderBox(hasSize: true, :final size) && final box
+            when size.height > 0)
+          box.localToGlobal(Offset.zero, ancestor: host) & size,
+    ]..sort((a, b) => b.top.compareTo(a.top));
+    var bottom = MediaQuery.paddingOf(context).bottom + AppSpace.s16;
+    const toast = 44;
+    for (final bar in bars) {
+      final line = host.size.height - bottom;
+      if (bar.top < line && bar.bottom > line - toast) {
+        bottom = host.size.height - bar.top + AppSpace.s12;
+      }
+    }
+    return bottom;
+  }
+
+  @override
+  void dispose() {
+    for (final timer in _toasts.values) {
+      timer.cancel();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      widget.child,
+      Positioned(
+        left: AppSpace.s16,
+        right: AppSpace.s16,
+        bottom: _bottom,
+        child: IgnorePointer(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s8,
+            children: [
+              for (final message in _toasts.keys)
+                _Toast(message, key: ValueKey(message)),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+/// Always solid: header, pinned preview and navigation already blur.
+class _Toast extends StatelessWidget {
+  const _Toast(this.message, {super.key});
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context).opaque;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: AppMotion.of(context, AppMotion.mid),
+      curve: AppMotion.ease,
+      builder: (context, value, child) => Opacity(
+        opacity: value,
+        child: Transform.translate(
+          offset: Offset(0, 8 * (1 - value)),
+          child: child,
+        ),
+      ),
+      child: Semantics(
+        liveRegion: true,
+        container: true,
+        child: Container(
+          constraints: BoxConstraints(
+            minHeight: AppDensity.of(context).isTouch ? 44 : 40,
+            maxWidth: 480,
+          ),
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpace.s16,
+            vertical: AppSpace.s8,
+          ),
+          decoration: FloatingSurface.decoration(palette),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Text(
+              message,
+              style: AppType.body.copyWith(color: palette.ink),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Marks a bar at the bottom of the window. Toasts stay above it.
+class ToastDock extends StatefulWidget {
+  const ToastDock({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<ToastDock> createState() => _ToastDockState();
+}
+
+class _ToastDockState extends State<ToastDock> {
+  _ToastHostState? _host;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _host = context.findAncestorStateOfType<_ToastHostState>()
+      ?.._docks.add(this);
+  }
+
+  @override
+  void dispose() {
+    _host?._docks.remove(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
