@@ -345,7 +345,9 @@ Future<void> _pumpAddons(
     KeyTaoTheme(
       platform: controller.info.platform,
       home: FScaffold(
-        child: SingleChildScrollView(child: AddonCard(controller: controller)),
+        child: SingleChildScrollView(
+          child: SchemeLibrarySections(controller: controller),
+        ),
       ),
     ),
   );
@@ -477,7 +479,7 @@ void main() {
     const key = 'local-custom';
     final c = _PackageController();
     addTearDown(c.dispose);
-    _size(tester, const Size(390, 844));
+    _size(tester, const Size(720, 844));
     InstalledPackageDto package({bool active = false}) => InstalledPackageDto(
       schemeKey: key,
       source: 'local',
@@ -660,7 +662,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(InputPage), findsOneWidget);
         expect(find.text('方案库'), findsOneWidget);
-        expect(find.byType(SchemePage), findsNothing);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },
@@ -989,13 +990,22 @@ void main() {
       );
     c.addon = c.wanxiang;
     addTearDown(c.dispose);
+    c.schemeLibraryTags.addAll(SchemeLibraryTag.values);
     await _pumpAddons(tester, c);
     expect(find.text(AppStrings.rimeMint), findsOneWidget);
     expect(find.text(AppStrings.rimeFrost), findsOneWidget);
-    expect(find.text(AppStrings.rimeSnow), findsNothing);
+    expect(find.byKey(const ValueKey('addon-snow-jiandao')), findsNothing);
     expect(find.text(AppStrings.rimeLssp), findsOneWidget);
     final installs = tester.widgetList<ActionButton>(
-      find.widgetWithText(ActionButton, '下载'),
+      find.descendant(
+        of: find.byWidgetPredicate(
+          (widget) => switch (widget.key) {
+            ValueKey<String>(:final value) => value.startsWith('addon-'),
+            _ => false,
+          },
+        ),
+        matching: find.widgetWithText(ActionButton, '下载'),
+      ),
     );
     expect(installs, hasLength(6));
     expect(installs.every((button) => button.onPress != null), isTrue);
@@ -1627,7 +1637,7 @@ void main() {
   testWidgets('package rows expose only applicable actions', (tester) async {
     final c = _PackageController();
     addTearDown(c.dispose);
-    _size(tester, const Size(360, 800));
+    _size(tester, const Size(720, 800));
     final cases = [
       (package: null, update: false, labels: ['下载'], calls: ['install:keytao']),
       (
@@ -1922,7 +1932,7 @@ void main() {
   testWidgets('custom words action follows package support', (tester) async {
     final c = _PackageController();
     addTearDown(c.dispose);
-    _size(tester, const Size(360, 800));
+    _size(tester, const Size(720, 800));
     for (final active in [false, true]) {
       for (final supportsUserWords in [false, true]) {
         c.installedPackages = [
@@ -2220,7 +2230,7 @@ void main() {
   ) async {
     final c = _PackageController()..accountUser = const AccountUserDto(id: 1);
     addTearDown(c.dispose);
-    _size(tester, const Size(360, 800));
+    _size(tester, const Size(720, 800));
     for (final active in [true, false]) {
       c.installedPackages = [
         InstalledPackageDto(

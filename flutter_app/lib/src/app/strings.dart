@@ -13,7 +13,6 @@ abstract final class AppStrings {
   static const library = '词库与设置';
   static const selectSchemas = '选择方案';
   static const about = '关于';
-  static const schemesSectionTitle = '方案';
   static const imeSettings = '输入法设置';
   static const username = '用户名';
   static const password = '密码';
@@ -114,7 +113,6 @@ abstract final class AppStrings {
   static const systemLocation = '系统位置';
   static const directory = '目录';
   static const selection = '选择';
-  static const checkLocal = '检查本地';
   static const checkUpdate = '检查新版本';
   static const changelog = '更新内容';
   static const releaseFailure = '获取版本信息失败：';
