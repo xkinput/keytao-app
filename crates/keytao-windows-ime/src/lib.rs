@@ -33,6 +33,7 @@ mod input_context;
 mod key_event_sink;
 mod key_map;
 mod language_bar;
+mod outline_font;
 mod panel;
 mod panel_anchor;
 pub mod pipe_security;
@@ -40,6 +41,9 @@ mod registration;
 mod solo_shift;
 mod state;
 mod text_service;
+
+#[doc(hidden)]
+pub use panel::load_font;
 
 use std::path::PathBuf;
 use windows::{

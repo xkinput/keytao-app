@@ -11,6 +11,14 @@ crate-type = ["cdylib", "rlib"]
 [build-dependencies]
 embed-resource = "3"
 
+# Used by src/outline_font.rs, which tests/outline_font.rs also builds on other systems
+[dependencies]
+ab_glyph_rasterizer = "0.1"
+ttf-parser = "0.21"
+
+[dev-dependencies]
+fontdue = "0.9"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 keytao-core = { path = "../keytao-core" }
 keytao-ime-ipc = { path = "../keytao-ime-ipc" }
@@ -23,7 +31,7 @@ windows-core = "0.58"
 # Panel rendering — same stack as Linux (software rasteriser, no GPU required)
 tiny-skia = "0.11"
 fontdb = "0.18.0"
-fontdue = "0.9"
+memmap2 = "0.9"
 form_urlencoded = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
@@ -59,3 +67,6 @@ features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Imaging",
 ]
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.58", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

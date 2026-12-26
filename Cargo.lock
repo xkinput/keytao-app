@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1853,6 +1859,7 @@ dependencies = [
 name = "keytao-windows-ime"
 version = "3.0.4"
 dependencies = [
+ "ab_glyph_rasterizer",
  "embed-resource",
  "fontdb",
  "fontdue",
@@ -1860,10 +1867,12 @@ dependencies = [
  "keytao-core",
  "keytao-ime-ipc",
  "keytao-theme",
+ "memmap2 0.9.10",
  "serde_yaml",
  "tempfile",
  "tiny-skia",
  "tracing",
+ "ttf-parser",
  "windows",
  "windows-core",
 ]

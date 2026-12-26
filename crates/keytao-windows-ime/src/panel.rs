@@ -14,7 +14,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use tiny_skia::*;
@@ -70,6 +70,7 @@ use crate::{
         composite_premultiplied_rgba, text_clusters, ColorEmojiGlyph, ColorEmojiRasterizer,
     },
     globals::dll_related_dirs,
+    outline_font::{FontData, Metrics, OutlineFont},
 };
 
 // ── Font loader ───────────────────────────────────────────────────────────────
@@ -78,27 +79,48 @@ const FONT_PROBE_SIZE: f32 = 24.0;
 
 pub struct FontSet {
     family: String,
-    fonts: Vec<Arc<fontdue::Font>>,
+    fonts: Vec<Arc<OutlineFont>>,
 }
 
-#[cfg(test)]
-fn font_with_samples(
-    data: &[u8],
-    collection_index: u32,
-    samples: &[char],
-) -> Option<fontdue::Font> {
-    let font = fontdue::Font::from_bytes(
-        data,
-        fontdue::FontSettings {
-            collection_index,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    has_visible_sample(&font, samples).then_some(font)
+impl FontSet {
+    /// First visible glyph in fallback order.
+    pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
+        self.fonts.iter().find_map(|font| {
+            if !font.has_glyph(ch) {
+                return None;
+            }
+            let (metrics, bitmap) = font.rasterize(ch, size);
+            (ch.is_whitespace()
+                || (metrics.width > 0
+                    && metrics.height > 0
+                    && bitmap.iter().any(|alpha| *alpha != 0)))
+            .then_some((metrics, bitmap))
+        })
+    }
 }
 
-fn has_visible_sample(font: &fontdue::Font, samples: &[char]) -> bool {
+/// Mapped pages are shared with GDI and other hosts instead of private memory.
+fn map_font(path: &Path) -> Option<FontData> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: callers pass system fonts only, and Windows refuses to truncate a mapped file.
+    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Arc::new(data))
+}
+
+/// A mapping would block uninstalling or replacing a font that the user installed.
+fn read_font(path: &Path) -> Option<FontData> {
+    Some(Arc::new(std::fs::read(path).ok()?))
+}
+
+fn is_system_font(path: &Path) -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    path.parent().is_some_and(|dir| {
+        dir.as_os_str()
+            .eq_ignore_ascii_case(Path::new(&root).join("Fonts"))
+    })
+}
+
+fn has_visible_sample(font: &OutlineFont, samples: &[char]) -> bool {
     samples.iter().any(|sample| {
         if !font.has_glyph(*sample) {
             return false;
@@ -108,16 +130,10 @@ fn has_visible_sample(font: &fontdue::Font, samples: &[char]) -> bool {
     })
 }
 
-fn load_font_with_samples(path: &str, samples: &[char]) -> Option<fontdue::Font> {
-    let data = std::fs::read(path).ok()?;
+fn load_font_with_samples(path: &str, samples: &[char]) -> Option<OutlineFont> {
+    let data = map_font(Path::new(path))?;
     for collection_index in 0..16 {
-        let Ok(font) = fontdue::Font::from_bytes(
-            data.as_slice(),
-            fontdue::FontSettings {
-                collection_index,
-                ..Default::default()
-            },
-        ) else {
+        let Some(font) = OutlineFont::new(Arc::clone(&data), collection_index) else {
             if collection_index == 0 {
                 tracing::debug!("rejected unreadable font: {path}");
             }
@@ -157,19 +173,15 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
         }) else {
             continue;
         };
-        if let Some(font) = database
-            .with_face_data(id, |data, index| {
-                fontdue::Font::from_bytes(
-                    data,
-                    fontdue::FontSettings {
-                        collection_index: index,
-                        ..Default::default()
-                    },
-                )
-                .ok()
-            })
-            .flatten()
-        {
+        let Some((fontdb::Source::File(path), index)) = database.face_source(id) else {
+            continue;
+        };
+        let data = if is_system_font(&path) {
+            map_font(&path)
+        } else {
+            read_font(&path)
+        };
+        if let Some(font) = data.and_then(|data| OutlineFont::new(data, index)) {
             fonts.push(Arc::new(font));
         }
     }
@@ -238,7 +250,7 @@ fn load_font_set() -> Option<FontSet> {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
-type RasterizedGlyph = (fontdue::Metrics, Arc<[u8]>);
+type RasterizedGlyph = (Metrics, Arc<[u8]>);
 
 const MAX_MONO_GLYPHS: usize = 1024;
 const MAX_COLOR_GLYPHS: usize = 256;
@@ -1179,8 +1191,7 @@ impl PanelRenderer {
         self.fonts
             .fonts
             .iter()
-            .filter_map(|font| font.horizontal_line_metrics(size))
-            .map(|metrics| metrics.new_line_size)
+            .map(|font| font.horizontal_line_metrics(size).new_line_size)
             .fold(size * 1.25, f32::max)
     }
 
@@ -1427,20 +1438,10 @@ impl PanelRenderer {
         if let Some(cached) = self.glyph_cache.borrow().get(&key) {
             return cached.clone();
         }
-        let glyph = self.fonts.fonts.iter().find_map(|font| {
-            if !font.has_glyph(ch) {
-                return None;
-            }
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            if ch.is_whitespace()
-                || (metrics.width > 0
-                    && metrics.height > 0
-                    && bitmap.iter().any(|alpha| *alpha != 0))
-            {
-                return Some((metrics, Arc::from(bitmap)));
-            }
-            None
-        });
+        let glyph = self
+            .fonts
+            .rasterize(ch, size)
+            .map(|(metrics, bitmap)| (metrics, Arc::from(bitmap)));
         let mut cache = self.glyph_cache.borrow_mut();
         if cache.len() >= MAX_MONO_GLYPHS {
             cache.clear();
@@ -1505,7 +1506,7 @@ fn text_block_lines(text: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
-// fontdue does not shape emoji sequences; isolated modifiers render as missing-glyph boxes.
+// Emoji sequences are not shaped here; isolated modifiers render as missing-glyph boxes.
 fn is_zero_width_emoji_component(ch: char) -> bool {
     matches!(
         ch,
@@ -2356,12 +2357,15 @@ mod tests {
             }) else {
                 continue;
             };
-            let expected = database
-                .with_face_data(id, |data, index| {
-                    super::font_with_samples(data, index, &['中', '候'])
-                })
-                .flatten()
+            let (source, index) = database.face_source(id).expect("selected face source");
+            let fontdb::Source::File(path) = source else {
+                panic!("system face without a file: {family}");
+            };
+            assert!(super::is_system_font(&path), "{}", path.display());
+            let expected = super::read_font(&path)
+                .and_then(|data| super::OutlineFont::new(data, index))
                 .expect("load selected Windows face");
+            assert!(super::has_visible_sample(&expected, &['中', '候']));
             let requested = format!("Missing KeyTao Font, {family}");
             let selected = load_font(Some(&requested)).expect("load theme font family");
             assert_eq!(selected.family, requested);
