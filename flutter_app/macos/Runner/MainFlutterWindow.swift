@@ -77,6 +77,11 @@ class MainFlutterWindow: NSWindow {
         }
         self?.title = title
         result(nil)
+      case "closeWindow":
+        result(nil)
+        DispatchQueue.main.async { [weak self] in
+          (NSApp.keyWindow ?? self)?.performClose(nil)
+        }
       case "shareThemeFile":
         self?.shareThemeFile(call.arguments, result: result)
       case "pickLocalSchemeSource":

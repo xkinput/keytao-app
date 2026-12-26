@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 // Forui already depends on this Flutter SDK package. Its delegates localize
 // material_ui; Flutter's host and SelectableText need the SDK delegates too.
@@ -5,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:forui/forui.dart';
 
+import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import 'app_icons.dart';
 import 'theme_reveal.dart';
@@ -632,21 +635,30 @@ class KeyTaoTheme extends StatelessWidget {
         supportedLocales: FLocalizations.supportedLocales,
         theme: _materialTheme(palette, brightness, primary),
         themeAnimationStyle: AnimationStyle.noAnimation,
-        builder: (context, child) => ThemeReveal(
-          brightness: brightness,
-          child: FTheme(
-            data: themed,
-            motion: const FThemeMotion(duration: Duration.zero),
-            platform: switch (platform) {
-              BridgePlatform.macOs => FPlatformVariant.macOS,
-              BridgePlatform.android => FPlatformVariant.android,
-              BridgePlatform.ios => FPlatformVariant.iOS,
-              BridgePlatform.windows => FPlatformVariant.windows,
-              _ => FPlatformVariant.linux,
-            },
-            child: FTooltipGroup(child: FToaster(child: child!)),
-          ),
-        ),
+        builder: (context, child) {
+          Widget body = ThemeReveal(
+            brightness: brightness,
+            child: FTheme(
+              data: themed,
+              motion: const FThemeMotion(duration: Duration.zero),
+              platform: switch (platform) {
+                BridgePlatform.macOs => FPlatformVariant.macOS,
+                BridgePlatform.android => FPlatformVariant.android,
+                BridgePlatform.ios => FPlatformVariant.iOS,
+                BridgePlatform.windows => FPlatformVariant.windows,
+                _ => FPlatformVariant.linux,
+              },
+              child: FTooltipGroup(child: FToaster(child: child!)),
+            ),
+          );
+          if (closeWindowShortcutFor(platform) case final shortcut?) {
+            body = CallbackShortcuts(
+              bindings: {shortcut: () => unawaited(closeCurrentWindow())},
+              child: body,
+            );
+          }
+          return body;
+        },
         home: home,
       ),
     );

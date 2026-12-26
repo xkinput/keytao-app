@@ -41,6 +41,11 @@ bool FlutterWindow::OnCreate() {
   window_channel_->SetMethodCallHandler(
       [window = GetHandle()](const flutter::MethodCall<>& call,
                              std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "closeWindow") {
+          result->Success();
+          PostMessage(window, WM_CLOSE, 0, 0);
+          return;
+        }
         const auto* title = std::get_if<std::string>(call.arguments());
         if (call.method_name() != "setTitle" || !title) {
           result->NotImplemented();
