@@ -533,15 +533,6 @@ pub fn android_ime_config_path(root: &Path) -> PathBuf {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn read_android_ime_config(path: &Path) -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
-}
-
 pub async fn addon_schema_install(
     core: &Core,
     id: String,

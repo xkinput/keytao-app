@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "android", target_os = "ios"))]
-use crate::addon::{android_ime_config_path, read_android_ime_config};
+use crate::addon::android_ime_config_path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::scheme_files::yaml_child_mapping;
 use crate::{
@@ -504,7 +504,7 @@ fn android_ime_haptics_settings_from_config(
     message: String,
 ) -> AndroidImeInputSettings {
     let path = android_ime_config_path(root);
-    let config = read_android_ime_config(&path);
+    let config = read_json_object(&path);
     let haptics = config.get("haptics").and_then(|value| value.as_object());
     let haptics_enabled = haptics
         .and_then(|value| value.get("enabled"))
@@ -791,7 +791,7 @@ pub async fn set_android_ime_input_settings(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
             }
-            let mut config = read_android_ime_config(&path);
+            let mut config = read_json_object(&path);
             let mut haptics = config
                 .get("haptics")
                 .and_then(|value| value.as_object())
