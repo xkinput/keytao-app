@@ -1172,27 +1172,8 @@ pub(crate) fn sync_package_directories(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppEnv, CoreEvent, EventSink, Platform};
-    use std::{collections::BTreeMap, io::Cursor, sync::Arc};
-
-    struct NullSink;
-    impl EventSink for NullSink {
-        fn emit(&self, _: CoreEvent) {}
-    }
-
-    fn core(path: &Path) -> Arc<Core> {
-        Core::new(
-            AppEnv {
-                data_dir: path.into(),
-                cache_dir: path.join("cache"),
-                resource_dir: path.join("resources"),
-                app_version: "test".into(),
-                platform: Platform::Android,
-            },
-            Arc::new(NullSink),
-        )
-        .unwrap()
-    }
+    use crate::tests::open_android_core as core;
+    use std::{collections::BTreeMap, io::Cursor};
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

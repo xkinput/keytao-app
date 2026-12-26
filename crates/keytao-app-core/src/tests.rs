@@ -1,8 +1,8 @@
 use super::*;
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 
-struct NullSink;
+pub(crate) struct NullSink;
 
 impl EventSink for NullSink {
     fn emit(&self, _event: CoreEvent) {}
@@ -19,6 +19,35 @@ pub(crate) fn open_core(data_dir: &Path) -> Result<Arc<Core>, CoreError> {
         },
         Arc::new(NullSink),
     )
+}
+
+pub(crate) fn open_android_core(data_dir: &Path) -> Arc<Core> {
+    Core::new(
+        AppEnv {
+            data_dir: data_dir.to_owned(),
+            cache_dir: data_dir.join("cache"),
+            resource_dir: data_dir.join("resources"),
+            app_version: "test".into(),
+            platform: Platform::Android,
+        },
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+pub(crate) fn archive_contents(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..archive.len())
+        .filter_map(|index| {
+            let mut file = archive.by_index(index).unwrap();
+            if file.is_dir() {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            Some((file.name().into(), bytes))
+        })
+        .collect()
 }
 
 #[test]
