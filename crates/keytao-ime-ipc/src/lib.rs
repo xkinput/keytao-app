@@ -28,7 +28,6 @@ pub enum Request {
     },
     /// Maps to `ImeEngineBackend::build`.
     CreateSession,
-    DropSession,
     /// One entry for `process_key`, or a press/release pair for Shift.
     /// The server processes entries in order and returns the last result.
     ProcessKeys {
