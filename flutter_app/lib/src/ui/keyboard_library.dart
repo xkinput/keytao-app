@@ -194,12 +194,6 @@ class _KeyboardLibrarySectionState extends State<KeyboardLibrarySection> {
         child: FButton.icon(
           variant: FButtonVariant.ghost,
           onPress: onPress,
-          style: const FButtonStyleDelta.delta(
-            contentStyle: FButtonContentStyleDelta.delta(
-              constraints: BoxConstraints.tightFor(width: 40, height: 40),
-              padding: EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
-            ),
-          ),
           child: Icon(icon, size: 16, semanticLabel: label),
         ),
       );

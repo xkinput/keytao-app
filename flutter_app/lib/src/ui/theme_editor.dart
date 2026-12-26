@@ -966,7 +966,6 @@ class _ThemeEditorSectionState extends State<ThemeEditorSection> {
     bool locked,
     VoidCallback? toggle,
   ) {
-    final size = context.platformVariant.touch ? 44.0 : 32.0;
     return FTooltip(
       tipBuilder: (_, _) => Text(locked ? '解除$label' : '开启$label'),
       child: Semantics(
@@ -975,12 +974,6 @@ class _ThemeEditorSectionState extends State<ThemeEditorSection> {
         child: FButton.icon(
           key: ValueKey('theme-padding-lock-$id'),
           variant: FButtonVariant.ghost,
-          style: FButtonStyleDelta.delta(
-            contentStyle: FButtonContentStyleDelta.delta(
-              constraints: BoxConstraints.tightFor(width: size, height: size),
-              padding: const EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
-            ),
-          ),
           onPress: toggle == null
               ? null
               : () => setState(() {

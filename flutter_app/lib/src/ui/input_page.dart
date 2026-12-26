@@ -1012,12 +1012,6 @@ class _CurrentSchemeHero extends StatelessWidget {
                               ),
                             ),
                           ),
-                          contentStyle: const FButtonContentStyleDelta.delta(
-                            constraints: BoxConstraints(
-                              minWidth: 44,
-                              minHeight: 44,
-                            ),
-                          ),
                         ),
                         child: Icon(
                           AppIcons.dots,
