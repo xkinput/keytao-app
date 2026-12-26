@@ -1,8 +1,8 @@
 use crate::key_policy::{self, XK_F4};
 use crate::{
     Candidate, DEFAULT_SELECT_KEYS, ImeState, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_SHIFT,
-    RIME_RELEASE_MASK, RuntimeDirs, SchemaInfo, SchemaShortcut, SchemaSwitchSetting,
-    package_build_ready, rime_modifier_mask, runtime_dirs::read_regular_file,
+    RuntimeDirs, SchemaInfo, SchemaShortcut, SchemaSwitchSetting,
+    package_build_ready, runtime_dirs::read_regular_file,
 };
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
@@ -892,7 +892,7 @@ fn configured_page_size(root: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use key_policy::{XK_ESCAPE, XK_PAGE_DOWN, XK_PAGE_UP, XK_RETURN};
+    use key_policy::{RIME_RELEASE_MASK, XK_ESCAPE, XK_PAGE_DOWN, XK_PAGE_UP, XK_RETURN};
 
     #[test]
     fn current_schema_and_folded_switches_precede_other_schemas() {
