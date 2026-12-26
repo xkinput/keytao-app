@@ -85,9 +85,11 @@ Future<bool> _confirmSubmissionSheet(
         mainAxisMaxRatio: 0.9,
         useSafeArea: true,
         builder: (sheetContext) => Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
-            vertical: 24,
+          padding: EdgeInsets.fromLTRB(
+            MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
+            24,
+            MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
+            24 + MediaQuery.paddingOf(sheetContext).bottom,
           ),
           child: SingleChildScrollView(
             child: Column(
@@ -294,7 +296,7 @@ Future<void> showQuickAddUserWordDialog(
       side: FLayout.btt,
       mainAxisMaxRatio: 1,
       useSafeArea: true,
-      resizeToAvoidBottomInset: false,
+      avoidBottomInset: false,
       builder: (_) => editor(),
     );
   }
@@ -745,7 +747,7 @@ class _UserWordsPageState extends State<UserWordsPage> {
         side: FLayout.btt,
         mainAxisMaxRatio: 1,
         useSafeArea: true,
-        resizeToAvoidBottomInset: false,
+        avoidBottomInset: false,
         builder: (_) => editor(),
       );
     }
@@ -900,9 +902,11 @@ class _UserWordsPageState extends State<UserWordsPage> {
         mainAxisMaxRatio: 0.9,
         useSafeArea: true,
         builder: (sheetContext) => Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
-            vertical: 24,
+          padding: EdgeInsets.fromLTRB(
+            MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
+            24,
+            MediaQuery.sizeOf(sheetContext).width >= 720 ? 32 : 16,
+            24 + MediaQuery.paddingOf(sheetContext).bottom,
           ),
           child: SingleChildScrollView(
             child: Column(
