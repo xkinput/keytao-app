@@ -38,7 +38,6 @@ import java.util.zip.ZipOutputStream
 
 class KeytaoAndroidChannel(
     private val activity: Activity,
-    private val channel: MethodChannel,
 ) : MethodChannel.MethodCallHandler {
     private val mainHandler = Handler(Looper.getMainLooper())
     // Both legacy permission flows share one dialog without losing pending replies.
@@ -46,7 +45,6 @@ class KeytaoAndroidChannel(
     private val pendingVoicePermissions = mutableListOf<Reply>()
     private var voicePermissionRationaleBeforeRequest: Boolean? = null
     private var pendingDirectoryPick: Reply? = null
-    private var pendingDirectoryImport = false
     private var pendingArchivePick: Reply? = null
     private var pendingSchemeExport: Pair<Reply, File>? = null
     private val documentPickerOpen: Boolean
@@ -80,7 +78,7 @@ class KeytaoAndroidChannel(
                     KeytaoKeyboardLayoutStateStore(activity).flushBottom = enabled
                     reply.success()
                 }
-                "importLocalSchemeDirectory" -> pickDirectory(reply, importLocalScheme = true)
+                "importLocalSchemeDirectory" -> pickDirectory(reply)
                 "importLocalSchemeArchive" -> pickArchive(reply)
                 "saveSchemeZip" -> saveSchemeZip(call, reply)
                 "smartExtractZipToPrivate" -> smartExtractZipToPrivate(call, reply)
@@ -677,7 +675,6 @@ class KeytaoAndroidChannel(
         activity.runOnUiThread {
             val result = mutableMapOf<String, Any?>().apply {
                 put("path", path)
-                put("uri", uri.toString())
             }
             try {
                 val intent = Intent(Intent.ACTION_SEND).apply {
@@ -807,17 +804,15 @@ class KeytaoAndroidChannel(
         }
     }
 
-    private fun pickDirectory(reply: Reply, importLocalScheme: Boolean = false) {
+    private fun pickDirectory(reply: Reply) {
         if (documentPickerOpen) {
             return reply.error("文件选择器已打开")
         }
         pendingDirectoryPick = reply
-        pendingDirectoryImport = importLocalScheme
         try {
             activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), directoryPickRequestCode)
         } catch (ex: Exception) {
             pendingDirectoryPick = null
-            pendingDirectoryImport = false
             throw ex
         }
     }
@@ -905,15 +900,9 @@ class KeytaoAndroidChannel(
         }
         if (requestCode != directoryPickRequestCode) return false
         val reply = pendingDirectoryPick ?: return false
-        val importLocalScheme = pendingDirectoryImport
         pendingDirectoryPick = null
-        pendingDirectoryImport = false
         try {
-            if (importLocalScheme) {
-                importLocalSchemeDirectory(reply, resultCode, data)
-            } else {
-                handleDirectoryPicked(reply, resultCode, data)
-            }
+            importLocalSchemeDirectory(reply, resultCode, data)
         } catch (ex: Exception) {
             reply.error(ex.message ?: "Failed to pick directory")
         }
@@ -1066,19 +1055,6 @@ class KeytaoAndroidChannel(
         }
     }
 
-    private fun handleDirectoryPicked(reply: Reply, resultCode: Int, data: Intent?) {
-        if (resultCode == Activity.RESULT_OK) {
-            val uri = data?.data ?: return reply.error("No URI returned")
-            activity.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-            reply.success(mapOf("uri" to uri.toString()))
-        } else {
-            reply.error("User cancelled")
-        }
-    }
-
     private fun smartExtractZipToPrivate(call: MethodCall, reply: Reply) {
         val zipPath = call.argument<String>("zipPath") ?: return reply.error("Missing zipPath")
         val root = KeytaoAndroidPaths.requireRoot(activity)
@@ -1167,7 +1143,6 @@ class KeytaoAndroidChannel(
         val installedInfo = imm?.inputMethodList?.firstOrNull(::isKeytaoInputMethod)
         val enabledInfo = imm?.enabledInputMethodList?.firstOrNull(::isKeytaoInputMethod)
         val info = installedInfo ?: enabledInfo
-        val serviceName = KeytaoInputMethodService::class.java.name
         val inputMethodId = info?.id
         val defaultInputMethod = Settings.Secure.getString(
             activity.contentResolver,
@@ -1183,10 +1158,6 @@ class KeytaoAndroidChannel(
         }
 
         return mutableMapOf<String, Any?>().apply {
-            put("packageName", activity.packageName)
-            put("serviceName", serviceName)
-            if (inputMethodId != null) put("inputMethodId", inputMethodId)
-            if (defaultInputMethod != null) put("defaultInputMethod", defaultInputMethod)
             put("enabled", enabled)
             put("selected", selected)
             put("canShowPicker", enabled)
@@ -1203,7 +1174,6 @@ class KeytaoAndroidChannel(
             put("path", "/sdcard/keytao")
             put("granted", granted)
             put("writable", writable)
-            put("requiresManageAllFiles", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
             put("canOpenSettings", true)
             put("message", when {
                 !granted -> "需要文件访问权限"

@@ -129,10 +129,6 @@ data class KeyboardLayoutState(
             KeyboardLayoutMode.FLOATING -> floatingScale
         }
 
-    fun floatingHeightScale(isLandscape: Boolean): Float {
-        return heightScaleForFloatingWidth(floatingScale, isLandscape)
-    }
-
     /**
      * Fallback host height calculation used only when measured with [android.view.View.MeasureSpec.UNSPECIFIED].
      * In the standard full-height IME window, [KeytaoKeyboardHost.onMeasure] fills the window height directly.

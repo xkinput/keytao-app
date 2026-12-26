@@ -2437,11 +2437,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun deleteSurroundingCodePoints(connection: android.view.inputmethod.InputConnection, count: Int): Boolean {
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-            connection.deleteSurroundingTextInCodePoints(count.coerceAtLeast(1), 0)
-        } else {
-            connection.deleteSurroundingText(count.coerceAtLeast(1), 0)
-        }
+        return connection.deleteSurroundingTextInCodePoints(count.coerceAtLeast(1), 0)
     }
 
     private fun discardRecentCommittedSuffix(deletedUnits: List<String>) {
@@ -4216,11 +4212,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return InlineCorrectionPlan(deleteUtf16, insertSuffix)
         }
         connection.finishComposingText()
-        val deleted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
-        } else {
-            connection.deleteSurroundingText(state.deleteBefore, 0)
-        }
+        val deleted = connection.deleteSurroundingTextInCodePoints(state.deleteBefore, 0)
         return if (deleted) InlineCorrectionPlan(state.deleteBefore, state.committed) else null
     }
 
