@@ -1299,9 +1299,6 @@ mod tests {
 
     #[test]
     fn cache_pruning_does_not_follow_symbolic_links() {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as symlink_dir;
-        #[cfg(target_os = "windows")]
         use std::os::windows::fs::symlink_dir;
 
         let root = tempfile::tempdir().unwrap();
