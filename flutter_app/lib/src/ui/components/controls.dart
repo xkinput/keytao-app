@@ -24,7 +24,7 @@ FFocusedOutlineStyle focusRing(
   double radius, {
   bool inside = false,
 }) => FFocusedOutlineStyle(
-  color: AppPalette.of(context).accentUi,
+  color: AppPalette.of(context).focus,
   borderRadius: BorderRadius.circular(inside ? radius : radius + 3),
   width: 2,
   // The stroke is centred on this distance.
@@ -787,7 +787,9 @@ class _SegmentState<T extends Object> extends State<_Segment<T>>
       builder: (context, state) {
         final ink = !widget.enabled
             ? palette.unselected
-            : widget.selected || state != PressState.idle
+            // Muted text is too weak on the brightest part of a hero card, and
+            // on glass above a white preview.
+            : widget.selected || state != PressState.idle || !palette.plain
             ? palette.ink
             : palette.muted;
         return ConstrainedBox(

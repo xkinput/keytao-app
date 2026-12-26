@@ -190,10 +190,17 @@ class AppTextField extends StatelessWidget {
           textInputAction: textInputAction,
           autofillHints: enabled ? autofillHints : null,
           inputFormatters: inputFormatters,
-          onSubmit: onSubmitted == null
+          // Not onSubmit: the field drops the composition before it.
+          onEditingComplete: onSubmitted == null
               ? null
-              : (value) {
-                  if (!controller.value.composing.isValid) onSubmitted!(value);
+              : () {
+                  if (controller.value.composing.isValid) return;
+                  if (textInputAction == TextInputAction.next) {
+                    FocusScope.of(context).nextFocus();
+                  } else {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                  }
+                  onSubmitted!(controller.text);
                 },
         ),
       ),

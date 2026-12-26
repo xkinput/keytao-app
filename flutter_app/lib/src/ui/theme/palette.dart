@@ -34,7 +34,7 @@ class AppPalette {
       muted = _on == _On.surface ? look.muted : look.glassMuted,
       mutedSecondary = look.mutedSecondary,
       unselected = look.disabled,
-      controlBorder = look.controlBorder,
+      controlBorder = _on == _On.tint ? look.glassMuted : look.controlBorder,
       accentUi = look.accentUi,
       accentText = look.accentText,
       accentSoft = _onCard(look, look.soft.$1),
@@ -55,7 +55,12 @@ class AppPalette {
       fieldFill = glass ? look.field : _onCard(look, look.field),
       stageFill = glass ? look.stage : _over(look.ground, look.stage),
       infoFill = glass ? look.info : _over(look.ground, look.info),
-      thumbFill = glass ? look.thumb : _onCard(look, look.thumb),
+      thumbFill = !glass
+          ? _onCard(look, look.thumb)
+          // The dark thumb is a light tint: weaker where the ground is bright.
+          : _on == _On.surface || look.thumb.a == 1
+          ? look.thumb
+          : look.thumb.withValues(alpha: .16),
       control = look.control,
       controlHover = look.controlHover,
       controlPress = look.controlPress,
@@ -125,8 +130,11 @@ class AppPalette {
     );
   }
 
-  /// Accent for icons, markers and focus rings, and for text.
+  /// Accent for icons and markers, and for text.
   final Color accentUi, accentText;
+
+  /// Focus ring: 3:1 on everything a control can stand on.
+  Color get focus => plain ? accentUi : accentText;
   final Color accentSoft, onAccentSoft;
 
   /// Status text, and the flat tint with its text. [warning] is for icons
@@ -169,6 +177,9 @@ class AppPalette {
   /// clear glass instead of grey.
   AppPalette get onTint => AppPalette._cached(brightness, glass, _On.tint);
   bool get tinted => _on == _On.tint;
+
+  /// Ground, cards and lists: nothing bright or moving below the text.
+  bool get plain => _on == _On.surface;
 
   /// The set without translucency, for glass that must not blur right now.
   AppPalette get opaque => AppPalette._cached(brightness, false, _on);

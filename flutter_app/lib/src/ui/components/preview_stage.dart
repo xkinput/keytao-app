@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show PointMode;
 
 import 'package:material_ui/material_ui.dart';
@@ -76,7 +77,10 @@ class PreviewStage extends StatelessWidget {
                   highlight: palette.highlight,
                   radius: AppRadius.lg,
                 ),
-                child: Builder(builder: _content),
+                child: PaletteScope(
+                  palette: palette.onGlass,
+                  child: Builder(builder: _content),
+                ),
               )
             : GlassSurface(
                 radius: AppRadius.lg,
@@ -148,9 +152,14 @@ class PreviewStage extends StatelessWidget {
       builder: (context, constraints) => FittedBox(
         fit: BoxFit.scaleDown,
         child: ConstrainedBox(
-          constraints: BoxConstraints(
-            minWidth: _keyboard ? constraints.maxWidth : 0,
-          ),
+          // A keyboard takes the width it gets, so the width must have an end.
+          // No phone is wider than 480.
+          constraints: _keyboard
+              ? BoxConstraints(
+                  minWidth: constraints.maxWidth,
+                  maxWidth: math.max(constraints.maxWidth, 480),
+                )
+              : const BoxConstraints(),
           child: child,
         ),
       ),

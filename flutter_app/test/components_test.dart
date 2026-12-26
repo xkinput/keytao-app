@@ -1,0 +1,795 @@
+import 'dart:ui' as ui;
+
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:forui/forui.dart';
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/components/status.dart' show Spinner;
+import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'component_gallery.dart';
+import 'view_fixture.dart';
+
+void main() {
+  void window(WidgetTester tester, Size size) {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = size;
+    addTearDown(tester.view.reset);
+  }
+
+  Future<void> show(
+    WidgetTester tester,
+    Widget child, {
+    BridgePlatform platform = BridgePlatform.macOs,
+    bool glass = true,
+  }) => tester.pumpWidget(
+    KeyTaoTheme(
+      platform: platform,
+      glass: glass,
+      home: AmbientGround(child: Center(child: child)),
+    ),
+  );
+
+  Future<void> tab(WidgetTester tester) async {
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+  }
+
+  /// The ring as it is painted around [of].
+  PaintPattern ring(WidgetTester tester, Finder of) {
+    final color = AppPalette.of(tester.element(of)).focus;
+    return paints..something((method, arguments) {
+      if (method != #drawPath) return false;
+      final paint = arguments[1] as Paint;
+      return paint.style == PaintingStyle.stroke &&
+          paint.strokeWidth == 2 &&
+          paint.color.toARGB32() == color.toARGB32();
+    });
+  }
+
+  Finder outline(Finder of) =>
+      find.descendant(of: of, matching: find.byType(FFocusedOutline)).first;
+
+  group('focus, keyboard and semantics', () {
+    testWidgets('button', (tester) async {
+      final handle = tester.ensureSemantics();
+      var presses = 0;
+      await show(tester, AppButton('部署', onPress: () => presses++));
+      final button = find.byType(AppButton);
+      expect(outline(button), isNot(ring(tester, find.text('部署'))));
+      await tab(tester);
+      expect(outline(button), ring(tester, find.text('部署')));
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('部署')),
+        isSemantics(
+          label: '部署',
+          isButton: true,
+          hasEnabledState: true,
+          isEnabled: true,
+          isFocusable: true,
+          isFocused: true,
+          hasTapAction: true,
+        ),
+      );
+      for (final key in [
+        LogicalKeyboardKey.enter,
+        LogicalKeyboardKey.space,
+        LogicalKeyboardKey.numpadEnter,
+      ]) {
+        await tester.sendKeyEvent(key);
+      }
+      expect(presses, 3);
+
+      // Disabled and busy buttons keep their name and take no press.
+      for (final button in [
+        const AppButton('部署', onPress: null),
+        AppButton('部署', busy: true, onPress: () => presses++),
+      ]) {
+        await show(tester, button);
+        await tester.tap(find.text('部署'));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          tester.getSemantics(find.bySemanticsLabel('部署')),
+          isSemantics(label: '部署', isButton: true, isEnabled: false),
+        );
+      }
+      expect(presses, 3);
+      handle.dispose();
+    });
+
+    testWidgets('icon button', (tester) async {
+      final handle = tester.ensureSemantics();
+      var on = false;
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, setState) => AppIconButton(
+            AppIcons.lock,
+            label: '固定',
+            toggled: on,
+            onPress: () => setState(() => on = !on),
+          ),
+        ),
+      );
+      final button = find.byType(AppIconButton);
+      final semantics = find.bySemanticsLabel('固定');
+      expect(
+        tester.getSemantics(semantics),
+        isSemantics(
+          label: '固定',
+          isButton: true,
+          hasToggledState: true,
+          isToggled: false,
+          hasTapAction: true,
+        ),
+      );
+      await tab(tester);
+      expect(outline(button), ring(tester, find.byIcon(AppIcons.lock)));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(tester.getSemantics(semantics), isSemantics(isToggled: true));
+
+      final mouse = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(tester.getCenter(button));
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('固定'), findsOneWidget, reason: 'tooltip');
+      await mouse.removePointer();
+      await tester.pumpAndSettle();
+      handle.dispose();
+    });
+
+    testWidgets('switch', (tester) async {
+      final handle = tester.ensureSemantics();
+      var value = false;
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, setState) => AppSwitch(
+            label: '自动上屏',
+            value: value,
+            onChanged: (next) => setState(() => value = next),
+          ),
+        ),
+      );
+      final node = find.bySemanticsLabel('自动上屏');
+      expect(
+        tester.getSemantics(node),
+        isSemantics(
+          label: '自动上屏',
+          isButton: false,
+          hasToggledState: true,
+          isToggled: false,
+          isEnabled: true,
+          isFocusable: true,
+          hasTapAction: true,
+        ),
+      );
+      await tab(tester);
+      expect(
+        outline(find.byType(AppSwitch)),
+        ring(tester, find.byType(AnimatedAlign)),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pumpAndSettle();
+      expect(value, isTrue);
+      expect(tester.getSemantics(node), isSemantics(isToggled: true));
+
+      await show(
+        tester,
+        const AppSwitch(label: '自动上屏', value: true, onChanged: null),
+      );
+      expect(
+        tester.getSemantics(node),
+        isSemantics(label: '自动上屏', isToggled: true, isEnabled: false),
+      );
+      handle.dispose();
+    });
+
+    testWidgets('segmented', (tester) async {
+      final handle = tester.ensureSemantics();
+      var value = '横排';
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, setState) => Segmented(
+            label: '候选排列',
+            options: const {'横排': '横排', '竖排': '竖排', '自动': '自动'},
+            value: value,
+            onChanged: (next) => setState(() => value = next),
+          ),
+        ),
+      );
+      expect(find.bySemanticsLabel('候选排列'), findsOneWidget);
+      SemanticsNode option(String name) =>
+          tester.getSemantics(find.bySemanticsLabel(name));
+      expect(
+        option('横排'),
+        isSemantics(
+          label: '横排',
+          hasCheckedState: true,
+          isChecked: true,
+          isInMutuallyExclusiveGroup: true,
+          isFocusable: true,
+          hasTapAction: true,
+        ),
+      );
+      expect(option('竖排'), isSemantics(isChecked: false));
+
+      // One stop for the whole group; arrows move the choice and wrap.
+      await tab(tester);
+      expect(
+        outline(find.byType(Pressable).first),
+        ring(tester, find.byType(Segmented<String>)),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(value, '竖排');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(value, '自动');
+      expect(option('自动'), isSemantics(isChecked: true));
+      handle.dispose();
+    });
+
+    testWidgets('select with a pointer', (tester) async {
+      final handle = tester.ensureSemantics();
+      var value = 6;
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, setState) => AppSelect(
+            label: '候选个数',
+            options: {for (var n = 3; n <= 9; n++) n: '$n 个'},
+            value: value,
+            onChanged: (next) => setState(() => value = next),
+          ),
+        ),
+      );
+      final trigger = find.bySemanticsLabel('候选个数：6 个');
+      expect(
+        tester.getSemantics(trigger),
+        isSemantics(
+          isButton: true,
+          hasExpandedState: true,
+          isExpanded: false,
+          hasTapAction: true,
+        ),
+      );
+      await tab(tester);
+      expect(
+        outline(find.byType(AppSelect<int>)),
+        ring(tester, find.text('6 个')),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(tester.getSemantics(trigger), isSemantics(isExpanded: true));
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('6 个')),
+        isSemantics(isChecked: true, isInMutuallyExclusiveGroup: true),
+      );
+      // Starts on the current choice.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(value, 7);
+      expect(find.text('9 个'), findsNothing);
+
+      // Back on the trigger: Esc closes without a choice.
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('9 个'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('9 个'), findsNothing);
+      expect(value, 7);
+      handle.dispose();
+    });
+
+    testWidgets('select on a phone opens a sheet', (tester) async {
+      window(tester, const Size(390, 844));
+      var value = 6;
+      await show(
+        tester,
+        platform: BridgePlatform.android,
+        StatefulBuilder(
+          builder: (context, setState) => AppSelect(
+            label: '候选个数',
+            options: {for (var n = 3; n <= 9; n++) n: '$n 个'},
+            value: value,
+            onChanged: (next) => setState(() => value = next),
+          ),
+        ),
+      );
+      expect(tester.getSize(find.byType(AppSelect<int>)).height, 48);
+      await tester.tap(find.text('6 个'));
+      await tester.pumpAndSettle();
+      expect(find.text('候选个数'), findsOneWidget);
+      expect(
+        tester.getBottomLeft(find.byType(DialogPane)).dy,
+        greaterThan(830),
+      );
+      await tester.tap(find.text('4 个'));
+      await tester.pumpAndSettle();
+      expect(value, 4);
+      expect(find.byType(DialogPane), findsNothing);
+    });
+
+    testWidgets('slider', (tester) async {
+      final handle = tester.ensureSemantics();
+      var value = 18.0;
+      final saved = <double>[];
+      await show(
+        tester,
+        platform: BridgePlatform.ios,
+        SizedBox(
+          width: 320,
+          child: StatefulBuilder(
+            builder: (context, setState) => AppSlider(
+              label: '候选字号',
+              value: value,
+              min: 12,
+              max: 32,
+              format: (value) => '${value.round()} 号',
+              onChanged: (next) => setState(() => value = next),
+              onChangeEnd: saved.add,
+            ),
+          ),
+        ),
+      );
+      expect(
+        tester.getSemantics(find.byType(Slider)),
+        isSemantics(label: '候选字号', value: '18 号', isSlider: true),
+      );
+      await tab(tester);
+      expect(find.byType(FFocusedOutline), ring(tester, find.byType(Slider)));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(value, 19);
+
+      // A finger hits the track 44 high, not only the thin line.
+      final track = tester.getRect(find.byType(Slider));
+      expect(track.height, 44);
+      await tester.tapAt(track.topRight + const Offset(-1, 2));
+      await tester.pump();
+      expect(value, 32);
+      expect(saved.last, 32);
+      handle.dispose();
+    });
+
+    testWidgets('text field', (tester) async {
+      final handle = tester.ensureSemantics();
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      final sent = <String>[];
+      Future<void> field({String? error}) => show(
+        tester,
+        SizedBox(
+          width: 320,
+          child: AppTextField(
+            label: '邮箱',
+            controller: controller,
+            error: error,
+            trailing: AppIconButton(AppIcons.x, label: '清除', onPress: () {}),
+            onSubmitted: sent.add,
+          ),
+        ),
+      );
+      await field();
+      expect(
+        tester.getSemantics(find.byType(EditableText)),
+        isSemantics(label: '邮箱', isTextField: true, isEnabled: true),
+      );
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('清除')),
+        isSemantics(label: '清除', isButton: true, isTextField: false),
+      );
+      await field(error: '格式不正确');
+      expect(find.text('格式不正确'), findsOneWidget);
+
+      // Enter while the input method still composes belongs to it.
+      await tester.showKeyboard(find.byType(EditableText));
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'jm',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        ),
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      expect(sent, isEmpty);
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '键',
+          selection: TextSelection.collapsed(offset: 1),
+        ),
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      expect(sent, ['键']);
+      handle.dispose();
+    });
+  });
+
+  group('preview stage', () {
+    Future<Size> size(WidgetTester tester, Widget stage) async {
+      await show(tester, SizedBox(width: 358, child: stage));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+      return tester.getSize(find.byType(PreviewStage));
+    }
+
+    testWidgets('keeps its size for any child and while loading', (
+      tester,
+    ) async {
+      final controls = [
+        AppIconButton(AppIcons.refresh, label: '刷新', onPress: () {}),
+      ];
+      for (final child in const [
+        SizedBox(width: 20, height: 20),
+        SizedBox(width: 390, height: 268),
+        SizedBox(width: 390, height: 900),
+        SizedBox(width: 2000, height: 40),
+        null,
+      ]) {
+        for (final loading in [child == null, true]) {
+          expect(
+            await size(
+              tester,
+              PreviewStage.keyboard(
+                controls: controls,
+                loading: loading,
+                child: child,
+              ),
+            ),
+            const Size(358, 304),
+            reason: 'keyboard $child $loading',
+          );
+          if (child != null && !loading) {
+            final stage = tester.getRect(find.byType(PreviewStage));
+            final shown = tester.getRect(find.byWidget(child));
+            expect(stage.expandToInclude(shown), stage, reason: '$child');
+            expect(shown.center.dx, closeTo(stage.center.dx, .01));
+          }
+          expect(
+            await size(
+              tester,
+              PreviewStage.candidate(loading: loading, child: child),
+            ),
+            const Size(358, 200),
+            reason: 'candidate $child $loading',
+          );
+        }
+      }
+    });
+
+    testWidgets('fits the real previews', (tester) async {
+      final controller = ViewController(BridgePlatform.macOs);
+      addTearDown(controller.dispose);
+      for (final fontSize in [14.0, 32.0]) {
+        final theme = controller.resolveCandidatePanelPreview(
+          colorScheme: UiColorSchemeDto.light,
+          accentColor: '#3B73D9',
+          fontSize: fontSize,
+          systemDark: false,
+        );
+        for (final orientation in PanelOrientationDto.values) {
+          for (final count in [3, 10]) {
+            final panel = CandidatePanelPreview(
+              theme: theme,
+              orientation: orientation,
+              candidateCount: count,
+              showPreedit: true,
+            );
+            expect(
+              await size(tester, PreviewStage.candidate(child: panel)),
+              const Size(358, 200),
+              reason: '$fontSize $orientation $count',
+            );
+            final stage = tester.getRect(find.byType(PreviewStage));
+            final shown = tester.getRect(find.byType(CandidatePanelPreview));
+            expect(stage.expandToInclude(shown), stage);
+          }
+        }
+        for (final candidates in [false, true]) {
+          final keyboard = CandidatePanelPreview(
+            theme: theme,
+            keyboard: true,
+            showKeyboardCandidates: candidates,
+            showPreedit: false,
+          );
+          expect(
+            await size(tester, PreviewStage.keyboard(child: keyboard)),
+            const Size(358, 304),
+          );
+          final stage = tester.getRect(find.byType(PreviewStage));
+          final shown = tester.getRect(find.byType(CandidatePanelPreview));
+          expect(stage.expandToInclude(shown), stage);
+        }
+      }
+    });
+  });
+
+  testWidgets('reduced motion: nothing moves and nothing repeats', (
+    tester,
+  ) async {
+    var value = false;
+    late StateSetter set;
+    Widget page() => StatefulBuilder(
+      builder: (context, setState) {
+        set = setState;
+        return SizedBox(
+          width: 400,
+          child: Column(
+            children: [
+              AppSwitch(label: '开关', value: value, onChanged: (_) {}),
+              Segmented(
+                label: '排列',
+                options: const {false: '横排', true: '竖排'},
+                value: value,
+                onChanged: (_) {},
+              ),
+              const AppProgress(label: '正在部署'),
+              const Skeleton(),
+              const Spinner(size: 16),
+              PreviewStage.candidate(loading: true, child: null),
+            ],
+          ),
+        );
+      },
+    );
+    await show(tester, page());
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.binding.hasScheduledFrame, isTrue);
+
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await tester.pumpWidget(const SizedBox());
+    await show(tester, page());
+    await tester.pumpAndSettle(const Duration(milliseconds: 16));
+
+    final thumb = find.descendant(
+      of: find.byType(AnimatedAlign),
+      matching: find.byType(AnimatedContainer),
+    );
+    final off = tester.getCenter(thumb);
+    set(() => value = true);
+    await tester.pump();
+    await tester.pump();
+    final on = tester.getCenter(thumb);
+    expect(on.dx, greaterThan(off.dx + 10));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.getCenter(thumb), on);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
+
+  group('page', () {
+    Iterable<BackdropFilter> blurs(WidgetTester tester) => tester
+        .widgetList<BackdropFilter>(find.byType(BackdropFilter))
+        .where((filter) => filter.enabled);
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+    }
+
+    testWidgets('never blurs more than three regions', (tester) async {
+      window(tester, const Size(390, 844));
+      await tester.pumpWidget(galleryApp(phone: true));
+      await settle(tester);
+      expect(blurs(tester), hasLength(1), reason: 'only the bar at rest');
+
+      final scroll = tester.state<ScrollableState>(
+        find.byType(Scrollable).first,
+      );
+      scroll.position.jumpTo(500);
+      await settle(tester);
+      expect(blurs(tester), hasLength(3), reason: 'header, stage, bar');
+
+      final gallery = tester.state<ComponentGalleryState>(
+        find.byType(ComponentGallery),
+      )..toast();
+      await settle(tester);
+      expect(blurs(tester), hasLength(3), reason: 'a toast is solid');
+
+      start(gallery.dialog());
+      await settle(tester);
+      expect(blurs(tester), hasLength(1), reason: 'the sheet alone');
+      Navigator.of(tester.element(find.byType(DialogPane))).pop();
+      await settle(tester);
+      expect(blurs(tester), hasLength(3));
+
+      final more = find.byIcon(AppIcons.dots).hitTestable().first;
+      await tester.tap(more);
+      await settle(tester);
+      expect(find.text('分享'), findsOneWidget);
+      expect(blurs(tester).length, lessThanOrEqualTo(1), reason: 'menu');
+
+      await tester.pumpWidget(galleryApp(phone: true, glass: false));
+      await settle(tester);
+      expect(blurs(tester), isEmpty, reason: 'the one switch');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('header scrolls away on a phone, the stage stays', (
+      tester,
+    ) async {
+      window(tester, const Size(390, 844));
+      await tester.pumpWidget(galleryApp(phone: true));
+      await settle(tester);
+      final stage = find.byType(PreviewStage);
+      final first = tester.getRect(stage);
+      expect(first.height, 304);
+
+      Future<void> drag(double by) async {
+        await tester.dragFrom(const Offset(195, 650), Offset(0, by));
+        await settle(tester);
+      }
+
+      await drag(-400);
+      expect(tester.getRect(stage).top, 8);
+      expect(tester.getRect(stage).size, first.size);
+      await drag(120);
+      expect(tester.getRect(stage).top, 56 + 8);
+      final title = find.text('组件演示');
+      expect(tester.getRect(title).center.dy, 28);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a low window does not pin the stage', (tester) async {
+      window(tester, const Size(844, 390));
+      await tester.pumpWidget(galleryApp(phone: true));
+      await settle(tester);
+      final top = tester.getRect(find.byType(PreviewStage)).top;
+      tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position
+          .jumpTo(200);
+      await settle(tester);
+      expect(tester.getRect(find.byType(PreviewStage)).top, top - 200);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('columns share the grid and can end on one line', (
+      tester,
+    ) async {
+      window(tester, const Size(1200, 900));
+      Widget cards({required bool equal}) => SizedBox(
+        width: 936,
+        child: PageColumns(
+          flex: const [7, 5],
+          equal: equal,
+          children: const [
+            AppCard(children: [SizedBox(height: 300)]),
+            AppCard(children: [NoticeBanner(title: '提示')]),
+          ],
+        ),
+      );
+      await show(tester, cards(equal: false));
+      final short = tester.getSize(find.byType(AppCard).last).height;
+      await show(tester, cards(equal: true));
+      final sizes = [
+        for (final card in find.byType(AppCard).evaluate()) card.size!,
+      ];
+      expect(sizes.first.width, closeTo(536, .1));
+      expect(sizes.last.width, closeTo(376, .1));
+      expect(sizes.last.height, sizes.first.height);
+      expect(short, lessThan(sizes.last.height));
+    });
+
+    testWidgets('masonry keeps its gaps and fills the shortest column', (
+      tester,
+    ) async {
+      window(tester, const Size(1200, 900));
+      await show(
+        tester,
+        SizedBox(
+          width: 552,
+          child: Masonry(
+            children: [
+              for (final height in [100.0, 60.0, 40.0, 30.0])
+                SizedBox(key: ValueKey(height), height: height),
+            ],
+          ),
+        ),
+      );
+      final origin = tester.getTopLeft(find.byType(Masonry));
+      Rect cell(double height) =>
+          tester.getRect(find.byKey(ValueKey(height))).shift(-origin);
+      expect(cell(100), const Rect.fromLTWH(0, 0, 264, 100));
+      expect(cell(60), const Rect.fromLTWH(288, 0, 264, 60));
+      expect(cell(40), const Rect.fromLTWH(288, 84, 264, 40));
+      // Both columns end within 16 of each other: the left one is next.
+      expect(cell(30), const Rect.fromLTWH(0, 124, 264, 30));
+      expect(tester.getSize(find.byType(Masonry)).height, 154);
+    });
+  });
+
+  testWidgets('toasts: once, above the bar, and taps pass', (tester) async {
+    window(tester, const Size(390, 844));
+    var taps = 0;
+    late BuildContext context;
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.ios,
+        home: Column(
+          children: [
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => taps++,
+                child: Builder(
+                  builder: (inner) {
+                    context = inner;
+                    return const SizedBox.expand();
+                  },
+                ),
+              ),
+            ),
+            const ToastDock(child: SizedBox(height: 100)),
+          ],
+        ),
+      ),
+    );
+    showToast(context, '已保存');
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+    showToast(context, '已保存');
+    showToast(context, '已复制');
+    await tester.pumpAndSettle();
+    expect(find.text('已保存'), findsOneWidget);
+    expect(tester.getBottomLeft(find.text('已复制')).dy, lessThan(844 - 100 - 12));
+    await tester.tapAt(tester.getCenter(find.text('已保存')));
+    expect(taps, 1);
+    // The second call started the four seconds again.
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('已保存'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('已保存'), findsNothing);
+  });
+
+  testWidgets('confirm: only the ok button says yes', (tester) async {
+    late BuildContext context;
+    await show(
+      tester,
+      Builder(
+        builder: (inner) {
+          context = inner;
+          return const SizedBox();
+        },
+      ),
+    );
+    Future<bool> ask() =>
+        confirm(context, title: '卸载？', text: '文件会被删除。', ok: '卸载', danger: true);
+
+    var answer = ask();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('卸载'));
+    await tester.pumpAndSettle();
+    expect(await answer, isTrue);
+
+    // A dangerous question starts on 取消.
+    answer = ask();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(await answer, isFalse);
+
+    answer = ask();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(await answer, isFalse);
+  });
+}
