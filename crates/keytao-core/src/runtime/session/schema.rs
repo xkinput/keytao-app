@@ -119,7 +119,8 @@ impl ImeRuntimeSession {
     }
 
     pub fn is_ascii_mode(&self) -> bool {
-        self.with_engine(|engine| engine.is_ascii_mode()).unwrap_or(false)
+        self.with_engine(|engine| engine.is_ascii_mode())
+            .unwrap_or(false)
     }
 
     pub fn set_ascii_mode(&self, enabled: bool) -> Option<ImeState> {

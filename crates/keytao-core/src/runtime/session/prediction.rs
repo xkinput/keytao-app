@@ -1,5 +1,5 @@
-use crate::prediction;
 use super::*;
+use crate::prediction;
 use std::time::Instant;
 
 impl ImeRuntimeSession {
@@ -100,8 +100,7 @@ impl ImeRuntimeSession {
             .committed
             .as_deref()
             .is_some_and(|text| !text.trim().is_empty());
-        if policy.allows_ai_prediction() && committed_non_empty && !commits.ai_commit_recorded
-        {
+        if policy.allows_ai_prediction() && committed_non_empty && !commits.ai_commit_recorded {
             metrics.word_commits = metrics.word_commits.saturating_add(1);
             if commits.had_space_press {
                 metrics.space_word_commits = metrics.space_word_commits.saturating_add(1);

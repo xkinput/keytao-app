@@ -168,7 +168,8 @@ impl ImeRuntimeSession {
 
     /// The package backing the live candidates can differ from the next package on disk.
     pub fn loaded_package_key(&self) -> Option<String> {
-        self.with_engine(|_| Self::current_engine_package()).flatten()
+        self.with_engine(|_| Self::current_engine_package())
+            .flatten()
     }
 
     fn current_engine_package() -> Option<String> {
@@ -185,11 +186,18 @@ impl ImeRuntimeSession {
     }
 
     /// Capture a row from an expanded candidate list, whose indices start on page zero.
-    pub fn candidate_word_action_global(&self, index: usize) -> Option<lua_action::LuaActionRequest> {
+    pub fn candidate_word_action_global(
+        &self,
+        index: usize,
+    ) -> Option<lua_action::LuaActionRequest> {
         self.capture_candidate_word_action(index, true)
     }
 
-    fn capture_candidate_word_action(&self, index: usize, global: bool) -> Option<lua_action::LuaActionRequest> {
+    fn capture_candidate_word_action(
+        &self,
+        index: usize,
+        global: bool,
+    ) -> Option<lua_action::LuaActionRequest> {
         if self.with_package_menu(|_| ()).is_some() || self.prediction_state().is_some() {
             return None;
         }
@@ -209,7 +217,13 @@ impl ImeRuntimeSession {
             let word = match page_index.and_then(|i| state.candidates.get(i)) {
                 Some(candidate) => candidate.text.clone(),
                 // The mobile expanded list requests the first 96 candidates.
-                None if global && index < 96 => engine.all_candidates_limited(index + 1).into_iter().nth(index)?.text,
+                None if global && index < 96 => {
+                    engine
+                        .all_candidates_limited(index + 1)
+                        .into_iter()
+                        .nth(index)?
+                        .text
+                }
                 None => return None,
             };
             let code = engine.raw_input()?;
@@ -223,7 +237,8 @@ impl ImeRuntimeSession {
                 word: Some(word),
                 code: Some(code),
             })
-        }).flatten()
+        })
+        .flatten()
     }
 
     pub fn all_candidates_limited(&self, max_count: usize) -> Option<Vec<Candidate>> {

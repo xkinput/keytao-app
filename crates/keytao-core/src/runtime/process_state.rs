@@ -1,7 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// State of the single librime instance the process has.
@@ -245,8 +245,14 @@ impl ProcessRimeState {
         self.apply_switch_request(root, None, request.as_ref())
     }
 
-    pub(super) fn publish_live_switches(&self, root: &Path, schema_root: &Path, state: &global_input::InputState) {
-        if let Some(dirs) = rime::loaded_runtime().filter(|dirs| dirs.user_data_dir == schema_root) {
+    pub(super) fn publish_live_switches(
+        &self,
+        root: &Path,
+        schema_root: &Path,
+        state: &global_input::InputState,
+    ) {
+        if let Some(dirs) = rime::loaded_runtime().filter(|dirs| dirs.user_data_dir == schema_root)
+        {
             schema_switch_request::publish_live_state(root, &dirs, state);
         }
     }

@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime_log::Level;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::Instant;
 
 impl ImeRuntimeSession {
@@ -13,7 +13,10 @@ impl ImeRuntimeSession {
         self.with_engine_and_policy(|engine, _| action(engine))
     }
 
-    pub(super) fn with_input_change(&self, action: impl FnOnce(&dyn ImeBackend) -> ImeState) -> Option<ImeState> {
+    pub(super) fn with_input_change(
+        &self,
+        action: impl FnOnce(&dyn ImeBackend) -> ImeState,
+    ) -> Option<ImeState> {
         self.close_package_menu();
         self.with_engine_and_mode(|engine, _, mode, _, _| {
             let mut state = action(engine);
@@ -281,7 +284,8 @@ impl ImeRuntimeSession {
         }
         let libjd = PROCESS_RIME.using_libjd();
         let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
-        if !libjd && lua_ready
+        if !libjd
+            && lua_ready
             && self
                 .inner
                 .try_lock()
@@ -320,7 +324,11 @@ impl ImeRuntimeSession {
         let _barrier = try_read_ignore_poison(&PROCESS_RIME.reload_barrier)?;
         drop(initialized);
         let mut inner = try_lock_ignore_poison(&self.inner)?;
-        let _rime = if libjd { None } else { Some(rime::try_rime_api_lock()?) };
+        let _rime = if libjd {
+            None
+        } else {
+            Some(rime::try_rime_api_lock()?)
+        };
         if !rebuild
             && (inner.engine.is_none()
                 || inner.generation != PROCESS_RIME.generation.load(Ordering::SeqCst))
@@ -391,7 +399,11 @@ impl ImeRuntimeSession {
                     let after = global_input::InputState::read(engine);
                     let changed = global.publish(&before, &after);
                     if (changed || first_input) && policy.learning && !libjd {
-                        PROCESS_RIME.publish_live_switches(&self.dirs.user, &schema_root, global.state());
+                        PROCESS_RIME.publish_live_switches(
+                            &self.dirs.user,
+                            &schema_root,
+                            global.state(),
+                        );
                     }
                     if !after.is_switcher() {
                         *last_input_state = Some(after.clone());
@@ -491,14 +503,15 @@ impl ImeRuntimeSession {
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             if inner.ime_host {
                 let mut global = lock_ignore_poison(&PROCESS_RIME.global_input);
-                let global =
-                    global_input::GlobalInput::get(&mut global, engine.as_ref(), root, &schema_root);
-                global.english_mode.configure_with_keys(
-                    mode,
-                    switch_key,
-                    switcher_hotkey,
-                    schemas,
+                let global = global_input::GlobalInput::get(
+                    &mut global,
+                    engine.as_ref(),
+                    root,
+                    &schema_root,
                 );
+                global
+                    .english_mode
+                    .configure_with_keys(mode, switch_key, switcher_hotkey, schemas);
                 global.apply(engine.as_ref(), &schema_root)?;
                 inner.carried_ascii_mode = None;
                 inner.carried_english_mode = None;

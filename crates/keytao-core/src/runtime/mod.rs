@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime_log::Level;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 mod process_state;
@@ -470,7 +470,11 @@ impl ImeRuntime {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    fn apply_pending_user_data_sync(&self, root: &Path, runtime_root: &Path) -> Result<bool, String> {
+    fn apply_pending_user_data_sync(
+        &self,
+        root: &Path,
+        runtime_root: &Path,
+    ) -> Result<bool, String> {
         if !self.0.ime_host {
             return Ok(false);
         }
@@ -666,12 +670,14 @@ impl ImeRuntime {
                 true
             } else {
                 let applied = lock_ignore_poison(&PROCESS_RIME.package_reload);
-                applied.as_ref().is_none_or(|(root, signature, generation)| {
-                    *generation != self.generation()
-                        || *root != dirs.user
-                        || ReloadStamp::current_signature(&dirs.user).as_deref()
-                            != Some(signature.as_str())
-                })
+                applied
+                    .as_ref()
+                    .is_none_or(|(root, signature, generation)| {
+                        *generation != self.generation()
+                            || *root != dirs.user
+                            || ReloadStamp::current_signature(&dirs.user).as_deref()
+                                != Some(signature.as_str())
+                    })
             }
         };
         if needs_reload {
@@ -703,11 +709,14 @@ impl ImeRuntime {
 
     pub fn reload_without_deploy_changed(&self) -> Result<bool, String> {
         let applied = lock_ignore_poison(&PROCESS_RIME.package_reload);
-        if applied.as_ref().is_some_and(|(root, signature, generation)| {
-            *generation == self.generation()
-                && self.data_dirs().is_ok_and(|dirs| dirs.user == *root)
-                && ReloadStamp::current_signature(root).as_deref() == Some(signature.as_str())
-        }) {
+        if applied
+            .as_ref()
+            .is_some_and(|(root, signature, generation)| {
+                *generation == self.generation()
+                    && self.data_dirs().is_ok_and(|dirs| dirs.user == *root)
+                    && ReloadStamp::current_signature(root).as_deref() == Some(signature.as_str())
+            })
+        {
             return Ok(false);
         }
         self.reload_without_deploy_inner()
@@ -737,7 +746,8 @@ impl ImeRuntime {
                 return Err("Rime deployment is busy".into());
             }
             let runtime = RuntimeDirs::resolve(&dirs.user, Path::new(&dirs.shared))?;
-            let package_changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
+            let package_changed =
+                PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
             if self.0.ime_host
                 && runtime.active_package_key.is_some()
                 && ReloadStamp::package_key(&ReloadStamp::path(&dirs.user))
@@ -804,8 +814,10 @@ impl ImeRuntime {
                     .is_some_and(|stamp| {
                         stamp.starts_with(&format!("schema:{}:", request.generation))
                     });
-                if schema_stamp || (request.schema_id.is_some()
-                    && schema_switch_request::pending_for_process(&schema_root)?.is_some()) {
+                if schema_stamp
+                    || (request.schema_id.is_some()
+                        && schema_switch_request::pending_for_process(&schema_root)?.is_some())
+                {
                     self.apply_pending_switch_request(&dirs.user)?;
                     return Ok(request.schema_id.is_some());
                 }

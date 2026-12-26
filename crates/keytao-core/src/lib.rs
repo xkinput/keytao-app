@@ -6,9 +6,9 @@ mod build_prune;
 pub use build_prune::{is_rime_compiled_output, prune_rime_build_artifacts};
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod deploy_child;
-pub mod lua_action;
 mod deployment_log;
 mod deployment_state;
+pub mod lua_action;
 pub use deployment_state::{
     current_deploy_progress, deployment_in_progress, deployment_progress_message,
     mark_deployment_failed, scheme_operation_progress_message, track_usable_input_session,
@@ -66,6 +66,7 @@ mod grammar_tests;
 mod reload_stamp_cache;
 mod runtime_dirs;
 pub use runtime_dirs::RuntimeDirs;
+mod schema_inputs;
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -74,7 +75,6 @@ pub use runtime_dirs::RuntimeDirs;
     target_os = "ios"
 ))]
 pub mod switcher_model;
-mod schema_inputs;
 #[cfg(test)]
 pub(crate) use schema_inputs::record_schema_input_fingerprints;
 pub use schema_inputs::schema_input_fingerprints;
@@ -129,20 +129,38 @@ use runtime_log::Level;
 pub mod engine_choice;
 pub mod libjd;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
 mod inline_ascii;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
 pub mod jd_backend;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
 mod runtime_libjd;
-#[cfg(target_os = "android")]
-pub use runtime_libjd::{android_libjd_enabled, android_libjd_ready, set_android_libjd_data_root};
 #[cfg(target_os = "ios")]
 pub use runtime_libjd::active_libjd_schema;
 #[cfg(target_os = "linux")]
 pub use runtime_libjd::LIBJD_DICTIONARY_MISSING;
+#[cfg(target_os = "android")]
+pub use runtime_libjd::{android_libjd_enabled, android_libjd_ready, set_android_libjd_data_root};
 
 #[cfg(any(
     target_os = "linux",

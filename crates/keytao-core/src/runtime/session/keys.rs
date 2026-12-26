@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime_log::Level;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl ImeRuntimeSession {
@@ -45,7 +45,10 @@ impl ImeRuntimeSession {
         true
     }
 
-    pub(super) fn with_package_menu<T>(&self, action: impl FnOnce(&mut switcher_model::Menu) -> T) -> Option<T> {
+    pub(super) fn with_package_menu<T>(
+        &self,
+        action: impl FnOnce(&mut switcher_model::Menu) -> T,
+    ) -> Option<T> {
         let mut pending = lock_ignore_poison(&self.pending);
         if pending.package_menu.is_some()
             && self.input_policy().composing
@@ -222,7 +225,10 @@ impl ImeRuntimeSession {
         }
         if RuntimeDirs::needs_migration(&self.dirs.user) {
             self.close_package_menu();
-            if keys.iter().all(|&(key, _)| key != switcher_model::OPEN_PACKAGE_MENU) {
+            if keys
+                .iter()
+                .all(|&(key, _)| key != switcher_model::OPEN_PACKAGE_MENU)
+            {
                 return self.process_native_keys(keys, commits);
             }
         }
@@ -233,7 +239,10 @@ impl ImeRuntimeSession {
                 return result;
             }
             self.process_native_keys(&[(key, mask)], commits)
-                .unwrap_or_else(|| KeyProcessResult { state: self.peek_state(), accepted: false })
+                .unwrap_or_else(|| KeyProcessResult {
+                    state: self.peek_state(),
+                    accepted: false,
+                })
         })
     }
 
@@ -275,8 +284,10 @@ impl ImeRuntimeSession {
                 return Some(result);
             }
         }
-        (key == switcher_model::OPEN_PACKAGE_MENU)
-            .then(|| KeyProcessResult { state: self.peek_state(), accepted: false })
+        (key == switcher_model::OPEN_PACKAGE_MENU).then(|| KeyProcessResult {
+            state: self.peek_state(),
+            accepted: false,
+        })
     }
 
     fn apply_package_decision(
@@ -367,7 +378,10 @@ impl ImeRuntimeSession {
             }
             Decision::Close | Decision::Stay => {}
         }
-        Some(KeyProcessResult { state: self.state(), accepted: true })
+        Some(KeyProcessResult {
+            state: self.state(),
+            accepted: true,
+        })
     }
 
     pub(super) fn switch_package_selection(
