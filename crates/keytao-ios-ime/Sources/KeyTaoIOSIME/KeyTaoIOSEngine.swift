@@ -103,13 +103,8 @@ enum KeyTaoLog {
         event("memory", "footprint") {
             guard let footprint = memoryFootprint() else { return ["moment": moment, "available": false] }
             let megabytes = Double(footprint) / (1024 * 1024)
-            let available: UInt64?
-            if #available(iOS 13.0, *) {
-                let bytes = UInt64(os_proc_available_memory())
-                available = bytes > 0 ? bytes : nil
-            } else {
-                available = nil
-            }
+            let bytes = UInt64(os_proc_available_memory())
+            let available = bytes > 0 ? bytes : nil
             let limit = available.map { megabytes + Double($0) / (1024 * 1024) } ?? 60
             return [
                 "moment": moment, "available": true, "mem_mb": megabytes,

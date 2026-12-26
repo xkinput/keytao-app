@@ -41,7 +41,6 @@ final class KeyTaoIOSKeySoundPlayer {
     private var nextVoiceIndex: Int = 0
     private var buffers: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
     private var loadedSignature: String?
-    private var outputFormat: AVAudioFormat?
     private var keyboardVisible: Bool = false
     private var needsEngineRestart: Bool = false
     private var configChangeObserver: NSObjectProtocol?
@@ -222,7 +221,6 @@ final class KeyTaoIOSKeySoundPlayer {
         self.players = newPlayers
         self.buffers = decoded
         self.systemSlots = nextSystemSlots
-        self.outputFormat = format
         self.loadedSignature = signature
         self.nextVoiceIndex = 0
         self.needsEngineRestart = false
@@ -431,7 +429,6 @@ final class KeyTaoIOSKeySoundPlayer {
         players.removeAll()
         buffers.removeAll()
         systemSlots.removeAll()
-        outputFormat = nil
         loadedSignature = nil
         nextVoiceIndex = 0
         needsEngineRestart = false

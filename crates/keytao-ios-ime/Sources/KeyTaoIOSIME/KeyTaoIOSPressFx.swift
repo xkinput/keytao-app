@@ -224,12 +224,6 @@ struct KeyTaoIOSNeighborTimelines {
     private(set) var shake: Pulse?
     private var nextID = 0
 
-    var snapshotExpiry: TimeInterval? {
-        let nearExpiry = near.reduce(0) { max($0, $1.expiry) }
-        let expiry = max(nearExpiry, wave?.expiry ?? 0, domino?.expiry ?? 0)
-        return expiry > 0 ? expiry : nil
-    }
-
     mutating func start(
         _ fx: KeyTaoIOSPressFx, keyIndex: Int, origin: CGPoint, keyRect: CGRect, keyboardRect: CGRect,
         now: TimeInterval, allowsSnapshots: Bool = true, allowsShake: Bool = true
