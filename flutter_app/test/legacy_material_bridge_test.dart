@@ -87,6 +87,9 @@ void main() {
         ),
       ),
     );
-    expect(IconTheme.of(page), const IconThemeData.fallback().merge(Theme.of(page).iconTheme));
+    expect(
+      IconTheme.of(page),
+      const IconThemeData.fallback().merge(Theme.of(page).iconTheme),
+    );
   });
 }
