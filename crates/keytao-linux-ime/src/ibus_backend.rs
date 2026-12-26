@@ -532,9 +532,6 @@ impl InputContext {
     async fn hide_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    async fn show_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
     async fn update_lookup_table(
         ctxt: &SignalContext<'_>,
         table: zvariant::Value<'_>,

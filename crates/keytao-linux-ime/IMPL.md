@@ -396,7 +396,7 @@ gdbus introspect --session --dest org.freedesktop.IBus.KeyTao \
 | 主题能力 | 自绘通道可完整主题化，系统候选服务受桌面环境限制 | 候选窗/模式提示都可由 AppKit renderer 完整映射主题 |
 | 文本提交 | 每个后端使用自己的协议提交/预编辑接口 | `IMKTextInput.insertText` 和 `setMarkedText` |
 | 重载 | watcher 用 `ReloadStampGate` peek/commit 比较签名（失败可重试），session generation 懒刷新，再经 `reload_bus` 广播清 UI | 激活或定时器比较 reload stamp |
-| 日志 | `~/.local/state/keytao/log/keytao-ime.log` 滚动日志（0700），App 可读取 | 主要 `NSLog`，尚未纳入 App 日志采集 |
+| 日志 | `~/.local/state/keytao/log/keytao-ime.log` 滚动日志（0700），App 可读取 | `~/Library/keytao/log`（经 `keytao_log_*` 写入），App 可读取 |
 | 模式提示 | input-method-v2、KDE overlay、IBus X11 fallback 自绘；GNOME/系统候选服务受桌面环境限制 | AppKit HUD |
 
 Linux 的复杂度主要来自桌面协议分裂，不应该让这些差异泄漏到 core 或主题配置。统一规范应把“后端能力”作为 adapter 层能力声明，而不是把 GNOME/KDE/X11 的细节写进 `theme.yaml`。
@@ -406,9 +406,8 @@ Linux 的复杂度主要来自桌面协议分裂，不应该让这些差异泄�
 建议按风险从低到高推进：
 
 1. 把 IBus/Kimpanel 结构通道也显式标注 `UiCapabilities::system_lookup_table()`，避免误认为视觉会完全生效。
-2. IBus shim 与 GNOME engine 接入 `reload_bus`（两者是 tokio 异步循环，需要用 `tokio::io::unix::AsyncFd` 或换成 `tokio::sync::watch`）。
-3. KDE 路径若接入能提供光标矩形的通道，补 kimpanel `UpdateSpotLocation` + impanel2 `SetSpotRect`。
-4. 继续补真实 Linux 桌面 golden 回归：KDE 已有隔离 Unix socket 上的真实 dispatch 回归，覆盖停用清理、对象替换、旧键盘事件、100 次焦点切换及断线，并以子进程验证 KWin 恢复所需的退出信号；真实桌面窗口焦点、候选窗和 KWin 实际重启仍需桌面环境验证。
+2. KDE 路径若接入能提供光标矩形的通道，补 kimpanel `UpdateSpotLocation` + impanel2 `SetSpotRect`。
+3. 继续补真实 Linux 桌面 golden 回归：KDE 已有隔离 Unix socket 上的真实 dispatch 回归，覆盖停用清理、对象替换、旧键盘事件、100 次焦点切换及断线，并以子进程验证 KWin 恢复所需的退出信号；真实桌面窗口焦点、候选窗和 KWin 实际重启仍需桌面环境验证。
 
 ## App 对接点
 
@@ -459,7 +458,7 @@ CI 也应该有一条 Linux target 的 `cargo test -p keytao-linux-ime`，否则
 
 - 日志：`$XDG_STATE_HOME/keytao/log/keytao-ime.log`（默认 `~/.local/state/keytao/log/keytao-ime.log`）。提交文本、preedit 和 keysym 只在 `debug`/`trace` 级输出，默认 filter 是 `info`，需要时用 `RUST_LOG=keytao_ime=trace` 打开。
 - App 调试日志聚合：`read_debug_logs`（先读上面的状态目录，再兼容旧的 `/tmp`）
-- App 状态诊断：`linux_ime_status` 返回 `daemon_owner_pid`、`user_data_dir`、`shared_data_dir`、`shared_data_source`、`reload_stamp_path`、`reload_stamp_signature`
+- App 状态诊断：`linux_ime_status` 返回 `kde_session`、`kde_configured`、`running`、`managed_pid`、`command`、`kde_native_processes`、`fallback_processes`、`message`
 - 进程：`pgrep -af keytao-ime`
 - KDE：`kwriteconfig6 --file kwinrc --group Wayland --key InputMethod ...`
 - Wayland：`WAYLAND_DISPLAY`、`WAYLAND_SOCKET`

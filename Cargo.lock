@@ -4629,7 +4629,6 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13867d259930edc7091a6c41b4ce6eee464328c6ff9659b7e4c668ca20d4c91e"
 dependencies = [
- "as-raw-xcb-connection",
  "libc",
  "memmap2 0.8.0",
  "xkeysym",

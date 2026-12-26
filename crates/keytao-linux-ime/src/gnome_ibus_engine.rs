@@ -518,9 +518,6 @@ impl IBusEngine {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    async fn show_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
     async fn hide_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -535,14 +532,6 @@ impl IBusEngine {
 
     #[zbus(signal)]
     async fn hide_lookup_table(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn forward_key_event(
-        ctxt: &SignalContext<'_>,
-        keyval: u32,
-        keycode: u32,
-        state: u32,
-    ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn register_properties(
