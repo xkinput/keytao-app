@@ -641,11 +641,17 @@ class KeyTaoTheme extends StatelessWidget {
                 _ => FPlatformVariant.linux,
               },
               child: FTooltipGroup(
-                child: FToaster(
-                  // ai_page.dart and ai_subscription_dialog.dart still import
-                  // package:flutter/material.dart. Drop the bridge with them.
-                  // ignore: deprecated_member_use
-                  child: MaterialUiCompatibilityBridge(child: child!),
+                // ai_page.dart and ai_subscription_dialog.dart still import
+                // package:flutter/material.dart. Drop the bridge with them.
+                // It must stay above FToaster: that holds the root overlay,
+                // where the text menus of those fields are built.
+                // ignore: deprecated_member_use
+                child: MaterialUiCompatibilityBridge(
+                  // The bridge resets the icon theme to the Material default.
+                  child: IconTheme(
+                    data: Theme.of(context).iconTheme,
+                    child: FToaster(child: child!),
+                  ),
                 ),
               ),
             ),
