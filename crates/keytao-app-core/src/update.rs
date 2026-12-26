@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod package;
 #[cfg(windows)]
 mod windows;

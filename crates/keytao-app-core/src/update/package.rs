@@ -56,6 +56,8 @@ pub(super) fn install_mode(info: &AppUpdateInfo) -> &'static str {
         {
             "restart"
         }
+        #[cfg(target_os = "macos")]
+        Some(_) if super::macos::can_install() => "restart",
         Some(_) => "package",
     }
 }
@@ -584,7 +586,7 @@ pub async fn open_app_update_package(
     restart: bool,
 ) -> Result<String, String> {
     let _operation = AppOperation::start("open_app_update_package");
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut package = core.app_update_package.lock().await;
     let target_runtime = update_runtime(core);
     let version = validate_version_for_runtime(
@@ -629,7 +631,13 @@ pub async fn open_app_update_package(
             super::linux::install_update(&path, suffix, digest, file)?;
             remove_cached_file(&path);
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        if restart {
+            let _ = current_runtime;
+            super::macos::install_update(&path, digest, file)?;
+            remove_cached_file(&path);
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _keep_verified = file;
             let _ = current_runtime;
@@ -641,7 +649,7 @@ pub async fn open_app_update_package(
     })
     .await
     .map_err(|error| error.to_string())??;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if restart {
         *package = None;
     }

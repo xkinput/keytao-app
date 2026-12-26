@@ -391,6 +391,7 @@ class AppController extends ChangeNotifier {
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
     this.runDesktopOpen = Process.run,
+    this.relaunchMacOsApp,
   });
   BridgeInfo _info;
   BridgeInfo get info => _info;
@@ -433,6 +434,7 @@ class AppController extends ChangeNotifier {
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
   final Future<ProcessResult> Function(String, List<String>) runDesktopOpen;
+  final Future<void> Function()? relaunchMacOsApp;
 
   bool get supportsUnifiedLocalSchemePicker =>
       info.platform == BridgePlatform.macOs || isIos;
@@ -7759,6 +7761,9 @@ class AppController extends ChangeNotifier {
         case AppUpdateAction.openPackage:
         case AppUpdateAction.restart:
           final restartLinux = isLinux && action == AppUpdateAction.restart;
+          final restartMacOs =
+              info.platform == BridgePlatform.macOs &&
+              action == AppUpdateAction.restart;
           final executable = restartLinux ? Platform.resolvedExecutable : null;
           final path = await core.openAppUpdatePackage(
             version: version,
@@ -7775,6 +7780,10 @@ class AppController extends ChangeNotifier {
               throw StateError(AppStrings.appUpdateReopenManually);
             }
             exit(0);
+          }
+          if (restartMacOs) {
+            await _relaunchMacOsApp();
+            return true;
           }
           if (isAndroid) {
             if (await android.openAppUpdatePackage(path, version)) return true;
@@ -7806,6 +7815,28 @@ class AppController extends ChangeNotifier {
       _changed();
       _resumeDeferredActions();
     }
+  }
+
+  Future<void> _relaunchMacOsApp() async {
+    if (relaunchMacOsApp case final override?) {
+      await override();
+      return;
+    }
+    try {
+      await Process.start(
+        '/bin/sh',
+        [
+          '-c',
+          'pid="\$1"; i=0; while kill -0 "\$pid" 2>/dev/null && [ "\$i" -lt 100 ]; do /bin/sleep 0.1; i=\$((i + 1)); done; exec /usr/bin/open -a "/Applications/KeyTao.app"',
+          '_',
+          '$pid',
+        ],
+        mode: ProcessStartMode.detached,
+      );
+    } on ProcessException {
+      throw StateError(AppStrings.appUpdateReopenManually);
+    }
+    exit(0);
   }
 
   // A title change must not toggle `busy`; a missing desktop channel is ignored.

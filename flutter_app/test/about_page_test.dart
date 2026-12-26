@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart' show TextButton;
 import 'package:flutter/services.dart';
@@ -17,7 +18,7 @@ import 'package:keytao/src/ui/widgets.dart';
 class _AboutCore implements RustLibApi {
   _AboutCore({this.installError = '安装请求已取消'});
 
-  final String installError;
+  String? installError;
   var update = Completer<AppUpdateDto>();
   final download = Completer<bool>();
   final events = StreamController<BridgeEvent>();
@@ -60,7 +61,7 @@ class _AboutCore implements RustLibApi {
     required bool restart,
   }) async {
     installerCalls.add((version: version, restart: restart));
-    if (restart) throw StateError(installError);
+    if (restart && installError != null) throw StateError(installError!);
     return r'C:\verified\update.exe';
   }
 
@@ -472,6 +473,75 @@ void main() {
       expect(android.openedUrls, [exactUrl]);
       expect(core.downloads, isEmpty);
       expect(core.installerCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'macOS restart install relaunches app while interactive fallback opens dmg',
+    (tester) async {
+      final core = _AboutCore(installError: '已取消 macOS 安装授权');
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+      final openedCommands = <(String, List<String>)>[];
+      var relaunched = 0;
+      final controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: '3.0.4-alpha.12',
+          userRoot: '/tmp/keytao',
+          appUpdatePrereleases: true,
+          appUpdateRuntime: 'flutter',
+        ),
+        runDesktopOpen: (executable, arguments) async {
+          openedCommands.add((executable, List<String>.from(arguments)));
+          return ProcessResult(0, 0, '', '');
+        },
+        relaunchMacOsApp: () async => relaunched++,
+      );
+      addTearDown(controller.dispose);
+      core.update.complete(
+        const AppUpdateDto(
+          currentVersion: '3.0.4-alpha.12',
+          latestVersion: '3.0.4-alpha.13',
+          hasUpdate: true,
+          releaseUrl:
+              'https://github.com/xkinput/keytao-app/releases/tag/v3.0.4-alpha.13',
+          installMode: 'restart',
+          tagName: 'v3.0.4-alpha.13',
+          runtime: 'flutter',
+          channel: 'alpha',
+          currentRuntime: 'flutter',
+        ),
+      );
+      core.download.complete(true);
+      await controller.checkAppUpdateNow();
+      expect(controller.appUpdateAction, AppUpdateAction.download);
+
+      expect(await controller.openAppUpdate(), isTrue);
+      expect(core.downloads, ['3.0.4-alpha.13']);
+      expect(controller.appUpdateAction, AppUpdateAction.restart);
+
+      // Cancelled admin prompt preserves downloaded state for immediate retry.
+      expect(await controller.openAppUpdate(), isFalse);
+      expect(controller.appUpdateActionError, contains('已取消 macOS 安装授权'));
+      expect(controller.appUpdateAction, AppUpdateAction.restart);
+      expect(relaunched, 0);
+
+      // Secondary fallback opens the downloaded DMG manually without relaunching.
+      expect(await controller.openAppUpdate(interactive: true), isTrue);
+      expect(relaunched, 0);
+      expect(openedCommands, hasLength(1));
+
+      // Primary action installs with admin privileges and relaunches the app.
+      core.installError = null;
+      expect(await controller.openAppUpdate(), isTrue);
+      expect(core.installerCalls, [
+        (version: '3.0.4-alpha.13', restart: true),
+        (version: '3.0.4-alpha.13', restart: false),
+        (version: '3.0.4-alpha.13', restart: true),
+      ]);
+      expect(relaunched, 1);
+      expect(openedCommands, hasLength(1));
     },
   );
 }
