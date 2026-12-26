@@ -2,14 +2,8 @@ package ink.rea.keytao_app
 
 import org.json.JSONArray
 
-data class MergeResult(val mergedContent: String, val userSchemas: List<String>)
-data class RimeLuaMergeResult(val mergedContent: String, val renames: List<Pair<String, String>>)
-
 private val managedSchemaPrefixes = listOf("keytao", "txjx", "xmjd6", "keydo")
 private val addonSchemaIds = setOf("easy_en", "wanxiang")
-
-fun isDefaultCustom(filename: String) =
-    filename == "default.custom.yaml" || filename == "default-custom.yaml"
 
 fun isManagedSchema(schema: String) =
     managedSchemaPrefixes.any { schema.startsWith(it) }

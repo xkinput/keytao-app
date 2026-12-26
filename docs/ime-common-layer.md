@@ -250,7 +250,7 @@ JSON 状态路径的三项进程级设置默认值是为软键盘候选条准备
 
 ### JNI 侧对应关系
 
-Kotlin 用到的入口与 C 侧一一对应，命名去掉 `keytao_` 前缀改为 `native` 驼峰：`nativeProcessKey` / `nativeProcessEnter` / `nativeSelectCandidate` / `nativeDeleteCandidate` / `nativeChangePage` / `nativeCommitComposition` / `nativeClearComposition` / `nativeReset` / `nativeSetInputPolicy` / `nativeInputPolicyComposing` / `nativeInputPolicyLearning` / `nativeTextToKeysym` / `nativeShouldBypassKey` / `nativeUtf16OffsetFromChars` / `nativeReloadStampPath(userDir)` / `nativeReloadStampSignature(userDir)` / `nativeAllCandidates(session, limit)`。
+Kotlin 用到的入口与 C 侧一一对应，命名去掉 `keytao_` 前缀改为 `native` 驼峰：`nativeProcessKey` / `nativeProcessEnter` / `nativeSelectCandidate` / `nativeDeleteCandidate` / `nativeChangePage` / `nativeCommitComposition` / `nativeClearComposition` / `nativeReset` / `nativeSetEditorPolicy` / `nativeTextToKeysym` / `nativeShouldBypassKey` / `nativeUtf16OffsetFromChars` / `nativeReloadStampPath(userDir)` / `nativeReloadStampSignature(userDir)` / `nativeAllCandidates(session, limit)`。
 
 ## 统一状态模型
 
@@ -432,9 +432,9 @@ Windows 的时序约束值得单列：`Deactivate` 返回后 TSF 立即释放 cl
 通用层提供 `InputContextPolicy { composing: bool, learning: bool }`：
 
 - `Default` 是两者皆 true；`InputContextPolicy::sensitive()` 是两者皆 false。
-- `set_input_policy(policy)`（FFI `keytao_session_set_input_policy_json`，JNI `nativeSetInputPolicy`）。从 `composing = true` 切到 false 时，core 会先 `clear_composition()` 并把要应用的状态返回给平台清 UI。
+- `set_input_policy(policy)`（FFI `keytao_session_set_input_policy_json`，JNI `nativeSetEditorPolicy`）。从 `composing = true` 切到 false 时，core 会先 `clear_composition()` 并把要应用的状态返回给平台清 UI。
 - `composing == false` 时按键**完全不进 librime**，直接返回 `accepted = false` 加一份只读快照（保留 `ascii_mode` / `schema_name` 供模式提示），因此不产生 preedit/候选，也不可能发生用户词学习。
-- 只读查询：Rust `input_policy()`，JNI `nativeInputPolicyComposing` / `nativeInputPolicyLearning`。
+- 只读查询：Rust `input_policy()`。
 - 策略存在 session 内部，跨 Engine 重建（reload）存活。
 
 **已知限制**：librime 的标准用户词学习由 schema 的 translator 配置控制。仅设置 `learning = false` 可以关闭自有剪贴板记忆、建议和输入历史。若同时保留组字，平台需要另外禁用 librime 学习，例如 Windows 使用独立的公开方案快照运行会话，并在构建副本中禁用标准用户词典。

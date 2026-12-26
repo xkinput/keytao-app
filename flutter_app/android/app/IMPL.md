@@ -205,7 +205,6 @@ JNI 方法和通用层映射：
 | JNI 方法 | 通用层方法 |
 | --- | --- |
 | `nativeInit(userDir, sharedDir)` | `ImeRuntime::with_dirs()` + `init()` |
-| `nativeReload()` | `ImeRuntime::reload()` |
 | `nativeCreateSession()` | `ImeRuntime::create_session()` |
 | `nativeDestroySession(session)` | drop `ImeRuntimeSession` |
 | `nativeSessionState(session)` | `ImeRuntimeSession::state()` |
@@ -213,7 +212,6 @@ JNI 方法和通用层映射：
 | `nativeSelectCandidate(session, index)` | `ImeRuntimeSession::select_candidate()` |
 | `nativeChangePage(session, backward)` | `ImeRuntimeSession::change_page()` |
 | `nativeReset(session)` | `ImeRuntimeSession::reset()` |
-| `nativeGetAsciiMode(session)` | `ImeRuntimeSession::is_ascii_mode()` |
 | `nativeSetAsciiMode(session, enabled)` | `ImeRuntimeSession::set_ascii_mode()` |
 
 Rust 返回 JSON，Kotlin 只反序列化：

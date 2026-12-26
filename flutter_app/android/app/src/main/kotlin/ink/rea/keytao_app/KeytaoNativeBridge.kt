@@ -5,13 +5,6 @@ import dalvik.system.BaseDexClassLoader
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class ProtectedFileInstall(
-    val isProtected: Boolean,
-    val write: Boolean,
-    val backupName: String?,
-    val log: String?,
-)
-
 object KeytaoNativeBridge {
     private const val libraryName = "keytao_app_bridge"
 
@@ -84,59 +77,6 @@ object KeytaoNativeBridge {
         return runCatching { nativeDefaultKeyboardYaml() }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
-    }
-
-    fun prepareRimeLuaInstall(
-        localContent: String?,
-        packageContent: String?,
-        packageLuaFilenames: Set<String>,
-    ): RimeLuaMergeResult? {
-        check(loaded) { "KeyTao native bridge is unavailable" }
-        val json = runCatching {
-            nativePrepareRimeLuaInstall(
-                localContent,
-                packageContent,
-                JSONArray(packageLuaFilenames.toList()).toString(),
-            )
-        }.getOrElse { throw IllegalStateException("Failed to prepare rime.lua installation", it) }
-            ?: error("Failed to prepare rime.lua installation")
-        val result = JSONObject(json)
-        if (result.isNull("mergedContent")) return null
-        val renames = result.getJSONArray("renames")
-        return RimeLuaMergeResult(
-            result.getString("mergedContent"),
-            (0 until renames.length()).map { index ->
-                val pair = renames.getJSONArray(index)
-                pair.getString(0) to pair.getString(1)
-            },
-        )
-    }
-
-    fun mergeDefaultCustom(existing: String?, packageContent: String): MergeResult {
-        check(loaded) { "KeyTao native bridge is unavailable" }
-        val json = runCatching { nativeMergeDefaultCustom(existing, packageContent) }
-            .getOrElse { throw IllegalStateException("Failed to merge scheme configuration", it) }
-            ?: error("Failed to merge scheme configuration")
-        val result = JSONObject(json)
-        val userSchemas = result.getJSONArray("userSchemas")
-        return MergeResult(
-            result.getString("mergedContent"),
-            (0 until userSchemas.length()).map { userSchemas.getString(it) },
-        )
-    }
-
-    fun prepareProtectedFileInstall(relative: String, existing: ByteArray?): ProtectedFileInstall {
-        check(loaded) { "KeyTao native bridge is unavailable" }
-        val json = runCatching { nativePrepareProtectedFileInstall(relative, existing) }
-            .getOrElse { throw IllegalStateException("Failed to prepare protected file installation", it) }
-            ?: error("Failed to prepare protected file installation")
-        val result = JSONObject(json)
-        return ProtectedFileInstall(
-            result.getBoolean("protected"),
-            result.getBoolean("write"),
-            if (result.isNull("backup_name")) null else result.getString("backup_name"),
-            if (result.isNull("log")) null else result.getString("log"),
-        )
     }
 
     fun resolveKeyboardJson(
@@ -298,9 +238,6 @@ object KeytaoNativeBridge {
             runCatching { nativeCandidateIsUserPhrase(session, index) }.getOrDefault(false)
     }
 
-    fun rawInput(session: Long): String? =
-        if (loaded && session != 0L) runCatching { nativeRawInput(session) }.getOrNull() else null
-
     fun selectCandidateGlobal(session: Long, index: Int, nativeOnly: Boolean = false): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -398,16 +335,6 @@ object KeytaoNativeBridge {
         )
     }
 
-    fun inputPolicyComposing(session: Long): Boolean {
-        if (!loaded || session == 0L) return true
-        return runCatching { nativeInputPolicyComposing(session) }.getOrDefault(true)
-    }
-
-    fun inputPolicyLearning(session: Long): Boolean {
-        if (!loaded || session == 0L) return true
-        return runCatching { nativeInputPolicyLearning(session) }.getOrDefault(true)
-    }
-
     /**
      * The X11 keysym for a soft keyboard key, or 0 when the text has to be
      * committed straight to the editor instead of going through Rime.
@@ -470,11 +397,6 @@ object KeytaoNativeBridge {
         }.getOrElse { QuickAddWordResult(ok = false, error = "解析加词结果失败") }
     }
 
-    fun asciiMode(session: Long): Boolean {
-        if (!loaded || session == 0L) return false
-        return runCatching { nativeGetAsciiMode(session) }.getOrDefault(false)
-    }
-
     fun setAsciiMode(session: Long, enabled: Boolean): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -511,16 +433,6 @@ object KeytaoNativeBridge {
     ): Boolean
 
     external fun nativeDefaultKeyboardYaml(): String
-
-    external fun nativePrepareRimeLuaInstall(
-        localContent: String?,
-        packageContent: String?,
-        packageLuaFilenamesJson: String,
-    ): String?
-
-    external fun nativePrepareProtectedFileInstall(relative: String, existing: ByteArray?): String?
-
-    external fun nativeMergeDefaultCustom(existing: String?, packageContent: String): String?
 
     external fun nativeResolveKeyboardJson(
         defaultKeyboardPath: String?,
@@ -596,8 +508,6 @@ object KeytaoNativeBridge {
 
     external fun nativeCandidateIsUserPhrase(session: Long, index: Int): Boolean
 
-    external fun nativeRawInput(session: Long): String?
-
     external fun nativeCandidateWordTarget(session: Long, index: Int): String?
 
     external fun nativeLoadedPackageKey(session: Long): String?
@@ -631,12 +541,6 @@ object KeytaoNativeBridge {
     external fun nativeClearComposition(session: Long): String?
 
     private external fun nativeSetEditorPolicy(session: Long, composing: Boolean, learning: Boolean, candidateWordActions: Boolean): String?
-
-    external fun nativeInputPolicyComposing(session: Long): Boolean
-
-    external fun nativeInputPolicyLearning(session: Long): Boolean
-
-    external fun nativeGetAsciiMode(session: Long): Boolean
 
     external fun nativeSetAsciiMode(session: Long, enabled: Boolean): String?
 
