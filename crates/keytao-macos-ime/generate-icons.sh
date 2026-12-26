@@ -6,12 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RESOURCES_DIR="$SCRIPT_DIR/Resources"
 SOURCE_ICON="$WORKSPACE_DIR/packaging/icons/icon.png"
-MENU_PNG="$RESOURCES_DIR/keytao-menu-icon.png"
 MENU_PDF="$RESOURCES_DIR/keytao-menu-icon.pdf"
 INPUT_ICNS="$RESOURCES_DIR/KeyTaoInputSource.icns"
 
 have_generated_icons() {
-    [ -f "$MENU_PNG" ] && [ -f "$MENU_PDF" ] && [ -f "$INPUT_ICNS" ]
+    [ -f "$MENU_PDF" ] && [ -f "$INPUT_ICNS" ]
 }
 
 if ! command -v magick >/dev/null 2>&1; then
@@ -89,5 +88,4 @@ iconutil -c icns "$ICONSET" -o "$RESOURCES_DIR/KeyTaoInputSource.icns"
 
 echo "Generated:"
 echo "  $MENU_PDF"
-echo "  $MENU_PNG"
 echo "  $RESOURCES_DIR/KeyTaoInputSource.icns"
