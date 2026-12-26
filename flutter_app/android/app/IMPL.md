@@ -483,7 +483,7 @@ IME 侧在 `onStartInputView()` 调用 `engine.reloadIfNeeded()`：
 
 Flutter 主 App 相关命令：
 
-- `smartExtractZipToPrivate`：安装方案到唯一根目录 `/sdcard/keytao`。
+- `smartExtractZipToPrivate`：检查唯一根目录 `/sdcard/keytao` 可写并返回安装参数，由 Rust 核心安装方案。
 - `deployImeData`：在短命部署进程中按 dependency graph 编译方案，全部成功后写 reload stamp，让 IME 下次激活时无部署重载。
 - `openPage` 软键动作：启动 `MainActivity`，通过 `keytao_page` extra 指定页面，例如 `settings` 或 `theme`。
 
@@ -606,7 +606,7 @@ cd flutter_app/android
 
 ### 方案源从哪来（种子化）
 
-生产代码在全新安装时**不会**种子化方案源，这是设计而不是 bug：Android 上方案由用户在 App 里安装（下载 release zip → `KeytaoAndroidChannel.smartExtractZipToPrivate()` 合并进用户目录）。APK 里的 `assets/keytao-rime-data` 只是 librime 的 **shared data**（`default.yaml`、`essay.txt`、`opencc/`、luna_pinyin 等），`KeytaoImeEngine.ensureBundledSharedData()` 把它复制到 `<userRoot>/rime-data` 当 shared data 用，它不含 `default.custom.yaml` 和 `keytao*.schema.yaml`，因此 `KeytaoAndroidPaths.hasInstalledSchema()` 依然是 false。
+生产代码在全新安装时**不会**种子化方案源，这是设计而不是 bug：Android 上方案由用户在 App 里安装（下载 release zip → `KeytaoAndroidChannel.smartExtractZipToPrivate()` 返回安装参数 → Rust 核心装入用户目录）。APK 里的 `assets/keytao-rime-data` 只是 librime 的 **shared data**（`default.yaml`、`essay.txt`、`opencc/`、luna_pinyin 等），`KeytaoImeEngine.ensureBundledSharedData()` 把它复制到 `<userRoot>/rime-data` 当 shared data 用，它不含 `default.custom.yaml` 和 `keytao*.schema.yaml`，因此 `KeytaoAndroidPaths.hasInstalledSchema()` 依然是 false。
 
 所以仪器化测试必须自己重建「装完方案」的状态，这件事收在 `androidTest/java/.../KeytaoSchemaFixture.kt`，按下面顺序取源：
 
