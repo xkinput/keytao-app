@@ -1834,7 +1834,6 @@ class SchemePackageRow extends StatelessWidget {
         if (installing && c.isImportingLibjd) ...[
           const SizedBox(height: 8),
           InstallProgressView(
-            active: true,
             progress: c.installProgress,
             fraction: c.installFraction,
             message: c.progress,
@@ -2984,7 +2983,6 @@ Map<String, Widget> _addonCells(BuildContext context, AppController c) {
             if (importing) ...[
               const SizedBox(height: 12),
               InstallProgressView(
-                active: true,
                 progress: c.installProgress,
                 message: c.progress,
               ),

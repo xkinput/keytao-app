@@ -140,21 +140,15 @@ class AccentPicker extends StatelessWidget {
     required this.controller,
     this.onPreview,
     this.background = false,
-    this.value,
     this.onChanged,
-    this.enabled = true,
   });
   final AppController controller;
   final ValueChanged<String>? onPreview;
   final bool background;
-  final String? value;
   final Future<void> Function(String)? onChanged;
-  final bool enabled;
-  String get _selected =>
-      value ??
-      (background
-          ? controller.uiSettings!.backgroundColor
-          : controller.uiSettings!.accentColor);
+  String get _selected => background
+      ? controller.uiSettings!.backgroundColor
+      : controller.uiSettings!.accentColor;
   String get _chooseLabel =>
       background ? '选择背景色' : AppStrings.chooseAccentColor;
 
@@ -177,7 +171,7 @@ class AccentPicker extends StatelessWidget {
         ? raw.substring(0, 7)
         : raw;
     var resolvedColor = '#3B73D9';
-    if (background && value == null) {
+    if (background) {
       final settings = controller.uiSettings!;
       final theme = controller.cachedCandidatePanelPreview(
         colorScheme: settings.colorScheme,
@@ -204,7 +198,7 @@ class AccentPicker extends StatelessWidget {
     final size = touch ? 44.0 : 28.0;
     final presets = background ? themeBackgrounds : themeAccents;
     final current = background && selected.isEmpty ? resolvedColor : selected;
-    final canSave = controller.canSaveTheme && enabled;
+    final canSave = controller.canSaveTheme;
     Widget swatch(String hex, {bool custom = false}) {
       final isSelected =
           current.isNotEmpty &&
@@ -319,9 +313,7 @@ class AccentPicker extends StatelessWidget {
           children: [
             for (final hex in presets.keys) swatch(hex),
             swatch(
-              (background && value == null) || current.isEmpty
-                  ? resolvedColor
-                  : current,
+              background || current.isEmpty ? resolvedColor : current,
               custom: true,
             ),
           ],
@@ -336,9 +328,7 @@ class BackgroundPicker extends AccentPicker {
     super.key,
     required super.controller,
     super.onPreview,
-    super.value,
     super.onChanged,
-    super.enabled,
   }) : super(background: true);
 }
 

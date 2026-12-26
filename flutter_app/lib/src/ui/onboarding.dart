@@ -16,18 +16,14 @@ class AiSetupGuide extends StatefulWidget {
     super.key,
     required this.controller,
     required this.enablePrediction,
-    this.accessibility,
     this.accessibilityBuilder,
-    this.accessibilityDone = false,
     this.onOpenPlan,
   });
 
   final AppController controller;
   final VoidCallback? enablePrediction;
-  final Widget? accessibility;
   final Widget Function(ValueChanged<bool> onEffectiveChanged)?
   accessibilityBuilder;
-  final bool accessibilityDone;
   final VoidCallback? onOpenPlan;
 
   @override
@@ -53,12 +49,11 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
         widget.controller.aiEntitlement?.active == true ||
         widget.controller.aiEntitlement?.hasBonusQuota == true;
     final prediction = widget.controller.cloudPredictionSettings?.enabled == true;
-    final accessibilityWidget =
-        widget.accessibilityBuilder?.call(_handleAccessibilityEffective) ??
-        widget.accessibility;
+    final accessibilityWidget = widget.accessibilityBuilder?.call(
+      _handleAccessibilityEffective,
+    );
     final hasAccessibility = accessibilityWidget != null;
-    final accessibilityDone =
-        widget.accessibilityDone || _accessibilityEffective;
+    final accessibilityDone = _accessibilityEffective;
     final completedCount =
         (active ? 1 : 0) +
         (prediction ? 1 : 0) +
@@ -732,7 +727,6 @@ class _OnboardingPageState extends State<OnboardingPage>
                             for (final error in errors) ErrorMessage(error),
                             if (c.checkingStorage)
                               InstallProgressView(
-                                active: true,
                                 progress: c.installProgress,
                                 fraction: c.installFraction,
                                 message: c.progress,
@@ -741,7 +735,6 @@ class _OnboardingPageState extends State<OnboardingPage>
                                 step == SetupStep.deploy) ...[
                               if (c.isInstalling)
                                 InstallProgressView(
-                                  active: true,
                                   progress: c.installProgress,
                                   fraction: c.installFraction,
                                   message: c.progress,

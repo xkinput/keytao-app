@@ -19,13 +19,11 @@ class KeyboardLibrarySection extends StatefulWidget {
     required this.controller,
     required this.previewTheme,
     required this.schemeName,
-    this.onMore,
   });
 
   final AppController controller;
   final Map<String, dynamic> previewTheme;
   final String schemeName;
-  final VoidCallback? onMore;
 
   @override
   State<KeyboardLibrarySection> createState() => _KeyboardLibrarySectionState();
@@ -176,10 +174,6 @@ class _KeyboardLibrarySectionState extends State<KeyboardLibrarySection> {
   }
 
   void _openMore() {
-    if (widget.onMore case final callback?) {
-      callback();
-      return;
-    }
     showKeyboardDetailPage(
       context,
       controller: _controller,

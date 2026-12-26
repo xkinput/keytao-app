@@ -19,14 +19,12 @@ Future<void> showKeyboardDetailPage(
   required AppController controller,
   required Map<String, dynamic> previewTheme,
   required String schemeName,
-  String? initialKeyboardId,
 }) => Navigator.of(context).push<void>(
   MaterialPageRoute(
     builder: (_) => KeyboardDetailPage(
       controller: controller,
       previewTheme: previewTheme,
       schemeName: schemeName,
-      initialKeyboardId: initialKeyboardId,
     ),
   ),
 );
@@ -520,11 +518,11 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage> {
     }
   }
 
-  Future<void> _save({bool apply = true}) => _perform(() async {
+  Future<void> _save() => _perform(() async {
     final saved = await _controller.saveKeyboardDocument(
       _selectedId,
       jsonEncode(_layout),
-      apply: apply,
+      apply: true,
     );
     if (!mounted) return;
     final wasForked = saved.id != _selectedId;
@@ -1269,7 +1267,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage> {
                         primary: true,
                         onPress: _busy || _loading || !_dirty
                             ? null
-                            : () => _save(apply: true),
+                            : _save,
                       ),
                     ],
                   ),

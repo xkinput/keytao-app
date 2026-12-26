@@ -601,15 +601,13 @@ class HairlineGridCell extends StatelessWidget {
     super.key,
     required this.child,
     this.padding,
-    this.color,
   });
   final Widget child;
   final EdgeInsetsGeometry? padding;
-  final Color? color;
 
   @override
   Widget build(BuildContext context) => ColoredBox(
-    color: color ?? Colors.transparent,
+    color: Colors.transparent,
     child: Padding(
       padding:
           padding ??
@@ -788,7 +786,6 @@ class SettingRow extends StatelessWidget {
     this.value,
     this.controlMaxWidth,
     this.minimumControlWidth = 0,
-    this.controlAlignment = Alignment.centerRight,
   });
   final String label;
   final Widget child;
@@ -799,7 +796,6 @@ class SettingRow extends StatelessWidget {
   final Widget? value;
   final double? controlMaxWidth;
   final double minimumControlWidth;
-  final Alignment controlAlignment;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -848,7 +844,7 @@ class SettingRow extends StatelessWidget {
                   SizedBox(width: 200, child: title),
                   Expanded(
                     child: Align(
-                      alignment: controlAlignment,
+                      alignment: Alignment.centerRight,
                       child: ConstrainedBox(
                         constraints: BoxConstraints(
                           maxWidth: controlMaxWidth ?? double.infinity,
@@ -885,17 +881,13 @@ class ChoiceSetting<T> extends StatelessWidget {
     required this.value,
     required this.options,
     this.onChanged,
-    this.disabled = const {},
     this.hint,
-    this.scrollable = false,
   });
   final String label;
   final T value;
   final Map<T, String> options;
-  final Set<T> disabled;
   final ValueChanged<T>? onChanged;
   final String? hint;
-  final bool scrollable;
 
   @override
   Widget build(BuildContext context) {
@@ -920,8 +912,7 @@ class ChoiceSetting<T> extends StatelessWidget {
       minimumControlWidth: minimumWidth,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          if (disabled.isNotEmpty ||
-              (!scrollable && minimumWidth > constraints.maxWidth)) {
+          if (minimumWidth > constraints.maxWidth) {
             return FSelectGroup<T>(
               enabled: onChanged != null,
               control: FMultiValueControl.lifted(
@@ -935,12 +926,12 @@ class ChoiceSetting<T> extends StatelessWidget {
                   FSelectGroupItemMixin.radio(
                     value: entry.key,
                     label: Text(entry.value),
-                    enabled: onChanged != null && !disabled.contains(entry.key),
+                    enabled: onChanged != null,
                   ),
               ],
             );
           }
-          final tabs = Semantics(
+          return Semantics(
             enabled: onChanged != null,
             child: ExcludeFocus(
               excluding: onChanged == null,
@@ -997,12 +988,6 @@ class ChoiceSetting<T> extends StatelessWidget {
               ),
             ),
           );
-          return scrollable && minimumWidth > constraints.maxWidth
-              ? SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: SizedBox(width: minimumWidth, child: tabs),
-                )
-              : tabs;
         },
       ),
     );
@@ -1016,14 +1001,12 @@ class SwitchSetting extends StatelessWidget {
     required this.value,
     this.onChanged,
     this.hint,
-    this.action,
     this.compact = false,
   });
   final String label;
   final bool value;
   final ValueChanged<bool>? onChanged;
   final String? hint;
-  final Widget? action;
   final bool compact;
 
   @override
@@ -1037,9 +1020,7 @@ class SwitchSetting extends StatelessWidget {
       compact: compact,
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        spacing: 8,
         children: [
-          ?action,
           FSwitch(
             semanticsLabel: AppStrings.toggle(label),
             value: value,
@@ -1072,7 +1053,6 @@ class SliderSetting extends StatefulWidget {
     required this.max,
     required this.divisions,
     this.unit = '',
-    this.valueText,
     this.onChanged,
     this.onPreview,
     this.semanticLabel,
@@ -1084,7 +1064,6 @@ class SliderSetting extends StatefulWidget {
   final double max;
   final int divisions;
   final String unit;
-  final String? valueText;
   final ValueChanged<double>? onChanged;
   final ValueChanged<double>? onPreview;
   final String? semanticLabel;
@@ -1113,9 +1092,7 @@ class _SliderSettingState extends State<SliderSetting> {
   Widget build(BuildContext context) {
     final value = (_draft ?? widget.value).clamp(widget.min, widget.max);
     final accent = ChromeAccent.of(context);
-    final displayedLabel = _draft == null && widget.valueText != null
-        ? widget.valueText!
-        : _label(value);
+    final displayedLabel = _label(value);
     final valueLabel = Text(
       displayedLabel,
       textAlign: TextAlign.right,
@@ -1357,13 +1334,11 @@ class ScrollChrome extends StatelessWidget {
     required this.fraction,
     required this.alignment,
     required this.child,
-    this.visible = true,
   });
 
   final ValueListenable<double>? fraction;
   final Alignment alignment;
   final Widget child;
-  final bool visible;
 
   Widget _clip(double height, Widget child) => ExcludeSemantics(
     excluding: height == 0,
@@ -1384,7 +1359,6 @@ class ScrollChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!visible) return const SizedBox.shrink();
     final progress = fraction;
     if (progress == null) return child;
     return ValueListenableBuilder<double>(

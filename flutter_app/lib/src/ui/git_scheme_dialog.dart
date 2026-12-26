@@ -256,7 +256,6 @@ class _GitSchemeDialogState extends State<_GitSchemeDialog> {
             if (_submitting && (c.isInstalling || c.isDeploying))
               if (c.installProgress != null || c.installFraction != null)
                 InstallProgressView(
-                  active: true,
                   progress: c.installProgress,
                   fraction: c.installFraction,
                   message: c.progress,
