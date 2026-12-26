@@ -1,7 +1,7 @@
 use super::*;
 use serde_yaml::Value;
 use std::fs;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {

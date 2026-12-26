@@ -2,7 +2,7 @@ use super::*;
 use crate::english_mode::EnglishBackend;
 use serde_yaml::Value;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely() {

@@ -2,7 +2,10 @@
 
 use super::*;
 use serde_yaml::Value;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[path = "../tests/support/smoke_fixture.rs"]
 mod smoke_fixture;
