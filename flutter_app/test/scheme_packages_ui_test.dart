@@ -1379,7 +1379,6 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(AppBadge, AppStrings.deployed), findsNothing);
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('current-schema-selector')),

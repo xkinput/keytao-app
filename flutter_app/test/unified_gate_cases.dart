@@ -296,11 +296,9 @@ void unifiedGateCases(BridgePlatform platform) {
                 await tester.sendKeyUpEvent(modifier);
               }
             }
-            final legacyScheme = AppPage.fromId('scheme');
-            expect(legacyScheme, AppPage.scheme);
             c.selectPage(AppPage.skin);
             await tester.pumpAndSettle();
-            c.selectPage(legacyScheme!);
+            c.selectPage(AppPage.scheme);
             await tester.pumpAndSettle();
             const legacyTarget = AppPage.input;
             expect(c.activePage, legacyTarget);

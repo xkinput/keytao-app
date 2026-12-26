@@ -1880,47 +1880,6 @@ class SchemeUpdateBanner extends StatelessWidget {
   }
 }
 
-class AppBrand extends StatelessWidget {
-  const AppBrand({super.key, required this.version, this.compact = false});
-  final String version;
-  final bool compact;
-  @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      Image.asset(
-        logoAsset,
-        width: compact ? 28 : 48,
-        height: compact ? 28 : 48,
-        semanticLabel: 'KeyTao',
-      ),
-      const SizedBox(width: 12),
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              AppStrings.title,
-              style: context.theme.typography.body.sm.copyWith(
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            Text(
-              'v$version',
-              style: context.theme.typography.body.xs.copyWith(
-                color: context.theme.colors.mutedForeground,
-              ),
-            ),
-            if (!compact) ...[
-              const SizedBox(height: 8),
-              Text(AppStrings.tagline, style: context.theme.typography.body.xs),
-            ],
-          ],
-        ),
-      ),
-    ],
-  );
-}
-
 Color successColor(BuildContext context) => AppPalette.of(context).success;
 Color warningColor(BuildContext context) =>
     context.theme.colors.brightness == Brightness.dark

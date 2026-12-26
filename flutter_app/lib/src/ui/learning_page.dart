@@ -220,11 +220,6 @@ Future<void> showLearningPage(
   ),
 );
 
-Future<void> openLearningPage(
-  BuildContext context, {
-  required AppController controller,
-}) => showLearningPage(context, controller: controller);
-
 class LearningPage extends StatefulWidget {
   const LearningPage({super.key, required this.controller});
 

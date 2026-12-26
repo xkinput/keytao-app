@@ -158,10 +158,6 @@ class PlatformCore extends FakeCore {
   }
 
   @override
-  Future<String> crateApiCoreAccountGetSchemeSyncState() async =>
-      '{"follow_account_sync":false,"synced_schemes":[]}';
-
-  @override
   Future<String> crateApiCoreFetchAiEntitlement() async =>
       '{"status":"ACTIVE","usage":{"remaining":{"dailyPredict":300,"dailyTransform":20,"monthlyPredict":6000,"monthlyTransform":300},"limits":{"dailyPredict":300,"dailyTransform":20,"monthlyPredict":6000,"monthlyTransform":300},"bonus":{"predict":0,"transform":0}},"channels":{},"plans":[]}';
 
