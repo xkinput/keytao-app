@@ -109,10 +109,20 @@ impl ReloadStamp {
         let content_hash = std::fs::read(path)
             .map(|bytes| fnv1a64(&bytes))
             .unwrap_or(0);
-        Some(Self::format_signature(metadata.len(), modified, content_hash, migrated))
+        Some(Self::format_signature(
+            metadata.len(),
+            modified,
+            content_hash,
+            migrated,
+        ))
     }
 
-    pub(crate) fn format_signature(len: u64, modified: u128, content_hash: u64, migrated: bool) -> String {
+    pub(crate) fn format_signature(
+        len: u64,
+        modified: u128,
+        content_hash: u64,
+        migrated: bool,
+    ) -> String {
         let migration = if migrated { ":migrated" } else { "" };
         format!("{len}:{modified}:{content_hash:016x}{migration}")
     }

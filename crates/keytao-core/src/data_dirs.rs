@@ -1,8 +1,8 @@
 #[cfg(not(target_os = "windows"))]
 use super::*;
-use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 // ── Platform path helpers (all platforms) ────────────────────────────────────
 

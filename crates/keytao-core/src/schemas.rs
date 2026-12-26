@@ -3,9 +3,9 @@ use crate::runtime_log::Level;
 use serde_yaml::{Mapping, Value};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 #[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 #[cfg(any(
     target_os = "linux",
@@ -172,11 +172,9 @@ pub fn package_switchable_schemas(
     data_root: Option<&Path>,
     package_key: &str,
 ) -> Vec<SchemaInfo> {
-    if let Some(schema) = runtime_libjd::package_libjd_schema_in_store(
-        control_root,
-        data_root,
-        Some(package_key),
-    ) {
+    if let Some(schema) =
+        runtime_libjd::package_libjd_schema_in_store(control_root, data_root, Some(package_key))
+    {
         return vec![schema];
     }
     let Some(dirs) = data_root

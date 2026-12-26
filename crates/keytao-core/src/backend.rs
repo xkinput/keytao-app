@@ -31,7 +31,10 @@ pub(crate) trait ImeBackend: Send + Sync + english_mode::EnglishBackend {
     fn shift_switch_disabled(&self, _schema: &str, _keycode: u32) -> bool {
         false
     }
-    #[allow(dead_code, reason = "The runtime applies input policy between keys in a batch")]
+    #[allow(
+        dead_code,
+        reason = "The runtime applies input policy between keys in a batch"
+    )]
     fn process_keys_result(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
         key_batch::process_keys(keys, |keycode, mask| self.process_key_result(keycode, mask))
     }

@@ -178,9 +178,10 @@ pub fn should_bypass_empty_composition(sym: u32, mods: u32, state: &ImeState) ->
 
 pub fn is_configured_schema_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
     !is_system_reserved_modifier(mods)
-        && state.schema_shortcuts.iter().any(|shortcut| {
-            shortcut.applies(state) && shortcut.matches_key(sym, mods)
-        })
+        && state
+            .schema_shortcuts
+            .iter()
+            .any(|shortcut| shortcut.applies(state) && shortcut.matches_key(sym, mods))
 }
 
 pub fn is_configured_modifier_tap(sym: u32, state: &ImeState) -> bool {

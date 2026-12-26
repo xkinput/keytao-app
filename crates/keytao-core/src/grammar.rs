@@ -147,7 +147,9 @@ pub const MANAGED_SENTENCE_MODEL_FILE: &str = ".keytao-sentence-model.safetensor
 pub const MANAGED_SENTENCE_25M_MODEL_FILE: &str = ".keytao-sentence-model-25m.safetensors";
 #[cfg(target_os = "macos")]
 pub(crate) const SENTENCE_MODEL_FILES: [&str; 3] = [
-    SENTENCE_MODEL_FILE, MANAGED_SENTENCE_MODEL_FILE, MANAGED_SENTENCE_25M_MODEL_FILE,
+    SENTENCE_MODEL_FILE,
+    MANAGED_SENTENCE_MODEL_FILE,
+    MANAGED_SENTENCE_25M_MODEL_FILE,
 ];
 
 /// Register the optional candidate filter without opening any model or session.
@@ -179,9 +181,7 @@ pub(crate) const NEUTRAL_GRAMMAR_PENALTY: f64 = -13.815510557964274;
 pub(crate) fn valid_grammar_language(language: &str) -> bool {
     !language.contains(['\\', ':'])
         && language.split('/').all(|part| {
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !part.chars().any(char::is_control)
+            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.chars().any(char::is_control)
         })
 }
 

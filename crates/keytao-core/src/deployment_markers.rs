@@ -108,7 +108,11 @@ pub(crate) fn deployment_fingerprint(user_data_dir: &Path) -> Result<String, Str
     ))
 }
 
-pub(crate) fn schema_source_path(user_data_dir: &Path, package_shared: Option<&Path>, id: &str) -> PathBuf {
+pub(crate) fn schema_source_path(
+    user_data_dir: &Path,
+    package_shared: Option<&Path>,
+    id: &str,
+) -> PathBuf {
     let name = format!("{id}.schema.yaml");
     let path = user_data_dir.join(&name);
     match package_shared {
@@ -898,7 +902,11 @@ mod tests {
             "patch:\n  schema_list:\n    - schema: keydo\n",
         )
         .unwrap();
-        std::fs::write(dir.join("keydo.schema.yaml"), "schema:\n  schema_id: keydo\n").unwrap();
+        std::fs::write(
+            dir.join("keydo.schema.yaml"),
+            "schema:\n  schema_id: keydo\n",
+        )
+        .unwrap();
 
         assert!(windows_rime_build_repair_required(&dir));
         mark_windows_rime_build_repair_complete(&dir).unwrap();

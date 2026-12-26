@@ -1,8 +1,11 @@
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{
+    Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockError,
+};
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
