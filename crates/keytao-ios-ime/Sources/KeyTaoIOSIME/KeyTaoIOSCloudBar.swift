@@ -25,14 +25,7 @@ final class KeyTaoIOSCloudBar: UIView {
         scroll.showsVerticalScrollIndicator = false
         scroll.isDirectionalLockEnabled = true
         scroll.contentInsetAdjustmentBehavior = .never
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            scroll.topEdgeEffect.isHidden = true
-            scroll.bottomEdgeEffect.isHidden = true
-            scroll.leftEdgeEffect.isHidden = true
-            scroll.rightEdgeEffect.isHidden = true
-        }
-        #endif
+        scroll.hideEdgeEffects()
         chips.spacing = 5
         chips.alignment = .center
         dismiss.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
@@ -281,5 +274,18 @@ private final class KeyTaoIOSAiSparkleView: UIView {
         path.close()
         color.setFill()
         path.fill()
+    }
+}
+
+extension UIScrollView {
+    func hideEdgeEffects() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            topEdgeEffect.isHidden = true
+            bottomEdgeEffect.isHidden = true
+            leftEdgeEffect.isHidden = true
+            rightEdgeEffect.isHidden = true
+        }
+        #endif
     }
 }

@@ -1380,6 +1380,16 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     )
 }
 
+func withOptionalCString<Result>(
+    _ value: String?,
+    _ body: (UnsafePointer<CChar>?) -> Result
+) -> Result {
+    if let value {
+        return value.withCString { body($0) }
+    }
+    return body(nil)
+}
+
 enum KeyTaoIOSKeyboardConfigResolver {
     static func resolveJson(userKeyboardPath: String?) -> String? {
         let ptr: UnsafeMutablePointer<CChar>? = withOptionalCString(userKeyboardPath) { userPtr in
@@ -1391,16 +1401,6 @@ enum KeyTaoIOSKeyboardConfigResolver {
         defer { keytao_free_string(ptr) }
         let json = String(cString: ptr)
         return json.isEmpty ? nil : json
-    }
-
-    private static func withOptionalCString<Result>(
-        _ value: String?,
-        _ body: (UnsafePointer<CChar>?) -> Result
-    ) -> Result {
-        if let value {
-            return value.withCString { body($0) }
-        }
-        return body(nil)
     }
 }
 
