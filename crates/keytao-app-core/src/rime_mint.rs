@@ -1,8 +1,7 @@
 //! Downloadable Mint Pinyin from the upstream main-branch archive.
 
 use crate::{
-    Core, CoreError, CoreEvent,
-    events::InstallProgress,
+    Core, CoreError,
     pinyin_addons::MINT,
     scheme_host::SchemeHost,
     wanxiang::{self, RemotePackage, Status},
@@ -76,16 +75,8 @@ pub async fn manage_rime_mint(
     installed: bool,
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
-    MINT.manage_interactive(core, installed, host, |receipt| async move {
-        let core = core.clone();
-        MINT.install_receipt(receipt, latest_package(), move |percent, message| {
-            core.emit(CoreEvent::InstallProgress(InstallProgress {
-                stage: "rime-mint-download".into(),
-                percent: u32::from(percent),
-                message: message.into(),
-            }))
-        })
-        .await
+    MINT.manage_interactive(core, installed, host, |receipt| {
+        MINT.install_reporting(core.clone(), "rime-mint-download", receipt, latest_package())
     })
     .await
 }

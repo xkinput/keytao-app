@@ -1,9 +1,8 @@
 //! Runtime-downloaded Rime Ice sources, isolated in its own Rime directory.
 
 use crate::{
-    Core, CoreError, CoreEvent,
+    Core, CoreError,
     downloaded_addon::Addon,
-    events::InstallProgress,
     generic_rime::{self, DEFAULT_MAX_EXPANDED_BYTES},
     scheme_host::SchemeHost,
     wanxiang::{self, InstallReceipt, InstalledFile, RemotePackage, Status},
@@ -158,17 +157,8 @@ pub async fn manage_rime_ice(
     installed: bool,
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
-    manage_rime_ice_with(core, installed, host, |receipt| async move {
-        let core = core.clone();
-        ADDON
-            .install_receipt(receipt, latest_package(), move |percent, message| {
-                core.emit(CoreEvent::InstallProgress(InstallProgress {
-                    stage: "rime-ice-download".into(),
-                    percent: u32::from(percent),
-                    message: message.into(),
-                }))
-            })
-            .await
+    manage_rime_ice_with(core, installed, host, |receipt| {
+        ADDON.install_reporting(core.clone(), "rime-ice-download", receipt, latest_package())
     })
     .await
 }

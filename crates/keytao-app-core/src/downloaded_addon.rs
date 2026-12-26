@@ -11,6 +11,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) struct Addon {
@@ -146,7 +147,25 @@ impl Addon {
         receipt.replace_manifest(self.manifest, &source)
     }
 
-    pub(crate) async fn install_receipt(
+    /// Installs like `install_receipt`, reporting progress as `stage` events.
+    pub(crate) async fn install_reporting(
+        &'static self,
+        core: Arc<Core>,
+        stage: &'static str,
+        receipt: InstallReceipt,
+        package: impl std::future::Future<Output = Result<RemotePackage, String>>,
+    ) -> Result<InstallReceipt, String> {
+        self.install_receipt(receipt, package, move |percent, message| {
+            core.emit(CoreEvent::InstallProgress(InstallProgress {
+                stage: stage.into(),
+                percent: u32::from(percent),
+                message: message.into(),
+            }))
+        })
+        .await
+    }
+
+    async fn install_receipt(
         &'static self,
         receipt: InstallReceipt,
         package: impl std::future::Future<Output = Result<RemotePackage, String>>,

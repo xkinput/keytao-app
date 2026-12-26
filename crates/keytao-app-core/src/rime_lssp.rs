@@ -1,8 +1,7 @@
 //! Downloadable LSSP Triple Pinyin with package-owned dictionary dependencies.
 
 use crate::{
-    Core, CoreError, CoreEvent,
-    events::InstallProgress,
+    Core, CoreError,
     pinyin_addons::LSSP,
     scheme_host::SchemeHost,
     wanxiang::{self, RemotePackage, Status},
@@ -42,16 +41,8 @@ pub async fn manage_rime_lssp(
     installed: bool,
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
-    LSSP.manage_interactive(core, installed, host, |receipt| async move {
-        let core = core.clone();
-        LSSP.install_receipt(receipt, latest_package(), move |percent, message| {
-            core.emit(CoreEvent::InstallProgress(InstallProgress {
-                stage: "rime-lssp-download".into(),
-                percent: u32::from(percent),
-                message: message.into(),
-            }))
-        })
-        .await
+    LSSP.manage_interactive(core, installed, host, |receipt| {
+        LSSP.install_reporting(core.clone(), "rime-lssp-download", receipt, latest_package())
     })
     .await
 }

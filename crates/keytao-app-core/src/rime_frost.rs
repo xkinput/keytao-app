@@ -1,8 +1,7 @@
 //! Downloadable Frost Pinyin releases, discovered without GitHub's API.
 
 use crate::{
-    Core, CoreError, CoreEvent,
-    events::InstallProgress,
+    Core, CoreError,
     pinyin_addons::FROST,
     scheme_host::SchemeHost,
     wanxiang::{RemotePackage, Status},
@@ -101,17 +100,8 @@ pub async fn manage_rime_frost(
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
     FROST
-        .manage_interactive(core, installed, host, |receipt| async move {
-            let core = core.clone();
-            FROST
-                .install_receipt(receipt, latest_package(), move |percent, message| {
-                    core.emit(CoreEvent::InstallProgress(InstallProgress {
-                        stage: "rime-frost-download".into(),
-                        percent: u32::from(percent),
-                        message: message.into(),
-                    }))
-                })
-                .await
+        .manage_interactive(core, installed, host, |receipt| {
+            FROST.install_reporting(core.clone(), "rime-frost-download", receipt, latest_package())
         })
         .await
 }
