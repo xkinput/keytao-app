@@ -1,6 +1,5 @@
 import 'dart:ui' show PlatformDispatcher;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -10,6 +9,7 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/shell.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
 

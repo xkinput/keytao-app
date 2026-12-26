@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -6,6 +5,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
 import 'view_fixture.dart';

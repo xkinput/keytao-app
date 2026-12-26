@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
@@ -6,6 +5,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/theme_library.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
 
@@ -38,7 +38,7 @@ Map<String, dynamic> _skin({
   'ui': {
     'effectiveColorScheme': dark ? 'dark' : 'light',
     'accentColor': accent,
-    if (uiBg != null) 'backgroundColor': uiBg,
+    'backgroundColor': ?uiBg,
   },
   'panel': {'background': panelBg, 'borderColor': _rgba(180, 184, 194)},
   'candidate': {

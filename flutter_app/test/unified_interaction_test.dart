@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -12,6 +11,7 @@ import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/theme_library.dart';
 import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
 

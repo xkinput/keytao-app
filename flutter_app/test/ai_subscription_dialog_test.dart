@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+// The dialog under test still builds flutter/material.dart widgets.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart'
+    show LinearProgressIndicator, OutlinedButton, TextField;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -12,6 +15,8 @@ import 'package:keytao/src/ui/ai_subscription_dialog.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart'
+    hide LinearProgressIndicator, OutlinedButton, TextField;
 
 import 'view_fixture.dart';
 

@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -13,6 +12,7 @@ import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
 import 'view_fixture.dart';

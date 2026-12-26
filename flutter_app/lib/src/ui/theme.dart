@@ -1,10 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-// Forui already depends on this Flutter SDK package. Its delegates localize
-// material_ui; Flutter's host and SelectableText need the SDK delegates too.
-// ignore: depend_on_referenced_packages
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:forui/forui.dart';
 
 import '../platform/window_actions.dart';
@@ -627,11 +623,7 @@ class KeyTaoTheme extends StatelessWidget {
         title: 'KeyTao',
         debugShowCheckedModeBanner: false,
         locale: const Locale('zh', 'CN'),
-        localizationsDelegates: const [
-          ...FLocalizations.localizationsDelegates,
-          GlobalMaterialLocalizations.delegate,
-          GlobalCupertinoLocalizations.delegate,
-        ],
+        localizationsDelegates: FLocalizations.localizationsDelegates,
         supportedLocales: FLocalizations.supportedLocales,
         theme: _materialTheme(palette, brightness, primary),
         themeAnimationStyle: AnimationStyle.noAnimation,
@@ -648,7 +640,14 @@ class KeyTaoTheme extends StatelessWidget {
                 BridgePlatform.windows => FPlatformVariant.windows,
                 _ => FPlatformVariant.linux,
               },
-              child: FTooltipGroup(child: FToaster(child: child!)),
+              child: FTooltipGroup(
+                child: FToaster(
+                  // ai_page.dart and ai_subscription_dialog.dart still import
+                  // package:flutter/material.dart. Drop the bridge with them.
+                  // ignore: deprecated_member_use
+                  child: MaterialUiCompatibilityBridge(child: child!),
+                ),
+              ),
             ),
           );
           if (closeWindowShortcutFor(platform) case final shortcut?) {

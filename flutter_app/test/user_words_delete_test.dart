@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/user_words.dart';
+import 'package:material_ui/material_ui.dart';
 
 const _entry = UserWordDto(id: 0, word: '测试词', code: 'csci');
 const _conflictingEntry = UserWordDto(id: 1, word: '冲突词', code: 'cfci');

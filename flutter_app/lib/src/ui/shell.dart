@@ -494,7 +494,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                         child: Column(
                           children: [
                             header,
-                            if (aiQuotaBanner != null) aiQuotaBanner,
+                            ?aiQuotaBanner,
                             Expanded(child: deck),
                           ],
                         ),

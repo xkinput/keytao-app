@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart' show TextButton;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +13,7 @@ import 'package:keytao/src/ui/about_page.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart' show TextButton;
 
 class _AboutCore implements RustLibApi {
   _AboutCore({this.installError = '安装请求已取消'});

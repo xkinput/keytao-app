@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -11,6 +10,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/user_words.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;
 
@@ -229,6 +229,31 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(core.addedSingles, isEmpty);
+  });
+
+  testWidgets('submission sheet keeps its actions above the keyboard', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.reset);
+    late BuildContext context;
+    await tester.pumpWidget(KeyTaoTheme(
+      platform: BridgePlatform.android,
+      home: Builder(builder: (value) {
+        context = value;
+        return const SizedBox();
+      }),
+    ));
+    final result = reviewDictionaryDraft(context, {
+      'items': [{'word': '合成词', 'code': 'hcce'}],
+      'conflicts': const [],
+      'warnings': const [],
+    });
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('确认提交')).bottom, lessThan(844 - 300));
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
   });
 
   testWidgets('standalone form stays open after deploy failure and retries without writing twice', (tester) async {

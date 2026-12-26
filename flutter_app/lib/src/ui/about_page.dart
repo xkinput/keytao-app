@@ -1,9 +1,9 @@
 import 'dart:io' show exit;
 
 // ignore: deprecated_member_use
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
