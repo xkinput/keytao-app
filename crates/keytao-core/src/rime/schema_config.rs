@@ -1,5 +1,5 @@
 use super::*;
-use librime_sys::{RimeApi, RimeConfig, RimeConfigIterator, rime_get_api};
+use librime_sys::{rime_get_api, RimeApi, RimeConfig, RimeConfigIterator};
 use serde_yaml::Value;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -105,8 +105,7 @@ pub(super) fn schema_key_policy_locked(schema_id: &str) -> SchemaKeyPolicy {
         {
             modifier_taps_in_config(config)
                 .or_else(|| {
-                    read_rime_config_locked(c"default", false, modifier_taps_in_config)
-                        .flatten()
+                    read_rime_config_locked(c"default", false, modifier_taps_in_config).flatten()
                 })
                 .unwrap_or_default()
         } else {
@@ -117,8 +116,7 @@ pub(super) fn schema_key_policy_locked(schema_id: &str) -> SchemaKeyPolicy {
             shortcuts,
             paging_symbol_bindings,
             shift_space_option_binding,
-            speller_alphabet: config_string_locked(config, "speller/alphabet")
-                .unwrap_or_default(),
+            speller_alphabet: config_string_locked(config, "speller/alphabet").unwrap_or_default(),
             modifier_taps,
             ..SchemaKeyPolicy::default()
         }
@@ -164,7 +162,12 @@ fn schema_binder_shortcuts_locked(
                 continue;
             };
             let actions = [
-                "send", "send_sequence", "toggle", "set_option", "unset_option", "select",
+                "send",
+                "send_sequence",
+                "toggle",
+                "set_option",
+                "unset_option",
+                "select",
             ];
             let action = actions
                 .into_iter()
@@ -186,10 +189,11 @@ fn schema_binder_shortcuts_locked(
                     SchemaShortcut::parse(&accept, &when)
                 }
                 Some("send")
-                    if config_string_locked(config, &format!("{path}/send"))
-                        .is_some_and(|target| {
+                    if config_string_locked(config, &format!("{path}/send")).is_some_and(
+                        |target| {
                             matches!(target.as_str(), "Page_Up" | "Page_Down" | "Prior" | "Next")
-                        }) =>
+                        },
+                    ) =>
                 {
                     SchemaShortcut::parse_candidate_page(&accept, &when)
                 }
@@ -237,11 +241,13 @@ fn schema_binder_shortcuts_locked(
                         continue;
                     }
                     let mut grouped = config_string_locked(config, &format!("{path}/name"))
-                        .as_ref() == Some(target);
+                        .as_ref()
+                        == Some(target);
                     while !grouped && next(&mut options) != 0 {
                         grouped = cstr_to_str(options.path)
                             .and_then(|path| config_string_locked(config, &path))
-                            .as_ref() == Some(target);
+                            .as_ref()
+                            == Some(target);
                     }
                     end(&mut options);
                     if grouped {
@@ -284,8 +290,7 @@ pub(super) fn try_read_schema_switches_locked(schema_id: &str) -> Option<Vec<Sch
                     continue;
                 };
                 let name = config_string_locked(&mut config, &format!("{path}/name"));
-                let options =
-                    config_string_list_locked(&mut config, &format!("{path}/options"));
+                let options = config_string_list_locked(&mut config, &format!("{path}/options"));
                 let states = config_string_list_locked(&mut config, &format!("{path}/states"));
                 let reset = config_int_locked(&mut config, &format!("{path}/reset"));
                 if name.is_some() || !options.is_empty() {
@@ -328,10 +333,7 @@ pub(crate) fn initialized_user_dir() -> Result<Option<PathBuf>, String> {
     Ok(Some(path.clone()))
 }
 
-pub(crate) fn setup_switch_config(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-) -> Result<(), String> {
+pub(crate) fn setup_switch_config(control_root: &Path, dirs: &RuntimeDirs) -> Result<(), String> {
     let _rime = rime_api_lock();
     if let Some(current) = initialized_user_dir()? {
         if current != dirs.user_data_dir {
@@ -403,7 +405,8 @@ pub(crate) fn set_switch_setting(
             .collect()
     };
     let previous = schema_switch_request::read_at(&dirs.user_data_dir)?;
-    let live = schema_switch_request::live_state(control_root, dirs, schema_id, previous.generation);
+    let live =
+        schema_switch_request::live_state(control_root, dirs, schema_id, previous.generation);
     // Do not replay an old App preference over a newer F4 change to another switch.
     let carry_forward = previous.options.into_keys().filter_map(|name| {
         let enabled = live.as_ref()?.option(&name)?;
@@ -431,12 +434,11 @@ pub(super) fn persist_requested_switches_locked(
         .map_err(|_| "invalid Rime schema id")?;
     unsafe {
         let api = rime_get_api();
-        let open =
-            rime_api_member!(api, config_open).ok_or("librime config API is unavailable")?;
+        let open = rime_api_member!(api, config_open).ok_or("librime config API is unavailable")?;
         let user_open = rime_api_member!(api, user_config_open)
             .ok_or("librime user config API is unavailable")?;
-        let close = rime_api_member!(api, config_close)
-            .ok_or("librime config close API is unavailable")?;
+        let close =
+            rime_api_member!(api, config_close).ok_or("librime config close API is unavailable")?;
         let set = rime_api_member!(api, config_set_bool)
             .ok_or("librime config bool setter is unavailable")?;
         let set_string = if selected_schema.is_some() {
@@ -517,10 +519,7 @@ pub(super) fn config_bool_locked(config: &mut RimeConfig, key: &str) -> Option<b
     }
 }
 
-fn config_optional_string_list_locked(
-    config: &mut RimeConfig,
-    key: &str,
-) -> Option<Vec<String>> {
+fn config_optional_string_list_locked(config: &mut RimeConfig, key: &str) -> Option<Vec<String>> {
     let Ok(key) = CString::new(key) else {
         return None;
     };

@@ -1,7 +1,7 @@
-use crate::preview;
 use super::*;
-use librime_sys::{RimeApi, rime_get_api};
-use rime_api::{KeyStatus, create_session};
+use crate::preview;
+use librime_sys::{rime_get_api, RimeApi};
+use rime_api::{create_session, KeyStatus};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,12 @@ fn ensure_learning_session_locked<'a>(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| resolved_deployed_schema_id(&runtime))
-        .or_else(|| deployed_schemas(&runtime.user_data_dir).into_iter().next().map(|s| s.id))
+        .or_else(|| {
+            deployed_schemas(&runtime.user_data_dir)
+                .into_iter()
+                .next()
+                .map(|s| s.id)
+        })
         .ok_or_else(|| "no active deployed schema".to_string())?;
     let reload_signature = ReloadStamp::current_signature(control_root);
 
@@ -171,8 +176,8 @@ fn read_learning_state(
     accepted: bool,
     committed: Option<String>,
 ) -> learning_rime::LearningRimeState {
-    let select_keys = session_select_keys(&host.session)
-        .unwrap_or_else(|| DEFAULT_SELECT_KEYS.to_string());
+    let select_keys =
+        session_select_keys(&host.session).unwrap_or_else(|| DEFAULT_SELECT_KEYS.to_string());
     let preedit = host
         .session
         .context()
@@ -288,15 +293,21 @@ pub(crate) fn learning_verify_codes(
     schema_id: Option<&str>,
     requests: &[(String, Vec<String>)],
     phrase_concats: &[(String, Vec<String>)],
-) -> Result<(String, String, HashMap<String, Vec<learning_rime::LearningVerifiedCode>>), String> {
+) -> Result<
+    (
+        String,
+        String,
+        HashMap<String, Vec<learning_rime::LearningVerifiedCode>>,
+    ),
+    String,
+> {
     let _rime = rime_api_lock();
     let mut slot = lock_ignore_poison(&LEARNING_SESSION);
     let host = ensure_learning_session_locked(&mut slot, control_root, schema_id)?;
     clear_raw_session(&host.session);
-    let select_keys = session_select_keys(&host.session)
-        .unwrap_or_else(|| DEFAULT_SELECT_KEYS.to_string());
-    let mut verified: HashMap<String, Vec<learning_rime::LearningVerifiedCode>> =
-        HashMap::new();
+    let select_keys =
+        session_select_keys(&host.session).unwrap_or_else(|| DEFAULT_SELECT_KEYS.to_string());
+    let mut verified: HashMap<String, Vec<learning_rime::LearningVerifiedCode>> = HashMap::new();
 
     for (word, codes) in requests {
         let mut found = Vec::new();

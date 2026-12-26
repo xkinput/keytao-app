@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime_log::Level;
-use librime_sys::{RimeApi, rime_get_api};
-use std::ffi::{CStr, CString, c_char};
+use librime_sys::{rime_get_api, RimeApi};
+use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -331,7 +331,12 @@ pub(crate) fn loaded_lua_is_current(user_dir: &Path) -> bool {
     signature.is_ok_and(|signature| *lock_ignore_poison(&RIME_LUA_SIGNATURE) == signature)
 }
 
-pub(super) fn setup_rime(dirs: &RuntimeDirs, log_dir: &str, deployer_only: bool, grammar_user_dir: &Path) {
+pub(super) fn setup_rime(
+    dirs: &RuntimeDirs,
+    log_dir: &str,
+    deployer_only: bool,
+    grammar_user_dir: &Path,
+) {
     let configured_log_dir = PathBuf::from(log_dir);
     let use_octagram = !deployer_only && wanxiang_grammar_enabled(grammar_user_dir);
     let log_dir = CString::new(log_dir).expect("valid log dir");

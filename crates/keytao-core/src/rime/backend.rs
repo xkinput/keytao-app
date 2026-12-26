@@ -1,8 +1,8 @@
-use crate::english_mode::EnglishBackend;
 use super::*;
+use crate::english_mode::EnglishBackend;
 use crate::runtime_log::Level;
-use librime_sys::{RimeApi, rime_get_api};
-use rime_api::{KeyEvent, KeyStatus, create_session};
+use librime_sys::{rime_get_api, RimeApi};
+use rime_api::{create_session, KeyEvent, KeyStatus};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -79,12 +79,10 @@ pub(crate) fn engine_capabilities() -> EngineCapabilities {
             rime_api_member!(api, highlight_candidate_on_current_page).is_some();
 
         EngineCapabilities {
-            candidate_selection: rime_api_member!(api, select_candidate_on_current_page)
-                .is_some(),
+            candidate_selection: rime_api_member!(api, select_candidate_on_current_page).is_some(),
             global_candidate_selection: rime_api_member!(api, select_candidate).is_some(),
             candidate_highlight,
-            candidate_deletion: rime_api_member!(api, delete_candidate_on_current_page)
-                .is_some(),
+            candidate_deletion: rime_api_member!(api, delete_candidate_on_current_page).is_some(),
             native_paging,
             commit_composition: rime_api_member!(api, commit_composition).is_some(),
             clear_composition: rime_api_member!(api, clear_composition).is_some(),
@@ -286,19 +284,28 @@ impl RimeBackend {
         }
         let symbol = char::from_u32(keycode)?;
         let policy = self.schema_key_policy(status.schema_id());
-        let bound = |key, mods| policy.paging_symbol_bindings.iter().any(|binding| {
-            binding.matches_key(key, mods)
-        });
+        let bound = |key, mods| {
+            policy
+                .paging_symbol_bindings
+                .iter()
+                .any(|binding| binding.matches_key(key, mods))
+        };
         if bound(keycode, mask) {
             return None;
         }
         if symbol == '+' && mask & RIME_MOD_SHIFT != 0 {
             if bound(u32::from(b'='), mask) {
-                return Some(PagingSymbol::Binding { keycode: u32::from(b'='), mask });
+                return Some(PagingSymbol::Binding {
+                    keycode: u32::from(b'='),
+                    mask,
+                });
             }
             let unshifted = mask & !RIME_MOD_SHIFT;
             if bound(keycode, unshifted) {
-                return Some(PagingSymbol::Binding { keycode, mask: unshifted });
+                return Some(PagingSymbol::Binding {
+                    keycode,
+                    mask: unshifted,
+                });
             }
         }
         if menu.select_keys.is_some_and(|keys| keys.contains(symbol))
@@ -309,7 +316,10 @@ impl RimeBackend {
         Some(PagingSymbol::Page(backward))
     }
 
-    pub(super) fn schema_key_policy(&self, schema_id: &str) -> std::cell::RefMut<'_, SchemaKeyPolicy> {
+    pub(super) fn schema_key_policy(
+        &self,
+        schema_id: &str,
+    ) -> std::cell::RefMut<'_, SchemaKeyPolicy> {
         let mut cached = self.schema_keys.borrow_mut();
         if cached.schema_id != schema_id {
             *cached = schema_key_policy_locked(schema_id);
@@ -398,9 +408,11 @@ impl ImeBackend for RimeBackend {
     }
 
     fn has_declared_shortcut(&self, keycode: u32, mask: u32) -> bool {
-        self.schema_keys.borrow().shortcuts.iter().any(|shortcut| {
-            (shortcut.key, shortcut.modifiers) == (keycode, mask)
-        })
+        self.schema_keys
+            .borrow()
+            .shortcuts
+            .iter()
+            .any(|shortcut| (shortcut.key, shortcut.modifiers) == (keycode, mask))
     }
 
     fn shift_switch_disabled(&self, schema: &str, keycode: u32) -> bool {
@@ -577,8 +589,7 @@ impl ImeBackend for RimeBackend {
         // SAFETY: the librime lock is held; the pointer is checked.
         unsafe {
             let api = rime_get_api();
-            if let Some(highlight) = rime_api_member!(api, highlight_candidate_on_current_page)
-            {
+            if let Some(highlight) = rime_api_member!(api, highlight_candidate_on_current_page) {
                 highlight(self.session.session_id, index);
             }
         }
@@ -725,8 +736,7 @@ impl ImeBackend for RimeBackend {
         // handing Return to the schema's editor.
         let handled = unsafe {
             let api = rime_get_api();
-            rime_api_member!(api, commit_composition)
-                .map(|commit| commit(self.session.session_id))
+            rime_api_member!(api, commit_composition).map(|commit| commit(self.session.session_id))
         };
         if handled.is_none() {
             self.session
@@ -820,9 +830,9 @@ impl ImeBackend for RimeBackend {
         let Some(user_data_dir) = self.user_data_dir.as_deref() else {
             return Vec::new();
         };
-        if let Some(dirs) = loaded_runtime().filter(|dirs| {
-            dirs.active_package_key.is_some() && dirs.user_data_dir == user_data_dir
-        }) {
+        if let Some(dirs) = loaded_runtime()
+            .filter(|dirs| dirs.active_package_key.is_some() && dirs.user_data_dir == user_data_dir)
+        {
             return resolved_deployed_schemas(&dirs);
         }
         deployed_schemas(user_data_dir)
@@ -982,7 +992,10 @@ impl EnglishBackend for RimeBackend {
     }
 }
 
-pub(super) fn select_schema_checked(session: &rime_api::Session, schema_id: &str) -> Result<(), String> {
+pub(super) fn select_schema_checked(
+    session: &rime_api::Session,
+    schema_id: &str,
+) -> Result<(), String> {
     session
         .select_schema(schema_id)
         .map_err(|error| format!("failed to select schema {schema_id}: {error:?}"))?;

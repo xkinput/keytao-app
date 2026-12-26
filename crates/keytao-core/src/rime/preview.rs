@@ -1,6 +1,6 @@
-use crate::preview;
 use super::*;
-use librime_sys::{RimeApi, rime_get_api};
+use crate::preview;
+use librime_sys::{rime_get_api, RimeApi};
 use rime_api::create_session;
 use std::path::Path;
 
@@ -27,7 +27,12 @@ pub(crate) fn preview_deployed_candidates(
         use std::os::unix::fs::MetadataExt;
 
         let identity = |path: &Path| match std::fs::metadata(path) {
-            Ok(meta) => Ok(Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))),
+            Ok(meta) => Ok(Some((
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("inspect compiled preview data: {error}")),
         };
@@ -90,8 +95,7 @@ pub(crate) fn preview_session(
     }
     let clear = unsafe {
         let api = rime_get_api();
-        let set =
-            rime_api_member!(api, set_option).ok_or("preview options API is unavailable")?;
+        let set = rime_api_member!(api, set_option).ok_or("preview options API is unavailable")?;
         set(session.session_id, c"ascii_mode".as_ptr(), 0);
         rime_api_member!(api, clear_composition).ok_or("preview clear API is unavailable")?
     };

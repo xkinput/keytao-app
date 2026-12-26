@@ -1,5 +1,5 @@
 use super::*;
-use librime_sys::{RimeApi, RimeCandidateListIterator, RimeContext, rime_get_api};
+use librime_sys::{rime_get_api, RimeApi, RimeCandidateListIterator, RimeContext};
 use std::ffi::CStr;
 
 /// Snapshot after a state-changing call: takes the pending commit with it.

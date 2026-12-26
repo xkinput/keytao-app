@@ -2,8 +2,8 @@ use super::*;
 use librime_sys::RimeApi;
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
 
 /// librime makes no thread-safety promise: `Service` keeps its session map,
 /// `ConfigComponent` its config cache and `DictionaryComponent` its table and

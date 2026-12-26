@@ -1,13 +1,13 @@
 use super::*;
 use crate::runtime_log::Level;
-use librime_sys::{RimeApi, rime_get_api};
-use rime_api::create_session;
-use std::collections::HashSet;
-use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::{Path, PathBuf};
-use std::time::Instant;
 #[cfg(not(target_os = "android"))]
 use librime_sys::RimeConfig;
+use librime_sys::{rime_get_api, RimeApi};
+use rime_api::create_session;
+use std::collections::HashSet;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 fn capture_deployment_log(user_dir: &Path) -> deployment_log::DeploymentLog {
     // glog keeps the first setup's directory across runtime switches.
@@ -83,9 +83,7 @@ pub fn deploy_for_process(
             } else {
                 Ok(None)
             }
-            .map_err(|error| {
-                deploy_log.failure_message(Some(&format!("依赖部署失败：{error}")))
-            })?;
+            .map_err(|error| deploy_log.failure_message(Some(&format!("依赖部署失败：{error}"))))?;
             let deployed = if let Some(deployed) = deployed {
                 deployed
             } else {
@@ -419,10 +417,7 @@ fn prepare_missing_desktop_schemas(user_dir: &Path, shared_dir: &Path) -> Result
             initialize(std::ptr::null_mut());
         }
         deploy_config_file("default.yaml", "config_version")?;
-        write_effective_default_schema_list(
-            user_dir,
-            &effective_schema_list(user_dir, schemas),
-        )?;
+        write_effective_default_schema_list(user_dir, &effective_schema_list(user_dir, schemas))?;
     }
     Ok(())
 }
@@ -454,8 +449,7 @@ fn deploy_desktop_selective(
     update_neutral_grammar(user_dir, false);
     let result = (|| {
         deploy_config_file("default.yaml", "config_version")?;
-        let deployed =
-            deploy_desktop_schema_dependencies(user_dir, Some(changed), package_shared)?;
+        let deployed = deploy_desktop_schema_dependencies(user_dir, Some(changed), package_shared)?;
         let _rime = rime_api_lock();
         unsafe {
             let api = rime_get_api();
@@ -651,18 +645,18 @@ fn deploy_listed_schema_at(
     let log = capture_deployment_log(user_dir);
     let compiled = compiled_schema_path(user_dir, schema_id)?;
     // librime can leave a previous build behind when a new config fails to compile.
-    if !shared_dir.is_some_and(|shared| {
-        schema_inputs::schema_input_is_current(user_dir, schema_id, shared)
-    }) {
+    if !shared_dir
+        .is_some_and(|shared| schema_inputs::schema_input_is_current(user_dir, schema_id, shared))
+    {
         remove_rime_build_artifact(&compiled)?;
     }
     #[cfg(target_os = "android")]
-    let _dictionary_override =
-        if source.is_file() && user_dir.join("liangfen.dict.yaml").is_file() {
-            prepare_android_auxiliary_dictionary(user_dir, schema_id)?
-        } else {
-            None
-        };
+    let _dictionary_override = if source.is_file() && user_dir.join("liangfen.dict.yaml").is_file()
+    {
+        prepare_android_auxiliary_dictionary(user_dir, schema_id)?
+    } else {
+        None
+    };
     let result = if source.is_file() {
         deploy_schema_file(&source).and_then(|()| require_compiled_schema(&compiled, schema_id))
     } else {
@@ -1049,8 +1043,7 @@ mod tests {
                     .unwrap())()
             };
             let user: serde_yaml::Value =
-                serde_yaml::from_slice(&std::fs::read(root.join("user.yaml")).unwrap())
-                    .unwrap();
+                serde_yaml::from_slice(&std::fs::read(root.join("user.yaml")).unwrap()).unwrap();
             assert_eq!(
                 user["var"]["previously_selected_schema"].as_str(),
                 Some(expected)
@@ -1071,7 +1064,10 @@ mod tests {
             let directory = root.join(index.to_string());
             std::fs::create_dir_all(&directory).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "rime::deploy::tests::deployment_validation_restores_the_intended_schema"])
+                .args([
+                    "--exact",
+                    "rime::deploy::tests::deployment_validation_restores_the_intended_schema",
+                ])
                 .env(CASE_ENV, index.to_string())
                 .env(ROOT_ENV, &directory)
                 .output()

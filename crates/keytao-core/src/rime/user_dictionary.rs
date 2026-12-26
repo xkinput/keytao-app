@@ -1,10 +1,10 @@
 use super::*;
-use librime_sys::{RimeApi, RimeConfig, RimeLeversApi, RimeUserDictIterator, rime_get_api};
+use librime_sys::{rime_get_api, RimeApi, RimeConfig, RimeLeversApi, RimeUserDictIterator};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 pub(super) struct UserDictionaryCache {
     pub(super) user_data_dir: Option<PathBuf>,
@@ -12,13 +12,14 @@ pub(super) struct UserDictionaryCache {
     pub(super) source_available: bool,
 }
 
-pub(super) static USER_DICTIONARY_CACHE: LazyLock<Mutex<UserDictionaryCache>> = LazyLock::new(|| {
-    Mutex::new(UserDictionaryCache {
-        user_data_dir: None,
-        entries: HashMap::new(),
-        source_available: false,
-    })
-});
+pub(super) static USER_DICTIONARY_CACHE: LazyLock<Mutex<UserDictionaryCache>> =
+    LazyLock::new(|| {
+        Mutex::new(UserDictionaryCache {
+            user_data_dir: None,
+            entries: HashMap::new(),
+            source_available: false,
+        })
+    });
 
 pub(super) fn schema_user_dictionary_names_locked(schema_id: &str) -> Vec<String> {
     let Ok(schema_id) = CString::new(schema_id) else {

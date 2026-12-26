@@ -1,3 +1,5 @@
+use super::*;
+use librime_sys::{rime_get_api, RimeApi};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CStr;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -7,8 +9,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
-use super::*;
-use librime_sys::{RimeApi, rime_get_api};
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 extern "C" {
@@ -468,8 +468,7 @@ fn current_windows_module_dir() -> Option<PathBuf> {
     let address = current_windows_module_dir as *const () as usize as *const u16;
     let ok = unsafe {
         GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             address,
             &mut module,
         )
@@ -479,8 +478,8 @@ fn current_windows_module_dir() -> Option<PathBuf> {
     }
 
     let mut buffer = vec![0u16; 32768];
-    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) }
-        as usize;
+    let len =
+        unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     if len == 0 || len >= buffer.len() {
         return None;
     }
