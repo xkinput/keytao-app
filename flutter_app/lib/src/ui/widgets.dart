@@ -108,6 +108,7 @@ class EyebrowLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     header: true,
+    headingLevel: 2,
     child: Text(
       label,
       style: context.theme.typography.body.sm.copyWith(

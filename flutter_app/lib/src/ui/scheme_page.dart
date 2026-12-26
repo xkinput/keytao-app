@@ -894,6 +894,7 @@ class _CardShelfState extends State<_CardShelf> {
       );
       final title = Semantics(
         header: true,
+        headingLevel: 2,
         child: Text(
           widget.title,
           style: context.theme.typography.display.sm.copyWith(
