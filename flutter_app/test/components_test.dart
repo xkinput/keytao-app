@@ -238,6 +238,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(value, '自动');
       expect(option('自动'), isSemantics(isChecked: true));
+
+      // Muted text would be too weak on a hero card.
+      await show(
+        tester,
+        AppCard(
+          look: CardLook.hero,
+          children: [
+            Segmented(
+              label: '状态',
+              options: const {true: '中', false: '英'},
+              value: true,
+              onChanged: (_) {},
+            ),
+          ],
+        ),
+      );
+      final other = find.text('英').last;
+      expect(
+        tester.widget<Text>(other).style!.color,
+        AppPalette.of(tester.element(other)).ink,
+      );
       handle.dispose();
     });
 

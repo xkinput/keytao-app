@@ -77,9 +77,11 @@ class AppPalette {
       heroGround = look.heroGround,
       heroGlows = look.hero,
       ambientGlows = look.ambient,
-      fade = Color.alphaBlend(
-        look.ambient[2].color.withValues(alpha: look.ambient[2].color.a / 2),
-        look.ground,
+      fade = _fade(
+        _over(
+          look.ground,
+          look.ambient[2].color.withValues(alpha: look.ambient[2].color.a / 2),
+        ),
       ),
       scrim = look.scrim,
       _shadow = look.shadow,
@@ -94,6 +96,16 @@ class AppPalette {
   static Color _over(Color under, Color fill) => Color.alphaBlend(fill, under);
   static Color _onCard(_Look look, Color fill) =>
       _over(_over(look.ground, look.surface), fill);
+
+  static LinearGradient _fade(Color color) => LinearGradient(
+    begin: Alignment.bottomCenter,
+    end: Alignment.topCenter,
+    stops: const [0, .34, .68, 1],
+    colors: [
+      for (final alpha in const [.94, .8, .4, 0.0])
+        color.withValues(alpha: alpha),
+    ],
+  );
 
   final Brightness brightness;
 
@@ -158,8 +170,8 @@ class AppPalette {
   final Color heroGround;
   final List<AppGlow> heroGlows, ambientGlows;
 
-  /// Ground colour at the bottom of the window, under the navigation bar.
-  final Color fade;
+  /// Lets content fade out under the bottom navigation, 112 high.
+  final LinearGradient fade;
   final Color scrim;
 
   final Color _shadow;

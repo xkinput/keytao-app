@@ -500,16 +500,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
         child: IgnorePointer(
           child: Builder(
             builder: (context) => DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    AppPalette.of(context).fade.withValues(alpha: 0),
-                    AppPalette.of(context).fade,
-                  ],
-                ),
-              ),
+              decoration: BoxDecoration(gradient: AppPalette.of(context).fade),
             ),
           ),
         ),
