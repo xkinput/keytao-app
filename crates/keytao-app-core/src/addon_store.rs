@@ -909,13 +909,6 @@ fn migrate_inner(core: &Core, root: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn project_legacy_for_isolation(core: &Core, root: &Path) -> Result<(), CoreError> {
-    let _guard = operation();
-    migrate_legacy(core, root)
-}
-
 fn legacy_receipt(root: &Path, id: &str, name: &str) -> Result<Option<Vec<u8>>, CoreError> {
     let legacy = safe_path(root, name).map_err(CoreError::Other)?;
     if fs::metadata(&legacy).is_ok_and(|m| m.len() > 1024 * 1024) {
@@ -932,25 +925,6 @@ fn legacy_receipt(root: &Path, id: &str, name: &str) -> Result<Option<Vec<u8>>, 
         }
         Err(error) => Err(error.into()),
     }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn unprojected_legacy_addons(
-    core: &Core, root: &Path,
-) -> Result<BTreeMap<String, Vec<ManifestFile>>, CoreError> {
-    let store = PackageStore::new(core);
-    let mut addons = BTreeMap::new();
-    for (&id, &name) in IDS.iter().zip(LEGACY_RECEIPTS) {
-        if store.checked_addon_path(id)?.try_exists()? {
-            continue;
-        }
-        if let Some(bytes) = legacy_receipt(root, id, name)? {
-            let document = serde_json::from_slice(&bytes)?;
-            addons.insert(id.to_owned(), parse_manifest(&document, id).map_err(CoreError::Other)?);
-        }
-    }
-    Ok(addons)
 }
 
 #[cfg(test)]

@@ -1,7 +1,11 @@
 //! Exercise reloads and contention with isolated native fixtures and runtime locks.
 
 use super::*;
-use std::sync::mpsc;
+use serde_yaml::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[path = "../tests/support/smoke_fixture.rs"]
 mod smoke_fixture;
@@ -253,7 +257,7 @@ fn package_stamp_reloads_live_sessions_and_preserves_each_schema() {
     assert!(gate.pending().is_none());
     assert!(runtime.generation() > generation);
     assert_eq!(
-        desktop::initialized_user_dir().unwrap().unwrap(),
+        rime::initialized_user_dir().unwrap().unwrap(),
         addon_dirs.user_data_dir
     );
     assert_eq!(session.current_schema().unwrap().id, "keytao_c");
@@ -627,7 +631,7 @@ fn lua_file_regeneration_does_not_wait_for_librime() {
         .to_string(),
     )
     .unwrap();
-    let rime = desktop::rime_api_lock();
+    let rime = rime::rime_api_lock();
     let (sent, received) = mpsc::channel();
     let root = dir.clone();
     let worker = std::thread::spawn(move || {
@@ -1489,8 +1493,8 @@ fn ui_session_operations_do_not_wait_for_a_deployment_write_lock() {
         let enter_forwarded = ui_session.process_enter().is_none();
         let empty = ui_session.state();
         let candidates_hidden = empty.preedit.is_empty() && empty.candidates.is_empty();
-        let paging_disabled = !ui_session.supports_native_paging();
-        let selection_disabled = !ui_session.supports_candidate_selection();
+        let paging_disabled = !ui_session.capabilities().native_paging;
+        let selection_disabled = !ui_session.capabilities().candidate_selection;
         let policy_deferred = ui_session
             .set_input_policy(InputContextPolicy::sensitive())
             .is_none();

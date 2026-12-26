@@ -20,7 +20,7 @@ pub const PREVIEW_SUBCOMMAND: &str = "--preview-candidates";
 pub const REDEPLOY_REQUEST_FILE: &str = ".keytao-redeploy";
 pub use crate::lua_action::{
     ACTION_REQUEST_FILE, PENDING_APP_ACTION_FILE, LuaActionRequest, claim_lua_action,
-    claim_pending_app_action, stage_pending_app_action,
+    claim_pending_app_action,
 };
 const PACKAGE_DEPLOY_ARG: &str = "--packages";
 const PROGRESS_VERSION_ENV: &str = "KEYTAO_DEPLOY_PROGRESS_VERSION";
@@ -157,10 +157,6 @@ pub fn claim_redeploy_request(control_root: &Path) -> bool {
 
 /// Handle `--deploy`, `--reload`, or `--deploy --packages`; pass the code to [`exit_deploy_child`].
 /// No engine session or caller-supplied data paths are accepted.
-pub fn run_deploy_child_main() -> i32 {
-    run_deploy_child_main_with_prepare(|_| Ok(()))
-}
-
 pub fn run_deploy_child_main_with_prepare(
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> i32 {
@@ -241,7 +237,7 @@ pub fn run_preview_child_main() -> i32 {
             let snapshot_ready = (std::env::var(PREVIEW_SNAPSHOT_PROGRESS_ENV).as_deref()
                 == Ok("1"))
                 .then_some(snapshot_ready);
-            crate::desktop::preview_deployed_candidates(&user_dir, request, snapshot_ready)
+            crate::rime::preview_deployed_candidates(&user_dir, request, snapshot_ready)
         },
     )
 }
@@ -554,15 +550,6 @@ pub fn run_deploy_child(exe: &Path, timeout: Duration) -> Result<(), String> {
     run_deploy_child_with_progress(exe, timeout, |_| {})
 }
 
-/// Execute a trusted binary with one subcommand, using the deployment protocol.
-pub fn run_deploy_child_with_subcommand(
-    exe: &Path,
-    subcommand: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    run_deploy_child_command_with_subcommand(&mut Command::new(exe), subcommand, timeout, |_| {})
-}
-
 /// Like [`run_deploy_child`], forwarding progress on the calling thread.
 /// The callback must return promptly so the timeout can be enforced.
 pub fn run_deploy_child_with_progress(
@@ -848,7 +835,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             if mode == "changed-model" {
                 let model = directory.join(crate::WANXIANG_GRAMMAR_FILE);
-                let result = crate::desktop::preview_deployed_candidates(
+                let result = crate::rime::preview_deployed_candidates(
                     &directory,
                     &PreviewRequest::default(),
                     Some(&mut || std::fs::write(&model, b"new model").map_err(|e| e.to_string())),
@@ -859,12 +846,12 @@ mod tests {
                 exit_deploy_child(0);
             }
             let preview = if mode == "live" {
-                crate::desktop::setup_only(
+                crate::rime::setup_only(
                     directory.to_string_lossy().into_owned(),
                     directory.to_string_lossy().into_owned(),
                 )
                 .unwrap();
-                crate::desktop::preview_session(
+                crate::rime::preview_session(
                     "keytao_preview",
                     &PreviewRequest { page_size: Some(3) },
                     false,
@@ -883,7 +870,7 @@ mod tests {
                         &mut input.as_bytes(),
                         &mut output,
                         |request, _| {
-                            crate::desktop::preview_deployed_candidates(&directory, request, None)
+                            crate::rime::preview_deployed_candidates(&directory, request, None)
                         },
                     ),
                     0,
@@ -1874,7 +1861,7 @@ printf '%s\n' '{"preview":{"candidates":[],"page_size":1}}' '{"ok":true}'
         assert_eq!(crate::lua_action::claim_quick_add_action(&root), Some(edit));
         assert_eq!(crate::lua_action::claim_quick_add_action(&root), Some(insert));
         assert!(crate::lua_action::claim_quick_add_action(&root).is_none());
-        stage_pending_app_action(&root, &claimed);
+        crate::lua_action::stage_pending_app_action(&root, &claimed);
         let pending = claim_pending_app_action(&root).expect("pending claimed");
         assert_eq!(pending, claimed);
         assert!(claim_pending_app_action(&root).is_none());
@@ -1885,7 +1872,7 @@ printf '%s\n' '{"preview":{"candidates":[],"page_size":1}}' '{"ok":true}'
             assert!(claim_lua_action(&root).is_none());
             crate::lua_action::stage_quick_add_action(&root, &request).unwrap();
             assert_eq!(crate::lua_action::claim_quick_add_action(&root), Some(request.clone()));
-            stage_pending_app_action(&root, &request);
+            crate::lua_action::stage_pending_app_action(&root, &request);
             assert_eq!(claim_pending_app_action(&root), Some(request.clone()));
             let unbound = LuaActionRequest { package_key: None, ..request };
             assert!(crate::lua_action::stage_quick_add_action(&root, &unbound).is_err());

@@ -10,7 +10,8 @@ use std::{
 const RECEIPT_FILE: &str = ".keytao-schema-inputs.json";
 
 /// Save source/output hashes only after the deployment has fully succeeded.
-pub fn record_schema_input_fingerprints(root: &Path, deployed: &[String]) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn record_schema_input_fingerprints(root: &Path, deployed: &[String]) -> Result<(), String> {
     record_resolved_schema_input_fingerprints(root, deployed, None)
 }
 
@@ -315,13 +316,7 @@ mod tests {
     #[test]
     fn user_dictionary_cache_only_skips_exiting_deploy_processes() {
         assert!(DeployProcess::InProcess.needs_user_dictionary_cache());
-        for process in [
-            DeployProcess::DeployChild,
-            DeployProcess::AndroidDeployer,
-            DeployProcess::PublicDeploy,
-        ] {
-            assert!(!process.needs_user_dictionary_cache());
-        }
+        assert!(!DeployProcess::PublicDeploy.needs_user_dictionary_cache());
     }
 
     #[test]

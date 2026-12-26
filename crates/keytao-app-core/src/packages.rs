@@ -1654,28 +1654,11 @@ mod removal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppEnv, CoreEvent, EventSink, Platform};
+    use crate::{
+        AppEnv, Platform,
+        tests::{NullSink, archive_contents, open_android_core as open_core},
+    };
     use std::{io::Write, sync::Arc};
-
-    struct NullSink;
-
-    impl EventSink for NullSink {
-        fn emit(&self, _: CoreEvent) {}
-    }
-
-    fn open_core(path: &Path) -> Arc<Core> {
-        Core::new(
-            AppEnv {
-                data_dir: path.into(),
-                cache_dir: path.join("cache"),
-                resource_dir: path.join("resources"),
-                app_version: "test".into(),
-                platform: Platform::Android,
-            },
-            Arc::new(NullSink),
-        )
-        .unwrap()
-    }
 
     fn legacy_active_state(core: &Core, key: &str, version: &str) {
         core.update_state(|state| {
@@ -2239,21 +2222,6 @@ end
             assert!(core.state().installed_packages.is_empty());
             assert!(!PackageStore::new(&core).package_path("txjx").exists());
         }
-    }
-
-    fn archive_contents(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-        (0..archive.len())
-            .filter_map(|index| {
-                let mut file = archive.by_index(index).unwrap();
-                if file.is_dir() {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                Some((file.name().into(), bytes))
-            })
-            .collect()
     }
 
     fn user_words_package() -> Vec<u8> {

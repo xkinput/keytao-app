@@ -11,6 +11,22 @@ const DOWNLOAD_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const ALGEBRA: &str =
     "base:\n  全拼: {__append: [derive/^a$/ab/]}\npro:\n  小鹤双拼: {__append: [derive/^a$/ab/]}\n  自然码: {__append: [derive/^a$/ab/]}\n  直接辅助:\n    __append:\n      - abbrev/^([a-z◯]+)(\\d?);([a-z])([a-z]).*$/$1$3$4/\n";
 
+impl InstallReceipt {
+    /// Copies staged sources into the Rime root like releases before isolated packages.
+    pub(crate) fn install_flat(&mut self, files: &[InstalledFile]) {
+        for file in files {
+            if matches!(
+                file.path.as_str(),
+                "default.yaml" | "default.custom.yaml" | "default-custom.yaml" | "grammar.custom.yaml"
+            ) {
+                continue;
+            }
+            let source = self.work.join("files").join(&file.path);
+            self.replace(&file.path, &source, file.sha256.clone()).unwrap();
+        }
+    }
+}
+
 fn fixture_package() -> RemotePackage {
     RemotePackage {
         version: VERSION.into(),
@@ -77,161 +93,6 @@ fn grammar_fixture(receipt: &InstallReceipt) -> (PathBuf, RemotePackage) {
         download_bytes: Some(fs::metadata(&path).unwrap().len()),
     };
     (path, package)
-}
-
-fn install_grammar_fixture(root: &Path) -> InstallReceipt {
-    let mut receipt = InstallReceipt::new(root).unwrap();
-    let (path, package) = grammar_fixture(&receipt);
-    commit_grammar(&mut receipt, Some((&path, &package)), true, true).unwrap();
-    receipt
-}
-
-#[test]
-fn grammar_install_remove_and_rollback_use_tiny_root_model_and_manifest_receipt() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "flypy")
-        .finish()
-        .unwrap();
-    install_grammar_fixture(&root.path).finish().unwrap();
-    let model = root.path.join(GRAMMAR_FILE);
-    assert_eq!(fs::read(&model).unwrap(), b"tiny fake grammar fixture");
-    let status = grammar_status(&root.path).unwrap();
-    assert!(status.installed);
-    assert_eq!(status.version, "LTS@fixture");
-    assert_eq!(status.size, 25);
-    let manifest = read_manifest(&root.path).unwrap().unwrap();
-    assert!(manifest.includes_grammar);
-    assert_eq!(manifest.grammar.unwrap().size, 25);
-    let original_schema = fs::read(root.path.join("wanxiang.schema.yaml")).unwrap();
-    let original_manifest = fs::read(root.path.join(MANIFEST)).unwrap();
-    for finish in [false, true] {
-        let mut receipt = InstallReceipt::new(&root.path).unwrap();
-        commit_grammar(&mut receipt, None, false, true).unwrap();
-        assert!(!model.exists());
-        let schema = fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap();
-        assert!(schema.contains("language: \"\""));
-        assert!(
-            read_manifest(&root.path)
-                .unwrap()
-                .unwrap()
-                .grammar
-                .is_none()
-        );
-        if finish {
-            receipt.finish().unwrap();
-        } else {
-            drop(receipt);
-            assert_eq!(fs::read(&model).unwrap(), b"tiny fake grammar fixture");
-            assert_eq!(
-                fs::read(root.path.join("wanxiang.schema.yaml")).unwrap(),
-                original_schema
-            );
-            assert_eq!(
-                fs::read(root.path.join(MANIFEST)).unwrap(),
-                original_manifest
-            );
-        }
-    }
-    assert!(!grammar_status(&root.path).unwrap().installed);
-}
-
-#[test]
-fn grammar_install_upgrades_old_owned_schema_with_upstream_defaults() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "base")
-        .finish()
-        .unwrap();
-    let schema = BASIC_SCHEMA.replace("  max_homophones: 8\n", "");
-    let schema = schema
-        .lines()
-        .filter(|line| !line.contains("collocation_") && !line.contains("rear_penalty"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let schema_path = root.path.join("wanxiang.schema.yaml");
-    fs::write(&schema_path, schema).unwrap();
-    let mut manifest = read_manifest(&root.path).unwrap().unwrap();
-    let file = manifest
-        .files
-        .iter_mut()
-        .find(|file| file.path == "wanxiang.schema.yaml")
-        .unwrap();
-    (file.sha256, file.size) = fingerprint(&schema_path).unwrap();
-    fs::write(
-        root.path.join(MANIFEST),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    install_grammar_fixture(&root.path).finish().unwrap();
-    let schema: serde_yaml::Value =
-        serde_yaml::from_slice(&fs::read(&schema_path).unwrap()).unwrap();
-    assert_eq!(schema["grammar"]["language"], GRAMMAR_LANGUAGE);
-    for (key, value) in [
-        ("collocation_max_length", 6),
-        ("collocation_min_length", 2),
-        ("collocation_penalty", -14),
-        ("non_collocation_penalty", -6),
-        ("weak_collocation_penalty", -100),
-        ("rear_penalty", -18),
-    ] {
-        assert_eq!(schema["grammar"][key], value);
-    }
-    assert_eq!(schema["translator"]["contextual_suggestions"], false);
-    assert_eq!(schema["translator"]["max_homophones"], 8);
-    assert!(grammar_schema(BASIC_SCHEMA, false).contains("language: \"\""));
-}
-
-#[test]
-fn grammar_updates_keep_model_and_receipt_and_uninstall_removes_both() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "base")
-        .finish()
-        .unwrap();
-    install_grammar_fixture(&root.path).finish().unwrap();
-    for variant in ["base", "flypy", "zrm"] {
-        install_variant_fixture(&root.path, variant)
-            .finish()
-            .unwrap();
-        assert_eq!(
-            fs::read(root.path.join(GRAMMAR_FILE)).unwrap(),
-            b"tiny fake grammar fixture"
-        );
-        let manifest = read_manifest(&root.path).unwrap().unwrap();
-        assert!(manifest.includes_grammar);
-        assert_eq!(manifest.grammar.unwrap().version, "LTS@fixture");
-        let schema = fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap();
-        assert_eq!(
-            schema.contains("language: wanxiang-lts-zh-hans"),
-            grammar_supported()
-        );
-    }
-    let removal = uninstall(&root.path).unwrap();
-    assert!(!root.path.join(GRAMMAR_FILE).exists());
-    assert!(!root.path.join(MANIFEST).exists());
-    removal.rollback().unwrap();
-    assert!(grammar_status(&root.path).unwrap().installed);
-    uninstall(&root.path).unwrap().finish().unwrap();
-    assert!(!root.path.join(GRAMMAR_FILE).exists());
-    assert!(!root.path.join(MANIFEST).exists());
-}
-
-#[test]
-fn grammar_rejects_edited_schema_before_moving_model() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "base")
-        .finish()
-        .unwrap();
-    let schema = root.path.join("wanxiang.schema.yaml");
-    fs::write(&schema, "private edits").unwrap();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let (path, package) = grammar_fixture(&receipt);
-    assert!(
-        commit_grammar(&mut receipt, Some((&path, &package)), true, true)
-            .unwrap_err()
-            .contains("已修改")
-    );
-    drop(receipt);
-    assert!(!root.path.join(GRAMMAR_FILE).exists());
-    assert_eq!(fs::read_to_string(schema).unwrap(), "private edits");
 }
 
 #[test]
@@ -302,16 +163,6 @@ async fn grammar_stream_cancel_removes_partial_download_without_network() {
     .await;
     assert_eq!(result.unwrap_err(), crate::download::DOWNLOAD_CANCELLED);
     assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0);
-}
-
-fn commit_fixture(receipt: &mut InstallReceipt, files: Vec<InstalledFile>) -> Result<(), String> {
-    commit_files(
-        receipt,
-        files,
-        &fixture_package(),
-        DOWNLOAD_SHA256.into(),
-        "base",
-    )
 }
 
 #[test]
@@ -417,7 +268,7 @@ fn latest_release_redirect_rejects_missing_tags_and_unexpected_targets() {
 }
 
 #[test]
-fn install_survives_a_failed_version_lookup_and_records_an_unknown_version() {
+fn install_survives_a_failed_version_lookup() {
     let package = package_for_install(Err("version lookup unavailable".into()), "base").unwrap();
     assert!(package.version.is_empty());
     assert_eq!(package.source, RELEASE_LATEST);
@@ -425,21 +276,6 @@ fn install_survives_a_failed_version_lookup_and_records_an_unknown_version() {
         package.download_url,
         "https://github.com/amzxyz/rime-wanxiang/releases/latest/download/rime-wanxiang-base.zip"
     );
-    let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_files(
-        &mut receipt,
-        files,
-        &package,
-        DOWNLOAD_SHA256.into(),
-        "base",
-    )
-    .unwrap();
-    receipt.finish().unwrap();
-    let status = status_at(&root.path);
-    assert!(status.installed);
-    assert!(status.version.is_empty());
 }
 
 struct TestRoot {
@@ -575,25 +411,14 @@ fn archive_at(path: &Path, entries: &[(&str, &str)]) {
     fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
 }
 
-fn stage_fixture(receipt: &InstallReceipt, extra: &[(&str, &str)]) -> Vec<InstalledFile> {
-    stage_variant_fixture(receipt, extra, "base")
-}
-
-fn stage_variant_fixture(
-    receipt: &InstallReceipt,
-    extra: &[(&str, &str)],
-    variant: &str,
-) -> Vec<InstalledFile> {
+/// Portable package layout written by releases before the upstream sources were installed.
+fn stage_variant_fixture(receipt: &InstallReceipt, variant: &str) -> Vec<InstalledFile> {
     let source = variant_source(variant).unwrap();
     let suffix = match source {
         "wanxiang_pro" | "wanxiang_pure" => ".pro",
         "wanxiang_lite" => ".lite",
         _ => "",
     };
-    let dictionaries: Vec<_> = DICTIONARIES
-        .iter()
-        .map(|name| format!("dicts/{name}{suffix}.dict.yaml"))
-        .collect();
     let dictionary = format!(
         "---\nname: {source}\nversion: '1'\nimport_tables:\n{}...\n甲\ta\t1\n",
         DICTIONARIES
@@ -601,56 +426,41 @@ fn stage_variant_fixture(
             .map(|name| format!("  - dicts/{name}{suffix}\n"))
             .collect::<String>()
     );
-    let schema_name = format!("{source}.schema.yaml");
-    let dictionary_name = format!("{source}.dict.yaml");
-    let schema = format!("schema: {{schema_id: {source}, name: Fixture, version: '1'}}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\nspeller: {{alphabet: abcde}}\ngrammar: {{language: wanxiang-lts-zh-hans}}\ntranslator: {{dictionary: wanxiang, enable_user_dict: false}}\n");
-    let table_contents: Vec<_> = dictionaries.iter().map(|file| {
-        let name = file.trim_end_matches(".dict.yaml");
-        format!("---\nname: {name}\nversion: '1'\n...\n乙\tb\t1\n")
-    }).collect();
-    let mut entries: Vec<_> = [
-        schema_name.as_str(),
-        dictionary_name.as_str(),
-        "wanxiang_algebra.yaml",
-    ]
-    .into_iter()
-    .map(|name| {
+    let mut entries: Vec<(String, String)> = vec![
+        ("wanxiang.schema.yaml".into(), String::new()),
+        ("wanxiang.dict.yaml".into(), dictionary),
+        ("wanxiang_algebra.yaml".into(), ALGEBRA.into()),
+        (NOTICE.into(), "fixture notice".into()),
+    ];
+    entries.extend(DICTIONARIES.iter().map(|name| {
         (
-            name,
-            if name == dictionary_name {
-                dictionary.as_str()
-            } else if name == "wanxiang_algebra.yaml" {
-                ALGEBRA
-            } else {
-                schema.as_str()
-            },
+            format!("wanxiang-dicts/{name}{suffix}.dict.yaml"),
+            format!("---\nname: dicts/{name}{suffix}\nversion: '1'\n...\n乙\tb\t1\n"),
         )
-    })
-    .collect();
-    entries.extend(
-        dictionaries
-            .iter()
-            .zip(&table_contents)
-            .map(|(name, content)| (name.as_str(), content.as_str())),
-    );
-    entries.extend(extra.iter().copied());
-    let archive = receipt.work.join("fixture.zip");
-    archive_at(&archive, &entries);
-    extract(
-        &archive,
-        &receipt.work.join("files"),
-        &fixture_package(),
-        variant,
-    )
-    .unwrap()
-}
-
-fn install_variant_fixture(root: &Path, variant: &str) -> InstallReceipt {
-    install_variant_receipt(InstallReceipt::new(root).unwrap(), variant)
+    }));
+    if variant == "flypy" {
+        entries.push((FLYPY_PATCH.into(), FLYPY_CUSTOM.into()));
+    }
+    let stage = receipt.work.join("files");
+    entries
+        .into_iter()
+        .map(|(name, content)| {
+            let path = stage.join(&name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            adapt_source(&name, &path, variant).unwrap();
+            let (sha256, size) = fingerprint(&path).unwrap();
+            InstalledFile {
+                path: name,
+                sha256,
+                size,
+            }
+        })
+        .collect()
 }
 
 fn install_variant_receipt(mut receipt: InstallReceipt, variant: &str) -> InstallReceipt {
-    let files = stage_variant_fixture(&receipt, &[], variant);
+    let files = stage_variant_fixture(&receipt, variant);
     commit_files(
         &mut receipt,
         files,
@@ -1331,580 +1141,51 @@ async fn stored_wanxiang_updates_and_rolls_back_grammar_without_copying_the_mode
 }
 
 #[test]
-fn uninstall_preserves_a_modified_grammar_model() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "base")
-        .finish()
-        .unwrap();
-    install_grammar_fixture(&root.path).finish().unwrap();
-    fs::write(root.path.join(GRAMMAR_FILE), b"user model").unwrap();
-    uninstall(&root.path).unwrap().finish().unwrap();
-    assert_eq!(
-        fs::read(root.path.join(GRAMMAR_FILE)).unwrap(),
-        b"user model"
-    );
-}
-
-#[test]
-fn identical_main_owned_sources_are_rejected_before_addon_changes() {
-    let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_variant_fixture(&receipt, &[], "base");
-    let source = receipt.work.join("files/wanxiang.dict.yaml");
-    fs::copy(&source, root.path.join("wanxiang.dict.yaml")).unwrap();
-    receipt
-        .other_owners
-        .insert("wanxiang.dict.yaml".into(), "main".into());
-    let original = fs::read(root.path.join("wanxiang.dict.yaml")).unwrap();
-    assert!(
-        commit_fixture(&mut receipt, files)
-            .unwrap_err()
-            .contains("main")
-    );
-    assert_eq!(
-        fs::read(root.path.join("wanxiang.dict.yaml")).unwrap(),
-        original
-    );
-    assert!(!root.path.join("wanxiang.schema.yaml").exists());
-}
-
-#[test]
-fn preflight_owner_formats_package_display_name_instead_of_key() {
-    let root = TestRoot::new();
-    let store = keytao_core::package_store::root(&root.path);
-    fs::create_dir_all(store.join("local/local-custom")).unwrap();
-    fs::write(
-        store.join("local/local-custom/package.json"),
-        r#"{"scheme_key":"local-custom","version":"1","source":"local","display_name":"我的自制方案","manifest":{}}"#,
-    )
-    .unwrap();
-
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    receipt
-        .other_owners
-        .insert("a.yaml".into(), "keytao".into());
-    receipt
-        .other_owners
-        .insert("b.yaml".into(), "local-custom".into());
-
-    let err_builtin = receipt.preflight_owner("a.yaml").unwrap_err();
-    assert!(err_builtin.contains("键道6"), "{err_builtin}");
-    assert!(!err_builtin.contains("keytao"), "{err_builtin}");
-
-    let err_local = receipt.preflight_owner("b.yaml").unwrap_err();
-    assert!(err_local.contains("我的自制方案"), "{err_local}");
-    assert!(!err_local.contains("local-custom"), "{err_local}");
-}
-
-#[test]
-fn flypy_installs_own_double_pinyin_patch_transactionally() {
-    let root = TestRoot::new();
-    let custom_path = root.path.join("keytao_wanxiang_flypy.yaml");
-    let receipt = install_variant_fixture(&root.path, "flypy");
-    let custom = fs::read_to_string(&custom_path).unwrap();
-    let patch: serde_yaml::Value = serde_yaml::from_str(&custom).unwrap();
-    assert_eq!(
-        patch["patch"]["speller/algebra"]["__patch"],
-        serde_yaml::to_value([
-            "wanxiang_algebra:/pro/小鹤双拼",
-            "wanxiang_algebra:/pro/直接辅助",
-        ])
-        .unwrap()
-    );
-    let schema: serde_yaml::Value =
-        serde_yaml::from_str(&fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap())
-            .unwrap();
-    assert_eq!(
-        schema["__patch"],
-        serde_yaml::to_value(["keytao_wanxiang_flypy:/patch?", "wanxiang.custom:/patch?"]).unwrap()
-    );
-    assert_eq!(schema["translator"]["spelling_hints"], 50);
-    let algebra = fs::read_to_string(root.path.join("wanxiang_algebra.yaml")).unwrap();
-    assert!(!algebra.contains(FLYPY_TWO_LETTER_AUX));
-    assert!(algebra.contains(&FLYPY_TWO_LETTER_AUX.replacen("abbrev/", "derive/", 1)));
-    drop(receipt);
-    assert!(!custom_path.exists());
-    assert!(!root.path.join(MANIFEST).exists());
-
-    install_variant_fixture(&root.path, "flypy")
-        .finish()
-        .unwrap();
-    let removal = uninstall(&root.path).unwrap();
-    assert!(!custom_path.exists());
-    removal.rollback().unwrap();
-    assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom);
-    uninstall(&root.path).unwrap().finish().unwrap();
-    assert!(!custom_path.exists());
-}
-
-#[test]
-fn changed_flypy_auxiliary_rule_leaves_previous_installation_intact() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "flypy")
-        .finish()
-        .unwrap();
-    let manifest = fs::read(root.path.join(MANIFEST)).unwrap();
-    let algebra_path = root.path.join("wanxiang_algebra.yaml");
-    let algebra = fs::read(&algebra_path).unwrap();
-    for content in ["changed upstream algebra".into(), ALGEBRA.repeat(2)] {
-        let receipt = InstallReceipt::new(&root.path).unwrap();
-        let staged = receipt.work.join("changed-algebra.yaml");
-        fs::write(&staged, content).unwrap();
-        let error = adapt_source("wanxiang_algebra.yaml", &staged, "flypy").unwrap_err();
-        assert!(error.contains("规则已变更"), "{error}");
-        drop(receipt);
-        assert_eq!(fs::read(&algebra_path).unwrap(), algebra);
-        assert_eq!(fs::read(root.path.join(MANIFEST)).unwrap(), manifest);
-    }
-}
-
-#[test]
-fn non_flypy_variants_do_not_install_a_layout_patch() {
-    for variant in [
-        "base", "pure", "lite", "hanxin", "moqi", "shouyou", "shyplus", "tiger", "wubi", "wx",
-        "zrm",
-    ] {
-        let root = TestRoot::new();
-        install_variant_fixture(&root.path, variant)
-            .finish()
-            .unwrap();
-        assert!(!root.path.join("wanxiang_pro.custom.yaml").exists());
-        assert!(!root.path.join("keytao_wanxiang_flypy.yaml").exists());
-        let schema: serde_yaml::Value = serde_yaml::from_str(
-            &fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap(),
-        )
-        .unwrap();
-        assert!(schema.get("__patch").is_none(), "variant: {variant}");
-        let expected_hints = if matches!(variant, "base" | "lite") {
-            0
-        } else {
-            50
-        };
-        assert_eq!(schema["translator"]["spelling_hints"], expected_hints);
-        assert_eq!(
-            fs::read_to_string(root.path.join("wanxiang_algebra.yaml")).unwrap(),
-            ALGEBRA
-        );
-        assert!(status_at(&root.path).installed);
-    }
-}
-
-#[test]
-fn switching_flypy_to_zrm_removes_owned_patch_and_rolls_back_on_failure() {
-    let root = TestRoot::new();
-    install_variant_fixture(&root.path, "flypy")
-        .finish()
-        .unwrap();
-    let custom_path = root.path.join("keytao_wanxiang_flypy.yaml");
-    let custom = fs::read(&custom_path).unwrap();
-    let schema_path = root.path.join("wanxiang.schema.yaml");
-    let schema = fs::read(&schema_path).unwrap();
-    let manifest = fs::read(root.path.join(MANIFEST)).unwrap();
-    let receipt = install_variant_fixture(&root.path, "zrm");
-    assert!(!custom_path.exists());
-    drop(receipt);
-    assert_eq!(fs::read(&custom_path).unwrap(), custom);
-    assert_eq!(fs::read(&schema_path).unwrap(), schema);
-    assert_eq!(fs::read(root.path.join(MANIFEST)).unwrap(), manifest);
-
-    install_variant_fixture(&root.path, "zrm").finish().unwrap();
-    assert!(!custom_path.exists());
-    assert_eq!(status_at(&root.path).variant, "zrm");
-}
-
-#[test]
-fn user_pro_custom_is_preserved_across_install_update_switch_and_uninstall() {
-    let user_custom = "# User settings\npatch: {menu/page_size: 9}\n";
-    for (modified_after_install, custom) in [
-        (false, user_custom),
-        (true, user_custom),
-        (false, FLYPY_CUSTOM),
-        (
-            false,
-            "patch:\n  speller/algebra:\n    __patch: wanxiang_algebra:/pro/自然码\n",
-        ),
-        (false, "patch: {translator/dictionary: wanxiang_pro}\n"),
-    ] {
-        let root = TestRoot::new();
-        if modified_after_install {
-            install_variant_fixture(&root.path, "flypy")
-                .finish()
-                .unwrap();
-        }
-        let custom_path = root.path.join("wanxiang_pro.custom.yaml");
-        fs::write(&custom_path, custom).unwrap();
-        for variant in ["flypy", "flypy", "zrm", "base"] {
-            install_variant_fixture(&root.path, variant)
-                .finish()
-                .unwrap();
-            assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom);
-            let schema = fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap();
-            assert!(!schema.contains("wanxiang_pro.custom"));
-            let schema: serde_yaml::Value = serde_yaml::from_str(&schema).unwrap();
-            if variant == "flypy" {
-                assert_eq!(schema["__patch"][1], "wanxiang.custom:/patch?");
-                assert_eq!(
-                    fs::read_to_string(root.path.join("keytao_wanxiang_flypy.yaml")).unwrap(),
-                    FLYPY_CUSTOM
-                );
-            } else {
-                assert!(schema.get("__patch").is_none());
-                assert!(!root.path.join("keytao_wanxiang_flypy.yaml").exists());
-            }
-            assert!(
-                read_manifest(&root.path)
-                    .unwrap()
-                    .unwrap()
-                    .files
-                    .iter()
-                    .all(|file| file.path != "wanxiang_pro.custom.yaml")
-            );
-        }
-        uninstall(&root.path).unwrap().finish().unwrap();
-        assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom);
-    }
-}
-
-#[test]
-fn conflicting_flypy_patch_prevents_all_commit_writes() {
-    for installed in [false, true] {
-        let root = TestRoot::new();
-        if installed {
-            install_variant_fixture(&root.path, "flypy")
-                .finish()
-                .unwrap();
-        }
-        let custom_path = root.path.join("keytao_wanxiang_flypy.yaml");
-        let custom = "patch: {translator/dictionary: private}\n";
-        fs::write(&custom_path, custom).unwrap();
-        let schema_path = root.path.join("wanxiang.schema.yaml");
-        let schema = fs::read(&schema_path).ok();
-        let manifest_path = root.path.join(MANIFEST);
-        let manifest = fs::read(&manifest_path).ok();
-        let mut receipt = InstallReceipt::new(&root.path).unwrap();
-        let files = stage_variant_fixture(&receipt, &[], "flypy");
-        let error = commit_files(
-            &mut receipt,
-            files,
-            &fixture_package(),
-            DOWNLOAD_SHA256.into(),
-            "flypy",
-        )
-        .unwrap_err();
-        assert!(error.contains("keytao_wanxiang_flypy.yaml"), "{error}");
-        assert!(receipt.changes.is_empty());
-        assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom);
-        assert_eq!(fs::read(&schema_path).ok(), schema);
-        assert_eq!(fs::read(&manifest_path).ok(), manifest);
-    }
-}
-
-#[test]
-fn variant_archive_profiles_preserve_dictionary_imports_and_matching_algebra() {
-    for (variant, source, suffix, algebra) in [
-        ("base", "wanxiang", "", &["base/全拼"][..]),
-        (
-            "pure",
-            "wanxiang_pure",
-            ".pro",
-            &["pro/全拼", "pro/间接辅助"][..],
-        ),
-        ("lite", "wanxiang_lite", ".lite", &["lite/全拼"][..]),
-        (
-            "flypy",
-            "wanxiang_pro",
-            ".pro",
-            &["pro/自然码", "pro/直接辅助"][..],
-        ),
-        (
-            "moqi",
-            "wanxiang_pro",
-            ".pro",
-            &["pro/自然码", "pro/直接辅助"][..],
-        ),
-    ] {
-        assert_eq!(variant_source(variant).unwrap(), source);
-        let root = TestRoot::new();
-        let mut receipt = InstallReceipt::new(&root.path).unwrap();
-        let archive = receipt.work.join("fixture.zip");
-        let schema_name = format!("{source}.schema.yaml");
-        let dictionary_name = format!("{source}.dict.yaml");
-        let dictionary = format!(
-            "---\nname: {source}\nimport_tables:\n  - dicts/zi{suffix}\n  - dicts/jichu{suffix}\n...\n"
-        );
-        let character_name = format!("dicts/zi{suffix}.dict.yaml");
-        let phrase_name = format!("dicts/jichu{suffix}.dict.yaml");
-        archive_at(
-            &archive,
-            &[
-                (&schema_name, "upstream schema fixture"),
-                (&dictionary_name, &dictionary),
-                ("wanxiang_algebra.yaml", ALGEBRA),
-                (&character_name, "character fixture"),
-                (&phrase_name, "phrase fixture"),
-                ("dicts/private.pro.dict.yaml", "excluded private table"),
-            ],
-        );
-        let files = extract(
-            &archive,
-            &receipt.work.join("files"),
-            &fixture_package(),
-            variant,
-        )
-        .unwrap();
-        commit_files(
-            &mut receipt,
-            files,
-            &fixture_package(),
-            DOWNLOAD_SHA256.into(),
-            variant,
-        )
-        .unwrap();
-        receipt.finish().unwrap();
-        let status = status_at(&root.path);
-        assert!(status.installed, "not installed: {variant}");
-        assert_eq!(status.variant, variant);
-        let dictionary = fs::read_to_string(root.path.join("wanxiang.dict.yaml")).unwrap();
-        assert!(dictionary.contains("name: wanxiang\n"));
-        for name in ["zi", "jichu"] {
-            let table = format!("wanxiang-dicts/{name}{suffix}");
-            assert!(dictionary.contains(&table));
-            assert!(root.path.join(format!("{table}.dict.yaml")).is_file());
-        }
-        assert!(
-            !root
-                .path
-                .join("wanxiang-dicts/private.pro.dict.yaml")
-                .exists()
-        );
-        let schema = fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap();
-        for path in algebra {
-            assert!(schema.contains(&format!("wanxiang_algebra:/{path}")));
-        }
-        assert!(!schema.contains("lua_"));
-        if variant != "base" {
-            assert!(!schema.contains("wanxiang_algebra:/base/全拼"));
-        }
-    }
-}
-
-#[test]
 fn manifest_round_trip_preserves_variant_and_old_records_default_to_base() {
     let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_files(
-        &mut receipt,
-        files,
-        &fixture_package(),
-        DOWNLOAD_SHA256.into(),
-        "moqi",
-    )
-    .unwrap();
-    receipt.finish().unwrap();
-    let path = root.path.join(MANIFEST);
-    let bytes = fs::read(&path).unwrap();
-    let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
+    let receipt = install_variant_receipt(InstallReceipt::new(&root.path).unwrap(), "moqi");
+    let files = receipt.work.join("files");
+    let bytes = receipt.manifest_bytes(MANIFEST).unwrap().unwrap();
+    let manifest = parse_manifest(&bytes, false).unwrap();
     assert_eq!(manifest.variant, "moqi");
-    assert_eq!(status_at(&root.path).variant, "moqi");
+    assert_eq!(status_from_manifest(&files, Some(manifest)).variant, "moqi");
     let mut old: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     old.as_object_mut().unwrap().remove("variant");
-    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-    let manifest = read_manifest(&root.path).unwrap().unwrap();
+    let manifest = parse_manifest(&serde_json::to_vec(&old).unwrap(), false).unwrap();
     assert_eq!(manifest.variant, "base");
-    let status = status_at(&root.path);
+    let status = status_from_manifest(&files, Some(manifest));
     assert!(status.installed);
     assert_eq!(status.variant, "base");
 }
 
 #[test]
-fn manifest_with_unknown_variant_cannot_be_used_for_uninstall() {
+fn manifest_with_unknown_variant_is_rejected() {
     let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    let path = root.path.join(MANIFEST);
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let receipt = install_variant_receipt(InstallReceipt::new(&root.path).unwrap(), "base");
+    let bytes = receipt.manifest_bytes(MANIFEST).unwrap().unwrap();
+    assert!(parse_manifest(&bytes, false).is_ok());
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     manifest["variant"] = "unknown".into();
-    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert!(read_manifest(&root.path).is_err());
-    assert!(uninstall(&root.path).is_err());
-    assert!(root.path.join("wanxiang.schema.yaml").is_file());
-}
-
-#[test]
-fn replacing_variant_preserves_modified_dictionaries_and_rolls_back_removed_files() {
-    let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    let modified = root.path.join("wanxiang-dicts/jichu.dict.yaml");
-    fs::write(&modified, "private changes").unwrap();
-    let original_manifest = fs::read(root.path.join(MANIFEST)).unwrap();
-    for finish in [false, true] {
-        let mut receipt = InstallReceipt::new(&root.path).unwrap();
-        let archive = receipt.work.join("fixture.zip");
-        archive_at(
-            &archive,
-            &[
-                ("wanxiang_pro.schema.yaml", "schema fixture"),
-                (
-                    "wanxiang_pro.dict.yaml",
-                    "---\nname: wanxiang_pro\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n...\n",
-                ),
-                ("wanxiang_algebra.yaml", "algebra fixture"),
-                ("dicts/zi.pro.dict.yaml", "pro character fixture"),
-                ("dicts/jichu.pro.dict.yaml", "pro phrase fixture"),
-            ],
-        );
-        let files = extract(
-            &archive,
-            &receipt.work.join("files"),
-            &fixture_package(),
-            "moqi",
-        )
-        .unwrap();
-        commit_files(
-            &mut receipt,
-            files,
-            &fixture_package(),
-            DOWNLOAD_SHA256.into(),
-            "moqi",
-        )
-        .unwrap();
-        assert_eq!(status_at(&root.path).variant, "moqi");
-        assert!(!root.path.join("wanxiang-dicts/zi.dict.yaml").exists());
-        assert_eq!(fs::read_to_string(&modified).unwrap(), "private changes");
-        assert!(root.path.join("wanxiang-dicts/zi.pro.dict.yaml").is_file());
-        if finish {
-            receipt.finish().unwrap();
-            let manifest = read_manifest(&root.path).unwrap().unwrap();
-            assert_eq!(manifest.variant, "moqi");
-            assert!(manifest.files.iter().all(|file| {
-                !file.path.starts_with("wanxiang-dicts/") || file.path.ends_with(".pro.dict.yaml")
-            }));
-        } else {
-            drop(receipt);
-            assert_eq!(
-                fs::read(root.path.join(MANIFEST)).unwrap(),
-                original_manifest
-            );
-            assert_eq!(status_at(&root.path).variant, "base");
-            assert!(root.path.join("wanxiang-dicts/zi.dict.yaml").is_file());
-            assert!(!root.path.join("wanxiang-dicts/zi.pro.dict.yaml").exists());
-            assert_eq!(fs::read_to_string(&modified).unwrap(), "private changes");
-        }
-    }
-    uninstall(&root.path).unwrap().finish().unwrap();
-    assert_eq!(fs::read_to_string(modified).unwrap(), "private changes");
-    assert!(!root.path.join("wanxiang-dicts/zi.pro.dict.yaml").exists());
-}
-
-#[test]
-fn package_without_lianxiang_installs_only_provided_dictionaries() {
-    let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let archive = receipt.work.join("fixture.zip");
-    archive_at(
-        &archive,
-        &[
-            ("wanxiang.schema.yaml", "schema fixture"),
-            (
-                "wanxiang.dict.yaml",
-                "---\nname: wanxiang\nimport_tables:\n  - dicts/zi # base table\n  - 'dicts/jichu' # phrase table\n# - dicts/lianxiang\n  # - dicts/shici\n  - other/unused\n...\n",
-            ),
-            ("wanxiang_algebra.yaml", "algebra fixture"),
-            ("dicts/zi.dict.yaml", "character fixture"),
-            ("dicts/jichu.dict.yaml", "phrase fixture"),
-            ("dicts/cuoyin.dict.yaml", "unreferenced dictionary fixture"),
-            ("dicts/en.dict.yaml", "excluded dictionary fixture"),
-        ],
-    );
-    let files = extract(
-        &archive,
-        &receipt.work.join("files"),
-        &fixture_package(),
-        "base",
-    )
-    .unwrap();
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    assert!(status_at(&root.path).installed);
-    for name in ["zi", "jichu", "cuoyin"] {
-        assert!(
-            root.path
-                .join(format!("wanxiang-dicts/{name}.dict.yaml"))
-                .is_file()
-        );
-    }
-    for name in ["lianxiang", "shici", "en"] {
-        assert!(
-            !root
-                .path
-                .join(format!("wanxiang-dicts/{name}.dict.yaml"))
-                .exists()
-        );
-    }
-    let dictionary = fs::read_to_string(root.path.join("wanxiang.dict.yaml")).unwrap();
-    assert!(dictionary.contains("  - wanxiang-dicts/zi # base table"));
-    assert!(dictionary.contains("  - 'wanxiang-dicts/jichu' # phrase table"));
-}
-
-#[test]
-fn package_missing_a_listed_dictionary_is_rejected() {
-    let root = TestRoot::new();
-    let archive = root.path.join("fixture.zip");
-    archive_at(
-        &archive,
-        &[
-            ("wanxiang.schema.yaml", "schema fixture"),
-            (
-                "wanxiang.dict.yaml",
-                "---\nname: wanxiang\nimport_tables:\n  - dicts/zi\n  - dicts/lianxiang # required table\n...\n",
-            ),
-            ("wanxiang_algebra.yaml", "algebra fixture"),
-            ("dicts/zi.dict.yaml", "character fixture"),
-        ],
-    );
-    assert_eq!(
-        extract(
-            &archive,
-            &root.path.join("stage"),
-            &fixture_package(),
-            "base",
-        )
-        .unwrap_err(),
-        "万象发布包缺少必要文件：wanxiang-dicts/lianxiang.dict.yaml"
-    );
+    assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap(), false).is_err());
 }
 
 #[test]
 fn installed_status_requires_manifest_files_and_core_files() {
     let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    assert!(status_at(&root.path).installed);
-    let mut manifest = read_manifest(&root.path).unwrap().unwrap();
+    let receipt = install_variant_receipt(InstallReceipt::new(&root.path).unwrap(), "base");
+    let files = receipt.work.join("files");
+    let mut manifest = receipt_manifest(&receipt).unwrap().unwrap();
+    assert!(files_installed(&files, Some(&manifest)));
     manifest
         .files
         .retain(|file| file.path != "wanxiang_algebra.yaml");
-    fs::write(
-        root.path.join(MANIFEST),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    let algebra = fs::read(root.path.join("wanxiang_algebra.yaml")).unwrap();
-    fs::remove_file(root.path.join("wanxiang_algebra.yaml")).unwrap();
-    assert!(!status_at(&root.path).installed);
-    fs::write(root.path.join("wanxiang_algebra.yaml"), algebra).unwrap();
-    assert!(status_at(&root.path).installed);
-    fs::remove_file(root.path.join(NOTICE)).unwrap();
-    assert!(!status_at(&root.path).installed);
+    let algebra = fs::read(files.join("wanxiang_algebra.yaml")).unwrap();
+    fs::remove_file(files.join("wanxiang_algebra.yaml")).unwrap();
+    assert!(!files_installed(&files, Some(&manifest)));
+    fs::write(files.join("wanxiang_algebra.yaml"), algebra).unwrap();
+    assert!(files_installed(&files, Some(&manifest)));
+    fs::remove_file(files.join(NOTICE)).unwrap();
+    assert!(!files_installed(&files, Some(&manifest)));
 }
 
 #[test]
@@ -1934,14 +1215,9 @@ fn extraction_rejects_traversal_even_in_excluded_files() {
     let archive = root.path.join("fixture.zip");
     archive_at(&archive, &[("../outside.txt", "bad")]);
     assert!(
-        extract(
-            &archive,
-            &root.path.join("stage"),
-            &fixture_package(),
-            "base"
-        )
-        .unwrap_err()
-        .contains("不安全路径")
+        extract_package(&archive, &root.path.join("stage"), |_| None, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("不安全路径")
     );
     assert!(!root.path.join("outside.txt").exists());
 }
@@ -1955,14 +1231,9 @@ fn extraction_rejects_case_insensitive_duplicate_files() {
         &[("wanxiang.schema.yaml", "a"), ("WANXIANG.schema.yaml", "b")],
     );
     assert!(
-        extract(
-            &archive,
-            &root.path.join("stage"),
-            &fixture_package(),
-            "base"
-        )
-        .unwrap_err()
-        .contains("重复路径")
+        extract_package(&archive, &root.path.join("stage"), |_| None, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("重复路径")
     );
 }
 
@@ -1979,150 +1250,42 @@ fn extraction_rejects_symlinks() {
     .unwrap();
     fs::write(&archive, zip.finish().unwrap().into_inner()).unwrap();
     assert!(
-        extract(
-            &archive,
-            &root.path.join("stage"),
-            &fixture_package(),
-            "base"
-        )
-        .unwrap_err()
-        .contains("符号链接")
-    );
-}
-
-#[test]
-fn install_preserves_host_configuration_and_customizations() {
-    let root = TestRoot::new();
-    for name in [
-        "default.yaml",
-        "default.custom.yaml",
-        "weasel.yaml",
-        "version.txt",
-        "wanxiang.custom.yaml",
-        "custom_phrase.dict.yaml",
-    ] {
-        fs::write(root.path.join(name), "user-owned").unwrap();
-    }
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(
-        &receipt,
-        &[
-            ("default.yaml", "upstream"),
-            ("weasel.yaml", "upstream"),
-            ("version.txt", "upstream"),
-            ("wanxiang.custom.yaml", "upstream"),
-        ],
-    );
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    assert!(status_at(&root.path).installed);
-    assert!(!status_at(&root.path).deployed);
-    for name in [
-        "default.yaml",
-        "default.custom.yaml",
-        "weasel.yaml",
-        "version.txt",
-        "wanxiang.custom.yaml",
-        "custom_phrase.dict.yaml",
-    ] {
-        assert_eq!(
-            fs::read_to_string(root.path.join(name)).unwrap(),
-            "user-owned"
-        );
-    }
-    let schema = fs::read_to_string(root.path.join("wanxiang.schema.yaml")).unwrap();
-    assert!(schema.contains("language: \"\""));
-    assert!(!schema.contains("language: wanxiang-lts-zh-hans"));
-}
-
-#[test]
-fn dropping_receipt_rolls_back_all_installed_sources() {
-    let root = TestRoot::new();
-    fs::write(root.path.join("default.custom.yaml"), "user-owned").unwrap();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_fixture(&mut receipt, files).unwrap();
-    assert!(status_at(&root.path).installed);
-    drop(receipt);
-    assert!(!root.path.join(MANIFEST).exists());
-    assert!(!root.path.join("wanxiang.schema.yaml").exists());
-    assert_eq!(
-        fs::read_to_string(root.path.join("default.custom.yaml")).unwrap(),
-        "user-owned"
-    );
-}
-
-#[test]
-fn conflicting_existing_file_prevents_all_commit_writes() {
-    let root = TestRoot::new();
-    fs::create_dir(root.path.join("wanxiang-dicts")).unwrap();
-    fs::write(
-        root.path.join("wanxiang-dicts/jichu.dict.yaml"),
-        "private vocabulary",
-    )
-    .unwrap();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    assert!(
-        commit_fixture(&mut receipt, files)
+        extract_package(&archive, &root.path.join("stage"), |_| None, |_, _| Ok(()))
             .unwrap_err()
-            .contains("冲突")
-    );
-    drop(receipt);
-    assert!(!root.path.join("wanxiang.schema.yaml").exists());
-    assert_eq!(
-        fs::read_to_string(root.path.join("wanxiang-dicts/jichu.dict.yaml")).unwrap(),
-        "private vocabulary"
+            .contains("符号链接")
     );
 }
 
 #[test]
-fn uninstall_preserves_modified_files_and_learned_vocabulary() {
+fn dropping_receipt_rolls_back_replaced_files() {
     let root = TestRoot::new();
-    fs::write(root.path.join("wanxiang.custom.yaml"), "patch: {}").unwrap();
-    fs::write(root.path.join("custom_phrase.dict.yaml"), "private phrases").unwrap();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[("wanxiang.custom.yaml", "patch: {}")]);
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    fs::write(
-        root.path.join("wanxiang-dicts/jichu.dict.yaml"),
-        "user modifications",
-    )
-    .unwrap();
-    fs::create_dir(root.path.join("wanxiang.userdb")).unwrap();
-    fs::write(root.path.join("wanxiang.userdb/00001.log"), "learned").unwrap();
-    uninstall(&root.path).unwrap().finish().unwrap();
-    assert!(!status_at(&root.path).installed);
-    assert!(!root.path.join("wanxiang.schema.yaml").exists());
-    assert!(root.path.join("wanxiang.custom.yaml").is_file());
-    assert!(root.path.join("custom_phrase.dict.yaml").is_file());
-    assert_eq!(
-        fs::read_to_string(root.path.join("wanxiang-dicts/jichu.dict.yaml")).unwrap(),
-        "user modifications"
-    );
-    assert_eq!(
-        fs::read_to_string(root.path.join("wanxiang.userdb/00001.log")).unwrap(),
-        "learned"
-    );
+    let existing = root.path.join("existing.yaml");
+    let added = root.path.join("dicts/added.yaml");
+    fs::write(&existing, "user-owned").unwrap();
+    for finish in [false, true] {
+        let mut receipt = InstallReceipt::new(&root.path).unwrap();
+        for name in ["existing.yaml", "dicts/added.yaml"] {
+            let source = receipt.work.join("source");
+            fs::write(&source, "installed").unwrap();
+            let hash = fingerprint(&source).unwrap().0;
+            receipt.replace(name, &source, hash).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "installed");
+        assert!(added.is_file());
+        if finish {
+            receipt.finish().unwrap();
+            assert_eq!(fs::read_to_string(&existing).unwrap(), "installed");
+            assert!(added.is_file());
+        } else {
+            drop(receipt);
+            assert_eq!(fs::read_to_string(&existing).unwrap(), "user-owned");
+            assert!(!added.exists());
+        }
+    }
 }
 
 #[test]
-fn failed_uninstall_can_restore_previous_installation() {
-    let root = TestRoot::new();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[]);
-    commit_fixture(&mut receipt, files).unwrap();
-    receipt.finish().unwrap();
-    let removal = uninstall(&root.path).unwrap();
-    assert!(!status_at(&root.path).installed);
-    removal.rollback().unwrap();
-    assert!(status_at(&root.path).installed);
-}
-
-#[test]
-fn untrusted_manifest_cannot_delete_outside_package() {
-    let root = TestRoot::new();
+fn manifest_listing_files_outside_the_package_is_rejected() {
     let manifest = Manifest {
         format: 1,
         version: VERSION.into(),
@@ -2137,154 +1300,7 @@ fn untrusted_manifest_cannot_delete_outside_package() {
             size: 0,
         }],
     };
-    fs::write(
-        root.path.join(MANIFEST),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    fs::write(root.path.join("default.custom.yaml"), "user-owned").unwrap();
-    assert!(uninstall(&root.path).is_err());
-    assert_eq!(
-        fs::read_to_string(root.path.join("default.custom.yaml")).unwrap(),
-        "user-owned"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn public_sources_contain_official_content_instead_of_private_override() {
-    let root = TestRoot::new();
-    fs::write(
-        root.path.join("wanxiang.custom.yaml"),
-        "private customization",
-    )
-    .unwrap();
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = stage_fixture(&receipt, &[("wanxiang.custom.yaml", "patch: {}")]);
-    commit_fixture(&mut receipt, files).unwrap();
-    let public = receipt.public_source_files();
-    let (_, source) = public
-        .iter()
-        .find(|(p, _)| *p == PathBuf::from("wanxiang.schema.yaml"))
-        .unwrap();
-    assert_eq!(fs::read_to_string(source).unwrap(), BASIC_SCHEMA);
-    assert!(
-        !public
-            .iter()
-            .any(|(p, _)| *p == PathBuf::from("wanxiang.custom.yaml"))
-    );
-    assert_eq!(
-        fs::read_to_string(root.path.join("wanxiang.custom.yaml")).unwrap(),
-        "private customization"
-    );
-}
-
-/// Opt-in integration check using a locally cached upstream ZIP.
-/// All Rime files, logs and learned dictionaries stay in a fresh temporary root.
-#[test]
-#[ignore = "requires the official archive and a local librime SDK"]
-fn official_package_deploys_and_inputs_without_grammar_model() {
-    let archive = PathBuf::from(std::env::var("KEYTAO_WANXIANG_SMOKE_ARCHIVE").unwrap());
-    let shared = std::env::var("KEYTAO_WANXIANG_SMOKE_SHARED").unwrap();
-    let variant = std::env::var("KEYTAO_WANXIANG_SMOKE_VARIANT").unwrap_or_else(|_| "base".into());
-    let mut root = TestRoot::new();
-    // librime deliberately keeps its process-global runtime/log handles alive
-    // after ImeRuntime drops. Retain this opt-in smoke's evidence for inspection
-    // and remove it from the invoking process after the test process exits.
-    root.cleanup = false;
-    println!("wanxiang_smoke_root={}", root.path.display());
-    let mut receipt = InstallReceipt::new(&root.path).unwrap();
-    let files = extract(
-        &archive,
-        &receipt.work.join("files"),
-        &fixture_package(),
-        &variant,
-    )
-    .unwrap();
-    commit_files(
-        &mut receipt,
-        files,
-        &fixture_package(),
-        DOWNLOAD_SHA256.into(),
-        &variant,
-    )
-    .unwrap();
-    fs::write(
-        root.path.join("default.custom.yaml"),
-        "patch:\n  schema_list:\n    - schema: wanxiang\n",
-    )
-    .unwrap();
-    // Register this isolated schema as a local primary for runtime readiness.
-    fs::write(
-        root.path.join(keytao_core::ACTIVE_SCHEME_MANIFEST),
-        serde_json::to_vec(&serde_json::json!({
-            "root": root.path.canonicalize().unwrap(),
-            "scheme_key": "local-wanxiang-smoke",
-            "manifest": {"wanxiang.schema.yaml": fingerprint(&root.path.join("wanxiang.schema.yaml")).unwrap().0},
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let runtime = keytao_core::ImeRuntime::with_dirs(&root.path, shared);
-    runtime.init().unwrap();
-    let session = runtime.create_session().unwrap();
-    session.select_schema(SCHEMA_ID).unwrap();
-    let mut inputs = if variant == "flypy" {
-        vec![
-            ("nihc", "你好"),
-            ("vsgo", "中国"),
-            ("wjan", "晚安"),
-            ("xnhe", "小鹤"),
-            ("uuv", "书"),
-            ("uui", "输"),
-            ("uuvd", "书"),
-            ("uuid", "输"),
-            ("uuvd/", "书"),
-            ("uuVd", "书"),
-            ("yilx", "意"),
-            ("yilxyidx", "意义"),
-        ]
-    } else if variant_source(&variant).unwrap() == "wanxiang_pro" {
-        vec![("nihk", "你好"), ("vsgo", "中国"), ("wjan", "晚安")]
-    } else {
-        vec![("nihao", "你好"), ("zhongguo", "中国"), ("wanan", "晚安")]
-    };
-    match variant.as_str() {
-        "pure" => inputs.push(("ni/re", "你")),
-        "flypy" => inputs.push(("vsll/", "中")),
-        "moqi" => inputs.push(("vskl", "中")),
-        _ => {}
-    }
-    for (input, expected) in inputs {
-        session.clear_composition();
-        let mut state = session.state();
-        for character in input.chars() {
-            state = session
-                .process_key_result(character as u32, 0)
-                .unwrap()
-                .state;
-        }
-        let candidates: Vec<_> = state.candidates.iter().map(|c| c.text.as_str()).collect();
-        println!("wanxiang variant={variant} input={input} candidates={candidates:?}");
-        assert!(
-            candidates.contains(&expected),
-            "missing {expected}: {candidates:?}"
-        );
-        if variant == "flypy" && matches!(input, "uuvd" | "uuid" | "yilx" | "yilxyidx") {
-            assert_eq!(candidates.first().copied(), Some(expected));
-        }
-    }
-    assert!(status_at(&root.path).deployed);
-    assert_eq!(status_at(&root.path).variant, variant);
-    assert!(!root.path.join("wanxiang-lts-zh-hans.gram").exists());
-    assert!(!root.path.join("lua").exists());
-    let schema = fs::read_to_string(root.path.join("build/wanxiang.schema.yaml")).unwrap();
-    assert!(!schema.contains("lua_processor"));
-    assert!(!schema.contains("lua_translator"));
-    assert!(!schema.contains("lua_filter"));
-    drop(session);
-    drop(runtime);
-    receipt.finish().unwrap();
+    assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap(), false).is_err());
 }
 
 #[tokio::test]

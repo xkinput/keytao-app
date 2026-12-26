@@ -1,5 +1,6 @@
 use std::io;
 
+/// Map a raw Win32 `ReadFile` outcome: `None` means an empty non-blocking read, `Some(0)` EOF.
 pub fn classify_read(result: Result<(), i32>, bytes_read: u32) -> io::Result<Option<usize>> {
     match result {
         Ok(()) | Err(234) => Ok(Some(bytes_read as usize)), // ERROR_MORE_DATA

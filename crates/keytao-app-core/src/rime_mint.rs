@@ -1,11 +1,10 @@
 //! Downloadable Mint Pinyin from the upstream main-branch archive.
 
 use crate::{
-    Core, CoreError, CoreEvent,
-    events::InstallProgress,
+    Core, CoreError,
     pinyin_addons::MINT,
     scheme_host::SchemeHost,
-    wanxiang::{self, InstallReceipt, RemotePackage, Status},
+    wanxiang::{self, RemotePackage, Status},
 };
 use std::{path::Path, sync::Arc};
 
@@ -63,10 +62,6 @@ pub async fn latest_version() -> Result<String, String> {
     Ok(latest_package().await?.version)
 }
 
-pub fn status_at(root: &Path) -> Status {
-    MINT.status_at(root)
-}
-
 pub(crate) async fn reinstall_store_only(core: &Core, root: &Path) -> Result<(), String> {
     MINT.reinstall_store_only(core, root, latest_package()).await
 }
@@ -75,32 +70,13 @@ pub fn rime_mint_status(core: &Core, root: &Path) -> Result<Status, CoreError> {
     MINT.status(core, root)
 }
 
-pub async fn install(
-    root: &Path,
-    progress: impl Fn(u8, &str) + Send + Sync + 'static,
-) -> Result<InstallReceipt, String> {
-    MINT.install(root, latest_package(), progress).await
-}
-
-pub fn uninstall(root: &Path) -> Result<InstallReceipt, String> {
-    MINT.uninstall(root)
-}
-
 pub async fn manage_rime_mint(
     core: &Arc<Core>,
     installed: bool,
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
-    MINT.manage_interactive(core, installed, host, |receipt| async move {
-        let core = core.clone();
-        MINT.install_receipt(receipt, latest_package(), move |percent, message| {
-            core.emit(CoreEvent::InstallProgress(InstallProgress {
-                stage: "rime-mint-download".into(),
-                percent: u32::from(percent),
-                message: message.into(),
-            }))
-        })
-        .await
+    MINT.manage_interactive(core, installed, host, |receipt| {
+        MINT.install_reporting(core.clone(), "rime-mint-download", receipt, latest_package())
     })
     .await
 }

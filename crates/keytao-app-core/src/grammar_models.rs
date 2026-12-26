@@ -759,18 +759,6 @@ fn schema_for_edit(
     Ok((id, runtime::choices_for(root, key, &ids)?))
 }
 
-pub async fn set_schema_reranker(
-    core: &Core, key: &str, schema_id: &str, enabled: bool, host: &impl SchemeHost,
-) -> Result<GrammarModelsOverview, CoreError> {
-    set_reranker_model(core, key, Some(schema_id), RERANKER_ID, enabled, host).await
-}
-
-pub async fn set_package_reranker(
-    core: &Core, key: &str, enabled: bool, host: &impl SchemeHost,
-) -> Result<GrammarModelsOverview, CoreError> {
-    set_reranker_model(core, key, None, RERANKER_ID, enabled, host).await
-}
-
 pub async fn set_reranker_model(
     core: &Core, key: &str, schema_id: Option<&str>, model_id: &str, enabled: bool, host: &impl SchemeHost,
 ) -> Result<GrammarModelsOverview, CoreError> {
@@ -1056,10 +1044,10 @@ mod tests {
             let mut expected = compiled(a)["engine"]["filters"].as_sequence().unwrap().clone();
             assert!(expected.iter().any(|filter| filter.as_str() == Some("simplifier")));
             assert!(expected.iter().any(|filter| filter.as_str() == Some("reverse_lookup_filter")));
-            set_schema_reranker(&host.core, key, a, true, &host).await.unwrap();
+            set_reranker_model(&host.core, key, Some(a), RERANKER_ID, true, &host).await.unwrap();
             expected.push(serde_yaml::Value::from("ime_lm_filter@ime_lm_filter"));
             assert_eq!(compiled(a)["engine"]["filters"].as_sequence(), Some(&expected));
-            set_schema_reranker(&host.core, key, a, false, &host).await.unwrap();
+            set_reranker_model(&host.core, key, Some(a), RERANKER_ID, false, &host).await.unwrap();
             fs::write(&a_schema, &native).unwrap();
             // Replace A's native filter list and append the same filter in B's
             // custom patch. Both configurations must yield exactly one filter.
@@ -1072,7 +1060,7 @@ mod tests {
             // Previous versions linked this basename, which every native ime_lm
             // filter resolves by default. The new deployment retires that link.
             fs::hard_link(root.join(store_relative_path(RERANKER.file_name)), runtime.join(RERANKER.file_name)).unwrap();
-            set_schema_reranker(&host.core, key, a, true, &host).await.unwrap();
+            set_reranker_model(&host.core, key, Some(a), RERANKER_ID, true, &host).await.unwrap();
             assert_eq!(compiled(a)["sentences"]["max_sentences"].as_i64(), Some(9));
             assert_eq!(score(&compiled(a)["sentences"]["sentence_cutoff_threshold"]), Some(0.23));
             let parameters = ModelParameters::from([("max_sentences".into(), 3), ("sentence_cutoff_percent".into(), 44)]);
@@ -1087,13 +1075,13 @@ mod tests {
             assert!(compiled(b)["engine"]["filters"].as_sequence().unwrap().iter().any(|f| f.as_str() == Some("ime_lm_filter")));
             assert!(!runtime.join(RERANKER.file_name).exists());
             assert!(runtime.join(RERANKER_RUNTIME_FILE).exists());
-            set_schema_reranker(&host.core, key, b, true, &host).await.unwrap();
+            set_reranker_model(&host.core, key, Some(b), RERANKER_ID, true, &host).await.unwrap();
             assert_eq!(count_filter(b, "ime_lm_filter@ime_lm_filter"), 1);
             assert_eq!(count_filter(b, "ime_lm_filter"), 0);
             assert_eq!(count_filter(b, "uniquifier"), 1);
             // A package update may now also ship the filter B already appends.
             fs::write(shared.join(format!("{b}.schema.yaml")), native.replace("schema_id: keytao,", "schema_id: keytao-yjl,")).unwrap();
-            set_schema_reranker(&host.core, key, a, false, &host).await.unwrap();
+            set_reranker_model(&host.core, key, Some(a), RERANKER_ID, false, &host).await.unwrap();
             assert!(compiled(a)["sentences"]["max_sentences"].is_null());
             assert_eq!(score(&compiled(a)["sentences"]["sentence_cutoff_threshold"]), Some(0.23));
             assert_eq!(compiled(b)["sentences"]["max_sentences"].as_i64(), Some(9));
@@ -1128,9 +1116,9 @@ mod tests {
                 set_reranker_model(&host.core, key, Some(b), large.id, true, &host).await.unwrap();
                 assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(large_file));
                 assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(other.id));
-                set_schema_reranker(&host.core, key, b, true, &host).await.unwrap();
+                set_reranker_model(&host.core, key, Some(b), RERANKER_ID, true, &host).await.unwrap();
                 set_reranker_model(&host.core, key, Some(a), large.id, true, &host).await.unwrap();
-                let mixed = set_schema_reranker(&host.core, key, a, false, &host).await.unwrap();
+                let mixed = set_reranker_model(&host.core, key, Some(a), RERANKER_ID, false, &host).await.unwrap();
                 assert_eq!(mixed.reranker_models[key][a], large.id);
                 assert_eq!(mixed.reranker_models[key][b], RERANKER_ID);
                 assert_eq!(mixed.reranker_schemas[key], [b.to_owned()].into());
@@ -1213,7 +1201,7 @@ mod tests {
         let gram = find_spec(OCTAGRAM_HANS_ID).unwrap();
         fs::write(root.join(store_relative_path(gram.file_name)), b"fixture").unwrap();
         crate::runtime_materialize::update_package_grammar_model(root, key, Some(gram.id)).unwrap();
-        set_package_reranker(&host.core, key, true, &host).await.unwrap();
+        set_reranker_model(&host.core, key, None, RERANKER_ID, true, &host).await.unwrap();
         assert!(verified_reranker_for(RERANKER_ID, &runtime.join(RERANKER_RUNTIME_FILE)));
         assert!(contains_filter());
         let compiled = || -> serde_yaml::Value {
@@ -1224,7 +1212,7 @@ mod tests {
         assert_eq!(enabled["ime_lm_filter"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
         assert!(enabled["engine"]["filters"].as_sequence().unwrap()
             .iter().any(|filter| filter.as_str() == Some("ime_lm_filter@ime_lm_filter")));
-        set_package_reranker(&host.core, key, false, &host).await.unwrap();
+        set_reranker_model(&host.core, key, None, RERANKER_ID, false, &host).await.unwrap();
         assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
         assert!(!contains_filter());
         let disabled = compiled();

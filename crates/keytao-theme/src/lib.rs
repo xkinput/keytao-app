@@ -36,10 +36,7 @@ pub use mobile_layout::{
     default_mobile_layout_yaml as default_keyboard_yaml,
     mobile_layout_json as resolved_keyboard_json,
     resolve_mobile_layout_from_paths as resolve_keyboard_from_paths,
-    MobileCommand as KeyboardCommandTheme, MobileFloatingLayout as KeyboardFloatingTheme,
-    MobileFloatingProfile as KeyboardFloatingProfileTheme, MobileKey as KeyboardKeyTheme,
-    MobileKeyStackItem as KeyboardKeyStackItemTheme, MobileLayout as KeyboardTheme,
-    DEFAULT_MOBILE_LAYOUT_YAML as DEFAULT_KEYBOARD_YAML,
+    MobileLayout as KeyboardTheme,
 };
 
 pub const THEME_SCHEMA_VERSION: u32 = 2;

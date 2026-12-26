@@ -3,6 +3,7 @@
 
 use crate::{
     material_you::{material_you_source, normalize_palette, MAX_PALETTE_BYTES, SYSTEM_THEME_ID},
+    mobile_theme::{composite_over, relative_luminance, rgba_value},
     share::{
         canonical_source_json, decode_theme_share, encode_theme_share, export_theme_source_json,
         resolve_import_conflict, ThemeImportDisposition, ThemeImportResolution,
@@ -299,16 +300,6 @@ fn installed_sources(theme_path: &Path) -> Result<Vec<ThemeSource>, String> {
     Ok(sources)
 }
 
-fn rgba_from_json(value: &Value) -> Option<crate::RgbaColor> {
-    let map = value.as_object()?;
-    Some(crate::RgbaColor {
-        red: map.get("red")?.as_u64()?.min(255) as u8,
-        green: map.get("green")?.as_u64()?.min(255) as u8,
-        blue: map.get("blue")?.as_u64()?.min(255) as u8,
-        alpha: map.get("alpha")?.as_u64()?.min(255) as u8,
-    })
-}
-
 fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePreviewColors {
     let resolved = resolve_theme_source(source, scheme);
     let hex = |color: crate::RgbaColor| {
@@ -317,13 +308,6 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
             color.red, color.green, color.blue, color.alpha
         )
     };
-    let luminance = |c: crate::RgbaColor| {
-        let ch = |v: u8| {
-            let s = v as f32 / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * ch(c.red) + 0.7152 * ch(c.green) + 0.0722 * ch(c.blue)
-    };
     let mut background = resolved.panel.background;
     let mut foreground = resolved.candidate.foreground;
     let backdrop = if scheme == EffectiveColorScheme::Dark {
@@ -331,30 +315,20 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
     } else {
         crate::RgbaColor { red: 255, green: 255, blue: 255, alpha: 255 }
     };
-    let composite = |fg: crate::RgbaColor, bg: crate::RgbaColor| -> crate::RgbaColor {
-        let a = fg.alpha as f32 / 255.0;
-        let inv = 1.0 - a;
-        crate::RgbaColor {
-            red: (fg.red as f32 * a + bg.red as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            green: (fg.green as f32 * a + bg.green as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            blue: (fg.blue as f32 * a + bg.blue as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            alpha: 255,
-        }
-    };
     // When a light theme uses a dark desktop glass panel (e.g. liquid-glass),
     // show its light UI surface and foreground in the light swatch preview.
     if scheme == EffectiveColorScheme::Light
-        && luminance(composite(background, backdrop)) < 0.35
+        && relative_luminance(composite_over(background, backdrop)) < 0.35
         && resolved
             .ui
             .background_color
-            .is_some_and(|bg| luminance(bg) >= 0.5)
+            .is_some_and(|bg| relative_luminance(bg) >= 0.5)
     {
         background = resolved.ui.background_color.unwrap();
         if let Some(fg) = resolved
             .mobile
             .pointer("/candidateBar/foreground")
-            .and_then(rgba_from_json)
+            .and_then(rgba_value)
         {
             foreground = fg;
         }
@@ -365,9 +339,9 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
             .ui
             .background_color
             .filter(|bg| bg.alpha >= 220)
-            .unwrap_or_else(|| composite(background, backdrop));
+            .unwrap_or_else(|| composite_over(background, backdrop));
     } else if background.alpha < 255 {
-        background = composite(background, backdrop);
+        background = composite_over(background, backdrop);
     }
     ThemePreviewColors {
         background: hex(background),
@@ -453,7 +427,7 @@ pub fn apply_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let source = read_source(theme_path, id)?;
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     write_compiled(theme_path, &source, &read_base(theme_path)?)
 }
 
@@ -564,7 +538,7 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     let base = read_base(theme_path)?;
     if base.get("themeId").and_then(Value::as_str) == Some(id) {
         if read_source(theme_path, id).is_ok() {
-            resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+            resolve_manual_theme_edits_unlocked(theme_path)?;
         } else {
             backup_manual_theme(theme_path)?;
         }
@@ -662,7 +636,7 @@ pub fn import_theme(
         let base = read_base(theme_path)?;
         if base.get("themeId").and_then(Value::as_str) == Some(source.id()) {
             if read_source(theme_path, source.id()).is_ok() {
-                resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+                resolve_manual_theme_edits_unlocked(theme_path)?;
             } else {
                 backup_manual_theme(theme_path)?;
             }
@@ -681,14 +655,6 @@ pub fn import_theme(
         unknown: incoming.report.unknown,
         warnings: incoming.report.warnings,
     })
-}
-
-/// The App's conflict dialog defaults to preserving a manual edit as a new source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ManualThemeEditChoice {
-    #[default]
-    SaveAsNew,
-    Discard,
 }
 
 /// Migrate a local v2 document and pin every value changed by the new resolver.
@@ -859,7 +825,7 @@ pub fn update_theme_editor(
     // Validate before any migration, backup, or fork can write to the store.
     crate::editor::edit_theme_source_field(&built_in_theme(), target, path, value.clone())?;
     let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     let source = read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
     let mut next = crate::editor::edit_theme_source_field(&source, target, path, value)?;
     let changed = canonical_source_json(&source)? != canonical_source_json(&next)?;
@@ -910,7 +876,8 @@ pub fn set_theme_editor_color_scheme(
 /// Perform or resume the one-time migration without replacing existing sources.
 /// Rebuild from the compiled appearance when the active source was removed.
 /// Also move a legacy keyboard block only when `keyboard.yaml` does not exist.
-pub fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
+#[cfg(test)]
+fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let (base, _) = read_base_for_update(theme_path)?;
@@ -951,7 +918,7 @@ fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, Stri
 }
 
 /// Refresh an installed source at App startup without overwriting manual edits.
-/// A conflicting compiled file is left intact for `resolve_manual_theme_edits`.
+/// A conflicting compiled file is left intact for `resolve_manual_theme_edits_unlocked`.
 pub fn refresh_current_theme(theme_path: &Path) -> Result<bool, String> {
     let _lock = lock_store();
     refresh_current_theme_unlocked(theme_path)
@@ -1072,22 +1039,11 @@ pub fn compiled_theme_has_manual_edits(
     Ok(false)
 }
 
-/// Resolve a compiled-file conflict. `SaveAsNew` preserves the current v2 look;
-/// `Discard` reapplies the existing source. Return the active source path.
-/// Unrepresentable edits are backed up beside the compilation and logged before
-/// reapplying the source. A failed backup leaves the original files untouched.
-pub fn resolve_manual_theme_edits(
-    theme_path: &Path,
-    choice: ManualThemeEditChoice,
-) -> Result<PathBuf, String> {
-    let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, choice)
-}
-
-fn resolve_manual_theme_edits_unlocked(
-    theme_path: &Path,
-    choice: ManualThemeEditChoice,
-) -> Result<PathBuf, String> {
+/// Resolve a compiled-file conflict by saving the current v2 look as a new source.
+/// Return the active source path. Unrepresentable edits are backed up beside the
+/// compilation and logged before reapplying the source. A failed backup leaves the
+/// original files untouched.
+fn resolve_manual_theme_edits_unlocked(theme_path: &Path) -> Result<PathBuf, String> {
     check_store_path(theme_path, theme_path)?;
     let (mut base, backup) = read_base_for_update(theme_path)?;
     if migrate_theme_from_base(theme_path, &base)? {
@@ -1101,24 +1057,19 @@ fn resolve_manual_theme_edits_unlocked(
         }
         return Ok(source_path(theme_path, source.id()));
     }
-    let next = match choice {
-        ManualThemeEditChoice::Discard => source,
-        ManualThemeEditChoice::SaveAsNew => {
-            let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
-            match preserve_manual_changes(source.clone(), &base, &id) {
-                Ok(copy) => copy,
-                Err(error) => {
-                    let backup = match &backup {
-                        Some(path) => path.clone(),
-                        None => backup_manual_theme(theme_path)?,
-                    };
-                    eprintln!(
-                        "Warning: {error}; manual theme backed up to {}; continuing from the source",
-                        backup.display()
-                    );
-                    source
-                }
-            }
+    let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
+    let next = match preserve_manual_changes(source.clone(), &base, &id) {
+        Ok(copy) => copy,
+        Err(error) => {
+            let backup = match &backup {
+                Some(path) => path.clone(),
+                None => backup_manual_theme(theme_path)?,
+            };
+            eprintln!(
+                "Warning: {error}; manual theme backed up to {}; continuing from the source",
+                backup.display()
+            );
+            source
         }
     };
     save_source_and_compile(theme_path, &next, &base)?;
@@ -1289,7 +1240,7 @@ pub(crate) fn write_source_settings(
     changed_fields: Option<u8>,
 ) -> Result<(), String> {
     let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     let mut source =
         read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
     let built_in = is_built_in(source.id()).then(|| source.clone());
@@ -2205,49 +2156,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manual_edit_detection_preserves_by_default_and_can_discard() {
-        for choice in [
-            ManualThemeEditChoice::default(),
-            ManualThemeEditChoice::Discard,
-        ] {
-            let dir = TempDir::new();
-            fs::write(dir.theme(), "version: 2\n").unwrap();
-            migrate_current_theme_once(&dir.theme()).unwrap();
-            let original = fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap();
-            let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
-            let mut base = read_base(&dir.theme()).unwrap();
-            let mut bad_hash = base.clone();
-            bad_hash["themeHash"] = Value::String("0000000000000000".into());
-            assert!(
-                !compiled_theme_has_manual_edits(&source, &value_yaml(&bad_hash).unwrap()).unwrap()
-            );
-            base["ui"]["hideCandidatePanel"] = Value::Bool(true);
-            assert!(
-                !compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap()
-            );
-            base["candidate"]["labelSuffix"] = Value::String(")".into());
-            fs::write(dir.theme(), value_yaml(&base).unwrap()).unwrap();
-            assert!(compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap());
-            let path = resolve_manual_theme_edits(&dir.theme(), choice).unwrap();
-            let new = read_current_theme_source(&dir.theme()).unwrap().unwrap();
-            let compiled = read_base(&dir.theme()).unwrap();
-            assert!(
-                !compiled_theme_has_manual_edits(&new, &value_yaml(&compiled).unwrap()).unwrap()
-            );
-            assert_eq!(
-                fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
-                original
-            );
-            match choice {
-                ManualThemeEditChoice::SaveAsNew => {
-                    assert_eq!(path.file_name().unwrap(), "my.current-2.yaml");
-                    assert_eq!(compiled["candidate"]["labelSuffix"], ")");
-                }
-                ManualThemeEditChoice::Discard => {
-                    assert_eq!(compiled["candidate"]["labelSuffix"], ".")
-                }
-            }
-        }
+    fn manual_edit_detection_preserves_edits_as_a_new_source() {
+        let dir = TempDir::new();
+        fs::write(dir.theme(), "version: 2\n").unwrap();
+        migrate_current_theme_once(&dir.theme()).unwrap();
+        let original = fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap();
+        let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+        let mut base = read_base(&dir.theme()).unwrap();
+        let mut bad_hash = base.clone();
+        bad_hash["themeHash"] = Value::String("0000000000000000".into());
+        assert!(
+            !compiled_theme_has_manual_edits(&source, &value_yaml(&bad_hash).unwrap()).unwrap()
+        );
+        base["ui"]["hideCandidatePanel"] = Value::Bool(true);
+        assert!(
+            !compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap()
+        );
+        base["candidate"]["labelSuffix"] = Value::String(")".into());
+        fs::write(dir.theme(), value_yaml(&base).unwrap()).unwrap();
+        assert!(compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap());
+        let path = resolve_manual_theme_edits_unlocked(&dir.theme()).unwrap();
+        let new = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+        let compiled = read_base(&dir.theme()).unwrap();
+        assert!(
+            !compiled_theme_has_manual_edits(&new, &value_yaml(&compiled).unwrap()).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
+            original
+        );
+        assert_eq!(path.file_name().unwrap(), "my.current-2.yaml");
+        assert_eq!(compiled["candidate"]["labelSuffix"], ")");
     }
 
     #[test]
@@ -2275,7 +2214,7 @@ pub(crate) mod tests {
                 .unwrap()
             })
             .collect();
-        resolve_manual_theme_edits(&dir.theme(), ManualThemeEditChoice::default()).unwrap();
+        resolve_manual_theme_edits_unlocked(&dir.theme()).unwrap();
         let copy = read_current_theme_source(&dir.theme()).unwrap().unwrap();
         assert_eq!(copy.value["meta"]["author"], "Author");
         assert_eq!(copy.value["future"]["keep"], true);
@@ -3225,7 +3164,7 @@ pub(crate) mod tests {
     }
 
     fn rgba(value: &Value) -> crate::RgbaColor {
-        rgba_from_json(value).unwrap()
+        rgba_value(value).unwrap()
     }
 
     fn over(fg: crate::RgbaColor, bg: crate::RgbaColor) -> crate::RgbaColor {

@@ -196,19 +196,6 @@ impl PreparedJd {
 
 impl JdBackend {
     /// # Safety
-    /// `path` must identify a verified libjd library trusted to run native code.
-    pub unsafe fn load(path: &Path) -> Result<Self, String> {
-        unsafe { Self::load_with_page_size(path, DEFAULT_PAGE_SIZE) }
-    }
-
-    /// # Safety
-    /// `path` must identify a verified libjd library trusted to run native code.
-    pub unsafe fn load_with_page_size(path: &Path, page_size: usize) -> Result<Self, String> {
-        let library = unsafe { Self::load_library(path) }?;
-        Self::from_library(library, page_size, None, Self::built_in_schema())
-    }
-
-    /// # Safety
     /// The library must have been verified before it is loaded as native code.
     pub unsafe fn load_dictionary(
         path: &Path,
@@ -520,10 +507,6 @@ impl JdBackend {
             schema: source.schema.clone(),
             page_size: source.page_size,
         }
-    }
-
-    pub fn abi_layout(&self) -> JdAbiLayout {
-        lock_ignore_poison(&self.session).library.layout
     }
 }
 
@@ -1436,7 +1419,14 @@ mod tests {
         };
         unsafe {
             assert!(JdBackend::validate_library(library).is_ok());
-            assert!(JdBackend::load(library).is_err());
+            let without_dictionary = JdBackend::load_library(library).unwrap();
+            assert!(JdBackend::from_library(
+                without_dictionary,
+                DEFAULT_PAGE_SIZE,
+                None,
+                JdBackend::built_in_schema(),
+            )
+            .is_err());
             JdBackend::build_dictionary(library, "测试词\ta\n第二词\ta\n".as_bytes(), &dictionary)
                 .unwrap();
             let backend = JdBackend::load_dictionary(library, &dictionary, 5, schema).unwrap();
@@ -1488,7 +1478,10 @@ mod tests {
         let path =
             std::env::var_os("LIBJD_TEST_LIBRARY").expect("provide a verified libjd library");
         // The opt-in test runner supplies the digested GitHub release library.
-        let backend = unsafe { JdBackend::load(Path::new(&path)) }.unwrap();
+        let library = unsafe { JdBackend::load_library(Path::new(&path)) }.unwrap();
+        let backend =
+            JdBackend::from_library(library, DEFAULT_PAGE_SIZE, None, JdBackend::built_in_schema())
+                .unwrap();
         let press = |byte: u8| backend.process_key_result(byte.into(), 0).state;
 
         let first = press(b'a');

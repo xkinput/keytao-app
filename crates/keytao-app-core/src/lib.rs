@@ -122,7 +122,6 @@ pub struct Core {
     prediction_auth_root: Mutex<Option<PathBuf>>,
     download_cancel: tokio::sync::watch::Sender<u64>,
     app_update_package: tokio::sync::Mutex<Option<update::VerifiedPackage>>,
-    recovered_state_file: Option<PathBuf>,
     pub(crate) pending_package: Mutex<()>,
     pub(crate) user_words: Mutex<user_words::UserWordsState>,
     package_word_support: Mutex<BTreeMap<String, package_schemas::PackageWordSupport>>,
@@ -151,8 +150,8 @@ impl Core {
             let _operation = AppOperation::start("app_state_load");
             AppState::load(&env.data_dir)
         };
-        let (state, recovered_state_file) = match loaded {
-            Ok(state) => (state, None),
+        let state = match loaded {
+            Ok(state) => state,
             Err(CoreError::Parse(_)) => {
                 let _operation = AppOperation::start("app_state_quarantine");
                 let mut millis = SystemTime::now()
@@ -170,7 +169,7 @@ impl Core {
                         .join(format!("app-state.json.corrupt-{millis}"));
                 }
                 fs::rename(env.data_dir.join("app-state.json"), &quarantine)?;
-                (AppState::default(), Some(quarantine))
+                AppState::default()
             }
             Err(error) => return Err(error),
         };
@@ -183,7 +182,6 @@ impl Core {
             prediction_auth_root: Mutex::default(),
             download_cancel,
             app_update_package: tokio::sync::Mutex::new(None),
-            recovered_state_file,
             pending_package: Mutex::new(()),
             user_words: Mutex::new(user_words::UserWordsState::default()),
             package_word_support: Mutex::default(),
@@ -212,11 +210,6 @@ impl Core {
         download::prune_stale_download_scratch(&core);
         packages::package_logos::prune_package_logo_cache(&core);
         Ok(core)
-    }
-
-    /// The preserved corrupt state file, if this Core recovered during startup.
-    pub fn recovered_state_file(&self) -> Option<PathBuf> {
-        self.recovered_state_file.clone()
     }
 
     pub fn env(&self) -> &AppEnv {
@@ -330,7 +323,8 @@ impl Core {
         Ok(())
     }
 
-    pub fn import_legacy_state(
+    #[cfg(test)]
+    pub(crate) fn import_legacy_state(
         &self,
         auth_token: Option<String>,
         user: Option<serde_json::Value>,

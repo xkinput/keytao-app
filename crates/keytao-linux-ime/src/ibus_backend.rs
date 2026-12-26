@@ -532,9 +532,6 @@ impl InputContext {
     async fn hide_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    async fn show_preedit_text(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
     async fn update_lookup_table(
         ctxt: &SignalContext<'_>,
         table: zvariant::Value<'_>,
@@ -1241,7 +1238,6 @@ mod tests {
         assert!(!key_policy::should_bypass_empty_composition(
             0x31, 0, &state
         ));
-        assert_eq!(key_policy::candidate_index_for_char('1', &state), None);
     }
 
     #[test]

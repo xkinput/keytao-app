@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "android", target_os = "ios"))]
-use crate::addon::{android_ime_config_path, read_android_ime_config};
+use crate::addon::android_ime_config_path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::scheme_files::yaml_child_mapping;
 use crate::{
@@ -239,30 +239,31 @@ fn write_ime_embedded_composition_to_path(
     theme_path: PathBuf,
     embedded: bool,
 ) -> Result<(), String> {
-    write_ime_ui_flag_to_path(
+    write_ime_ui_value_to_path(
         theme_path,
         "embeddedComposition",
         "embedded_composition",
-        embedded,
+        Some(embedded.into()),
     )
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn write_ime_hide_candidate_panel_to_path(theme_path: PathBuf, hide: bool) -> Result<(), String> {
-    write_ime_ui_flag_to_path(
+    write_ime_ui_value_to_path(
         theme_path,
         "hideCandidatePanel",
         "hide_candidate_panel",
-        hide,
+        Some(hide.into()),
     )
 }
 
+/// Set `ui.<key>`, or remove it when `value` is `None`.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn write_ime_ui_flag_to_path(
+fn write_ime_ui_value_to_path(
     theme_path: PathBuf,
     key: &str,
     legacy_key: &str,
-    value: bool,
+    value: Option<serde_yaml::Value>,
 ) -> Result<(), String> {
     if let Some(parent) = theme_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建主题目录失败: {e}"))?;
@@ -278,10 +279,12 @@ fn write_ime_ui_flag_to_path(
         });
     let ui_mapping = yaml_child_mapping(mapping, "ui", "主题 UI 配置必须是 YAML mapping")?;
     ui_mapping.remove(&serde_yaml::Value::String(legacy_key.into()));
-    ui_mapping.insert(
-        serde_yaml::Value::String(key.into()),
-        serde_yaml::Value::Bool(value),
-    );
+    let key = serde_yaml::Value::String(key.into());
+    if let Some(value) = value {
+        ui_mapping.insert(key, value);
+    } else {
+        ui_mapping.remove(&key);
+    }
     let content = serde_yaml::to_string(&root).map_err(|e| format!("序列化主题配置失败: {e}"))?;
     write_file_atomic(&theme_path, content.as_bytes())
         .map_err(|e| format!("写入主题配置失败 {}: {e}", theme_path.display()))
@@ -295,31 +298,12 @@ fn write_ime_candidate_panel_max_width_to_path(
     let normalized = max_width
         .map(keytao_theme::normalize_candidate_panel_max_width)
         .transpose()?;
-    if let Some(parent) = theme_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建主题目录失败: {e}"))?;
-    }
-    let mut root = keytao_theme::theme_store::read_theme_for_update(&theme_path)?;
-    let mapping = root
-        .as_mapping_mut()
-        .ok_or("主题配置根节点必须是 YAML mapping")?;
-    mapping
-        .entry(serde_yaml::Value::String("version".into()))
-        .or_insert_with(|| {
-            serde_yaml::Value::Number(serde_yaml::Number::from(keytao_theme::THEME_SCHEMA_VERSION))
-        });
-    let ui_mapping = yaml_child_mapping(mapping, "ui", "主题 UI 配置必须是 YAML mapping")?;
-    ui_mapping.remove(&serde_yaml::Value::String("candidate_panel_max_width".into()));
-    if let Some(value) = normalized {
-        ui_mapping.insert(
-            serde_yaml::Value::String("candidatePanelMaxWidth".into()),
-            serde_yaml::Value::Number(serde_yaml::Number::from(value as f64)),
-        );
-    } else {
-        ui_mapping.remove(&serde_yaml::Value::String("candidatePanelMaxWidth".into()));
-    }
-    let content = serde_yaml::to_string(&root).map_err(|e| format!("序列化主题配置失败: {e}"))?;
-    write_file_atomic(&theme_path, content.as_bytes())
-        .map_err(|e| format!("写入主题配置失败 {}: {e}", theme_path.display()))
+    write_ime_ui_value_to_path(
+        theme_path,
+        "candidatePanelMaxWidth",
+        "candidate_panel_max_width",
+        normalized.map(|value| f64::from(value).into()),
+    )
 }
 
 fn color_to_hex(color: keytao_theme::RgbaColor) -> String {
@@ -520,7 +504,7 @@ fn android_ime_haptics_settings_from_config(
     message: String,
 ) -> AndroidImeInputSettings {
     let path = android_ime_config_path(root);
-    let config = read_android_ime_config(&path);
+    let config = read_json_object(&path);
     let haptics = config.get("haptics").and_then(|value| value.as_object());
     let haptics_enabled = haptics
         .and_then(|value| value.get("enabled"))
@@ -807,7 +791,7 @@ pub async fn set_android_ime_input_settings(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
             }
-            let mut config = read_android_ime_config(&path);
+            let mut config = read_json_object(&path);
             let mut haptics = config
                 .get("haptics")
                 .and_then(|value| value.as_object())
@@ -1250,11 +1234,11 @@ pub fn set_ime_hide_candidate_panel(hide: bool) -> Result<ImeUiSettings, CoreErr
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn set_ime_show_tray_mode_indicator(show: bool) -> Result<ImeUiSettings, CoreError> {
     let result: Result<_, String> = (|| {
-        write_ime_ui_flag_to_path(
+        write_ime_ui_value_to_path(
             ime_theme_path()?,
             "showTrayModeIndicator",
             "show_tray_mode_indicator",
-            show,
+            Some(show.into()),
         )?;
         ime_ui_settings_with_message("已保存输入法 UI 配置".into())
     })();
@@ -2152,13 +2136,8 @@ fn remove_unreferenced_sound(
     }
 }
 
-pub fn import_custom_key_sound_at(
-    root: &Path,
-    slot: &str,
-    source_path: &Path,
-) -> Result<MobileKeySoundSettings, String> {
-    let json_key = key_sound_slot_json_key(slot)
-        .ok_or_else(|| format!("不支持的按键音效槽位：{slot}"))?;
+/// Validate and store an audio file under `<prefix>-<content hash>.<ext>`, returning its file name.
+fn store_custom_sound(root: &Path, source_path: &Path, prefix: &str) -> Result<String, String> {
     if !source_path.is_file() {
         return Err(format!("找不到音频文件：{}", source_path.display()));
     }
@@ -2166,7 +2145,7 @@ pub fn import_custom_key_sound_at(
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| matches!(e.as_str(), "wav" | "mp3" | "m4a" | "caf" | "ogg"))
+        .filter(|e| is_supported_sound_ext(e))
         .ok_or("仅支持导入 .wav / .mp3 / .m4a / .caf / .ogg 按键音效文件")?;
     let meta = std::fs::metadata(source_path)
         .map_err(|e| format!("读取音频文件信息失败: {e}"))?;
@@ -2183,13 +2162,23 @@ pub fn import_custom_key_sound_at(
         "{:02x}{:02x}{:02x}{:02x}",
         hash[0], hash[1], hash[2], hash[3]
     );
-    let filename = format!("{}-{hash_hex}.{ext}", slot.trim());
-
+    let filename = format!("{prefix}-{hash_hex}.{ext}");
     let sounds_dir = mobile_key_sounds_dir(root);
     std::fs::create_dir_all(&sounds_dir)
         .map_err(|e| format!("创建按键音效目录失败: {e}"))?;
     write_file_atomic(&sounds_dir.join(&filename), &bytes)
         .map_err(|e| format!("保存自定义按键音效失败: {e}"))?;
+    Ok(filename)
+}
+
+pub fn import_custom_key_sound_at(
+    root: &Path,
+    slot: &str,
+    source_path: &Path,
+) -> Result<MobileKeySoundSettings, String> {
+    let json_key = key_sound_slot_json_key(slot)
+        .ok_or_else(|| format!("不支持的按键音效槽位：{slot}"))?;
+    let filename = store_custom_sound(root, source_path, slot.trim())?;
 
     let path = mobile_key_sound_config_path(root);
     let mut config = read_json_object(&path);
@@ -2201,7 +2190,7 @@ pub fn import_custom_key_sound_at(
     );
     config.insert("keySoundEnabled".into(), serde_json::Value::Bool(true));
     if let Some(old_name) = previous.filter(|old| old != &filename) {
-        remove_unreferenced_sound(&sounds_dir, &config, &old_name);
+        remove_unreferenced_sound(&mobile_key_sounds_dir(root), &config, &old_name);
     }
 
     let content = serde_json::to_string_pretty(&serde_json::Value::Object(config))
@@ -2299,36 +2288,7 @@ pub fn add_custom_key_sound_to_library_at(
     source_path: &Path,
     display_name: Option<&str>,
 ) -> Result<MobileKeySoundSettings, String> {
-    if !source_path.is_file() {
-        return Err(format!("找不到音频文件：{}", source_path.display()));
-    }
-    let ext = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| is_supported_sound_ext(e))
-        .ok_or("仅支持导入 .wav / .mp3 / .m4a / .caf / .ogg 按键音效文件")?;
-    let meta = std::fs::metadata(source_path)
-        .map_err(|e| format!("读取音频文件信息失败: {e}"))?;
-    if meta.len() as usize > MAX_KEY_SOUND_BYTES {
-        return Err("音频文件不能超过 2 MB，请选择简短清脆的按键音效".into());
-    }
-    let bytes = std::fs::read(source_path)
-        .map_err(|e| format!("读取音频文件失败: {e}"))?;
-    validate_key_sound_audio(&ext, &bytes)?;
-
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(&bytes);
-    let hash_hex = format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        hash[0], hash[1], hash[2], hash[3]
-    );
-    let filename = format!("custom-{hash_hex}.{ext}");
-    let sounds_dir = mobile_key_sounds_dir(root);
-    std::fs::create_dir_all(&sounds_dir)
-        .map_err(|e| format!("创建按键音效目录失败: {e}"))?;
-    write_file_atomic(&sounds_dir.join(&filename), &bytes)
-        .map_err(|e| format!("保存自定义按键音效失败: {e}"))?;
+    let filename = store_custom_sound(root, source_path, "custom")?;
 
     let fallback_name = source_path
         .file_name()

@@ -1,10 +1,12 @@
 use super::*;
-use crate::{AppEnv, CoreEvent, EventSink, Platform, package_store::PackageStore};
+use crate::{
+    AppEnv, CoreEvent, EventSink, Platform, package_store::PackageStore, tests::archive_contents,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    io::{Read, Write},
+    collections::VecDeque,
+    io::Write,
     sync::Arc,
 };
 use tokio::{
@@ -64,21 +66,6 @@ fn fixture_with_sink(sink: Arc<dyn EventSink>) -> (tempfile::TempDir, Arc<Core>,
 fn package(bytes: &[u8]) -> Value {
     json!({"id":21,"schemeKey":"xmjd","name":"xmjd","version":"v1","size":bytes.len(),
         "sha256":format!("{:x}", Sha256::digest(bytes)),"createAt":"2026-11-11T00:00:00.000Z"})
-}
-
-fn archive_files(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    (0..archive.len())
-        .filter_map(|index| {
-            let mut file = archive.by_index(index).unwrap();
-            if file.is_dir() {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            Some((file.name().into(), bytes))
-        })
-        .collect()
 }
 
 fn deployed_fixture() -> (tempfile::TempDir, Arc<Core>, Vec<u8>) {
@@ -382,13 +369,13 @@ async fn downloading_conflicting_local_package_preserves_existing_content_and_ac
         download_at(&core, "21", &source, &mock.url).await.unwrap();
         assert_eq!(mock.finish().await.len(), 3);
         let after = crate::packages::stored_archive(&core, &own).unwrap();
-        assert_eq!(archive_files(&after.0), archive_files(&before.0));
+        assert_eq!(archive_contents(&after.0), archive_contents(&before.0));
         assert_eq!(after.1.zip_sha256, before.1.zip_sha256);
         assert_eq!(core.state().scheme_cloud_ids[&own], "19");
         assert_eq!(core.state().scheme_cloud_ids["local-rime-3"], "21");
         let downloaded = crate::packages::stored_archive(&core, "local-rime-3").unwrap();
         assert_eq!(downloaded.1.display_name.as_deref(), Some("Cloud package"));
-        assert_eq!(archive_files(&downloaded.0), archive_files(&bytes));
+        assert_eq!(archive_contents(&downloaded.0), archive_contents(&bytes));
         assert_eq!(
             downloaded.1.zip_sha256,
             format!("{:x}", Sha256::digest(&bytes))
@@ -438,7 +425,7 @@ async fn downloading_identical_local_package_reuses_key() {
     assert!(!core.state().installed_packages.contains_key("local-rime-2"));
     let downloaded = crate::packages::stored_archive(&core, "local-rime").unwrap();
     assert_eq!(downloaded.1.display_name.as_deref(), Some("Stored name"));
-    assert_eq!(archive_files(&downloaded.0), archive_files(&bytes));
+    assert_eq!(archive_contents(&downloaded.0), archive_contents(&bytes));
     assert_eq!(
         downloaded.1.zip_sha256,
         format!("{:x}", Sha256::digest(&bytes))
@@ -866,27 +853,6 @@ async fn inactive_or_failed_deploy_refuses_before_any_cloud_request() {
         "{error}"
     );
     assert!(mock.finish().await.is_empty());
-}
-
-#[tokio::test]
-async fn installing_into_another_directory_preserves_active_deploy_receipt() {
-    let (dir, core, _) = deployed_fixture();
-    let before = serde_json::to_value(core.state()).unwrap()["last_deploy"].clone();
-    let bytes = crate::packages::stored_archive(&core, "xmjd").unwrap().0;
-    let zip = dir.path().join("other.zip");
-    let dest = dir.path().join("other-rime");
-    std::fs::create_dir_all(&dest).unwrap();
-    std::fs::write(&zip, bytes).unwrap();
-    crate::install::export_scheme(
-        &core,
-        zip.to_string_lossy().into_owned(),
-        &dest,
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(core.state()).unwrap()["last_deploy"],
-        before
-    );
 }
 
 #[cfg(target_os = "macos")]

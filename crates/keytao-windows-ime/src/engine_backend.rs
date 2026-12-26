@@ -295,13 +295,6 @@ impl InProcEngine {
         Ok(())
     }
 
-    /// Release mapped dictionaries before the child invalidates their files on Windows.
-    pub fn prepare_server_deploy(&self) -> Result<(), String> {
-        let _inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let _init_guard = EngineInitGuard::acquire(false)?;
-        keytao_core::prepare_server_deploy()
-    }
-
     /// Only the short-lived `--deploy` entry point may call this.
     pub fn deploy_server(deploy: impl FnOnce() -> i32) -> Result<i32, String> {
         let _init_guard = EngineInitGuard::acquire(false)?;

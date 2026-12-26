@@ -24,7 +24,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 # XKB state machine for both Wayland (evdev→keysym) and X11 (keycode→keysym)
-xkbcommon = { version = "0.7", features = ["wayland", "x11"] }
+xkbcommon = { version = "0.7", features = ["wayland"] }
 
 # X11: XIM server + candidate window
 xim = { version = "0.5", features = ["x11rb-server", "x11rb-xcb"] }

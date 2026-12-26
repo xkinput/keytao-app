@@ -299,14 +299,7 @@ pub fn addon_schema_status_at(root: &Path, id: &str) -> AddonSchemaStatus {
     }
 }
 
-pub fn update_addon_schema_list_content(
-    existing: &str,
-    id: &str,
-    installed: bool,
-) -> Result<String, String> {
-    update_addon_schemas_content(existing, &[id.to_owned()], &if installed { vec![id.to_owned()] } else { Vec::new() })
-}
-
+#[cfg(test)]
 pub(crate) fn update_addon_schemas_content(existing: &str, owned: &[String], selected: &[String]) -> Result<String, String> {
     let mut value = serde_yaml::from_str::<serde_yaml::Value>(&existing)
         .map_err(|error| format!("解析 default custom 配置失败: {error}"))?;
@@ -349,14 +342,6 @@ pub(crate) fn update_addon_schemas_content(existing: &str, owned: &[String], sel
         content = stripped.to_string();
     }
     Ok(content)
-}
-
-pub fn write_addon_schema_list(root: &Path, id: &str, installed: bool) -> Result<(), String> {
-    let (relative, existing) = addon_default_custom(root)?;
-    let path = root.join(relative);
-    let content = update_addon_schema_list_content(&existing, id, installed)?;
-    write_file_atomic(&path, content.as_bytes())
-        .map_err(|error| format!("写入附加方案列表失败: {error}"))
 }
 
 pub(crate) fn addon_default_custom(root: &Path) -> Result<(&'static str, String), String> {
@@ -441,92 +426,12 @@ fn commit_package(
     package: &RemotePackage,
 ) -> Result<(), String> {
     let files = extract_package(archive, &receipt.work.join("files"))?;
-    let previous = receipt
-        .manifest_bytes(MANIFEST)?
-        .map(|bytes| parse_manifest(&bytes))
-        .transpose()?;
-    let legacy =
-        previous.is_none() && addon_schema_status_at(&receipt.root, EASY_EN_ADDON_ID).installed;
-    let isolated = receipt.is_isolated();
-    let mut owned = if isolated { files.clone() } else { Vec::new() };
-    for file in files.iter().filter(|_| !isolated) {
-        receipt.preflight_owner(&file.path)?;
-        let destination = wanxiang::safe_target(&receipt.root, &file.path)?;
-        if destination.exists() {
-            if file.path == "easy_en.custom.yaml" && destination.is_file() {
-                owned.push(file.clone());
-                continue;
-            }
-            let (hash, _) = wanxiang::fingerprint(&destination)?;
-            let legacy_owned = legacy
-                && LEGACY_FILES
-                    .iter()
-                    .any(|(name, old_hash)| *name == file.path && *old_hash == hash);
-            if hash != file.sha256
-                && !legacy_owned
-                && previous
-                    .as_ref()
-                    .and_then(|manifest| manifest.files.iter().find(|old| old.path == file.path))
-                    .is_none_or(|old| old.sha256 != hash)
-            {
-                return Err(format!(
-                    "已有文件 {} 与 English 冲突，已保留原文件",
-                    file.path
-                ));
-            }
-            if hash == file.sha256
-                && !legacy_owned
-                && previous
-                    .as_ref()
-                    .is_none_or(|manifest| !manifest.files.iter().any(|old| old.path == file.path))
-            {
-                continue;
-            }
-        }
-        owned.push(file.clone());
-    }
-    #[cfg(windows)]
-    {
-        receipt.public_sources = files.iter().map(|file| file.path.clone()).collect();
-    }
-    for file in files.iter().filter(|_| !isolated) {
-        if !owned.iter().any(|owned| owned.path == file.path) {
-            continue;
-        }
-        if file.path == "easy_en.custom.yaml"
-            && wanxiang::safe_target(&receipt.root, &file.path)?.is_file()
-        {
-            let destination = wanxiang::safe_target(&receipt.root, &file.path)?;
-            let original =
-                std::fs::read_to_string(destination).map_err(|error| error.to_string())?;
-            let updated = crate::managed_custom::set_patch(
-                &original,
-                "english",
-                Some("{easy_en/split_sentence: false}"),
-            )?;
-            if updated != original {
-                let source = receipt.work.join("english-custom.yaml");
-                std::fs::write(&source, updated).map_err(|error| error.to_string())?;
-                receipt.replace(&file.path, &source, wanxiang::fingerprint(&source)?.0)?;
-            }
-            continue;
-        }
-        let source = receipt.work.join("files").join(&file.path);
-        #[cfg(windows)]
-        let source = {
-            let copy = receipt.work.join("commit").join(&file.path);
-            std::fs::create_dir_all(copy.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::copy(&source, &copy).map_err(|e| e.to_string())?;
-            copy
-        };
-        receipt.replace(&file.path, &source, file.sha256.clone())?;
-    }
     let manifest = Manifest {
         format: 1,
         version: package.version.clone(),
         source: package.source.clone(),
         archive_sha256: wanxiang::fingerprint(archive)?.0,
-        files: owned,
+        files,
     };
     let path = receipt.work.join("manifest.json");
     std::fs::write(
@@ -616,115 +521,6 @@ pub(crate) fn write_schema_list_transaction(
     Ok(())
 }
 
-#[cfg(test)]
-fn uninstall_package(root: &Path) -> Result<InstallReceipt, String> {
-    let mut receipt = InstallReceipt::new(root)?;
-    uninstall_receipt(&mut receipt)?;
-    Ok(receipt)
-}
-
-#[cfg(test)]
-fn uninstall_receipt(receipt: &mut InstallReceipt) -> Result<(), String> {
-    let manifest = receipt
-        .manifest_bytes(MANIFEST)?
-        .or(legacy_manifest(&receipt.root)?)
-        .map(|bytes| parse_manifest(&bytes))
-        .transpose()?;
-    for file in manifest.into_iter().flat_map(|manifest| manifest.files) {
-        let path = wanxiang::safe_target(&receipt.root, &file.path)?;
-        if path.is_file() {
-            if file.path == "easy_en.custom.yaml" {
-                let original = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-                let updated = crate::managed_custom::strip(&strip_legacy_custom(&original))?;
-                if !updated.is_empty() {
-                    if updated != original {
-                        let source = receipt.work.join("english-custom.yaml");
-                        std::fs::write(&source, updated).map_err(|error| error.to_string())?;
-                        receipt.replace(&file.path, &source, wanxiang::fingerprint(&source)?.0)?;
-                    }
-                    continue;
-                }
-            }
-            if wanxiang::fingerprint(&path)?.0 == file.sha256 {
-                receipt.move_original(&file.path)?;
-            }
-        }
-    }
-    // The managed section is generated, so it may not appear in owned files.
-    let path = wanxiang::safe_target(&receipt.root, "easy_en.custom.yaml")?;
-    if path.is_file() {
-        let original = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-        let updated = crate::managed_custom::strip(&strip_legacy_custom(&original))?;
-        if updated != original {
-            let source = receipt.work.join("english-custom.yaml");
-            std::fs::write(&source, updated).map_err(|error| error.to_string())?;
-            receipt.replace(
-                "easy_en.custom.yaml",
-                &source,
-                wanxiang::fingerprint(&source)?.0,
-            )?;
-        }
-    }
-    if receipt.root.join(MANIFEST).is_file() {
-        receipt.move_original(MANIFEST)?;
-    }
-    Ok(())
-}
-
-#[cfg(all(test, any(target_os = "android", target_os = "ios")))]
-fn reset_mobile_english_mode(root: &Path) -> Result<bool, String> {
-    let path = android_ime_config_path(root);
-    let mut config = read_android_ime_config(&path);
-    if config
-        .get("englishMode")
-        .and_then(serde_json::Value::as_str)
-        != Some("schema")
-    {
-        return Ok(false);
-    }
-    config.insert(
-        "englishMode".into(),
-        serde_json::Value::String("ascii".into()),
-    );
-    let content = serde_json::to_vec_pretty(&config)
-        .map_err(|error| format!("序列化移动端输入设置失败: {error}"))?;
-    write_file_atomic(&path, &content)
-        .map_err(|error| format!("写入 {} 失败: {error}", path.display()))?;
-    Ok(true)
-}
-
-#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
-fn reset_mobile_english_mode(_root: &Path) -> Result<bool, String> {
-    use keytao_core::english_mode::{EnglishMode, read_english_mode, write_english_mode};
-    let changed = read_english_mode(_root) != EnglishMode::Ascii;
-    if changed {
-        write_english_mode(_root, EnglishMode::Ascii)?;
-    }
-    Ok(changed)
-}
-
-#[cfg(test)]
-fn reset_english_mode_transaction(receipt: &mut InstallReceipt) -> Result<bool, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let relative = android_ime_config_path(Path::new(""))
-        .to_string_lossy()
-        .into_owned();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let relative = keytao_core::english_mode::SETTINGS_FILE.to_string();
-    let source = wanxiang::safe_target(&receipt.root, &relative)?;
-    let stage = receipt.work.join("settings");
-    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-    if source.is_file() {
-        std::fs::copy(&source, stage.join(&relative)).map_err(|e| e.to_string())?;
-    }
-    let changed = reset_mobile_english_mode(&stage)?;
-    if changed {
-        let path = stage.join(&relative);
-        receipt.replace(&relative, &path, wanxiang::fingerprint(&path)?.0)?;
-    }
-    Ok(changed)
-}
-
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn android_ime_config_path(root: &Path) -> PathBuf {
     #[cfg(target_os = "ios")]
@@ -735,15 +531,6 @@ pub fn android_ime_config_path(root: &Path) -> PathBuf {
     {
         root.join("android_ime.json")
     }
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn read_android_ime_config(path: &Path) -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
 }
 
 pub async fn addon_schema_install(
@@ -989,10 +776,6 @@ mod tests {
         archive.finish().unwrap();
     }
 
-    fn commit_fixture_package(root: &Path, sha: char, content: &str) -> InstallReceipt {
-        commit_fixture_receipt(InstallReceipt::new(root).unwrap(), sha, content)
-    }
-
     fn commit_fixture_receipt(
         mut receipt: InstallReceipt,
         sha: char,
@@ -1003,12 +786,6 @@ mod tests {
         let sha = sha.to_string().repeat(40);
         let package = package_from_commit(&sha).unwrap();
         commit_package(&mut receipt, &archive, &package).unwrap();
-        receipt
-    }
-
-    fn install_fixture(root: &Path, sha: char, content: &str) -> InstallReceipt {
-        let mut receipt = commit_fixture_package(root, sha, content);
-        write_schema_list_transaction(&mut receipt, EASY_EN_ADDON_ID, true, root).unwrap();
         receipt
     }
 
@@ -1376,66 +1153,49 @@ mod tests {
     #[test]
     fn installing_another_standalone_addon_preserves_the_first_and_uninstall_keeps_it() {
         let root = TestRoot::new();
-        std::fs::write(root.path().join("default.custom.yaml"), "patch: {}\n").unwrap();
-        install_fixture(root.path(), 'a', "upstream")
-            .finish()
-            .unwrap();
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        write_schema_list_transaction(&mut receipt, wanxiang::SCHEMA_ID, true, root.path())
-            .unwrap();
-        assert_eq!(
-            parse_schema_list(
-                &std::fs::read_to_string(root.path().join("default.custom.yaml")).unwrap()
-            ),
-            [wanxiang::SCHEMA_ID, EASY_EN_ADDON_ID]
-        );
-        receipt.finish().unwrap();
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        write_schema_list_transaction(&mut receipt, wanxiang::SCHEMA_ID, false, root.path())
-            .unwrap();
-        receipt.finish().unwrap();
-        assert_eq!(
-            parse_schema_list(
-                &std::fs::read_to_string(root.path().join("default.custom.yaml")).unwrap()
-            ),
-            [EASY_EN_ADDON_ID]
-        );
-        assert!(addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
+        let config = root.path().join("default.custom.yaml");
+        std::fs::write(&config, "patch: {}\n").unwrap();
+        for (id, installed, expected) in [
+            (EASY_EN_ADDON_ID, true, &[EASY_EN_ADDON_ID][..]),
+            (wanxiang::SCHEMA_ID, true, &[wanxiang::SCHEMA_ID, EASY_EN_ADDON_ID]),
+            (wanxiang::SCHEMA_ID, false, &[EASY_EN_ADDON_ID]),
+        ] {
+            let mut receipt = InstallReceipt::new(root.path()).unwrap();
+            write_schema_list_transaction(&mut receipt, id, installed, root.path()).unwrap();
+            receipt.finish().unwrap();
+            assert_eq!(parse_schema_list(&std::fs::read_to_string(&config).unwrap()), expected);
+        }
     }
 
     #[test]
-    fn fixture_install_writes_only_package_files_custom_defaults_and_version() {
+    fn commit_stages_only_package_files_custom_defaults_and_version() {
         let root = TestRoot::new();
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        let status = addon_schema_status_at(root.path(), EASY_EN_ADDON_ID);
-        assert!(status.installed);
-        assert!(!status.deployed);
-        assert_eq!(status.version, "aaaaaaaaaaaa");
+        let receipt =
+            commit_fixture_receipt(InstallReceipt::new(root.path()).unwrap(), 'a', "first upstream");
+        let files = receipt.work.join("files");
         for name in [
             "easy_en.schema.yaml",
             "easy_en.dict.yaml",
             "lua/easy_en.lua",
         ] {
             assert_eq!(
-                std::fs::read_to_string(root.path().join(name)).unwrap(),
+                std::fs::read_to_string(files.join(name)).unwrap(),
                 "first upstream"
             );
         }
         assert_eq!(
             crate::managed_custom::strip(
-                &std::fs::read_to_string(root.path().join("easy_en.custom.yaml")).unwrap()
+                &std::fs::read_to_string(files.join("easy_en.custom.yaml")).unwrap()
             )
             .unwrap(),
             ""
         );
         assert_eq!(
-            std::fs::read_to_string(root.path().join(LICENSE)).unwrap(),
+            std::fs::read_to_string(files.join(LICENSE)).unwrap(),
             "LGPL-3.0 fixture"
         );
-        assert!(!root.path().join("README.md").exists());
-        assert!(!root.path().join("LICENSE").exists());
+        assert!(!files.join("README.md").exists());
+        assert!(!files.join("LICENSE").exists());
         let manifest = read_manifest(root.path()).unwrap().unwrap();
         assert_eq!(manifest.version, "aaaaaaaaaaaa");
         assert_eq!(manifest.files.len(), 5);
@@ -1443,38 +1203,20 @@ mod tests {
     }
 
     #[test]
-    fn update_replaces_owned_sources_and_manifest_version() {
+    fn default_custom_lookup_uses_the_existing_hyphenated_file() {
         let root = TestRoot::new();
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        install_fixture(root.path(), 'b', "updated upstream")
-            .finish()
-            .unwrap();
-        assert_eq!(
-            addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).version,
-            "bbbbbbbbbbbb"
-        );
-        for name in [
-            "easy_en.schema.yaml",
-            "easy_en.dict.yaml",
-            "lua/easy_en.lua",
-        ] {
-            assert_eq!(
-                std::fs::read_to_string(root.path().join(name)).unwrap(),
-                "updated upstream"
-            );
-        }
-        assert_eq!(
-            parse_schema_list(
-                &std::fs::read_to_string(root.path().join("default.custom.yaml")).unwrap()
-            ),
-            ["keytao", "easy_en"]
-        );
+        std::fs::rename(
+            root.path().join("default.custom.yaml"),
+            root.path().join("default-custom.yaml"),
+        )
+        .unwrap();
+        let (name, content) = addon_default_custom(root.path()).unwrap();
+        assert_eq!(name, "default-custom.yaml");
+        assert_eq!(parse_schema_list(&content), ["keytao"]);
     }
 
     #[test]
-    fn legacy_install_without_receipt_is_detected_and_can_update_and_uninstall() {
+    fn legacy_install_without_receipt_is_detected() {
         let root = TestRoot::new();
         for (_, name) in addon_schema_source_files(EASY_EN_ADDON_ID) {
             let path = root.path().join(&name);
@@ -1489,203 +1231,21 @@ mod tests {
             )
             .unwrap();
         }
-        write_addon_schema_list(root.path(), EASY_EN_ADDON_ID, true).unwrap();
+        assert!(!addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
+        std::fs::write(
+            root.path().join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao\n    - schema: easy_en\n",
+        )
+        .unwrap();
         let status = addon_schema_status_at(root.path(), EASY_EN_ADDON_ID);
         assert!(status.installed);
         assert!(status.version.is_empty());
-        install_fixture(root.path(), 'c', "current upstream")
-            .finish()
-            .unwrap();
-        assert_eq!(
-            addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).version,
-            "cccccccccccc"
-        );
-        let mut receipt = uninstall_package(root.path()).unwrap();
-        write_schema_list_transaction(&mut receipt, EASY_EN_ADDON_ID, false, root.path()).unwrap();
-        receipt.finish().unwrap();
-        assert!(!addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
-        assert!(!root.path().join(MANIFEST).exists());
-        assert!(!root.path().join(LICENSE).exists());
+        // Only the fingerprints of the former bundled files count as owned.
+        assert!(legacy_manifest(root.path()).unwrap().is_none());
     }
 
     #[test]
-    fn legacy_install_can_uninstall_without_creating_a_receipt() {
-        let root = TestRoot::new();
-        for (_, name) in addon_schema_source_files(EASY_EN_ADDON_ID) {
-            let path = root.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "legacy bundled source").unwrap();
-        }
-        write_addon_schema_list(root.path(), EASY_EN_ADDON_ID, true).unwrap();
-        let mut receipt = uninstall_package(root.path()).unwrap();
-        write_schema_list_transaction(&mut receipt, EASY_EN_ADDON_ID, false, root.path()).unwrap();
-        receipt.finish().unwrap();
-        assert!(!addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
-        for (_, name) in addon_schema_source_files(EASY_EN_ADDON_ID) {
-            assert!(root.path().join(name).exists());
-        }
-    }
-
-    #[test]
-    fn modified_legacy_custom_is_preserved_on_update() {
-        let root = TestRoot::new();
-        for (_, name) in addon_schema_source_files(EASY_EN_ADDON_ID) {
-            let path = root.path().join(&name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                path,
-                if name == "easy_en.custom.yaml" {
-                    "patch: {user_setting: true}"
-                } else {
-                    "current upstream"
-                },
-            )
-            .unwrap();
-        }
-        write_addon_schema_list(root.path(), EASY_EN_ADDON_ID, true).unwrap();
-        install_fixture(root.path(), 'a', "current upstream")
-            .finish()
-            .unwrap();
-        for (_, name) in addon_schema_source_files(EASY_EN_ADDON_ID) {
-            let expected = if name == "easy_en.custom.yaml" {
-                "patch: {user_setting: true}"
-            } else {
-                "current upstream"
-            };
-            assert_eq!(
-                if name == "easy_en.custom.yaml" {
-                    crate::managed_custom::strip(
-                        &std::fs::read_to_string(root.path().join(name)).unwrap(),
-                    )
-                    .unwrap()
-                } else {
-                    std::fs::read_to_string(root.path().join(name)).unwrap()
-                },
-                expected
-            );
-        }
-        assert_eq!(
-            addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).version,
-            "aaaaaaaaaaaa"
-        );
-    }
-
-    #[test]
-    fn existing_custom_is_preserved_on_first_install() {
-        let root = TestRoot::new();
-        let custom = "# User settings\npatch: {user_setting: true}\n";
-        std::fs::write(root.path().join("easy_en.custom.yaml"), custom).unwrap();
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        assert_eq!(
-            crate::managed_custom::strip(
-                &std::fs::read_to_string(root.path().join("easy_en.custom.yaml")).unwrap()
-            )
-            .unwrap(),
-            custom
-        );
-        assert!(addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
-        uninstall_package(root.path()).unwrap().finish().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("easy_en.custom.yaml")).unwrap(),
-            custom
-        );
-    }
-
-    #[test]
-    fn matching_unowned_sources_are_not_claimed_or_removed() {
-        let root = TestRoot::new();
-        for name in [
-            "easy_en.schema.yaml",
-            "easy_en.dict.yaml",
-            "lua/easy_en.lua",
-        ] {
-            let path = root.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "same official bytes").unwrap();
-        }
-        install_fixture(root.path(), 'a', "same official bytes")
-            .finish()
-            .unwrap();
-        uninstall_package(root.path()).unwrap().finish().unwrap();
-        for name in [
-            "easy_en.schema.yaml",
-            "easy_en.dict.yaml",
-            "lua/easy_en.lua",
-        ] {
-            assert_eq!(
-                std::fs::read_to_string(root.path().join(name)).unwrap(),
-                "same official bytes"
-            );
-        }
-    }
-
-    #[test]
-    fn modified_receipt_custom_is_preserved_on_update_redeploy_and_rollback() {
-        let root = TestRoot::new();
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        let custom = "# User settings\npatch: {user_setting: true}\n";
-        let path = root.path().join("easy_en.custom.yaml");
-        std::fs::write(&path, custom).unwrap();
-        install_fixture(root.path(), 'b', "updated upstream")
-            .finish()
-            .unwrap();
-        install_fixture(root.path(), 'b', "updated upstream")
-            .finish()
-            .unwrap();
-        assert_eq!(
-            crate::managed_custom::strip(&std::fs::read_to_string(&path).unwrap()).unwrap(),
-            custom
-        );
-        assert_eq!(
-            addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).version,
-            "bbbbbbbbbbbb"
-        );
-        let receipt = install_fixture(root.path(), 'c', "cancelled upstream");
-        let edited = "patch: {edited_during_deploy: true}\n";
-        std::fs::write(&path, edited).unwrap();
-        receipt.rollback().unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
-        assert_eq!(
-            addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).version,
-            "bbbbbbbbbbbb"
-        );
-    }
-
-    #[test]
-    fn modified_owned_source_prevents_every_update_write() {
-        let root = TestRoot::new();
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        std::fs::write(root.path().join("easy_en.dict.yaml"), "user vocabulary").unwrap();
-        let manifest = std::fs::read(root.path().join(MANIFEST)).unwrap();
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let archive = receipt.work.join("fixture.zip");
-        fixture_archive(&archive, "updated upstream", &[]);
-        let package = package_from_commit(&"b".repeat(40)).unwrap();
-        assert!(
-            commit_package(&mut receipt, &archive, &package)
-                .unwrap_err()
-                .contains("冲突")
-        );
-        receipt.rollback().unwrap();
-        assert_eq!(std::fs::read(root.path().join(MANIFEST)).unwrap(), manifest);
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("easy_en.schema.yaml")).unwrap(),
-            "first upstream"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("easy_en.dict.yaml")).unwrap(),
-            "user vocabulary"
-        );
-    }
-
-    #[test]
-    fn stored_sources_stay_official_and_uninstall_preserves_modified_files() {
+    fn stored_sources_stay_official_and_uninstall_preserves_root_files() {
         use crate::scheme_host::tests::AddonHost;
         let root = TestRoot::new();
         let host = AddonHost::new(root.path());
@@ -1710,65 +1270,13 @@ mod tests {
         );
         let mut receipt = InstallReceipt::new(root.path()).unwrap();
         receipt.attach_store(&host.core, EASY_EN_ADDON_ID).unwrap();
-        uninstall_receipt(&mut receipt).unwrap();
         receipt.commit_store(false).unwrap();
         receipt.finish().unwrap();
         assert_eq!(
             std::fs::read_to_string(root.path().join("easy_en.dict.yaml")).unwrap(),
             "private vocabulary"
         );
-        assert!(!root.path().join("easy_en.schema.yaml").exists());
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    #[test]
-    fn uninstall_resets_english_before_reload_and_rollback_restores_the_preference() {
-        use keytao_core::english_mode::{EnglishMode, SETTINGS_FILE, read_english_mode};
-        let root = TestRoot::new();
-        install_fixture(root.path(), 'a', "upstream")
-            .finish()
-            .unwrap();
-        let original = b"{\"englishMode\":\"schema\",\"other\":7}";
-        std::fs::write(root.path().join(SETTINGS_FILE), original).unwrap();
-        let mut receipt = uninstall_package(root.path()).unwrap();
-        write_schema_list_transaction(&mut receipt, EASY_EN_ADDON_ID, false, root.path()).unwrap();
-        assert!(reset_english_mode_transaction(&mut receipt).unwrap());
-        assert_eq!(read_english_mode(root.path()), EnglishMode::Ascii);
-        drop(receipt);
-        assert_eq!(
-            std::fs::read(root.path().join(SETTINGS_FILE)).unwrap(),
-            original
-        );
-        assert_eq!(read_english_mode(root.path()), EnglishMode::Schema);
-        assert!(addon_schema_status_at(root.path(), EASY_EN_ADDON_ID).installed);
-    }
-
-    #[test]
-    fn cancelled_install_and_update_restore_sources_manifest_and_schema_list() {
-        let root = TestRoot::new();
-        let initial_config = std::fs::read(root.path().join("default.custom.yaml")).unwrap();
-        drop(install_fixture(root.path(), 'a', "first upstream"));
-        assert!(!root.path().join(MANIFEST).exists());
-        assert!(!root.path().join("easy_en.schema.yaml").exists());
-        assert_eq!(
-            std::fs::read(root.path().join("default.custom.yaml")).unwrap(),
-            initial_config
-        );
-        install_fixture(root.path(), 'a', "first upstream")
-            .finish()
-            .unwrap();
-        let manifest = std::fs::read(root.path().join(MANIFEST)).unwrap();
-        let config = std::fs::read(root.path().join("default.custom.yaml")).unwrap();
-        drop(install_fixture(root.path(), 'b', "updated upstream"));
-        assert_eq!(std::fs::read(root.path().join(MANIFEST)).unwrap(), manifest);
-        assert_eq!(
-            std::fs::read(root.path().join("default.custom.yaml")).unwrap(),
-            config
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("easy_en.schema.yaml")).unwrap(),
-            "first upstream"
-        );
+        assert!(crate::addon_store::public_files(&host.core, EASY_EN_ADDON_ID).is_err());
     }
 
     #[test]
@@ -1839,13 +1347,18 @@ mod tests {
         assert_eq!(package.source, BRANCH_SOURCE);
         assert!(package.version.is_empty());
         let root = TestRoot::new();
+        std::fs::remove_file(root.path().join("default.custom.yaml")).unwrap();
+        let host = crate::scheme_host::tests::AddonHost::new(root.path());
         let mut receipt = InstallReceipt::new(root.path()).unwrap();
+        receipt.attach_store(&host.core, EASY_EN_ADDON_ID).unwrap();
         let archive = receipt.work.join("fixture.zip");
         fixture_archive(&archive, "upstream", &[]);
         commit_package(&mut receipt, &archive, &package).unwrap();
-        write_schema_list_transaction(&mut receipt, EASY_EN_ADDON_ID, true, root.path()).unwrap();
+        receipt.commit_store(true).unwrap();
         receipt.finish().unwrap();
-        let status = addon_schema_status_at(root.path(), EASY_EN_ADDON_ID);
+        let status =
+            addon_schema_status(&host.core, || Ok(root.path().to_owned()), EASY_EN_ADDON_ID.into())
+                .unwrap();
         assert!(status.installed);
         assert!(status.version.is_empty());
     }

@@ -1,8 +1,9 @@
 //! Resolved mobile appearance. Layout and geometry remain in `keyboard.yaml`.
 //!
 //! Colors use the same RGBA objects as the desktop resolved JSON. Adapters can
-//! render this object directly and use [`resolve_mobile_key_style`] for the
-//! current key, mode, and state; no color derivation belongs in adapters.
+//! render this object directly; no color derivation belongs in adapters. The
+//! test-only `resolve_mobile_key_style` is the reference for the per-key style
+//! rules that the native adapters implement.
 
 use std::sync::OnceLock;
 
@@ -430,7 +431,7 @@ fn resolve_keyboard_texture(keyboard: &mut Value, backdrop: RgbaColor) {
     keyboard.insert(FIELDS[2].into(), json!(scale));
 }
 
-fn rgba_value(value: &Value) -> Option<RgbaColor> {
+pub(crate) fn rgba_value(value: &Value) -> Option<RgbaColor> {
     let object = value.as_object()?;
     Some(RgbaColor {
         red: object.get("red")?.as_u64()?.min(255) as u8,
@@ -458,7 +459,7 @@ fn gradient_average(value: &Value) -> Option<RgbaColor> {
     })
 }
 
-fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
+pub(crate) fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
     let a = fg.alpha as f32 / 255.0;
     let inv = 1.0 - a;
     RgbaColor {
@@ -469,7 +470,7 @@ fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
     }
 }
 
-fn relative_luminance(c: RgbaColor) -> f32 {
+pub(crate) fn relative_luminance(c: RgbaColor) -> f32 {
     fn channel(v: u8) -> f32 {
         let s = v as f32 / 255.0;
         if s <= 0.04045 {
@@ -686,7 +687,8 @@ fn ensure_derived_mobile_contrast(
 ///
 /// Function subtypes inherit `function`; shift inherits `character`.
 /// States only override colors, and `shiftOn` only applies to a shift action.
-pub fn resolve_mobile_key_style(
+#[cfg(test)]
+pub(crate) fn resolve_mobile_key_style(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
     ascii_mode: bool,
@@ -700,7 +702,8 @@ pub fn resolve_mobile_key_style(
 /// after the base key type (non-shift character keys whose value is one a-z or
 /// 0-9 character) and `keyIds.<value>` after the classes. `row` is the authored
 /// row on the letters layer, else None.
-pub fn resolve_mobile_key_style_at(
+#[cfg(test)]
+pub(crate) fn resolve_mobile_key_style_at(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
     row: Option<usize>,
@@ -757,6 +760,7 @@ pub fn resolve_mobile_key_style_at(
     style
 }
 
+#[cfg(test)]
 fn merge_colors(style: &mut Value, source: &Value) {
     let mut colors = Map::new();
     overlay_colors(&mut colors, source);
@@ -789,6 +793,7 @@ pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {
     value.is_finite().then(|| value.clamp(min, max))
 }
 
+#[cfg(test)]
 fn effective_command_type(key: &crate::mobile_layout::MobileKey, ascii_mode: bool) -> &str {
     if ascii_mode {
         if let Some(action) = &key.ascii_action {
