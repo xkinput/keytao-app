@@ -1,10 +1,16 @@
 use super::*;
 use librime_sys::{rime_get_api, RimeApi, RimeCandidateListIterator, RimeContext};
 use std::ffi::CStr;
+use std::sync::atomic::Ordering;
 
 /// Snapshot after a state-changing call: takes the pending commit with it.
 pub(super) fn extract_state_with_commit(engine: &RimeBackend) -> ImeState {
     let committed = engine.session.commit().map(|c| c.text().to_string());
+    if committed.is_some() {
+        // A mouse or touch selection comes without a key press.
+        backend::save_commit_of_other_session(engine.session.session_id);
+        backend::LAST_COMMIT_SESSION.store(engine.session.session_id, Ordering::Relaxed);
+    }
     extract_state(engine, committed)
 }
 
