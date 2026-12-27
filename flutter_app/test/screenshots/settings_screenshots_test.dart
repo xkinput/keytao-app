@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +10,9 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/login.dart';
+import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/shell.dart';
 
 import 'shots.dart';
 
@@ -47,8 +53,289 @@ class _Phone extends ShotController {
   }
 }
 
-void main() => shots((s) async {
+/// What the account page asks the core for.
+class _Core extends ShotCore {
+  static Future<AccountStatsDto> Function() stats = _stats;
+  static Future<AccountStatsDto> _stats() async => const AccountStatsDto(
+    batchesCount: 36,
+    pullRequestsCount: 412,
+    submittedBatches: 2,
+    publishedBatches: 31,
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      invocation.memberName == #crateApiCoreGetAccountStats
+      ? stats()
+      : super.noSuchMethod(invocation);
+}
+
+/// Signs in only on demand and keeps what the shot sets.
+class _Account extends ShotController {
+  _Account(super.platform);
+
+  void rebuild() => notifyListeners();
+  @override
+  Future<void> refreshAiEntitlement() async {}
+  @override
+  Future<bool> open(String value) async => true;
+
+  @override
+  void signIn() {
+    accountUser = const AccountUserDto(
+      id: 1,
+      nickname: '键友',
+      email: 'rime@example.invalid',
+      level: AccountLevelDto(value: 3, name: '编辑', approvedCount: 125),
+      badges: [
+        AccountBadgeDto(key: 'sponsor', name: '赞助者'),
+        AccountBadgeDto(key: 'admin', name: '管理员'),
+      ],
+    );
+    aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        'status': 'ACTIVE',
+        'planName': 'Pro',
+        'daysRemaining': 21,
+        'plans': const [],
+        'channels': const {},
+        'usage': {
+          'bonus': {'predict': 0, 'transform': 0},
+          'remaining': {
+            'dailyPredict': 212,
+            'dailyTransform': 31,
+            'monthlyPredict': 4380,
+            'monthlyTransform': 402,
+          },
+          'limits': {
+            'dailyPredict': 300,
+            'dailyTransform': 50,
+            'monthlyPredict': 6000,
+            'monthlyTransform': 600,
+          },
+        },
+      }),
+    );
+  }
+}
+
+/// Shows [page] in place of the App, which keeps a controller of its own.
+Future<void> _replace(Shots s, ShotController c, Widget page) async {
+  await s.open(ShotController(c.info.platform), page: AppPage.settings);
+  addTearDown(c.dispose);
+  Navigator.of(s.tester.element(find.byType(AppShell))).push(
+    PageRouteBuilder<void>(
+      transitionDuration: Duration.zero,
+      pageBuilder: (_, _, _) =>
+          ListenableBuilder(listenable: c, builder: (_, _) => page),
+    ),
+  );
+  await s.settle();
+}
+
+Future<void> _onboarding(Shots s) async {
+  Future<ShotController> open(
+    BridgePlatform platform,
+    String name, [
+    void Function(ShotController c)? change,
+  ]) async {
+    final c = ShotController(platform)
+      ..operationLogs.clear()
+      ..deploySteps.clear();
+    change?.call(c);
+    await _replace(s, c, OnboardingPage(controller: c, onFinished: () {}));
+    await s.shoot('onboarding-$name');
+    return c;
+  }
+
+  if (s.phone) {
+    void android(ShotController c, {bool on = true, bool chosen = true}) => c
+      ..ime = {'enabled': on, 'selected': on && chosen, 'canShowPicker': on}
+      ..storage = {
+        'granted': false,
+        'writable': false,
+        'canOpenSettings': true,
+        'path': '/storage/emulated/0/rime',
+      };
+    await open(BridgePlatform.android, 'android', (c) => android(c, on: false));
+    await open(
+      BridgePlatform.android,
+      'android-select',
+      (c) => android(c, chosen: false),
+    );
+    await open(BridgePlatform.android, 'android-storage', android);
+    await open(BridgePlatform.android, 'android-error', (c) {
+      android(c);
+      c
+        ..ime!['message'] = 'KeyTao 已启用'
+        ..error = '无法打开系统设置';
+    });
+    await open(BridgePlatform.ios, 'ios', (c) => c.iosKeyboardEnabled = false);
+    await open(
+      BridgePlatform.ios,
+      'ios-access',
+      (c) => c
+        ..iosKeyboardEnabled = true
+        ..iosKeyboardFullAccess = false,
+    );
+    return;
+  }
+
+  void missing(ShotController c, {bool scheme = false}) => c
+    ..macosIme = MacosImeStatusDto(
+      installed: scheme,
+      appPath: scheme ? '/Library/Input Methods/KeyTao.app' : null,
+      message: scheme ? '' : '未检测到 KeyTao 输入法组件',
+    )
+    ..installedPackages = const []
+    ..local = const LocalSchemaDto(
+      installed: false,
+      deployed: false,
+      schemas: [],
+    );
+  const mac = BridgePlatform.macOs;
+  await open(mac, 'component', missing);
+  await open(mac, 'install', (c) => missing(c, scheme: true));
+  await open(mac, 'install-xmjd', (c) {
+    missing(c, scheme: true);
+    c.scheme = 'xmjd';
+  });
+  await open(mac, 'installing', (c) {
+    missing(c, scheme: true);
+    c
+      ..busy = true
+      ..operation = OperationKind.install
+      ..operationLogs.add('[14:21:03] [INSTALL] 键道6')
+      ..installProgress = const InstallProgressDto(
+        stage: 'download',
+        percent: 40,
+        message: '正在下载键道6',
+      );
+  });
+  await open(mac, 'install-error', (c) {
+    missing(c, scheme: true);
+    c.installError = '下载失败：连接超时';
+  });
+  void deployable(ShotController c) => c.local = const LocalSchemaDto(
+    installed: true,
+    deployed: false,
+    schemas: ['keytao'],
+  );
+  await open(mac, 'deploy', deployable);
+  await open(mac, 'deploying', (c) {
+    deployable(c);
+    c
+      ..busy = true
+      ..operation = OperationKind.deploy
+      ..operationLogs.add('[14:21:05] [DEPLOY] 键道6')
+      ..deploySteps.addAll(const [
+        DeployStep('键道6', DeployStepState.ok),
+        DeployStep('Easy English', DeployStepState.neutral),
+      ]);
+  });
+  await open(mac, 'deploy-failed', (c) {
+    deployable(c);
+    c
+      ..operationLogs.add('[14:21:05] [DEPLOY ERROR] 冰雪键道')
+      ..deploySteps.add(
+        const DeployStep('冰雪键道：缺少词典 jdbx.extended', DeployStepState.failed),
+      );
+  });
+  await s.tap(find.text('日志 (1)'));
+  await s.shoot('onboarding-logs');
+  await open(mac, 'finish');
+}
+
+Future<void> _account(Shots s) async {
+  final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
+  Future<void> open(_Account c, {String? name}) async {
+    await s.open(c, page: AppPage.library);
+    unawaited(
+      showAccountDialog(
+        s.tester.element(find.byType(AppShell)),
+        c,
+        initialUsername: name,
+      ),
+    );
+    await s.settle();
+  }
+
+  Future<void> close() async {
+    Navigator.of(s.tester.element(find.byType(DialogPane))).pop();
+    await s.settle();
+  }
+
+  var c = _Account(platform);
+  await open(c);
+  await s.shoot('account-login');
+  await s.tap(find.byKey(const ValueKey('login-browser-button')));
+  await s.shoot('account-waiting');
+  await close();
+  c = _Account(platform);
+  await open(c, name: 'jianyou');
+  c
+    ..accountError = '用户名或密码错误。'
+    ..rebuild();
+  await s.shoot('account-password');
+  c
+    ..accountError = null
+    ..loggingIn = true
+    ..rebuild();
+  await s.shoot('account-signing-in');
+  c.loggingIn = false;
+  await close();
+
+  _Core.stats = () => Completer<AccountStatsDto>().future;
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me-loading');
+  await close();
+  _Core.stats = () async => throw StateError('offline');
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me-error');
+  await close();
+  _Core.stats = _Core._stats;
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me');
+  await s.tap(find.text('退出登录'));
+  await s.shoot('account-logout');
+  await s.tap(find.text('取消'));
+  await close();
+}
+
+Future<void> _guide(Shots s) async {
+  final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
+  for (final signedIn in [false, true]) {
+    final c = _Account(platform);
+    if (signedIn) c.signIn();
+    await _replace(
+      s,
+      c,
+      AmbientGround(
+        child: PageScaffold(
+          title: 'AI 智能服务',
+          form: true,
+          children: [
+            AiSetupGuide(
+              controller: c,
+              enablePrediction: signedIn ? () {} : null,
+              onOpenPlan: () {},
+              accessibilityBuilder: c.isMobile
+                  ? null
+                  : (_) => const AppCard(title: '跨应用一键纠错权限（辅助功能）'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await s.shoot('guide-${signedIn ? 'signed-in' : 'signed-out'}');
+  }
+}
+
+void main() => shots(core: _Core.new, (s) async {
   final page = AppPage.settings;
+  await _onboarding(s);
+  await _account(s);
+  await _guide(s);
   if (s.phone) return _phone(s);
 
   Future<void> shoot(

@@ -19,6 +19,8 @@ class SetupSchemePicker extends StatelessWidget {
     final c = controller;
     final editable = !c.busyOutsideDeployment;
     final sources = c.sourceVersions;
+    // Empty until the release is known.
+    final file = c.selectedSchemeAsset;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AppSpace.s16,
@@ -44,7 +46,7 @@ class SetupSchemePicker extends StatelessWidget {
                     child: _Choice(
                       name: name,
                       detail: family == c.schemeFamily
-                          ? c.releaseVersion ?? c.selectedSchemeAsset
+                          ? c.releaseVersion ?? (file.isEmpty ? '—' : file)
                           : family == 'keytao'
                           ? sources[c.source] ?? c.latestRelease?.version ?? '—'
                           : schemeAssets[family]!,
@@ -81,7 +83,7 @@ class SetupSchemePicker extends StatelessWidget {
                 value: c.source,
                 onChanged: c.selectSource,
               ),
-            _version(context),
+            _version(context, file),
           ],
         ),
         if (c.releaseError case final error?)
@@ -90,12 +92,12 @@ class SetupSchemePicker extends StatelessWidget {
     );
   }
 
-  Widget _version(BuildContext context) {
+  Widget _version(BuildContext context, String file) {
     final c = controller;
     final notes = c.changelogBody;
     return SettingTile(
       label: '最新版本',
-      description: c.selectedSchemeAsset,
+      description: file.isEmpty ? null : file,
       control: Row(
         mainAxisSize: MainAxisSize.min,
         spacing: AppSpace.s4,

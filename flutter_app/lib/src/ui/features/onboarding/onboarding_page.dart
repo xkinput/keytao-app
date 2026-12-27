@@ -271,6 +271,7 @@ class _OnboardingPageState extends State<OnboardingPage>
   Widget _listStep(int i) {
     final open = i == _index, last = i == _steps.length - 1;
     return Stack(
+      clipBehavior: Clip.none,
       children: [
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -315,7 +316,7 @@ class _OnboardingPageState extends State<OnboardingPage>
           Positioned(
             left: 15,
             top: 52,
-            bottom: 0,
+            bottom: -12,
             width: 2,
             child: Builder(
               builder: (context) =>

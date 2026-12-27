@@ -37,18 +37,30 @@ class AccountPane extends StatelessWidget {
     final c = controller;
     final user = c.accountUser!;
     final name = c.accountName ?? '未设置';
+    final actions = [
+      AppButton(
+        '退出登录',
+        rank: ButtonRank.danger,
+        onPress: c.busyOutsideDeployment || c.loggingIn
+            ? null
+            : () => _logout(context),
+      ),
+      AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
+    ];
+    final sheet =
+        AppDensity.of(context).isTouch &&
+        WidthClass.of(context) == WidthClass.compact;
     return DialogPane(
       title: '我的',
-      actions: [
-        AppButton(
-          '退出登录',
-          rank: ButtonRank.danger,
-          onPress: c.busyOutsideDeployment || c.loggingIn
-              ? null
-              : () => _logout(context),
-        ),
-        AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
-      ],
+      // A sheet gives each of them half of the width.
+      actions: sheet
+          ? actions
+          : [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: actions,
+              ),
+            ],
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: AppSpace.s24,
@@ -64,7 +76,8 @@ class AccountPane extends StatelessWidget {
                 ),
               ),
               if (AccountBadges.hasAny(user))
-                Flexible(
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 160),
                   child: AccountBadges(
                     user: user,
                     iconSize: AppIconSize.normal,
@@ -127,7 +140,9 @@ class _StatsState extends State<_Stats> {
                 AppButton(
                   '重试',
                   icon: AppIcons.refresh,
-                  onPress: () => setState(() => _stats = _load()),
+                  onPress: () => setState(() {
+                    _stats = _load();
+                  }),
                 ),
               ],
             );
@@ -163,7 +178,7 @@ class _Count extends StatelessWidget {
         // A long number keeps to one line.
         FittedBox(
           fit: BoxFit.scaleDown,
-          child: Text(count, style: AppType.page.merge(AppType.tabular)),
+          child: Text(count, style: AppType.pagePhone.merge(AppType.tabular)),
         ),
         Text(
           label,

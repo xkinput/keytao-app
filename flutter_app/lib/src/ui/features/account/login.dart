@@ -109,6 +109,7 @@ class _LoginPaneState extends State<_LoginPane> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final palette = AppPalette.of(context);
     final busy = c.loggingIn;
     return PopScope(
       canPop: !busy,
@@ -134,12 +135,29 @@ class _LoginPaneState extends State<_LoginPane> {
             children: [
               const _Promise(key: ValueKey('login-ai-prompt')),
               _browser(context),
-              if (c.browserAuthPending) const _Waiting(),
-              Divider(height: 1, color: AppPalette.of(context).line),
+              if (c.browserAuthPending)
+                _Note(
+                  '已在系统浏览器中打开授权页，完成登录后点击「授权并登录 KeyTao App」即可自动切回。',
+                  color: palette.accentText,
+                  leading: Spinner(
+                    size: AppIconSize.normal,
+                    color: palette.accentText,
+                  ),
+                ),
+              Divider(height: 1, color: palette.line),
               _passwordForm(context),
               if (busy) const AppProgress(label: AppStrings.loggingIn),
               if (c.accountError case final error?)
-                NoticeBanner(key: _error, tone: Tone.error, title: error),
+                _Note(
+                  key: _error,
+                  error,
+                  color: palette.error,
+                  leading: Icon(
+                    AppIcons.alertCircle,
+                    size: AppIconSize.normal,
+                    color: palette.error,
+                  ),
+                ),
             ],
           ),
         ),
@@ -264,27 +282,30 @@ class _Promise extends StatelessWidget {
   }
 }
 
-class _Waiting extends StatelessWidget {
-  const _Waiting();
+/// A line that tells what became of the login.
+class _Note extends StatelessWidget {
+  const _Note(
+    this.text, {
+    super.key,
+    required this.color,
+    required this.leading,
+  });
+  final String text;
+  final Color color;
+  final Widget leading;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: AppSpace.s8,
-      children: [
-        Spinner(size: AppIconSize.normal, color: palette.accentText),
-        Expanded(
-          child: Semantics(
-            liveRegion: true,
-            child: Text(
-              '已在系统浏览器中打开授权页，完成登录后点击「授权并登录 KeyTao App」即可自动切回。',
-              style: AppType.body.copyWith(color: palette.accentText),
-            ),
-          ),
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: AppSpace.s8,
+    children: [
+      leading,
+      Expanded(
+        child: Semantics(
+          liveRegion: true,
+          child: Text(text, style: AppType.body.copyWith(color: color)),
         ),
-      ],
-    );
-  }
+      ),
+    ],
+  );
 }
