@@ -625,6 +625,49 @@ void main() {
       expectLeft(controller, AppPage.skin);
     });
 
+    testWidgets('asks before a dialog with it closes', (tester) async {
+      for (final size in const [Size(390, 844), Size(1000, 800)]) {
+        await _mount(tester, size: size);
+        text.text = '新内容';
+        showAppDialog<void>(
+          tester.element(find.byType(AppShell)),
+          builder: (context) => LeaveGuard(
+            dirty: () => text.text.isNotEmpty,
+            ask: () => confirm(context, title: '放弃修改？', ok: '放弃'),
+            child: DialogPane(
+              title: '表单',
+              actions: [
+                AppButton('关闭', onPress: () => Navigator.maybePop(context)),
+              ],
+              child: const SizedBox(height: 200),
+            ),
+          ),
+        ).ignore();
+        await tester.pumpAndSettle();
+        final pane = find.text('表单');
+        final place = tester.getRect(pane);
+        final ways = {
+          'button': () => tester.tap(find.text('关闭')),
+          'beside': () => tester.tapAt(const Offset(20, 20)),
+          'back': () => tester.binding.handlePopRoute(),
+          if (size.width < 600)
+            'drag': () => tester.fling(pane, const Offset(0, 420), 2000),
+        };
+        for (final MapEntry(key: name, value: leave) in ways.entries) {
+          await leave();
+          await tester.pumpAndSettle();
+          expect(find.text('放弃修改？'), findsOneWidget, reason: '$name $size');
+          await answer(tester, '取消');
+          expect(tester.getRect(pane), place, reason: '$name $size');
+        }
+        await tester.tap(find.text('关闭'));
+        await tester.pumpAndSettle();
+        await answer(tester, '放弃');
+        expect(pane, findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('stays when the question fails', (tester) async {
       final controller = await _mount(tester);
       await _open(
