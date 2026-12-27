@@ -21,7 +21,7 @@ import 'package:keytao/src/rust/api/core.dart'
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart'
-    show AppButton, AppProgress;
+    show DialogPane, AppButton, AppProgress;
 import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/login.dart' show showAccountDialog;
 import 'package:keytao/src/ui/notices.dart';
@@ -1270,7 +1270,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     final download = showCloudPackageTransfer(
-      tester.element(find.byType(AppDialog)),
+      tester.element(find.byType(DialogPane)),
       c,
       schemeKey: 'keytao',
       packageId: 'cloud-keytao',
@@ -1280,7 +1280,7 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
     await download;
-    Navigator.of(tester.element(find.byType(AppDialog))).pop();
+    Navigator.of(tester.element(find.byType(DialogPane))).pop();
     await tester.pumpAndSettle();
     await account;
     expect(inputFocus.hasFocus, isFalse);

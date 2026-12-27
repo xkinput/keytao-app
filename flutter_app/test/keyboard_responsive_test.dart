@@ -7,8 +7,8 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/keyboard/key_panel.dart' show KeyTab;
 import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
-import 'package:keytao/src/ui/features/keyboard/switch_key_dialogs.dart';
 import 'package:keytao/src/ui/features/keyboard/toolbar_editor.dart';
+import 'package:keytao/src/ui/features/settings/key_recorder.dart';
 import 'package:keytao/src/ui/shell.dart';
 
 import 'keyboard_fixture.dart';

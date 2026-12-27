@@ -3,7 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/strings.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/english_switch_key_picker.dart';
+import 'package:keytao/src/ui/features/settings/key_recorder.dart';
+import 'package:keytao/src/ui/features/settings/switch_keys.dart';
 import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -109,7 +110,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text(AppStrings.englishSwitchKey), findsOneWidget);
-    expect(find.text('当前方案切换键：右 Shift / 左右 Control'), findsOneWidget);
+    expect(find.text('方案默认：右 Shift / 左右 Control'), findsOneWidget);
     final recordButton = find.byKey(
       const ValueKey('english-switch-key-record-button'),
     );
@@ -126,7 +127,7 @@ void main() {
     await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
     await tester.pump();
-    expect(find.text('左 Shift'), findsWidgets);
+    expect(find.bySemanticsLabel('左 Shift'), findsWidgets);
 
     // Press Control+Space to capture combo.
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
@@ -134,14 +135,15 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pump();
-    expect(find.bySemanticsLabel(RegExp(r'Ctrl \+ Space$')), findsOneWidget);
+    expect(find.bySemanticsLabel('Ctrl + Space'), findsOneWidget);
 
     await tester.tap(find.text('确定'));
     await tester.pumpAndSettle();
 
     expect(controller.desktopEnglishSwitchKey, 'Control+space');
     expect(controller.savedSwitchKeys, ['Control+space']);
-    expect(find.text('已自定义覆盖（方案默认：右 Shift / 左右 Control）'), findsOneWidget);
+    expect(find.text('Ctrl + Space'), findsOneWidget);
+    expect(find.text('方案默认：右 Shift / 左右 Control'), findsOneWidget);
   });
 
   testWidgets('mobile input page omits desktop switch key selector', (
@@ -225,7 +227,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text(AppStrings.switcherHotkey), findsOneWidget);
-    expect(find.text('当前方案选单快捷键：F4 / Ctrl + `'), findsOneWidget);
+    expect(find.text('方案默认：F4 / Ctrl + `'), findsOneWidget);
 
     final recordButton = find.byKey(
       const ValueKey('switcher-hotkey-record-button'),
@@ -241,7 +243,8 @@ void main() {
 
     expect(controller.desktopSwitcherHotkey, 'disabled');
     expect(controller.savedSwitcherHotkeys, ['disabled']);
-    expect(find.text('已禁用选单快捷键（方案默认：F4 / Ctrl + `）'), findsOneWidget);
+    expect(find.text('禁用'), findsOneWidget);
+    expect(find.text('方案默认：F4 / Ctrl + `'), findsOneWidget);
 
     await tester.tap(recordButton);
     await tester.pumpAndSettle();
@@ -250,14 +253,15 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.backquote);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pump();
-    expect(find.bySemanticsLabel(RegExp(r'Ctrl \+ `$')), findsWidgets);
+    expect(find.bySemanticsLabel('Ctrl + `'), findsWidgets);
 
     await tester.tap(find.text('确定'));
     await tester.pumpAndSettle();
 
     expect(controller.desktopSwitcherHotkey, 'Control+grave');
     expect(controller.savedSwitcherHotkeys, ['disabled', 'Control+grave']);
-    expect(find.text('已自定义覆盖（方案默认：F4 / Ctrl + `）'), findsOneWidget);
+    expect(find.text('Ctrl + `'), findsOneWidget);
+    expect(find.text('方案默认：F4 / Ctrl + `'), findsOneWidget);
   });
 
   testWidgets('the recorder refuses keys it cannot use and lets Tab and '

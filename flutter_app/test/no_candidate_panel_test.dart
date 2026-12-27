@@ -5,6 +5,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -88,15 +89,23 @@ class _PanelController extends ViewController {
   }
 }
 
-Future<void> _pumpSkin(WidgetTester tester, ViewController controller) async {
+Future<void> _pumpSkin(WidgetTester tester, ViewController controller) {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1200, 1000);
   addTearDown(tester.view.reset);
   addTearDown(controller.dispose);
+  return _pump(tester, controller, SkinPage(controller: controller));
+}
+
+Future<void> _pump(
+  WidgetTester tester,
+  ViewController controller,
+  Widget page,
+) async {
   await tester.pumpWidget(
     KeyTaoTheme(
       platform: controller.info.platform,
-      home: FScaffold(child: SkinPage(controller: controller)),
+      home: FScaffold(child: page),
     ),
   );
   await tester.pumpAndSettle();
@@ -193,6 +202,29 @@ void main() {
         await _tap(tester, find.text('横排'));
         expect(controller.savedValues, [true]);
         expect(controller.savedOrientations, [PanelOrientationDto.horizontal]);
+        expectPanel(PanelOrientationDto.horizontal);
+
+        // Set on the skin page only. The settings link to it.
+        await _pump(
+          tester,
+          controller,
+          InputSettingsPage(controller: controller),
+        );
+        expect(find.text(AppStrings.englishMode), findsOneWidget);
+        for (final label in [
+          '候选模式',
+          '候选个数',
+          AppStrings.candidateFontSize,
+          AppStrings.candidatePanelMaxWidth,
+          AppStrings.embedded,
+          '托盘显示中英状态',
+        ]) {
+          expect(find.text(label), findsNothing, reason: label);
+        }
+        expect(_box, findsNothing);
+        await _tap(tester, find.text('候选设置'));
+        expect(controller.activePage, AppPage.skin);
+        await _pump(tester, controller, SkinPage(controller: controller));
         expectPanel(PanelOrientationDto.horizontal);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());

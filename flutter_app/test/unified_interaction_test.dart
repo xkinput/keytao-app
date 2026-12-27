@@ -47,7 +47,6 @@ class _EditingController extends ViewController {
 
 class _ThemePresetApi implements RustLibApi {
   String current = 'default';
-  final motionChanges = <bool>[];
   final copied = <String>[];
 
   @override
@@ -65,11 +64,6 @@ class _ThemePresetApi implements RustLibApi {
         shareString: '',
         useFile: true,
       );
-
-  @override
-  Future<void> crateApiCoreSetReduceMotion({required bool enabled}) async {
-    motionChanges.add(enabled);
-  }
 
   @override
   Future<List<ThemeSummaryDto>> crateApiCoreGetThemeLibrary() async => [
@@ -219,55 +213,6 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets(
-    'settings motion setting keeps the navigator and honors system preference',
-    (tester) async {
-      final api = _ThemePresetApi();
-      RustLib.initMock(api: api);
-      addTearDown(RustLib.dispose);
-      final c = ViewController(BridgePlatform.ios)
-        ..activePage = AppPage.settings;
-      await _pump(tester, c, const Size(390, 844));
-      final navigator = find.byType(Navigator);
-      final original = tester.state<NavigatorState>(navigator);
-      bool effective() =>
-          MediaQuery.disableAnimationsOf(tester.element(navigator));
-      final setting = find.ancestor(
-        of: find.text('减少动画'),
-        matching: find.byType(SwitchSetting),
-      );
-      final toggle = find.descendant(
-        of: setting,
-        matching: find.byType(FSwitch),
-      );
-
-      expect(find.text('显示网站'), findsNothing);
-      expect(c.reduceMotion, isFalse);
-      expect(effective(), isFalse);
-      await tester.ensureVisible(toggle);
-      await tester.pump();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-      expect(c.reduceMotion, isTrue);
-      expect(effective(), isTrue);
-      expect(tester.state<NavigatorState>(navigator), same(original));
-
-      final dispatcher = tester.binding.platformDispatcher;
-      dispatcher.accessibilityFeaturesTestValue =
-          const FakeAccessibilityFeatures(disableAnimations: true);
-      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
-      await tester.pumpAndSettle();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-      expect(c.reduceMotion, isFalse);
-      expect(effective(), isTrue);
-      expect(api.motionChanges, [true, false]);
-      expect(tester.state<NavigatorState>(navigator), same(original));
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-  );
-
   testWidgets('applying a keyboard theme leaves the app colors alone', (
     tester,
   ) async {
@@ -375,35 +320,6 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets(
-    'mobile keyboard height commits a five percent step after dragging',
-    (tester) async {
-      final c = _EditingController(BridgePlatform.android)..activePage = AppPage.settings;
-      await _pump(tester, c, const Size(400, 860));
-      final row = find.widgetWithText(SliderSetting, AppStrings.keyboardHeight);
-      await tester.ensureVisible(row);
-      await tester.pumpAndSettle();
-      final slider = find.descendant(of: row, matching: find.byType(FSlider));
-      final rect = tester.getRect(slider);
-      final gesture = await tester.startGesture(
-        Offset(rect.left + rect.width / 3, rect.center.dy),
-      );
-      await gesture.moveTo(
-        Offset(rect.left + rect.width * .73, rect.center.dy),
-      );
-      await tester.pump();
-      expect(c.keyboardPatches, isEmpty);
-      await gesture.up();
-      await tester.pumpAndSettle();
-      final value = c.keyboardPatches.single['keyboardHeightScale'] as double;
-      expect(value, inInclusiveRange(85, 130));
-      expect(value % 5, 0);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.android),
-  );
-
   testWidgets('mobile phrases editor adds removes and reorders before saving', (
     tester,
   ) async {
@@ -438,53 +354,6 @@ void main() {
       '我在路上',
     ]);
     expect(find.byType(FDialog), findsNothing);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
-
-  testWidgets('clipboard controls follow history and suggestion switches', (
-    tester,
-  ) async {
-    final c = _EditingController(BridgePlatform.android)..activePage = AppPage.settings;
-    await _pump(tester, c, const Size(400, 860));
-    SwitchSetting toggle(String label) =>
-        tester.widget<SwitchSetting>(find.widgetWithText(SwitchSetting, label));
-    SliderSetting slider(String label) =>
-        tester.widget<SliderSetting>(find.widgetWithText(SliderSetting, label));
-    for (final label in [
-      AppStrings.clipboardHistoryEnabled,
-      AppStrings.clipboardSuggestionEnabled,
-      AppStrings.clipboardReturnAfterPaste,
-      AppStrings.clipboardHideSensitive,
-    ]) {
-      expect(toggle(label).onChanged, isNotNull);
-      expect(toggle(label).hint, isNull);
-    }
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNotNull);
-    expect(
-      slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged,
-      isNotNull,
-    );
-
-    toggle(AppStrings.clipboardHistoryEnabled).onChanged!(false);
-    await tester.pumpAndSettle();
-    expect(toggle(AppStrings.clipboardHistoryEnabled).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardSuggestionEnabled).onChanged, isNull);
-    expect(toggle(AppStrings.clipboardReturnAfterPaste).onChanged, isNull);
-    expect(toggle(AppStrings.clipboardHideSensitive).onChanged, isNull);
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNull);
-    expect(slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged, isNull);
-    expect(c.androidSettings!.clipboardHideSensitive, isTrue);
-
-    toggle(AppStrings.clipboardHistoryEnabled).onChanged!(true);
-    await tester.pumpAndSettle();
-    toggle(AppStrings.clipboardSuggestionEnabled).onChanged!(false);
-    await tester.pumpAndSettle();
-    expect(slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged, isNull);
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardReturnAfterPaste).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardHideSensitive).onChanged, isNotNull);
-    expect(c.androidSettings!.clipboardSuggestionTimeoutSec, 30);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));

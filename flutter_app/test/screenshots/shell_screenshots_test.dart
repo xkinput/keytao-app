@@ -236,7 +236,10 @@ void main() {
           );
           await settle();
           if (page == AppPage.about && phone) {
-            await tester.tap(find.byKey(const ValueKey('settings-about')));
+            final about = find.byKey(const ValueKey('settings-about'));
+            await tester.ensureVisible(about);
+            await settle();
+            await tester.tap(about);
             await settle();
           }
           return c;

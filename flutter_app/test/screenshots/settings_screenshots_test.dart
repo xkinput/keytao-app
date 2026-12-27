@@ -1,21 +1,473 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/settings/android_settings.dart';
+import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/login.dart';
+import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/shell.dart';
 
 import 'shots.dart';
 
-void main() => shots((s) async {
-  await s.open(ShotController(s.platform), page: AppPage.settings);
-  await s.shoot('settings');
-  await s.shootFull('settings-full');
-  for (final platform in [
-    if (s.phone)
-      BridgePlatform.android
-    else ...[
-      BridgePlatform.windows,
-      BridgePlatform.linux,
-    ],
-  ]) {
-    await s.open(ShotController(platform), page: AppPage.settings);
-    await s.shootFull('settings-${platform.name}');
+const _pages = {
+  'input': '输入与候选',
+  'gesture': '手势与删除',
+  'display': '键盘尺寸与布局',
+  'tools': '工具栏、剪贴板与语音',
+  'system': '系统与应用',
+};
+
+const _voice = <String, dynamic>{
+  'enabled': true,
+  'ready': false,
+  'engineInstalled': true,
+  'engineSelected': false,
+  'permissionGranted': false,
+  'preferredEngineComponent': 'com.example.speech/.RecognitionService',
+  'engines': [
+    {'label': '离线识别', 'component': 'com.example.speech/.RecognitionService'},
+  ],
+};
+
+/// Keeps what the page saves.
+class _Phone extends ShotController {
+  _Phone(super.platform) {
+    candidatePageSize = 6;
+    iosKeyboardEnabled = true;
+    iosKeyboardFullAccess = true;
+    if (isAndroid) voiceInput = {..._voice};
   }
+
+  @override
+  Future<bool> saveAndroid(Map<String, Object> patch) async {
+    androidSettings = patchAndroidSettings(androidSettings!, patch);
+    notifyListeners();
+    return true;
+  }
+}
+
+/// What the account page asks the core for.
+class _Core extends ShotCore {
+  static Future<AccountStatsDto> Function() stats = _stats;
+  static Future<AccountStatsDto> _stats() async => const AccountStatsDto(
+    batchesCount: 36,
+    pullRequestsCount: 412,
+    submittedBatches: 2,
+    publishedBatches: 31,
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      invocation.memberName == #crateApiCoreGetAccountStats
+      ? stats()
+      : super.noSuchMethod(invocation);
+}
+
+/// Signs in only on demand and keeps what the shot sets.
+class _Account extends ShotController {
+  _Account(super.platform);
+
+  void rebuild() => notifyListeners();
+  @override
+  Future<void> refreshAiEntitlement() async {}
+  @override
+  Future<bool> open(String value) async => true;
+
+  @override
+  void signIn() {
+    accountUser = const AccountUserDto(
+      id: 1,
+      nickname: '键友',
+      email: 'rime@example.invalid',
+      level: AccountLevelDto(value: 3, name: '编辑', approvedCount: 125),
+      badges: [
+        AccountBadgeDto(key: 'sponsor', name: '赞助者'),
+        AccountBadgeDto(key: 'admin', name: '管理员'),
+      ],
+    );
+    aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        'status': 'ACTIVE',
+        'planName': 'Pro',
+        'daysRemaining': 21,
+        'plans': const [],
+        'channels': const {},
+        'usage': {
+          'bonus': {'predict': 0, 'transform': 0},
+          'remaining': {
+            'dailyPredict': 212,
+            'dailyTransform': 31,
+            'monthlyPredict': 4380,
+            'monthlyTransform': 402,
+          },
+          'limits': {
+            'dailyPredict': 300,
+            'dailyTransform': 50,
+            'monthlyPredict': 6000,
+            'monthlyTransform': 600,
+          },
+        },
+      }),
+    );
+  }
+}
+
+/// Shows [page] in place of the App, which keeps a controller of its own.
+Future<void> _replace(Shots s, ShotController c, Widget page) async {
+  await s.open(ShotController(c.info.platform), page: AppPage.settings);
+  addTearDown(c.dispose);
+  Navigator.of(s.tester.element(find.byType(AppShell))).push(
+    PageRouteBuilder<void>(
+      transitionDuration: Duration.zero,
+      pageBuilder: (_, _, _) =>
+          ListenableBuilder(listenable: c, builder: (_, _) => page),
+    ),
+  );
+  await s.settle();
+}
+
+Future<void> _onboarding(Shots s) async {
+  Future<ShotController> open(
+    BridgePlatform platform,
+    String name, [
+    void Function(ShotController c)? change,
+  ]) async {
+    final c = ShotController(platform)
+      ..operationLogs.clear()
+      ..deploySteps.clear();
+    change?.call(c);
+    await _replace(s, c, OnboardingPage(controller: c, onFinished: () {}));
+    await s.shoot('onboarding-$name');
+    return c;
+  }
+
+  if (s.phone) {
+    void android(ShotController c, {bool on = true, bool chosen = true}) => c
+      ..ime = {'enabled': on, 'selected': on && chosen, 'canShowPicker': on}
+      ..storage = {
+        'granted': false,
+        'writable': false,
+        'canOpenSettings': true,
+        'path': '/storage/emulated/0/rime',
+      };
+    await open(BridgePlatform.android, 'android', (c) => android(c, on: false));
+    await open(
+      BridgePlatform.android,
+      'android-select',
+      (c) => android(c, chosen: false),
+    );
+    await open(BridgePlatform.android, 'android-storage', android);
+    await open(BridgePlatform.android, 'android-error', (c) {
+      android(c);
+      c
+        ..ime!['message'] = 'KeyTao 已启用'
+        ..error = '无法打开系统设置';
+    });
+    await open(BridgePlatform.ios, 'ios', (c) => c.iosKeyboardEnabled = false);
+    await open(
+      BridgePlatform.ios,
+      'ios-access',
+      (c) => c
+        ..iosKeyboardEnabled = true
+        ..iosKeyboardFullAccess = false,
+    );
+    return;
+  }
+
+  void missing(ShotController c, {bool scheme = false}) => c
+    ..macosIme = MacosImeStatusDto(
+      installed: scheme,
+      appPath: scheme ? '/Library/Input Methods/KeyTao.app' : null,
+      message: scheme ? '' : '未检测到 KeyTao 输入法组件',
+    )
+    ..installedPackages = const []
+    ..local = const LocalSchemaDto(
+      installed: false,
+      deployed: false,
+      schemas: [],
+    );
+  const mac = BridgePlatform.macOs;
+  await open(mac, 'component', missing);
+  await open(mac, 'install', (c) => missing(c, scheme: true));
+  await open(mac, 'install-xmjd', (c) {
+    missing(c, scheme: true);
+    c.scheme = 'xmjd';
+  });
+  await open(mac, 'installing', (c) {
+    missing(c, scheme: true);
+    c
+      ..busy = true
+      ..operation = OperationKind.install
+      ..operationLogs.add('[14:21:03] [INSTALL] 键道6')
+      ..installProgress = const InstallProgressDto(
+        stage: 'download',
+        percent: 40,
+        message: '正在下载键道6',
+      );
+  });
+  await open(mac, 'install-error', (c) {
+    missing(c, scheme: true);
+    c.installError = '下载失败：连接超时';
+  });
+  void deployable(ShotController c) => c.local = const LocalSchemaDto(
+    installed: true,
+    deployed: false,
+    schemas: ['keytao'],
+  );
+  await open(mac, 'deploy', deployable);
+  await open(mac, 'deploying', (c) {
+    deployable(c);
+    c
+      ..busy = true
+      ..operation = OperationKind.deploy
+      ..operationLogs.add('[14:21:05] [DEPLOY] 键道6')
+      ..deploySteps.addAll(const [
+        DeployStep('键道6', DeployStepState.ok),
+        DeployStep('Easy English', DeployStepState.neutral),
+      ]);
+  });
+  await open(mac, 'deploy-failed', (c) {
+    deployable(c);
+    c
+      ..operationLogs.add('[14:21:05] [DEPLOY ERROR] 冰雪键道')
+      ..deploySteps.add(
+        const DeployStep('冰雪键道：缺少词典 jdbx.extended', DeployStepState.failed),
+      );
+  });
+  await s.tap(find.text('日志 (1)'));
+  await s.shoot('onboarding-logs');
+  await open(mac, 'finish');
+}
+
+Future<void> _account(Shots s) async {
+  final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
+  Future<void> open(_Account c, {String? name}) async {
+    await s.open(c, page: AppPage.library);
+    unawaited(
+      showAccountDialog(
+        s.tester.element(find.byType(AppShell)),
+        c,
+        initialUsername: name,
+      ),
+    );
+    await s.settle();
+  }
+
+  Future<void> close() async {
+    Navigator.of(s.tester.element(find.byType(DialogPane))).pop();
+    await s.settle();
+  }
+
+  var c = _Account(platform);
+  await open(c);
+  await s.shoot('account-login');
+  await s.tap(find.byKey(const ValueKey('login-browser-button')));
+  await s.shoot('account-waiting');
+  await close();
+  c = _Account(platform);
+  await open(c, name: 'jianyou');
+  c
+    ..accountError = '用户名或密码错误。'
+    ..rebuild();
+  await s.shoot('account-password');
+  c
+    ..accountError = null
+    ..loggingIn = true
+    ..rebuild();
+  await s.shoot('account-signing-in');
+  c.loggingIn = false;
+  await close();
+
+  _Core.stats = () => Completer<AccountStatsDto>().future;
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me-loading');
+  await close();
+  _Core.stats = () async => throw StateError('offline');
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me-error');
+  await close();
+  _Core.stats = _Core._stats;
+  await open(_Account(platform)..signIn());
+  await s.shoot('account-me');
+  await s.tap(find.text('退出登录'));
+  await s.shoot('account-logout');
+  await s.tap(find.text('取消'));
+  await close();
+}
+
+Future<void> _guide(Shots s) async {
+  final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
+  for (final signedIn in [false, true]) {
+    final c = _Account(platform);
+    if (signedIn) c.signIn();
+    await _replace(
+      s,
+      c,
+      AmbientGround(
+        child: PageScaffold(
+          title: 'AI 智能服务',
+          form: true,
+          children: [
+            AiSetupGuide(
+              controller: c,
+              enablePrediction: signedIn ? () {} : null,
+              onOpenPlan: () {},
+              accessibilityBuilder: c.isMobile
+                  ? null
+                  : (_) => const AppCard(title: '跨应用一键纠错权限（辅助功能）'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await s.shoot('guide-${signedIn ? 'signed-in' : 'signed-out'}');
+  }
+}
+
+void main() => shots(core: _Core.new, (s) async {
+  final page = AppPage.settings;
+  await _onboarding(s);
+  await _account(s);
+  await _guide(s);
+  if (s.phone) return _phone(s);
+
+  Future<void> shoot(
+    BridgePlatform platform,
+    String name, [
+    void Function(ShotController c)? change,
+  ]) async {
+    final c = ShotController(platform);
+    change?.call(c);
+    await s.open(c, page: page);
+    await s.shootFull(name);
+  }
+
+  await shoot(BridgePlatform.macOs, 'settings');
+  await shoot(BridgePlatform.windows, 'settings-windows');
+  await shoot(BridgePlatform.linux, 'settings-linux');
+  await shoot(BridgePlatform.macOs, 'settings-macos-missing', (c) {
+    c
+      ..macosIme = const MacosImeStatusDto(installed: false, message: '')
+      ..macosImeError = '未找到 KeyTao.app，请重新安装';
+  });
+  await shoot(BridgePlatform.windows, 'settings-windows-failed', (c) {
+    c
+      ..windowsIme = _windowsFailed
+      ..windowsImeError = '注册 KeyTao TSF 失败：拒绝访问 (0x80070005)';
+  });
+  await shoot(BridgePlatform.windows, 'settings-windows-checking', (c) {
+    c.windowsIme = null;
+  });
+  await shoot(BridgePlatform.linux, 'settings-linux-stopped', (c) {
+    c
+      ..linuxIme = null
+      ..linuxImeError = 'keytao-ime 未在运行';
+  });
+  await shoot(BridgePlatform.macOs, 'settings-busy', (c) => c.busy = true);
+
+  final c = ShotController(BridgePlatform.macOs)
+    ..desktopSchemaEnglishSwitchKeys = const ['Shift_L']
+    ..desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+  await s.open(c, page: page);
+  await s.tap(find.bySemanticsLabel('切换中英键：跟随方案'));
+  await s.shoot('settings-keys');
+  await s.tester.sendKeyEvent(LogicalKeyboardKey.escape);
+  await s.settle();
+  await s.tap(find.byKey(const ValueKey('english-switch-key-record-button')));
+  await s.shoot('settings-recorder-empty');
+  await s.tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  await s.tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+  await s.tester.sendKeyEvent(LogicalKeyboardKey.space);
+  await s.tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+  await s.tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await s.shoot('settings-recorder');
+  await s.tap(find.text('取消'));
+  await s.tap(find.byKey(const ValueKey('switcher-hotkey-record-button')));
+  await s.tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+  await s.shoot('settings-recorder-error');
 });
+
+Finder _switch(String field) => find.descendant(
+  of: find.byKey(ValueKey('mobile-toggle-$field')),
+  matching: find.byType(AppSwitch),
+);
+
+Future<void> _phone(Shots s) async {
+  for (final platform in [BridgePlatform.ios, BridgePlatform.android]) {
+    final name = platform.name;
+    _Phone fresh() => _Phone(platform);
+
+    Future<AppController> open([String? page, ShotController? c]) async {
+      c ??= fresh();
+      await s.open(c, page: AppPage.settings);
+      if (page != null) {
+        await s.tap(find.byKey(ValueKey('settings-page-${_pages[page]}')));
+      }
+      return c;
+    }
+
+    await open();
+    await s.shoot('settings-$name');
+    await s.shootFull('settings-$name-full');
+    for (final page in _pages.keys) {
+      await open(page);
+      await s.shoot('settings-$name-$page');
+      await s.shootFull('settings-$name-$page-full');
+    }
+
+    await open('display');
+    await s.tap(_switch('floatingPortraitEnabled'));
+    await s.shoot('settings-$name-display-portrait');
+    await s.tap(_switch('floatingLandscapeEnabled'));
+    await s.shoot('settings-$name-display-landscape-full');
+    await s.tap(_switch('floatingLandscapeEnabled'));
+    await s.shoot('settings-$name-display-landscape');
+    await open('system');
+    await s.tap(find.byKey(const ValueKey('settings-reset-keyboard')));
+    await s.shoot('settings-$name-reset');
+
+    if (platform == BridgePlatform.ios) {
+      await open(null, fresh()..iosKeyboardEnabled = false);
+      await s.shoot('settings-ios-off');
+      await open(
+        null,
+        fresh()
+          ..iosKeyboardEnabled = true
+          ..iosKeyboardFullAccess = false,
+      );
+      await s.shoot('settings-ios-access');
+      continue;
+    }
+    await s.open(fresh(), page: AppPage.settings);
+    await s.tap(find.byIcon(AppIcons.chevronDown).first);
+    await s.shoot('settings-android-open');
+    await open(
+      null,
+      fresh()
+        ..ime = {'enabled': true, 'selected': false, 'canShowPicker': true},
+    );
+    await s.shoot('settings-android-pending');
+    await open('tools');
+    await s.tap(find.text('当前语音引擎'));
+    await s.shoot('settings-android-engine');
+  }
+}
+
+const _windowsFailed = WindowsImeStatusDto(
+  registrationBusy: false,
+  registrationState: 'repair_failed',
+  packaged: true,
+  registered: false,
+  registeredDll: false,
+  profileEnabled: false,
+  runtimeDir: r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+  profileStatus: '',
+  message: '',
+);
