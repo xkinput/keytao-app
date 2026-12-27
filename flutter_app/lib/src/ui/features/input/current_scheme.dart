@@ -30,8 +30,9 @@ class CurrentSchemeCard extends StatelessWidget {
               options: const {'rime': 'Rime', 'libjd_engine': 'ime-jd'},
               value: c.inputEngine,
               onChanged:
+                  // Rime stays within reach without a scheme.
                   going ||
-                      !c.activeSchemeDownloaded ||
+                      (!c.activeSchemeDownloaded && !c.prefersLibjd) ||
                       c.libjd?.available != true
                   ? null
                   : (engine) {
@@ -376,7 +377,7 @@ class _Heading extends StatelessWidget {
       focusNode: focusNode,
       bounce: false,
       onPress: c.busy || c.startupStatus != null ? null : onPress,
-      builder: (context, state) => ConstrainedBox(
+      builder: (context, _) => ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 44),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -394,9 +395,7 @@ class _Heading extends StatelessWidget {
             Icon(
               AppIcons.chevronDown,
               size: AppIconSize.large,
-              color: state == PressState.disabled
-                  ? AppPalette.of(context).unselected
-                  : AppPalette.of(context).ink,
+              color: AppPalette.of(context).ink,
             ),
           ],
         ),
@@ -413,25 +412,25 @@ class _Heading extends StatelessWidget {
           c.refreshSchemas();
           showAppDialog<void>(
             context,
-            builder: (sheetContext) => DialogPane(
-              title: '切换方案',
-              child: MenuLines(
-                entries: [
-                  for (final choice in choices)
-                    MenuEntry(
-                      choice.label,
-                      subtitle: choice.subtitle,
-                      icon: choice.icon,
-                      danger: choice.danger,
-                      checked: choice.checked,
-                      onPress: choice.onPress == null
-                          ? null
-                          : () {
-                              Navigator.pop(sheetContext);
-                              choice.onPress!();
-                            },
-                    ),
-                ],
+            builder: (sheetContext) => ListenableBuilder(
+              listenable: c,
+              builder: (_, _) => DialogPane(
+                title: '切换方案',
+                child: MenuLines(
+                  entries: [
+                    for (final choice in schemaChoices(c))
+                      MenuEntry(
+                        choice.label,
+                        checked: choice.checked,
+                        onPress: choice.onPress == null
+                            ? null
+                            : () {
+                                Navigator.pop(sheetContext);
+                                choice.onPress!();
+                              },
+                      ),
+                  ],
+                ),
               ),
             ),
           );
