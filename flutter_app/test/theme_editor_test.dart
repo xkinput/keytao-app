@@ -271,6 +271,52 @@ void main() {
     ]);
   });
 
+  testWidgets(
+    'editing target controls preview colors independently of appearance',
+    (tester) async {
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      final app = await _edit(tester);
+      Object? look(String part) => _preview(tester).theme['panel'][part];
+      Object? background() => look('background');
+      final light = background();
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+      await _settle(tester);
+      expect(background(), light);
+      await _tap(tester, find.text('深色'));
+      final dark = background();
+      expect(dark, isNot(light));
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+      await _settle(tester);
+      expect(background(), dark);
+      await _tap(tester, find.text('浅色'));
+      expect(background(), light);
+
+      // A colour shows while it is picked and goes with 取消.
+      await _open(tester, '面板');
+      Object? border() => look('borderColor');
+      final old = border();
+      for (final button in ['取消', '应用']) {
+        await _tap(tester, byLabel('面板边框'));
+        await tester.enterText(
+          find.descendant(
+            of: find.byKey(const ValueKey('theme-color-popup')),
+            matching: find.byType(EditableText),
+          ),
+          '#102030',
+        );
+        await tester.pump(const Duration(milliseconds: 80));
+        const picked = {'red': 16, 'green': 32, 'blue': 48, 'alpha': 255};
+        expect(border(), picked);
+        expect(_dirty(tester), isFalse);
+        await _tap(tester, find.text(button));
+        expect(border(), button == '应用' ? picked : old);
+        expect(_dirty(tester), button == '应用');
+      }
+      expect(app.core.calls, isEmpty);
+    },
+  );
+
   testWidgets('恢复默认 takes a value out of the theme', (tester) async {
     final app = await _edit(
       tester,
@@ -836,7 +882,7 @@ void main() {
     await _settle(tester);
     expect(find.text('没有匹配的设置'), findsOneWidget);
     await _tap(tester, find.text('清除搜索'));
-    expect(byLabel('面板背景'), findsOneWidget);
+    expect(byLabel('面板边框'), findsOneWidget);
   });
 
   testWidgets('a theme that cannot be read can be read again', (tester) async {
@@ -846,7 +892,7 @@ void main() {
     app.editorError = null;
     await _tap(tester, find.text('重试'));
     expect(find.text('主题读取失败'), findsNothing);
-    expect(byLabel('面板背景'), findsOneWidget);
+    expect(byLabel('面板边框'), findsOneWidget);
   });
 
   for (final (width, scale) in [
