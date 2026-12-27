@@ -25,7 +25,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install native IME test dependencies
         run: |
           for attempt in 1 2 3; do
@@ -49,7 +49,7 @@ jobs:
           toolchain: ${{ steps.rust.outputs.channel }}
       - name: Cache Linux librime
         id: linux-librime
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/keytao-librime
           key: linux-librime-${{ runner.os }}-${{ steps.image.outputs.os }}-${{ steps.image.outputs.version }}-${{ hashFiles('scripts/prepare-ime-lm.sh', 'scripts/build-linux-librime.sh', 'scripts/librime-versions.env') }}
@@ -112,7 +112,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Read Rust toolchain pin
         id: rust
         shell: bash
@@ -137,7 +137,7 @@ jobs:
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Cache Windows librime SDK
         id: windows-librime-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: vendor/librime/windows-x64
           key: windows-librime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-librime-windows.ps1', 'scripts/build-librime-windows.ps1', 'scripts/build-windows-ime-lm.sh', 'scripts/prepare-ime-lm.sh', 'scripts/librime-versions.env', 'rust-toolchain.toml') }}
@@ -156,7 +156,7 @@ jobs:
   apple-policy:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Read Rust toolchain pin
         id: rust
         run: |
@@ -169,7 +169,7 @@ jobs:
         with:
           key: apple-policy-regressions
       - name: Cache macOS librime SDK
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cache/librime
           key: macos-librime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-librime.sh', 'scripts/librime-versions.env') }}
