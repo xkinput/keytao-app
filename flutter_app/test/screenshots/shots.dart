@@ -1,0 +1,419 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/core.dart'
+    show AddonStatusDto, WanxiangGrammarStatusDto;
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/shell.dart';
+import 'package:keytao/src/ui/theme.dart';
+
+import '../view_fixture.dart';
+
+final shotsDirectory =
+    Platform.environment['SCREENSHOTS_DIR'] ?? '../target/ui-shots';
+final shotsEnabled = Platform.environment['SCREENSHOTS'] == '1';
+const _capture = ValueKey('screenshot');
+const _latin = 'packages/forui/Inter';
+
+// Captured from the Rust core with an empty user directory.
+final _library = jsonDecode(
+  File('test/fixtures/input_library.json').readAsStringSync(),
+) as Map<String, dynamic>;
+
+/// The core behind the pages. Extend it for calls that a page makes itself.
+class ShotCore implements RustLibApi {
+  static const words = [
+    UserWordDto(id: 1, word: '测试词', code: 'csci'),
+    UserWordDto(id: 2, word: '键道输入法', code: 'jdsf'),
+    UserWordDto(id: 3, word: '魔法少女', code: 'mfsn'),
+  ];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      switch (invocation.memberName) {
+        #crateApiCoreGetThemeLibrary => Future.value([
+          for (final theme in _library['themes'] as List)
+            ThemeSummaryDto(
+              id: theme['id'] as String,
+              name: theme['name'] as String,
+              builtIn: theme['builtIn'] as bool,
+              category: theme['category'] as String,
+              current: theme['current'] as bool,
+              light: _colors(theme['light']),
+              dark: _colors(theme['dark']),
+            ),
+        ]),
+        #crateApiCoreListUserWords => Future.value(words),
+        #crateApiCoreCompareUserWords => Future.value([
+          for (final word in words)
+            word.id == 1
+                ? ShotController.conflict
+                : UserWordComparisonDto(
+                    entry: word,
+                    status: 'new',
+                    words: const [],
+                    codes: const [],
+                  ),
+        ]),
+        #crateApiCoreListSystemFontFamilies => Future.value([
+          for (final family in const ['PingFang SC', 'Songti SC', 'Kaiti SC'])
+            SystemFontFamilyDto(
+              family: family,
+              displayName: family,
+              weights: const ['regular', 'bold'],
+            ),
+        ]),
+        // The layout of the preview, not the document with its comments.
+        #crateApiCoreGetKeyboardDocument => Future.value(
+          _document(invocation.namedArguments[#id] as String),
+        ),
+        _ => throw StateError('No screenshot data: ${invocation.memberName}'),
+      };
+
+  static KeyboardDocumentDto _document(String id) {
+    final keyboard = (_library['keyboards'] as List).firstWhere(
+      (keyboard) => keyboard['id'] == id,
+    );
+    return KeyboardDocumentDto(
+      id: id,
+      name: keyboard['name'] as String,
+      description: keyboard['description'] as String?,
+      builtIn: keyboard['builtIn'] as bool,
+      current: keyboard['current'] as bool,
+      hasMnemonics: keyboard['hasMnemonics'] as bool,
+      recommendedSchemas: (keyboard['recommendedSchemas'] as List).cast(),
+      layoutJson: jsonEncode(keyboard['layout']),
+    );
+  }
+
+  static ThemePreviewColorsDto _colors(dynamic colors) => ThemePreviewColorsDto(
+    background: colors['background'] as String,
+    foreground: colors['foreground'] as String,
+    accent: colors['accent'] as String,
+  );
+}
+
+/// The App in daily use: a few schemes, all keyboards, no account.
+class ShotController extends ViewController {
+  ShotController(super.platform)
+    : super(
+        appVersion: '3.0.4',
+        keyboardLayoutJson: jsonEncode(
+          (_library['keyboards'] as List).firstWhere(_isCurrent)['layout'],
+        ),
+      ) {
+    appUpdate = null;
+    activeSchemaLogoPath = _logo;
+    installedPackages = [
+      InstalledPackageDto(
+        schemeKey: 'keytao',
+        version: local!.version,
+        active: true,
+        hasPackageZip: true,
+        logoPath: _logo,
+      ),
+      const InstalledPackageDto(
+        schemeKey: 'xmjd',
+        version: '2026.09.26',
+        active: false,
+        hasPackageZip: true,
+      ),
+      const InstalledPackageDto(
+        schemeKey: 'local-custom',
+        source: 'local',
+        displayName: '小鹤双拼',
+        active: false,
+        hasPackageZip: true,
+      ),
+    ];
+    schemaSwitches = [
+      for (final (name, off, on) in const [
+        ('ascii_mode', '中文', '西文'),
+        ('full_shape', '半角', '全角'),
+        ('traditional', '简体', '繁體'),
+      ])
+        SchemaSwitchDto(
+          schemaId: 'keytao',
+          name: name,
+          states: [off, on],
+          options: const [],
+          value: 0,
+        ),
+    ];
+    wanxiang = const AddonStatusDto(
+      installed: true,
+      deployed: true,
+      version: '2026.09.26',
+      variant: 'base',
+      englishAvailable: false,
+    );
+    wanxiangGrammar = WanxiangGrammarStatusDto(
+      available: true,
+      installed: false,
+      version: '',
+      size: BigInt.from(390786092),
+      enabledPackages: const [],
+    );
+    keyboards = [
+      for (final keyboard in _library['keyboards'] as List)
+        KeyboardSummaryDto(
+          id: keyboard['id'] as String,
+          name: keyboard['name'] as String,
+          description: keyboard['description'] as String?,
+          builtIn: keyboard['builtIn'] as bool,
+          current: _isCurrent(keyboard),
+          hasMnemonics: keyboard['hasMnemonics'] as bool,
+          recommendedSchemas: (keyboard['recommendedSchemas'] as List).cast(),
+          previewLayoutJson: jsonEncode(keyboard['layout']),
+        ),
+    ];
+    recommendedKeyboards = [
+      for (final keyboard in keyboards)
+        if (keyboard.recommendedSchemas.contains('keytao')) keyboard,
+    ];
+  }
+
+  static const conflict = UserWordComparisonDto(
+    entry: UserWordDto(id: 1, word: '测试词', code: 'csci'),
+    status: 'code_taken',
+    words: ['测试'],
+    codes: [],
+  );
+  static final _logo = File('assets/logo.png').absolute.path;
+  static bool _isCurrent(dynamic keyboard) =>
+      keyboard['id'] == 'keytao.keytao26';
+
+  void signIn() => accountUser = const AccountUserDto(
+    id: 1,
+    nickname: '键友',
+    email: 'rime@example.invalid',
+  );
+
+  @override
+  Map<String, dynamic> resolveCandidatePanelPreview({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    double? cornerRadius,
+    String backgroundColor = '',
+    required double fontSize,
+    required bool systemDark,
+  }) {
+    final theme = super.resolveCandidatePanelPreview(
+      colorScheme: colorScheme,
+      accentColor: accentColor,
+      cornerRadius: cornerRadius,
+      backgroundColor: backgroundColor,
+      fontSize: fontSize,
+      systemDark: systemDark,
+    );
+    // Tests have no system font: a theme without its own shows squares.
+    if (!isMobile) theme['font']['effectiveFamily'] ??= _latin;
+    return theme;
+  }
+}
+
+/// One window in one mode, with the App in it.
+class Shots {
+  Shots._(this.tester, this.device, this.size, this.platform, this.brightness);
+  final WidgetTester tester;
+  final String device;
+  final Size size;
+
+  /// Of the window. [open] takes a controller for any other one.
+  final BridgePlatform platform;
+  final Brightness brightness;
+  bool get phone => size.width < 600;
+
+  /// Starts the App with [c] on [page], in a higher window for all of a page.
+  Future<void> open(
+    AppController c, {
+    AppPage page = AppPage.input,
+    double? height,
+  }) async {
+    tester.view.physicalSize = Size(size.width, height ?? size.height);
+    await tester.pumpWidget(const SizedBox());
+    // Its futures belong to the zone of the test before.
+    rootBundle.clear();
+    addTearDown(c.dispose);
+    // Before the App asks for them: what is read in the test zone never ends.
+    await tester.runAsync(() async {
+      final context = tester.element(find.byType(SizedBox));
+      await Future.wait([
+        precacheImage(const AssetImage(logoAsset), context),
+        precacheImage(FileImage(File(ShotController._logo)), context),
+      ]);
+    });
+    c.activePage = page;
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: _capture,
+        child: KeyTaoTheme(
+          platform: c.info.platform,
+          scheme: brightness == Brightness.dark
+              ? UiColorSchemeDto.dark
+              : UiColorSchemeDto.light,
+          home: AppShell(controller: c),
+        ),
+      ),
+    );
+    await settle();
+  }
+
+  /// Progress and skeletons never settle.
+  Future<void> settle() async {
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+  }
+
+  Future<void> tap(Finder finder) async {
+    await tester.ensureVisible(finder);
+    await settle();
+    await tester.tap(finder);
+    await settle();
+  }
+
+  /// Of the page in front.
+  ScrollPosition get scroll => tester
+      .state<ScrollableState>(
+        find
+            .descendant(
+              of: find.byType(PageScaffold).hitTestable(),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      )
+      .position;
+
+  /// Writes `<device>-<name>-<light|dark>.png`.
+  Future<void> shoot(String name) async {
+    await settle();
+    expect(tester.takeException(), isNull, reason: '$device $name');
+    final boundary = tester.renderObject<RenderRepaintBoundary>(
+      find.byKey(_capture),
+    );
+    await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+      image.dispose();
+      await File('$shotsDirectory/$device-$name-${brightness.name}.png')
+          .writeAsBytes(png.buffer.asUint8List());
+    });
+  }
+
+  /// The page in front from its top to its end.
+  Future<void> shootFull(String name) async {
+    scroll.jumpTo(0);
+    await settle();
+    // Below a navigation bar, or while it is built lazily, the end moves.
+    for (var i = 0; i < 4 && scroll.maxScrollExtent > 0; i++) {
+      final view = tester.view.physicalSize;
+      tester.view.physicalSize = Size(
+        view.width,
+        view.height + scroll.maxScrollExtent.ceil(),
+      );
+      await settle();
+    }
+    await shoot(name);
+    tester.view.physicalSize = size;
+    await settle();
+  }
+}
+
+/// Runs [body] in a phone, a medium and a desktop window, light and dark.
+/// Skipped without `SCREENSHOTS=1`.
+void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
+  setUpAll(() async {
+    if (!shotsEnabled) return;
+    await _loadFonts();
+    await Directory(shotsDirectory).create(recursive: true);
+  });
+
+  for (final (device, size, platform) in const [
+    ('phone-390', Size(390, 844), BridgePlatform.ios),
+    ('medium-700', Size(700, 860), BridgePlatform.macOs),
+    ('desktop-1200', Size(1200, 820), BridgePlatform.macOs),
+  ]) {
+    for (final brightness in Brightness.values) {
+      testWidgets('$device ${brightness.name}', (tester) async {
+        debugDisableShadows = false;
+        addTearDown(() => debugDisableShadows = true);
+        RustLib.initMock(api: core?.call() ?? ShotCore());
+        addTearDown(RustLib.dispose);
+        const window = MethodChannel('ink.rea.keytao/window');
+        final messenger = tester.binding.defaultBinaryMessenger
+          ..setMockMethodCallHandler(
+            window,
+            (call) async => call.method == 'resolveSystemFontFamily'
+                ? (call.arguments as Map)['family']
+                : null,
+          );
+        addTearDown(() => messenger.setMockMethodCallHandler(window, null));
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final dispatcher = tester.platformDispatcher
+          ..platformBrightnessTestValue = brightness;
+        addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+        await body(Shots._(tester, device, size, platform, brightness));
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 5));
+        debugDisableShadows = true;
+      }, skip: !shotsEnabled);
+    }
+  }
+}
+
+Future<void> _loadFonts() async {
+  final manifest =
+      jsonDecode(await rootBundle.loadString('FontManifest.json')) as List;
+  for (final entry in manifest) {
+    final family = entry['family'] as String;
+    // Windows asks for the other two first. A font that is missing there gives
+    // squares, although a later one has the character.
+    for (final name in [
+      family,
+      if (family == _latin) ...['Microsoft YaHei UI', 'Segoe UI Emoji'],
+    ]) {
+      final loader = FontLoader(name);
+      for (final font in entry['fonts'] as List) {
+        loader.addFont(rootBundle.load(font['asset'] as String));
+      }
+      await loader.load();
+    }
+  }
+  final cjk = await _read([
+    '/System/Library/Fonts/PingFang.ttc',
+    '/System/Library/Fonts/Hiragino Sans GB.ttc',
+  ]);
+  // What the App falls back to on Apple systems, Windows, Linux and Android.
+  for (final family in const [
+    'PingFang SC',
+    'Microsoft YaHei',
+    'Noto Sans CJK SC',
+    'Noto Color Emoji',
+  ]) {
+    await (FontLoader(family)..addFont(Future.value(cjk))).load();
+  }
+  for (final family in const ['Menlo', 'Apple Color Emoji']) {
+    await (FontLoader(
+      family,
+    )..addFont(_read(['/System/Library/Fonts/$family.ttc']))).load();
+  }
+}
+
+Future<ByteData> _read(List<String> paths) async => ByteData.sublistView(
+  await paths
+      .map(File.new)
+      .firstWhere((file) => file.existsSync())
+      .readAsBytes(),
+);
