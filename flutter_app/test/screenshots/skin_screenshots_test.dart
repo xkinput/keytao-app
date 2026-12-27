@@ -223,6 +223,13 @@ Future<void> _editor(_Skin skin) async {
   await skin.editor();
   await s.shoot('skin-theme-editor');
   await s.shootFull('skin-theme-editor-full');
+  if (skin.wide) {
+    // The first size of the window on macOS.
+    tester.view.physicalSize = const Size(900, 680);
+    await s.shoot('skin-theme-editor-window');
+    tester.view.physicalSize = s.size;
+    await s.settle();
+  }
 
   if (!s.phone) await other();
   await skin.category('功能键');

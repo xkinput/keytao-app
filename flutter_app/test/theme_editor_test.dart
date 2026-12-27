@@ -5,6 +5,7 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart' show FScaffold;
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/core.dart' as core;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
@@ -269,6 +270,149 @@ void main() {
       'apply keytao.default',
       'update light pc.panel.shadow false',
     ]);
+  });
+
+  testWidgets('a theme.yaml that was edited by hand can be shared', (
+    tester,
+  ) async {
+    final app = await _edit(
+      tester,
+      setUp: (app) => app.core.editByHand('pc.panel.borderWidth', 3),
+    );
+    await _tap(tester, byLabel('主题，更多'));
+    await _tap(tester, find.text('导出文件'));
+    // The library knows only the theme that it was made from.
+    expect(app.shared, ['${app.core.find('keytao.default').name}.json']);
+  });
+
+  testWidgets('a theme.yaml that was edited by hand can be edited and saved', (
+    tester,
+  ) async {
+    final app = await _edit(
+      tester,
+      setUp: (app) => app.core.editByHand('pc.panel.borderWidth', 3),
+    );
+    await _open(tester, '面板');
+    await _tap(tester, byLabel('面板阴影'));
+    await _tap(tester, find.text('保存'));
+    expect(app.core.calls, ['update light pc.panel.shadow false']);
+    expect(app.core.theme.builtIn, isFalse);
+    expect(app.core.theme.source['pc']['panel']['borderWidth'], 3);
+    expect(app.core.theme.source['light']['pc']['panel']['shadow'], isFalse);
+    expect(_dirty(tester), isFalse);
+  });
+
+  testWidgets('a hand edit is kept when it comes while the editor is open', (
+    tester,
+  ) async {
+    final app = await _edit(tester);
+    await _open(tester, '面板');
+    await _tap(tester, byLabel('面板阴影'));
+    app.core.editByHand('pc.panel.borderWidth', 3);
+    await _tap(tester, find.text('保存'));
+    expect(app.core.calls, ['update light pc.panel.shadow false']);
+    expect(app.core.theme.source['pc']['panel']['borderWidth'], 3);
+  });
+
+  testWidgets('hand edits are not lost after another theme was applied', (
+    tester,
+  ) async {
+    final app = await _edit(
+      tester,
+      setUp: (app) => app.core.editByHand('pc.panel.borderWidth', 3),
+    );
+    await _open(tester, '面板');
+    await _tap(tester, byLabel('面板阴影'));
+    unawaited(
+      app.themeLibraryAction(
+        () => core.applyTheme(id: 'keytao.calm'),
+        refresh: true,
+        appliedThemeId: 'keytao.calm',
+      ),
+    );
+    await _settle(tester);
+    final own = app.core.themes.singleWhere((theme) => !theme.builtIn);
+    await _tap(tester, find.text('保存'));
+    expect(app.core.calls, [
+      'apply keytao.calm',
+      'apply ${own.id}',
+      'update light pc.panel.shadow false',
+    ]);
+    expect(app.core.current, own.id);
+    expect(own.source['pc']['panel']['borderWidth'], 3);
+    expect(own.source['light']['pc']['panel']['shadow'], isFalse);
+  });
+
+  testWidgets('a draft whose theme is gone is not written to another one', (
+    tester,
+  ) async {
+    late final String own;
+    final app = await _edit(
+      tester,
+      setUp: (app) => own = app.core.current = app.core.fork(app.core.theme).id,
+    );
+    await _open(tester, '面板');
+    await _tap(tester, byLabel('面板阴影'));
+    app.core
+      ..themes.removeWhere((theme) => theme.id == own)
+      ..current = 'keytao.default';
+    await _tap(tester, find.text('保存'));
+    expect(app.core.calls, ['apply $own']);
+    expect(find.textContaining('No such file'), findsOneWidget);
+    expect(byLabel('面板，已改 1'), findsOneWidget);
+  });
+
+  testWidgets('保存 in the question waits like the one of the page', (
+    tester,
+  ) async {
+    final app = await _edit(tester);
+    await _open(tester, '面板');
+    await _tap(tester, byLabel('面板阴影'));
+    void saving(bool value) {
+      app.savingTheme = value;
+      app.notifyListeners();
+    }
+
+    // The one of the page is below it.
+    bool on() =>
+        tester
+            .widget<AppButton>(find.widgetWithText(AppButton, '保存').last)
+            .onPress !=
+        null;
+    saving(true);
+    await _tap(tester, byLabel('返回'));
+    expect(find.text('保存对主题的修改？'), findsOneWidget);
+    expect(on(), isFalse);
+    saving(false);
+    await _settle(tester);
+    expect(on(), isTrue);
+    await _tap(tester, find.text('保存'));
+    expect(app.core.calls, ['update light pc.panel.shadow false']);
+    expect(find.byType(ThemeEditorPage), findsNothing);
+  });
+
+  testWidgets('changes are saved or dropped before the theme is shared', (
+    tester,
+  ) async {
+    final app = await _edit(tester);
+    await _open(tester, '面板');
+    Future<void> share() async {
+      await _tap(tester, byLabel('主题，更多'));
+      await _tap(tester, find.text('导出文件'));
+    }
+
+    await _tap(tester, byLabel('面板阴影'));
+    await share();
+    await _tap(tester, find.text('取消'));
+    expect(app.shared, isEmpty);
+    expect(byLabel('面板，已改 1'), findsOneWidget);
+    await share();
+    await _tap(tester, find.text('保存'));
+    // Saving made it a theme of the user.
+    expect(app.core.theme.builtIn, isFalse);
+    expect(app.shared, ['${app.core.theme.name}.json']);
+    await share();
+    expect(app.shared, hasLength(2));
   });
 
   testWidgets(
@@ -921,7 +1065,8 @@ void main() {
   });
 
   for (final (width, scale) in [
-    for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0])
+    // 900 is the first size of the window on macOS.
+    for (final width in [320.0, 390.0, 700.0, 840.0, 900.0, 1000.0, 1440.0])
       for (final scale in [1.0, 1.5]) (width, scale),
   ]) {
     testWidgets('every category fits $width wide with text of $scale', (
@@ -941,6 +1086,7 @@ void main() {
         for (final category in categories) {
           await _open(tester, category);
           expect(tester.takeException(), isNull, reason: category);
+          expect(cutSegments(tester), isEmpty, reason: category);
         }
       }
     });

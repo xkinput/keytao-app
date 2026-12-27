@@ -353,7 +353,7 @@ class ThemeDraft extends ChangeNotifier {
 
   /// Writes the draft. Changes that could not be written stay in it.
   Future<bool> save() async {
-    if (!canSave) return !dirty;
+    if (!dirty || !enabled) return !dirty;
     final run = _saving = _write();
     error = null;
     _notify();
@@ -378,11 +378,34 @@ class ThemeDraft extends ChangeNotifier {
     _notify();
   }
 
+  /// The theme as the library knows it. That is not always [id]: a theme.yaml
+  /// that was edited by hand is shown as a new theme, which gets its file with
+  /// the next write. Until then there is only the one it was made from.
+  Future<String> libraryId() async {
+    final themes = await core.getThemeLibrary();
+    return themes
+        .firstWhere(
+          (theme) => theme.id == id,
+          orElse: () => themes.firstWhere((theme) => theme.current),
+        )
+        .id;
+  }
+
+  /// Whether the next write goes into this theme, with or without a file of
+  /// its own.
+  Future<bool> _inUse() async {
+    final shown = await controller.getThemeEditor();
+    if (jsonAt(shown, 'source.meta.id') == id) return true;
+    // Edited by hand since it was opened.
+    return (await core.getThemeLibrary()).any(
+      (theme) => theme.current && theme.id == id,
+    );
+  }
+
   Future<void> _write() async {
     _endLive();
     try {
-      if (controller.activeThemeId case final current?
-          when current.isNotEmpty && current != id) {
+      if (!await _inUse()) {
         final own = id;
         await controller.themeLibraryAction(
           () => core.applyTheme(id: own),

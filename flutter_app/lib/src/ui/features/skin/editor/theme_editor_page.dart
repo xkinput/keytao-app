@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
+import '../fitted_segments.dart';
 import '../pinned_columns.dart';
 import '../storage_missing.dart';
 import '../theme_actions.dart';
@@ -34,22 +35,25 @@ Future<bool> leaveThemeDraft(BuildContext context, ThemeDraft draft) async {
   final save = await showAppDialog<bool>(
     context,
     alert: true,
-    builder: (context) => DialogPane(
-      title: '保存对主题的修改？',
-      actions: [
-        AppButton('取消', onPress: () => Navigator.pop(context)),
-        AppButton(
-          '放弃修改',
-          rank: ButtonRank.danger,
-          onPress: () => Navigator.pop(context, false),
-        ),
-        AppButton(
-          '保存',
-          rank: ButtonRank.primary,
-          onPress: () => Navigator.pop(context, true),
-        ),
-      ],
-      child: Text('「${draft.name}」有 ${draft.changes} 处修改还没有保存。'),
+    builder: (context) => ListenableBuilder(
+      listenable: draft,
+      builder: (context, _) => DialogPane(
+        title: '保存对主题的修改？',
+        actions: [
+          AppButton('取消', onPress: () => Navigator.pop(context)),
+          AppButton(
+            '放弃修改',
+            rank: ButtonRank.danger,
+            onPress: () => Navigator.pop(context, false),
+          ),
+          AppButton(
+            '保存',
+            rank: ButtonRank.primary,
+            onPress: draft.canSave ? () => Navigator.pop(context, true) : null,
+          ),
+        ],
+        child: Text('「${draft.name}」有 ${draft.changes} 处修改还没有保存。'),
+      ),
     ),
   );
   if (save == null || !context.mounted) return false;
@@ -171,6 +175,13 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     }
   }
 
+  /// What is shared is the saved theme.
+  Future<void> _share({bool copy = false}) => _act(() async {
+    if (!await leaveThemeDraft(context, _draft)) return;
+    final id = await _draft.libraryId();
+    if (mounted) await shareTheme(context, _draft.controller, id, copy: copy);
+  });
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([_draft, _search]),
@@ -280,17 +291,12 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             MenuEntry(
               '复制分享串',
               icon: AppIcons.copy,
-              onPress: ready
-                  ? () =>
-                        _act(() => shareTheme(context, c, draft.id, copy: true))
-                  : null,
+              onPress: ready ? () => _share(copy: true) : null,
             ),
             MenuEntry(
               '导出文件',
               icon: AppIcons.upload,
-              onPress: ready
-                  ? () => _act(() => shareTheme(context, c, draft.id))
-                  : null,
+              onPress: ready ? _share : null,
             ),
           ],
           [
@@ -322,7 +328,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     spacing: AppSpace.s8,
     children: [
       Expanded(
-        child: Segmented(
+        child: FittedSegments(
           label: '平台',
           full: true,
           options: const {false: 'PC', true: '移动端'},
@@ -331,7 +337,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
         ),
       ),
       Expanded(
-        child: Segmented<String>(
+        child: FittedSegments<String>(
           label: '编辑目标',
           full: true,
           options: {
@@ -460,7 +466,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
                 icon: AppIcons.playerPlay,
                 onPress: _draft.playDemo,
               ),
-              PreviewTool.paging => Segmented(
+              PreviewTool.paging => FittedSegments(
                 label: '翻页预览模式',
                 options: const {false: '非内嵌', true: '内嵌'},
                 value: _draft.previewEmbedded,
