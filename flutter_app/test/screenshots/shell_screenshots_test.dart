@@ -1,29 +1,117 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/about/licences.dart';
 import 'package:keytao/src/ui/features/about/logs_page.dart';
 
 import 'shots.dart';
 
-/// The list that the App reads at its start. Tests do not.
-Stream<LicenseEntry> _licences() async* {
-  final bytes = (await rootBundle.load('NOTICES.Z')).buffer.asUint8List();
-  for (final part in utf8.decode(gzip.decode(bytes)).split('\n${'-' * 80}\n')) {
-    final split = part.indexOf('\n\n');
-    if (split < 0) continue;
-    yield LicenseEntryWithLineBreaks(
-      part.substring(0, split).split('\n'),
-      part.substring(split + 2),
-    );
-  }
+/// The licences of the prototype: shorter texts, fewer packages.
+String _bsd(String who) =>
+    '''
+Copyright (c) $who. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+  * Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.''';
+String _mit(String who) =>
+    '''
+MIT License
+
+Copyright (c) $who
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.''';
+String _apache(String who) =>
+    '''
+Copyright $who
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.''';
+
+const _rime = 'RIME Developers';
+final _librime = <LicencePart>[
+  (heading: null, text: _bsd('2014, $_rime')),
+  (
+    heading: 'chinese-ime-lm · Apache-2.0',
+    text: _apache('chinese-ime-lm contributors'),
+  ),
+  (
+    heading: 'librime-lua · BSD-3-Clause',
+    text: _bsd('2021, librime-lua Developers'),
+  ),
+  (heading: 'Lua · MIT', text: _mit('1994-2024 Lua.org, PUC-Rio')),
+  (heading: 'librime-octagram · BSD-3-Clause', text: _bsd('2014, $_rime')),
+  (heading: 'librime-predict · BSD-3-Clause', text: _bsd('2023, $_rime')),
+  (heading: 'leveldb · BSD-3-Clause', text: _bsd('2011 The LevelDB Authors')),
+];
+
+class _Licence extends LicenseEntry {
+  _Licence(String package, this.text) : packages = [package];
+  @override
+  final List<String> packages;
+  final String text;
+
+  @override
+  Iterable<LicenseParagraph> get paragraphs => [
+    for (final part in text.split('\n\n'))
+      LicenseParagraph(
+        part.trimLeft(),
+        (part.length - part.trimLeft().length) ~/ 2,
+      ),
+  ];
+}
+
+Stream<LicenseEntry> _licences() {
+  final dart = _bsd('2013, the Dart project authors');
+  final flutter = _bsd('2013 The Flutter Authors');
+  return Stream.fromIterable([
+    for (final name in const [
+      'async',
+      'characters',
+      'collection',
+      'crypto',
+      'ffi',
+      'http',
+      'intl',
+      'logging',
+      'meta',
+      'path',
+      'string_scanner',
+      'typed_data',
+      'web',
+    ])
+      _Licence(name, dart),
+    for (final name in const ['file_selector', 'flutter', 'sky_engine'])
+      _Licence(name, flutter),
+    _Licence('clock', _apache('2018 Google LLC')),
+    _Licence('flutter_rust_bridge', _mit('2021 fzyzcjy')),
+    _Licence('forui', _mit('2024 Forus Labs')),
+    _Licence('material_color_utilities', _apache('2021 Google LLC')),
+    _Licence('petitparser', _mit('2006-2025 Lukas Renggli')),
+    _Licence('sugar', _mit('2022 Forus Labs')),
+    _Licence('toml', _mit('2015 Jan Boon')),
+    _Licence('vector_math', _bsd('2015, Google Inc.')),
+    _Licence('yaml', _mit('2006 Kirill Simonov')),
+  ]);
 }
 
 /// The three runtime logs of the prototype.
@@ -70,13 +158,9 @@ class _Controller extends ShotController {
   _Controller(super.platform);
 
   AppUpdateAction? _action;
-  AiQuotaNotice? _notice;
 
   @override
   AppUpdateAction get appUpdateAction => _action ?? super.appUpdateAction;
-
-  @override
-  AiQuotaNotice? get aiQuotaNotice => _notice ?? super.aiQuotaNotice;
 
   @override
   Future<AppUpdateDto?> checkAppUpdateNow() async => appUpdate;
@@ -144,35 +228,40 @@ class _Controller extends ShotController {
 
   void quota(AiSubscriptionEntryReason reason) {
     signIn();
-    final (title, detail, action) = switch (reason) {
-      AiSubscriptionEntryReason.trialExhausted => (
-        'AI 体验用量已用完',
-        '云端联想与纠错已暂停，订阅会员后可继续使用',
-        '继续订阅',
-      ),
-      AiSubscriptionEntryReason.trialExpired => (
-        '3 天免费体验已结束',
-        '云端联想与纠错已暂停，订阅会员后可继续使用',
-        '继续订阅',
-      ),
-      AiSubscriptionEntryReason.dailyQuotaExceeded => (
-        '今日 AI 额度已用完',
-        '云端联想与纠错今日已达上限，次日重置或升级额度后继续使用',
-        '升级额度',
-      ),
-      AiSubscriptionEntryReason.monthlyQuotaExceeded => (
-        '本月 AI 额度已用完',
-        '云端联想与纠错当前周期已达上限，升级或购买额度包后继续使用',
-        '升级额度',
-      ),
-      _ => ('AI 订阅已到期', '云端联想与纠错已暂停，续费或购买额度包后继续使用', '前往订阅'),
+    int left(AiSubscriptionEntryReason empty) => reason == empty ? 0 : 60;
+    final daily = left(AiSubscriptionEntryReason.dailyQuotaExceeded);
+    final monthly = switch (reason) {
+      AiSubscriptionEntryReason.trialExhausted ||
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => 0,
+      _ => 900,
     };
-    _notice = AiQuotaNotice(
-      reason: reason,
-      title: title,
-      detail: detail,
-      actionLabel: action,
+    aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        'status': switch (reason) {
+          AiSubscriptionEntryReason.trialExhausted => 'TRIAL',
+          AiSubscriptionEntryReason.trialExpired ||
+          AiSubscriptionEntryReason.subscriptionRequired => 'EXPIRED',
+          _ => 'ACTIVE',
+        },
+        'trialExpired': reason == AiSubscriptionEntryReason.trialExpired,
+        'usage': {
+          'remaining': {
+            'dailyPredict': daily,
+            'dailyTransform': daily,
+            'monthlyPredict': monthly,
+            'monthlyTransform': monthly,
+          },
+          'limits': {
+            'dailyPredict': 60,
+            'dailyTransform': 60,
+            'monthlyPredict': 900,
+            'monthlyTransform': 900,
+          },
+          'bonus': {'predict': 0, 'transform': 0},
+        },
+      }),
     );
+    assert(aiQuotaNotice?.reason == reason);
   }
 }
 
@@ -195,8 +284,8 @@ Future<void> _about(Shots s) async {
   await s.shoot('about-scrolled');
   await open((c) => c.checkingAppUpdate = true);
   await s.shootFull('about-checking');
-  final c = await open();
-  c.showToast('已是最新版本');
+  await open();
+  showToast(s.tester.element(find.byType(PageScaffold).first), '已是最新版本');
   await s.shoot('about-latest');
 
   for (final state in const [
@@ -230,8 +319,12 @@ Future<void> _about(Shots s) async {
   }
 
   await open();
-  await s.tap(find.text('librime').last);
-  await s.load();
+  showLicence(
+    s.tester.element(find.byType(PageScaffold).first),
+    'librime',
+    SynchronousFuture(_librime),
+  );
+  await s.settle();
   await s.shoot('about-licence');
   if (!s.phone) {
     // Opens the question only. Never confirm it here.
@@ -247,7 +340,7 @@ Future<void> _about(Shots s) async {
 
   await open();
   await s.tap(find.text('全部开源许可'));
-  await s.load();
+  if (s.size.width >= 840) await s.tap(find.text('flutter'));
   await s.shoot('licences-window');
   await s.shootFull('licences');
   if (s.size.width < 840) {
@@ -375,6 +468,7 @@ Future<void> _frame(Shots s) async {
     change: (c) => c
       ..update('download')
       ..busy = true
+      ..operation = OperationKind.install
       ..installingSchemeKey = 'keytao'
       ..installProgress = const InstallProgressDto(
         stage: 'downloading',

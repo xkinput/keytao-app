@@ -526,11 +526,16 @@ class _Paper extends PaintingContext {
       final style = outer.merge(span.style), text = span.text ?? '';
       final to = from + text.length;
       if (text.trim().isNotEmpty) {
+        // Word by word: the space at the end of a line takes no room.
         final all = [
-          for (final box in boxes(
-            TextSelection(baseOffset: from, extentOffset: to),
-          ))
-            if (box.right > box.left) box.toRect(),
+          for (final word in RegExp(r'\S+').allMatches(text))
+            for (final box in boxes(
+              TextSelection(
+                baseOffset: from + word.start,
+                extentOffset: from + word.end,
+              ),
+            ))
+              if (box.right > box.left) box.toRect(),
         ];
         final rows = <double>[];
         for (final box in all) {
