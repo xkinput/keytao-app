@@ -36,6 +36,9 @@ class ShellPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final updates = onBack == null, quota = updates && page != AppPage.ai;
+    final notices = PageNotices.any(controller, quota: quota, updates: updates)
+        ? PageNotices(controller: controller, quota: quota, updates: updates)
+        : null;
     return PageScaffold(
       key: PageStorageKey(page.id),
       title: page.heading,
@@ -56,11 +59,18 @@ class ShellPage extends StatelessWidget {
                       : null,
                 ),
             ],
-      banner: PageNotices.any(controller, quota: quota, updates: updates)
-          ? PageNotices(controller: controller, quota: quota, updates: updates)
-          : null,
+      banner: notices == null
+          ? null
+          : sticky == null
+          ? notices
+          // Keep `.k-banners` 24 px above a sticky stage when `gap` is 16.
+          : Padding(
+              padding: const EdgeInsets.only(bottom: AppSpace.s8),
+              child: notices,
+            ),
       sticky: sticky,
       form: form,
+      gap: sticky != null ? AppSpace.s16 : AppSpace.s32,
       sliver: sliver,
       children: children,
     );

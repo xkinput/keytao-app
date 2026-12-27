@@ -34,7 +34,8 @@ class PreviewStage extends StatelessWidget {
     this.controlSpacing = AppSpace.s4,
     this.loading = false,
     required this.child,
-  }) : _keyboard = true;
+  }) : _keyboard = true,
+       centerWaiting = true;
 
   const PreviewStage.candidate({
     super.key,
@@ -43,6 +44,7 @@ class PreviewStage extends StatelessWidget {
     this.controls = const [],
     this.controlSpacing = AppSpace.s4,
     this.loading = false,
+    this.centerWaiting = true,
     required this.child,
   }) : _keyboard = false;
 
@@ -55,6 +57,10 @@ class PreviewStage extends StatelessWidget {
   /// Space between [controls] in the bar.
   final double controlSpacing;
   final bool loading;
+
+  /// Centres the top loading block (`input.css:19`, `skin.css:14`). Set false
+  /// only for the base gallery (`base.css:195`).
+  final bool centerWaiting;
 
   /// Null only while [loading].
   final Widget? child;
@@ -200,7 +206,7 @@ class PreviewStage extends StatelessWidget {
                 ]
               : [
                   Padding(
-                    padding: const EdgeInsets.only(right: 176),
+                    padding: EdgeInsets.only(right: centerWaiting ? 0 : 176),
                     child: Center(child: block(48, 32)),
                   ),
                   Center(

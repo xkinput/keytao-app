@@ -213,7 +213,12 @@ class _PageScaffoldState extends State<PageScaffold> {
             side,
             AppSpace.s8,
             side,
-            stage == null ? AppSpace.s24 : AppSpace.s16,
+            stage == null
+                ? AppSpace.s24
+                : math.max(
+                    0.0,
+                    math.min(widget.gap, AppSpace.s24) - AppSpace.s8,
+                  ),
           ),
           sliver: SliverToBoxAdapter(child: banner),
         ),

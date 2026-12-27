@@ -266,6 +266,8 @@ class ComponentGalleryState extends State<ComponentGallery> {
           : PreviewStage.candidate(
               controls: [_reload],
               loading: loading,
+              // Base gallery shows the un-overridden `base.css:195` offset.
+              centerWaiting: false,
               child: _Panel(count: _count, size: _size, vertical: _vertical),
             ),
       children: [
