@@ -67,7 +67,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
     traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
   );
   final _start = FocusNode(debugLabel: 'AppMenu first entry');
-  double _width = 0;
+  double _width = 0, _room = double.infinity;
 
   @override
   void dispose() {
@@ -79,7 +79,12 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   }
 
   void _toggle() {
-    _width = _trigger.size.width;
+    final trigger = _trigger.rect;
+    _width = trigger.width;
+    _room = math.max(
+      _MenuPlace.above(trigger),
+      _MenuPlace.below(MediaQuery.sizeOf(context), trigger),
+    );
     unawaited(_popover.toggle());
     if (!_popover.status.isForwardOrCompleted) return;
     // Opened by keyboard: start on an entry. By pointer: only the arrow keys
@@ -118,7 +123,8 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
       ),
       menuAnchor: AlignmentDirectional.topStart,
       childAnchor: AlignmentDirectional.bottomStart,
-      maxHeight: math.min(400, MediaQuery.sizeOf(context).height * .6),
+      maxHeight: _room,
+      overflow: const _MenuPlace(),
       focusNode: _scope,
       childFocusNode: _trigger,
       divider: FItemDivider.none,
@@ -142,6 +148,34 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   void _pick(MenuEntry entry) {
     unawaited(_popover.hide());
     entry.onPress!();
+  }
+}
+
+/// Below its button and level with its left edge. Above it where only that has
+/// the room, and level with the right edge near the side of the window.
+class _MenuPlace implements FPortalOverflow {
+  const _MenuPlace();
+
+  static const _gap = AppSpace.s4, _edge = AppSpace.s8;
+
+  static double above(Rect button) => button.top - _gap - _edge;
+  static double below(Size view, Rect button) =>
+      view.height - button.bottom - _gap - _edge;
+
+  @override
+  Offset call(Size view, FPortalChildRect child, FPortalRect portal) {
+    final button = child.offset & child.size;
+    final Size(:width, :height) = portal.size;
+    final room = below(view, button);
+    final up = height > room && above(button) > room;
+    final left = button.left + width > view.width - _edge
+        ? button.right - width
+        : button.left;
+    return Offset(
+          left.clamp(_edge, math.max(_edge, view.width - width - _edge)),
+          up ? button.top - _gap - height : button.bottom + _gap,
+        ) -
+        child.offset;
   }
 }
 
@@ -260,9 +294,7 @@ class _MenuLine extends StatelessWidget {
             : entry.danger
             ? palette.error
             : palette.ink;
-        final iconInk = state == PressState.disabled || entry.danger
-            ? ink
-            : palette.muted;
+        final iconInk = entry.danger ? palette.error : palette.muted;
         return Container(
           constraints: BoxConstraints(minHeight: touch ? 48 : 32),
           padding: EdgeInsets.symmetric(
@@ -303,7 +335,7 @@ class _MenuLine extends StatelessWidget {
                 ),
               ),
               if (entry.checked == true)
-                Icon(AppIcons.check, size: iconSize, color: palette.accentUi),
+                Icon(AppIcons.check, size: iconSize, color: iconInk),
             ],
           ),
         );

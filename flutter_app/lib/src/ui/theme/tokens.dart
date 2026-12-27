@@ -123,6 +123,14 @@ abstract final class AppType {
     leadingDistribution: TextLeadingDistribution.even,
   );
 
+  /// Goes with [display]: Latin and Chinese on one line would be 41 high.
+  static const displayStrut = StrutStyle(
+    fontSize: 32,
+    height: 40 / 32,
+    leadingDistribution: TextLeadingDistribution.even,
+    forceStrutHeight: true,
+  );
+
   /// Merge in for numbers that change or stand in columns.
   static const tabular = TextStyle(
     fontFeatures: [FontFeature.tabularFigures()],

@@ -39,6 +39,7 @@ class PageScaffold extends StatefulWidget {
     this.banner,
     this.sticky,
     this.form = false,
+    this.gap = AppSpace.s32,
     this.children = const [],
     this.sliver,
   });
@@ -58,7 +59,8 @@ class PageScaffold extends StatefulWidget {
   /// Keeps the content at 720 wide, for pages with settings only.
   final bool form;
 
-  /// Sections of the page, 32 apart.
+  /// Between the sections of the page.
+  final double gap;
   final List<Widget> children;
 
   /// A long list that is built while it scrolls, below [children].
@@ -225,7 +227,7 @@ class _PageScaffoldState extends State<PageScaffold> {
         padding: EdgeInsets.fromLTRB(
           side,
           stage != null
-              ? AppSpace.s16
+              ? widget.gap
               : banner != null
               ? 0
               : AppSpace.s8,
@@ -243,7 +245,7 @@ class _PageScaffoldState extends State<PageScaffold> {
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: AppSpace.s32,
+                    spacing: widget.gap,
                     children: widget.children,
                   ),
                 ),
@@ -252,7 +254,7 @@ class _PageScaffoldState extends State<PageScaffold> {
             if (widget.sliver case final sliver?)
               SliverPadding(
                 padding: EdgeInsets.only(
-                  top: widget.children.isEmpty ? 0 : AppSpace.s32,
+                  top: widget.children.isEmpty ? 0 : widget.gap,
                 ),
                 sliver: sliver,
               ),
@@ -271,56 +273,61 @@ class _PageScaffoldState extends State<PageScaffold> {
     required double foot,
   }) {
     final shown = 1 - _collapse.value;
+    final palette = AppPalette.of(context), scrolled = _scrolled.value;
     final last = widget.actions.lastOrNull;
     final flush = phone && (last is AppIconButton || last is AppMenuButton);
     return SizedBox(
       height: top + bar * shown + foot,
       child: GlassSurface(
-        active: _scrolled.value,
+        active: scrolled,
         idleColor: const Color(0x00000000),
-        child: Stack(
-          children: [
-            Positioned(
-              left: side - (widget.onBack == null ? 0 : AppSpace.s12),
-              right: side - (flush ? AppSpace.s12 : 0),
-              bottom: foot,
-              height: bar,
-              child: Opacity(
-                opacity: shown,
-                child: Row(
-                  spacing: AppSpace.s8,
-                  children: [
-                    if (widget.onBack case final onBack?)
-                      AppIconButton(
-                        AppIcons.arrowLeft,
-                        label: '返回',
-                        onPress: onBack,
-                      ),
-                    Expanded(
-                      child: Semantics(
-                        header: true,
-                        child: Text(
-                          widget.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: phone ? AppType.pagePhone : AppType.page,
+        child: PaletteScope(
+          // On the bare ground until something scrolls below it.
+          palette: scrolled ? palette.onGlass : palette,
+          child: Stack(
+            children: [
+              Positioned(
+                left: side - (widget.onBack == null ? 0 : AppSpace.s12),
+                right: side - (flush ? AppSpace.s12 : 0),
+                bottom: foot,
+                height: bar,
+                child: Opacity(
+                  opacity: shown,
+                  child: Row(
+                    spacing: AppSpace.s8,
+                    children: [
+                      if (widget.onBack case final onBack?)
+                        AppIconButton(
+                          AppIcons.arrowLeft,
+                          label: '返回',
+                          onPress: onBack,
+                        ),
+                      Expanded(
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            widget.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: phone ? AppType.pagePhone : AppType.page,
+                          ),
                         ),
                       ),
-                    ),
-                    ...widget.actions,
-                  ],
+                      ...widget.actions,
+                    ],
+                  ),
                 ),
               ),
-            ),
-            if (_scrolled.value)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: 1,
-                child: ColoredBox(color: AppPalette.of(context).line),
-              ),
-          ],
+              if (scrolled)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 1,
+                  child: ColoredBox(color: palette.line),
+                ),
+            ],
+          ),
         ),
       ),
     );

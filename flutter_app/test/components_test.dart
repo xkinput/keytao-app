@@ -239,7 +239,7 @@ void main() {
       expect(value, '自动');
       expect(option('自动'), isSemantics(isChecked: true));
 
-      // Muted text would be too weak on a hero card.
+      // On a hero card only the text of the card itself is a step stronger.
       await show(
         tester,
         AppCard(
@@ -257,7 +257,7 @@ void main() {
       final other = find.text('英').last;
       expect(
         tester.widget<Text>(other).style!.color,
-        AppPalette.of(tester.element(other)).ink,
+        AppPalette.of(tester.element(other)).mutedControl,
       );
       handle.dispose();
     });
@@ -1075,7 +1075,7 @@ void main() {
             )
             .first,
       );
-      expect(below.top - first.bottom, 16);
+      expect(below.top - first.bottom, AppSpace.s32);
 
       await drag(-400);
       expect(tester.getRect(stage).top, 8);
@@ -1224,32 +1224,41 @@ void main() {
       expect(short, lessThan(sizes.last.height));
     });
 
-    testWidgets('masonry keeps its gaps and fills the shortest column', (
+    testWidgets('masonry keeps the order and evens out its columns', (
       tester,
     ) async {
       window(tester, const Size(1200, 900));
-      await show(
-        tester,
-        SizedBox(
-          width: 552,
-          child: Masonry(
-            children: [
-              for (final height in [100.0, 60.0, 40.0, 30.0])
-                SizedBox(key: ValueKey(height), height: height),
-            ],
+      Future<Rect Function(double)> lay(List<double> heights) async {
+        await show(
+          tester,
+          SizedBox(
+            width: 552,
+            child: Masonry(
+              children: [
+                for (final height in heights)
+                  SizedBox(key: ValueKey(height), height: height),
+              ],
+            ),
           ),
-        ),
-      );
-      final origin = tester.getTopLeft(find.byType(Masonry));
-      Rect cell(double height) =>
-          tester.getRect(find.byKey(ValueKey(height))).shift(-origin);
-      // 16 as in the prototype, also in a wide window.
-      expect(cell(100), const Rect.fromLTWH(0, 0, 268, 100));
-      expect(cell(60), const Rect.fromLTWH(284, 0, 268, 60));
-      expect(cell(40), const Rect.fromLTWH(284, 76, 268, 40));
-      // Both columns end within 16 of each other: the left one is next.
-      expect(cell(30), const Rect.fromLTWH(0, 116, 268, 30));
-      expect(tester.getSize(find.byType(Masonry)).height, 146);
+        );
+        final origin = tester.getTopLeft(find.byType(Masonry));
+        return (double height) =>
+            tester.getRect(find.byKey(ValueKey(height))).shift(-origin);
+      }
+
+      var cell = await lay([100, 60, 40, 30]);
+      // The gutter of a wide window is 24, as in the prototype.
+      expect(cell(100), const Rect.fromLTWH(0, 0, 264, 100));
+      expect(cell(60), const Rect.fromLTWH(288, 0, 264, 60));
+      expect(cell(40), const Rect.fromLTWH(288, 84, 264, 40));
+      expect(cell(30), const Rect.fromLTWH(288, 148, 264, 30));
+      expect(tester.getSize(find.byType(Masonry)).height, 178);
+
+      cell = await lay([50, 51, 52, 100]);
+      expect(cell(51), const Rect.fromLTWH(0, 74, 264, 51));
+      expect(cell(52), const Rect.fromLTWH(288, 0, 264, 52));
+      expect(cell(100), const Rect.fromLTWH(288, 76, 264, 100));
+      expect(tester.getSize(find.byType(Masonry)).height, 176);
     });
   });
 

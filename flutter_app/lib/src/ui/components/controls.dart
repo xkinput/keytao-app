@@ -394,7 +394,7 @@ class AppIconButton extends StatelessWidget {
                 ? palette.onAccentSoft
                 : color ??
                       (rank == ButtonRank.ghost && state == PressState.idle
-                          ? palette.muted
+                          ? palette.mutedControl
                           : _buttonInk(palette, rank));
             final button = AnimatedContainer(
               duration: AppMotion.of(context, AppMotion.fast),
@@ -974,11 +974,9 @@ class _SegmentState<T extends Object> extends State<_Segment<T>>
       builder: (context, state) {
         final ink = !widget.enabled
             ? palette.unselected
-            // Muted text is too weak on the brightest part of a hero card, and
-            // on glass above a white preview.
-            : widget.selected || state != PressState.idle || !palette.plain
+            : widget.selected || state != PressState.idle
             ? palette.ink
-            : palette.muted;
+            : palette.mutedControl;
         return ConstrainedBox(
           constraints: const BoxConstraints(
             minWidth: 48,
