@@ -7,7 +7,7 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/user_words.dart' show quickAddChannel;
+import 'package:keytao/src/ui/features/library/word_window.dart';
 
 import 'controller_parity_test.dart' show FakeCore;
 

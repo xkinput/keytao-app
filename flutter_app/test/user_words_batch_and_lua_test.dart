@@ -9,7 +9,9 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/quick_add.dart';
+import 'package:keytao/src/ui/features/library/submission.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;

@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/ui/components/components.dart' show DialogPane;
-import 'package:keytao/src/ui/learning_page.dart';
+import 'package:keytao/src/ui/features/library/learning_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -341,6 +341,27 @@ void main() {
     );
     expect(find.byKey(const ValueKey('learning-key--')), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a key taken by a Chinese input method gives a warning', (
+    tester,
+  ) async {
+    useWideWindow(tester, const Size(960, 820));
+    final c = _LearningTestController();
+    await _open(tester, c);
+    final warning = find.textContaining('检测到中文输入法正在拦截按键');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyV, character: '主');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyV);
+    await tester.pump();
+    expect(warning, findsOneWidget);
+    expect(c.preedit, isEmpty);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(warning, findsNothing);
+    // The same key counts again in English.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.pumpAndSettle();
+    expect(c.preedit, 'v');
   });
 
   testWidgets('Space presses the button that has the focus', (tester) async {

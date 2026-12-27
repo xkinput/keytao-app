@@ -7,10 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/dictionary_editor.dart';
-import 'package:keytao/src/ui/learning_page.dart';
+import 'package:keytao/src/ui/features/library/dictionary_page.dart';
+import 'package:keytao/src/ui/features/library/learning_page.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/shell_frame.dart' show ShellFrame;
-import 'package:keytao/src/ui/user_words.dart';
 
 import 'shots.dart';
 
@@ -68,7 +69,7 @@ class _Core extends ShotCore {
   ];
   Completer<void>? wordsGate;
   Object? wordsFailure, dictionaryFailure;
-  bool codes = true;
+  bool codes = true, schemas = true;
   Completer<void>? planGate;
   String typed = '';
 
@@ -150,6 +151,7 @@ class _Core extends ShotCore {
           ]),
         );
       case #crateApiCorePackageSchemas:
+        if (!schemas) return Future.value(const <PackageSchemaDto>[]);
         return Future.value(const [
           PackageSchemaDto(id: 'keytao', name: '键道6', selected: true),
           PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: false),
@@ -447,6 +449,11 @@ Future<void> _userWords(Shots s) async {
 
   await open();
   await s.shoot('library-words-signed-in');
+  if (find.bySemanticsLabel('更多').evaluate().isNotEmpty) {
+    await s.tap(find.bySemanticsLabel('更多').first);
+    await s.shoot('library-words-more');
+    await _escape(s);
+  }
   await s.tap(find.textContaining('检测并提交'));
   await s.shoot('library-words-submit');
   await _escape(s);
@@ -530,7 +537,12 @@ Future<void> _dictionary(Shots s) async {
   await s.tester.enterText(find.byType(EditableText), '没有');
   await s.tester.pump(const Duration(milliseconds: 300));
   await s.shoot('library-dict-none');
-  _core.dictionaryFailure = StateError('无法读取 keytao.phrase.dict.yaml');
+  _core.schemas = false;
+  await open();
+  await s.shoot('library-dict-no-dictionary');
+  _core
+    ..schemas = true
+    ..dictionaryFailure = StateError('无法读取 keytao.phrase.dict.yaml');
   await open();
   await s.shoot('library-dict-error');
 }
@@ -551,6 +563,10 @@ Future<void> _learning(Shots s) async {
   await s.tap(key('e'));
   await s.shoot('library-learning-typing');
   await s.shootFull('library-learning-full');
+  await s.tester.sendKeyDownEvent(LogicalKeyboardKey.keyS, character: '是');
+  await s.tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
+  await s.shoot('library-learning-ime');
+  await s.tester.pump(const Duration(seconds: 4));
   await s.tap(find.text('自定义'));
   await s.shoot('library-learning-custom');
   _core.codes = false;

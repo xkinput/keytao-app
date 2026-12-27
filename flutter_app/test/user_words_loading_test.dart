@@ -9,7 +9,8 @@ import 'package:keytao/src/app/options.dart' show keytaoWordPlatformUrl;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/components/components.dart';
 
 import 'user_words_live_sync_test.dart' show FakeLiveSyncCore;
