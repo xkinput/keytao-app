@@ -1,5 +1,6 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
-import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -7,8 +8,8 @@ import '../../../app/operation_timing.dart';
 import '../../../rust/api/timing.dart' show AppOperationName;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
-import '../../theme.dart';
-import '../../widgets.dart';
+import '../../components/components.dart';
+import '../../theme.dart' show appFontFallback;
 
 const themeFontWeights = {
   'ultralight': '极细',
@@ -111,66 +112,22 @@ class SystemFontCatalog {
   }
 }
 
+/// Every font of the system. Null when closed, empty for the default font.
 Future<String?> showThemeFontPicker(
   BuildContext context, {
   required AppController controller,
   required String selected,
-}) => showFDialog<String>(
-  context: context,
-  builder: (context, _, animation) {
-    final content = SystemFontPicker(
+}) => showAppDialog<String>(
+  context,
+  fullPage: true,
+  builder: (context) => DialogPane(
+    title: '选择字体',
+    actions: [AppButton('关闭', onPress: () => Navigator.pop(context))],
+    child: SystemFontPicker(
       catalog: SystemFontCatalog.forController(controller),
       selected: selected,
-    );
-    final close = ActionButton('关闭', onPress: () => Navigator.pop(context));
-    if (controller.isMobile) {
-      return Scaffold(
-        backgroundColor: AppPalette.of(context).surface,
-        body: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 12,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '选择字体',
-                        style: context.theme.typography.display.lg,
-                      ),
-                    ),
-                    close,
-                  ],
-                ),
-                Expanded(child: content),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-    return AppDialog(
-      title: '选择字体',
-      animation: animation,
-      constraints: const BoxConstraints(maxWidth: 560, maxHeight: 660),
-      scrollable: false,
-      actions: [close],
-      child: Builder(
-        builder: (dialogContext) {
-          final mq = MediaQuery.of(dialogContext);
-          final bodyH = (mq.size.height - mq.padding.vertical - mq.viewInsets.bottom - 200)
-              .clamp(160.0, 500.0);
-          return SizedBox(
-            width: 480,
-            height: bodyH,
-            child: content,
-          );
-        },
-      ),
-    );
-  },
+    ),
+  ),
 );
 
 class SystemFontPicker extends StatefulWidget {
@@ -188,77 +145,131 @@ class SystemFontPicker extends StatefulWidget {
 }
 
 class _SystemFontPickerState extends State<SystemFontPicker> {
-  late final _listing = widget.catalog.list();
-  String _query = '';
+  final _search = TextEditingController();
+  late var _listing = widget.catalog.list();
 
-  Widget _row(String family, String name, String? previewFamily) => Semantics(
-    key: ValueKey(family),
-    selected: widget.selected == family,
-    button: true,
-    child: FTappable(
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  /// Each row loads its font, so the list has to be lazy and needs a height:
+  /// what the title, the field and the button of the dialog leave.
+  double _height(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final taken = AppDensity.of(context).isTouch ? 212 : 268;
+    return math.max(
+      160,
+      media.size.height -
+          media.padding.vertical -
+          media.viewInsets.bottom -
+          taken,
+    );
+  }
+
+  Widget _row(String family, String name, String? previewFamily) {
+    final palette = AppPalette.of(context), chosen = widget.selected == family;
+    return Pressable(
+      key: ValueKey(family),
+      label: name,
+      checked: chosen,
+      exclusive: true,
+      bounce: false,
+      ringInside: true,
       onPress: () => Navigator.pop(context, family),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+      builder: (context, state) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
+        decoration: AppDecoration(
+          color: state == PressState.hovered || state == PressState.pressed
+              ? palette.control
+              : null,
+          radius: AppRadius.sm,
+        ),
         child: Row(
-          spacing: 8,
+          spacing: AppSpace.s8,
           children: [
             Expanded(
               child: Text(
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
+                style: AppType.large.copyWith(
+                  color: palette.ink,
+                  fontWeight: FontWeight.w400,
                   fontFamily: previewFamily,
                   fontFamilyFallback: appFontFallback(context),
                 ),
               ),
             ),
-            if (widget.selected == family)
-              const Icon(AppIcons.check, size: 16, semanticLabel: '已选择'),
+            if (chosen)
+              Icon(
+                AppIcons.check,
+                size: AppIconSize.normal,
+                color: palette.accentUi,
+              ),
           ],
         ),
       ),
-    ),
-  );
+    );
+  }
 
   @override
   Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: 8,
+    spacing: AppSpace.s12,
     children: [
-      Semantics(
+      AppSearchField(
         label: '搜索字体',
-        child: FTextField(
-          hint: '搜索字体',
-          control: FTextFieldControl.managed(
-            onChange: (value) =>
-                setState(() => _query = value.text.trim().toLowerCase()),
-          ),
-        ),
+        controller: _search,
+        onChanged: (_) => setState(() {}),
       ),
-      Expanded(
+      SizedBox(
+        height: _height(context),
         child: FutureBuilder<List<SystemFontFamilyDto>>(
           future: _listing,
           builder: (context, snapshot) {
-            if (snapshot.hasError) return const ErrorMessage('字体加载失败');
-            final fonts = snapshot.data;
-            if (fonts == null) {
-              return const Center(child: FProgress());
+            // A new try keeps the data of the last one until it ends.
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Align(
+                alignment: Alignment.topCenter,
+                child: AppProgress(label: '正在读取系统字体…'),
+              );
             }
-            final filtered = fonts
-                .where(
-                  (font) =>
-                      font.displayName.toLowerCase().contains(_query) ||
-                      font.family.toLowerCase().contains(_query),
-                )
-                .toList();
+            if (snapshot.hasError) {
+              return EmptyState(
+                icon: AppIcons.alertCircle,
+                title: '字体加载失败',
+                actions: [
+                  AppButton(
+                    '重试',
+                    icon: AppIcons.refresh,
+                    onPress: () =>
+                        setState(() => _listing = widget.catalog.list()),
+                  ),
+                ],
+              );
+            }
+            final query = _search.text.trim().toLowerCase();
+            final fonts = [
+              for (final font in snapshot.data!)
+                if (font.displayName.toLowerCase().contains(query) ||
+                    font.family.toLowerCase().contains(query))
+                  font,
+            ];
+            if (fonts.isEmpty && query.isNotEmpty) {
+              return const EmptyState(title: '没有匹配的字体');
+            }
+            // The default font has no name to search for.
+            final first = query.isEmpty ? 1 : 0;
             return ListView.builder(
               itemExtent: 48,
               scrollCacheExtent: const ScrollCacheExtent.pixels(0),
-              itemCount: filtered.length + 1,
+              itemCount: fonts.length + first,
               itemBuilder: (context, index) {
-                if (index == 0) return _row('', '默认', null);
-                final font = filtered[index - 1];
+                if (index < first) return _row('', '默认', null);
+                final font = fonts[index - first];
                 final load = widget.catalog.load(font.family);
                 if (load == null) {
                   return _row(font.family, font.displayName, font.family);
