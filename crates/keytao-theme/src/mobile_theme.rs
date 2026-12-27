@@ -22,7 +22,7 @@ pub fn resolve_mobile_theme(pc: &ResolvedImeTheme, overrides: &Value, is_dark: b
     resolve_mobile_theme_for_platform(pc, overrides, is_dark, cfg!(target_os = "ios"))
 }
 
-fn resolve_mobile_theme_for_platform(
+pub(crate) fn resolve_mobile_theme_for_platform(
     pc: &ResolvedImeTheme,
     overrides: &Value,
     is_dark: bool,

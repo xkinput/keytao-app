@@ -351,6 +351,16 @@ fn sanitize_profile_settings(input: &Value) -> Value {
         settings.remove("custom_git_schemes");
         settings.remove("scheme_library");
     }
+    // 系统默认 takes its style from each device. Values of another system would edit it there.
+    if let Some(ui) = settings
+        .get_mut("ime_ui")
+        .filter(|ui| ui["theme_id"] == keytao_theme::theme_store::SYSTEM_DEFAULT_THEME_ID)
+        .and_then(Value::as_object_mut)
+    {
+        for key in ["accent_color", "corner_radius", "background_color", "orientation", "font_size"] {
+            ui.remove(key);
+        }
+    }
     settings
 }
 

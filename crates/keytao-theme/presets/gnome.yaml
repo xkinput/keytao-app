@@ -1,0 +1,95 @@
+version: 3
+meta:
+  id: keytao.gnome
+  name: GNOME
+  appearance: both
+common:
+  accentColor: "#3584E4"
+  cornerRadius: 12
+  font: {weight: regular}
+# Spacing and the smaller text sizes are written for 17 px text; every panel scales them by font.size / 17.
+pc:
+  font: {size: 14.75, labelSize: 17, commentSize: 17, preeditSize: 13.875}
+  panel: {orientation: horizontal, borderWidth: 1, paddingX: 6.875, paddingY: 6.875, gap: 0, preeditGap: 6.875}
+  candidate:
+    commentPosition: inline
+    cornerRadius: 8
+    paddingX: 13.875
+    paddingY: 6.875
+    inlineGap: 6.875
+    minHeight: 34.5
+    borderWidth: 0
+    selectedBorderColor: transparent
+    selectedBackground: "#1C71D8"
+    selectedForeground: "#FFFFFF"
+    selectedLabelColor: "#FFFFFF"
+    selectedCommentColor: "#FFFFFF"
+    pressedBackground: "#1C71D8"
+    pressedForeground: "#FFFFFF"
+    labelSuffix: ""
+    verticalFullWidth: true
+  navigation: {buttonSize: 33.5, cornerRadius: 8}
+  modeHint: {borderWidth: 1, cornerRadius: 12, width: 40, height: 34, fontSize: 16}
+mobile:
+  keyboard:
+    key: {cornerRadius: 11, borderWidth: 0, borderColor: transparent, shadowOffsetY: 1, fontWeight: bold}
+    keyStates:
+      shiftOn: {background: "#1C71D8", foreground: "#FFFFFF", hintForeground: "#FFFFFF", pressedBackground: "#1C71D8", pressedForeground: "#FFFFFF", borderColor: transparent}
+    toolbar:
+      activeBackground: transparent
+      activeBorderColor: transparent
+      buttonBackground: transparent
+      buttonBorderColor: transparent
+      buttonCornerRadius: 8
+  candidateBar:
+    cornerRadius: 8
+    paddingX: 10
+    inlineGap: 6
+    commentFontSize: 12
+    itemBackground: transparent
+    borderWidth: 0
+    selectedBorderWidth: 0
+light:
+  common: {backgroundColor: "#FAFAFB"}
+  pc:
+    panel: {background: "#FAFAFB", borderColor: "#E6E6EB"}
+    candidate: {foreground: "#222226", labelColor: "#646467", commentColor: "#646467", hoverBackground: "#E1E1E7"}
+    navigation: {foreground: "#222226", hoverBackground: "#E1E1E7"}
+    modeHint: {background: "#FAFAFB", foreground: "#222226", borderColor: "#E6E6EB"}
+  mobile:
+    keyboard:
+      background: "#EBEBED"
+      key: {background: "#FFFFFF", foreground: "#222226", hintForeground: "#646467", pressedBackground: "#E8E8E8", pressedForeground: "#222226", shadowColor: "#0000000D"}
+      keyTypes:
+        function: {background: "#D2D2D5", foreground: "#222226", hintForeground: "#47474C", pressedBackground: "#BABABF"}
+        shift: {background: "#D2D2D5", hintForeground: "#47474C", pressedBackground: "#BABABF"}
+        space: {background: "#FFFFFF", hintForeground: "#646467", pressedBackground: "#E8E8E8"}
+      keyClasses:
+        accent: {background: "#D2D2D5", foreground: "#222226", hintForeground: "#47474C", pressedBackground: "#BABABF"}
+      keyStates:
+        selected: {background: "#BABABF", foreground: "#222226", hintForeground: "#47474C", pressedBackground: "#BABABF"}
+      toolbar: {foreground: "#222226", selectedBackground: "#FFFFFF", selectedForeground: "#222226", pressedBackground: "#FFFFFF"}
+      floating: {borderColor: "#E6E6EB"}
+    candidateBar: {preeditForeground: "#222226"}
+dark:
+  common: {backgroundColor: "#36363A"}
+  pc:
+    panel: {background: "#36363A", borderColor: "#424247"}
+    candidate: {foreground: "#FFFFFF", labelColor: "#B2B2B4", commentColor: "#B2B2B4", hoverBackground: "#434348"}
+    navigation: {foreground: "#FFFFFF", hoverBackground: "#434348"}
+    modeHint: {background: "#36363A", foreground: "#FFFFFF", borderColor: "#424247"}
+  mobile:
+    keyboard:
+      background: "#2E2E33"
+      key: {background: "#5D5D5D", foreground: "#FFFFFF", hintForeground: "#DEDEDE", pressedBackground: "#626262", pressedForeground: "#FFFFFF", shadowColor: "#00000033"}
+      keyTypes:
+        function: {background: "#454545", foreground: "#FFFFFF", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
+        shift: {background: "#454545", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
+        space: {background: "#5D5D5D", hintForeground: "#DEDEDE", pressedBackground: "#626262"}
+      keyClasses:
+        accent: {background: "#454545", foreground: "#FFFFFF", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
+      keyStates:
+        selected: {background: "#5C5C5C", foreground: "#FFFFFF", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
+      toolbar: {foreground: "#FFFFFF", selectedBackground: "#5D5D5D", selectedForeground: "#FFFFFF", pressedBackground: "#5D5D5D"}
+      floating: {borderColor: "#424247"}
+    candidateBar: {preeditForeground: "#FFFFFF"}
