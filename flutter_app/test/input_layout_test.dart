@@ -507,8 +507,8 @@ void main() {
       final versions = find.byWidgetPredicate(
         (widget) => widget is Pressable && widget.label.startsWith('切换版本，'),
       );
-      // 星猫键道, 万象拼音 and the two models with variants.
-      expect(versions, findsNWidgets(4));
+      // The two grammar models with variants live on the page.
+      expect(versions, findsNWidgets(2));
       for (final version in versions.evaluate()) {
         expect(version.size!.height, greaterThanOrEqualTo(44));
         expect(
@@ -518,6 +518,26 @@ void main() {
               .height,
           greaterThanOrEqualTo(44),
         );
+      }
+      // 星猫键道 and 万象拼音 show their variant menu inside their sheet.
+      for (final key in const ['xmjd', 'wanxiang']) {
+        await openSchemeMenu(tester, key);
+        final sheetVersion = find.descendant(
+          of: find.byType(DialogPane),
+          matching: versions,
+        );
+        expect(sheetVersion, findsOneWidget, reason: key);
+        expect(
+          tester.getSize(sheetVersion).height,
+          greaterThanOrEqualTo(44),
+          reason: key,
+        );
+        expect(
+          tester.getSemantics(sheetVersion).rect.height,
+          greaterThanOrEqualTo(44),
+          reason: key,
+        );
+        await closeMenu(tester);
       }
 
       final fieldFinder = find.byKey(const ValueKey('workbench-trial-input'));

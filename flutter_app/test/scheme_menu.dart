@@ -35,17 +35,39 @@ Finder schemeCard(String key) => find.byKey(ValueKey('scheme-package-$key'));
 Finder schemeMore(String key) =>
     find.descendant(of: schemeCard(key), matching: find.byIcon(AppIcons.dots));
 
-/// A button with [label] in that card.
-Finder schemeButton(String key, String label) => find.descendant(
-  of: schemeCard(key),
-  matching: find.widgetWithText(AppButton, label),
-);
+/// A button with [label] in that card (text button on pointer, icon button on
+/// touch).
+Finder schemeButton(String key, String label) {
+  final card = schemeCard(key);
+  final textButton = find.descendant(
+    of: card,
+    matching: find.widgetWithText(AppButton, label),
+  );
+  if (textButton.evaluate().isNotEmpty) return textButton;
+  return find.descendant(
+    of: card,
+    matching: find.byWidgetPredicate(
+      (widget) => widget is Pressable && widget.label.startsWith('$label，'),
+    ),
+  );
+}
 
 Future<void> openSchemeMenu(WidgetTester tester, String key) async {
   final more = schemeMore(key);
-  await tester.ensureVisible(more);
+  if (more.evaluate().isNotEmpty) {
+    await tester.ensureVisible(more);
+    await settle(tester);
+    await tester.tap(more);
+    await settle(tester);
+    return;
+  }
+  final card = find
+      .descendant(of: schemeCard(key), matching: find.byType(Pressable))
+      .first;
+  await tester.ensureVisible(card);
   await settle(tester);
-  await tester.tap(more);
+  final box = tester.getRect(card);
+  await tester.tapAt(Offset(box.left + 24, box.center.dy));
   await settle(tester);
 }
 

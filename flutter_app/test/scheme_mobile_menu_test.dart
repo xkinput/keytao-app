@@ -17,7 +17,7 @@ void main() {
     'scheme menu accepts touch across its whole target after scrolling',
     (tester) async {
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 500);
+      tester.view.physicalSize = const Size(390, 340);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final platform = defaultTargetPlatform == TargetPlatform.iOS
@@ -45,17 +45,13 @@ void main() {
       final second = tester.getRect(
         find.byKey(const ValueKey('shelf-scheme-easy_en')),
       );
-      expect(second.left, keytao.left);
-      expect(second.top, keytao.bottom);
+      expect(second.top, keytao.top);
+      expect(second.left, greaterThan(keytao.right));
       final wubi = find.byKey(const ValueKey('shelf-scheme-local-rime-wubi86'));
       expect(wubi, findsNothing);
       await showAllSchemes(tester);
       for (final key in recommendedSchemes.keys) {
-        final download = find.descendant(
-          of: find.byKey(ValueKey('shelf-scheme-$key')),
-          matching: find.widgetWithText(AppButton, '下载'),
-        );
-        expect(download, findsOneWidget, reason: key);
+        expect(schemeButton(key, '下载'), findsOneWidget, reason: key);
       }
       for (final tag in SchemeLibraryTag.values) {
         if (!SchemeLibraryTag.recommended.contains(tag)) {
@@ -67,10 +63,11 @@ void main() {
         }
       }
       expect(wubi, findsNothing);
-      final more = schemeMore('txjx');
-      await tester.ensureVisible(schemeCard('txjx'));
+      final card = schemeCard('txjx');
+      await tester.ensureVisible(card);
       await tester.pumpAndSettle();
-      final center = tester.getCenter(more);
+      final box = tester.getRect(card);
+      final center = Offset(box.left + 24, box.center.dy);
       for (final (dy, ms) in [(0.0, 50), (0.0, 550), (-21.0, 50), (21.0, 50)]) {
         final finger = await tester.startGesture(center + Offset(0, dy));
         await tester.pump(Duration(milliseconds: ms));
@@ -87,7 +84,7 @@ void main() {
       }
       await tester.dragFrom(center, const Offset(0, -80));
       await tester.pumpAndSettle();
-      expect(tester.getCenter(more).dy, lessThan(center.dy));
+      expect(tester.getCenter(card).dy, lessThan(center.dy));
       expect(find.text('仓库地址'), findsNothing);
 
       final pinyin = find.byKey(const ValueKey('scheme-tag-pinyin'));
@@ -115,7 +112,7 @@ void main() {
     'scheme menu sheet closes when its card disappears while open',
     (tester) async {
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 500);
+      tester.view.physicalSize = const Size(390, 340);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final platform = defaultTargetPlatform == TargetPlatform.iOS
@@ -154,10 +151,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.ensureVisible(schemeCard(gitKey));
-      await tester.pumpAndSettle();
-      await tester.tap(schemeMore(gitKey));
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, gitKey);
       expect(find.byType(DialogPane), findsOneWidget);
       expect(menuLine('仓库地址'), findsOneWidget);
 

@@ -439,11 +439,7 @@ void main() {
     await tester.tap(find.widgetWithText(AppButton, AppStrings.close));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('scheme-package-txjx')), findsOneWidget);
-    final wubi = find.byKey(const ValueKey('shelf-scheme-local-rime-wubi86'));
-    final download = find.descendant(
-      of: wubi,
-      matching: find.widgetWithText(AppButton, AppStrings.download),
-    );
+    final download = schemeButton('local-rime-wubi86', AppStrings.download);
     await tester.ensureVisible(download);
     await tester.pumpAndSettle();
     await tester.tap(download);
