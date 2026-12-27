@@ -450,103 +450,123 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final bounded = constraints.hasBoundedHeight;
-            final topContent = Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s12,
-              children: [
-                SectionHeader(
-                  title: 'AI 润色与翻译工作台',
-                  minHeight: 24,
-                  trailing: compact
-                      ? const []
-                      : [
-                          ExcludeSemantics(
-                            child: Text(
-                              liveLabel,
-                              style: AppType.body.copyWith(
-                                color: palette.muted,
-                              ),
-                            ),
+            final showField = !(blockedNotice != null && bare);
+            final expandField = bounded && showField;
+            final field = Focus(
+              onKeyEvent: _handleKeyEvent,
+              child: AppTextField(
+                key: const ValueKey('ai-workbench-input'),
+                label: _translate ? '要翻译的文字' : '要润色的文字',
+                hideLabel: true,
+                controller: _inputController,
+                focusNode: _inputFocus,
+                lines: bare ? 2 : 4,
+                expands: expandField,
+                enabled: !stopped,
+                placeholder: hint,
+                onChanged: _onInputChanged,
+                onSubmitted: (_) {
+                  if (_inputController.value.composing.isValid) return;
+                  if (_workbenchEnabled && !_loading) {
+                    unawaited(_runTransform());
+                  }
+                },
+              ),
+            );
+
+            final headerAndTools = <Widget>[
+              SectionHeader(
+                title: 'AI 润色与翻译工作台',
+                minHeight: 24,
+                trailing: compact
+                    ? const []
+                    : [
+                        ExcludeSemantics(
+                          child: Text(
+                            liveLabel,
+                            style: AppType.body.copyWith(color: palette.muted),
                           ),
-                          liveSwitch,
-                        ],
-                ),
-                Wrap(
-                  spacing: AppSpace.s8,
-                  runSpacing: AppSpace.s8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [modeControl, optionControl],
-                ),
-                if (compact)
-                  Row(
-                    spacing: AppSpace.s8,
-                    children: [
-                      Expanded(
-                        child: ExcludeSemantics(
-                          child: Text(liveLabel, style: density.labelStyle),
                         ),
+                        liveSwitch,
+                      ],
+              ),
+              Wrap(
+                spacing: AppSpace.s8,
+                runSpacing: AppSpace.s8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [modeControl, optionControl],
+              ),
+              if (compact)
+                Row(
+                  spacing: AppSpace.s8,
+                  children: [
+                    Expanded(
+                      child: ExcludeSemantics(
+                        child: Text(liveLabel, style: density.labelStyle),
                       ),
-                      liveSwitch,
+                    ),
+                    liveSwitch,
+                  ],
+                ),
+              if (blockedNotice != null)
+                Semantics(
+                  liveRegion: true,
+                  child: Column(
+                    key: const ValueKey('ai-workbench-quota-blocked'),
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: AppSpace.s4,
+                    children: [
+                      Text(blockedNotice.title, style: AppType.strong),
+                      Text(
+                        blockedNotice.detail,
+                        style: AppType.body.copyWith(color: palette.muted),
+                      ),
                     ],
                   ),
-                if (blockedNotice != null)
-                  Semantics(
-                    liveRegion: true,
-                    child: Column(
-                      key: const ValueKey('ai-workbench-quota-blocked'),
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: AppSpace.s4,
-                      children: [
-                        Text(blockedNotice.title, style: AppType.strong),
-                        Text(
-                          blockedNotice.detail,
-                          style: AppType.body.copyWith(color: palette.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (!(blockedNotice != null && bare))
-                  Focus(
-                    onKeyEvent: _handleKeyEvent,
-                    child: AppTextField(
-                      key: const ValueKey('ai-workbench-input'),
-                      label: _translate ? '要翻译的文字' : '要润色的文字',
-                      hideLabel: true,
-                      controller: _inputController,
-                      focusNode: _inputFocus,
-                      lines: bare ? 2 : 4,
-                      enabled: !stopped,
-                      placeholder: hint,
-                      onChanged: _onInputChanged,
-                      onSubmitted: (_) {
-                        if (_inputController.value.composing.isValid) return;
-                        if (_workbenchEnabled && !_loading) {
-                          unawaited(_runTransform());
-                        }
-                      },
-                    ),
-                  ),
-                if (!bare && _hasOutput) _buildOutputBox(context),
-              ],
+                ),
+            ];
+
+            final actionsRow = _buildActionsRow(
+              context,
+              stopped: stopped,
+              bare: bare,
+              blockedNotice: blockedNotice,
             );
-            final stretch = bounded || constraints.minHeight > 0;
+
+            if (expandField) {
+              return Column(
+                mainAxisSize: MainAxisSize.max,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s12,
+                children: [
+                  ...headerAndTools,
+                  Expanded(child: field),
+                  if (!bare && _hasOutput) _buildOutputBox(context),
+                  actionsRow,
+                ],
+              );
+            }
+
             return Column(
               mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
-              mainAxisAlignment: stretch
+              mainAxisAlignment: bounded || constraints.minHeight > 0
                   ? MainAxisAlignment.spaceBetween
                   : MainAxisAlignment.start,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: AppSpace.s12,
               children: [
-                topContent,
-                _buildActionsRow(
-                  context,
-                  stopped: stopped,
-                  bare: bare,
-                  blockedNotice: blockedNotice,
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s12,
+                  children: [
+                    ...headerAndTools,
+                    if (showField) field,
+                    if (!bare && _hasOutput) _buildOutputBox(context),
+                  ],
                 ),
+                actionsRow,
               ],
             );
           },

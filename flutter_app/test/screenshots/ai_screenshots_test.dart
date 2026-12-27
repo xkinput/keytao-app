@@ -62,13 +62,65 @@ const _sampleAdoption = <String, dynamic>{
   },
 };
 
+const _trialAdoption = <String, dynamic>{
+  'total': {
+    'wordCommits': 412,
+    'spaceWordCommits': 371,
+    'tabWordCommits': 16,
+    'aiShownCount': 64,
+    'aiAcceptedCount': 19,
+    'aiAcceptedTabCount': 16,
+    'aiAcceptedSpaceCount': 3,
+    'aiAcceptedOtherCount': 0,
+    'aiCorrectionShownCount': 0,
+    'aiCorrectionAcceptedCount': 0,
+    'adoptionRate': 19 / 64,
+    'correctionAdoptionRate': null,
+    'aiContributionRate': 19 / 412,
+  },
+};
+
+const _emptyAdoption = <String, dynamic>{
+  'total': {
+    'wordCommits': 0,
+    'spaceWordCommits': 0,
+    'tabWordCommits': 0,
+    'aiShownCount': 0,
+    'aiAcceptedCount': 0,
+    'aiAcceptedTabCount': 0,
+    'aiAcceptedSpaceCount': 0,
+    'aiAcceptedOtherCount': 0,
+    'aiCorrectionShownCount': 0,
+    'aiCorrectionAcceptedCount': 0,
+    'adoptionRate': null,
+    'correctionAdoptionRate': null,
+    'aiContributionRate': null,
+  },
+};
+
 class _AiShotController extends ShotController {
   _AiShotController(
     super.platform, {
     bool signedIn = true,
-    bool quotaExhausted = false,
+    String status = 'ACTIVE',
+    String tier = 'pro',
+    String planName = '专业版 Pro',
+    String expiresAt = '2027-01-18T00:00:00Z',
+    int daysRemaining = 22,
+    bool canClaimTrial = false,
+    bool unlimited = false,
+    int dailyPredict = 932,
+    int dailyTransform = 68,
+    int monthlyPredict = 19158,
+    int monthlyTransform = 986,
+    int dailyPredictLimit = 1200,
+    int dailyTransformLimit = 80,
+    int monthlyPredictLimit = 25000,
+    int monthlyTransformLimit = 1200,
+    int bonusPredict = 0,
+    int bonusTransform = 0,
+    Map<String, dynamic> adoption = _sampleAdoption,
     bool upgradeRequired = false,
-    bool loading = false,
     String? error,
     bool predictionEnabled = true,
   }) {
@@ -82,11 +134,6 @@ class _AiShotController extends ShotController {
     );
     if (!signedIn) return;
     signIn();
-    if (loading) {
-      aiEntitlement = null;
-      aiEntitlementError = null;
-      return;
-    }
     if (error != null) {
       aiEntitlement = null;
       aiEntitlementError = error;
@@ -94,17 +141,19 @@ class _AiShotController extends ShotController {
     }
     aiEntitlement = AiEntitlementState(
       jsonEncode({
-        'status': 'ACTIVE',
-        'tier': 'pro',
-        'planName': '专业版 Pro',
-        'expiresAt': '2027-01-18T00:00:00Z',
-        'daysRemaining': 22,
+        'status': status,
+        'tier': tier,
+        'planName': planName,
+        'expiresAt': expiresAt,
+        'daysRemaining': daysRemaining,
+        'canClaimTrial': canClaimTrial,
+        'isUnlimited': unlimited,
         'trialDays': 3,
         'trialPredictTotal': 300,
         'trialTransformTotal': 20,
         'plans': const [],
         'channels': const {'redeemCode': true},
-        'adoption': _sampleAdoption,
+        'adoption': adoption,
         if (upgradeRequired)
           'clientCompatibility': {
             'upgradeRequired': true,
@@ -112,18 +161,18 @@ class _AiShotController extends ShotController {
           },
         'usage': {
           'remaining': {
-            'dailyPredict': quotaExhausted ? 0 : 932,
-            'dailyTransform': quotaExhausted ? 0 : 68,
-            'monthlyPredict': quotaExhausted ? 5842 : 19158,
-            'monthlyTransform': quotaExhausted ? 214 : 986,
+            'dailyPredict': dailyPredict,
+            'dailyTransform': dailyTransform,
+            'monthlyPredict': monthlyPredict,
+            'monthlyTransform': monthlyTransform,
           },
           'limits': {
-            'dailyPredict': 1200,
-            'dailyTransform': 80,
-            'monthlyPredict': 25000,
-            'monthlyTransform': 1200,
+            'dailyPredict': dailyPredictLimit,
+            'dailyTransform': dailyTransformLimit,
+            'monthlyPredict': monthlyPredictLimit,
+            'monthlyTransform': monthlyTransformLimit,
           },
-          'bonus': {'predict': 0, 'transform': 0},
+          'bonus': {'predict': bonusPredict, 'transform': bonusTransform},
         },
       }),
     );
@@ -195,69 +244,161 @@ void main() => shots((s) async {
     'needsRestart': false,
   };
 
-  _setAccessibilityStatus(s.tester, denied);
+  Future<void> fillSample() async {
+    final input = find.byKey(const ValueKey('ai-workbench-input'));
+    if (input.evaluate().isEmpty) return;
+    await s.tester.ensureVisible(input);
+    await s.settle();
+    await s.tester.enterText(input, _sampleText);
+    await s.settle();
+  }
 
-  // 1. Signed-out state.
+  // `ai`: signed-out state (390, 700, 1200).
+  _setAccessibilityStatus(s.tester, denied);
   await s.open(
     _AiShotController(s.platform, signedIn: false),
     page: AppPage.ai,
   );
-  await s.shootFull('ai-signed-out');
-
-  // 2. Default signed-in active state (guide incomplete on macOS, complete on iOS).
-  await s.open(_AiShotController(s.platform), page: AppPage.ai);
   await s.shootFull('ai');
 
-  // 3. Ready state (all setup steps done -> guide collapsed at bottom).
-  _setAccessibilityStatus(s.tester, effective);
-  await s.open(_AiShotController(s.platform), page: AppPage.ai);
-  await s.shootFull('ai-ready');
+  // The remaining parity states are exported for 390 and 1200.
+  if (s.size.width == 700) return;
 
-  // 4. Workbench polish & translate results.
+  // `ai-signed-in`: Pro active, guide incomplete on macOS.
   await s.open(_AiShotController(s.platform), page: AppPage.ai);
-  final workbench = find.byKey(const ValueKey('ai-transform-workbench'));
-  final input = find.byKey(const ValueKey('ai-workbench-input'));
-  await s.tester.ensureVisible(input);
-  await s.settle();
-  await s.tester.enterText(input, _sampleText);
-  await s.settle();
+  await fillSample();
+  await s.shootFull('ai-signed-in');
+
+  // `ai-new`: signed in, trial claimable, zero stats.
+  await s.open(
+    _AiShotController(
+      s.platform,
+      status: 'NONE',
+      canClaimTrial: true,
+      dailyPredict: 0,
+      dailyTransform: 0,
+      monthlyPredict: 0,
+      monthlyTransform: 0,
+      dailyPredictLimit: 0,
+      dailyTransformLimit: 0,
+      monthlyPredictLimit: 0,
+      monthlyTransformLimit: 0,
+      adoption: _emptyAdoption,
+    ),
+    page: AppPage.ai,
+  );
+  await s.shootFull('ai-new');
+
+  // `ai-trial`: active 3-day trial.
+  await s.open(
+    _AiShotController(
+      s.platform,
+      status: 'TRIAL',
+      planName: '免费试用',
+      expiresAt: '2026-12-30T00:00:00Z',
+      daysRemaining: 3,
+      dailyPredict: 236,
+      dailyTransform: 13,
+      monthlyPredict: 236,
+      monthlyTransform: 13,
+      dailyPredictLimit: 300,
+      dailyTransformLimit: 20,
+      monthlyPredictLimit: 300,
+      monthlyTransformLimit: 20,
+      adoption: _trialAdoption,
+    ),
+    page: AppPage.ai,
+  );
+  await fillSample();
+  await s.shootFull('ai-trial');
+
+  // `ai-pack`: bonus quota pack only.
+  await s.open(
+    _AiShotController(
+      s.platform,
+      status: 'NONE',
+      dailyPredict: 0,
+      dailyTransform: 0,
+      monthlyPredict: 0,
+      monthlyTransform: 0,
+      dailyPredictLimit: 0,
+      dailyTransformLimit: 0,
+      monthlyPredictLimit: 0,
+      monthlyTransformLimit: 0,
+      bonusPredict: 500,
+      bonusTransform: 50,
+    ),
+    page: AppPage.ai,
+  );
+  await fillSample();
+  await s.shootFull('ai-pack');
+
+  // `ai-unlimited`: unlimited plan, all setup done (guide collapsed at bottom).
+  _setAccessibilityStatus(s.tester, effective);
+  await s.open(
+    _AiShotController(s.platform, unlimited: true),
+    page: AppPage.ai,
+  );
+  await fillSample();
+  await s.shootFull('ai-unlimited');
+
+  // `ai-offline`: entitlement load failed.
+  _setAccessibilityStatus(s.tester, denied);
+  await s.open(
+    _AiShotController(s.platform, error: '无法连接 AI 服务，请检查网络后重试。'),
+    page: AppPage.ai,
+  );
+  await fillSample();
+  await s.shootFull('ai-offline');
+
+  // `ai-daily`: Lite plan with today transform exhausted.
+  await s.open(
+    _AiShotController(
+      s.platform,
+      tier: 'lite',
+      planName: '轻享版 Lite',
+      dailyPredict: 32,
+      dailyTransform: 0,
+      monthlyPredict: 158,
+      monthlyTransform: 78,
+      dailyPredictLimit: 300,
+      dailyTransformLimit: 20,
+      monthlyPredictLimit: 6000,
+      monthlyTransformLimit: 300,
+    ),
+    page: AppPage.ai,
+  );
+  await s.shootFull('ai-daily');
+
+  // `ai-upgrade`: upgradeRequired banner.
+  await s.open(
+    _AiShotController(s.platform, upgradeRequired: true),
+    page: AppPage.ai,
+  );
+  await fillSample();
+  await s.shootFull('ai-upgrade');
+
+  // `ai-polish` and `ai-translate`: workbench results.
+  await s.open(_AiShotController(s.platform), page: AppPage.ai);
+  await fillSample();
   await s.tap(find.byKey(const ValueKey('ai-workbench-submit')));
-  await s.tester.ensureVisible(workbench);
-  await s.settle();
-  await s.shoot('ai-polish');
+  await s.shootFull('ai-polish');
 
   await s.tap(find.text('翻译').last);
   await s.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
-  await s.tester.ensureVisible(workbench);
-  await s.settle();
-  await s.shoot('ai-translate');
+  await s.shootFull('ai-translate');
 
-  // 5. Quota exhausted state.
-  _setAccessibilityStatus(s.tester, denied);
-  await s.open(
-    _AiShotController(s.platform, quotaExhausted: true),
-    page: AppPage.ai,
-  );
-  await s.shootFull('ai-quota');
-
-  // 6. Upgrade banner + loading + error states (desktop only to keep runtime lean).
-  if (!s.phone) {
-    await s.open(
-      _AiShotController(s.platform, upgradeRequired: true),
-      page: AppPage.ai,
-    );
-    await s.shoot('ai-upgrade');
-
-    await s.open(
-      _AiShotController(s.platform, loading: true),
-      page: AppPage.ai,
-    );
-    await s.shoot('ai-loading');
-
-    await s.open(
-      _AiShotController(s.platform, error: '无法连接 AI 服务，请检查网络后重试。'),
-      page: AppPage.ai,
-    );
-    await s.shoot('ai-error');
+  // `ai-tuning`: advanced prediction expanded + usage details expanded.
+  await s.open(_AiShotController(s.platform), page: AppPage.ai);
+  await fillSample();
+  if (s.phone) {
+    await s.tap(find.byKey(const ValueKey('ai-prediction-advanced-toggle')));
   }
+  await s.shootFull('ai-tuning');
+
+  // `ai-ready`: macOS accessibility effective -> guide collapsed at bottom.
+  _setAccessibilityStatus(s.tester, effective);
+  await s.open(_AiShotController(s.platform), page: AppPage.ai);
+  await fillSample();
+  await s.shootFull('ai-ready');
 });

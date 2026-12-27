@@ -225,13 +225,8 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     final tryStep = _Step(
       _count + 1,
       title: '体验 AI 润色与翻译',
-      below: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s8,
-        children: [
-          if (_hasAccessibility)
-            Text.rich(
+      descriptionWidget: _hasAccessibility
+          ? Text.rich(
               TextSpan(
                 text: '在下方或任意编辑器选中文字，按 ',
                 children: [
@@ -253,21 +248,18 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
               ),
               style: muted,
             )
-          else
-            Text(
+          : Text(
               c.isMobile
                   ? '在下方或任意应用切换到 KeyTao 键盘，点击工具栏的 AI 按钮体验润色、翻译、边输边译与边输边润色。'
                   : '在下方输入一句话，右键状态栏输入法图标，选择「AI 润色与翻译」。',
               style: muted,
             ),
-          AppTextField(
-            label: '练习输入',
-            hideLabel: true,
-            controller: _practice,
-            lines: 2,
-            placeholder: '在这里输入一句话，然后试用 AI 润色或翻译',
-          ),
-        ],
+      below: AppTextField(
+        label: '练习输入',
+        hideLabel: true,
+        controller: _practice,
+        lines: 2,
+        placeholder: '在这里输入一句话，然后试用 AI 润色或翻译',
       ),
     );
 
@@ -282,6 +274,7 @@ class _Step extends StatelessWidget {
     required this.title,
     this.badge,
     this.description,
+    this.descriptionWidget,
     this.actions = const [],
     this.below,
   });
@@ -291,6 +284,7 @@ class _Step extends StatelessWidget {
   final String title;
   final Widget? badge;
   final String? description;
+  final Widget? descriptionWidget;
   final List<Widget> actions;
   final Widget? below;
 
@@ -310,7 +304,9 @@ class _Step extends StatelessWidget {
             ?badge,
           ],
         ),
-        if (description case final text?)
+        if (descriptionWidget case final widget?)
+          widget
+        else if (description case final text?)
           Text(text, style: AppType.body.copyWith(color: palette.muted)),
       ],
     );

@@ -103,64 +103,66 @@ class _AiPredictionCardState extends State<AiPredictionCard> {
                       : null,
                 ),
               ),
-              Container(height: 1, color: palette.line),
-              Pressable(
-                key: const ValueKey('ai-prediction-advanced-toggle'),
-                label: '高级调节，$triggerText · $delayMs ms',
-                expanded: showAdvanced,
-                bounce: false,
-                ringInside: true,
-                radius: AppRadius.sm,
-                onPress: () =>
-                    setState(() => _showAdvancedOverride = !showAdvanced),
-                builder: (context, state) => ColoredBox(
-                  color: switch (state) {
-                    PressState.hovered => palette.hover,
-                    PressState.pressed => palette.control,
-                    _ => const Color(0x00000000),
-                  },
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(minHeight: density.row),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        vertical: AppSpace.s4,
-                      ),
-                      child: LayoutBuilder(
-                        builder: (context, constraints) => Row(
-                          spacing: AppSpace.s12,
-                          children: [
-                            Expanded(
-                              child: Text('高级调节', style: density.labelStyle),
-                            ),
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: constraints.maxWidth * .7,
+              _TopBorderRow(
+                color: palette.line,
+                child: Pressable(
+                  key: const ValueKey('ai-prediction-advanced-toggle'),
+                  label: '高级调节，$triggerText · $delayMs ms',
+                  expanded: showAdvanced,
+                  bounce: false,
+                  ringInside: true,
+                  radius: AppRadius.sm,
+                  onPress: () =>
+                      setState(() => _showAdvancedOverride = !showAdvanced),
+                  builder: (context, state) => ColoredBox(
+                    color: switch (state) {
+                      PressState.hovered => palette.hover,
+                      PressState.pressed => palette.control,
+                      _ => const Color(0x00000000),
+                    },
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: density.row),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          vertical: AppSpace.s4,
+                        ),
+                        child: LayoutBuilder(
+                          builder: (context, constraints) => Row(
+                            spacing: AppSpace.s12,
+                            children: [
+                              Expanded(
+                                child: Text('高级调节', style: density.labelStyle),
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                spacing: AppSpace.s8,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      '$triggerText · $delayMs ms',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: density.labelStyle
-                                          .merge(AppType.tabular)
-                                          .copyWith(color: palette.muted),
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: constraints.maxWidth * .7,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  spacing: AppSpace.s8,
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        '$triggerText · $delayMs ms',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: density.labelStyle
+                                            .merge(AppType.tabular)
+                                            .copyWith(color: palette.muted),
+                                      ),
                                     ),
-                                  ),
-                                  Icon(
-                                    showAdvanced
-                                        ? AppIcons.chevronUp
-                                        : AppIcons.chevronDown,
-                                    size: AppIconSize.small,
-                                    color: palette.muted,
-                                  ),
-                                ],
+                                    Icon(
+                                      showAdvanced
+                                          ? AppIcons.chevronUp
+                                          : AppIcons.chevronDown,
+                                      size: AppIconSize.small,
+                                      color: palette.muted,
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -168,34 +170,38 @@ class _AiPredictionCardState extends State<AiPredictionCard> {
                 ),
               ),
               if (showAdvanced) ...[
-                Container(height: 1, color: palette.line),
-                _TriggerRow(
-                  value: settings.trigger,
-                  onChanged: editable
-                      ? (value) => c.saveCloudPrediction(trigger: value)
-                      : null,
-                ),
-                Container(height: 1, color: palette.line),
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: AppSpace.s8),
-                  child: AppSlider(
-                    label: '延迟',
-                    value: settings.delayMs.clamp(200, 1500).toDouble(),
-                    min: 200,
-                    max: 1500,
-                    step: 50,
-                    format: (value) => '${value.round()} ms',
+                _TopBorderRow(
+                  color: palette.line,
+                  child: _TriggerRow(
+                    value: settings.trigger,
                     onChanged: editable
-                        ? (value) =>
-                              setState(() => _previewDelayMs = value.round())
+                        ? (value) => c.saveCloudPrediction(trigger: value)
                         : null,
-                    onChangeEnd: editable
-                        ? (value) {
-                            final rounded = value.round();
-                            setState(() => _previewDelayMs = null);
-                            c.saveCloudPrediction(delayMs: rounded);
-                          }
-                        : null,
+                  ),
+                ),
+                _TopBorderRow(
+                  color: palette.line,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: AppSpace.s8),
+                    child: AppSlider(
+                      label: '延迟',
+                      value: settings.delayMs.clamp(200, 1500).toDouble(),
+                      min: 200,
+                      max: 1500,
+                      step: 50,
+                      format: (value) => '${value.round()} ms',
+                      onChanged: editable
+                          ? (value) =>
+                                setState(() => _previewDelayMs = value.round())
+                          : null,
+                      onChangeEnd: editable
+                          ? (value) {
+                              final rounded = value.round();
+                              setState(() => _previewDelayMs = null);
+                              c.saveCloudPrediction(delayMs: rounded);
+                            }
+                          : null,
+                    ),
                   ),
                 ),
               ],
@@ -204,6 +210,27 @@ class _AiPredictionCardState extends State<AiPredictionCard> {
       ],
     );
   }
+}
+
+class _TopBorderRow extends StatelessWidget {
+  const _TopBorderRow({required this.color, required this.child});
+
+  final Color color;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    children: [
+      child,
+      Positioned(
+        left: 0,
+        right: 0,
+        top: 0,
+        height: 1,
+        child: ColoredBox(color: color),
+      ),
+    ],
+  );
 }
 
 class _InlineRow extends StatelessWidget {

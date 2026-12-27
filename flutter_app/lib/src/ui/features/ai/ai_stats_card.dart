@@ -136,14 +136,48 @@ class _AiAdoptionStatsCardState extends State<AiAdoptionStatsCard> {
 
             Widget statsList;
             if (horizontal) {
+              final textScaler = MediaQuery.textScalerOf(context);
+              final textDirection = Directionality.of(context);
+              final baseText = DefaultTextStyle.of(context).style;
+              double measureText(String text, TextStyle style) =>
+                  TextPainter.computeMaxIntrinsicWidth(
+                    text: TextSpan(text: text, style: baseText.merge(style)),
+                    textDirection: textDirection,
+                    textScaler: textScaler,
+                  );
+              final bases = [
+                for (final (index, item) in items.indexed)
+                  [
+                    measureText(
+                      item.value,
+                      AppType.pagePhone.merge(AppType.tabular),
+                    ),
+                    measureText(item.label, AppType.body),
+                    measureText(
+                      item.sub,
+                      AppType.caption.merge(AppType.tabular),
+                    ),
+                  ].reduce((a, b) => a > b ? a : b) +
+                      (index == 0 ? AppSpace.s16 : AppSpace.s32),
+              ];
+              final available = (constraints.maxWidth - (items.length - 1))
+                  .clamp(0.0, double.infinity);
+              final sumBases = bases.reduce((a, b) => a + b);
+              final extra =
+                  ((available - sumBases).clamp(0.0, double.infinity)) /
+                  items.length;
               statsList = IntrinsicHeight(
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final (index, item) in items.indexed) ...[
-                      if (index > 0)
-                        Container(width: 1, color: palette.line),
+                      if (index > 0) Container(width: 1, color: palette.line),
                       Expanded(
+                        // Match CSS `flex: 1 1 auto`: share free room equally.
+                        flex: ((bases[index] + extra) * 100).round().clamp(
+                          1,
+                          1000000,
+                        ),
                         child: Padding(
                           padding: EdgeInsets.only(
                             left: index == 0 ? 0 : AppSpace.s16,
@@ -168,15 +202,13 @@ class _AiAdoptionStatsCardState extends State<AiAdoptionStatsCard> {
                     : MainAxisAlignment.start,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (final (index, item) in items.indexed) ...[
-                    if (index > 0)
-                      Container(height: 1, color: palette.line),
+                  for (final (index, item) in items.indexed)
                     _StackedStatItem(
                       label: item.label,
                       value: item.value,
                       sub: item.sub,
+                      divider: index > 0,
                     ),
-                  ],
                 ],
               );
             }
@@ -218,41 +250,53 @@ class _StackedStatItem extends StatelessWidget {
     required this.label,
     required this.value,
     required this.sub,
+    this.divider = false,
   });
 
   final String label;
   final String value;
   final String sub;
+  final bool divider;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppSpace.s8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        spacing: AppSpace.s12,
-        children: [
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label, style: AppType.body),
-                Text(
-                  sub,
-                  style: AppType.caption
-                      .merge(AppType.tabular)
-                      .copyWith(color: palette.muted),
-                ),
-              ],
+    return DecoratedBox(
+      decoration: divider
+          ? BoxDecoration(
+              border: Border(top: BorderSide(color: palette.line)),
+            )
+          : const BoxDecoration(),
+      child: Padding(
+        padding: EdgeInsets.only(
+          top: AppSpace.s8 + (divider ? 1 : 0),
+          bottom: AppSpace.s8,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          spacing: AppSpace.s12,
+          children: [
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label, style: AppType.body),
+                  Text(
+                    sub,
+                    style: AppType.caption
+                        .merge(AppType.tabular)
+                        .copyWith(color: palette.muted),
+                  ),
+                ],
+              ),
             ),
-          ),
-          Text(
-            value,
-            style: AppType.pagePhone.merge(AppType.tabular),
-          ),
-        ],
+            Text(
+              value,
+              style: AppType.pagePhone.merge(AppType.tabular),
+            ),
+          ],
+        ),
       ),
     );
   }

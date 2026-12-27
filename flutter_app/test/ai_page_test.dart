@@ -905,7 +905,7 @@ void main() {
     expect(find.text('501 / 500'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('请输入 1–500 个字符。'), findsOneWidget);
     expect(controller.transformCalls, isEmpty);
   });
