@@ -168,10 +168,10 @@ class VersionPicker extends StatelessWidget {
                     busy: c.releaseLoading,
                     onPress: c.refreshRelease,
                   ),
-                  if (c.changelogBody case final body?)
+                  if (c.changelogBody != null)
                     AppButton(
                       AppStrings.changelog,
-                      onPress: () => showChangelog(context, c, body),
+                      onPress: () => showChangelog(context, c),
                     ),
                 ],
               ),

@@ -36,7 +36,7 @@ import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart' show AppDialog, SchemaLogo;
 import 'package:material_ui/material_ui.dart';
 
-import 'controller_parity_test.dart' show FakeCore;
+import 'controller_parity_test.dart' show FakeCore, release;
 import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
@@ -1709,17 +1709,85 @@ void main() {
       );
       if (entry.package != null) {
         await openSchemeMenu(tester, 'keytao');
-        expect(_enabledLines(tester), [
-          if (c.changelogBody != null) AppStrings.changelog,
-          '打开方案目录',
-          '仓库地址',
-        ]);
+        expect(_enabledLines(tester), [AppStrings.changelog, '打开方案目录', '仓库地址']);
         await closeMenu(tester);
       }
       expect(tester.takeException(), isNull);
     }
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.ios]) {
+    testWidgets('${platform.name}: 更新内容 of 键道6 while another scheme is '
+        'selected', (tester) async {
+      final api = _SchemaSwitchCore()..delayReleases = true;
+      RustLib.initMock(api: api);
+      addTearDown(RustLib.dispose);
+      final c = _PackageController(platform)
+        ..scheme = 'txjx'
+        ..latestRelease = null
+        ..installedPackages = const [
+          InstalledPackageDto(
+            schemeKey: 'txjx',
+            active: true,
+            hasPackageZip: true,
+          ),
+          InstalledPackageDto(
+            schemeKey: 'keytao',
+            active: false,
+            hasPackageZip: true,
+          ),
+        ];
+      addTearDown(c.dispose);
+      _size(tester, const Size(390, 844));
+      await _pumpRow(tester, c, 'keytao');
+      Finder shown(Finder of) =>
+          find.descendant(of: find.byType(DialogPane), matching: of);
+      Future<void> openIt() async {
+        await openSchemeMenu(tester, 'keytao');
+        await tapMenuLine(tester, AppStrings.changelog);
+      }
+
+      await openIt();
+      expect(shown(find.byType(Skeleton)), findsOneWidget);
+      api.latestRequests.last.completeError('offline');
+      await settle(tester);
+      expect(shown(find.textContaining('offline')), findsOneWidget);
+      await tester.tap(shown(find.text('重试')));
+      await settle(tester);
+      expect(shown(find.byType(Skeleton)), findsOneWidget);
+      api.latestRequests.last.complete(release);
+      await settle(tester);
+      expect(shown(find.text('Release 更新内容')), findsOneWidget);
+      expect(shown(find.text('Release notes')), findsOneWidget);
+      await answer(tester, AppStrings.close);
+
+      // A release may come without a text.
+      await openIt();
+      api.latestRequests.last.complete(
+        const ReleaseInfoDto(
+          version: 'v3',
+          name: '',
+          publishedAt: '',
+          body: '',
+        ),
+      );
+      await settle(tester);
+      expect(shown(find.text('v3 更新内容')), findsOneWidget);
+      expect(shown(find.byType(EmptyState)), findsOneWidget);
+      await answer(tester, AppStrings.close);
+
+      expect(api.latestRequests, hasLength(3));
+      expect(c.scheme, 'txjx', reason: 'reading selects nothing');
+
+      // Also before 键道6 is installed.
+      c.installedPackages = [c.installedPackages.first];
+      await _pumpRow(tester, c, 'keytao');
+      await openSchemeMenu(tester, 'keytao');
+      expect(menuLineEnabled(tester, AppStrings.changelog), isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets(
     'package menu opens when busy changes between pointer down and up',

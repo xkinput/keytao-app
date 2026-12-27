@@ -12,6 +12,13 @@ import 'shots.dart';
 
 const _git = 'local-git-demo';
 
+/// Without a network.
+class _Core extends ShotCore {
+  @override
+  Future<ReleaseInfoDto> crateApiCoreFetchLatestRelease() async =>
+      throw '无法连接到 GitHub 和 Gitee';
+}
+
 /// The App with a few schemes more, and what the dialogs read.
 class _Controller extends ShotController {
   _Controller(super.platform) {
@@ -384,6 +391,9 @@ void main() => shots((s) async {
     );
     await s.shoot('input-params');
   }
+  await page((c) => c.scheme = 'xmjd');
+  await menu('keytao', AppStrings.changelog);
+  await s.shoot('input-changelog-error');
   await page();
   await menu('xmjd', AppStrings.uninstall);
   await s.shoot('input-uninstall');
@@ -391,4 +401,4 @@ void main() => shots((s) async {
   await s.tap(add);
   await s.tap(find.text('清理残留文件'));
   await s.shoot('input-orphans');
-});
+}, core: _Core.new);

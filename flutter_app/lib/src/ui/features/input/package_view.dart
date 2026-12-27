@@ -189,7 +189,6 @@ List<List<MenuEntry>> _menu(
 }) {
   final isLocal = c.isLocalScheme(key);
   final active = package?.active == true;
-  final changelog = key == 'keytao' ? c.changelogBody : null;
   final url =
       schemeRepositoryUrls[key] ??
       recommendedSchemes[key]?.url ??
@@ -197,13 +196,13 @@ List<List<MenuEntry>> _menu(
   final hide = (!isLocal || isBundledSchemePackage(key)) && key != 'keytao'
       ? hideEntry(c, key)
       : null;
-  final news = changelog == null
-      ? null
-      : MenuEntry(
+  final news = key == 'keytao'
+      ? MenuEntry(
           AppStrings.changelog,
           icon: AppIcons.fileDescription,
-          onPress: () => showChangelog(context, c, changelog),
-        );
+          onPress: () => showChangelog(context, c),
+        )
+      : null;
   if (package == null) {
     return [
       [?news],
