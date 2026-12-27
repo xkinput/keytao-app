@@ -8,7 +8,9 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/components/components.dart' show AppCard;
+import 'package:keytao/src/ui/components/components.dart'
+    show AppCard, DialogPane, showAppDialog;
+import 'package:keytao/src/ui/features/library/quick_add.dart';
 import 'package:keytao/src/ui/features/library/user_word_row.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -32,7 +34,7 @@ class _WordsCore implements RustLibApi {
   final confirmed = <Object?>[];
   final submitted = <String>[];
   Completer<void>? saveGate, deleteGate, nextDeleteGate;
-  Object? deleteFailure, listFailure, compareFailure;
+  Object? deleteFailure, syncDeleteFailure, listFailure, compareFailure;
   bool failListOnce = false;
   bool failDeleteOnce = false;
 
@@ -139,6 +141,10 @@ class _WordsCore implements RustLibApi {
           ),
         );
       case #crateApiCoreDeleteUserWord:
+        if (syncDeleteFailure case final failure?) {
+          syncDeleteFailure = null;
+          throw failure;
+        }
         if (failDeleteOnce) {
           failDeleteOnce = false;
           return Future<void>.error(StateError('delete failed once'));
@@ -1344,22 +1350,175 @@ void main() {
   );
 
   testWidgets(
-    'auto-draft toggle stays in the more menu at 700-999 px and not on phones',
+    'a synchronous delete bridge error does not deadlock flush or later deletes',
     (tester) async {
-      for (final (width, expected) in [(390.0, findsNothing), (800.0, findsOneWidget)]) {
+      start(_words(3));
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      core.syncDeleteFailure = StateError('bridge not initialized');
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      // Trigger _flushPendingDeletes() via editing another entry; with the old
+      // _drainFuture = _drainLoop() race, a synchronous throw left _drainFuture
+      // non-null forever and hung _flushPendingDeletes().
+      await tester.tap(find.bySemanticsLabel('删除 词1'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('bridge not initialized'), findsOneWidget);
+      expect(find.text('词0'), findsOneWidget);
+
+      // The second deletion still drains cleanly once its undo expires.
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(core.deleted, ['词1']);
+      expect(controller.busy, isFalse);
+
+      // Disposing the page after RustLib.dispose() with a pending deletion also
+      // completes without wedging the test runner or leaving pending deletes.
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      RustLib.dispose();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(controller.busy, isFalse);
+      // Re-init mock so tearDown's RustLib.dispose() is balanced.
+      RustLib.initMock(api: core);
+    },
+  );
+
+  testWidgets(
+    'auto-draft toggle stays in the more menu at 320, 390, 599 and 800 px',
+    (tester) async {
+      for (final width in [320.0, 390.0, 599.0, 800.0]) {
         start(_words(3), platform: BridgePlatform.android);
         core.contributes = true;
         useWideWindow(tester, Size(width, 844));
         await openInShell(tester);
         await tester.tap(find.bySemanticsLabel('更多'));
         await tester.pumpAndSettle();
-        expect(find.text('自动创建公共词库草稿'), expected);
+        expect(
+          find.text('自动创建公共词库草稿'),
+          findsOneWidget,
+          reason: 'width $width should expose auto-draft toggle',
+        );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpAndSettle();
         controller.dispose();
         RustLib.dispose();
       }
       start(const []);
+    },
+  );
+
+  testWidgets(
+    'failed reload after stale delete or edit shows read error and 重试, not 已刷新',
+    (tester) async {
+      start(_words(3));
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      // Stale delete followed by a failed reload: must show read error + 重试.
+      core.words = const [];
+      core.listFailure = StateError('词库文件无法读取');
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('词库文件无法读取'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      expect(find.text('词条已变更，已刷新'), findsNothing);
+
+      // Recover list, then stale edit followed by a failed reload.
+      core
+        ..listFailure = null
+        ..words = _words(3);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.text('词0'), findsOneWidget);
+
+      await tester.tap(find.bySemanticsLabel(RegExp('^词0，')).first);
+      await tester.pumpAndSettle();
+      core
+        ..words = const []
+        ..listFailure = StateError('磁盘读取失败');
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(DialogPane),
+          matching: find.byType(EditableText),
+        ).first,
+        '词0改',
+      );
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('磁盘读取失败'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      expect(find.text('词条已变更，已刷新'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    '添加并部署 while busy does not display an unrelated stale controller error',
+    (tester) async {
+      start(_words(2), platform: BridgePlatform.android);
+      useWideWindow(tester);
+      controller
+        ..busy = true
+        ..error = '旧的无关错误';
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: controller.info.platform,
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showAppDialog<void>(
+                context,
+                builder: (_) => quickAddForm(
+                  controller,
+                  package: 'keytao',
+                  schema: 'keytao',
+                ),
+              ),
+              child: const Text('打开加词'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开加词'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText).at(0), '新词');
+      await tester.enterText(find.byType(EditableText).at(1), 'xc');
+      await tester.pump();
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('词条尚未添加'), findsOneWidget);
+      expect(find.textContaining('旧的无关错误'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'closing the window waits at most 10s for a never-answering delete and keeps the word',
+    (tester) async {
+      start(_words(3));
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      // Core delete never completes.
+      core.deleteGate = Completer<void>();
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+
+      bool? closed;
+      unawaited(mayCloseWindow(controller).then((value) => closed = value));
+      await tester.pump();
+      // Still waiting before 10 seconds.
+      await tester.pump(const Duration(seconds: 9));
+      expect(closed, isNull);
+
+      // After 10 seconds it times out, clears busy, closes, and keeps 词0.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(closed, isTrue);
+      expect(controller.busy, isFalse);
+      expect(core.words.map((w) => w.word), ['词0', '词1', '词2']);
     },
   );
 }

@@ -9,7 +9,14 @@ import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart'
-    show AppSwitch, DialogPane, EmptyState, GlassSurface, NoticeBanner;
+    show
+        AppSwitch,
+        DialogPane,
+        EmptyState,
+        GlassSurface,
+        NoticeBanner,
+        showAppDialog;
+import 'package:keytao/src/ui/features/library/chain_editor.dart';
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -499,6 +506,22 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('auto-draft toggle is reachable on phones via 同步与草稿', (
+    tester,
+  ) async {
+    start(platform: BridgePlatform.android);
+    c.accountUser = const AccountUserDto(id: 7);
+    useWideWindow(tester, const Size(390, 844));
+    await open(tester);
+    await tester.tap(find.bySemanticsLabel('同步与草稿'));
+    await tester.pumpAndSettle();
+    expect(find.text('自动创建公共词库草稿'), findsOneWidget);
+    await tester.tap(find.byType(AppSwitch));
+    await tester.pumpAndSettle();
+    expect(core.contributes, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('deletions that wait for an answer are reached from the drafts', (
     tester,
   ) async {
@@ -624,4 +647,41 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'insert mode keeps two-digit candidate ranks on one line',
+    (tester) async {
+      start();
+      useWideWindow(tester, const Size(420, 844));
+      final words = [for (var i = 1; i <= 10; i++) '词$i'];
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.linux,
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showAppDialog<void>(
+                context,
+                builder: (_) => ChainEditor(
+                  code: 'abc',
+                  words: words,
+                  offerDraft: false,
+                  focusWord: '词10',
+                  insertAtCandidate: true,
+                  loadWords: (_) async => const [],
+                  onSave: (_) async {},
+                ),
+              ),
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final singleLine = tester.getRect(find.text('1'));
+      final ten = tester.getRect(find.text('10'));
+      expect(ten.height, closeTo(singleLine.height, 0.5));
+    },
+  );
 }
