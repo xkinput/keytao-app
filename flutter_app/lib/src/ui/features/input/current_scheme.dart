@@ -21,7 +21,8 @@ class CurrentSchemeCard extends StatelessWidget {
     final palette = AppPalette.of(context);
     final notes = _notes(context);
     final going = c.busy || c.startupStatus != null;
-    final engine = c.libjd?.available == true || c.prefersLibjd
+    final libjdReady = c.libjd?.available == true;
+    final engine = libjdReady || c.prefersLibjd
         ? PaletteScope(
             palette: AppPalette.resolve(palette.brightness, glass: false),
             child: Segmented<String>(
@@ -29,14 +30,16 @@ class CurrentSchemeCard extends StatelessWidget {
               label: '切换引擎，${c.prefersLibjd ? 'ime-jd' : 'Rime'}',
               options: const {'rime': 'Rime', 'libjd_engine': 'ime-jd'},
               value: c.inputEngine,
+              disabled: libjdReady ? const {} : const {'libjd_engine'},
               onChanged:
-                  // Rime stays within reach without a scheme.
-                  going ||
-                      (!c.activeSchemeDownloaded && !c.prefersLibjd) ||
-                      c.libjd?.available != true
+                  // Rime stays within reach without a scheme or an ime-jd engine.
+                  going || (!c.activeSchemeDownloaded && !c.prefersLibjd)
                   ? null
                   : (engine) {
-                      if (engine != c.inputEngine) c.setInputEngine(engine);
+                      if (engine != c.inputEngine &&
+                          (engine == 'rime' || libjdReady)) {
+                        c.setInputEngine(engine);
+                      }
                     },
             ),
           )

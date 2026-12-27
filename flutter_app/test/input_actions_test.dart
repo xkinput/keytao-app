@@ -231,4 +231,28 @@ void main() {
     // As in the prototype: without a scheme there is nothing to convert.
     expect(tester.widget<Segmented<String>>(engine).onChanged, isNull);
   });
+
+  testWidgets('ime-jd with unavailable engine can still switch back to Rime', (
+    tester,
+  ) async {
+    final c = await _show(tester);
+    final engine = find.byKey(const ValueKey('current-engine-selector'));
+    c.update(() {
+      c.libjd = const LibjdStatusDto(available: false);
+      c.inputEngine = 'libjd_engine';
+      c.local = const LocalSchemaDto(
+        installed: false,
+        deployed: false,
+        schemas: [],
+      );
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: engine, matching: find.text('Rime')).last,
+    );
+    await tester.pumpAndSettle();
+    expect(c.calls, ['engine:rime']);
+    expect(c.inputEngine, 'rime');
+    expect(engine, findsNothing);
+  });
 }
