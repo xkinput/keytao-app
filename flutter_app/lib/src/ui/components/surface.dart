@@ -19,6 +19,7 @@ class AppDecoration extends Decoration {
     this.gradient,
     this.glows = const [],
     this.border,
+    this.insetRing,
     this.highlight,
     this.shadows = const [],
     this.radius = 0,
@@ -33,6 +34,9 @@ class AppDecoration extends Decoration {
   /// The first glow is on top.
   final List<AppGlow> glows;
   final Color? border;
+
+  /// A 1 px ring drawn inside [border], following [radius].
+  final Color? insetRing;
   final Color? highlight;
   final List<BoxShadow> shadows;
   final double radius;
@@ -78,6 +82,7 @@ class AppDecoration extends Decoration {
             ),
       glows: (t < .5 ? a : b)?.glows ?? const [],
       border: Color.lerp(a?.border, b?.border, t),
+      insetRing: Color.lerp(a?.insetRing, b?.insetRing, t),
       highlight: Color.lerp(a?.highlight, b?.highlight, t),
       shadows: BoxShadow.lerpList(a?.shadows, b?.shadows, t) ?? const [],
       radius: ui.lerpDouble(a?.radius ?? b?.radius, b?.radius ?? a?.radius, t)!,
@@ -95,6 +100,7 @@ class AppDecoration extends Decoration {
       gradient == other.gradient &&
       listEquals(glows, other.glows) &&
       border == other.border &&
+      insetRing == other.insetRing &&
       highlight == other.highlight &&
       listEquals(shadows, other.shadows) &&
       radius == other.radius;
@@ -105,6 +111,7 @@ class AppDecoration extends Decoration {
     gradient,
     Object.hashAll(glows),
     border,
+    insetRing,
     highlight,
     Object.hashAll(shadows),
     radius,
@@ -183,6 +190,15 @@ class _AppBoxPainter extends BoxPainter {
           Paint()..color = light,
         )
         ..restore();
+    }
+    if (look.insetRing case final ring?) {
+      final inside = inner.deflate(AppDecoration.borderWidth);
+      final paint = Paint()..color = ring;
+      if (inside.width > 0 && inside.height > 0) {
+        canvas.drawDRRect(inner, inside, paint);
+      } else {
+        canvas.drawRRect(inner, paint);
+      }
     }
     if (look.border case final color?) {
       canvas.drawDRRect(shape, inner, Paint()..color = color);
