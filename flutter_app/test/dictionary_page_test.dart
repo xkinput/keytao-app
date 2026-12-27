@@ -229,28 +229,21 @@ void main() {
     });
   }
 
-  for (final key in [
-    LogicalKeyboardKey.enter,
-    LogicalKeyboardKey.numpadEnter,
-  ]) {
-    testWidgets('${key.keyLabel} searches at once', (tester) async {
-      start();
-      useWideWindow(tester);
-      await open(tester);
-      final before = core.queries.length;
-      await tester.enterText(find.byType(EditableText), 'c4');
-      await tester.pump();
-      expect(core.queries, hasLength(before));
-      await tester.sendKeyEvent(key);
-      await tester.pump();
-      expect(core.queries.skip(before), [
-        (query: 'c4', offset: 0, table: null),
-      ]);
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(core.queries, hasLength(before + 1));
-      await tester.pumpAndSettle();
-    });
-  }
+  testWidgets('Enter searches at once', (tester) async {
+    start();
+    useWideWindow(tester);
+    await open(tester);
+    final before = core.queries.length;
+    await tester.enterText(find.byType(EditableText), 'c4');
+    await tester.pump();
+    expect(core.queries, hasLength(before));
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    expect(core.queries.skip(before), [(query: 'c4', offset: 0, table: null)]);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(core.queries, hasLength(before + 1));
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('Enter that ends a composition does not search', (tester) async {
     start();
@@ -266,7 +259,7 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pump();
     expect(core.queries, hasLength(before));
     await tester.pump(const Duration(milliseconds: 300));
@@ -359,9 +352,18 @@ void main() {
     await tester.tap(find.text('保存并部署'));
     await tester.pumpAndSettle();
     expect(find.textContaining('部署未完成'), findsOneWidget);
-    core.deployFailure = null;
+    core
+      ..deployFailure = null
+      ..deployGate = Completer();
+    bool searching() =>
+        !tester.widget<EditableText>(find.byType(EditableText)).readOnly;
+    expect(searching(), isTrue);
     await tester.tap(find.text('重试部署'));
+    await pumpAWhile(tester);
+    expect(searching(), isFalse);
+    core.deployGate!.complete();
     await tester.pumpAndSettle();
+    expect(searching(), isTrue);
     expect(core.saved, hasLength(1));
     expect(find.textContaining('部署未完成'), findsNothing);
     expect(find.text('重新部署词库'), findsOneWidget);
