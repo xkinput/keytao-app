@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../app/controller.dart';
@@ -250,43 +252,67 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
       else
         const Skeleton(lines: 6),
     ];
-    return PageScaffold(
-      title: '编辑主题',
-      onBack: () => Navigator.maybePop(context),
-      actions: empty ? const [] : _actions(context),
-      banner: empty
-          ? null
-          : wide
-          ? notice
-          : _stack([?notice, _bar(draft)], AppSpace.s16),
-      form: empty,
-      gap: AppSpace.s16,
-      sticky: empty || wide ? null : _stage([_categorySelect()]),
-      sliver: empty || !wide
-          ? null
-          : PinnedColumns(
-              glass: false,
-              columns: [
-                (
-                  flex: 5,
-                  pinned: _stack([
-                    _bar(draft),
-                    _stage(),
-                    _categoryCard(context),
-                  ], AppSpace.s16),
-                  body: null,
+    return LayoutBuilder(
+      builder: (context, box) {
+        final width = WidthClass.of(context);
+        final gap = width.gutter;
+        final content = math.min(
+          AppWidth.page,
+          math.max(0.0, box.maxWidth - 2 * width.margin),
+        );
+        // Match the 12-column CSS grid (`PageColumns`): 5/7 spans internal gaps
+        // so columns are 376 / 536 at 1200 px instead of 380 / 532.
+        final flex5 = math.max(
+          1,
+          (((content + gap) * 5 / 12 - gap) * 100).round(),
+        );
+        final flex7 = math.max(
+          1,
+          (((content + gap) * 7 / 12 - gap) * 100).round(),
+        );
+        return PageScaffold(
+          title: '编辑主题',
+          onBack: () => Navigator.maybePop(context),
+          actions: empty ? const [] : _actions(context),
+          banner: empty
+              ? null
+              : wide
+              ? notice
+              : _stack([?notice, _bar(draft)], AppSpace.s16),
+          form: empty,
+          gap: AppSpace.s16,
+          sticky: empty || wide ? null : _stage([_categorySelect()]),
+          sliver: empty || !wide
+              ? null
+              : PinnedColumns(
+                  glass: false,
+                  columns: [
+                    (
+                      flex: flex5,
+                      pinned: _stack([
+                        _bar(draft),
+                        _stage(),
+                        _categoryCard(context),
+                      ], AppSpace.s16),
+                      body: null,
+                    ),
+                    (
+                      flex: flex7,
+                      pinned: null,
+                      body: _stack(fields, AppSpace.s16),
+                    ),
+                  ],
                 ),
-                (flex: 7, pinned: null, body: _stack(fields, AppSpace.s16)),
-              ],
-            ),
-      children: [
-        if (!draft.storageReady)
-          StorageMissing(controller: draft.controller)
-        else if (failed)
-          ?notice
-        else if (!empty && !wide)
-          _stack(fields, AppSpace.s16),
-      ],
+          children: [
+            if (!draft.storageReady)
+              StorageMissing(controller: draft.controller)
+            else if (failed)
+              ?notice
+            else if (!empty && !wide)
+              _stack(fields, AppSpace.s16),
+          ],
+        );
+      },
     );
   }
 
