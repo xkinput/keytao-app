@@ -478,15 +478,6 @@ class SkinCore extends ShotCore {
       if (layer is! Map) continue;
       apply(layer['pc'], look);
       apply({'mobile': layer['mobile']}, look);
-      final keyTypes = (layer['mobile'] as Map?)?['keyboard']?['keyTypes'];
-      if (keyTypes is Map &&
-          keyTypes['function'] is Map &&
-          keyTypes['shift'] == null) {
-        final shift = look['mobile']['keyboard']['keyTypes']['shift'];
-        if (shift is Map<String, dynamic>) {
-          apply(keyTypes['function'], shift);
-        }
-      }
       if (layer['common'] case {'accentColor': final String accent}) {
         final rgba = _rgba(accent);
         look['ui']['accentColor'] = rgba;
@@ -496,73 +487,41 @@ class SkinCore extends ShotCore {
             baseAccent['green'] == rgba['green'] &&
             baseAccent['blue'] == rgba['blue'];
         if (!sameAsBase) {
-          Map<String, int> blend(Object? current, double weight) {
-            if (current is! Map || current['red'] is! int) return rgba;
-            int mix(String ch) =>
-                ((current[ch] as int) * (1 - weight) + rgba[ch]! * weight)
-                    .round()
-                    .clamp(0, 255);
-            return {
-              'red': mix('red'),
-              'green': mix('green'),
-              'blue': mix('blue'),
-              'alpha': current['alpha'] as int? ?? 255,
-            };
-          }
-
-          Map<String, int> withBaseAlpha(Object? current) {
-            final alpha = current is Map && current['alpha'] is int
-                ? current['alpha'] as int
-                : 255;
-            if (alpha == 255 && dark) {
-              return blend(current, 0.45);
-            }
-            return {...rgba, 'alpha': alpha};
-          }
-
-          final cand = look['candidate'];
-          if (cand is Map<String, dynamic>) {
-            cand['selectedBackground'] = withBaseAlpha(
-              cand['selectedBackground'],
-            );
-            cand['selectedBackgroundGradient'] = const <Map<String, int>>[];
-          }
           final isStandard =
               from.id == 'keytao.standard' ||
               from.name.startsWith('KeyTao 默认');
-          final bar = (look['mobile'] as Map?)?['candidateBar'];
-          if (bar is Map<String, dynamic>) {
-            bar['selectedBackground'] = withBaseAlpha(
-              bar['selectedBackground'],
-            );
-            bar['selectedBackgroundGradient'] = const <Map<String, int>>[];
-            if (isStandard) {
-              bar['background'] = blend(bar['background'], dark ? 0.14 : 0.05);
+          if (isStandard) {
+            // Mirror `crates/keytao-theme/src/default_look.rs` (`layer` / `follow_controls`).
+            _applyDefaultLookAccent(look, rgba, dark: dark);
+          } else {
+            Map<String, int> withBaseAlpha(Object? current) {
+              final alpha = current is Map && current['alpha'] is int
+                  ? current['alpha'] as int
+                  : 255;
+              return {...rgba, 'alpha': alpha};
             }
-          }
-          final keyboard = (look['mobile'] as Map?)?['keyboard'];
-          if (keyboard is Map<String, dynamic> && isStandard) {
-            keyboard['background'] = blend(
-              keyboard['background'],
-              dark ? 0.14 : 0.05,
-            );
-            final key = keyboard['key'];
-            if (key is Map<String, dynamic>) {
-              key['background'] = blend(key['background'], dark ? 0.10 : 0.03);
-              key['backgroundGradient'] = const <Map<String, int>>[];
+
+            final cand = look['candidate'];
+            if (cand is Map<String, dynamic>) {
+              cand['selectedBackground'] = withBaseAlpha(
+                cand['selectedBackground'],
+              );
+              cand['selectedBackgroundGradient'] = const <Map<String, int>>[];
             }
-            final fn = (keyboard['keyTypes'] as Map?)?['function'];
-            if (fn is Map<String, dynamic>) {
-              fn['background'] = blend(fn['background'], dark ? 0.20 : 0.14);
-              fn['backgroundGradient'] = const <Map<String, int>>[];
+            final bar = (look['mobile'] as Map?)?['candidateBar'];
+            if (bar is Map<String, dynamic>) {
+              bar['selectedBackground'] = withBaseAlpha(
+                bar['selectedBackground'],
+              );
+              bar['selectedBackgroundGradient'] = const <Map<String, int>>[];
             }
-          }
-          final enter =
-              ((look['mobile'] as Map?)?['keyboard'] as Map?)?['keyTypes']
-                  ?['enter'];
-          if (enter is Map<String, dynamic> && enter['background'] != null) {
-            enter['background'] = rgba;
-            enter['backgroundGradient'] = const <Map<String, int>>[];
+            final enter =
+                ((look['mobile'] as Map?)?['keyboard'] as Map?)?['keyTypes']
+                    ?['enter'];
+            if (enter is Map<String, dynamic> && enter['background'] != null) {
+              enter['background'] = rgba;
+              enter['backgroundGradient'] = const <Map<String, int>>[];
+            }
           }
         }
       }
@@ -618,6 +577,181 @@ class SkinCore extends ShotCore {
       'blue': value >> 8 & 255,
       'alpha': value & 255,
     };
+  }
+
+  /// Applies the `keytao.standard` accent recipe from
+  /// `crates/keytao-theme/src/default_look.rs` (`layer` / `follow_controls`).
+  static void _applyDefaultLookAccent(
+    Map<String, dynamic> look,
+    Map<String, int> accent, {
+    required bool dark,
+  }) {
+    List<double> rgb(String hex) {
+      final c = _rgba(hex);
+      return [c['red']!.toDouble(), c['green']!.toDouble(), c['blue']!.toDouble()];
+    }
+
+    List<double> mix(List<double> a, List<double> b, double t) => [
+      for (var i = 0; i < 3; i++) (a[i] + (b[i] - a[i]) * t).roundToDouble(),
+    ];
+
+    List<double> turn(List<double> color, double degrees, double lighter) {
+      final r = color[0] / 255, g = color[1] / 255, b = color[2] / 255;
+      final high = math.max(r, math.max(g, b));
+      final low = math.min(r, math.min(g, b));
+      final delta = high - low, light0 = (high + low) / 2;
+      var hue = 0.0, sat = 0.0;
+      if (delta > 0) {
+        sat = delta / (1 - (2 * light0 - 1).abs());
+        hue =
+            degrees +
+            60 *
+                (high == r
+                    ? ((g - b) / delta + 6) % 6
+                    : high == g
+                    ? (b - r) / delta + 2
+                    : (r - g) / delta + 4);
+      }
+      final light = (light0 + lighter).clamp(0.0, 1.0);
+      final chroma = (1 - (2 * light - 1).abs()) * sat;
+      return [
+        for (final n in const [0.0, 8.0, 4.0])
+          (() {
+            final k = (n + hue / 30 + 12) % 12;
+            final f = math.min(k - 3, 9 - k).clamp(-1.0, 1.0);
+            return (255 * (light - chroma / 2 * f)).roundToDouble();
+          })(),
+      ];
+    }
+
+    Map<String, int> col(List<double> c, double alpha) => {
+      'red': c[0].round().clamp(0, 255),
+      'green': c[1].round().clamp(0, 255),
+      'blue': c[2].round().clamp(0, 255),
+      'alpha': (alpha * 255).round().clamp(0, 255),
+    };
+
+    double lum(List<double> c) {
+      double ch(double v) {
+        final s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : math.pow((s + 0.055) / 1.055, 2.4).toDouble();
+      }
+
+      return 0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2]);
+    }
+
+    double cr(List<double> a, List<double> b) {
+      final la = lum(a), lb = lum(b);
+      return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
+    }
+
+    final a = [
+      accent['red']!.toDouble(),
+      accent['green']!.toDouble(),
+      accent['blue']!.toDouble(),
+    ];
+    const white = [255.0, 255.0, 255.0], black = [0.0, 0.0, 0.0];
+    final on = cr(white, a) >= 4.5 ? white : black;
+    final away = on == white ? black : white;
+    var second = turn(a, 18, 0);
+    for (var step = 0; step <= 20; step++) {
+      final cand = mix(second, away, step / 20);
+      if (cr(on, cand) >= 4.55) {
+        second = cand;
+        break;
+      }
+    }
+    final top = mix(rgb(dark ? '#171B28' : '#EDF1F9'), a, dark ? 0.09 : 0.07);
+    final low = mix(rgb(dark ? '#0B0E17' : '#DBE1EE'), a, dark ? 0.05 : 0.11);
+    final panel = dark
+        ? [mix(rgb('#252B40'), a, 0.08), mix(rgb('#181D2D'), a, 0.06)]
+        : [white, mix(rgb('#F6F8FD'), a, 0.03)];
+    final soft = [
+      col(turn(a, -4, dark ? 0.02 : 0.1), dark ? 0.42 : 0.26),
+      col(turn(a, 20, dark ? 0.04 : 0.12), dark ? 0.38 : 0.24),
+    ];
+    final softText = col(
+      mix(a, rgb(dark ? '#FFFFFF' : '#081538'), dark ? 0.72 : 0.52),
+      1,
+    );
+    final fn = dark
+        ? [col(rgb('#BACBFF'), 0.13), col(rgb('#BACBFF'), 0.09)]
+        : [
+            col(mix(rgb('#5A6C94'), a, 0.6), 0.22),
+            col(mix(rgb('#4C6192'), a, 0.6), 0.26),
+          ];
+    final enterStops = [col(a, 1), col(second, 1)];
+    final onCol = col(on, 1);
+
+    if (look['panel'] case final Map<String, dynamic> p) {
+      p['backgroundGradient'] = [col(panel[0], 1), col(panel[1], 1)];
+    }
+    if (look['candidate'] case final Map<String, dynamic> c) {
+      c['selectedBackground'] = soft[0];
+      c['selectedBackgroundGradient'] = soft;
+      c['selectedForeground'] = softText;
+      c['selectedLabelColor'] = softText;
+      c['selectedCommentColor'] = softText;
+      c['pressedBackground'] = soft[0];
+      c['pressedForeground'] = softText;
+    }
+    if (look['modeHint'] case final Map<String, dynamic> m) {
+      m['foreground'] = softText;
+    }
+    final mobile = look['mobile'] as Map<String, dynamic>?;
+    if (mobile?['candidateBar'] case final Map<String, dynamic> bar) {
+      bar['selectedBackground'] = soft[0];
+      bar['selectedBackgroundGradient'] = soft;
+      bar['selectedForeground'] = softText;
+      bar['selectedLabelColor'] = softText;
+      bar['selectedCommentColor'] = softText;
+      bar['expandedBackground'] = col(top, 1);
+    }
+    if (mobile?['keyboard'] case final Map<String, dynamic> kb) {
+      kb['background'] = col(top, 1);
+      kb['backgroundGradient'] = [col(top, 1), col(low, 1)];
+      if (kb['toolbar'] case final Map<String, dynamic> tb) {
+        tb['selectedForeground'] = softText;
+        tb['selectedBackground'] = soft[0];
+        tb['pressedBackground'] = soft[0];
+      }
+      if (kb['keyTypes'] case final Map<String, dynamic> types) {
+        for (final name in const ['function', 'shift']) {
+          if (types[name] case final Map<String, dynamic> style) {
+            style['background'] = fn[0];
+            style['backgroundGradient'] = fn;
+          }
+        }
+        if (types['enter'] case final Map<String, dynamic> enter) {
+          enter['background'] = enterStops[0];
+          enter['backgroundGradient'] = enterStops;
+          enter['foreground'] = onCol;
+          enter['hintForeground'] = onCol;
+          enter['pressedBackground'] = col(mix(a, away, 0.26), 1);
+          enter['pressedForeground'] = onCol;
+        }
+      }
+      if ((kb['keyClasses'] as Map?)?['accent'] case final Map<String, dynamic> acc) {
+        acc['background'] = fn[0];
+        acc['backgroundGradient'] = fn;
+      }
+      if (kb['keyStates'] case final Map<String, dynamic> states) {
+        for (final name in const ['selected', 'shiftOn']) {
+          if (states[name] case final Map<String, dynamic> st) {
+            st['background'] = soft[0];
+            st['backgroundGradient'] = soft;
+            st['foreground'] = softText;
+          }
+        }
+      }
+      if (dark && kb['bubble'] is Map<String, dynamic>) {
+        final b = kb['bubble'] as Map<String, dynamic>;
+        final b0 = mix(rgb('#46516F'), a, 0.12);
+        final b1 = mix(rgb('#363F59'), a, 0.12);
+        b['background'] = col(b0, 1);
+        b['backgroundGradient'] = [col(b0, 1), col(b1, 1)];
+      }
+    }
   }
 
   static String _hex(dynamic rgba) => [
