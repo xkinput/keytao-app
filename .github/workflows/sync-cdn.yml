@@ -3,7 +3,8 @@ name: Sync CDN
 'on':
   schedule:
     # Schemes and add-ons. The App has no other source, so this is the delay of a new version.
-    - cron: '17 */4 * * *'
+    # Not near the full sync below: a queued run replaces a release that waits in this group.
+    - cron: '17 2-22/4 * * *'
     # Everything, also models and app releases: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
     - cron: '0 4 * * 3,6'
   workflow_dispatch:
