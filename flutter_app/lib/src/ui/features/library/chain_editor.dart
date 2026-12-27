@@ -7,6 +7,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import 'library_widgets.dart';
 import 'sortable_lines.dart';
 
@@ -263,6 +264,10 @@ class _ChainEditorState extends State<ChainEditor> {
         anchor >= 0 && !inserting && _entryWord != widget.focusWord ||
         _recodeWord != null ||
         !listEquals(_words, widget.words);
+    final phone =
+        !widget.window &&
+        AppDensity.of(context).isTouch &&
+        WidthClass.of(context) == WidthClass.compact;
     return EditGuard(
       dirty: inserting
           ? _entryWord.isNotEmpty || _targetCode != widget.code
@@ -271,12 +276,16 @@ class _ChainEditorState extends State<ChainEditor> {
       onLeave: widget.onLeave,
       child: EditorPane(
         window: widget.window,
+        onBack: phone
+            ? (_saving ? null : () => EditGuard.close(context))
+            : null,
         title: '同码词条 · ${inserting ? _targetCode : widget.code}',
         actions: [
-          AppButton(
-            AppStrings.close,
-            onPress: _saving ? null : () => EditGuard.close(context),
-          ),
+          if (!phone)
+            AppButton(
+              AppStrings.close,
+              onPress: _saving ? null : () => EditGuard.close(context),
+            ),
           AppButton(
             '保存并部署',
             rank: ButtonRank.primary,
@@ -395,17 +404,16 @@ class _ChainEditorState extends State<ChainEditor> {
             ),
             if (!inserting)
               Wrap(
+                spacing: AppSpace.s8,
                 children: [
-                  AppButton(
+                  _InlineActionButton(
                     '添加词条',
                     icon: AppIcons.plus,
-                    rank: ButtonRank.ghost,
                     onPress: _saving ? null : _input,
                   ),
-                  AppButton(
+                  _InlineActionButton(
                     '还原此编码',
                     icon: AppIcons.arrowBackUp,
-                    rank: ButtonRank.ghost,
                     onPress: _saving ? null : _restore,
                   ),
                 ],
@@ -559,7 +567,7 @@ class _WordInputState extends State<_WordInput> {
       ],
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
+        spacing: AppSpace.s16,
         children: [
           Text(
             widget.about,
@@ -578,6 +586,60 @@ class _WordInputState extends State<_WordInput> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Ghost button with 8 px horizontal padding for the action strip above the
+/// chain list.
+class _InlineActionButton extends StatelessWidget {
+  const _InlineActionButton(
+    this.label, {
+    required this.icon,
+    required this.onPress,
+  });
+  final String label;
+  final IconData icon;
+  final VoidCallback? onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    return Pressable(
+      label: label,
+      radius: density.controlRadius,
+      onPress: onPress,
+      builder: (context, state) {
+        final ink = state == PressState.disabled
+            ? palette.unselected
+            : palette.ink;
+        return Padding(
+          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
+          child: AnimatedContainer(
+            duration: AppMotion.of(context, AppMotion.fast),
+            curve: AppMotion.ease,
+            constraints: BoxConstraints(minHeight: density.control),
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
+            decoration: AppDecoration(
+              color: state == PressState.pressed
+                  ? palette.control
+                  : state == PressState.hovered
+                  ? palette.hover
+                  : null,
+              radius: density.controlRadius,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s8,
+              children: [
+                Icon(icon, size: density.icon, color: ink),
+                Text(label, style: AppType.strong.copyWith(color: ink)),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

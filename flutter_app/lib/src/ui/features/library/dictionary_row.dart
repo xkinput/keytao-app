@@ -21,11 +21,11 @@ class _Columns extends StatelessWidget {
   Widget build(BuildContext context) => Row(
     spacing: AppSpace.s16,
     children: [
-      Expanded(flex: 4, child: word),
-      Expanded(flex: 2, child: code),
-      Expanded(flex: 3, child: table),
+      Expanded(flex: 2, child: word),
+      Expanded(flex: 1, child: code),
+      Expanded(flex: 1, child: table),
       SizedBox(
-        width: MediaQuery.textScalerOf(context).scale(56),
+        width: MediaQuery.textScalerOf(context).scale(48),
         child: weight,
       ),
       SizedBox(width: AppIconSize.small, child: end),
@@ -84,13 +84,15 @@ class DictionaryHead extends StatelessWidget {
           ),
         ),
         if (columns)
-          const Padding(
-            padding: EdgeInsets.only(bottom: AppSpace.s8),
-            child: _Columns(
-              word: ColumnName('词语'),
-              code: ColumnName('编码'),
-              table: ColumnName('来源词表'),
-              weight: ColumnName('权重', align: TextAlign.end),
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 32),
+            child: const Center(
+              child: _Columns(
+                word: ColumnName('词语'),
+                code: ColumnName('编码'),
+                table: ColumnName('来源词表'),
+                weight: ColumnName('权重', align: TextAlign.end),
+              ),
             ),
           ),
       ],
@@ -161,9 +163,9 @@ class DictionaryRow extends StatelessWidget {
           minHeight: columns ? density.row : density.rowTall,
         ),
         alignment: AlignmentDirectional.centerStart,
-        padding: const EdgeInsets.symmetric(
+        padding: EdgeInsets.symmetric(
           horizontal: AppSpace.s16,
-          vertical: AppSpace.s4,
+          vertical: columns ? AppSpace.s4 : AppSpace.s8,
         ),
         child: columns
             ? _Columns(
@@ -184,42 +186,82 @@ class DictionaryRow extends StatelessWidget {
                 ),
                 end: arrow,
               )
-            : Row(
-                spacing: AppSpace.s8,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        word,
-                        Row(
-                          spacing: AppSpace.s8,
-                          children: [
-                            Expanded(flex: 2, child: code),
-                            Expanded(
-                              flex: 3,
-                              child: Text(
-                                [
-                                  row.table,
-                                  if (row.weight.isNotEmpty) '权重 ${row.weight}',
-                                ].join(' · '),
-                                textAlign: TextAlign.end,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppType.caption.copyWith(
-                                  color: palette.muted,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  arrow,
-                ],
-              ),
+            : _phoneRow(context, palette, word, code, arrow),
       ),
+    );
+  }
+
+  Widget _phoneRow(
+    BuildContext context,
+    AppPalette palette,
+    Widget word,
+    Widget code,
+    Widget arrow,
+  ) {
+    final meta = AppType.caption.copyWith(
+      height: 20 / 12,
+      color: palette.muted,
+    );
+    final weightText = row.weight.isEmpty ? '—' : row.weight;
+    final weight = Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(text: '权重 ', style: meta),
+          TextSpan(text: weightText, style: meta.merge(AppType.tabular)),
+        ],
+      ),
+      maxLines: 1,
+    );
+    return Row(
+      spacing: AppSpace.s8,
+      children: [
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              word,
+              LayoutBuilder(
+                builder: (context, box) {
+                  final narrow =
+                      box.maxWidth < MediaQuery.textScalerOf(context).scale(220);
+                  final table = ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: narrow ? box.maxWidth : box.maxWidth * 0.55,
+                    ),
+                    child: Text(
+                      row.table,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: meta,
+                    ),
+                  );
+                  if (narrow) {
+                    return Wrap(
+                      spacing: AppSpace.s8,
+                      runSpacing: AppSpace.s2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [code, table, weight],
+                    );
+                  }
+                  return Row(
+                    spacing: AppSpace.s8,
+                    children: [
+                      Expanded(child: code),
+                      table,
+                      weight,
+                    ],
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+        SizedBox(
+          width: 20,
+          child: Align(alignment: AlignmentDirectional.centerEnd, child: arrow),
+        ),
+      ],
     );
   }
 }

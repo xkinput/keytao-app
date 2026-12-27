@@ -582,7 +582,7 @@ Future<void> _dictionary(Shots s) async {
   await search('ekekov');
   await s.tap(_row('实事'));
   await s.shoot('library-dict-editor');
-  await s.tap(find.bySemanticsLabel('编辑 实事'));
+  await s.tap(find.bySemanticsLabel('编辑 时事'));
   await s.shoot('library-dict-editor-menu');
   await open(signedIn: false);
   await search('xbjkoo');
@@ -595,8 +595,22 @@ Future<void> _dictionary(Shots s) async {
   await s.tap(find.text('保存并部署'));
   await search('');
   await s.shoot('library-dict-failed');
-  await open();
+  final synced = await open();
   await s.shoot('library-dict-signed-in');
+  synced.pendingDictionarySync = UserDictionarySyncDto(
+    fileName: 'keytao',
+    count: BigInt.from(4),
+    message: '',
+    pending: true,
+    localDeletions: const [
+      UserDictionaryDeletionDto(word: '对齐一下', code: 'dqyx'),
+      UserDictionaryDeletionDto(word: '特种兵旅游', code: 'tfby'),
+    ],
+    serverDeletions: const [
+      UserDictionaryDeletionDto(word: '小步快跑', code: 'xbkp'),
+      UserDictionaryDeletionDto(word: '长明灯', code: 'jmd', remove: true),
+    ],
+  );
   await s.tap(find.bySemanticsLabel('同步与草稿 (1)').first);
   await s.shoot('library-dict-sync');
   await _escape(s);
@@ -611,7 +625,19 @@ Future<void> _dictionary(Shots s) async {
   await s.tester.pump(const Duration(milliseconds: 300));
   await s.shoot('library-dict-none');
   _core.schemas = false;
-  await open();
+  final noDict = _app(s, signedIn: false)
+    ..installedPackages = const [
+      InstalledPackageDto(
+        schemeKey: 'flypy_local',
+        source: 'local',
+        displayName: '小鹤双拼',
+        active: true,
+        hasPackageZip: true,
+      ),
+    ];
+  await s.open(noDict, page: AppPage.library);
+  unawaited(openDictionaryEditor(_page(s), noDict));
+  await s.settle();
   await s.shoot('library-dict-no-dictionary');
   _core
     ..schemas = true

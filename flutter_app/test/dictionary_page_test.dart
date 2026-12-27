@@ -363,6 +363,28 @@ void main() {
     expect(core.saved, isEmpty);
   });
 
+  testWidgets('phone chain editor uses back arrow without 关闭 and asks on dirty leave', (
+    tester,
+  ) async {
+    start(platform: BridgePlatform.android);
+    useWideWindow(tester, const Size(390, 844));
+    await open(tester);
+    await change(tester, '词0', '词1');
+    expect(find.text('关闭'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('返回').last);
+    await tester.pumpAndSettle();
+    expect(find.text('放弃未保存的修改？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('同码词条 · c0'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('返回').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('放弃'));
+    await tester.pumpAndSettle();
+    expect(find.text('同码词条 · c0'), findsNothing);
+    expect(core.saved, isEmpty);
+  });
+
   testWidgets('a failed deployment can be repeated from the page', (
     tester,
   ) async {

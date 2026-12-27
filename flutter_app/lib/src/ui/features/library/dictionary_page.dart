@@ -9,6 +9,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../shell_frame.dart';
 import '../account/login.dart';
 import 'chain_editor.dart';
@@ -184,51 +185,50 @@ class _DictionaryEditorState extends _DictionaryLogic {
     // A phone has room for the words of one action.
     final room = compact && width >= 360 && !large;
     final rank = _needsDeploy ? ButtonRank.primary : null;
-    return PageWithBar(
-      bar: _pager(),
-      child: PageScaffold(
-        title: 'Rime 词库',
-        onBack: () => Navigator.maybePop(context),
-        actions: [
-          if (!c.isMobile)
-            AppIconButton(
-              AppIcons.folderOpen,
-              label: '打开方案词典目录',
-              onPress: () => c.openSchemeDirectory(_package),
-            ),
-          if (_keytao)
-            _account(context, compact: compact, words: room && !_needsDeploy),
-          if (compact && !(room && _needsDeploy))
-            AppIconButton(
-              AppIcons.refresh,
-              label: deploy,
-              rank: rank ?? ButtonRank.ghost,
-              onPress: _ready ? _redeploy : null,
-            )
-          else
-            AppButton(
-              deploy,
-              icon: compact ? null : AppIcons.refresh,
-              rank: rank ?? ButtonRank.secondary,
-              onPress: _ready ? _redeploy : null,
-            ),
-        ],
-        sliver: SliverMainAxisGroup(
-          slivers: [
-            SliverToBoxAdapter(child: _tools(context)),
-            if (_error == _noDictionary)
-              const SliverCard(
-                sliver: SliverToBoxAdapter(
-                  child: EmptyState(
-                    icon: AppIcons.search,
-                    title: _noDictionary,
-                  ),
+    return PageScaffold(
+      title: 'Rime 词库',
+      onBack: () => Navigator.maybePop(context),
+      actions: [
+        if (!c.isMobile)
+          AppIconButton(
+            AppIcons.folderOpen,
+            label: '打开方案词典目录',
+            onPress: () => c.openSchemeDirectory(_package),
+          ),
+        if (_keytao) _account(context, compact: compact, words: room),
+        if (compact && !(room && _needsDeploy))
+          AppIconButton(
+            AppIcons.refresh,
+            label: deploy,
+            rank: rank ?? ButtonRank.ghost,
+            onPress: _ready ? _redeploy : null,
+          )
+        else
+          AppButton(
+            deploy,
+            icon: compact ? null : AppIcons.refresh,
+            rank: rank ?? ButtonRank.secondary,
+            onPress: _ready ? _redeploy : null,
+          ),
+      ],
+      sliver: SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(child: _tools(context)),
+          if (_error == _noDictionary)
+            const SliverCard(
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    DictionaryHead(total: 0, columns: false, action: null),
+                    EmptyState(title: _noDictionary),
+                  ],
                 ),
-              )
-            else if (_page != null || _loading)
-              _results(),
-          ],
-        ),
+              ),
+            )
+          else if (_page != null || _loading)
+            _results(),
+        ],
       ),
     );
   }
@@ -262,14 +262,16 @@ class _DictionaryEditorState extends _DictionaryLogic {
         : () => unawaited(showAccountDialog(context, c));
     if (!compact) return AppButton(label, icon: icon, onPress: onPress);
     if (words && !signedIn) return AppButton(label, onPress: onPress);
-    return AppIconButton(
-      icon,
-      label: label,
-      badge: drafts == 0 || !signedIn
-          ? null
-          : StatusBadge('$drafts', tone: Tone.accent),
-      onPress: onPress,
-    );
+    if (signedIn && drafts > 0) {
+      return AppButton(
+        '$drafts',
+        icon: icon,
+        rank: ButtonRank.ghost,
+        semanticsLabel: label,
+        onPress: onPress,
+      );
+    }
+    return AppIconButton(icon, label: label, onPress: onPress);
   }
 
   Widget _tools(BuildContext context) {
@@ -290,11 +292,15 @@ class _DictionaryEditorState extends _DictionaryLogic {
       AppSelect<String>(
         label: '输入方案',
         showLabel: true,
-        options: {
-          for (final s in _schemas) s.id: s.name.isEmpty ? s.id : s.name,
-        },
-        value: _schema,
-        onChanged: _ready ? _selectSchema : null,
+        options: _schemas.isEmpty && !_loading
+            ? {'': c.packageDisplayName(_package)}
+            : {for (final s in _schemas) s.id: s.name.isEmpty ? s.id : s.name},
+        value: _schemas.isEmpty && !_loading ? '' : _schema,
+        onChanged: _ready
+            ? _selectSchema
+            : _schemas.isEmpty && !_loading
+            ? (_) {}
+            : null,
       ),
     ];
     // Names that differ at their end only are never cut in large text.
@@ -344,20 +350,8 @@ class _DictionaryEditorState extends _DictionaryLogic {
     ];
     final tools = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s12,
+      spacing: AppSpace.s16,
       children: [
-        scope,
-        if (compact) ...[
-          search,
-          ActionBar(children: filters),
-        ] else
-          Row(
-            spacing: AppSpace.s8,
-            children: [
-              Expanded(child: search),
-              ...filters,
-            ],
-          ),
         if (_error case final error? when error != _noDictionary)
           NoticeBanner(
             tone: Tone.error,
@@ -375,6 +369,21 @@ class _DictionaryEditorState extends _DictionaryLogic {
                   title: status,
                   onDismiss: () => setState(() => _status = null),
                 ),
+        scope,
+        if (compact)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s8,
+            children: [search, ActionBar(children: filters)],
+          )
+        else
+          Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(child: search),
+              ...filters,
+            ],
+          ),
       ],
     );
     return Padding(
@@ -418,24 +427,28 @@ class _DictionaryEditorState extends _DictionaryLogic {
           else if (page != null && rows.isEmpty)
             const EmptyState(title: '没有匹配的词条'),
         ];
+        final pager = _pager(context);
         return SliverCard(
-          sliver: SliverList.builder(
-            itemCount: lines.length + rows.length,
-            itemBuilder: (context, index) => SliverCardLine(
-              first: index == 0,
-              last: index == lines.length + rows.length - 1,
-              child: index < lines.length
-                  ? lines[index]
-                  : DictionaryRow(
-                      row: rows[index - lines.length],
-                      columns: columns,
-                      onPress: _saving
-                          ? null
-                          : () => _edit(
-                              rows[index - lines.length].code,
-                              focusWord: rows[index - lines.length].word,
-                            ),
-                    ),
+          sliver: SliverStickyFooter(
+            footer: pager,
+            sliver: SliverList.builder(
+              itemCount: lines.length + rows.length,
+              itemBuilder: (context, index) => SliverCardLine(
+                first: index == 0,
+                last: pager == null && index == lines.length + rows.length - 1,
+                child: index < lines.length
+                    ? lines[index]
+                    : DictionaryRow(
+                        row: rows[index - lines.length],
+                        columns: columns,
+                        onPress: _saving
+                            ? null
+                            : () => _edit(
+                                rows[index - lines.length].code,
+                                focusWord: rows[index - lines.length].word,
+                              ),
+                      ),
+              ),
             ),
           ),
         );
@@ -443,36 +456,59 @@ class _DictionaryEditorState extends _DictionaryLogic {
     );
   }
 
-  Widget? _pager() {
+  Widget? _pager(BuildContext context) {
     final page = _lastPage;
     if (page == null || page.total <= _pageSize) return null;
+    final palette = AppPalette.of(context);
+    final slop = touchSlop(context);
     final ready = _ready && _page != null;
-    return Row(
-      children: [
-        const SizedBox(width: AppSpace.s8),
-        Expanded(
-          child: Text(
-            '${_offset + 1}–${_offset + page.rows.length} / ${page.total}',
-            style: AppType.body
-                .merge(AppType.tabular)
-                .copyWith(color: AppPalette.of(context).muted),
+    const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
+    return ToastDock(
+      child: PaletteScope(
+        palette: palette.onGlass,
+        child: Container(
+          decoration: BoxDecoration(
+            color: palette.chromeFill,
+            borderRadius: const BorderRadius.vertical(bottom: round),
+          ),
+          foregroundDecoration: BoxDecoration(
+            border: Border(top: BorderSide(color: palette.line)),
+          ),
+          padding: EdgeInsets.fromLTRB(
+            AppSpace.s16,
+            AppSpace.s4 + 1 - slop.top,
+            AppSpace.s8 - slop.right,
+            AppSpace.s4 - slop.bottom,
+          ),
+          child: Row(
+            spacing: AppSpace.s4 - slop.left,
+            children: [
+              Expanded(
+                child: Text(
+                  '${_offset + 1}–${_offset + page.rows.length} / ${page.total}',
+                  style: AppType.body
+                      .merge(AppType.tabular)
+                      .copyWith(color: palette.onGlass.muted),
+                ),
+              ),
+              AppIconButton(
+                AppIcons.chevronLeft,
+                label: '上一页',
+                onPress: ready && _offset > 0
+                    ? () => _load(_offset - _pageSize)
+                    : null,
+              ),
+              AppIconButton(
+                AppIcons.chevronRight,
+                label: '下一页',
+                onPress: ready && _offset + _pageSize < page.total
+                    ? () => _load(_offset + _pageSize)
+                    : null,
+              ),
+            ],
           ),
         ),
-        AppIconButton(
-          AppIcons.chevronLeft,
-          label: '上一页',
-          onPress: ready && _offset > 0
-              ? () => _load(_offset - _pageSize)
-              : null,
-        ),
-        AppIconButton(
-          AppIcons.chevronRight,
-          label: '下一页',
-          onPress: ready && _offset + _pageSize < page.total
-              ? () => _load(_offset + _pageSize)
-              : null,
-        ),
-      ],
+      ),
     );
   }
 }
