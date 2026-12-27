@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../components/components.dart';
 import 'color_picker.dart';
+import 'editor/theme_view.dart' show jsonAt;
 import 'reset_slider.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
@@ -35,16 +36,20 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
     // The list knows the name to show now.
     setState(() => _error = null);
     if (family == null) return;
-    final weight = font['weight'] as String? ?? 'regular';
     try {
-      for (final target in const ['light', 'dark']) {
+      // Each appearance has its own weight.
+      final theme = await c.getThemeEditor();
+      for (final (target, look) in const [
+        ('light', 'resolvedLight'),
+        ('dark', 'resolvedDark'),
+      ]) {
         await c.updateThemeEditor(
           target: target,
           path: 'common.font',
           value: {
             'family': family,
             'weight': closestThemeFontWeight(
-              weight,
+              jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
               fonts.supportedWeights(family) ?? const [],
             ),
           },
