@@ -23,12 +23,14 @@ pc:
     labelSuffix: ""
     verticalFullWidth: true
   navigation: {buttonSize: 28.25, cornerRadius: 5}
-  modeHint: {borderColor: transparent, borderWidth: 0, cornerRadius: 6, width: 32, height: 30, fontSize: 14}
+  modeHint: {textOutlineColor: transparent, borderColor: transparent, borderWidth: 0, cornerRadius: 6, width: 32, height: 30, fontSize: 14}
 mobile:
   keyboard:
-    key: {cornerRadius: 5, borderWidth: 0, borderColor: transparent, shadowColor: "#00000033", shadowOffsetY: 1, shadowBlur: 3, fontWeight: light}
+    key: {cornerRadius: 5, borderWidth: 0, borderColor: transparent, shadowColor: transparent, shadowOffsetY: 0, fontWeight: light}
+    # Toolbar buttons and candidates draw the shadow of `key`; here only keys have one.
     keyTypes:
-      function: {fontScale: 0.93}
+      character: {shadowColor: "#00000033", shadowOffsetY: 1, shadowBlur: 3}
+      function: {shadowColor: "#00000033", shadowOffsetY: 1, shadowBlur: 3, fontScale: 0.93}
       shift: {fontScale: 0.93}
     toolbar:
       activeBackground: transparent

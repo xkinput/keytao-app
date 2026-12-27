@@ -893,11 +893,17 @@ Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板�
 
 使用 Material You 时，App 的强调色覆盖暂停生效。iOS 和桌面端不列出此主题。
 
+### 系统默认
+
+系统默认（`keytao.system`）使用当前系统的主题：Android、iOS、macOS、Windows 分别对应 `keytao.android`、`keytao.ios`、`keytao.macos`、`keytao.windows`；Linux 读取 `XDG_CURRENT_DESKTOP`，含 `KDE` 时用 `keytao.kde`，其余用 `keytao.gnome`。`theme.yaml` 中的 `themeId` 保持 `keytao.system`，换到另一个系统或桌面后重新解析。
+
+复制、导出或编辑它时，得到的是当前系统那一款的普通主题，例如在 macOS 上编辑后成为 `my.macos`。云同步只记录选中了系统默认，强调色、圆角、背景、排列方向和字号由每台设备自己的主题决定。
+
 ### 主题库分类
 
 | 分类 | 收录规则 |
 | --- | --- |
-| 纯色 | 其余内置主题，包括调色板可用时的 Material You |
+| 纯色 | 其余内置主题，包括系统默认、六款系统主题和调色板可用时的 Material You |
 | 图片 | 任一外观下，桌面候选面板或手机键盘带背景图的内置主题 |
 | DIY | `DIY_BUILT_IN_IDS` 中的 13 款内置设计主题，以及所有用户主题 |
 

@@ -29,10 +29,14 @@ pc:
     labelSuffix: ""
     verticalFullWidth: true
   navigation: {buttonSize: 33.5, cornerRadius: 8}
-  modeHint: {borderWidth: 1, cornerRadius: 12, width: 40, height: 34, fontSize: 16}
+  modeHint: {textOutlineColor: transparent, borderWidth: 1, cornerRadius: 12, width: 40, height: 34, fontSize: 16}
 mobile:
   keyboard:
-    key: {cornerRadius: 11, borderWidth: 0, borderColor: transparent, shadowOffsetY: 1, fontWeight: bold}
+    key: {cornerRadius: 11, borderWidth: 0, borderColor: transparent, shadowColor: transparent, shadowOffsetY: 0, fontWeight: bold}
+    # Toolbar buttons and candidates draw the shadow of `key`; here only keys have one.
+    keyTypes:
+      character: {shadowOffsetY: 1}
+      function: {shadowOffsetY: 1}
     keyStates:
       shiftOn: {background: "#1C71D8", foreground: "#FFFFFF", hintForeground: "#FFFFFF", pressedBackground: "#1C71D8", pressedForeground: "#FFFFFF", borderColor: transparent}
     toolbar:
@@ -59,9 +63,10 @@ light:
   mobile:
     keyboard:
       background: "#EBEBED"
-      key: {background: "#FFFFFF", foreground: "#222226", hintForeground: "#646467", pressedBackground: "#E8E8E8", pressedForeground: "#222226", shadowColor: "#0000000D"}
+      key: {background: "#FFFFFF", foreground: "#222226", hintForeground: "#646467", pressedBackground: "#E8E8E8", pressedForeground: "#222226"}
       keyTypes:
-        function: {background: "#D2D2D5", foreground: "#222226", hintForeground: "#47474C", pressedBackground: "#BABABF"}
+        character: {shadowColor: "#0000000D"}
+        function: {shadowColor: "#0000000D", background: "#D2D2D5", foreground: "#222226", hintForeground: "#47474C", pressedBackground: "#BABABF"}
         shift: {background: "#D2D2D5", hintForeground: "#47474C", pressedBackground: "#BABABF"}
         space: {background: "#FFFFFF", hintForeground: "#646467", pressedBackground: "#E8E8E8"}
       keyClasses:
@@ -81,9 +86,10 @@ dark:
   mobile:
     keyboard:
       background: "#2E2E33"
-      key: {background: "#5D5D5D", foreground: "#FFFFFF", hintForeground: "#DEDEDE", pressedBackground: "#626262", pressedForeground: "#FFFFFF", shadowColor: "#00000033"}
+      key: {background: "#5D5D5D", foreground: "#FFFFFF", hintForeground: "#DEDEDE", pressedBackground: "#626262", pressedForeground: "#FFFFFF"}
       keyTypes:
-        function: {background: "#454545", foreground: "#FFFFFF", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
+        character: {shadowColor: "#00000033"}
+        function: {shadowColor: "#00000033", background: "#454545", foreground: "#FFFFFF", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
         shift: {background: "#454545", hintForeground: "#D5D5D5", pressedBackground: "#5C5C5C"}
         space: {background: "#5D5D5D", hintForeground: "#DEDEDE", pressedBackground: "#626262"}
       keyClasses:

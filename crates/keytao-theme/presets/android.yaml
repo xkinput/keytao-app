@@ -22,7 +22,7 @@ pc:
     labelSuffix: ""
     verticalFullWidth: true
   navigation: {buttonSize: 34, cornerRadius: 16}
-  modeHint: {borderColor: transparent, borderWidth: 0, cornerRadius: 16, width: 44, height: 36}
+  modeHint: {textOutlineColor: transparent, borderColor: transparent, borderWidth: 0, cornerRadius: 16, width: 44, height: 36}
 mobile:
   keyboard:
     key:
