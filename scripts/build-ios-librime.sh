@@ -287,14 +287,15 @@ build_target() {
     build_ime_lm_ffi "$CACHE_ROOT/src/chinese-ime-lm" "$target" "$BUILD_ROOT/ime-lm-cargo"
     local ffi="$BUILD_ROOT/ime-lm-cargo/$target/release/libchinese_ime_lm_ffi.a"
     rm -rf "$work/build/librime" "$install_dir"
-    # librime looks for a Boost CMake package first; host search paths would offer the host's Boost.
+    # librime looks for a Boost CMake package first; CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY keeps
+    # package search inside $prefix without hiding host build programs (make, ninja).
     "$cmake_bin" -S "$source_dir" -B "$work/build/librime" \
         "${common[@]}" \
         -DCMAKE_INSTALL_PREFIX="$install_dir" \
         -DCIMELM_FFI_LIBRARY="$ffi" \
         -DCIMELM_FFI_INCLUDE_DIR="$CACHE_ROOT/src/chinese-ime-lm/reference/ffi/include" \
-        -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF \
-        -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF \
+        -DCMAKE_FIND_ROOT_PATH="$prefix" \
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
         -DBoost_ROOT="$prefix" \
         -DBoost_INCLUDE_DIR="$prefix/include" \
         -DBoost_INCLUDE_DIRS="$prefix/include" \
