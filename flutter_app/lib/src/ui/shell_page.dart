@@ -35,7 +35,7 @@ class ShellPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final quota = onBack == null && page != AppPage.ai;
+    final updates = onBack == null, quota = updates && page != AppPage.ai;
     return PageScaffold(
       key: PageStorageKey(page.id),
       title: page.heading,
@@ -56,8 +56,8 @@ class ShellPage extends StatelessWidget {
                       : null,
                 ),
             ],
-      banner: PageNotices.any(controller, quota: quota)
-          ? PageNotices(controller: controller, quota: quota)
+      banner: PageNotices.any(controller, quota: quota, updates: updates)
+          ? PageNotices(controller: controller, quota: quota, updates: updates)
           : null,
       sticky: sticky,
       form: form,

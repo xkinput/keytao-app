@@ -297,13 +297,7 @@ class _Hero extends StatelessWidget {
   Widget build(BuildContext context) {
     final phone = WidthClass.of(context) == WidthClass.compact;
     final gap = phone ? AppSpace.s16 : AppSpace.s24;
-    final logo = Image.asset(
-      logoAsset,
-      width: 64,
-      height: 64,
-      filterQuality: FilterQuality.medium,
-      excludeFromSemantics: true,
-    );
+    const logo = AppLogo(size: 64);
     final name = Builder(
       builder: (context) {
         final muted = AppType.body.copyWith(

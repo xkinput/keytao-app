@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' show InputDecorator;
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/components/logo.dart' show LogoPainter;
 import 'package:keytao/src/ui/components/status.dart' show LoadingPulse;
 
 /// What a picture of the App shows, in the form that the export of the
@@ -58,10 +59,11 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
       if (type == 'RawImage') {
         pictures[element.renderObject] = 'logo';
       } else if (type == 'CustomPaint') {
-        if ((element.widget as CustomPaint).painter case StageDots(
-          :final color,
-        )) {
-          dots[element.renderObject] = color;
+        switch ((element.widget as CustomPaint).painter) {
+          case StageDots(:final color):
+            dots[element.renderObject] = color;
+          case LogoPainter():
+            pictures[element.renderObject] = 'logo';
         }
       }
     }
@@ -96,6 +98,7 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
     'texts': paper.texts,
     'boxes': paper.boxes,
     'icons': paper.icons,
+    'fonts': paper.fonts.toList()..sort(),
   };
 }
 
@@ -204,6 +207,9 @@ class _Paper extends PaintingContext {
   final String? ground;
   final texts = <Map<String, Object>>[], boxes = <Map<String, Object>>[];
   final icons = <Map<String, Object>>[];
+
+  /// Every family that a text asks for.
+  final fonts = <String>{};
 
   @override
   late final _Pen canvas;
@@ -526,6 +532,7 @@ class _Paper extends PaintingContext {
         return;
       }
       final style = outer.merge(span.style), text = span.text ?? '';
+      fonts.addAll([?style.fontFamily, ...?style.fontFamilyFallback]);
       final to = from + text.length;
       if (text.trim().isNotEmpty) {
         // Word by word: the space at the end of a line takes no room.
