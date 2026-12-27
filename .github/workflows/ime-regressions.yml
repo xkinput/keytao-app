@@ -154,7 +154,7 @@ jobs:
           cargo test --locked --no-fail-fast -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -- --test-threads=1
 
   apple-policy:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Read Rust toolchain pin
