@@ -42,7 +42,9 @@ class InputPage extends StatelessWidget {
         if (c.userWordsReport != null || c.userWordsReportError != null)
           UserWordsNotice(controller: c),
         if (!beside) tryOut,
-        if (c.startupError == null) SchemeLibrarySections(controller: c),
+        // After a failed start only what is installed can be opened from here.
+        if (c.startupError == null || c.installedPackages.isNotEmpty)
+          SchemeLibrarySections(controller: c),
         if (wide)
           PageColumns(
             // Alone, it stays where it is once the switches are known.

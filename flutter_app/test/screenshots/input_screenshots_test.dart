@@ -267,6 +267,8 @@ void main() => shots((s) async {
     c.startupError = '读取本机配置失败：没有写入用户目录的权限';
   });
   await s.shoot('input-error');
+  await page((c) => c.startupError = '部署方案失败：磁盘空间不足');
+  await s.shootFull('input-error-installed');
   await page((c) => c.migrationError = '方案目录迁移失败：权限不足');
   await s.shoot('input-migrate');
   await page(_none);

@@ -425,10 +425,19 @@ void main() {
     expect(part(find.text('重试迁移')), findsOneWidget);
     expect(primary(), [AppStrings.deploy]);
 
-    // A failed start leaves nothing else to do.
+    // After a failed start the folder of a known scheme can still be opened.
     c.update(() {
       c.migrationError = null;
       c.startupError = '无法打开方案目录';
+    });
+    await settle(tester);
+    await openSchemeMenu(tester, 'keytao');
+    expect(menuLineEnabled(tester, '打开方案目录'), isTrue);
+    expect(menuLineEnabled(tester, AppStrings.uninstall), isFalse);
+    await closeMenu(tester);
+
+    // Without one there is nothing else to do.
+    c.update(() {
       c.local = null;
       c.schemas = const [];
       c.installedPackages = const [];
@@ -522,10 +531,7 @@ void main() {
     await settle(tester);
     expect(tester.takeException(), isNull);
     expect(find.text('读取失败'), findsNothing);
-    expect(
-      find.byKey(const ValueKey('model-schema-selector')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('model-schema-selector')), findsOneWidget);
   });
 
   testWidgets('every orphan file is read out with its folder', (tester) async {
