@@ -18,6 +18,7 @@ import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'screenshots/shots.dart' show loadShotFonts, parity;
 import 'view_fixture.dart';
 
 typedef _TransformCall = ({
@@ -1510,6 +1511,475 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       expect(checkCount, greaterThanOrEqualTo(2));
       expect(find.text('核心配置已就绪'), findsOneWidget);
+    },
+  );
+
+  // ---- Review round-2 regression tests (each seen failing on 27730521) ----
+
+  testWidgets(
+    'IME composition during run keeps answer on Esc and drops run when committed text changes (A1/A2/A3)',
+    (tester) async {
+      final pending = Completer<AiTransformOutcome>();
+      final controller = _AiTestController(platform: BridgePlatform.windows)
+        ..onTransform = (_) => pending.future;
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.tap(input);
+      await tester.enterText(input, '你好');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump();
+      expect(find.text('正在生成润色建议…'), findsOneWidget);
+
+      // Open IME composition while request is in flight.
+      final editable = _workbenchEditable(tester);
+      editable.controller.value = const TextEditingValue(
+        text: '你好s',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+
+      // Answer arrives while composition is still open.
+      pending.complete(const AiTransformOutcome(result: '润色：你好'));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Press Esc so composition cancels and text returns to 你好.
+      editable.controller.value = const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(find.text('正在生成润色建议…'), findsNothing);
+      expect(find.text('润色：你好'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsOneWidget);
+      expect(
+        tester
+            .widget<AppButton>(find.byKey(const ValueKey('ai-workbench-submit')))
+            .onPress,
+        isNotNull,
+      );
+
+      // Now open a composition and commit different text -> old answer is dropped.
+      editable.controller.value = const TextEditingValue(
+        text: '你好shijie',
+        selection: TextSelection.collapsed(offset: 8),
+        composing: TextRange(start: 2, end: 8),
+      );
+      await tester.pump();
+      // Rule 5: while composing, old result and 复制结果 stay visible.
+      expect(find.text('润色：你好'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsOneWidget);
+
+      editable.controller.value = const TextEditingValue(
+        text: '你好世界',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：你好'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'pressing 立即润色 while composing commits composition and drops answer if text reverts to AAA (A4)',
+    (tester) async {
+      Completer<AiTransformOutcome>? pending;
+      final controller = _AiTestController(platform: BridgePlatform.windows)
+        ..onTransform = (call) {
+          final current = pending;
+          if (current != null) return current.future;
+          return Future.value(AiTransformOutcome(result: '润色：${call.text}'));
+        };
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.tap(input);
+      await tester.enterText(input, 'AAA');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：AAA'), findsOneWidget);
+
+      // Open IME composition: field shows AAAni while AAA answer stays visible.
+      final editable = _workbenchEditable(tester);
+      editable.controller.value = const TextEditingValue(
+        text: 'AAAni',
+        selection: TextSelection.collapsed(offset: 5),
+        composing: TextRange(start: 3, end: 5),
+      );
+      await tester.pump();
+      expect(find.text('润色：AAA'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsOneWidget);
+
+      // Press 立即润色 while composing -> ends composition first and sends AAAni.
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(editable.controller.value.composing.isValid, isFalse);
+      expect(controller.transformCalls.last.text, 'AAAni');
+      expect(find.text('润色：AAAni'), findsOneWidget);
+
+      // IME later cancels/reverts the letters back to AAA -> AAAni answer MUST be dropped.
+      editable.controller.value = const TextEditingValue(
+        text: 'AAA',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：AAAni'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+
+      // Second path: press 立即润色 while composing, revert to AAA BEFORE answer arrives -> no endless loading.
+      pending = Completer<AiTransformOutcome>();
+      editable.controller.value = const TextEditingValue(
+        text: 'AAAni',
+        selection: TextSelection.collapsed(offset: 5),
+        composing: TextRange(start: 3, end: 5),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump();
+      expect(find.text('正在生成润色建议…'), findsOneWidget);
+
+      editable.controller.value = const TextEditingValue(
+        text: 'AAA',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange.empty,
+      );
+      await tester.pump();
+      pending.complete(const AiTransformOutcome(result: '润色：AAAni'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('正在生成润色建议…'), findsNothing);
+      expect(find.text('润色：AAAni'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'deep link ai-assistant with already-running signature does not send again (A6)',
+    (tester) async {
+      final pending = Completer<AiTransformOutcome>();
+      final controller = _AiTestController(platform: BridgePlatform.windows)
+        ..onTransform = (_) => pending.future;
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.enterText(input, '相同请求');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump();
+      expect(controller.transformCalls, hasLength(1));
+
+      controller.handleLuaActionUrl(
+        'keytao://ime/ai-assistant?mode=polish&live=0',
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(controller.transformCalls, hasLength(1));
+
+      pending.complete(const AiTransformOutcome(result: '结果：相同请求'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('结果：相同请求'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'widening from 700 to 1200 keeps EditableText input connection attached without clicking (B)',
+    (tester) async {
+      final controller = _AiTestController(platform: BridgePlatform.windows);
+      final size = ValueNotifier<Size>(const Size(700, 1400));
+      addTearDown(size.dispose);
+
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      addTearDown(controller.dispose);
+
+      tester.view.physicalSize = size.value;
+      await tester.pumpWidget(
+        ValueListenableBuilder<Size>(
+          valueListenable: size,
+          builder: (context, currentSize, _) => MediaQuery(
+            data: MediaQueryData(
+              size: currentSize,
+              disableAnimations: true,
+            ),
+            child: KeyTaoTheme(
+              platform: controller.info.platform,
+              scheme: UiColorSchemeDto.light,
+              home: AmbientGround(child: AiPage(controller: controller)),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.ensureVisible(input);
+      await tester.pump();
+      await tester.tap(input);
+      await tester.pump();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+
+      tester.testTextInput.enterText('ab');
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller.text, 'ab');
+
+      // Widen from 700 to 1200 without clicking again.
+      tester.view.physicalSize = const Size(1200, 1400);
+      size.value = const Size(1200, 1400);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+
+      tester.testTextInput.enterText('abcd');
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller.text, 'abcd');
+
+      // Also verify an open IME composition survives widening 700 -> 1200.
+      tester.view.physicalSize = const Size(700, 1400);
+      size.value = const Size(700, 1400);
+      await tester.pump(const Duration(milliseconds: 250));
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'abcdni',
+          selection: TextSelection.collapsed(offset: 6),
+          composing: TextRange(start: 4, end: 6),
+        ),
+      );
+      await tester.pump();
+
+      tester.view.physicalSize = const Size(1200, 1400);
+      size.value = const Size(1200, 1400);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(_workbenchEditable(tester).controller.value.composing.isValid, isTrue);
+
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'abcd你',
+          selection: TextSelection.collapsed(offset: 5),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller.text, 'abcd你');
+    },
+  );
+
+  testWidgets(
+    'clicking and typing at 1200 keeps text input client attached including during open composition (B)',
+    (tester) async {
+      final controller = _AiTestController(platform: BridgePlatform.windows);
+      await _pumpPage(tester, controller, size: const Size(1200, 1400));
+
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.tap(input);
+      await tester.pump();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+
+      tester.testTextInput.enterText('直接输入');
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller.text, '直接输入');
+
+      // Open IME composition at 1200, trigger a relayout/rebuild, then commit.
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '直接输入ni',
+          selection: TextSelection.collapsed(offset: 6),
+          composing: TextRange(start: 4, end: 6),
+        ),
+      );
+      await tester.pump();
+      controller.notifyListeners();
+      await tester.pump();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(_workbenchEditable(tester).controller.value.composing.isValid, isTrue);
+
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '直接输入你',
+          selection: TextSelection.collapsed(offset: 5),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller.text, '直接输入你');
+    },
+  );
+
+  testWidgets(
+    'action row never overflows or leaves card padding across 320..440 (1px), 700, 840, 1200, scales 1.0..2.0 and all button sets (C)',
+    (tester) async {
+      if (parity != null) {
+        await tester.runAsync(loadShotFonts);
+      }
+      final widths = <double>[
+        for (var w = 320; w <= 440; w++) w.toDouble(),
+        700,
+        840,
+        1200,
+      ];
+      const scales = [1.0, 1.1, 1.15, 1.3, 1.5, 2.0];
+      const platforms = [
+        BridgePlatform.android,
+        BridgePlatform.ios,
+        BridgePlatform.macOs,
+      ];
+
+      tester.view.physicalSize = const Size(1200, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+
+      for (final platform in platforms) {
+        Completer<AiTransformOutcome>? pending;
+        var nextOutcome = const AiTransformOutcome(result: '润色结果');
+        final controller = _AiTestController(platform: platform)
+          ..onTransform = (_) => pending?.future ?? Future.value(nextOutcome);
+
+        final layout = ValueNotifier<(double, double)>((390.0, 1.0));
+        addTearDown(layout.dispose);
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            platform: platform,
+            scheme: UiColorSchemeDto.light,
+            home: AmbientGround(
+              child: ValueListenableBuilder<(double, double)>(
+                valueListenable: layout,
+                builder: (context, pair, _) {
+                  final (w, s) = pair;
+                  return MediaQuery(
+                    data: MediaQueryData(
+                      size: Size(w, 1600),
+                      textScaler: TextScaler.linear(s),
+                      disableAnimations: true,
+                    ),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: SizedBox(
+                        width: w,
+                        height: 1600,
+                        child: PageScaffold(
+                          title: 'AI 智能服务',
+                          children: [AiWorkbenchCard(controller: controller)],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+
+        Future<void> sweep(String stateName) async {
+          for (final s in scales) {
+            for (final w in widths) {
+              layout.value = (w, s);
+              await tester.pump();
+              final err = tester.takeException();
+              expect(
+                err,
+                isNull,
+                reason:
+                    'overflow platform=$platform state=$stateName width=$w scale=$s',
+              );
+              final cardRect = tester.getRect(
+                find.byKey(const ValueKey('ai-transform-workbench')),
+              );
+              final submitRect = tester.getRect(
+                find.byKey(const ValueKey('ai-workbench-submit')),
+              );
+              // Buttons must stay within the card's horizontal padding (16 px).
+              expect(
+                submitRect.right,
+                lessThanOrEqualTo(cardRect.right - 16 + 0.5),
+                reason:
+                    'submit button left padding platform=$platform state=$stateName width=$w scale=$s',
+              );
+              expect(
+                submitRect.left,
+                greaterThanOrEqualTo(cardRect.left + 16 - 0.5),
+                reason:
+                    'submit button left edge platform=$platform state=$stateName width=$w scale=$s',
+              );
+            }
+          }
+          layout.value = (390.0, 1.0);
+          await tester.pump();
+        }
+
+        // State 1: result ([复制结果, 立即润色]) with 1-digit and 2-digit counter.
+        await tester.enterText(
+          find.byKey(const ValueKey('ai-workbench-input')),
+          '四字',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byKey(const ValueKey('ai-workbench-copy')), findsOneWidget);
+        await sweep('result-1digit');
+
+        await tester.enterText(
+          find.byKey(const ValueKey('ai-workbench-input')),
+          '十个汉字测试文本内容',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+        await tester.pump(const Duration(milliseconds: 250));
+        await sweep('result-2digit');
+
+        // State 2: loading ([停止, 立即润色]).
+        pending = Completer<AiTransformOutcome>();
+        await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+        await tester.pump();
+        expect(find.byKey(const ValueKey('ai-workbench-stop')), findsOneWidget);
+        await sweep('loading');
+        pending.complete(
+          const AiTransformOutcome(
+            error: '额度不足',
+            subscriptionReason: AiSubscriptionEntryReason.monthlyQuotaExceeded,
+          ),
+        );
+        pending = null;
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // State 3: upgrade error ([升级额度, 立即润色]).
+        expect(find.text('升级额度'), findsOneWidget);
+        await sweep('upgrade');
+
+        // State 4: idle ([立即润色]).
+        await tester.enterText(
+          find.byKey(const ValueKey('ai-workbench-input')),
+          '单按钮状态',
+        );
+        await tester.pump();
+        await sweep('idle');
+
+        // State 5: signed-out bare ([立即润色] disabled, no counter).
+        controller.accountUser = null;
+        controller.notifyListeners();
+        await tester.pump();
+        await sweep('bare');
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
     },
   );
 }
