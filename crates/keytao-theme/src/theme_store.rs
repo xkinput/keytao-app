@@ -4080,6 +4080,17 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_share_from_before_a_built_in_was_renamed_is_not_a_new_theme() {
+        let dir = TempDir::new();
+        let mut old = json!({"version":3,"meta":{"id":"keytao.default","name":"默认","appearance":"both"}});
+        let imported = import_theme(&dir.theme(), &old.to_string(), false).unwrap();
+        assert_eq!(imported.disposition, "alreadyInstalled");
+        old["common"]["accentColor"] = json!("#123456");
+        let imported = import_theme(&dir.theme(), &old.to_string(), false).unwrap();
+        assert_eq!(imported.disposition, "copied");
+    }
+
     #[cfg(unix)]
     #[test]
     fn library_regression_allows_symlinked_data_directory_ancestors() {
