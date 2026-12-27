@@ -155,7 +155,9 @@ const _runtime = {
 };
 
 class _Controller extends ShotController {
-  _Controller(super.platform);
+  _Controller(super.platform) {
+    candidatePageSize = 6;
+  }
 
   AppUpdateAction? _action;
 
