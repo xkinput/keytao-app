@@ -307,6 +307,14 @@ fn keyboard_source_hash(value: &Value) -> Result<String, String> {
     Ok(hash[..16].to_owned())
 }
 
+pub(crate) fn default_builtin_yaml() -> &'static str {
+    BUILT_IN_KEYBOARDS
+        .iter()
+        .find(|(key, _)| *key == DEFAULT_KEYBOARD_ID)
+        .expect("default built-in keyboard must exist")
+        .1
+}
+
 pub(crate) fn current_compiled_builtin(source: &str) -> Option<&'static str> {
     if !source.contains("keyboardHash") {
         return None;
@@ -1196,6 +1204,110 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&custom.rows).unwrap(), shared_rows_json);
         assert_eq!(serde_json::to_value(&custom.ascii_rows).unwrap(), shared_rows_json);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seeded_default_missing_and_none_paths_resolve_to_qwerty26_while_edited_keeps_old_rows() {
+        use crate::mobile_layout::{
+            resolve_mobile_layout_from_paths, MobileCommand, DEFAULT_MOBILE_LAYOUT_YAML,
+        };
+
+        let (dir, seeded_path) = temp_keyboard_path("seeded-default");
+        let missing_path = dir.join("missing.yaml");
+        let edited_path = dir.join("edited.yaml");
+
+        let qwerty26 = resolve_mobile_layout_from_yaml(
+            BUILT_IN_KEYBOARDS
+                .iter()
+                .find(|(id, _)| *id == DEFAULT_KEYBOARD_ID)
+                .unwrap()
+                .1,
+        );
+        let qwerty26_json = serde_json::to_value(&qwerty26).unwrap();
+
+        fs::write(&seeded_path, DEFAULT_MOBILE_LAYOUT_YAML).unwrap();
+
+        for (label, resolved) in [
+            (
+                "seeded default-keyboard.yaml",
+                resolve_mobile_layout_from_paths(None, Some(&seeded_path)).unwrap(),
+            ),
+            (
+                "missing file",
+                resolve_mobile_layout_from_paths(None, Some(&missing_path)).unwrap(),
+            ),
+            (
+                "None paths",
+                resolve_mobile_layout_from_paths(None, None).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&resolved).unwrap(),
+                qwerty26_json,
+                "{label} must resolve equal to chosen keytao.qwerty26"
+            );
+            for (mode, rows) in [("zh", &resolved.rows), ("en", &resolved.ascii_rows)] {
+                for (letter, verb) in [
+                    ("a", "selectAll"),
+                    ("x", "cut"),
+                    ("c", "copy"),
+                    ("v", "paste"),
+                ] {
+                    let key = rows
+                        .iter()
+                        .flatten()
+                        .find(|k| k.label == letter)
+                        .unwrap();
+                    assert_eq!(
+                        key.long_press.as_ref(),
+                        Some(&MobileCommand {
+                            command_type: "edit".into(),
+                            value: Some(verb.into()),
+                            fallback_value: None,
+                        }),
+                        "{label} {mode} {letter}"
+                    );
+                }
+            }
+        }
+
+        // Default content plus one change of the user keeps the old rows and the change.
+        let edited_yaml = DEFAULT_MOBILE_LAYOUT_YAML.replacen("height: 238", "height: 260", 1);
+        assert_ne!(edited_yaml, DEFAULT_MOBILE_LAYOUT_YAML);
+        fs::write(&edited_path, &edited_yaml).unwrap();
+        let edited = resolve_mobile_layout_from_paths(None, Some(&edited_path)).unwrap();
+        let shared_default = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
+        assert_eq!(edited.height, 260.0);
+        assert_eq!(
+            serde_json::to_value(&edited.rows).unwrap(),
+            serde_json::to_value(&shared_default.rows).unwrap(),
+            "edited default file must keep old rows"
+        );
+        assert_eq!(
+            serde_json::to_value(&edited.ascii_rows).unwrap(),
+            serde_json::to_value(&shared_default.ascii_rows).unwrap(),
+            "edited default file must keep old asciiRows"
+        );
+
+        // A custom keyboard file with inheritsDefaultLayers: true also keeps default-keyboard.yaml rows.
+        let custom_path = dir.join("custom.yaml");
+        fs::write(
+            &custom_path,
+            "version: 2\nmeta:\n  id: my.custom\n  name: Custom\ninheritsDefaultLayers: true\n",
+        )
+        .unwrap();
+        let custom = resolve_mobile_layout_from_paths(None, Some(&custom_path)).unwrap();
+        assert_eq!(custom.id, "my.custom");
+        assert_eq!(
+            serde_json::to_value(&custom.rows).unwrap(),
+            serde_json::to_value(&shared_default.rows).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&custom.ascii_rows).unwrap(),
+            serde_json::to_value(&shared_default.ascii_rows).unwrap()
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

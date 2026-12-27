@@ -21,6 +21,8 @@ enum KeyTaoIOSBundledData {
     "6f34882fe10e215dd0351c5e8e990e9b2ed40afb351668ca2104ab49e8da2549",
     "3fc4b50a4ddf2a37f24d63671f788414e32776f78334ae741444eaaade513a66",
     "eb7d1c456fcd78bc8505aed56ad4dad2d491327f1fbe7fce90fe1a1d438b0a09",
+    "6d6dd33d7c28255a08bb7a5baa170a8fd58c58a45c60441b6c00af2aec25d1b4",
+    "857d930fe2ac0ef2df587a2550fe421c27def0e9bce3ab7ea7abd9ed8382877d",
   ]
 
   static func shouldRefreshRimeData(
