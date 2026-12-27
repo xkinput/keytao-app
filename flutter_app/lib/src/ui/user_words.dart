@@ -1118,8 +1118,11 @@ class _UserWordsPageState extends State<UserWordsPage> {
           _saving ||
           _confirmingSync ||
           _deleteCommit != null;
+      // A deletion waiting for its undo to expire counts as busy in the
+      // controller, but switching schemes writes it first.
       final browsingBlocked =
-          c.busyOutsideDeployment || _saving || _confirmingSync || _deleteCommit != null;
+          c.busyWithoutPendingUserWordDeletes && c.busyOutsideDeployment ||
+          _saving || _confirmingSync || _deleteCommit != null;
       final blocked = editingBlocked || _loading;
       final cloudBlocked = blocked || _opening || _pendingLoading || c.syncingDictionary;
       final query = _search.text.toLowerCase();
