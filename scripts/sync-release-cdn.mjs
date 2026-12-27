@@ -487,7 +487,6 @@ function parseCliArgs(argv) {
     syncIndex: false,
     backfillFromGithub: false,
     backfillLimit: 2,
-    skipIfUnconfigured: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -497,7 +496,6 @@ function parseCliArgs(argv) {
     else if (arg === "--sync-index") options.syncIndex = true
     else if (arg === "--backfill-from-github") options.backfillFromGithub = true
     else if (arg === "--backfill-limit") options.backfillLimit = Number(argv[++i] || 2)
-    else if (arg === "--skip-if-unconfigured") options.skipIfUnconfigured = true
     else throw new Error(`Unknown argument: ${arg}`)
   }
   return options
@@ -507,10 +505,6 @@ async function main() {
   const args = parseCliArgs(process.argv.slice(2))
   const config = resolveR2Config(process.env)
   if (!config.configured) {
-    if (args.skipIfUnconfigured) {
-      console.log("::notice::Skipping CDN release sync because R2 credentials are not configured.")
-      return
-    }
     throw new Error(
       "R2 credentials are not configured (set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)"
     )
