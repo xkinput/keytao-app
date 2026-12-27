@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart'
+    show SynchronousFuture, ValueListenable;
 import 'package:flutter/semantics.dart';
 import 'package:forui/forui.dart' show FBuildContext, FTooltip;
 import 'package:material_ui/material_ui.dart';
@@ -42,11 +44,13 @@ extension PageIcon on AppPage {
   };
 }
 
-/// Shows [page], also from a page that lies above the main ones.
-void goToPage(AppController controller, AppPage page) {
-  closeSubPages(controller);
-  controller.selectPage(page);
-}
+/// Shows [page], also from a page that lies above the main ones. False when the
+/// user stays there because of unsaved work, see [LeaveGuard].
+Future<bool> goToPage(AppController controller, AppPage page) =>
+    closeSubPages(controller).then((left) {
+      if (left) controller.selectPage(page);
+      return left;
+    });
 
 /// Opens a page above the main ones: 日志, 全部开源许可 and on a phone 关于.
 /// [builder] returns a page with a back button.
@@ -57,8 +61,41 @@ Future<void> openSubPage(
 ) => Navigator.of(context).push(_SubPageRoute(controller, builder));
 
 /// Takes away what [openSubPage] opened, and nothing else: a dialog above
-/// stays.
-void closeSubPages(AppController controller) {
+/// stays. Pages with unsaved work ask first, from the top one down, and one
+/// "no" keeps all of them. Where there is none, they are gone at once.
+Future<bool> closeSubPages(AppController controller) {
+  final unsaved = _unsaved(controller);
+  if (unsaved.isEmpty) {
+    _removeSubPages(controller);
+    return SynchronousFuture(true);
+  }
+  return _ask(unsaved).then((leave) {
+    if (leave) _removeSubPages(controller);
+    return leave;
+  });
+}
+
+/// Whether the window may close. Asks only about unsaved work.
+Future<bool> mayCloseWindow(AppController controller) =>
+    _unsaved(controller).isEmpty
+    ? SynchronousFuture(true)
+    : closeSubPages(controller);
+
+List<_LeaveGuardState> _unsaved(AppController controller) => [
+  for (final route in _SubPageRoute.open.reversed)
+    if (route.app == controller && route.isActive)
+      for (final guard in route.guards)
+        if (guard.widget.dirty()) guard,
+];
+
+Future<bool> _ask(List<_LeaveGuardState> unsaved) async {
+  for (final guard in unsaved) {
+    if (guard.mounted && !await guard.ask()) return false;
+  }
+  return true;
+}
+
+void _removeSubPages(AppController controller) {
   for (final route in _SubPageRoute.open.toList()) {
     // A route that is being popped is still open for a moment.
     if (route.app != controller || !route.isActive) continue;
@@ -70,6 +107,103 @@ void closeSubPages(AppController controller) {
   }
 }
 
+/// Asks before the page it lies in is left with unsaved work, whatever the way:
+/// the back button and gesture, the navigation, a shortcut, the window. In a
+/// dialog it asks before that closes.
+class LeaveGuard extends StatefulWidget {
+  const LeaveGuard({
+    super.key,
+    required this.dirty,
+    required this.ask,
+    required this.child,
+  });
+
+  /// Whether leaving loses anything now. Called at the moment of leaving, also
+  /// for a page that is covered and not built any more: read the State or the
+  /// controller here, not a value of the last build.
+  final bool Function() dirty;
+
+  /// Asks, saves if the user wants it, and tells whether the page may go.
+  final Future<bool> Function() ask;
+  final Widget child;
+
+  @override
+  State<LeaveGuard> createState() => _LeaveGuardState();
+}
+
+class _LeaveGuardState extends State<LeaveGuard> {
+  late final _entry = _LeaveEntry(this);
+  ModalRoute<Object?>? _route;
+  Future<bool>? _asking;
+
+  /// One question at a time, also when two ways out ask together.
+  Future<bool> ask() => _asking ??= _ask().whenComplete(() => _asking = null);
+
+  /// Work that could not be saved is still there.
+  Future<bool> _ask() async {
+    try {
+      return await widget.ask();
+    } catch (error, stack) {
+      FlutterError.reportError(
+        FlutterErrorDetails(exception: error, stack: stack),
+      );
+      return false;
+    }
+  }
+
+  Future<void> back() async {
+    final route = _route;
+    if (await ask() && mounted && route != null && route.isCurrent) {
+      route.navigator!.pop();
+    }
+  }
+
+  void _register(ModalRoute<Object?>? route) {
+    if (route == _route) return;
+    _route?.unregisterPopEntry(_entry);
+    if (_route case final _SubPageRoute page) page.guards.remove(this);
+    _route = route?..registerPopEntry(_entry);
+    if (route case final _SubPageRoute page) page.guards.add(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _register(ModalRoute.of(context));
+  }
+
+  @override
+  void dispose() {
+    _register(null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// A [PopScope] takes `canPop` from the last build. A text field changes
+/// without one.
+class _LeaveEntry extends PopEntry<Object?> implements ValueListenable<bool> {
+  _LeaveEntry(this.guard);
+  final _LeaveGuardState guard;
+
+  @override
+  ValueListenable<bool> get canPopNotifier => this;
+  @override
+  bool get value => !guard.widget.dirty();
+  // Routes read the value when they need it.
+  @override
+  void addListener(VoidCallback listener) {}
+  @override
+  void removeListener(VoidCallback listener) {}
+
+  @override
+  void onPopInvokedWithResult(bool didPop, Object? result) {
+    if (!didPop) guard.back();
+  }
+}
+
 class _SubPageRoute extends PageRoute<void>
     with MaterialRouteTransitionMixin<void> {
   _SubPageRoute(this.app, this.builder);
@@ -78,6 +212,8 @@ class _SubPageRoute extends PageRoute<void>
 
   /// From the bottom to the top.
   static final open = <_SubPageRoute>[];
+
+  final guards = <_LeaveGuardState>[];
 
   @override
   void install() {

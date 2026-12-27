@@ -1,7 +1,11 @@
+import 'dart:ui' show AppExitResponse;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart' show AppPage;
+import 'package:keytao/src/platform/window_actions.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/shell.dart';
@@ -88,6 +92,35 @@ class _RenderProbe extends RenderBox {
     onLayout();
     size = constraints.constrain(Size(20, _height));
   }
+}
+
+/// An editor whose text counts as unsaved while it is not empty.
+class _Editor extends StatelessWidget {
+  const _Editor(this.text);
+  final TextEditingController text;
+
+  @override
+  Widget build(BuildContext context) => LeaveGuard(
+    dirty: () => text.text.isNotEmpty,
+    ask: () async =>
+        await showAppDialog<bool>(
+          context,
+          builder: (context) => DialogPane(
+            title: '放弃修改？',
+            actions: [
+              AppButton('取消', onPress: () => Navigator.pop(context, false)),
+              AppButton('放弃', onPress: () => Navigator.pop(context, true)),
+            ],
+            child: const SizedBox(),
+          ),
+        ) ??
+        false,
+    child: PageScaffold(
+      title: '编辑',
+      onBack: () => Navigator.maybePop(context),
+      children: [AppTextField(label: '内容', controller: text)],
+    ),
+  );
 }
 
 void main() {
@@ -269,5 +302,216 @@ void main() {
       expect(button, findsOneWidget);
       expect(tester.takeException(), isNull);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  });
+
+  group('unsaved work', () {
+    Future<void> answer(WidgetTester tester, String label) async {
+      expect(find.text('放弃修改？'), findsOneWidget);
+      await tester.tap(find.widgetWithText(AppButton, label));
+      await tester.pumpAndSettle();
+    }
+
+    late TextEditingController text;
+    setUp(() => text = TextEditingController());
+    tearDown(() => text.dispose());
+
+    Future<_Controller> edit(
+      WidgetTester tester, {
+      BridgePlatform platform = BridgePlatform.macOs,
+      Size size = const Size(1000, 800),
+      bool change = true,
+    }) async {
+      final controller = await _mount(tester, platform: platform, size: size);
+      await _open(tester, controller, (_) => _Editor(text));
+      if (change) {
+        await tester.enterText(find.byType(EditableText), '新内容');
+        await tester.pumpAndSettle();
+      }
+      return controller;
+    }
+
+    void expectKept(AppController controller, [AppPage page = AppPage.input]) {
+      expect(find.text('放弃修改？'), findsNothing);
+      expect(find.text('新内容'), findsOneWidget);
+      expect(controller.activePage, page);
+    }
+
+    void expectLeft(AppController controller, AppPage page) {
+      expect(find.byType(LeaveGuard, skipOffstage: false), findsNothing);
+      expect(controller.activePage, page);
+    }
+
+    testWidgets('asks before the sidebar leaves it', (tester) async {
+      final controller = await edit(tester);
+      final skin = find.byKey(const ValueKey('nav-skin')).hitTestable();
+      await tester.tap(skin);
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expectKept(controller);
+      // Also for the page below, and for code.
+      await tester.tap(find.byKey(const ValueKey('nav-ime')).hitTestable());
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expectKept(controller);
+      final left = goToPage(controller, AppPage.library);
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expect(await left, isFalse);
+      expectKept(controller);
+
+      await tester.tap(skin);
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      expectLeft(controller, AppPage.skin);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('asks before the ways back leave it', (tester) async {
+      final controller = await edit(
+        tester,
+        platform: BridgePlatform.android,
+        size: const Size(390, 800),
+      );
+      final ways = {
+        'system': () => tester.binding.handlePopRoute(),
+        'button': () => tester.tap(find.bySemanticsLabel('返回')),
+        'escape': () async {
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await tester.pumpAndSettle();
+          // Escape alone leaves no page. A page that listens to it does this.
+          expectKept(controller);
+          await Navigator.maybePop(tester.element(find.text('新内容')));
+        },
+      };
+      for (final MapEntry(key: name, value: leave) in ways.entries) {
+        await leave();
+        await tester.pumpAndSettle();
+        expect(find.text('放弃修改？'), findsOneWidget, reason: name);
+        await answer(tester, '取消');
+        expectKept(controller);
+      }
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      expectLeft(controller, AppPage.input);
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('asks before the window closes', (tester) async {
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowActionChannel,
+        (call) async {
+          if (call.method == 'closeWindow') calls.add(call.method);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          windowActionChannel,
+          null,
+        ),
+      );
+      final controller = await edit(tester);
+      closeCurrentWindow().ignore();
+      await tester.pumpAndSettle();
+      // Asked again, there is still one question.
+      closeCurrentWindow().ignore();
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expectKept(controller);
+      expect(calls, isEmpty);
+
+      // The button of the window on Windows and Linux, and ⌘Q.
+      var exit = tester.binding.handleRequestAppExit();
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expect(await exit, AppExitResponse.cancel);
+      expectKept(controller);
+      exit = tester.binding.handleRequestAppExit();
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      expect(await exit, AppExitResponse.exit);
+      expect(find.byType(LeaveGuard), findsNothing);
+
+      // Nothing unsaved: nothing is asked, and nothing closes on the way.
+      await _open(tester, controller, _upper);
+      expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+      await closeCurrentWindow();
+      await tester.pumpAndSettle();
+      expect(calls, ['closeWindow']);
+      expect(find.text('上层'), findsOneWidget);
+    });
+
+    testWidgets('is asked about while another page covers it, and one no '
+        'keeps all pages', (tester) async {
+      final controller = await edit(tester, change: false);
+      final upper = TextEditingController(text: '上面');
+      addTearDown(upper.dispose);
+      await _open(tester, controller, (_) => _Editor(upper));
+      // The page below is not built any more, but its work counts.
+      text.text = '新内容';
+      await tester.pumpAndSettle();
+      final left = goToPage(controller, AppPage.skin);
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      await answer(tester, '取消');
+      expect(await left, isFalse);
+      expect(controller.activePage, AppPage.input);
+      expect(find.text('上面'), findsOneWidget);
+      expect(find.byType(LeaveGuard, skipOffstage: false), findsNWidgets(2));
+
+      goToPage(controller, AppPage.skin).ignore();
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      await answer(tester, '放弃');
+      expectLeft(controller, AppPage.skin);
+    });
+
+    testWidgets('stays when the App itself changes the main page', (
+      tester,
+    ) async {
+      final controller = await edit(tester);
+      controller.selectPage(AppPage.library);
+      await tester.pumpAndSettle();
+      await answer(tester, '取消');
+      expectKept(controller, AppPage.library);
+      await tester.tap(find.byKey(const ValueKey('nav-library')).hitTestable());
+      await tester.pumpAndSettle();
+      await answer(tester, '放弃');
+      expectLeft(controller, AppPage.library);
+    });
+
+    testWidgets('without it everything leaves at once', (tester) async {
+      final controller = await edit(tester, change: false);
+      var left = false;
+      goToPage(controller, AppPage.skin).then((value) => left = value).ignore();
+      // Not a moment later: callers open the next page right after it.
+      expect(left, isTrue);
+      expect(controller.activePage, AppPage.skin);
+      await tester.pumpAndSettle();
+      expectLeft(controller, AppPage.skin);
+    });
+
+    testWidgets('stays when the question fails', (tester) async {
+      final controller = await _mount(tester);
+      await _open(
+        tester,
+        controller,
+        (_) => LeaveGuard(
+          dirty: () => true,
+          ask: () async => throw StateError('not saved'),
+          child: const PageScaffold(title: '编辑', children: []),
+        ),
+      );
+      expect(
+        await tester.binding.handleRequestAppExit(),
+        AppExitResponse.cancel,
+      );
+      expect(tester.takeException(), isStateError);
+      expect(await goToPage(controller, AppPage.skin), isFalse);
+      expect(tester.takeException(), isStateError);
+      expect(controller.activePage, AppPage.input);
+    });
   });
 }

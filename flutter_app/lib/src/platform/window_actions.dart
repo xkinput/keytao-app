@@ -20,7 +20,14 @@ SingleActivator? closeWindowShortcutFor(BridgePlatform platform) =>
       _ => null,
     };
 
+/// Asked before [closeCurrentWindow] closes the window of the App. False keeps
+/// it open.
+Future<bool> Function()? mayCloseCurrentWindow;
+
 Future<void> closeCurrentWindow() async {
+  if (mayCloseCurrentWindow case final ask?) {
+    if (!await ask()) return;
+  }
   try {
     await windowActionChannel.invokeMethod<void>('closeWindow');
   } on Object catch (_) {}
