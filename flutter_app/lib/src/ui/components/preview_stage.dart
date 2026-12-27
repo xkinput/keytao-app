@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
+import 'controls.dart' show touchSlop;
 import 'status.dart' show LoadingPulse;
 import 'surface.dart';
 
@@ -94,30 +95,40 @@ class PreviewStage extends StatelessWidget {
   Widget _content(BuildContext context) {
     final palette = AppPalette.of(context);
     final bar = showLabel || controls.isNotEmpty;
+    // Touch controls on Android add slop around their drawn box; absorb that
+    // slop into the margins so the bar and stage keep their prototype size.
+    final slop = controls.isEmpty ? 0.0 : touchSlop(context).top;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (bar)
           Container(
             constraints: BoxConstraints(
-              minHeight: AppDensity.of(context).control,
+              minHeight: AppDensity.of(context).control + 2 * slop,
             ),
-            margin: const EdgeInsets.only(top: AppSpace.s4),
-            padding: const EdgeInsets.only(
+            margin: EdgeInsets.only(top: AppSpace.s4 - slop),
+            padding: EdgeInsets.only(
               left: AppSpace.s12,
-              right: AppSpace.s4,
+              right: AppSpace.s4 - slop,
             ),
             child: Row(
-              spacing: AppSpace.s4,
+              spacing: math.max(0, AppSpace.s4 - 2 * slop),
               children: [
                 Expanded(
                   child: showLabel
-                      ? ExcludeSemantics(
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppType.label.copyWith(color: palette.muted),
+                      ? Padding(
+                          padding: EdgeInsets.only(
+                            right: slop > 0 ? AppSpace.s4 : 0,
+                          ),
+                          child: ExcludeSemantics(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppType.label.copyWith(
+                                color: palette.muted,
+                              ),
+                            ),
                           ),
                         )
                       : const SizedBox.shrink(),
@@ -130,7 +141,7 @@ class PreviewStage extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.fromLTRB(
               AppSpace.s8,
-              bar ? AppSpace.s4 : AppSpace.s8,
+              bar ? AppSpace.s4 - slop : AppSpace.s8,
               AppSpace.s8,
               AppSpace.s8,
             ),
