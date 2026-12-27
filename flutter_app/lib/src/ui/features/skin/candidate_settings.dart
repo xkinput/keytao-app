@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import 'fitted_segments.dart';
 import 'reset_slider.dart';
 import 'skin_values.dart';
 
@@ -26,7 +27,7 @@ class CandidateSettings extends StatelessWidget {
       children: [
         SettingTile(
           label: '候选模式',
-          control: Segmented<Object>(
+          control: FittedSegments<Object>(
             label: '候选模式',
             options: const {...orientations, _hidden: _hidden},
             value: hidden ? _hidden : values.orientation,

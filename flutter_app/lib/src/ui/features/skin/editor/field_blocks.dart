@@ -7,6 +7,7 @@ import '../../../../platform/theme_background.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../color_picker.dart';
+import '../fitted_segments.dart';
 import '../reset_slider.dart';
 import '../theme_background_preview.dart';
 import 'field_tile.dart';
@@ -289,7 +290,7 @@ class GradientBlock extends StatelessWidget {
     return FieldBlock(
       draft: draft,
       field: field,
-      control: Segmented<int>(
+      control: FittedSegments<int>(
         label: field.label,
         options: const {0: '无', 2: '双色', 3: '三色'},
         value: stops.length,

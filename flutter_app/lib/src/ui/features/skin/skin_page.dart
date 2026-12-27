@@ -10,6 +10,7 @@ import '../../shell_page.dart';
 import '../../theme_reveal.dart';
 import '../keyboard/keyboard_section.dart';
 import 'candidate_settings.dart';
+import 'fitted_segments.dart';
 import 'pinned_columns.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
@@ -90,7 +91,7 @@ class _SkinPageState extends State<SkinPage> {
     final chosen = _tab(c).value;
     final tab = tabs.contains(chosen) ? chosen : SkinTab.theme;
     final pane = [
-      Segmented<SkinTab>(
+      FittedSegments<SkinTab>(
         key: const ValueKey('skin-tabs'),
         label: '皮肤与键盘',
         full: true,
@@ -104,9 +105,7 @@ class _SkinPageState extends State<SkinPage> {
               ? ThemeLibrarySection(
                   controller: c,
                   quickSwitch: true,
-                  onEdit: c.canSaveTheme
-                      ? () => showThemeEditorDialog(context, controller: c)
-                      : null,
+                  onEdit: () => showThemeEditorDialog(context, controller: c),
                 )
               : PageSection(
                   title: '输入主题',
@@ -207,7 +206,7 @@ class _SkinPageState extends State<SkinPage> {
       children: [
         SettingTile(
           label: '外观',
-          control: Segmented<UiColorSchemeDto>(
+          control: FittedSegments<UiColorSchemeDto>(
             key: const ValueKey('skin-appearance'),
             label: '外观',
             options: const {

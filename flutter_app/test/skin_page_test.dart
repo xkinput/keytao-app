@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -134,6 +135,62 @@ void main() {
     });
   }
 
+  for (final width in [320.0, 1200.0]) {
+    testWidgets('nothing moves while a theme is being applied at $width', (
+      tester,
+    ) async {
+      final app = await _open(
+        tester,
+        platform: width < 600 ? BridgePlatform.ios : BridgePlatform.macOs,
+        size: Size(width, 1600),
+        textScale: 1.5,
+      );
+      List<Rect> places() => [
+        for (final button in [find.byType(AppButton), find.byType(ThemeCard)])
+          for (final element in button.evaluate())
+            tester.getRect(find.byElementPredicate((e) => e == element)),
+      ];
+      final before = places();
+      expect(find.widgetWithText(AppButton, '编辑主题'), findsOneWidget);
+      app.core.hold = Completer();
+      final other = tester
+          .widgetList<ThemeCard>(find.byType(ThemeCard))
+          .firstWhere((card) => !card.theme.current);
+      await tester.tap(byLabel('应用主题 ${other.theme.name}'));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(app.savingTheme, isTrue);
+      expect(places(), before);
+      app.core.hold!.complete();
+      await tester.pumpAndSettle();
+      expect(app.core.current, other.theme.id);
+      expect(places(), before);
+    });
+  }
+
+  testWidgets('a new font keeps the weight of each appearance', (tester) async {
+    final app = await _open(
+      tester,
+      size: const Size(1200, 1600),
+      setUp: (app) {
+        app.core
+          ..current = app.core.fork(app.core.theme).id
+          ..put('common.font.weight', 'regular', look: 'light')
+          ..put('common.font.weight', 'bold', look: 'dark');
+      },
+    );
+    await _tap(tester, find.text('字体'));
+    await _tap(tester, find.text('Kaiti SC'));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(app.core.calls, [
+      'update light common.font {"family":"Kaiti SC","weight":"regular"}',
+      'update dark common.font {"family":"Kaiti SC","weight":"bold"}',
+    ]);
+  });
+
   testWidgets('a thumb follows the finger and the previews every 80 ms', (
     tester,
   ) async {
@@ -230,7 +287,7 @@ void main() {
   });
 
   for (final (width, scale) in [
-    for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0])
+    for (final width in [320.0, 390.0, 700.0, 840.0, 900.0, 1000.0, 1440.0])
       for (final scale in [1.0, 1.5]) (width, scale),
   ]) {
     testWidgets('every part fits $width wide with text of $scale', (
@@ -248,6 +305,7 @@ void main() {
         if (tab == (phone ? SkinTab.candidate : SkinTab.feedback)) continue;
         await _tap(tester, find.text(tab.label));
         expect(tester.takeException(), isNull, reason: tab.label);
+        expect(cutSegments(tester), isEmpty, reason: tab.label);
       }
       await _tap(tester, find.text(SkinTab.theme.label));
       // The groups of the library, its menus and the pickers.

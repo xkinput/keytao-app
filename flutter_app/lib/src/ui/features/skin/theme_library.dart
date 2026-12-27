@@ -9,6 +9,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import 'fitted_segments.dart';
 import 'theme_actions.dart';
 import 'theme_cards.dart';
 import 'theme_thumbnail.dart';
@@ -403,19 +404,49 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     ],
   ];
 
-  @override
-  Widget build(BuildContext context) {
+  /// As in [PageSection], but a long name of a theme does not make it higher:
+  /// the cards below would move when a theme is applied.
+  Widget _header(BuildContext context) {
     final page = widget.quickSwitch;
-    return PageSection(
-      // A dialog has its own title.
-      title: page ? '输入主题' : _current?.name ?? ' ',
-      description: page ? _current?.name ?? ' ' : null,
-      trailing: [
+    final name = Text(
+      _current?.name ?? ' ',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: page
+          ? AppType.caption.copyWith(color: AppPalette.of(context).muted)
+          : AppType.title,
+    );
+    return Row(
+      spacing: AppSpace.s8,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // A dialog has its own title.
+              Semantics(
+                header: true,
+                child: page ? const Text('输入主题', style: AppType.title) : name,
+              ),
+              if (page) name,
+            ],
+          ),
+        ),
         if (widget.onEdit case final onEdit?)
           AppButton('编辑主题', icon: AppIcons.pencil, onPress: onEdit),
         AppMenuButton(label: '主题库操作', groups: _menu()),
       ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
       children: [
+        _header(context),
         if (_error case final error?)
           NoticeBanner(
             tone: Tone.error,
@@ -454,7 +485,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     ];
     final themes = themesOf(group);
     return [
-      Segmented<_Group>(
+      FittedSegments<_Group>(
         key: const ValueKey('theme-groups'),
         label: '主题分组',
         full: true,

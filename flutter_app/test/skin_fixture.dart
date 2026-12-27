@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
@@ -63,6 +66,28 @@ class SkinCore extends ShotCore {
   /// Whether an imported theme has the name of another one.
   bool conflict = false;
 
+  /// Set to keep the change of a theme waiting.
+  Completer<void>? hold;
+
+  /// What the editor shows after theme.yaml was edited by hand: a copy of the
+  /// current theme that gets its file with the next write.
+  SkinTheme? _handEdited;
+
+  void editByHand(String path, Object? value) {
+    final copy = fork(theme, name: '${theme.name} (copy)');
+    themes.remove(copy);
+    _write(copy.source, 'base', path, jsonEncode(value));
+    _handEdited = copy;
+  }
+
+  void _keepHandEdits() {
+    if (_handEdited case final copy?) {
+      themes.add(copy);
+      current = copy.id;
+      _handEdited = null;
+    }
+  }
+
   SkinTheme get theme => find(current);
   SkinTheme find(String id) => themes.firstWhere((theme) => theme.id == id);
 
@@ -82,9 +107,9 @@ class SkinCore extends ShotCore {
     return copy;
   }
 
-  /// Changes the current theme in the common layer.
-  void put(String path, Object? value) =>
-      _write(theme.source, 'base', path, jsonEncode(value));
+  /// Changes the current theme, in the common layer or for one [look].
+  void put(String path, Object? value, {String look = 'base'}) =>
+      _write(theme.source, look, path, jsonEncode(value));
 
   Future<T> _call<T>(String call, T Function() action) async {
     calls.add(call);
@@ -92,6 +117,7 @@ class SkinCore extends ShotCore {
       throw StateError('写入失败');
     }
     if (failAfter case final left?) failAfter = left - 1;
+    if (hold case final hold?) await hold.future;
     return action();
   }
 
@@ -151,7 +177,14 @@ class SkinCore extends ShotCore {
         return _call('settings', () => settings!);
       case #crateApiCoreApplyTheme:
         final id = text(#id);
-        return _call('apply $id', () => current = id);
+        return _call('apply $id', () {
+          // Reads the theme before it writes anything.
+          if (themes.every((theme) => theme.id != id)) {
+            throw StateError('Read theme source $id.yaml: No such file');
+          }
+          _keepHandEdits();
+          current = id;
+        });
       case #crateApiCoreDuplicateTheme:
         final id = text(#id);
         return _call('duplicate $id', () => fork(find(id)).id);
@@ -199,6 +232,7 @@ class SkinCore extends ShotCore {
         final target = text(#target), path = text(#path);
         final value = args[#valueJson] as String?;
         return _call('update $target $path $value', () {
+          _keepHandEdits();
           if (theme.builtIn) current = fork(theme).id;
           _write(theme.source, target, path, value);
           return jsonEncode(editor());
@@ -219,9 +253,9 @@ class SkinCore extends ShotCore {
 
   Map<String, dynamic> editor() => {
     // A copy, as from the core.
-    'source': _copy(theme.source),
-    'resolvedLight': resolve(theme.source, false),
-    'resolvedDark': resolve(theme.source, true),
+    'source': _copy((_handEdited ?? theme).source),
+    'resolvedLight': resolve((_handEdited ?? theme).source, false),
+    'resolvedDark': resolve((_handEdited ?? theme).source, true),
     'colorScheme': 'auto',
     'capabilities': phone
         ? {
@@ -358,6 +392,18 @@ Finder sliderOf(String label) => find
 
 double valueOf(WidgetTester tester, String slider) =>
     tester.widget<AppSlider>(sliderOf(slider)).value;
+
+/// The names in a [Segmented] that end in an ellipsis.
+List<String> cutSegments(WidgetTester tester) => [
+  for (final text in tester.renderObjectList<RenderParagraph>(
+    find.descendant(
+      of: find.byWidgetPredicate((widget) => widget is Segmented),
+      matching: find.byType(RichText),
+    ),
+  ))
+    if (text.getMaxIntrinsicWidth(double.infinity) > text.size.width + .5)
+      text.text.toPlainText(),
+];
 
 /// The App with [core] behind its theme pages.
 class SkinController extends ShotController {

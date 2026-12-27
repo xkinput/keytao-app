@@ -4,6 +4,7 @@ import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../color_picker.dart';
 import '../color_popover.dart';
+import '../fitted_segments.dart';
 import '../reset_slider.dart';
 import '../system_font_picker.dart';
 import 'field_blocks.dart';
@@ -138,7 +139,7 @@ class ThemeFieldTile extends StatelessWidget {
         ? (String value) => draft.set({field.path: value})
         : null;
     return options.length <= 3
-        ? Segmented(
+        ? FittedSegments(
             label: field.label,
             options: options,
             value: value,
@@ -181,7 +182,7 @@ class ThemeFieldTile extends StatelessWidget {
       for (final (index, path) in tempoPaths.indexed)
         draft.number(path, usual[index]),
     ];
-    return Segmented<String>(
+    return FittedSegments<String>(
       label: field.label,
       options: {for (final name in tempos.keys) name: name},
       value: tempos.entries
