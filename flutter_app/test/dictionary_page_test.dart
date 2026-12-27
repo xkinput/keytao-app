@@ -237,6 +237,36 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('a moved caret keeps the page of the list', (tester) async {
+    start();
+    useWideWindow(tester);
+    await open(tester);
+    Future<void> settled(int queries, String place) async {
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      expect(core.queries, hasLength(queries));
+      expect(find.text(place), findsOneWidget);
+    }
+
+    await tester.tap(find.bySemanticsLabel('下一页'));
+    await settled(2, '41–80 / 100');
+    await tester.tap(find.byType(EditableText));
+    await settled(2, '41–80 / 100');
+    await tester.enterText(find.byType(EditableText), 'c');
+    await settled(3, '1–40 / 100');
+    await tester.tap(find.bySemanticsLabel('下一页'));
+    await settled(4, '41–80 / 100');
+    await tester.tap(find.byType(EditableText));
+    await tester.sendKeyEvent(LogicalKeyboardKey.home);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await settled(4, '41–80 / 100');
+    // Typed and taken back before the list was read: it is read once more.
+    await tester.enterText(find.byType(EditableText), 'c1');
+    await tester.pump();
+    await tester.enterText(find.byType(EditableText), 'c');
+    await settled(5, '1–40 / 100');
+  });
+
   testWidgets('Enter that ends a composition does not search', (tester) async {
     start();
     useWideWindow(tester);

@@ -9,6 +9,9 @@ const _pageSize = 40;
 abstract class _DictionaryLogic extends State<DictionaryEditor> {
   late final _search = TextEditingController(text: widget.initialCode);
   Timer? _debounce;
+
+  /// The text of the search that was sent last.
+  String? _searched;
   int _request = 0;
   int _offset = 0;
   String? _table;
@@ -147,6 +150,7 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
     final schema = _schema;
     if (schema == null) return;
     final request = ++_request;
+    _searched = _search.text;
     setState(() {
       _loading = true;
       _error = null;
@@ -157,7 +161,7 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
       final page = await core.browseDictionary(
         package: _package,
         schema: schema,
-        query: _search.text.trim(),
+        query: _searched!.trim(),
         exactCode: false,
         offset: offset,
         limit: _pageSize,
@@ -181,7 +185,8 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
   }
 
   void _searchChanged() {
-    if (_schema == null) return;
+    // Called for a moved caret too.
+    if (_schema == null || _search.text == _searched) return;
     _debounce?.cancel();
     ++_request;
     setState(() {
