@@ -887,7 +887,7 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
     })
 }
 
-const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+pub(crate) const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
 const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const QUICK_ADD_IME_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
@@ -900,7 +900,12 @@ const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请
 ///   2. `core.user_words` in-process mutex
 ///   3. `runtime_materialize::lock_runtime(&runtime, ...)` (`.keytao-materialize.lock`)
 ///   4. `UserWordsLock` on control root (`root/.keytao-user-words.lock`)
-///   5. `UserWordsLock` on runtime dir (`runtime/<pkg>/.keytao-user-words.lock`)
+///   5. `UserWordsLock` on runtime dir (`runtime/<pkg>/.keytao-user-words.lock`,
+///      used only by non-KeyTao schemes with a root mirror and `apply_quick_add_to_runtime`)
+///
+/// For KeyTao schemes, App and IME write only the control root dictionary under
+/// `UserWordsLock`; deployment (`runtime_materialize`) is the sole writer of
+/// `runtime/<pkg>/keytao.user.dict.yaml` and `keytao.user.remove.txt`.
 ///
 /// Inner read-modify-write helpers take `&UserWordsLock` so the type system
 /// guarantees the lock is acquired once at the outer writer boundary before
@@ -2094,12 +2099,27 @@ fn append_quick_add_file_locked(
     Ok(false)
 }
 
-fn quick_add_needs_deploy(already_exists: bool, using_libjd: bool, runtime_write_failed: bool) -> bool {
-    runtime_write_failed || (!already_exists && !using_libjd)
+fn restore_file_bytes_locked(path: &Path, bytes: &[u8], lock: &UserWordsLock) -> Result<(), CoreError> {
+    lock.assert_covers(path);
+    let parent = lock_dir_for(path);
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    copy_existing_permissions(path, temporary.as_file())?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| CoreError::Io(error.error))?;
+    Ok(())
 }
 
 /// Fast IME-side quick add used by the native mobile popup (e.g. `ozz`) without
 /// requiring a full Flutter engine or overlay window permission.
+///
+/// For KeyTao schemes, only the control-root dictionary is written (under one
+/// `UserWordsLock` with a 1 s limit); deployment copies it into `runtime/<pkg>`
+/// or refreshes `libjd` so runtime never diverges into a `runtime_overrides`
+/// fork. Non-KeyTao schemes with both root and runtime files lock `root -> runtime`
+/// under one shared 1 s deadline and roll back root if the runtime write fails.
 pub fn quick_add_ime_user_word(
     root: &Path,
     package_key: Option<&str>,
@@ -2127,14 +2147,7 @@ pub fn quick_add_ime_user_word(
 
     let (primary_file, secondary_runtime_file, dict_name, primary_is_root) = if is_keytao {
         let control_file = root.join(crate::account::USER_DICTIONARY);
-        let runtime_file = if runtime_user_dir != root && runtime_user_dir.is_dir() {
-            let candidate = runtime_user_dir.join(crate::account::USER_DICTIONARY);
-            (candidate.is_file() || runtime_user_dir.join("keytao.extended.dict.yaml").is_file())
-                .then_some(candidate)
-        } else {
-            None
-        };
-        (control_file, runtime_file, "keytao.user".to_string(), true)
+        (control_file, None, "keytao.user".to_string(), true)
     } else {
         let mut candidate_files: Vec<PathBuf> = Vec::new();
         if let Some(s) = schema {
@@ -2201,28 +2214,36 @@ pub fn quick_add_ime_user_word(
         None
     };
 
+    let primary_backup = if secondary_runtime_file.is_some() {
+        Some(fs::read(&primary_file)?)
+    } else {
+        None
+    };
+
     let already_exists =
         append_quick_add_file_locked(&primary_file, &dict_name, word, &code, &primary_lock)?;
     if is_keytao {
         let _ = crate::account::ensure_user_dictionary_imports(root);
     }
 
-    let mut runtime_write_failed = false;
     if let (Some(rt_path), Some(rt_lock)) = (&secondary_runtime_file, &secondary_lock)
         && let Err(error) = append_quick_add_file_locked(rt_path, &dict_name, word, &code, rt_lock)
     {
-        tracing::warn!(
-            %error,
-            path = %rt_path.display(),
-            "Failed to update runtime user dictionary copy after writing control root"
-        );
-        runtime_write_failed = true;
+        if let Some(previous) = &primary_backup
+            && let Err(restore_error) =
+                restore_file_bytes_locked(&primary_file, previous, &primary_lock)
+        {
+            tracing::warn!(
+                %restore_error,
+                path = %primary_file.display(),
+                "Failed to roll back control-root user dictionary after runtime quick-add failure"
+            );
+        }
+        return Err(error);
     }
 
-    let using_libjd =
-        crate::libjd::input_engine(root) == keytao_core::engine_choice::PackageEngine::Libjd;
-    let needs_deploy = quick_add_needs_deploy(already_exists, using_libjd, runtime_write_failed);
-    if !already_exists || runtime_write_failed {
+    let needs_deploy = !already_exists;
+    if !already_exists && !is_keytao {
         let _ = keytao_core::ReloadStamp::write(root);
     }
     let message = if already_exists {
@@ -4664,48 +4685,67 @@ mod tests {
     }
 
     #[test]
-    fn quick_add_ime_locks_root_then_runtime_atomically_and_flags_runtime_failure() {
+    fn quick_add_ime_keytao_writes_root_only_and_non_keytao_rolls_back_on_runtime_failure() {
         use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
 
-        // Case 1 (keytao): runtime lock held -> error within ~1s, NEITHER root nor runtime written.
+        // Case 1 (keytao): writes ONLY control root (never touches runtime, even if runtime is locked
+        // or corrupted) and always reports needs_deploy = true for a newly added word.
         let kt_root = dir.path().join("kt-root");
         let kt_rt = setup_isolated_root(&kt_root, "builtin/keytao");
         let kt_header = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n已有\tyy\n";
         fs::write(kt_root.join("keytao.user.dict.yaml"), kt_header).unwrap();
-        fs::write(kt_rt.join("keytao.user.dict.yaml"), kt_header).unwrap();
+        fs::write(kt_rt.join("keytao.user.dict.yaml"), b"\xff\xfeinvalid").unwrap();
 
-        let (mut holder, _out, mut stdin) = spawn_child_worker("hold_lock", &kt_rt, None);
-        let started = std::time::Instant::now();
-        let err = quick_add_ime_user_word(
+        // Holding runtime lock does NOT block keytao quick-add; holding root lock DOES (1 s).
+        let (mut rt_holder, _out, mut rt_stdin) = spawn_child_worker("hold_lock", &kt_rt, None);
+        let res = quick_add_ime_user_word(
             &kt_root,
             Some("builtin/keytao"),
             Some("keytao"),
             "新词",
             "xc",
         )
+        .unwrap();
+        assert!(!res.already_exists);
+        assert!(res.needs_deploy);
+        assert!(
+            fs::read_to_string(kt_root.join("keytao.user.dict.yaml"))
+                .unwrap()
+                .contains("新词\txc")
+        );
+        // Runtime copy was untouched by quick_add_ime_user_word.
+        assert_eq!(
+            fs::read(kt_rt.join("keytao.user.dict.yaml")).unwrap(),
+            b"\xff\xfeinvalid"
+        );
+        let _ = writeln!(rt_stdin, "RELEASE");
+        drop(rt_stdin);
+        let _ = rt_holder.wait();
+
+        // Holding root lock causes keytao quick-add to fail after ~1s with root unchanged.
+        let before_root = fs::read_to_string(kt_root.join("keytao.user.dict.yaml")).unwrap();
+        let (mut root_holder, _out, mut root_stdin) =
+            spawn_child_worker("hold_lock", &kt_root, None);
+        let started = std::time::Instant::now();
+        let err = quick_add_ime_user_word(
+            &kt_root,
+            Some("builtin/keytao"),
+            Some("keytao"),
+            "锁词",
+            "sc",
+        )
         .unwrap_err()
         .to_string();
         let elapsed = started.elapsed();
-        let _ = writeln!(stdin, "RELEASE");
-        drop(stdin);
-        let _ = holder.wait();
-        assert!(
-            err.contains(USER_WORDS_LOCK_BUSY_MESSAGE),
-            "expected busy lock error, got {err}"
-        );
-        assert!(
-            elapsed >= std::time::Duration::from_millis(800),
-            "expected ~1s shared wait, got {elapsed:?}"
-        );
+        let _ = writeln!(root_stdin, "RELEASE");
+        drop(root_stdin);
+        let _ = root_holder.wait();
+        assert!(err.contains(USER_WORDS_LOCK_BUSY_MESSAGE), "{err}");
+        assert!(elapsed >= std::time::Duration::from_millis(800));
         assert_eq!(
             fs::read_to_string(kt_root.join("keytao.user.dict.yaml")).unwrap(),
-            kt_header,
-            "root must remain unchanged when runtime lock is busy"
-        );
-        assert_eq!(
-            fs::read_to_string(kt_rt.join("keytao.user.dict.yaml")).unwrap(),
-            kt_header
+            before_root
         );
 
         // Case 2 (non-keytao txjx with root file): root lock held -> error, NEITHER file written.
@@ -4732,29 +4772,19 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(tx_rt.join("txjx.user.dict.yaml")).unwrap(),
-            tx_header,
-            "runtime must remain unchanged when root lock is busy"
+            tx_header
         );
 
-        // Case 3: runtime write fails after root write succeeds -> word saved in root, needs_deploy == true.
-        fs::write(kt_rt.join("keytao.user.dict.yaml"), b"\xff\xfeinvalid").unwrap();
-        let res = quick_add_ime_user_word(
-            &kt_root,
-            Some("builtin/keytao"),
-            Some("keytao"),
-            "留根词",
-            "lgc",
-        )
-        .unwrap();
-        assert!(!res.already_exists);
-        assert!(res.needs_deploy, "runtime write failure must request deploy");
-        assert!(quick_add_needs_deploy(false, true, true));
-        assert!(quick_add_needs_deploy(true, true, true));
-        assert!(!quick_add_needs_deploy(false, true, false));
-        assert!(
-            fs::read_to_string(kt_root.join("keytao.user.dict.yaml"))
-                .unwrap()
-                .contains("留根词\tlgc")
+        // Case 3 (rev_probe_2b): non-keytao txjx with root + runtime file where runtime write fails
+        // -> root is rolled back under lock and Err is returned (no false "added").
+        fs::write(tx_rt.join("txjx.user.dict.yaml"), b"\xff\xfeinvalid").unwrap();
+        let err = quick_add_ime_user_word(&tx_root, Some("txjx"), Some("txjx"), "回滚词", "hgc")
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read_to_string(tx_root.join("txjx.user.dict.yaml")).unwrap(),
+            tx_header,
+            "non-keytao root mirror must be rolled back when runtime write fails"
         );
 
         // Case 4: runtime-only scheme (no file in control root) writes only runtime file.
@@ -4782,22 +4812,16 @@ mod tests {
     fn waiting_writer_never_recreates_removed_runtime_dir() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("removed-rt-root");
-        let runtime_dir = setup_isolated_root(&root, "builtin/keytao");
-        let header = "---\nname: keytao.user\n...\n原词\tyc\n";
-        fs::write(root.join("keytao.user.dict.yaml"), header).unwrap();
-        fs::write(runtime_dir.join("keytao.user.dict.yaml"), header).unwrap();
+        let runtime_dir = setup_isolated_root(&root, "txjx");
+        let header = "---\nname: txjx.user\n...\n原词\tyc\n";
+        fs::write(root.join("txjx.user.dict.yaml"), header).unwrap();
+        fs::write(runtime_dir.join("txjx.user.dict.yaml"), header).unwrap();
 
         let held =
             crate::package_fs::file_lease(&runtime_dir.join(USER_WORDS_LOCK_FILE), false).unwrap();
         let root_clone = root.clone();
         let waiter = std::thread::spawn(move || {
-            quick_add_ime_user_word(
-                &root_clone,
-                Some("builtin/keytao"),
-                Some("keytao"),
-                "不建半目录",
-                "bjbml",
-            )
+            quick_add_ime_user_word(&root_clone, Some("txjx"), Some("txjx"), "不建半目录", "bjbml")
         });
 
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -4852,5 +4876,108 @@ mod tests {
         let remaining = list_user_words(&core, "keytao", root).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].word, "自造词");
+    }
+
+    #[test]
+    fn keytao_quick_add_never_detaches_runtime_from_app_edits() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.schema.yaml",
+                    "schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n",
+                ),
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+                ),
+            ],
+        );
+        let root = dir.path().join("root");
+        let bundled = dir.path().join("bundled");
+        fs::create_dir_all(&bundled).unwrap();
+        let rt = setup_isolated_root(&root, "builtin/keytao");
+        let sources = || {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                "keytao.schema.yaml".to_string(),
+                b"schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n"
+                    .to_vec(),
+            );
+            m.insert(
+                "keytao.extended.dict.yaml".to_string(),
+                b"---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n".to_vec(),
+            );
+            m
+        };
+        let initial = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n原词\tyc\n";
+        fs::write(root.join("keytao.user.dict.yaml"), initial).unwrap();
+
+        // 1. Materialize
+        crate::runtime_materialize::prepare_runtime_for_test(
+            &root,
+            &bundled,
+            "builtin/keytao",
+            sources(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 2. Quick add A (IME popup writes control root only and requests deploy)
+        let qa = quick_add_ime_user_word(&root, Some("builtin/keytao"), Some("keytao"), "词A", "ca")
+            .unwrap();
+        assert!(qa.needs_deploy);
+
+        // 3. Materialize (deployment copies root into runtime without creating runtime_overrides)
+        crate::runtime_materialize::prepare_runtime_for_test(
+            &root,
+            &bundled,
+            "builtin/keytao",
+            sources(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            fs::read_to_string(rt.join("keytao.user.dict.yaml"))
+                .unwrap()
+                .contains("词A\tca")
+        );
+
+        // 4. App adds B and deletes A
+        add_user_word(&core, "keytao", &root, "词B", "cb", None).unwrap();
+        let word_a = list_user_words(&core, "keytao", &root)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.word == "词A")
+            .unwrap();
+        delete_user_word(
+            &core,
+            "keytao",
+            &root,
+            word_a.id,
+            &word_a.word,
+            &word_a.code,
+            word_a.weight.as_deref(),
+            word_a.remove,
+        )
+        .unwrap();
+
+        // 5. Materialize: B must be in runtime and A must NOT be in runtime.
+        crate::runtime_materialize::prepare_runtime_for_test(
+            &root,
+            &bundled,
+            "builtin/keytao",
+            sources(),
+            None,
+            None,
+        )
+        .unwrap();
+        let rt_text = fs::read_to_string(rt.join("keytao.user.dict.yaml")).unwrap();
+        assert!(rt_text.contains("词B\tcb"), "B missing from runtime:\n{rt_text}");
+        assert!(!rt_text.contains("词A\tca"), "A still in runtime:\n{rt_text}");
     }
 }

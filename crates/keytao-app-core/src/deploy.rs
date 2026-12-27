@@ -1533,6 +1533,110 @@ pub(crate) fn isolated_plan_lock(root: &Path) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
+/// Standalone Android deployment entry point used when the IME triggers
+/// `KeytaoRimeDeployClient.deploy` without the Flutter App having written an
+/// Android deploy plan (App not running, or a queued second batch after an
+/// in-flight App deploy claimed its plan file).
+#[cfg(target_os = "android")]
+pub(crate) fn deploy_active_package_standalone(data_dir: &Path, root: &Path) -> Result<(), String> {
+    deploy_active_package_standalone_with(
+        data_dir,
+        root,
+        |root, shared, targets, on_progress| {
+            keytao_core::isolated_deploy::deploy_packages(root, shared, None, targets, on_progress)
+        },
+    )
+}
+
+#[cfg(any(target_os = "android", test))]
+fn deploy_active_package_standalone_with(
+    data_dir: &Path,
+    root: &Path,
+    deploy_rime: impl FnOnce(
+        &Path,
+        &Path,
+        &[PackageDeployTarget],
+        &mut dyn FnMut(DeployProgress),
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    struct NoopSink;
+    impl crate::EventSink for NoopSink {
+        fn emit(&self, _event: CoreEvent) {}
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let plan_lock = loop {
+        match isolated_plan_lock(root) {
+            Ok(lock) => break lock,
+            Err(error)
+                if error.contains("WouldBlock")
+                    || error.contains("would block")
+                    || error.contains("Resource temporarily unavailable") =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let shared = root.join("rime-data");
+    let core = Core::new_with_runtime(
+        crate::AppEnv {
+            data_dir: data_dir.to_path_buf(),
+            cache_dir: data_dir.join("cache"),
+            resource_dir: shared.clone(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            platform: crate::Platform::Android,
+        },
+        std::sync::Arc::new(NoopSink),
+        crate::AppRuntime::Flutter,
+    )
+    .map_err(|error| error.to_string())?;
+    let active = RuntimeDirs::active_package_key(root);
+    if let Some(key) = active.as_deref()
+        && keytao_core::engine_choice::read(root, Some(key))
+            == keytao_core::engine_choice::PackageEngine::LibjdEngine
+        && crate::libjd::imported_package_ready(&core, key)
+    {
+        // Release plan_lock before refresh_package, which may take isolated_plan_lock on restore.
+        drop(plan_lock);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("create runtime for libjd refresh: {error}"))?;
+        rt.block_on(crate::libjd::refresh_package(&core, root, key, None))
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    let (targets, _stages) =
+        crate::runtime_materialize::prepare_deploy_targets(&core, root, &shared, active.as_deref())
+            .map_err(|error| error.to_string())?;
+    if targets.is_empty() {
+        return Err("没有可部署的方案包".into());
+    }
+    let mut stamp_error = None;
+    let mut on_progress = |progress: DeployProgress| {
+        if progress.step == DeployStep::Done
+            && RuntimeDirs::active_package_key(root).as_deref()
+                == Some(progress.package_key.as_str())
+        {
+            stamp_error = keytao_core::ReloadStamp::write_package(root, &progress.package_key)
+                .err()
+                .map(|error| format!("系统输入法重载通知失败：{error}"));
+        }
+    };
+    let result = deploy_rime(root, &shared, &targets, &mut on_progress);
+    drop(plan_lock);
+    let errors: Vec<String> = [result.err(), stamp_error].into_iter().flatten().collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub async fn rime_deploy_default(
     core: &Core,
@@ -2053,6 +2157,77 @@ mod tests {
 
         assert!(root.join(".keytao-logo/keytao.png").is_file());
         assert!(root.join(".keytao-logo/rime_ice.png").is_file());
+    }
+
+    #[test]
+    fn standalone_android_deploy_materializes_quick_added_word_without_plan_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("root");
+        let shared = root.join("rime-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+        std::fs::write(
+            shared.join("keytao.schema.yaml"),
+            "schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("keytao.extended.dict.yaml"),
+            "---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n",
+        )
+        .unwrap();
+        let marker = root.join(RuntimeDirs::MIGRATION_MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "version": RuntimeDirs::MIGRATION_VERSION,
+                "runtime_package": "builtin/keytao",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::user_words::quick_add_ime_user_word(
+            &root,
+            Some("builtin/keytao"),
+            Some("keytao"),
+            "离线快加",
+            "lxkj",
+        )
+        .unwrap();
+
+        let mut saw_staged_word = false;
+        deploy_active_package_standalone_with(
+            &data_dir,
+            &root,
+            |root, _shared, targets, on_progress| {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].package_key, "builtin/keytao");
+                let stage_name = targets[0].staged_inputs.as_deref().unwrap();
+                let rt = RuntimeDirs::isolated_user_data_dir(root, "builtin/keytao").unwrap();
+                let staged_dict = std::fs::read_to_string(
+                    rt.join(stage_name).join("keytao.user.dict.yaml"),
+                )
+                .unwrap();
+                saw_staged_word = staged_dict.contains("离线快加\tlxkj");
+                on_progress(DeployProgress {
+                    package_key: "builtin/keytao".into(),
+                    package_name: targets[0].package_name.clone(),
+                    index: 1,
+                    total: 1,
+                    step: DeployStep::Done,
+                    error: None,
+                    legacy_message: None,
+                    queued_package_keys: Vec::new(),
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(saw_staged_word);
+        assert!(keytao_core::ReloadStamp::path(&root).is_file());
     }
 }
 

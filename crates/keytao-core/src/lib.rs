@@ -160,7 +160,10 @@ pub use runtime_libjd::active_libjd_schema;
 #[cfg(target_os = "linux")]
 pub use runtime_libjd::LIBJD_DICTIONARY_MISSING;
 #[cfg(target_os = "android")]
-pub use runtime_libjd::{android_libjd_enabled, android_libjd_ready, set_android_libjd_data_root};
+pub use runtime_libjd::{
+    android_libjd_data_root, android_libjd_enabled, android_libjd_ready,
+    set_android_libjd_data_root,
+};
 
 #[cfg(any(
     target_os = "linux",

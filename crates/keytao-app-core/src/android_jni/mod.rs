@@ -1145,6 +1145,14 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDeployP
                 return Err("scheme directory migration is required before deployment".to_string());
             }
             let plan = root.join(ANDROID_DEPLOY_PLAN_FILE);
+            if !plan.try_exists().map_err(|error| error.to_string())? {
+                // Standalone IME-triggered deploy (App not running, or queued second batch
+                // after an in-flight App deploy already claimed its plan file).
+                let data_dir = keytao_core::android_libjd_data_root()
+                    .ok_or("missing Android app data directory")?;
+                crate::deploy::deploy_active_package_standalone(data_dir, &root)?;
+                return Ok(String::new());
+            }
             let journal = root.join(ANDROID_DEPLOY_PROGRESS_FILE);
             for path in [&plan, &journal] {
                 if !std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
