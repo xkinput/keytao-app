@@ -5,34 +5,31 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/model_parameters.dart';
+import 'package:keytao/src/ui/features/input/model_settings.dart';
 import 'package:keytao/src/ui/features/input/schema_selection.dart';
+import 'package:keytao/src/ui/features/input/scheme_filters.dart';
+import 'package:keytao/src/ui/features/library/cloud_transfer.dart';
 
 import '../scheme_menu.dart' hide settle;
 import 'shots.dart';
 
-const _git = 'local-git-demo';
+const _moran = 'local-git-moran';
 
 /// Without a network.
 class _Core extends ShotCore {
   @override
   Future<ReleaseInfoDto> crateApiCoreFetchLatestRelease() async =>
-      throw '无法连接到 GitHub 和 Gitee';
+      throw '无法连接到下载服务';
 }
 
-/// The App with a few schemes more, and what the dialogs read.
+BigInt _mb(double size) => BigInt.from((size * 1024 * 1024).round());
+
+/// The App with the schemes of the prototype, and what the dialogs read.
 class _Controller extends ShotController {
   _Controller(super.platform) {
-    availableVersions['txjx'] = '2026.11.29';
-    schemaSwitches = [
-      ...schemaSwitches,
-      const SchemaSwitchDto(
-        schemaId: 'keytao',
-        name: 'charset',
-        states: ['常用字', '通用字', '全部汉字'],
-        options: ['common', 'general', 'all'],
-        value: 0,
-      ),
-    ];
+    final logo = installedPackages.first.logoPath;
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
@@ -40,79 +37,146 @@ class _Controller extends ShotController {
         version: '2026.09.26',
         active: true,
         hasPackageZip: true,
-        logoPath: installedPackages.first.logoPath,
+        supportsUserWords: true,
+        logoPath: logo,
       ),
-      for (final package in installedPackages)
-        if (package.schemeKey != 'keytao') package,
+      InstalledPackageDto(
+        schemeKey: 'local-flypy',
+        source: 'local',
+        displayName: '小鹤双拼',
+        active: false,
+        hasPackageZip: true,
+        buildCacheBytes: _mb(12.6),
+      ),
       const InstalledPackageDto(
-        schemeKey: _git,
+        schemeKey: _moran,
         source: 'git',
-        displayName: '进化键道',
-        version: '90fea1d09811',
+        displayName: '魔然',
+        version: '2026.11.02',
         active: false,
         hasPackageZip: true,
         git: GitSchemeConfigDto(
-          repoUrl: 'https://example.org/evo',
-          mode: 'branch',
-          branch: 'main',
+          repoUrl: 'https://github.com/rimeinn/rime-moran',
+          mode: 'release',
         ),
       ),
+      InstalledPackageDto(
+        schemeKey: 'xmjd',
+        version: '2026.11.30',
+        active: false,
+        hasPackageZip: true,
+        supportsUserWords: true,
+        buildCacheBytes: _mb(31.4),
+      ),
+      InstalledPackageDto(
+        schemeKey: 'txjx',
+        version: '2026.12.02',
+        active: false,
+        hasPackageZip: true,
+        supportsUserWords: true,
+        buildCacheBytes: _mb(28.9),
+      ),
     ];
+    schemeUpdates = const [
+      SchemeUpdateDto(
+        schemeKey: _moran,
+        installedVersion: '2026.11.02',
+        latestVersion: '2026.12.21',
+        hasUpdate: true,
+      ),
+    ];
+    latestRelease = ReleaseInfoDto(
+      version: '2026.09.26',
+      name: '2026.09.26',
+      publishedAt: '',
+      body: _news,
+      gitee: latestRelease!.gitee,
+    );
+    addon = const AddonStatusDto(
+      installed: false,
+      deployed: false,
+      version: '',
+      englishAvailable: false,
+    );
+    wanxiang = addon;
+    for (final slot in rimeAddons.values) {
+      slot.status = addon;
+    }
+    rimeAddons['rime_ice']!.status = const AddonStatusDto(
+      installed: true,
+      deployed: true,
+      version: '2026.12.08',
+      englishAvailable: false,
+    );
     rimeSyncSettings = RimeSyncSettingsDto(
-      installationId: 'demo',
+      installationId: '5f0c2a9e-3b41-4c57-9d1e-7a20c48b6f13',
       syncDir: '',
-      effectiveSyncDir: '',
-      defaultSyncDir: '',
+      effectiveSyncDir: '~/Library/Rime/sync',
+      defaultSyncDir: '~/Library/Rime/sync',
       packageSyncDir: '',
       lastSyncAt: BigInt.from(
-        DateTime(2026, 9, 28, 21, 40).millisecondsSinceEpoch,
+        DateTime(2026, 12, 26, 21, 40).millisecondsSinceEpoch,
       ),
     );
-    schemas = const [
-      SchemaDto(id: 'keytao', name: '键道6'),
-      SchemaDto(id: 'keytao-dz', name: '键道6单字'),
-    ];
+    schemas = const [SchemaDto(id: 'keytao', name: '键道6')];
     currentSchemaId = 'keytao';
-    this.isolatedPackages = const [
-      IsolatedPackageDto(
-        packageKey: 'keytao',
-        displayName: '键道6',
-        active: true,
-        ready: true,
-        schemas: [SchemaDto(id: 'keytao', name: '键道6')],
-      ),
-      IsolatedPackageDto(
-        packageKey: 'xmjd',
-        displayName: '星猫键道',
-        active: false,
-        ready: false,
-        schemas: [SchemaDto(id: 'xmjd6', name: '星猫键道')],
-      ),
+    this.isolatedPackages = [
+      for (final (key, name, schemas) in const [
+        ('keytao', '键道6', [('keytao', '键道6')]),
+        ('local-flypy', '小鹤双拼', [('double_pinyin_flypy', '小鹤双拼')]),
+        (_moran, '魔然', _moranSchemas),
+        ('xmjd', '星猫键道·顶功', [('xmjd', '星猫键道·顶功')]),
+        ('txjx', '天行键', [('txjx', '天行键')]),
+        ('rime_ice', '雾凇拼音', _iceSchemas),
+      ])
+        IsolatedPackageDto(
+          packageKey: key,
+          displayName: name,
+          active: key == 'keytao',
+          ready: true,
+          schemas: [
+            for (final (id, name) in schemas) SchemaDto(id: id, name: name),
+          ],
+        ),
     ];
     grammarModels = GrammarModelsOverviewDto(
       available: true,
       packageModels: const {},
       models: [
         for (final model in effectiveGrammarModels)
-          if (model.id == AppController.wanxiangHansModelId)
-            GrammarModelItemDto(
-              id: model.id,
-              name: model.name,
-              shortName: model.shortName,
-              description: model.description,
-              repoUrl: model.repoUrl,
-              installed: true,
-              version: 'LTS',
-              size: model.size,
-              parameters: _parameters,
-            )
-          else
-            model,
+          GrammarModelItemDto(
+            id: model.id,
+            name: model.name,
+            shortName: model.shortName,
+            description: model.description,
+            repoUrl: model.repoUrl,
+            installed: model.id.contains('hans'),
+            version: model.id.contains('hans') ? 'LTS' : '',
+            size: model.size,
+            parameters: model.id.startsWith('wanxiang')
+                ? _parameters
+                : _smallParameters,
+          ),
+        for (final (id, size) in const [('25m', 24.3), ('4m', 4.3)])
+          GrammarModelItemDto(
+            id: 'metasequoia-$id',
+            name: '水杉候选重排（${id.toUpperCase()}）',
+            shortName: '水杉 ${id.toUpperCase()}',
+            description:
+                '适合简体全拼、双拼整句。首选为自动组句时，根据上文在多个完整候选中择优。'
+                '精确命中的词条保留原序。可与语法模型同时开启。',
+            repoUrl: 'https://example.invalid/metasequoia',
+            installed: false,
+            version: '',
+            size: _mb(size),
+          ),
       ],
     );
   }
 
-  final availableVersions = <String, String>{};
+  /// The prototype shows the notice in a state of its own.
+  @override
+  List<SchemeUpdateDto> get visibleSchemeUpdates => const [];
 
   /// While the App starts.
   String? starting;
@@ -120,8 +184,20 @@ class _Controller extends ShotController {
   String? get startupStatus => starting;
 
   @override
-  String? latestSchemeVersionFor(String key) =>
-      availableVersions[key] ?? super.latestSchemeVersionFor(key);
+  List<InstalledPackageDto> get rememberedGitSchemes => const [
+    InstalledPackageDto(
+      schemeKey: 'local-git-tiger',
+      source: 'git',
+      displayName: '虎码',
+      active: false,
+      inUse: false,
+      hasPackageZip: false,
+      git: GitSchemeConfigDto(
+        repoUrl: 'https://gitee.com/rime-huma/tiger',
+        mode: 'release',
+      ),
+    ),
+  ];
 
   @override
   bool shouldFetchRemoteSchemeLogo(
@@ -133,82 +209,218 @@ class _Controller extends ShotController {
   @override
   Future<void> refreshSchemas() async {}
 
+  /// What the dialogs of one package say: the state of the prototype.
+  String? packageCase;
+
   @override
   Future<List<PackageSchemaDto>> packageSchemas(
     String key, {
     bool includeModelTranslators = false,
-  }) async => const [
-    PackageSchemaDto(
-      id: 'keytao',
-      name: '键道6',
-      selected: true,
-      translators: ['table_translator'],
-      defaultGrammarLanguage: 'models/word',
-      bundledModelFiles: {},
-    ),
-    PackageSchemaDto(id: 'keytao-dz', name: '键道6单字', selected: true),
-    PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: false),
-  ];
+  }) async {
+    const essay = 'zh-hans-t-essay-bgw';
+    final moran = key == _moran;
+    return [
+      if (packageCase != 'nothing')
+        for (final (i, (id, name))
+            in (moran ? _moranSchemas : _iceSchemas).indexed)
+          PackageSchemaDto(
+            id: id,
+            name: name,
+            // The dialog of the models lists the chosen ones only.
+            selected: i == 0 || includeModelTranslators,
+            translators: const ['script_translator'],
+            defaultGrammarLanguage: moran ? essay : null,
+            bundledModelFiles: {
+              if (moran) ...{
+                if (packageCase != 'missing') '$essay.gram': _mb(39),
+                if (packageCase == null) 'zh-hant-t-essay-bgc.gram': _mb(39.5),
+              },
+            },
+          ),
+    ];
+  }
+
+  @override
+  Future<bool> setSchemaModelParameters(
+    String packageKey,
+    String schemaId,
+    String modelId,
+    Map<String, int> parameters,
+  ) async => false;
+
+  /// The upload shows its files, the download breaks off.
+  @override
+  Future<Map<String, dynamic>?> previewCloudPackage(String key) async => {
+    'archive_size': 4 * 1024 * 1024,
+    'sha256': 'demo',
+    'files': [
+      'keytao.schema.yaml',
+      'keytao.dict.yaml',
+      'keytao.phrases.dict.yaml',
+      'keytao.single.dict.yaml',
+      'opencc/emoji.json',
+    ],
+  };
+  @override
+  Future<bool> uploadCloudPackage(String key, {String? expectedSha256}) async =>
+      throw '上传失败：网络连接已中断';
+  @override
+  Future<bool> downloadCloudPackage(String id) async => throw '下载失败：网络连接已中断';
+
+  @override
+  Future<bool> open(String url) async => false;
+
+  @override
+  Future<bool> trashPackageOrphans(
+    List<PackageOrphanFileDto> files, [
+    List<PackageKeptBackupDto> keptBackups = const [],
+  ]) async => false;
 
   @override
   Future<PackageOrphanReportDto> packageOrphanReport() async =>
       PackageOrphanReportDto(
         files: [
           for (final (path, size) in const [
-            ('xmjd6/xmjd6.custom.yaml', 1024),
-            ('xmjd6/opencc/emoji.txt', 40960),
-            ('old_words.txt', 2048),
-            ('migrations/1.2.15 #1', 0),
+            ('xmjd6/xmjd6.custom.yaml', 1.2),
+            ('xmjd6/xmjd6.user.yaml', .6),
+            ('xmjd6/xmjd6.extended.dict.yaml', 146.4),
+            ('opencc/emoji_word.txt', 20.7),
+            ('opencc/emoji.json', 1.4),
+            ('migrations/2026-10-14-package-dirs', 0.0),
           ])
             PackageOrphanFileDto(
               path: path,
               sha256: path,
-              size: BigInt.from(size),
+              size: BigInt.from((size * 1024).round()),
             ),
         ],
-        keptBackups: const [
-          PackageKeptBackupDto(
-            path: 'rime.lua',
-            backup: '/Users/user/Library/Rime/.keytao-rime-user-0.lua',
-          ),
+        keptBackups: [
+          for (final name in const ['keytao', 'default'])
+            PackageKeptBackupDto(
+              path: '$name.custom.yaml',
+              backup: '$name.custom.yaml.bak-20261014',
+            ),
         ],
       );
 }
 
+const _moranSchemas = [
+  ('moran', '魔然'),
+  ('moran_sentence', '魔然·整句'),
+  ('moran_fixed', '魔然·定'),
+  ('moran_aux', '魔然·辅筛'),
+];
+const _iceSchemas = [
+  ('rime_ice', '雾凇拼音'),
+  ('double_pinyin_flypy', '小鹤双拼'),
+  ('double_pinyin', '自然码双拼'),
+  ('t9', '九宫格'),
+];
+const _news = '''
+新增
+- 常用词组 128 条
+- 符号编码：→ ← ↑ ↓
+
+修正
+- 「重新」「重复」多音字编码
+- 「兴奋」「兴趣」飞键词条
+
+调整
+- 二字词重码顺序
+- 移除 42 条失效简码''';
+
 // The texts of the core, crates/keytao-app-core/src/grammar_models.
-const _parameters = [
-  GrammarModelParameterDto(
-    key: 'collocation_max_length',
-    label: '搭配查询长度',
-    description: '控制每次搭配查询向前后取字的范围，数值越大，能利用的上下文越长。',
-    min: 2,
-    max: 9,
-    defaultValue: 6,
-  ),
-  GrammarModelParameterDto(
-    key: 'collocation_penalty',
-    label: '搭配分',
-    description: '命中常规搭配时加到模型得分的数值。越接近零，越倾向选用这类搭配。',
-    min: -100,
-    max: 0,
-    defaultValue: -14,
-  ),
-  GrammarModelParameterDto(
-    key: 'max_homophones',
-    label: '同音候选上限',
-    description: '拼音翻译器为每个音节组合保留的同音词数量。增加上限可比较更多组句组合。',
-    min: 1,
-    max: 32,
-    defaultValue: 8,
-  ),
-  GrammarModelParameterDto(
-    key: 'contextual_suggestions',
-    label: '上文联想',
-    description: '设为 1 时，翻译器会参考之前输入的文字。设为 0 时关闭上文联想。',
-    min: 0,
-    max: 1,
-    defaultValue: 1,
-  ),
+final _parameters = _grammar(6, -14, -6, -100, 8);
+final _smallParameters = _grammar(5, -12, -12, -24, 7);
+List<GrammarModelParameterDto> _grammar(
+  int query,
+  int found,
+  int none,
+  int weak,
+  int homophones,
+) => [
+  for (final (key, label, description, min, max, value) in [
+    (
+      'collocation_min_length',
+      '强搭配最短长度',
+      '搭配达到这个字数时使用常规搭配分。低于此长度的局部匹配使用弱搭配分。',
+      2,
+      9,
+      2,
+    ),
+    (
+      'collocation_max_length',
+      '搭配查询长度',
+      '控制每次搭配查询向前后取字的范围，数值越大，能利用的上下文越长。',
+      2,
+      9,
+      query,
+    ),
+    (
+      'collocation_penalty',
+      '搭配分',
+      '命中常规搭配时加到模型得分的数值。越接近零，越倾向选用这类搭配。',
+      -100,
+      0,
+      found,
+    ),
+    (
+      'non_collocation_penalty',
+      '无搭配分',
+      '找不到搭配时的基础分。数值越低，模型越偏向有搭配记录的组合。',
+      -100,
+      0,
+      none,
+    ),
+    (
+      'weak_collocation_penalty',
+      '弱搭配分',
+      '短于强搭配长度、且仅部分匹配时使用的分数。数值越低，这类组合越难排在前面。',
+      -100,
+      0,
+      weak,
+    ),
+    (
+      'rear_penalty',
+      '句尾搭配分',
+      '词语命中模型中的句尾记录时使用的分数，越接近零，句尾匹配越容易排在前面。',
+      -100,
+      0,
+      -18,
+    ),
+    (
+      'max_homophones',
+      '同音候选上限',
+      '拼音翻译器为每个音节组合保留的同音词数量。增加上限可比较更多组句组合。',
+      1,
+      32,
+      homophones,
+    ),
+    (
+      'max_homographs',
+      '同码候选上限',
+      '码表翻译器对同一编码最多比较的候选词数。数值越大，参与组句的同码词越多。',
+      1,
+      32,
+      7,
+    ),
+    (
+      'contextual_suggestions',
+      '上文联想',
+      '设为 1 时，翻译器会参考之前输入的文字。设为 0 时关闭上文联想。',
+      0,
+      1,
+      1,
+    ),
+  ])
+    GrammarModelParameterDto(
+      key: key,
+      label: label,
+      description: description,
+      min: min,
+      max: max,
+      defaultValue: value,
+    ),
 ];
 
 /// A computer without any scheme.
@@ -229,6 +441,8 @@ void _none(_Controller c) {
   c.schemas = [];
   c.currentSchemaId = null;
   c.schemaSwitches = [];
+  c.schemeUpdates = [];
+  c.rimeAddons['rime_ice']!.status = c.addon;
 }
 
 void main() => shots((s) async {
@@ -247,8 +461,15 @@ void main() => shots((s) async {
 
   // The page.
   await page();
-  await s.shoot('input');
-  await s.shootFull('input-full');
+  await s.shootFull('input');
+  if (s.phone) {
+    s.scroll.jumpTo(
+      s.tester.getTopLeft(find.byType(SchemeFilters)).dy +
+          s.scroll.pixels -
+          120,
+    );
+    await s.shoot('input-phone-library');
+  }
   await page((c) => c.schemeLibraryTags.clear());
   await s.shootFull('input-empty');
   await page((c) {
@@ -261,11 +482,11 @@ void main() => shots((s) async {
     _none(c);
     c.startupError = '读取本机配置失败：没有写入用户目录的权限';
   });
-  await s.shoot('input-error');
+  await s.shootFull('input-error');
   await page((c) => c.startupError = '部署方案失败：磁盘空间不足');
   await s.shootFull('input-error-installed');
-  await page((c) => c.migrationError = '方案目录迁移失败：权限不足');
-  await s.shoot('input-migrate');
+  await page((c) => c.migrationError = '方案目录迁移失败：没有写入用户目录的权限');
+  await s.shootFull('input-migrate');
   await page(_none);
   await s.shootFull('input-none');
   await page((c) {
@@ -279,16 +500,16 @@ void main() => shots((s) async {
   await page((c) {
     c.busy = true;
     c.operation = OperationKind.deploy;
-    c.deployingSchemeKey = 'keytao';
-    c.progress = AppStrings.deployingLibrime;
+    c.deployingSchemeKey = 'xmjd';
+    c.progress = '正在部署 星猫键道·顶功（1/2）';
     c.deploySteps
       ..clear()
       ..addAll(const [
-        DeployStep('正在合并 default.custom.yaml', DeployStepState.ok),
-        DeployStep('正在编译词库', DeployStepState.neutral),
+        DeployStep('正在部署 星猫键道·顶功（1/2）', DeployStepState.neutral),
+        DeployStep('天行键 等待部署', DeployStepState.neutral),
       ]);
   });
-  await s.shoot('input-deploying');
+  await s.shootFull('input-deploying');
   await page((c) {
     c.busy = true;
     c.operation = OperationKind.install;
@@ -298,14 +519,6 @@ void main() => shots((s) async {
       percent: 42,
       message: '正在下载方案',
     );
-    c.schemeUpdates = const [
-      SchemeUpdateDto(
-        schemeKey: 'xmjd',
-        installedVersion: '2026.09.26',
-        latestVersion: '2026.11.04',
-        hasUpdate: true,
-      ),
-    ];
     c.local = const LocalSchemaDto(
       installed: true,
       deployed: false,
@@ -316,15 +529,27 @@ void main() => shots((s) async {
       ..clear()
       ..add(
         const DeployStep(
-          '缺少构建产物 build/keytao.schema.yaml',
+          '小鹤双拼',
           DeployStepState.failed,
+          packageKey: 'local-flypy',
+          error: '缺少词典 flypy.extended',
         ),
       );
     c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
-    c.installError = '方案下载失败：压缩包损坏';
+    c.rimeSyncError = '同步失败：同步路径不可写';
     c.schemaSwitchError = '方案开关读取失败';
+    const word = UserWordDto(id: 1, word: '测试词', code: 'csci');
+    c.userWordsReportScheme = 'keytao';
+    c.userWordsReport = const UserWordsReportDto(
+      removed: [word, word, word],
+      conflicts: [ShotController.conflict],
+    );
   });
   await s.shootFull('input-states');
+  await page((c) => c.error = '导出方案失败：存储空间不足');
+  await s.shoot('input-failure');
+  await page((c) => c.pendingCloudProfile = {'active_scheme': 'txjx'});
+  await s.shoot('input-cloud');
 
   // Its menus.
   await page();
@@ -333,8 +558,8 @@ void main() => shots((s) async {
   await page();
   await openSchemeMenu(s.tester, 'keytao');
   await s.shoot('input-card-menu');
-  await page((c) => c.schemeLibraryTags.addAll(SchemeLibraryTag.values));
-  await openSchemeMenu(s.tester, _git);
+  await page();
+  await openSchemeMenu(s.tester, _moran);
   await s.shoot('input-git-menu');
 
   // Its dialogs.
@@ -350,52 +575,146 @@ void main() => shots((s) async {
   await page();
   showLocalImportSchemaSelection(
     s.tester.element(find.byType(PageScaffold)),
-    const LocalImportInspectionDto(
+    LocalImportInspectionDto(
       groups: [
-        LocalImportGroupDto(
-          primarySchemaId: 'keytao',
-          displayName: '键道6',
-          schemas: [
-            PackageSchemaDto(id: 'keytao', name: '键道6', selected: true),
-            PackageSchemaDto(id: 'keytao-dz', name: '键道6单字', selected: false),
-          ],
-        ),
-        LocalImportGroupDto(
-          primarySchemaId: 'flypy',
-          displayName: '小鹤双拼',
-          schemas: [
-            PackageSchemaDto(id: 'flypy', name: '小鹤双拼', selected: true),
-          ],
-        ),
+        for (final (name, schemas) in const [
+          (
+            '小鹤音形',
+            [
+              ('flypy', '小鹤音形'),
+              ('double_pinyin_flypy', '小鹤双拼'),
+              ('flypyplus', '小鹤音形·挂接'),
+            ],
+          ),
+          ('五笔画', [('stroke', '五笔画')]),
+        ])
+          LocalImportGroupDto(
+            primarySchemaId: schemas.first.$1,
+            displayName: name,
+            schemas: [
+              for (final (id, name) in schemas)
+                PackageSchemaDto(id: id, name: name, selected: true),
+            ],
+          ),
       ],
-      totalSchemas: 3,
+      totalSchemas: 4,
     ),
   );
   await s.shoot('input-import');
-  for (final (line, name) in const [
-    (AppStrings.selectSchemas, 'schemas'),
-    (AppStrings.grammarModelMenu, 'models'),
-    (AppStrings.changelog, 'changelog'),
-  ]) {
+  if (!s.phone) {
     await page();
-    await menu('keytao', line);
-    await s.shoot('input-$name');
-    if (name != 'models') continue;
-    await s.tap(
-      find.byKey(
-        const ValueKey('model-parameters-${AppController.wanxiangHansModelId}'),
-      ),
+    await s.tap(find.byKey(const ValueKey('rime-sync-settings-button')));
+    await s.shoot('input-sync');
+  }
+
+  // The models of one scheme and the parameters of one model.
+  Future<void> models(String scheme, String name, [String? packageCase]) async {
+    await page((c) {
+      c.packageCase = packageCase;
+      if (packageCase == 'plugin' || packageCase == 'none') {
+        c.grammarModels = const GrammarModelsOverviewDto(
+          available: false,
+          models: [],
+          packageModels: {},
+        );
+      }
+    });
+    showModelSettings(
+      s.tester.element(find.byType(PageScaffold)),
+      s.tester.widget<InputPage>(find.byType(InputPage)).controller,
+      scheme,
     );
-    await s.shoot('input-params');
+    await s.shoot(name);
+  }
+
+  const wanxiang = AppController.wanxiangHansModelId;
+  const essay = 'zh-hans-t-essay-bgw';
+  Future<void> parameters(String model) =>
+      s.tap(find.byKey(ValueKey('model-parameters-$model')));
+  await models(_moran, 'input-models');
+  await models('rime_ice', 'input-models-off');
+  await parameters(essay);
+  await s.shoot('input-params');
+  await s.tester.drag(
+    find.byType(AppSlider).first,
+    const Offset(40, 0),
+    warnIfMissed: false,
+  );
+  await s.settle();
+  await s.tap(find.widgetWithText(AppButton, '保存').last);
+  await s.shoot('input-dialog-save');
+  await models('rime_ice', 'input-models-off');
+  await parameters(wanxiang);
+  await s.shoot('input-params-wanxiang');
+  await page();
+  final c = s.tester.widget<InputPage>(find.byType(InputPage)).controller;
+  showModelParameters(
+    s.tester.element(find.byType(PageScaffold)),
+    c,
+    packageKey: 'rime_ice',
+    schema: (await c.packageSchemas('rime_ice')).first,
+    model: c.effectiveGrammarModels.firstWhere(
+      (model) => model.id == 'wanxiang-lts-zh-hant',
+    ),
+  );
+  await s.shoot('input-dialog-locked');
+  await models(_moran, 'input-dialog-missing', 'missing');
+  await models(_moran, 'input-dialog-plugin', 'plugin');
+  await models('rime_ice', 'input-dialog-none', 'none');
+  await models('rime_ice', 'input-dialog-nothing', 'nothing');
+
+  await page();
+  showPackageSchemaSelection(
+    s.tester.element(find.byType(PageScaffold)),
+    s.tester.widget<InputPage>(find.byType(InputPage)).controller,
+    'rime_ice',
+  );
+  await s.shoot('input-schemas');
+  await page();
+  await menu('keytao', AppStrings.changelog);
+  await s.shoot('input-changelog');
+  for (final upload in const [true, false]) {
+    await page((c) {
+      c.signIn();
+      c.cloudPackages = [
+        {'id': 'cloud', 'schemeKey': 'tiger', 'name': '虎码'},
+      ];
+    });
+    showCloudPackageTransfer(
+      s.tester.element(find.byType(PageScaffold)),
+      s.tester.widget<InputPage>(find.byType(InputPage)).controller,
+      schemeKey: upload ? 'keytao' : 'tiger',
+      packageId: upload ? null : 'cloud',
+      totalBytes: 4 * 1024 * 1024,
+    );
+    await s.shoot(upload ? 'input-upload' : 'input-dialog-download');
+    if (!upload) continue;
+    await s.tap(find.text('确认上传'));
+    await s.shoot('input-dialog-upload');
   }
   await page((c) => c.scheme = 'xmjd');
   await menu('keytao', AppStrings.changelog);
   await s.shoot('input-changelog-error');
   await page();
-  await menu('xmjd', AppStrings.uninstall);
+  await menu('txjx', AppStrings.uninstall);
   await s.shoot('input-uninstall');
   await page();
   await s.tap(add);
   await s.tap(find.text('清理残留文件'));
+  for (final folder in const ['xmjd6', 'opencc']) {
+    await s.tap(find.bySemanticsLabel('展开 $folder/'));
+  }
+  await s.tap(find.text('xmjd6.custom.yaml'));
   await s.shoot('input-orphans');
+  await s.tap(find.textContaining('移到废纸篓 ('));
+  await s.tap(find.text('移到废纸篓').last);
+  await s.shoot('input-dialog-move');
+  await page();
+  await s.tap(add);
+  await s.tap(find.text('清理残留文件'));
+  for (final folder in const ['xmjd6', 'opencc']) {
+    await s.tap(find.bySemanticsLabel('展开 $folder/'));
+  }
+  if (!s.phone) await s.tap(find.text('打开目录').last);
+  await s.shoot('input-dialog-folder');
 }, core: _Core.new);

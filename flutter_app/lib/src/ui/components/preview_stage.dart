@@ -77,10 +77,7 @@ class PreviewStage extends StatelessWidget {
                   highlight: palette.highlight,
                   radius: AppRadius.lg,
                 ),
-                child: PaletteScope(
-                  palette: palette.onGlass,
-                  child: Builder(builder: _content),
-                ),
+                child: _content(context),
               )
             : GlassSurface(
                 radius: AppRadius.lg,

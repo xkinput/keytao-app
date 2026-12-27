@@ -132,6 +132,22 @@ class ShotController extends ViewController {
         ),
       ) {
     appUpdate = null;
+    uiSettings = ImeUiSettingsDto(
+      colorScheme: UiColorSchemeDto.auto,
+      effectiveColorScheme: EffectiveColorSchemeDto.light,
+      orientation: PanelOrientationDto.horizontal,
+      embeddedComposition: false,
+      hideCandidatePanel: false,
+      showTrayModeIndicator: true,
+      candidatePanelMaxWidth: 640,
+      effectiveEmbeddedComposition: false,
+      accentColor: uiSettings!.accentColor,
+      backgroundColor: '',
+      fontSize: 17,
+      themeExists: true,
+      themePath: uiSettings!.themePath,
+      message: '',
+    );
     versions = ComponentVersionsDto(
       appVersion: '3.0.4',
       librimeVersion: '1.18.0',
