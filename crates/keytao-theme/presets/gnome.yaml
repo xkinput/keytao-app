@@ -30,6 +30,10 @@ pc:
   modeHint: {textOutlineColor: transparent, borderWidth: 1, cornerRadius: 12, width: 40, height: 34, fontSize: 16}
 mobile:
   keyboard:
+    keyInsetX: 1
+    keyInsetY: 1.5
+    enterIcon: true
+    bubble: {cornerRadius: 14, gap: 4, fontSize: 26}
     key: {cornerRadius: 11, borderWidth: 0, borderColor: transparent, shadowColor: transparent, shadowOffsetY: 0, fontWeight: bold}
     # Toolbar buttons and candidates draw the shadow of `key`; here only keys have one.
     keyTypes:
@@ -44,6 +48,8 @@ mobile:
       buttonBorderColor: transparent
       buttonCornerRadius: 8
   candidateBar:
+    labelFontSize: 13
+    labelSuffix: ""
     cornerRadius: 8
     paddingX: 10
     inlineGap: 6
@@ -54,13 +60,17 @@ mobile:
 light:
   common: {backgroundColor: "#FAFAFB"}
   pc:
-    panel: {background: "#FAFAFB", borderColor: "#E6E6EB"}
+    panel:
+      background: "#FAFAFB"
+      borderColor: "#E6E6EB"
+      shadowLayers: [{color: "#0000000D", offsetY: 2, blurRadius: 4}]
     candidate: {foreground: "#222226", labelColor: "#646467", commentColor: "#646467", hoverBackground: "#E1E1E7", pressedBackground: "#E1E1E7", pressedForeground: "#222226"}
     navigation: {foreground: "#222226", hoverBackground: "#E1E1E7"}
     modeHint: {background: "#FAFAFB", foreground: "#222226", borderColor: "#E6E6EB"}
   mobile:
     keyboard:
       background: "#EBEBED"
+      bubble: {background: "#FAFAFB", foreground: "#222226", borderColor: "#D9D9DE", shadowLayers: [{color: "#0000001A", offsetY: 0, blurRadius: 12}]}
       key: {background: "#FFFFFF", foreground: "#222226", hintForeground: "#646467", pressedBackground: "#E8E8E8", pressedForeground: "#222226"}
       keyTypes:
         character: {shadowColor: "#0000000D"}
@@ -77,13 +87,17 @@ light:
 dark:
   common: {backgroundColor: "#36363A"}
   pc:
-    panel: {background: "#36363A", borderColor: "#424247"}
+    panel:
+      background: "#36363A"
+      borderColor: "#424247"
+      shadowLayers: [{color: "#00000033", offsetY: 2, blurRadius: 4}]
     candidate: {foreground: "#FFFFFF", labelColor: "#B2B2B4", commentColor: "#B2B2B4", hoverBackground: "#434348", pressedBackground: "#434348", pressedForeground: "#FFFFFF"}
     navigation: {foreground: "#FFFFFF", hoverBackground: "#434348"}
     modeHint: {background: "#36363A", foreground: "#FFFFFF", borderColor: "#424247"}
   mobile:
     keyboard:
       background: "#2E2E33"
+      bubble: {background: "#2E2E33", foreground: "#FFFFFF", borderColor: "#44444C", shadowLayers: [{color: "#0000001A", offsetY: 0, blurRadius: 12}]}
       key: {background: "#5D5D5D", foreground: "#FFFFFF", hintForeground: "#DEDEDE", pressedBackground: "#626262", pressedForeground: "#FFFFFF"}
       keyTypes:
         character: {shadowColor: "#00000033"}

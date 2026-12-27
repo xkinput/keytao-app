@@ -25,6 +25,10 @@ pc:
   modeHint: {textOutlineColor: transparent, borderColor: transparent, borderWidth: 0, cornerRadius: 16, width: 44, height: 36}
 mobile:
   keyboard:
+    keyInsetX: 0.5
+    keyInsetY: 1.5
+    enterIcon: true
+    bubble: {cornerRadius: 29, width: 58, height: 58, gap: 4, fontSize: 28}
     key:
       cornerRadius: 8
       borderWidth: 0
@@ -47,6 +51,8 @@ mobile:
       buttonCornerRadius: 24
     floating: {borderColor: transparent}
   candidateBar:
+    labelFontSize: 12
+    labelSuffix: ""
     cornerRadius: 24
     paddingX: 12
     inlineGap: 6
@@ -57,7 +63,9 @@ mobile:
 light:
   common: {accentColor: "#6750A4", backgroundColor: "#F7F2FA"}
   pc:
-    panel: {background: "#F7F2FA"}
+    panel:
+      background: "#F7F2FA"
+      shadowLayers: [{color: "#0000004D", offsetY: 1, blurRadius: 2}, {color: "#00000026", offsetY: 2, blurRadius: 6}]
     candidate:
       foreground: "#1D1B20"
       labelColor: "#49454F"
@@ -74,6 +82,7 @@ light:
   mobile:
     keyboard:
       background: "#F3EDF7"
+      bubble: {background: "#E8DEF8", foreground: "#4A4458", shadowLayers: [{color: "#0000004D", offsetY: 1, blurRadius: 3}]}
       key: {background: "#FFFFFF", foreground: "#1D1B20", hintForeground: "#49454F", pressedBackground: "#E8E8E8", pressedForeground: "#1D1B20"}
       keyTypes:
         function: {background: "#E8DEF8", foreground: "#4A4458", pressedBackground: "#D8CFE8", pressedForeground: "#4A4458"}
@@ -86,6 +95,7 @@ light:
         shiftOn: {background: "#D8CFE8", foreground: "#4A4458", borderColor: transparent}
       toolbar: {foreground: "#1D1B20", selectedBackground: "#E8DEF8", selectedForeground: "#4A4458", pressedBackground: "#E8DEF8"}
     candidateBar:
+      separatorColor: "#CAC4D0"
       foreground: "#1D1B20"
       preeditForeground: "#1D1B20"
       labelColor: "#49454F"
@@ -97,7 +107,9 @@ light:
 dark:
   common: {accentColor: "#D0BCFF", backgroundColor: "#1D1B20"}
   pc:
-    panel: {background: "#1D1B20"}
+    panel:
+      background: "#1D1B20"
+      shadowLayers: [{color: "#0000004D", offsetY: 1, blurRadius: 2}, {color: "#00000026", offsetY: 2, blurRadius: 6}]
     candidate:
       foreground: "#E6E0E9"
       labelColor: "#CAC4D0"
@@ -114,6 +126,7 @@ dark:
   mobile:
     keyboard:
       background: "#141218"
+      bubble: {background: "#4A4458", foreground: "#E8DEF8", shadowLayers: [{color: "#0000004D", offsetY: 1, blurRadius: 3}]}
       key: {background: "#2B2930", foreground: "#E6E0E9", hintForeground: "#CAC4D0", pressedBackground: "#3E3C43", pressedForeground: "#E6E0E9"}
       keyTypes:
         function: {background: "#4A4458", foreground: "#E8DEF8", hintForeground: "#CFCAD5", pressedBackground: "#5A5368", pressedForeground: "#E8DEF8"}
@@ -126,6 +139,7 @@ dark:
         shiftOn: {background: "#5A5368", foreground: "#E8DEF8", hintForeground: "#CFCAD5", borderColor: transparent}
       toolbar: {foreground: "#E6E0E9", selectedBackground: "#4A4458", selectedForeground: "#E8DEF8", pressedBackground: "#4A4458"}
     candidateBar:
+      separatorColor: "#49454F"
       foreground: "#E6E0E9"
       preeditForeground: "#E6E0E9"
       labelColor: "#CAC4D0"

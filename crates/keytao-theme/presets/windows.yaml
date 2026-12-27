@@ -25,6 +25,8 @@ pc:
   modeHint: {textOutlineColor: transparent, borderWidth: 1, cornerRadius: 8, width: 36, height: 36}
 mobile:
   keyboard:
+    enterIcon: true
+    bubble: {cornerRadius: 8, gap: 4, fontSize: 24}
     key: {cornerRadius: 4, borderWidth: 1, shadowColor: transparent, shadowOffsetY: 0, fontScale: 0.9, hintFontScale: 1.1}
     # Toolbar buttons and candidates draw the shadow of `key`; here only keys have one.
     keyTypes:
@@ -38,6 +40,8 @@ mobile:
       buttonBorderColor: transparent
       buttonBorderWidth: 0
   candidateBar:
+    labelFontSize: 14
+    labelSuffix: ""
     cornerRadius: 4
     paddingX: 11
     inlineGap: 6
@@ -48,7 +52,10 @@ mobile:
 light:
   common: {accentColor: "#005FB8", backgroundColor: "#F9F9F9"}
   pc:
-    panel: {background: "#F9F9F9", borderColor: "#0000000F"}
+    panel:
+      background: "#F9F9F9"
+      borderColor: "#0000000F"
+      shadowLayers: [{color: "#0000001F", offsetY: 0, blurRadius: 2}, {color: "#00000024", offsetY: 8, blurRadius: 16}]
     candidate:
       foreground: "#1A1A1A"
       labelColor: "#1A1A1A"
@@ -66,6 +73,7 @@ light:
   mobile:
     keyboard:
       background: "#F3F3F3"
+      bubble: {background: "#F9F9F9", foreground: "#1A1A1A", borderColor: "#0000000F", shadowLayers: [{color: "#00000033", offsetY: 8, blurRadius: 16}]}
       key: {background: "#FFFFFF", foreground: "#1B1B1B", hintForeground: "#616161", pressedBackground: "#F5F5F5", pressedForeground: "#1B1B1B", borderColor: "#0000000F"}
       keyTypes:
         character: {shadowColor: "#00000029"}
@@ -82,7 +90,10 @@ light:
 dark:
   common: {accentColor: "#60CDFF", backgroundColor: "#2C2C2C"}
   pc:
-    panel: {background: "#2C2C2C", borderColor: "#00000033"}
+    panel:
+      background: "#2C2C2C"
+      borderColor: "#00000033"
+      shadowLayers: [{color: "#0000003D", offsetY: 0, blurRadius: 2}, {color: "#00000047", offsetY: 8, blurRadius: 16}]
     candidate:
       foreground: "#FFFFFF"
       labelColor: "#FFFFFF"
@@ -100,6 +111,7 @@ dark:
   mobile:
     keyboard:
       background: "#1C1C1C"
+      bubble: {background: "#2C2C2C", foreground: "#FFFFFF", borderColor: "#FFFFFF12", shadowLayers: [{color: "#00000033", offsetY: 8, blurRadius: 16}]}
       key: {background: "#393939", foreground: "#FFFFFF", hintForeground: "#D2D2D2", pressedBackground: "#232323", pressedForeground: "#FFFFFF", borderColor: "#FFFFFF12"}
       keyTypes:
         character: {highlightColor: "#FFFFFF18"}

@@ -368,7 +368,11 @@ pub(crate) fn resolve_mobile_theme_for_platform(
         flipped_background.map(|_| accent_surface(0.22, None)),
     );
     resolve_keyboard_texture(&mut mobile["keyboard"], base_backdrop);
+    let radius = mobile["keyboard"]["bubble"]["cornerRadius"].as_f64();
     sanitize_numbers(&mut mobile);
+    if let Some(radius) = radius {
+        mobile["keyboard"]["bubble"]["cornerRadius"] = json!(radius.clamp(0.0, MAX_BUBBLE_RADIUS));
+    }
     mobile
 }
 
@@ -799,6 +803,9 @@ fn merge_colors(style: &mut Value, source: &Value) {
     overlay_colors(&mut colors, source);
     merge(style, &Value::Object(colors));
 }
+
+/// A bubble of the largest size may be round.
+pub(crate) const MAX_BUBBLE_RADIUS: f64 = 48.0;
 
 /// Shared source-validation and final-resolution ranges for mobile appearance.
 pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {

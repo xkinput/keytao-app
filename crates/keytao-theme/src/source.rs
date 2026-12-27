@@ -328,6 +328,8 @@ fn validate_leaf(
             3.0
         } else if path == "common.cornerRadius" {
             f64::from(normalize_corner_radius(number.clamp(0.0, 28.0) as f32).ok()?)
+        } else if path == "mobile.keyboard.bubble.cornerRadius" {
+            number.clamp(0.0, crate::mobile_theme::MAX_BUBBLE_RADIUS)
         } else if path.starts_with("mobile.") {
             crate::mobile_theme::sanitize_mobile_number(path.rsplit('.').next()?, number)?
         } else {
@@ -1325,9 +1327,15 @@ mod tests {
             "panel": {"backgroundGradient":["#FFFFFF"],"shadowLayers":[layer(1.0), layer(1.0), layer(1.0)]},
             "candidate": {"selectedBackgroundGradient":["#FFFFFF","blue"]}},
             "mobile": {"keyboard": {"keyInsetX": 99, "bubble": {
-                "shadowLayers":[{"color":"#000000"}], "gap": 5}}}}));
+                "shadowLayers":[{"color":"#000000"}], "gap": 5, "cornerRadius": 99}}}}));
         assert_eq!(source.report.dropped.len(), 4, "{:?}", source.report.dropped);
-        assert_eq!(source.report.clamped, ["mobile.keyboard.keyInsetX"]);
+        assert_eq!(
+            source.report.clamped,
+            ["mobile.keyboard.bubble.cornerRadius", "mobile.keyboard.keyInsetX"]
+        );
+        // Half of the largest bubble, more than a key may have.
+        let resolved = resolve_theme_source(&source, EffectiveColorScheme::Light);
+        assert_eq!(resolved.mobile["keyboard"]["bubble"]["cornerRadius"], 48.0);
         let far = super::tests::source(json!({"pc":{"panel":{"shadowLayers":[layer(400.0)]}}}));
         assert_eq!(far.value["pc"]["panel"]["shadowLayers"][0]["offsetY"], 16.0);
     }

@@ -3860,6 +3860,13 @@ pub(crate) mod tests {
                     }
                 }
 
+                // Each end of the bubble, and its solid colour for readers without gradients.
+                let bubble = &mobile["keyboard"]["bubble"];
+                let ends = bubble["backgroundGradient"].as_array().into_iter().flatten();
+                for fill in ends.chain([&bubble["background"]]) {
+                    pairs.push(("bubble".into(), TEXT, color(fill), color(&bubble["foreground"])));
+                }
+
                 for (name, min, background, foreground) in pairs {
                     assert_eq!(background.alpha, 255, "{id} {variant} {name}");
                     let ratio = f64::from(crate::contrast_ratio(background, foreground));
