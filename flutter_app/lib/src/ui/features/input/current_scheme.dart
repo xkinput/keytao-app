@@ -5,7 +5,6 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../progress.dart' show showsActiveDeploySteps;
 import '../library/rime_sync_dialog.dart';
 import 'package_orphans.dart';
 import 'schema_choices.dart';
@@ -135,7 +134,7 @@ class CurrentSchemeCard extends StatelessWidget {
     final c = controller;
     final failure = c.startupError ?? c.migrationError;
     return [
-      if (showsActiveDeploySteps(c))
+      if (c.showsActiveDeploySteps)
         _DeploySteps(c)
       else if (c.startupStatus case final label?)
         StatusLine(label, busy: true),

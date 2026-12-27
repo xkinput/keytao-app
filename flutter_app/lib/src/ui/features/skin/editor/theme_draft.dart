@@ -71,7 +71,6 @@ class ThemeDraft extends ChangeNotifier {
   int failures = 0;
 
   bool get storageReady => !controller.isAndroid || controller.storageReady;
-  bool get loading => _loading;
   bool get saving => _saving != null;
 
   /// Null until the theme is loaded.

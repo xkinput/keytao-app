@@ -16,8 +16,6 @@ export 'theme/tokens.dart';
 
 /// Colour helpers of the pages from before the redesign.
 abstract final class ChromeAccent {
-  static const defaultColor = AppPalette.accent;
-
   static double _contrast(Color a, Color b) {
     final x = a.computeLuminance() + .05;
     final y = b.computeLuminance() + .05;
@@ -38,10 +36,6 @@ abstract final class ChromeAccent {
 
   /// The App accent. It does not follow the input theme.
   static Color of(BuildContext context) => AppPalette.accent;
-
-  /// Always null: the App shows no picture of the input theme. The hero of
-  /// the input page still asks; both go when that page moves to HeroCard.
-  static String? backgroundImageIdOf(BuildContext context) => null;
 }
 
 const windowsEmojiFontFamily = 'Segoe UI Emoji';

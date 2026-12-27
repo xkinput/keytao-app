@@ -197,7 +197,7 @@ class _Controller extends ViewController {
         keptBackups: const [
           PackageKeptBackupDto(
             path: 'rime.lua',
-            backup: '/Users/rea/Library/Rime/.keytao-rime-user-0.lua',
+            backup: '/Users/user/Library/Rime/.keytao-rime-user-0.lua',
           ),
         ],
       );
@@ -318,7 +318,7 @@ void main() {
           c.deploySteps
             ..clear()
             ..add(const DeployStep('缺少构建产物', DeployStepState.failed));
-          c.migrationBackupDir = '/Users/rea/Library/Rime/migrations/1';
+          c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
           c.schemaSwitchError = '方案开关读取失败';
         });
         await settle(tester);

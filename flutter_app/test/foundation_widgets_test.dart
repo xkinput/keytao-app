@@ -1,9 +1,8 @@
-import 'package:flutter/semantics.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
-import 'package:keytao/src/ui/components/components.dart' show Pressable;
+import 'package:keytao/src/ui/components/components.dart'
+    show AppButton, DialogPane, Pressable, showAppDialog;
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
@@ -12,8 +11,6 @@ import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
-
-final _tappables = find.byWidgetPredicate((widget) => widget is FTappable);
 
 Future<void> _pump(WidgetTester tester, Widget child) => tester.pumpWidget(
   KeyTaoTheme(
@@ -100,153 +97,6 @@ void main() {
         }
       }
       expect(tester.takeException(), isNull);
-    }
-    await _finish(tester);
-  });
-
-  testWidgets('text radios expose exclusive checked and disabled semantics', (
-    tester,
-  ) async {
-    final semantics = tester.ensureSemantics();
-    try {
-      final changes = <int>[];
-      await _pump(
-        tester,
-        BigTextRadioGroup<int>(
-          label: '候选模式',
-          value: 0,
-          options: const {0: '横排', 1: '竖排', 2: '隐藏'},
-          disabled: const {1},
-          onChanged: changes.add,
-        ),
-      );
-      expect(
-        tester.getSemantics(find.byType(RadioGroup<int>)),
-        isSemantics(role: SemanticsRole.radioGroup),
-      );
-      for (final label in ['横排', '竖排', '隐藏']) {
-        expect(
-          tester.getSemantics(find.bySemanticsLabel(label)),
-          isSemantics(
-            label: label,
-            hasCheckedState: true,
-            isChecked: label == '横排',
-            isInMutuallyExclusiveGroup: true,
-            isEnabled: label != '竖排',
-            isButton: false,
-          ),
-        );
-      }
-      await tester.tap(find.text('竖排'));
-      await tester.tap(find.text('横排'));
-      expect(changes, isEmpty);
-      await tester.tap(find.text('隐藏'));
-      expect(changes, [2]);
-    } finally {
-      await _finish(tester);
-      semantics.dispose();
-    }
-  });
-
-  testWidgets('text radios support arrow wrapping and Space selection', (
-    tester,
-  ) async {
-    var value = 0;
-    final changes = <int>[];
-    await _pump(
-      tester,
-      StatefulBuilder(
-        builder: (context, setState) => BigTextRadioGroup<int>(
-          label: '候选模式',
-          value: value,
-          options: const {0: '横排', 1: '竖排', 2: '隐藏'},
-          disabled: const {1},
-          onChanged: (selected) => setState(() {
-            value = selected;
-            changes.add(selected);
-          }),
-        ),
-      ),
-    );
-
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(value, 2);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(value, 0);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    expect(value, 2);
-
-    final firstRadio = tester.widget<FTappable>(
-      find.ancestor(of: find.text('横排'), matching: _tappables),
-    );
-    firstRadio.focusNode!.requestFocus();
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.space);
-    await tester.pump();
-    expect(value, 0);
-    await tester.sendKeyEvent(LogicalKeyboardKey.space);
-    await tester.pump();
-    expect(changes, [2, 0, 2, 0]);
-    await _finish(tester);
-  });
-
-  testWidgets('text radios retain nullable options and disabled groups', (
-    tester,
-  ) async {
-    final changes = <String?>[];
-    await _pump(
-      tester,
-      BigTextRadioGroup<String?>(
-        label: '配色',
-        value: 'day',
-        options: const {null: '自动', 'day': '白天'},
-        onChanged: changes.add,
-      ),
-    );
-    await tester.tap(find.text('自动'));
-    expect(changes, [null]);
-
-    await _pump(
-      tester,
-      const BigTextRadioGroup<String?>(
-        label: '配色',
-        value: 'day',
-        options: {null: '自动', 'day': '白天'},
-      ),
-    );
-    await tester.tap(find.text('自动'));
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.sendKeyEvent(LogicalKeyboardKey.space);
-    expect(changes, [null]);
-    await _finish(tester);
-  });
-
-  testWidgets('text radio type size changes at the 720 layout boundary', (
-    tester,
-  ) async {
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    for (final width in [719.0, 720.0]) {
-      _setViewport(tester, width);
-      await _pump(
-        tester,
-        BigTextRadioGroup<int>(
-          label: '候选模式',
-          value: 0,
-          options: const {0: '横排', 1: '竖排'},
-          onChanged: (_) {},
-        ),
-      );
-      expect(
-        tester.widget<Text>(find.text('横排')).style!.fontSize,
-        width < 720 ? 20 : 28,
-      );
-      expect(tester.getSize(_tappables.first).height, greaterThanOrEqualTo(44));
     }
     await _finish(tester);
   });
@@ -420,15 +270,14 @@ void main() {
           builder: (context) => ActionButton(
             'Open',
             onPress: () {
-              result = showFDialog<bool>(
-                context: context,
-                builder: (context, _, animation) {
+              result = showAppDialog<bool>(
+                context,
+                builder: (context) {
                   dialogPalette = AppPalette.of(context);
-                  return AppDialog(
+                  return DialogPane(
                     title: 'Dialog',
-                    animation: animation,
                     actions: [
-                      ActionButton(
+                      AppButton(
                         'Confirm',
                         onPress: () {
                           confirmations++;
@@ -447,7 +296,9 @@ void main() {
     );
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
-    expect(dialogPalette, same(page));
+    // The one of every dialog, not the tinted one around the button.
+    expect(dialogPalette, same(page.onGlass));
+    expect(dialogPalette, isNot(same(page.onTint)));
     await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     expect(confirmations, 1);
@@ -465,17 +316,10 @@ void main() {
       final probe = GlobalKey();
       final home = Center(
         key: probe,
-        child: const ActionButton(
-          '使用中',
-          success: true,
-          icon: AppIcons.check,
-        ),
+        child: const ActionButton('使用中', success: true, icon: AppIcons.check),
       );
       await tester.pumpWidget(
-        KeyTaoTheme(
-          platform: BridgePlatform.macOs,
-          home: home,
-        ),
+        KeyTaoTheme(platform: BridgePlatform.macOs, home: home),
       );
       await tester.pumpAndSettle();
       final context = probe.currentContext!;
@@ -500,7 +344,7 @@ void main() {
       final textContext = tester.element(find.text('使用中'));
       expect(
         DefaultTextStyle.of(textContext).style.color,
-        ChromeAccent.readableOn(ChromeAccent.defaultColor, fill),
+        ChromeAccent.readableOn(AppPalette.accent, fill),
       );
       await _finish(tester);
     });

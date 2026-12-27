@@ -5,7 +5,6 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../progress.dart' show showsActiveDeploySteps;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart';
 import 'key_recorder.dart';
@@ -26,7 +25,7 @@ class DesktopSettings extends StatelessWidget {
           _app(),
           if (controller.isWindows &&
               controller.deploySteps.isNotEmpty &&
-              !showsActiveDeploySteps(controller))
+              !controller.showsActiveDeploySteps)
             _deployResult(),
         ]),
       ],

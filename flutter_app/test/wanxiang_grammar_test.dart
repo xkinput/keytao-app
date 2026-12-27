@@ -9,7 +9,6 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/choice_lines.dart';
 import 'package:keytao/src/ui/features/input/input_page.dart';
-import 'package:keytao/src/ui/features/input/scheme_card.dart';
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';

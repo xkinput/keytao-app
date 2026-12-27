@@ -5,7 +5,6 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
 import '../../widgets.dart' show SchemaLogo;
-import 'package_view.dart';
 import 'scheme_view.dart';
 import 'status_line.dart';
 
@@ -33,26 +32,6 @@ class SchemeCard extends StatelessWidget {
           : _SchemeBox(controller: controller, view: view, more: more),
     );
   }
-}
-
-/// [SchemeCard] of a scheme from the catalog, from Git or a local import.
-class SchemePackageRow extends StatelessWidget {
-  const SchemePackageRow({
-    super.key,
-    required this.controller,
-    required this.schemeKey,
-    this.onActivate,
-  });
-  final AppController controller;
-  final String schemeKey;
-  final VoidCallback? onActivate;
-
-  @override
-  Widget build(BuildContext context) => SchemeCard(
-    controller: controller,
-    view: (context) =>
-        packageView(context, controller, schemeKey, onActivate: onActivate),
-  );
 }
 
 /// Whether 当前方案 is about this one, ready to type or not.

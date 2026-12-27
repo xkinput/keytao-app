@@ -95,11 +95,6 @@ const schemeAssets = {
 const defaultDownloadSource = 'gitee';
 const repositoryUrl = 'https://github.com/xkinput/keytao-app';
 const downloadSources = {'github': 'GitHub', 'gitee': 'Gitee'};
-const colorSchemes = {
-  UiColorSchemeDto.auto: AppStrings.auto,
-  UiColorSchemeDto.light: AppStrings.light,
-  UiColorSchemeDto.dark: AppStrings.dark,
-};
 const orientations = {
   PanelOrientationDto.horizontal: '横排',
   PanelOrientationDto.vertical: '竖排',
@@ -133,10 +128,8 @@ const logLevels = {
 const keytaoWordPlatformUrl = 'https://keytao.rea.ink';
 const candidateFontMin = 10.0;
 const candidateFontMax = 36.0;
-const candidateFontDivisions = 26;
 const candidatePanelMaxWidthMin = 240.0;
 const candidatePanelMaxWidthMax = 1600.0;
-const candidatePanelMaxWidthDivisions = 68;
 const candidatePanelMaxWidthDefault = 640.0;
 
 enum AppPage {
@@ -197,19 +190,10 @@ extension AppViewOptions on AppController {
     ],
   ];
 
-  String get englishSchemaLabel => AppStrings.englishSchema;
-  Map<EnglishModeDto, String> get englishModes => {
-    EnglishModeDto.ascii: AppStrings.englishAscii,
-    EnglishModeDto.schema: englishSchemaLabel,
-  };
-  Map<String, String> get androidEnglishModes => {
-    for (final entry in englishModes.entries) entry.key.name: entry.value,
-  };
-  Set<EnglishModeDto> get disabledEnglishModes =>
-      englishReady ? const {} : const {EnglishModeDto.schema};
-  Set<String> get disabledAndroidEnglishModes => {
-    for (final mode in disabledEnglishModes) mode.name,
-  };
+  /// Whether [deploySteps] tell about work that still runs.
+  bool get showsActiveDeploySteps =>
+      deploySteps.isNotEmpty &&
+      (isDeploying || (busy && hasPackageDeployProgress));
   bool get canInstallDuringSetup => canInstall;
   bool get canDeploy => !busy && !prefersLibjd && activeSchemeDownloaded;
   bool get canOpenTheme =>

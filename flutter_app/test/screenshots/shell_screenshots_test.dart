@@ -74,7 +74,7 @@ class _Controller extends ViewController {
     logSettings = RuntimeLogSettingsDto(
       enabled: true,
       level: RuntimeLogLevelDto.info,
-      logDir: '/Users/rea/Library/keytao/log',
+      logDir: '/Users/user/Library/keytao/log',
       files: [
         for (final (name, size) in const [
           ('keytao-runtime.log', 24),

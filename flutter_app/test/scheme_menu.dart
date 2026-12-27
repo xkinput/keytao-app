@@ -1,8 +1,31 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/package_view.dart';
+import 'package:keytao/src/ui/features/input/scheme_card.dart';
+
+/// [SchemeCard] of a scheme from the catalog, from Git or a local import.
+class SchemePackageRow extends StatelessWidget {
+  const SchemePackageRow({
+    super.key,
+    required this.controller,
+    required this.schemeKey,
+    this.onActivate,
+  });
+  final AppController controller;
+  final String schemeKey;
+  final VoidCallback? onActivate;
+
+  @override
+  Widget build(BuildContext context) => SchemeCard(
+    controller: controller,
+    view: (context) =>
+        packageView(context, controller, schemeKey, onActivate: onActivate),
+  );
+}
 
 /// The card or line of one package in the library.
 Finder schemeCard(String key) => find.byKey(ValueKey('scheme-package-$key'));

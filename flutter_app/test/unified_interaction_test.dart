@@ -243,7 +243,7 @@ void main() {
     final context = tester.element(library);
     // The mock saves 外观 = dark along with the theme; only that shows.
     expect(AppPalette.of(context), same(AppPalette.resolve(Brightness.dark)));
-    expect(context.theme.colors.primary, ChromeAccent.defaultColor);
+    expect(context.theme.colors.primary, AppPalette.accent);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 

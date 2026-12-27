@@ -1,16 +1,8 @@
-import 'dart:math' as math;
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
-
-double contrastRatio(Color foreground, Color background) {
-  final first = foreground.computeLuminance();
-  final second = background.computeLuminance();
-  return (math.max(first, second) + .05) / (math.min(first, second) + .05);
-}
 
 void main() {
   testWidgets('外观 alone picks light or dark, on every platform', (

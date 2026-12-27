@@ -13,8 +13,6 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/features/input/package_orphans.dart';
-import 'package:keytao/src/ui/features/input/scheme_card.dart'
-    show SchemePackageRow;
 import 'package:keytao/src/ui/features/settings/settings_page.dart' show MacosImeCard;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart' show SchemaLogo;

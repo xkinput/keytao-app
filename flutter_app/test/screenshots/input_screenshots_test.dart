@@ -169,15 +169,10 @@ class _Controller extends ShotController {
         keptBackups: const [
           PackageKeptBackupDto(
             path: 'rime.lua',
-            backup: '/Users/rea/Library/Rime/.keytao-rime-user-0.lua',
+            backup: '/Users/user/Library/Rime/.keytao-rime-user-0.lua',
           ),
         ],
       );
-
-  void update(VoidCallback change) {
-    change();
-    notifyListeners();
-  }
 }
 
 // The texts of the core, crates/keytao-app-core/src/grammar_models.
@@ -325,7 +320,7 @@ void main() => shots((s) async {
           DeployStepState.failed,
         ),
       );
-    c.migrationBackupDir = '/Users/rea/Library/Rime/migrations/1';
+    c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
     c.installError = '方案下载失败：压缩包损坏';
     c.schemaSwitchError = '方案开关读取失败';
   });
