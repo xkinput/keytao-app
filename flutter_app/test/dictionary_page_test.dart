@@ -8,7 +8,8 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/components/components.dart' show AppSwitch;
+import 'package:keytao/src/ui/components/components.dart'
+    show AppSwitch, EmptyState, NoticeBanner;
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -27,6 +28,7 @@ class _DictionaryCore extends FakeCore {
   final saved = <List<String>>[];
   String drafts = '[]';
   Object? editFailure, browseFailure;
+  bool noSchemas = false;
   Completer<void>? editGate;
 
   @override
@@ -36,8 +38,9 @@ class _DictionaryCore extends FakeCore {
   Future<List<PackageSchemaDto>> crateApiCorePackageSchemas({
     required String schemeKey,
     bool? includeModelTranslators,
-  }) async => const [
-    PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: true),
+  }) async => [
+    if (!noSchemas)
+      const PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: true),
   ];
 
   @override
@@ -377,6 +380,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('词典损坏'), findsNothing);
     expect(find.text('共 100 条'), findsOneWidget);
+  });
+
+  testWidgets('a scheme without a dictionary is empty, not an error', (
+    tester,
+  ) async {
+    start();
+    useWideWindow(tester);
+    core.noSchemas = true;
+    await open(tester);
+    expect(find.widgetWithText(EmptyState, '该方案没有可浏览的词典'), findsOneWidget);
+    expect(find.byType(NoticeBanner), findsNothing);
   });
 
   testWidgets('sync and drafts work after the page below them closed', (
