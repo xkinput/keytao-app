@@ -787,15 +787,12 @@ void main() {
         BridgePlatform.ios,
         BridgePlatform.android,
       ]) {
-        final mountSize = platform == BridgePlatform.windows
-            ? const Size(1024, 900)
-            : const Size(390, 900);
         for (final odd in mutations) {
           final controller = _ShowcaseController(platform, customTheme: odd);
           await _mount(
             tester,
             controller,
-            size: mountSize,
+            size: const Size(390, 900),
             disableAnimations: true,
           );
           if (identical(odd, corruptPanel)) {
@@ -815,7 +812,7 @@ void main() {
         await _mount(
           tester,
           throwing,
-          size: mountSize,
+          size: const Size(390, 900),
           disableAnimations: true,
         );
         expect(tester.takeException(), isNull);
