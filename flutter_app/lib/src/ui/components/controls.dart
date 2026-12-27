@@ -125,10 +125,6 @@ class Pressable extends StatelessWidget {
 
 enum PressState { idle, hovered, pressed, disabled }
 
-/// Kept as zero while feature branches still call it; touch controls use their
-/// drawn 44 px or larger bounds on Android and iOS alike.
-EdgeInsets touchSlop(BuildContext context) => EdgeInsets.zero;
-
 enum ButtonRank {
   /// The main action. At most one per section or card.
   primary,

@@ -39,7 +39,11 @@ Set<String> _settings(WidgetTester tester) {
     for (final widget in all<Segmented>()) widget.label,
     for (final widget in all<AppButton>()) widget.label,
     for (final widget in all<SettingTile>())
-      if (widget.onPress != null && !_isLink(widget)) ?widget.label,
+      if (widget.onPress != null &&
+          !_isLink(widget) &&
+          // Opens the shared mobile toolbar editor directly (settings.js:285).
+          widget.key != const ValueKey('settings-toolbar-editor-button'))
+        ?widget.label,
   };
 }
 

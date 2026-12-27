@@ -9,7 +9,6 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../shell_frame.dart';
 import '../account/login.dart';
 import 'chain_editor.dart';
@@ -464,7 +463,6 @@ class _DictionaryEditorState extends _DictionaryLogic {
     final page = _lastPage;
     if (page == null || page.total <= _pageSize) return null;
     final palette = AppPalette.of(context);
-    final slop = touchSlop(context);
     final ready = _ready && _page != null;
     const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
     return ToastDock(
@@ -475,14 +473,14 @@ class _DictionaryEditorState extends _DictionaryLogic {
             foregroundDecoration: BoxDecoration(
               border: Border(top: BorderSide(color: palette.line)),
             ),
-            padding: EdgeInsets.fromLTRB(
+            padding: const EdgeInsets.fromLTRB(
               AppSpace.s16,
-              AppSpace.s4 + 1 - slop.top,
-              AppSpace.s8 - slop.right,
-              AppSpace.s4 - slop.bottom,
+              AppSpace.s4 + 1,
+              AppSpace.s8,
+              AppSpace.s4,
             ),
             child: Row(
-              spacing: AppSpace.s4 - slop.left,
+              spacing: AppSpace.s4,
               children: [
                 Expanded(
                   child: Text(

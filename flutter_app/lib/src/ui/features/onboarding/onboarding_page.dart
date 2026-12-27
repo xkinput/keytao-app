@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../theme.dart' show AppSystemBars;
 import 'setup_parts.dart';
 import 'setup_step_body.dart';
@@ -229,11 +228,11 @@ class _OnboardingPageState extends State<OnboardingPage>
           ),
         ),
         Padding(
-          padding: EdgeInsets.fromLTRB(
+          padding: const EdgeInsets.fromLTRB(
             AppSpace.s16,
-            AppSpace.s8 - touchSlop(context).top,
+            AppSpace.s8,
             AppSpace.s16,
-            AppSpace.s16 - touchSlop(context).top,
+            AppSpace.s16,
           ),
           child: Row(
             spacing: AppSpace.s8,
@@ -281,9 +280,9 @@ class _OnboardingPageState extends State<OnboardingPage>
             if (open)
               Padding(
                 key: _open,
-                padding: EdgeInsets.only(
+                padding: const EdgeInsets.only(
                   left: AppSpace.s48,
-                  bottom: AppSpace.s16 - touchSlop(context).top,
+                  bottom: AppSpace.s16,
                 ),
                 child: _body(),
               ),

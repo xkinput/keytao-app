@@ -7,7 +7,6 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import 'library_widgets.dart';
 import 'sortable_lines.dart';
 
@@ -643,29 +642,26 @@ class _InlineActionButton extends StatelessWidget {
         final ink = state == PressState.disabled
             ? palette.unselected
             : palette.ink;
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(minHeight: density.control),
-            padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
-            decoration: AppDecoration(
-              color: state == PressState.pressed
-                  ? palette.control
-                  : state == PressState.hovered
-                  ? palette.hover
-                  : null,
-              radius: density.controlRadius,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: AppSpace.s8,
-              children: [
-                Icon(icon, size: density.icon, color: ink),
-                Text(label, style: AppType.strong.copyWith(color: ink)),
-              ],
-            ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(minHeight: density.control),
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
+          decoration: AppDecoration(
+            color: state == PressState.pressed
+                ? palette.control
+                : state == PressState.hovered
+                ? palette.hover
+                : null,
+            radius: density.controlRadius,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s8,
+            children: [
+              Icon(icon, size: density.icon, color: ink),
+              Text(label, style: AppType.strong.copyWith(color: ink)),
+            ],
           ),
         );
       },

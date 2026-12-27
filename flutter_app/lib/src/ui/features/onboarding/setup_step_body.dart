@@ -6,7 +6,6 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import 'scheme_picker.dart';
 import 'setup_parts.dart';
 
@@ -62,7 +61,6 @@ class SetupStepBody extends StatelessWidget {
         if (step == SetupStep.install) c.installError,
       ],
     };
-    final slop = c.isMobile ? touchSlop(context).top : 0.0;
     final deployRows = _deployRows(context, c);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -153,7 +151,7 @@ class SetupStepBody extends StatelessWidget {
           ],
         ),
         if (_hasActions) ...[
-          SizedBox(height: AppSpace.s16 - slop),
+          const SizedBox(height: AppSpace.s16),
           ActionBar(
             children: [
               ?_action,

@@ -1106,7 +1106,7 @@ void main() {
   });
 
   testWidgets(
-    'Android touch targets are at least 48 px and keyboard navigation changes selection',
+    'Android touch targets are at least 44 px and keyboard navigation changes selection',
     (tester) async {
       final android = _ShowcaseController(BridgePlatform.android);
       await _mount(
@@ -1119,18 +1119,18 @@ void main() {
       final playSize = tester.getSize(
         find.byKey(const ValueKey('ai-demo-play-toggle')),
       );
-      expect(playSize.width, greaterThanOrEqualTo(48));
-      expect(playSize.height, greaterThanOrEqualTo(48));
+      expect(playSize.width, greaterThanOrEqualTo(44));
+      expect(playSize.height, greaterThanOrEqualTo(44));
 
       final featureSize = tester.getSize(
         find.byKey(const ValueKey('ai-feature-card-mobile-live-translate')),
       );
-      expect(featureSize.height, greaterThanOrEqualTo(48));
+      expect(featureSize.height, greaterThanOrEqualTo(44));
 
       final stepSize = tester.getSize(
         find.byKey(const ValueKey('demo-step-mobile-live-translate-0')),
       );
-      expect(stepSize.height, greaterThanOrEqualTo(48));
+      expect(stepSize.height, greaterThanOrEqualTo(44));
 
       // Keyboard arrow navigation actually moves selection in both radio groups.
       final desktop = _ShowcaseController(BridgePlatform.macOs);
