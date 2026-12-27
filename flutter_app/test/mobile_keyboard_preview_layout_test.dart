@@ -265,6 +265,9 @@ void main() {
       find.byKey(const ValueKey('keyboard-preview-key-g')),
     );
     expect((pressed.foregroundDecoration! as BoxDecoration).border, isNull);
+    for (final hint in const ['☑', '✂', '❐', '▣']) {
+      expect(find.text(hint), findsOneWidget, reason: 'built-in edit hint $hint');
+    }
   }, variant: platform);
 
   test('a gradient can fill a box without a size', () {
