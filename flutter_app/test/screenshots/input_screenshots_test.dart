@@ -27,7 +27,16 @@ class _Controller extends ShotController {
       ),
     ];
     installedPackages = [
-      ...installedPackages,
+      InstalledPackageDto(
+        schemeKey: 'keytao',
+        source: 'gitee',
+        version: '2026.09.26',
+        active: true,
+        hasPackageZip: true,
+        logoPath: installedPackages.first.logoPath,
+      ),
+      for (final package in installedPackages)
+        if (package.schemeKey != 'keytao') package,
       const InstalledPackageDto(
         schemeKey: _git,
         source: 'git',
@@ -42,6 +51,16 @@ class _Controller extends ShotController {
         ),
       ),
     ];
+    rimeSyncSettings = RimeSyncSettingsDto(
+      installationId: 'demo',
+      syncDir: '',
+      effectiveSyncDir: '',
+      defaultSyncDir: '',
+      packageSyncDir: '',
+      lastSyncAt: BigInt.from(
+        DateTime(2026, 9, 28, 21, 40).millisecondsSinceEpoch,
+      ),
+    );
     schemas = const [
       SchemaDto(id: 'keytao', name: '键道6'),
       SchemaDto(id: 'keytao-dz', name: '键道6单字'),
