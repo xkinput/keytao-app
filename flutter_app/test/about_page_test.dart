@@ -16,6 +16,8 @@ import 'package:keytao/src/ui/features/about/uninstall.dart';
 import 'package:keytao/src/ui/notices.dart';
 import 'package:keytao/src/ui/theme.dart';
 
+import 'view_fixture.dart';
+
 class _AboutCore implements RustLibApi {
   _AboutCore({this.installError = '安装请求已取消'});
 
@@ -419,6 +421,48 @@ void main() {
     ]);
     expect(banner, findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('on a phone only the failure notice lies above 关于', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller =
+        ViewController(BridgePlatform.android)
+          ..appUpdate = const AppUpdateDto(
+            currentVersion: '1',
+            latestVersion: '2',
+            hasUpdate: true,
+            releaseUrl: 'https://example.invalid/2',
+            installMode: 'link',
+          )
+          ..schemeUpdates = const [
+            SchemeUpdateDto(
+              schemeKey: 'keytao',
+              installedVersion: '1',
+              latestVersion: '2',
+              hasUpdate: true,
+            ),
+          ]
+          ..error = '无法打开链接';
+    addTearDown(controller.dispose);
+    for (final (width, pushed) in const [(390.0, true), (1200.0, false)]) {
+      tester.view.physicalSize = Size(width, 900);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: AboutPage(
+            key: ValueKey(width),
+            controller: controller,
+            onBack: pushed ? () {} : null,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final banners = pushed ? findsNothing : findsOneWidget;
+      expect(find.byType(AppUpdateBanner), banners, reason: '$width');
+      expect(find.byType(SchemeUpdateBanner), banners, reason: '$width');
+      expect(find.text('无法打开链接'), findsOneWidget, reason: '$width');
+    }
   });
 
   testWidgets('a phone shows every button of a failed update in full', (

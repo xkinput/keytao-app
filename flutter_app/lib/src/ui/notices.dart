@@ -11,17 +11,30 @@ import 'components/components.dart';
 /// Everything that is waiting for the user, above the content of every main
 /// page.
 class PageNotices extends StatelessWidget {
-  const PageNotices({super.key, required this.controller, this.quota = true});
+  const PageNotices({
+    super.key,
+    required this.controller,
+    this.quota = true,
+    this.updates = true,
+  });
   final AppController controller;
 
   /// Off where the page itself deals with the AI quota.
   final bool quota;
 
+  /// Off on a page above another one, which shows them already.
+  final bool updates;
+
   /// Whether there is anything to show: a page leaves no gap for nothing.
-  static bool any(AppController c, {required bool quota}) =>
+  static bool any(
+    AppController c, {
+    required bool quota,
+    required bool updates,
+  }) =>
       quota && c.showGlobalAiQuotaBanner ||
-      c.appUpdate?.hasUpdate == true ||
-      c.visibleSchemeUpdates.isNotEmpty ||
+      updates &&
+          (c.appUpdate?.hasUpdate == true ||
+              c.visibleSchemeUpdates.isNotEmpty) ||
       _error(c) != null;
 
   /// macOS shows it in a dialog.
@@ -39,10 +52,12 @@ class PageNotices extends StatelessWidget {
           controller: controller,
           notice: controller.aiQuotaNotice!,
         ),
-      if (controller.appUpdate?.hasUpdate == true)
-        AppUpdateBanner(controller: controller),
-      for (final update in controller.visibleSchemeUpdates)
-        SchemeUpdateBanner(controller: controller, update: update),
+      if (updates) ...[
+        if (controller.appUpdate?.hasUpdate == true)
+          AppUpdateBanner(controller: controller),
+        for (final update in controller.visibleSchemeUpdates)
+          SchemeUpdateBanner(controller: controller, update: update),
+      ],
       if (_error(controller) case final error?)
         NoticeBanner(
           tone: Tone.error,
