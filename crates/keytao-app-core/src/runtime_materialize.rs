@@ -1008,7 +1008,11 @@ fn heal_runtime_account_overrides(
         }
         let runtime_bytes = fs::read(&path)?;
         let digest = sha256_reader(runtime_bytes.as_slice())?;
-        let diverged = previous.manually_edited(relative)
+        let has_record = previous.manually_edited(relative)
+            || previous.user_owned.contains_key(relative)
+            || previous.fingerprint(relative).is_some();
+        let diverged = !has_record
+            || previous.manually_edited(relative)
             || previous.user_owned.contains_key(relative)
             || previous.fingerprint(relative) != Some(&digest);
         if !diverged {
@@ -1017,16 +1021,18 @@ fn heal_runtime_account_overrides(
         let root_path = safe(control_root, relative)?;
         let root_bytes = read_optional(&root_path)?;
         if root_bytes.as_deref() != Some(runtime_bytes.as_slice()) {
-            if relative == crate::account::USER_DICTIONARY {
-                crate::user_words::merge_runtime_user_dictionary_into_root(
-                    control_root,
-                    &runtime_bytes,
-                )?;
-            } else {
-                crate::user_words::merge_runtime_removals_into_root(
-                    control_root,
-                    &runtime_bytes,
-                )?;
+            if has_record {
+                if relative == crate::account::USER_DICTIONARY {
+                    crate::user_words::merge_runtime_user_dictionary_into_root(
+                        control_root,
+                        &runtime_bytes,
+                    )?;
+                } else {
+                    crate::user_words::merge_runtime_removals_into_root(
+                        control_root,
+                        &runtime_bytes,
+                    )?;
+                }
             }
             let backed_digest = backup_runtime_file(control_root, key, &mut backup, &path, relative)?;
             resets.insert(relative.to_owned(), backed_digest);
@@ -4132,6 +4138,93 @@ speller:
         assert_eq!(
             fs::read_to_string(runtime.join(crate::account::USER_WORD_REMOVALS)).unwrap(),
             healed_root_rem
+        );
+    }
+
+    #[test]
+    fn android_adopted_flat_account_files_do_not_resurrect_deleted_word_before_first_deploy() {
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("root");
+        let bundled = dir.path().join("bundled");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+
+        let core = crate::Core::new(
+            crate::AppEnv {
+                data_dir: data_dir.clone(),
+                cache_dir: data_dir.join("cache"),
+                resource_dir: bundled.clone(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                platform: crate::Platform::Android,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+
+        // Pre-isolation flat root with keytao package files and two words in keytao.user.dict.yaml.
+        let schema = b"schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n";
+        let extended = b"---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n";
+        fs::write(root.join("keytao.schema.yaml"), schema).unwrap();
+        fs::write(root.join("keytao.extended.dict.yaml"), extended).unwrap();
+        let initial_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n已删词\tysc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), initial_dict).unwrap();
+
+        // Store the cloud/installed keytao package so migration adopts keytao.user.dict.yaml into runtime/keytao/.
+        let archive = crate::packages::archive_from_files(&[
+            ("keytao.schema.yaml".into(), schema.to_vec()),
+            ("keytao.extended.dict.yaml".into(), extended.to_vec()),
+        ])
+        .unwrap();
+        crate::packages::store_cloud_archive(
+            &core,
+            "keytao",
+            Some("v1"),
+            "official",
+            None,
+            &archive,
+            &root,
+        )
+        .unwrap();
+        core.update_state(|state| {
+            state.active_scheme = Some("keytao".into());
+        })
+        .unwrap();
+
+        assert!(crate::package_migration::migrate_if_needed(&core, &root, &bundled).unwrap());
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, "keytao").unwrap();
+        assert!(runtime.join(crate::account::USER_DICTIONARY).is_file());
+        assert!(!runtime.join(MANIFEST).exists());
+
+        // Before the first deployment, user deletes 已删词 in the App from control root.
+        let after_delete = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), after_delete).unwrap();
+
+        // First Android deployment: control root wins (no merge), deleted word is in neither file.
+        let mut sources = Files::new();
+        sources.insert("keytao.schema.yaml".into(), schema.to_vec());
+        sources.insert("keytao.extended.dict.yaml".into(), extended.to_vec());
+        materialize_with_account_policy(&root, &bundled, "keytao", sources, None, None, true)
+            .unwrap();
+
+        let root_after = fs::read_to_string(root.join(crate::account::USER_DICTIONARY)).unwrap();
+        let runtime_after =
+            fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap();
+        assert!(root_after.contains("保留词\tblc"));
+        assert!(
+            !root_after.contains("已删词"),
+            "deleted word must not return to control root:\n{root_after}"
+        );
+        assert!(runtime_after.contains("保留词\tblc"));
+        assert!(
+            !runtime_after.contains("已删词"),
+            "deleted word must not remain in runtime:\n{runtime_after}"
         );
     }
 }
