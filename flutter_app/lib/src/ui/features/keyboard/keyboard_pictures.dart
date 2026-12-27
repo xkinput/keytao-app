@@ -1,0 +1,138 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../app/options.dart';
+import '../../../rust/api/types.dart';
+import '../../candidate_panel_preview.dart';
+import '../../components/components.dart';
+import '../../mobile_keyboard_preview.dart';
+
+/// The saved input theme for pictures of a keyboard. [dark] picks a side of
+/// it, otherwise the setting decides.
+Map<String, dynamic> keyboardPreviewTheme(
+  BuildContext context,
+  AppController controller, {
+  bool? dark,
+}) {
+  final ui = controller.uiSettings;
+  final accent = AppPalette.accent.toARGB32() & 0xFFFFFF;
+  return controller.cachedCandidatePanelPreview(
+    colorScheme: switch (dark) {
+      null => ui?.colorScheme ?? UiColorSchemeDto.auto,
+      true => UiColorSchemeDto.dark,
+      false => UiColorSchemeDto.light,
+    },
+    accentColor:
+        ui?.accentColor ?? '#${accent.toRadixString(16).padLeft(6, '0')}',
+    cornerRadius: ui?.cornerRadius,
+    backgroundColor: ui?.backgroundColor ?? '',
+    fontSize: ui?.fontSize ?? 18,
+    systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
+  );
+}
+
+/// The name on the space bar.
+String keyboardSchemeName(AppController controller) =>
+    controller.currentSchemaName ??
+    controller.installedPackageFor(controller.activeSchemeKey)?.displayName ??
+    schemeDisplayName(controller.activeSchemeKey);
+
+/// Whether a picture of [keyboard] shows its mnemonics: only on the two
+/// keyboards that are made for them.
+bool showsMnemonics(KeyboardSummaryDto keyboard) =>
+    keyboard.hasMnemonics &&
+    (keyboard.id == 'keytao.keytao26' || keyboard.id == 'keytao.keydo30');
+
+/// The keys of a layout as wide as on a phone, for a `PreviewStage` or a
+/// thumbnail. It keeps what it has drawn until something in it changes.
+class KeyboardPicture extends StatefulWidget {
+  const KeyboardPicture({
+    super.key,
+    required this.controller,
+    required this.theme,
+    required this.schemeName,
+    required this.layoutJson,
+    required this.mnemonics,
+  });
+
+  final AppController controller;
+  final Map<String, dynamic> theme;
+  final String schemeName, layoutJson;
+  final bool mnemonics;
+
+  static const width = 390.0;
+
+  @override
+  State<KeyboardPicture> createState() => _KeyboardPictureState();
+}
+
+class _KeyboardPictureState extends State<KeyboardPicture> {
+  Widget? _drawn;
+
+  @override
+  void didUpdateWidget(KeyboardPicture old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.theme, widget.theme) ||
+        old.schemeName != widget.schemeName ||
+        old.layoutJson != widget.layoutJson ||
+        old.mnemonics != widget.mnemonics) {
+      _drawn = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => _drawn ??= Center(
+    widthFactor: 1,
+    heightFactor: 1,
+    child: SizedBox(
+      width: KeyboardPicture.width,
+      child: RepaintBoundary(
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          child: MobileKeyboardPreview(
+            theme: widget.theme,
+            userRoot: widget.controller.info.userRoot,
+            schemeName: widget.schemeName,
+            layoutJsonOverride: widget.layoutJson,
+            spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
+            mnemonicHintsOverride: widget.mnemonics,
+            showToolbar: false,
+            fullHeight: true,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// A small picture of [keyboard] that fills the box it gets.
+class KeyboardThumb extends StatelessWidget {
+  const KeyboardThumb({
+    super.key,
+    required this.controller,
+    required this.theme,
+    required this.schemeName,
+    required this.keyboard,
+  });
+
+  final AppController controller;
+  final Map<String, dynamic> theme;
+  final String schemeName;
+  final KeyboardSummaryDto keyboard;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: ColoredBox(
+      color: AppPalette.of(context).stageFill,
+      child: FittedBox(
+        child: KeyboardPicture(
+          controller: controller,
+          theme: theme,
+          schemeName: schemeName,
+          layoutJson: keyboard.previewLayoutJson,
+          mnemonics: showsMnemonics(keyboard),
+        ),
+      ),
+    ),
+  );
+}

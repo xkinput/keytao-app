@@ -1,0 +1,617 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import 'editor_parts.dart';
+import 'key_commands.dart';
+import 'keyboard_draft.dart';
+
+enum KeyTab { show, act, hold, more }
+
+/// Runs a change of the draft and draws the page anew.
+typedef DraftEdit = void Function(void Function() change);
+
+/// The settings of the selected key.
+class KeyPanel extends StatelessWidget {
+  const KeyPanel({
+    super.key,
+    required this.draft,
+    required this.edit,
+    required this.tab,
+    required this.onTab,
+    required this.open,
+    required this.onOpen,
+    this.tools = const [],
+    required this.withActions,
+  });
+
+  final KeyboardDraft draft;
+  final DraftEdit edit;
+  final KeyTab tab;
+  final ValueChanged<KeyTab> onTab;
+
+  /// The command whose fields are open. One at a time.
+  final String? open;
+  final ValueChanged<String?> onOpen;
+
+  /// Buttons to move, add and delete the key.
+  final List<Widget> tools;
+
+  /// Off on a wide page: the actions have their own place below the stage.
+  final bool withActions;
+
+  String _shared(String label) => draft.shared ? '$label（中英共用）' : label;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = draft.key;
+    if (key == null) {
+      return const AppCard(
+        children: [EmptyState(icon: AppIcons.pointer, title: '点击键盘任意按键开始编辑')],
+      );
+    }
+    final (row, column) = draft.selected!;
+    final tabs = {
+      KeyTab.show: '显示',
+      if (withActions) KeyTab.act: '动作',
+      KeyTab.hold: '长按候选',
+      KeyTab.more: '槽位助记',
+    };
+    final shown = tabs.containsKey(tab) ? tab : KeyTab.show;
+    final palette = AppPalette.of(context);
+    return SettingGroup(
+      key: const ValueKey('keyboard-key-inspector'),
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(AppSpace.s16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s12,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            '第 ${row + 1} 行 · 第 ${column + 1} 键'
+                            '「${key['label'] ?? ''}」',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.title,
+                          ),
+                        ),
+                        Text(
+                          '行内 ${draft.rows[row].length} 键',
+                          style: AppType.caption.copyWith(color: palette.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  ...tools,
+                ],
+              ),
+              _tabs(context, tabs, shown),
+              if (shown == KeyTab.show) _faces(key),
+            ],
+          ),
+        ),
+        ...switch (shown) {
+          KeyTab.show => _looks(key),
+          KeyTab.act => actionRows(
+            draft: draft,
+            edit: edit,
+            open: open,
+            onOpen: onOpen,
+          ),
+          KeyTab.hold => _alternates(),
+          KeyTab.more => [_slots(key), _mnemonic(key), _symbols(key)],
+        },
+        if (shown == KeyTab.more) ..._symbolHeight(key),
+      ],
+    );
+  }
+
+  /// Large text on a small phone needs more room than equal parts have.
+  Widget _tabs(BuildContext context, Map<KeyTab, String> tabs, KeyTab shown) {
+    final scaler = MediaQuery.textScalerOf(context);
+    return LayoutBuilder(
+      builder: (context, box) => box.maxWidth < scaler.scale(72) * tabs.length
+          ? AppSelect<KeyTab>(
+              key: const ValueKey('inspector-tabs'),
+              label: '按键设置',
+              showLabel: true,
+              options: tabs,
+              value: shown,
+              onChanged: onTab,
+            )
+          : Segmented<KeyTab>(
+              key: const ValueKey('inspector-tabs'),
+              label: '按键设置',
+              full: true,
+              options: tabs,
+              value: shown,
+              onChanged: onTab,
+            ),
+    );
+  }
+
+  // ------------------------------------------------------------------- 显示
+
+  Widget _faces(Map<String, dynamic> key) {
+    final scope = draft.scope;
+    return FieldGrid(
+      children: [
+        for (final (field, label) in const [
+          ('label', '键面文字'),
+          ('value', '输入值'),
+        ])
+          DraftField(
+            scope: '$scope-$field',
+            inputKey: ValueKey('key-$field-input'),
+            label: label,
+            value: (draft.value(field) as String?) ?? '',
+            onChanged: (text) => edit(() => draft.setValue(field, text)),
+          ),
+        for (final (field, label, name) in [
+          ('hint', _shared('上提示'), 'hint'),
+          ('bottomHint', _shared('下提示'), 'bottom-hint'),
+          ('rimeValue', 'Rime 编码值', 'rime'),
+        ])
+          DraftField(
+            scope: '$scope-$field',
+            inputKey: ValueKey('key-$name-input'),
+            label: label,
+            value: (key[field] as String?) ?? '',
+            onChanged: (text) => edit(() => draft.setKey(field, text)),
+          ),
+      ],
+    );
+  }
+
+  List<Widget> _looks(Map<String, dynamic> key) {
+    final weight = ((key['weight'] as num?)?.toDouble() ?? 1).clamp(.5, 6.0);
+    final rows = ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8);
+    final hasIcon = [key['action'], key['asciiAction']].whereType<Map>().any(
+      (action) => const {'shift', 'backspace'}.contains(action['type']),
+    );
+    return [
+      SettingTile.stacked(
+        below: AppSlider(
+          key: const ValueKey('key-weight'),
+          label: _shared('键宽权重'),
+          value: weight,
+          min: .5,
+          max: 6,
+          step: .1,
+          format: _short,
+          onChanged: (value) {
+            final rounded = (value * 100).round() / 100;
+            edit(() => draft.setKey('weight', rounded == 1 ? null : rounded));
+          },
+        ),
+      ),
+      SettingTile(
+        label: _shared('跨行数'),
+        control: AppSelect<int>(
+          key: const ValueKey('key-row-span'),
+          label: _shared('跨行数'),
+          options: {for (var n = 1; n <= 8; n++) n: '$n 行'},
+          value: rows,
+          onChanged: (value) =>
+              edit(() => draft.setKey('rowSpan', value == 1 ? null : value)),
+        ),
+      ),
+      SettingTile(
+        label: _shared('外观风格'),
+        control: Segmented<String>(
+          key: const ValueKey('key-style'),
+          label: _shared('外观风格'),
+          options: const {'': '默认', 'accent': '强调色'},
+          value: (key['style'] as String?) ?? '',
+          onChanged: (value) => edit(() => draft.setKey('style', value)),
+        ),
+      ),
+      SettingTile(
+        label: _shared('配色分组'),
+        control: AppSelect<String>(
+          key: const ValueKey('key-group'),
+          label: _shared('配色分组'),
+          options: {'': '默认', for (final name in draft.groups) name: name},
+          value: (key['group'] as String?) ?? '',
+          placeholder: (key['group'] as String?) ?? '',
+          onChanged: (value) => edit(() => draft.setKey('group', value)),
+        ),
+      ),
+      if (hasIcon)
+        SettingTile(
+          label: _shared('功能键图标'),
+          control: AppSelect<String>(
+            key: const ValueKey('key-icon-select'),
+            label: _shared('功能键图标'),
+            options: const {'outline': '线框', 'filled': '实心', 'label': '键面文字'},
+            value: (key['icon'] as String?) ?? 'outline',
+            onChanged: (value) => edit(() => draft.setKey('icon', value)),
+          ),
+        ),
+    ];
+  }
+
+  static String _short(double value) =>
+      value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+
+  // --------------------------------------------------------------- 长按候选
+
+  List<Widget> _alternates() {
+    final items = [
+      if (draft.value('alternates') case final List list)
+        for (final item in list)
+          if (item is Map) Map<String, dynamic>.from(item),
+    ];
+    void save(List<Map<String, dynamic>> next, {String? open}) {
+      edit(() => draft.setValue('alternates', next));
+      onOpen(open);
+    }
+
+    final add = AppButton(
+      '添加候选',
+      key: const ValueKey('alt-add'),
+      icon: AppIcons.plus,
+      onPress: () => save([
+        ...items,
+        {
+          'label': '★',
+          'action': {'type': 'input', 'value': '★'},
+        },
+      ], open: 'alt-${items.length}'),
+    );
+    if (items.isEmpty) {
+      return [
+        EmptyState(icon: AppIcons.handFinger, title: '未配置长按候选', actions: [add]),
+      ];
+    }
+    return [
+      for (final (index, item) in items.indexed)
+        _alternate(items, index, item, save),
+      Padding(
+        padding: const EdgeInsets.all(AppSpace.s16),
+        child: Align(alignment: AlignmentDirectional.centerStart, child: add),
+      ),
+    ];
+  }
+
+  Widget _alternate(
+    List<Map<String, dynamic>> items,
+    int index,
+    Map<String, dynamic> item,
+    void Function(List<Map<String, dynamic>> next, {String? open}) save,
+  ) {
+    final path = 'alt-$index';
+    final label = (item['label'] as String?) ?? '';
+    // Older files say what a candidate types without a command.
+    final value = (item['value'] as String?) ?? label;
+    final rime = (item['rimeValue'] as String?) ?? '';
+    final action = KeyboardDraft.commandOf(item['action']);
+    final command = ((action?['type'] as String?) ?? '').isNotEmpty
+        ? action
+        : {
+            'type': rime.isEmpty ? 'input' : 'rimeInput',
+            'value': rime.isEmpty ? value : rime,
+            if (rime.isNotEmpty) 'fallbackValue': value,
+          };
+    void replace(Map<String, dynamic> next) =>
+        save([...items]..[index] = next, open: path);
+    void move(int to) => save(
+      [...items]
+        ..removeAt(index)
+        ..insert(to, item),
+      open: 'alt-$to',
+    );
+
+    return CommandRow(
+      key: ValueKey('alt-row-$index'),
+      label: label.isEmpty ? '候选' : label,
+      open: open == path,
+      onOpen: () => onOpen(open == path ? null : path),
+      fields: CommandFields(
+        scope: '${draft.scope}-$path',
+        choices: keyChoices(draft),
+        command: command,
+        fallback: true,
+        onChanged: (command) => replace(
+          {...item, 'action': command}
+            ..remove('value')
+            ..remove('rimeValue'),
+        ),
+      ),
+      head: DraftField(
+        scope: '${draft.scope}-$path-label',
+        inputKey: ValueKey('alt-label-$index'),
+        label: '显示值',
+        value: label,
+        onChanged: (text) => replace({...item, 'label': text}),
+      ),
+      foot: Row(
+        spacing: AppSpace.s4,
+        children: [
+          AppIconButton(
+            AppIcons.chevronUp,
+            key: ValueKey('alt-up-$index'),
+            label: '上移候选',
+            onPress: index == 0 ? null : () => move(index - 1),
+          ),
+          AppIconButton(
+            AppIcons.chevronDown,
+            key: ValueKey('alt-down-$index'),
+            label: '下移候选',
+            onPress: index == items.length - 1 ? null : () => move(index + 1),
+          ),
+          const Spacer(),
+          AppIconButton(
+            AppIcons.trash,
+            key: ValueKey('alt-delete-$index'),
+            label: '删除候选',
+            onPress: () => save([...items]..removeAt(index)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // --------------------------------------------------------------- 槽位助记
+
+  Widget _part(String title, List<Widget> children, {Widget? trailing}) =>
+      Padding(
+        padding: const EdgeInsets.all(AppSpace.s16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s12,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    header: true,
+                    child: Text(title, style: AppType.strong),
+                  ),
+                ),
+                ?trailing,
+              ],
+            ),
+            ...children,
+          ],
+        ),
+      );
+
+  Widget _slots(Map<String, dynamic> key) {
+    final slots = key['slots'] is Map ? key['slots'] as Map : const {};
+    Widget field(String field, String label) => DraftField(
+      scope: '${draft.scope}-slot-$field',
+      inputKey: ValueKey('slot-$field'),
+      label: label,
+      value: (slots[field] as String?) ?? '',
+      onChanged: (text) => edit(() => draft.setPart('slots', field, text)),
+    );
+    return _part(_shared('多槽位显示'), [
+      FieldGrid(
+        minWidth: 88,
+        children: [
+          field('topLeft', '左上'),
+          field('topCenter', '中上'),
+          field('topRight', '右上'),
+        ],
+      ),
+      FieldGrid(
+        columns: 2,
+        children: [field('labelSub', '副标题'), field('bottomCenter', '底部文字')],
+      ),
+    ]);
+  }
+
+  Widget _mnemonic(Map<String, dynamic> key) {
+    final mnemonic = key['mnemonic'] is Map ? key['mnemonic'] as Map : const {};
+    Widget field(
+      String field,
+      String label, {
+      required String value,
+      Object? Function(String text)? parse,
+    }) => DraftField(
+      scope: '${draft.scope}-mnemonic-$field',
+      inputKey: ValueKey('mnemonic-$field'),
+      label: label,
+      value: value,
+      onChanged: (text) => edit(
+        () => draft.setPart('mnemonic', field, parse?.call(text) ?? text),
+      ),
+    );
+    return _part('键面助记', [
+      FieldGrid(
+        columns: 2,
+        children: [
+          field('top', '顶部助记', value: (mnemonic['top'] as String?) ?? ''),
+          field(
+            'topBadge',
+            '角标',
+            value: (mnemonic['topBadge'] as String?) ?? '',
+          ),
+        ],
+      ),
+      field(
+        'bottomLines',
+        '底部助记行（用 | 分隔多行）',
+        value: ((mnemonic['bottomLines'] as List?) ?? const []).join(' | '),
+        parse: (text) => [
+          for (final line in text.split('|'))
+            if (line.trim().isNotEmpty) line.trim(),
+        ],
+      ),
+    ]);
+  }
+
+  List<Map<String, dynamic>> _stack(Map<String, dynamic> key) => [
+    if (key['stack'] case final List list)
+      for (final item in list)
+        if (item is Map) Map<String, dynamic>.from(item),
+  ];
+
+  Widget _symbols(Map<String, dynamic> key) {
+    final stack = _stack(key);
+    void save(List<Map<String, dynamic>> next) =>
+        edit(() => draft.setKey('stack', next.isEmpty ? null : next));
+    return _part(
+      _shared('常用符号栏 · ${stack.length} 项'),
+      trailing: AppButton(
+        '添加符号',
+        key: const ValueKey('stack-add'),
+        icon: AppIcons.plus,
+        onPress: () => save([
+          ...stack,
+          {'label': '，', 'value': '，'},
+        ]),
+      ),
+      [
+        for (final (index, item) in stack.indexed)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: AppSpace.s8,
+            children: [
+              for (final (field, label) in const [
+                ('label', '显示文字'),
+                ('value', '输入内容'),
+              ])
+                Expanded(
+                  child: DraftField(
+                    scope: '${draft.scope}-stack-$index-${stack.length}-$field',
+                    inputKey: ValueKey('stack-$field-$index'),
+                    label: label,
+                    // The first line names the two columns.
+                    hideLabel: index > 0,
+                    value: (item[field] as String?) ?? '',
+                    onChanged: (text) =>
+                        save([...stack]..[index] = {...item, field: text}),
+                  ),
+                ),
+              AppIconButton(
+                AppIcons.trash,
+                key: ValueKey('stack-delete-$index'),
+                label: '删除符号 ${item['label'] ?? ''}',
+                onPress: () => save([...stack]..removeAt(index)),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  List<Widget> _symbolHeight(Map<String, dynamic> key) {
+    if (_stack(key).isEmpty) return const [];
+    final height = key['stackItemHeight'];
+    return [
+      SettingTile(
+        label: '自定义符号项高度',
+        control: AppSwitch(
+          key: const ValueKey('stack-custom-height'),
+          label: '自定义符号项高度',
+          value: height is num,
+          onChanged: (on) =>
+              edit(() => draft.setKey('stackItemHeight', on ? 40 : null)),
+        ),
+      ),
+      if (height is num)
+        SettingTile.stacked(
+          below: AppSlider(
+            label: '每项高度',
+            value: height.toDouble().clamp(24, 96),
+            min: 24,
+            max: 96,
+            format: (value) => '${value.round()} dp',
+            onChanged: (value) =>
+                edit(() => draft.setKey('stackItemHeight', value.round())),
+          ),
+        ),
+    ];
+  }
+}
+
+CommandChoices keyChoices(KeyboardDraft draft) => CommandChoices.forKeys({
+  for (final layer in draft.layers) layer: layerLabel(layer),
+});
+
+/// What a press, a long press and each swipe on the key do.
+List<Widget> actionRows({
+  required KeyboardDraft draft,
+  required DraftEdit edit,
+  required String? open,
+  required ValueChanged<String?> onOpen,
+}) {
+  final key = draft.key;
+  if (key == null) return const [];
+  final choices = keyChoices(draft);
+  Widget row(
+    String field,
+    String label,
+    IconData icon, {
+    String says = '无',
+    String none = '无',
+    required Map<String, dynamic>? command,
+    required ValueChanged<Map<String, dynamic>?> onChanged,
+  }) => CommandRow(
+    key: ValueKey('key-command-$field'),
+    label: label,
+    icon: icon,
+    says: says,
+    open: open == field,
+    onOpen: () => onOpen(open == field ? null : field),
+    fields: CommandFields(
+      scope: '${draft.scope}-$field',
+      choices: choices,
+      command: command,
+      none: none,
+      fallback: true,
+      onChanged: onChanged,
+    ),
+  );
+  // Space and backspace keep their built-in horizontal drags.
+  final horizontal = !const {
+    'space',
+    'backspace',
+  }.contains(draft.command('action')?['type']);
+  return [
+    row(
+      'action',
+      draft.english ? '英文主动作' : '主动作',
+      AppIcons.pointer,
+      says: '跟随默认',
+      none: '无 / 跟随默认',
+      command: draft.command('action'),
+      onChanged: (command) => edit(() => draft.setValue('action', command)),
+    ),
+    row(
+      'longPress',
+      '长按动作',
+      AppIcons.handFinger,
+      command: draft.command('longPress'),
+      onChanged: (command) => edit(() => draft.setValue('longPress', command)),
+    ),
+    for (final (field, label, icon) in [
+      ('swipeUp', '上滑动作', AppIcons.chevronUp),
+      ('swipeDown', '下滑动作', AppIcons.chevronDown),
+      if (horizontal) ...[
+        ('swipeLeft', '左滑动作', AppIcons.chevronLeft),
+        ('swipeRight', '右滑动作', AppIcons.chevronRight),
+      ],
+    ])
+      row(
+        field,
+        draft.shared ? '$label（中英共用）' : label,
+        icon,
+        command: KeyboardDraft.commandOf(key[field]),
+        onChanged: (command) => edit(() => draft.setSwipe(field, command)),
+      ),
+  ];
+}
