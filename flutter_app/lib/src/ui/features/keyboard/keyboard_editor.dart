@@ -116,6 +116,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     setState(() {
       _id = id;
       _failed = false;
+      problem = null;
       if (resume == null) _doc = _draft = null;
     });
     try {
