@@ -223,7 +223,10 @@ class SettingTile extends StatelessWidget {
           ),
         ),
         if (description case final text?)
-          Text(text, style: AppType.caption.copyWith(color: palette.muted)),
+          Text(
+            text,
+            style: AppType.caption.copyWith(color: palette.mutedControl),
+          ),
       ],
     );
   }
@@ -239,7 +242,7 @@ class SettingTile extends StatelessWidget {
             text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: density.labelStyle.copyWith(color: palette.muted),
+            style: density.labelStyle.copyWith(color: palette.mutedControl),
           ),
         ),
       if (control case final control?)
@@ -248,7 +251,7 @@ class SettingTile extends StatelessWidget {
         Icon(
           endIcon ?? AppIcons.chevronRight,
           size: AppIconSize.small,
-          color: palette.muted,
+          color: palette.mutedControl,
         ),
     ];
     return ConstrainedBox(
@@ -272,7 +275,7 @@ class SettingTile extends StatelessWidget {
                 Icon(
                   icon,
                   size: AppIconSize.normal,
-                  color: danger && !off ? palette.error : palette.muted,
+                  color: danger && !off ? palette.error : palette.mutedControl,
                 ),
               ?leading,
               Expanded(child: _text(context, off: off)),

@@ -409,14 +409,14 @@ void main() {
     await tester.tap(_button('复制错误详情', of: _dialog));
     await tester.pumpAndSettle();
     expect(clipboard, {'text': installError});
-    await tester.tap(_button('打开升级包', of: _dialog));
-    await tester.pumpAndSettle();
+    expect(_button('打开升级包', of: _dialog), findsNothing);
+    await _tap(tester, _button('关闭', of: _dialog));
+    expect(_dialog, findsNothing);
+    await _tap(tester, _button('打开升级包', of: banner));
     expect(core.installerCalls, [
       (version: '2', restart: true),
       (version: '2', restart: false),
     ]);
-    await _tap(tester, _button('关闭', of: _dialog));
-    expect(_dialog, findsNothing);
     expect(banner, findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });

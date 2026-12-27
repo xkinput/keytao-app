@@ -85,7 +85,7 @@ class PreviewStage extends StatelessWidget {
             : GlassSurface(
                 radius: AppRadius.lg,
                 border: scrolled ? palette.edge : palette.line,
-                highlight: true,
+                highlight: !scrolled,
                 raised: scrolled,
                 active: scrolled,
                 child: Builder(builder: _content),
