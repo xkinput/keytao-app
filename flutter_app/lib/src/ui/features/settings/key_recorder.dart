@@ -39,19 +39,24 @@ Future<String?> showSwitcherHotkeyDialog(
   required String currentKey,
   required bool isMacOs,
   List<String> schemaKeys = const [],
-}) => _record(
-  context,
-  (_) => _KeyRecorder(
-    title: '录制方案选单快捷键',
-    help: '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、Alt+`），或点击「禁用」释放快捷键。',
-    current: currentKey,
-    byScheme: formatSchemaSwitcherHotkeys(schemaKeys, isMacOs: isMacOs),
-    isMacOs: isMacOs,
-    single: false,
-    label: (key) =>
-        switcherHotkeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
-  ),
-);
+}) {
+  final alt = isMacOs ? 'Option' : 'Alt';
+  return _record(
+    context,
+    (_) => _KeyRecorder(
+      title: '录制方案选单快捷键',
+      help:
+          '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、$alt+`），'
+          '或点击「禁用」释放快捷键。',
+      current: currentKey,
+      byScheme: formatSchemaSwitcherHotkeys(schemaKeys, isMacOs: isMacOs),
+      isMacOs: isMacOs,
+      single: false,
+      label: (key) =>
+          switcherHotkeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
+    ),
+  );
+}
 
 Future<String?> _record(BuildContext context, WidgetBuilder builder) {
   FocusManager.instance.primaryFocus?.unfocus();

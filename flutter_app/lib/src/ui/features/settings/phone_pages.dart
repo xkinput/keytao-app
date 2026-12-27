@@ -5,6 +5,7 @@ import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
+import '../keyboard/keyboard_section.dart' show resetMobileKeyboard;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart' show engineHint;
 import 'desktop_settings.dart' show ReduceMotionTile;
@@ -301,27 +302,12 @@ class SystemPage extends StatelessWidget {
               danger: true,
               chevron: false,
               onPress: KeyboardFields(c).enabled
-                  ? () => _resetKeyboard(context, c)
+                  ? () => resetMobileKeyboard(context, c)
                   : null,
             ),
           ],
         ),
       ],
     );
-  }
-
-  Future<void> _resetKeyboard(
-    BuildContext context,
-    AppController controller,
-  ) async {
-    if (await confirm(
-      context,
-      title: '恢复键盘默认设置？',
-      text: '手势、尺寸、声音、剪贴板、工具栏和键盘布局都会恢复为默认值，常用短语会保留。',
-      ok: '恢复默认',
-      danger: true,
-    )) {
-      await controller.resetAndroidSettings();
-    }
   }
 }

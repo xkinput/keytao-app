@@ -286,6 +286,8 @@ void main() {
     await _open(tester, '系统与应用');
     final reset = find.byKey(const ValueKey('settings-reset-keyboard'));
     await _tap(tester, reset);
+    expect(find.text('恢复移动端键盘默认设置？'), findsOneWidget);
+    expect(find.textContaining('候选工具栏、按键音效、自制键盘和常用短语会保留'), findsOneWidget);
     await _tap(tester, find.text('取消'));
     expect(c.calls, isEmpty);
     await _tap(tester, reset);
@@ -293,6 +295,20 @@ void main() {
     expect(c.calls, ['reset']);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('macOS switcher hotkey recorder names Option key', (
+    tester,
+  ) async {
+    final c = _Controller(BridgePlatform.macOs);
+    await _pump(tester, c, size: const Size(1200, 900));
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('switcher-hotkey-record-button')),
+    );
+    expect(find.textContaining('Option+`'), findsOneWidget);
+    await _tap(tester, find.text('取消'));
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   _voiceCases();
   _sizeCases();
