@@ -234,6 +234,7 @@ void main() {
               showCandidates: true,
               candidates: const [(text: '这', comment: 'zhè')],
               pressedKey: 'g',
+              shifted: true,
             ),
           ),
         ),
@@ -245,6 +246,7 @@ void main() {
       find.byKey(const ValueKey('keyboard-preview-bubble')),
     );
     expect((bubble.decoration! as BoxDecoration).gradient, isNotNull);
+    expect((bubble.child! as Text).data, 'G');
     expect(find.text('换行'), findsNothing);
     expect(find.byIcon(AppIcons.cornerDownLeft), findsOneWidget);
 
@@ -264,4 +266,17 @@ void main() {
     );
     expect((pressed.foregroundDecoration! as BoxDecoration).border, isNull);
   }, variant: platform);
+
+  test('a gradient can fill a box without a size', () {
+    final gradient = themePreviewGradient({
+      'backgroundGradient': [
+        for (final red in [0, 128, 255])
+          {'red': red, 'green': 0, 'blue': 0, 'alpha': 255},
+      ],
+      'backgroundGradientAngle': 135,
+    })!;
+    for (final size in const [Size.zero, Size(0, 40), Size(40, 0)]) {
+      expect(() => gradient.createShader(Offset.zero & size), returnsNormally);
+    }
+  });
 }

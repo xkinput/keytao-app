@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
@@ -71,13 +72,12 @@ class _AngleGradient extends LinearGradient {
     final way = Offset(math.sin(turn), -math.cos(turn));
     final reach =
         way * ((rect.width * way.dx).abs() + (rect.height * way.dy).abs()) / 2;
-    Alignment place(Offset way) =>
-        Alignment(way.dx * 2 / rect.width, way.dy * 2 / rect.height);
-    return LinearGradient(
-      begin: place(-reach),
-      end: place(reach),
-      colors: colors,
-    ).createShader(rect);
+    return ui.Gradient.linear(
+      rect.center - reach,
+      rect.center + reach,
+      colors,
+      [for (var i = 0; i < colors.length; i++) i / (colors.length - 1)],
+    );
   }
 
   @override
@@ -857,6 +857,15 @@ class MobileKeyboardPreview extends StatelessWidget {
     final insetX = (keyboard['keyInsetX'] as num?)?.toDouble() ?? 0;
     final insetY = (keyboard['keyInsetY'] as num?)?.toDouble() ?? 0;
 
+    String labelOf(_PreviewKey spec) {
+      final label = asciiMode && spec.asciiLabel != null
+          ? spec.asciiLabel!
+          : spec.label;
+      return shifted && RegExp(r'^[a-z]$').hasMatch(label)
+          ? label.toUpperCase()
+          : label;
+    }
+
     // The same place and size as on the phone, over the bar where it has to be.
     Widget bubble(_PreviewKey spec, Rect key) {
       final style = {...baseKey, ...types['character'] as Map<String, dynamic>};
@@ -903,7 +912,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                 : themePreviewShadows(own['shadowLayers']),
           ),
           child: Text(
-            spec.label,
+            labelOf(spec),
             textScaler: TextScaler.noScaling,
             style: textStyle(
               number('fontSize', 28 * _metric(style, 'fontScale')),
@@ -927,15 +936,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       final action = asciiMode
           ? (spec.asciiAction ?? spec.action)
           : spec.action;
-      final baseLabel = asciiMode && spec.asciiLabel != null
-          ? spec.asciiLabel!
-          : spec.label;
-      final shiftedLabel =
-          shifted &&
-              baseLabel.length == 1 &&
-              RegExp(r'^[a-z]$').hasMatch(baseLabel)
-          ? baseLabel.toUpperCase()
-          : baseLabel;
+      final shiftedLabel = labelOf(spec);
       final function = const {
         'mode',
         'keyboardMode',
