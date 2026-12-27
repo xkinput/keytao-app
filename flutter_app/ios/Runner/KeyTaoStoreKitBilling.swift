@@ -1,5 +1,6 @@
 import Flutter
 import StoreKit
+import UIKit
 
 @available(iOS 15.0, *)
 @MainActor
@@ -24,6 +25,13 @@ final class KeyTaoStoreKitBilling {
             "transactionId": String(transaction.id),
             "signedTransaction": verification.jwsRepresentation,
         ]
+    }
+
+    private func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -66,7 +74,16 @@ final class KeyTaoStoreKitBilling {
                     guard let id = args["productId"] as? String, let product = products[id],
                           let token = args["appAccountToken"] as? String, let uuid = UUID(uuidString: token)
                     else { throw BillingError.invalidArguments }
-                    switch try await product.purchase(options: [.appAccountToken(uuid)]) {
+                    let purchaseResult: Product.PurchaseResult
+                    if #available(iOS 18.2, *), let scene = activeWindowScene() {
+                        purchaseResult = try await product.purchase(
+                            confirmIn: scene,
+                            options: [.appAccountToken(uuid)]
+                        )
+                    } else {
+                        purchaseResult = try await product.purchase(options: [.appAccountToken(uuid)])
+                    }
+                    switch purchaseResult {
                     case .success(let verification):
                         guard let data = payload(verification) else { throw BillingError.unverified }
                         result(data)
