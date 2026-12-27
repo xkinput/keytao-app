@@ -2644,4 +2644,384 @@ void main() {
     expect(closed, 1);
     expect(find.byType(DialogPane), findsNothing);
   });
+
+  testWidgets(
+    'Android button touch slop does not shift headers, cards, banners or sheets',
+    (tester) async {
+      Rect drawn(Finder f, {bool sideSlop = false, required bool android}) {
+        final r = tester.getRect(f);
+        if (!android) return r;
+        return Rect.fromLTRB(
+          r.left + (sideSlop ? 2 : 0),
+          r.top + 2,
+          r.right - (sideSlop ? 2 : 0),
+          r.bottom - 2,
+        );
+      }
+
+      Future<
+        ({
+          double sectionHeight,
+          Rect sectionTitle,
+          Rect sectionIcon,
+          double bannerHeight,
+          Rect bannerBtn,
+          double cardHeight,
+          Rect cardIcon,
+          Rect cardBtn1,
+          Rect cardBtn2,
+          Rect cardActionIcon,
+          double sheetHeight,
+          Rect sheetBtn,
+        })
+      >
+      measure(BridgePlatform platform) async {
+        window(tester, const Size(390, 844));
+        final android = platform == BridgePlatform.android;
+        late BuildContext host;
+        await show(
+          tester,
+          platform: platform,
+          SizedBox(
+            width: 358,
+            child: SingleChildScrollView(
+              child: Builder(
+                builder: (context) {
+                  host = context;
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s16,
+                    children: [
+                      PageSection(
+                        title: '语音输入',
+                        trailing: [
+                          AppIconButton(
+                            AppIcons.refresh,
+                            key: const ValueKey('sec-refresh'),
+                            label: '刷新语音',
+                            onPress: () {},
+                          ),
+                        ],
+                        children: [
+                          NoticeBanner(
+                            tone: Tone.warning,
+                            title: '请选择识别引擎。',
+                            actions: [
+                              AppButton(
+                                '选择语音引擎',
+                                key: const ValueKey('banner-btn'),
+                                onPress: () {},
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      AppCard(
+                        title: '输入法状态',
+                        trailing: [
+                          AppIconButton(
+                            AppIcons.refresh,
+                            key: const ValueKey('card-refresh'),
+                            label: '刷新状态',
+                            onPress: () {},
+                          ),
+                        ],
+                        actions: [
+                          AppButton(
+                            '打开系统设置',
+                            key: const ValueKey('card-btn-1'),
+                            onPress: () {},
+                          ),
+                          AppButton(
+                            '切换键盘',
+                            key: const ValueKey('card-btn-2'),
+                            onPress: () {},
+                          ),
+                          AppIconButton(
+                            AppIcons.refresh,
+                            key: const ValueKey('card-action-icon'),
+                            label: '重新检查',
+                            onPress: () {},
+                          ),
+                        ],
+                        children: const [SizedBox(height: 60)],
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (android) {
+          await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+        }
+        final section = tester.getRect(find.byType(PageSection));
+        final banner = tester.getRect(find.byType(NoticeBanner));
+        final card = tester.getRect(find.byType(AppCard));
+        final sectionTitle = tester
+            .getRect(find.text('语音输入'))
+            .shift(-section.topLeft);
+        final sectionIcon = tester
+            .getRect(
+              find.descendant(
+                of: find.byKey(const ValueKey('sec-refresh')),
+                matching: find.byType(Icon),
+              ),
+            )
+            .shift(-section.topLeft);
+        final bannerBtn = drawn(
+          find.byKey(const ValueKey('banner-btn')),
+          android: android,
+        ).shift(-banner.topLeft);
+        final cardIcon = tester
+            .getRect(
+              find.descendant(
+                of: find.byKey(const ValueKey('card-refresh')),
+                matching: find.byType(Icon),
+              ),
+            )
+            .shift(-card.topLeft);
+        final cardBtn1 = drawn(
+          find.byKey(const ValueKey('card-btn-1')),
+          android: android,
+        ).shift(-card.topLeft);
+        final cardBtn2 = drawn(
+          find.byKey(const ValueKey('card-btn-2')),
+          android: android,
+        ).shift(-card.topLeft);
+        final cardActionIcon = tester
+            .getRect(
+              find.descendant(
+                of: find.byKey(const ValueKey('card-action-icon')),
+                matching: find.byType(Icon),
+              ),
+            )
+            .shift(-card.topLeft);
+
+        final open = showAppDialog<void>(
+          host,
+          builder: (context) => DialogPane(
+            title: '选择语音引擎',
+            actions: [
+              AppButton(
+                '取消',
+                key: const ValueKey('sheet-cancel'),
+                onPress: () => Navigator.pop(context),
+              ),
+            ],
+            child: const Text('引擎列表'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final sheet = tester.getRect(find.byType(DialogPane));
+        final sheetBtn = drawn(
+          find.byKey(const ValueKey('sheet-cancel')),
+          android: android,
+        ).shift(-sheet.topLeft);
+        Navigator.pop(host);
+        await tester.pumpAndSettle();
+        await open;
+
+        return (
+          sectionHeight: section.height,
+          sectionTitle: sectionTitle,
+          sectionIcon: sectionIcon,
+          bannerHeight: banner.height,
+          bannerBtn: bannerBtn,
+          cardHeight: card.height,
+          cardIcon: cardIcon,
+          cardBtn1: cardBtn1,
+          cardBtn2: cardBtn2,
+          cardActionIcon: cardActionIcon,
+          sheetHeight: sheet.height,
+          sheetBtn: sheetBtn,
+        );
+      }
+
+      final ios = await measure(BridgePlatform.ios);
+      final android = await measure(BridgePlatform.android);
+      expect(android.sectionHeight, closeTo(ios.sectionHeight, .1));
+      expect(android.sectionTitle.top, closeTo(ios.sectionTitle.top, .1));
+      expect(android.sectionIcon.left, closeTo(ios.sectionIcon.left, .1));
+      expect(android.sectionIcon.top, closeTo(ios.sectionIcon.top, .1));
+      expect(android.bannerHeight, closeTo(ios.bannerHeight, .1));
+      expect(android.bannerBtn.top, closeTo(ios.bannerBtn.top, .1));
+      expect(android.cardHeight, closeTo(ios.cardHeight, .1));
+      expect(android.cardIcon.left, closeTo(ios.cardIcon.left, .1));
+      expect(android.cardIcon.top, closeTo(ios.cardIcon.top, .1));
+      expect(android.cardBtn1.top, closeTo(ios.cardBtn1.top, .1));
+      expect(
+        android.cardBtn2.left - android.cardBtn1.right,
+        closeTo(AppSpace.s8, .1),
+      );
+      expect(android.cardActionIcon.left, closeTo(ios.cardActionIcon.left, .1));
+      expect(android.cardActionIcon.top, closeTo(ios.cardActionIcon.top, .1));
+      expect(android.sheetHeight, closeTo(ios.sheetHeight, .1));
+      expect(android.sheetBtn.top, closeTo(ios.sheetBtn.top, .1));
+
+      // Scale 2.0 on Android: wrapped ActionBar and sheet actions have no overlap and no negative space.
+      window(tester, const Size(390, 844));
+      tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await show(
+        tester,
+        platform: BridgePlatform.android,
+        SizedBox(
+          width: 358,
+          child: AppCard(
+            title: '较长的标题在两倍字号下换行显示',
+            trailing: [
+              AppIconButton(AppIcons.refresh, label: '刷新', onPress: () {}),
+              AppIconButton(AppIcons.dots, label: '更多', onPress: () {}),
+            ],
+            actions: [
+              AppButton('主要操作按钮', key: const ValueKey('s2-a'), onPress: () {}),
+              AppButton('次要操作按钮', key: const ValueKey('s2-b'), onPress: () {}),
+            ],
+            children: const [SizedBox(height: 20)],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final a = tester.getRect(find.byKey(const ValueKey('s2-a')));
+      final b = tester.getRect(find.byKey(const ValueKey('s2-b')));
+      expect(a.overlaps(b), isFalse);
+
+      // Trailing ActionBar in AppCard.children matches AppCard.actions on Android.
+      tester.platformDispatcher.clearTextScaleFactorTestValue();
+      await show(
+        tester,
+        platform: BridgePlatform.android,
+        SizedBox(
+          width: 358,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: AppCard(
+                  key: const ValueKey('card-actions'),
+                  actions: [
+                    AppButton(
+                      '确定',
+                      key: const ValueKey('card-actions-btn'),
+                      onPress: () {},
+                    ),
+                  ],
+                  children: const [SizedBox(height: 20)],
+                ),
+              ),
+              Expanded(
+                child: AppCard(
+                  key: const ValueKey('card-child-bar'),
+                  children: [
+                    const SizedBox(height: 20),
+                    ActionBar(
+                      children: [
+                        AppButton(
+                          '确定',
+                          key: const ValueKey('card-child-bar-btn'),
+                          onPress: () {},
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(
+        tester.getRect(find.byKey(const ValueKey('card-child-bar'))).height,
+        closeTo(
+          tester.getRect(find.byKey(const ValueKey('card-actions'))).height,
+          .1,
+        ),
+      );
+      expect(
+        tester.getRect(find.byKey(const ValueKey('card-child-bar-btn'))).top,
+        closeTo(
+          tester.getRect(find.byKey(const ValueKey('card-actions-btn'))).top,
+          .1,
+        ),
+      );
+    },
+  );
+
+  testWidgets('ghost busy AppIconButton keeps mutedControl ink', (
+    tester,
+  ) async {
+    await show(
+      tester,
+      const AppIconButton(
+        AppIcons.refresh,
+        label: '重新检查',
+        rank: ButtonRank.ghost,
+        busy: true,
+        onPress: null,
+      ),
+    );
+    final spinner = tester.widget<Spinner>(find.byType(Spinner));
+    final palette = AppPalette.of(tester.element(find.byType(AppIconButton)));
+    expect(spinner.color, palette.mutedControl);
+  });
+
+  testWidgets(
+    'SettingTile.stacked uses 12 px vertical padding with description on touch',
+    (tester) async {
+      window(tester, const Size(390, 844));
+      for (final platform in [BridgePlatform.ios, BridgePlatform.android]) {
+        await show(
+          tester,
+          platform: platform,
+          SizedBox(
+            width: 358,
+            child: SettingTile.stacked(
+              label: '英文模式',
+              description: '提示说明',
+              below: Segmented<String>(
+                label: '英文模式',
+                full: true,
+                options: const {'ascii': 'ASCII', 'schema': '英文方案'},
+                value: 'ascii',
+                onChanged: (_) {},
+              ),
+            ),
+          ),
+        );
+        // 12 top + 24 label + 16 desc + 8 gap + 44 segmented + 12 bottom = 116.
+        expect(
+          tester.getSize(find.byType(SettingTile)).height,
+          116,
+          reason: 'stacked height with description on $platform',
+        );
+      }
+
+      // SegmentedTile forwards per-option disabled set and uses 116 px stacked height.
+      final picked = <String>[];
+      await show(
+        tester,
+        platform: BridgePlatform.android,
+        SizedBox(
+          width: 358,
+          child: SegmentedTile<String>(
+            label: '英文模式',
+            description: '提示说明',
+            options: const {'ascii': 'ASCII', 'schema': '英文方案'},
+            value: 'ascii',
+            disabled: const {'schema'},
+            onChanged: picked.add,
+          ),
+        ),
+      );
+      expect(tester.getSize(find.byType(SegmentedTile<String>)).height, 116);
+      await tester.tap(find.text('英文方案').last, warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(picked, isEmpty);
+    },
+  );
 }
