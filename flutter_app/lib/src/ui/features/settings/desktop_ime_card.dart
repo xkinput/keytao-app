@@ -217,7 +217,6 @@ class _ImeCard extends StatelessWidget {
             AppIcons.refresh,
             label: AppStrings.recheck,
             busy: rechecking,
-            color: rechecking ? AppPalette.of(context).mutedControl : null,
             onPress: rechecking ? null : onRecheck,
           ),
       ],
