@@ -156,7 +156,7 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
         (turn(a, 20.0, by(0.12, 0.04)), by(0.24, 0.38)),
     ];
     let soft = calm(soft, &[&grounds, &panels]);
-    let pressed = if dark { hex(glass, 0.42) } else { solid(mix(rgb("#C6D5F7"), a, 0.06)) };
+    let pressed = if dark { (glass, 0.42) } else { (mix(rgb("#C6D5F7"), a, 0.06), 1.0) };
     let ink = pick("#161D2E", "#F2F5FD");
     let dim = pick("#515C76", "#B3BDD6");
     let bubble = if dark {
@@ -173,6 +173,9 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
     let bar_text = |color| readable(color, &grounds);
     let panel_text = |color| solid(readable(color, &panels));
     let key_text = |color, faces: &[Rgb]| solid(readable(color, faces));
+
+    let pressed_text = key_text(ink, &over([pressed; 2], &grounds));
+    let pressed = hex(pressed.0, pressed.1);
 
     let stops = |stops: [(Rgb, f64); 2]| json!(stops.map(|(color, alpha)| hex(color, alpha)));
     let face = |fill: [(Rgb, f64); 2], angle: u16| {
@@ -204,13 +207,13 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
         face(letters, 180),
         raised(letter_light, hex(shade, by(0.2, 0.55))),
         json!({"hintForeground": key_text(dim, &letter_faces), "pressedBackground": pressed,
-               "pressedForeground": solid(ink)}),
+               "pressedForeground": pressed_text}),
     ]);
     let function = join(&[
         face(functions, 180),
         raised(hex(white, by(0.42, 0.12)), hex(shade, by(0.14, 0.45))),
         json!({"foreground": key_text(ink, &function_faces), "hintForeground": key_text(dim, &function_faces),
-               "pressedBackground": pressed, "pressedForeground": solid(ink), "fontScale": 1.07}),
+               "pressedBackground": pressed, "pressedForeground": pressed_text, "fontScale": 1.07}),
     ]);
     let enter = join(&[
         face([(a, 1.0), (second, 1.0)], 135),
@@ -282,7 +285,7 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
                     "background": hex(letters[0].0, letters[0].1), "backgroundGradient": stops(letters),
                     "backgroundGradientAngle": 180, "foreground": key_text(ink, &letter_faces),
                     "hintForeground": key_text(dim, &letter_faces), "pressedBackground": pressed,
-                    "pressedForeground": solid(ink), "cornerRadius": key_radius,
+                    "pressedForeground": pressed_text, "cornerRadius": key_radius,
                 },
                 "keyTypes": {
                     "character": letter, "function": function, "shift": function,
@@ -451,7 +454,15 @@ mod tests {
     use crate::theme_store::{edit_source_settings, tests::assert_mobile_contrast};
     use crate::EffectiveColorScheme::{Dark, Light};
 
-    const ACCENTS: [&str; 6] = ["#3B73D9", "#0F9F8F", "#D87A32", "#FFD400", "#101010", "#C2185B"];
+    /// What the App offers (`options.dart`), then a few harder ones.
+    const ACCENTS: [&str; 13] = [
+        "#3B73D9", "#0F9F8F", "#D87A32", "#8B5CF6", "#4F46E5", "#0284C7", "#16A34A", "#E5484D",
+        "#DB2777", "#475569", "#FFD400", "#101010", "#C2185B",
+    ];
+    const GROUNDS: [&str; 11] = [
+        "#1C1D21", "#1D2230", "#1E2924", "#272230", "#F6F5F2", "#F1ECE4", "#EDF1F6", "#EDF3EE",
+        "#F2E9D8", "#1B2A22", "#808080",
+    ];
 
     fn edited(accent: Option<&str>, radius: Option<f32>, ground: Option<&str>) -> ThemeSource {
         let own = |color: Option<&str>| color.map(str::to_owned);
@@ -470,7 +481,7 @@ mod tests {
     #[test]
     fn text_stays_readable_for_every_accent_and_ground() {
         for accent in ACCENTS {
-            for ground in [None, Some("#F2E9D8"), Some("#1B2A22"), Some("#808080")] {
+            for ground in [None].into_iter().chain(GROUNDS.map(Some)) {
                 let source = edited(Some(accent), None, ground);
                 for scheme in [Light, Dark] {
                     let name = format!("{accent} on {ground:?}");
@@ -498,6 +509,11 @@ mod tests {
                             check(kind, own(text), &grounds, &list(stops));
                             check(kind, own(&style["hintForeground"]), &grounds, &list(stops));
                         }
+                    }
+                    for kind in ["character", "function", "shift", "space", "enter"] {
+                        let style = &keyboard["keyTypes"][kind];
+                        let fill = [own(&style["pressedBackground"])];
+                        check(&format!("pressed {kind}"), own(&style["pressedForeground"]), &grounds, &fill);
                     }
                     for state in ["selected", "shiftOn"] {
                         let style = &keyboard["keyStates"][state];
