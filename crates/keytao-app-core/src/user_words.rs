@@ -625,7 +625,7 @@ pub fn compare_user_words(
         return Ok(Vec::new());
     }
     let create = is_active_scheme(core, scheme, root);
-    let path = user_path(core, &package, root, false);
+    let path = user_path_no_create(core, &package, root);
     let missing = path
         .as_ref()
         .is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
@@ -651,7 +651,7 @@ pub fn compare_user_words(
         entries.as_deref().unwrap_or_default(),
     )?;
     let entries = if missing && create {
-        let path = user_path(core, &package, root, true)?;
+        let path = ensure_user_path(core, &package, root)?;
         let current = user_entries(&fs::read(path)?, scheme, root)?;
         if entries.as_ref().ok() != Some(&current) {
             matches = StockMatches::scan(&package, &dictionaries, &current)?;
@@ -763,6 +763,24 @@ pub(crate) fn lookup_scheme_word_codes(
     Ok(map)
 }
 
+fn removable_reconcile_entries(entries: &[UserWord], matches: &StockMatches) -> Vec<UserWord> {
+    let mut code_counts = HashMap::new();
+    for entry in entries {
+        *code_counts.entry(entry.code.as_str()).or_insert(0) += 1;
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            code_counts[entry.code.as_str()] == 1
+                && matches
+                    .by_code
+                    .get(entry.code.as_str())
+                    .is_some_and(|words| words.len() == 1 && words.contains(&entry.word))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn reconcile_user_words(
     core: &Core,
     scheme: &str,
@@ -778,44 +796,52 @@ pub fn reconcile_user_words(
     if package.user_name.is_none() || package.main.is_none() {
         return Ok(UserWordsReport::default());
     }
-    let path = user_path(core, &package, root, false)?;
+    let path = user_path_no_create(core, &package, root)?;
     if !path.try_exists()? {
         return Ok(UserWordsReport::default());
     }
-    let dictionary = fs::read(&path)
-        .map_err(CoreError::from)
-        .and_then(|bytes| Dictionary::parse(&bytes));
+    let initial_bytes = fs::read(&path);
+    let dictionary = initial_bytes
+        .as_deref()
+        .map_err(|error| CoreError::Io(std::io::Error::new(error.kind(), error.to_string())))
+        .and_then(Dictionary::parse);
     let entries = dictionary
         .as_ref()
         .map(Dictionary::entries)
         .unwrap_or_default();
-    let matches = StockMatches::scan(&package, &dictionaries, &entries)?;
+    let mut matches = StockMatches::scan(&package, &dictionaries, &entries)?;
+    let initial_bytes = initial_bytes?;
     let mut dictionary = dictionary?;
-    let mut code_counts = HashMap::new();
-    for entry in &entries {
-        *code_counts.entry(entry.code.as_str()).or_insert(0) += 1;
-    }
-    let removed: Vec<UserWord> = entries
-        .iter()
-        .filter(|entry| {
-            remove
-                && code_counts[entry.code.as_str()] == 1
-                && matches
-                    .by_code
-                    .get(entry.code.as_str())
-                    .is_some_and(|words| words.len() == 1 && words.contains(&entry.word))
-        })
-        .cloned()
-        .collect();
+    let mut removed = if remove {
+        removable_reconcile_entries(&entries, &matches)
+    } else {
+        Vec::new()
+    };
     if !removed.is_empty() {
-        let ids: HashSet<usize> = removed.iter().map(|entry| entry.id as usize).collect();
-        dictionary.lines = dictionary
-            .lines
-            .into_iter()
-            .enumerate()
-            .filter_map(|(id, line)| (!ids.contains(&id)).then_some(line))
-            .collect();
-        dictionary.write(&path)?;
+        let lock = lock_user_words(lock_dir_for(&path))?;
+        let fresh_bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(UserWordsReport::default());
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if fresh_bytes != initial_bytes {
+            dictionary = Dictionary::parse(&fresh_bytes)?;
+            let fresh_entries = dictionary.entries();
+            matches = StockMatches::scan(&package, &dictionaries, &fresh_entries)?;
+            removed = removable_reconcile_entries(&fresh_entries, &matches);
+        }
+        if !removed.is_empty() {
+            let ids: HashSet<usize> = removed.iter().map(|entry| entry.id as usize).collect();
+            dictionary.lines = dictionary
+                .lines
+                .into_iter()
+                .enumerate()
+                .filter_map(|(id, line)| (!ids.contains(&id)).then_some(line))
+                .collect();
+            dictionary.write(&path, &lock)?;
+        }
     }
     let conflicts = dictionary
         .entries()
@@ -838,23 +864,91 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
 
 const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
 const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+const QUICK_ADD_IME_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
 const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请稍后重试";
 
-fn lock_user_words(parent: &Path) -> Result<fs::File, CoreError> {
+/// Held exclusive file lock on `<dir>/.keytao-user-words.lock`.
+///
+/// Global lock order (never invert):
+///   1. Bridge async lock (`state.install_lock` or `state.sync_lock`, never nested)
+///   2. `core.user_words` in-process mutex
+///   3. `runtime_materialize::lock_runtime(&runtime, ...)` (`.keytao-materialize.lock`)
+///   4. `UserWordsLock` (`<dir>/.keytao-user-words.lock`, at most one directory at a time)
+///
+/// Inner read-modify-write helpers take `&UserWordsLock` so the type system
+/// guarantees the lock is acquired once at the outer writer boundary before
+/// reading and kept until the replacement file is persisted.
+#[derive(Debug)]
+pub(crate) struct UserWordsLock {
+    _lease: fs::File,
+    dir: PathBuf,
+}
+
+impl UserWordsLock {
+    fn assert_covers(&self, path: &Path) {
+        let parent = lock_dir_for(path);
+        debug_assert_eq!(
+            self.dir,
+            parent,
+            "UserWordsLock for {} does not cover {}",
+            self.dir.display(),
+            path.display()
+        );
+    }
+}
+
+fn lock_dir_for(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn normalized_lock_dir(parent: &Path) -> PathBuf {
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_sharing_violation(raw_os_error: Option<i32>) -> bool {
+    // Windows ERROR_SHARING_VIOLATION (32) when another process opened the lock file
+    // without FILE_SHARE_WRITE.
+    raw_os_error == Some(32)
+}
+
+fn is_busy_lock_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    if is_windows_sharing_violation(error.raw_os_error()) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn lock_user_words(parent: &Path) -> Result<UserWordsLock, CoreError> {
     lock_user_words_with_timeout(parent, USER_WORDS_LOCK_TIMEOUT)
 }
 
-fn lock_user_words_with_timeout(
+pub(crate) fn lock_user_words_with_timeout(
     parent: &Path,
     timeout: std::time::Duration,
-) -> Result<fs::File, CoreError> {
+) -> Result<UserWordsLock, CoreError> {
     let lock_path = parent.join(USER_WORDS_LOCK_FILE);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match crate::package_fs::file_lease(&lock_path, false) {
-            Ok(lease) => return Ok(lease),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Ok(lease) => {
+                return Ok(UserWordsLock {
+                    _lease: lease,
+                    dir: normalized_lock_dir(parent),
+                });
+            }
+            Err(error) if is_busy_lock_error(&error) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     return Err(CoreError::Other(USER_WORDS_LOCK_BUSY_MESSAGE.into()));
@@ -889,11 +983,10 @@ fn copy_existing_permissions(source: &Path, target: &fs::File) -> std::io::Resul
     }
 }
 
-fn user_path(
-    core: &Core,
+fn user_path_no_create(
+    _core: &Core,
     package: &PackageData,
     root: &Path,
-    create: bool,
 ) -> Result<PathBuf, CoreError> {
     let user_name = package.user_name()?;
     let relative = format!("{user_name}.dict.yaml");
@@ -906,26 +999,50 @@ fn user_path(
             ));
         }
     }
-    if create && !path.try_exists()? {
-        let parent = path.parent().unwrap();
+    Ok(path)
+}
+
+fn ensure_user_path_locked(
+    core: &Core,
+    package: &PackageData,
+    root: &Path,
+    lock: &UserWordsLock,
+) -> Result<PathBuf, CoreError> {
+    let path = user_path_no_create(core, package, root)?;
+    lock.assert_covers(&path);
+    if !path.try_exists()? {
+        let user_name = package.user_name()?;
+        let parent = lock_dir_for(&path);
         fs::create_dir_all(parent)?;
-        let _lease = lock_user_words(parent)?;
-        if !path.try_exists()? {
-            let bytes = package.user_template()?;
-            Dictionary::parse(&bytes)?;
-            if user_name == "keytao.user" {
-                // A recreated dictionary cannot authorize deletions from an older instance.
-                crate::account::invalidate_dictionary_bases(core, root)?;
-            }
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            temporary.write_all(&bytes)?;
-            temporary.as_file().sync_all()?;
-            match crate::package_fs::persist_new_file(temporary, &path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(CoreError::Io(error)),
-            }
+        let bytes = package.user_template()?;
+        Dictionary::parse(&bytes)?;
+        if user_name == "keytao.user" {
+            // A recreated dictionary cannot authorize deletions from an older instance.
+            crate::account::invalidate_dictionary_bases(core, root)?;
         }
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        match crate::package_fs::persist_new_file(temporary, &path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+    Ok(path)
+}
+
+fn ensure_user_path(
+    core: &Core,
+    package: &PackageData,
+    root: &Path,
+) -> Result<PathBuf, CoreError> {
+    let path = user_path_no_create(core, package, root)?;
+    if !path.try_exists()? {
+        let parent = lock_dir_for(&path);
+        fs::create_dir_all(parent)?;
+        let lock = lock_user_words(parent)?;
+        return ensure_user_path_locked(core, package, root, &lock);
     }
     Ok(path)
 }
@@ -1030,9 +1147,13 @@ pub(crate) fn read_user_word_removals(root: &Path) -> Result<Vec<UserWord>, Core
         .collect()
 }
 
-pub(crate) fn write_user_word_removals(root: &Path, entries: &[UserWord]) -> Result<(), CoreError> {
+pub(crate) fn write_user_word_removals(
+    root: &Path,
+    entries: &[UserWord],
+    lock: &UserWordsLock,
+) -> Result<(), CoreError> {
     let path = removals_path(root)?;
-    prepare_user_word_removals(root, &path, entries)?
+    prepare_user_word_removals(root, &path, entries, lock)?
         .persist(&path)
         .map_err(|error| CoreError::Io(error.error))?;
     Ok(())
@@ -1042,7 +1163,9 @@ fn prepare_user_word_removals(
     root: &Path,
     path: &Path,
     entries: &[UserWord],
+    lock: &UserWordsLock,
 ) -> Result<tempfile::NamedTempFile, CoreError> {
+    lock.assert_covers(path);
     let mut removals = BTreeSet::new();
     for entry in entries {
         validate_input(&entry.word, &entry.code, None)?;
@@ -1069,18 +1192,27 @@ pub fn set_user_word_removed(
     code: &str,
     remove: bool,
 ) -> Result<(), CoreError> {
+    require_keytao_scheme(scheme)?;
+    validate_input(word, code, None)?;
+    removals_path(root)?;
     let mut state = core
         .user_words
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    set_user_word_removed_locked(core, &mut state, scheme, root, word, code, remove)
+    let package = package_data(&mut state, core, scheme)?;
+    user_path_no_create(core, &package, root)?;
+    fs::create_dir_all(root)?;
+    let lock = lock_user_words(root)?;
+    set_user_word_removed_locked(core, &mut state, scheme, root, &lock, word, code, remove)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_user_word_removed_locked(
     core: &Core,
     state: &mut UserWordsState,
     scheme: &str,
     root: &Path,
+    lock: &UserWordsLock,
     word: &str,
     code: &str,
     remove: bool,
@@ -1088,7 +1220,7 @@ pub(crate) fn set_user_word_removed_locked(
     require_keytao_scheme(scheme)?;
     validate_input(word, code, None)?;
     let package = package_data(state, core, scheme)?;
-    user_path(core, &package, root, true)?;
+    ensure_user_path_locked(core, &package, root, lock)?;
     let mut entries = read_user_word_removals(root)?;
     let exists = entries
         .iter()
@@ -1108,7 +1240,7 @@ pub(crate) fn set_user_word_removed_locked(
     } else {
         entries.retain(|entry| entry.word != word || entry.code != code);
     }
-    write_user_word_removals(root, &entries)
+    write_user_word_removals(root, &entries, lock)
 }
 
 struct Dictionary {
@@ -1245,14 +1377,19 @@ impl Dictionary {
         Ok(())
     }
 
-    fn write(&self, path: &Path) -> Result<(), CoreError> {
-        self.prepare_write(path)?
+    fn write(&self, path: &Path, lock: &UserWordsLock) -> Result<(), CoreError> {
+        self.prepare_write(path, lock)?
             .persist(path)
             .map_err(|error| CoreError::Io(error.error))?;
         Ok(())
     }
 
-    fn prepare_write(&self, path: &Path) -> Result<tempfile::NamedTempFile, CoreError> {
+    fn prepare_write(
+        &self,
+        path: &Path,
+        lock: &UserWordsLock,
+    ) -> Result<tempfile::NamedTempFile, CoreError> {
+        lock.assert_covers(path);
         let parent = path
             .parent()
             .ok_or_else(|| CoreError::Other("Dictionary has no parent directory".into()))?;
@@ -1275,6 +1412,7 @@ impl Dictionary {
 }
 
 fn canonical_scheme(scheme: &str) -> &str {
+    let scheme = scheme.strip_prefix("builtin/").unwrap_or(scheme);
     match scheme {
         "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
         "xmjd-feiding" => "xmjd",
@@ -1318,7 +1456,11 @@ fn read_user_words_locked_opt(
     if package.user_name.is_none() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let path = user_path(core, &package, root, create)?;
+    let path = if create {
+        ensure_user_path(core, &package, root)?
+    } else {
+        user_path_no_create(core, &package, root)?
+    };
     let content = match fs::read(&path) {
         Ok(content) => content,
         Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -1344,10 +1486,12 @@ fn user_entries(bytes: &[u8], scheme: &str, root: &Path) -> Result<Vec<UserWord>
     Ok(entries)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_batch_locked<'a>(
     core: &Core,
     state: &mut UserWordsState,
     root: &Path,
+    lock: &UserWordsLock,
     current: &[u8],
     mut markers: Vec<UserWord>,
     deletes: impl Iterator<Item = &'a UserWord>,
@@ -1363,7 +1507,7 @@ pub(crate) fn apply_batch_locked<'a>(
         return Ok(());
     }
     let package = package_data(state, core, "keytao")?;
-    let path = user_path(core, &package, root, false)?;
+    let path = user_path_no_create(core, &package, root)?;
     let words = if word_deletes.is_empty() && word_adds.is_empty() {
         None
     } else {
@@ -1405,7 +1549,7 @@ pub(crate) fn apply_batch_locked<'a>(
             }
         }
         changed
-            .then(|| dictionary.prepare_write(&path))
+            .then(|| dictionary.prepare_write(&path, lock))
             .transpose()?
     };
     let markers = if marker_deletes.is_empty() && marker_adds.is_empty() {
@@ -1418,7 +1562,7 @@ pub(crate) fn apply_batch_locked<'a>(
             .collect();
         markers.retain(|entry| !deleted.contains(&(entry.word.as_str(), entry.code.as_str())));
         markers.extend(marker_adds);
-        Some((prepare_user_word_removals(root, &path, &markers)?, path))
+        Some((prepare_user_word_removals(root, &path, &markers, lock)?, path))
     };
     if let Some(words) = words {
         words
@@ -1441,11 +1585,17 @@ pub fn add_user_word(
     code: &str,
     weight: Option<String>,
 ) -> Result<UserWordMutation, CoreError> {
+    validate_input(word, code, weight.as_deref())?;
     let mut state = core
         .user_words
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    add_user_word_locked(core, &mut state, scheme, root, word, code, weight)
+    let package = package_data(&mut state, core, scheme)?;
+    let path = user_path_no_create(core, &package, root)?;
+    let parent = lock_dir_for(&path);
+    fs::create_dir_all(parent)?;
+    let lock = lock_user_words(parent)?;
+    add_user_word_locked(core, &mut state, scheme, root, &lock, word, code, weight)
 }
 
 /// Apply only this quick-add operation to an existing, independently edited
@@ -1472,10 +1622,12 @@ pub fn apply_quick_add_to_runtime(
     if !runtime.try_exists()? {
         return Ok(());
     }
-    let mut state = core.user_words.lock().unwrap_or_else(|err| err.into_inner());
-    let package = package_data(&mut state, core, scheme)?;
-    let name = format!("{}.dict.yaml", package.user_name()?);
-    let _lease = crate::runtime_materialize::lock_runtime(&runtime, true)?;
+    let name = {
+        let mut state = core.user_words.lock().unwrap_or_else(|err| err.into_inner());
+        let package = package_data(&mut state, core, scheme)?;
+        format!("{}.dict.yaml", package.user_name()?)
+    };
+    let _runtime_lease = crate::runtime_materialize::lock_runtime(&runtime, true)?;
     let path = crate::packages::safe_path(&runtime, &name).map_err(CoreError::Other)?;
     let source = crate::packages::safe_path(root, &name).map_err(CoreError::Other)?;
     for file in [&path, &source] {
@@ -1486,6 +1638,7 @@ pub fn apply_quick_add_to_runtime(
             _ => return Err(CoreError::Other("Invalid user dictionary file".into())),
         }
     }
+    let lock = lock_user_words(&runtime)?;
     let previous = fs::read(&path)?;
     if name == crate::account::USER_DICTIONARY {
         // Unedited managed copies already follow the complete control dictionary at deploy.
@@ -1514,7 +1667,7 @@ pub fn apply_quick_add_to_runtime(
         }
     }
     if changed {
-        let staged = target.prepare_write(&path)?;
+        let staged = target.prepare_write(&path, &lock)?;
         if fs::read(&path)? != previous {
             return Err(CoreError::Other("Runtime dictionary changed; retry deployment".into()));
         }
@@ -1523,18 +1676,20 @@ pub fn apply_quick_add_to_runtime(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_user_word_locked(
     core: &Core,
     state: &mut UserWordsState,
     scheme: &str,
     root: &Path,
+    lock: &UserWordsLock,
     word: &str,
     code: &str,
     weight: Option<String>,
 ) -> Result<UserWordMutation, CoreError> {
     validate_input(word, code, weight.as_deref())?;
     let package = package_data(state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
+    let path = ensure_user_path_locked(core, &package, root, lock)?;
     let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
     if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl") {
         crate::account::ensure_user_dictionary_imports(root).map_err(CoreError::Other)?;
@@ -1549,7 +1704,7 @@ pub(crate) fn add_user_word_locked(
         });
     }
     dictionary.append(word, code, weight.as_deref(), dictionary.newline())?;
-    dictionary.write(&path)?;
+    dictionary.write(&path, lock)?;
     Ok(UserWordMutation {
         already_exists: false,
     })
@@ -1651,7 +1806,11 @@ pub fn add_user_words_batch(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let package = package_data(&mut state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
+    let path = user_path_no_create(core, &package, root)?;
+    let parent = lock_dir_for(&path);
+    fs::create_dir_all(parent)?;
+    let lock = lock_user_words(parent)?;
+    let path = ensure_user_path_locked(core, &package, root, &lock)?;
     let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
     if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl") {
         crate::account::ensure_user_dictionary_imports(root).map_err(CoreError::Other)?;
@@ -1679,7 +1838,7 @@ pub fn add_user_words_batch(
         });
     }
     if !added_entries.is_empty() {
-        dictionary.write(&path)?;
+        dictionary.write(&path, &lock)?;
     }
     Ok(BatchAddUserWordsResult {
         added_count: added_entries.len(),
@@ -1738,7 +1897,11 @@ pub fn update_user_word(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let package = package_data(&mut state, core, scheme)?;
-    let path = user_path(core, &package, root, false)?;
+    let path = user_path_no_create(core, &package, root)?;
+    if !path.try_exists()? {
+        return Err(CoreError::Other("Stale user word; reload the list".into()));
+    }
+    let lock = lock_user_words(lock_dir_for(&path))?;
     let content = match fs::read(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1762,7 +1925,7 @@ pub fn update_user_word(
         weight.as_deref(),
         "",
     )?;
-    dictionary.write(&path)?;
+    dictionary.write(&path, &lock)?;
     Ok(UserWordMutation {
         already_exists: false,
     })
@@ -1783,11 +1946,18 @@ pub fn delete_user_word(
         .user_words
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let package = package_data(&mut state, core, scheme)?;
+    let path = user_path_no_create(core, &package, root)?;
+    if !path.try_exists()? {
+        return Err(CoreError::Other("Stale user word; reload the list".into()));
+    }
+    let lock = lock_user_words(lock_dir_for(&path))?;
     delete_user_word_locked(
         core,
         &mut state,
         scheme,
         root,
+        &lock,
         id,
         expected_word,
         expected_code,
@@ -1802,6 +1972,7 @@ pub(crate) fn delete_user_word_locked(
     state: &mut UserWordsState,
     scheme: &str,
     root: &Path,
+    lock: &UserWordsLock,
     id: u32,
     expected_word: &str,
     expected_code: &str,
@@ -1809,15 +1980,8 @@ pub(crate) fn delete_user_word_locked(
     expected_remove: bool,
 ) -> Result<(), CoreError> {
     let package = package_data(state, core, scheme)?;
-    let path = user_path(core, &package, root, false)?;
-    if !path.try_exists()? {
-        return Err(CoreError::Other("Stale user word; reload the list".into()));
-    }
-    let _lease = if let Some(parent) = path.parent() {
-        Some(lock_user_words(parent)?)
-    } else {
-        None
-    };
+    let path = user_path_no_create(core, &package, root)?;
+    lock.assert_covers(&path);
     let content = match fs::read(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1835,7 +1999,7 @@ pub(crate) fn delete_user_word_locked(
         expected_remove,
     )?;
     dictionary.lines.remove(line);
-    dictionary.write(&path)?;
+    dictionary.write(&path, lock)?;
     Ok(())
 }
 
@@ -1856,30 +2020,29 @@ fn default_user_dict_bytes(name: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn append_quick_add_file(path: &Path, dict_name: &str, word: &str, code: &str) -> Result<bool, CoreError> {
+fn append_quick_add_file(
+    path: &Path,
+    dict_name: &str,
+    word: &str,
+    code: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, CoreError> {
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(CoreError::Other("用户词典不能是符号链接".into()));
     }
+    let parent = lock_dir_for(path);
+    fs::create_dir_all(parent)?;
+    let lock = lock_user_words_with_timeout(parent, timeout)?;
     if !path.try_exists()? {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            let _lease = lock_user_words(parent)?;
-            if !path.try_exists()? {
-                let bytes = default_user_dict_bytes(dict_name);
-                Dictionary::parse(&bytes)?;
-                let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-                temporary.write_all(&bytes)?;
-                temporary.as_file().sync_all()?;
-                match crate::package_fs::persist_new_file(temporary, path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(CoreError::Io(error)),
-                }
-            }
-        } else {
-            let bytes = default_user_dict_bytes(dict_name);
-            Dictionary::parse(&bytes)?;
-            keytao_core::write_file_atomic(path, &bytes)?;
+        let bytes = default_user_dict_bytes(dict_name);
+        Dictionary::parse(&bytes)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        match crate::package_fs::persist_new_file(temporary, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(CoreError::Io(error)),
         }
     }
     let mut dictionary = Dictionary::parse(&fs::read(path)?)?;
@@ -1891,7 +2054,7 @@ fn append_quick_add_file(path: &Path, dict_name: &str, word: &str, code: &str) -
         return Ok(true);
     }
     dictionary.append(word, code, None, dictionary.newline())?;
-    dictionary.write(path)?;
+    dictionary.write(path, &lock)?;
     Ok(false)
 }
 
@@ -1924,12 +2087,24 @@ pub fn quick_add_ime_user_word(
 
     let already_exists = if is_keytao {
         let control_file = root.join(crate::account::USER_DICTIONARY);
-        let existed = append_quick_add_file(&control_file, "keytao.user", word, &code)?;
+        let existed = append_quick_add_file(
+            &control_file,
+            "keytao.user",
+            word,
+            &code,
+            QUICK_ADD_IME_LOCK_TIMEOUT,
+        )?;
         let _ = crate::account::ensure_user_dictionary_imports(root);
         if runtime_user_dir != root && runtime_user_dir.is_dir() {
             let runtime_file = runtime_user_dir.join(crate::account::USER_DICTIONARY);
             if runtime_file.is_file() || runtime_user_dir.join("keytao.extended.dict.yaml").is_file() {
-                let _ = append_quick_add_file(&runtime_file, "keytao.user", word, &code);
+                let _ = append_quick_add_file(
+                    &runtime_file,
+                    "keytao.user",
+                    word,
+                    &code,
+                    QUICK_ADD_IME_LOCK_TIMEOUT,
+                );
             }
         }
         existed
@@ -1966,13 +2141,25 @@ pub fn quick_add_ime_user_word(
             .and_then(|n| n.strip_suffix(".dict.yaml"))
             .unwrap_or("custom.user")
             .to_string();
-        let existed = append_quick_add_file(&target, &dict_name, word, &code)?;
+        let existed = append_quick_add_file(
+            &target,
+            &dict_name,
+            word,
+            &code,
+            QUICK_ADD_IME_LOCK_TIMEOUT,
+        )?;
         if runtime_user_dir != root
             && let Some(file_name) = target.file_name()
         {
             let control_mirror = root.join(file_name);
             if control_mirror.is_file() {
-                let _ = append_quick_add_file(&control_mirror, &dict_name, word, &code);
+                let _ = append_quick_add_file(
+                    &control_mirror,
+                    &dict_name,
+                    word,
+                    &code,
+                    QUICK_ADD_IME_LOCK_TIMEOUT,
+                );
             }
         }
         existed
@@ -2179,7 +2366,8 @@ mod tests {
             (&entries[0].word[..], &entries[0].code[..]),
             ("词语", "ciyu")
         );
-        write_user_word_removals(dir.path(), &[entries.clone(), entries].concat()).unwrap();
+        let lock = lock_user_words(dir.path()).unwrap();
+        write_user_word_removals(dir.path(), &[entries.clone(), entries].concat(), &lock).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "恢复\thuif\n词语\tciyu\n"
@@ -3650,5 +3838,722 @@ mod tests {
             started.elapsed()
         );
         assert!(matches!(err, CoreError::Io(_)), "unexpected error: {err:?}");
+    }
+
+    fn run_mixed_100_ops(core: &Core, root: &Path, prefix: &str) -> BTreeSet<(String, String, Option<String>)> {
+        let mut expected = BTreeSet::new();
+        // Seeds 0..40 belong exclusively to this process's prefix:
+        // 0..15 will be updated, 15..20 stay untouched, 20..40 will be deleted.
+        for i in 15..20 {
+            expected.insert((
+                format!("{prefix}_seed_{i}"),
+                format!("{prefix}s{i}"),
+                None,
+            ));
+        }
+        // Interleave all 5 writer kinds (25 add + 25 quick_add + 15 update + 20 delete + 15 batch = 100 ops).
+        for step in 0..25usize {
+            // 1) add_user_word
+            let word = format!("{prefix}_add_{step}");
+            let code = format!("{prefix}a{step}");
+            if add_user_word(core, "keytao", root, &word, &code, None).is_ok() {
+                expected.insert((word, code, None));
+            }
+            // 2) quick_add_ime_user_word
+            let qword = format!("{prefix}_qadd_{step}");
+            let qcode = format!("{prefix}q{step}");
+            if quick_add_ime_user_word(root, Some("keytao"), Some("keytao"), &qword, &qcode).is_ok()
+            {
+                expected.insert((qword, qcode, None));
+            }
+            // 3) update_user_word (15 ops: step 0..15)
+            if step < 15 {
+                let old_word = format!("{prefix}_seed_{step}");
+                let old_code = format!("{prefix}s{step}");
+                let new_word = format!("{prefix}_upd_{step}");
+                let new_code = format!("{prefix}u{step}");
+                let new_weight = Some(format!("{}", 100 + step));
+                if update_user_word(
+                    core,
+                    "keytao",
+                    root,
+                    0,
+                    &old_word,
+                    &old_code,
+                    None,
+                    false,
+                    &new_word,
+                    &new_code,
+                    new_weight.clone(),
+                )
+                .is_ok()
+                {
+                    expected.insert((new_word, new_code, new_weight));
+                } else {
+                    expected.insert((old_word, old_code, None));
+                }
+            }
+            // 4) delete_user_word (20 ops: step 0..20 -> seed 20..40)
+            if step < 20 {
+                let seed_idx = 20 + step;
+                let del_word = format!("{prefix}_seed_{seed_idx}");
+                let del_code = format!("{prefix}s{seed_idx}");
+                if delete_user_word(
+                    core,
+                    "keytao",
+                    root,
+                    0,
+                    &del_word,
+                    &del_code,
+                    None,
+                    false,
+                )
+                .is_err()
+                {
+                    expected.insert((del_word, del_code, None));
+                }
+            }
+            // 5) add_user_words_batch (15 ops: step 0..15, 2 words each)
+            if step < 15 {
+                let w1 = format!("{prefix}_bat_{step}_a");
+                let c1 = format!("{prefix}ba{step}");
+                let w2 = format!("{prefix}_bat_{step}_b");
+                let c2 = format!("{prefix}bb{step}");
+                let text = format!("{w1}\t{c1}\n{w2}\t{c2}\n");
+                if let Ok(res) = add_user_words_batch(core, "keytao", root, &text) {
+                    for entry in res.added_entries {
+                        expected.insert((entry.word, entry.code, entry.weight));
+                    }
+                }
+            }
+        }
+        expected
+    }
+
+    fn run_removal_ops(core: &Core, root: &Path, prefix: &str) -> BTreeSet<(String, String)> {
+        let mut expected = BTreeSet::new();
+        // Seeds 0..20 exist initially in keytao.user.remove.txt; 10..20 will be un-removed, 0..10 stay.
+        for i in 0..10 {
+            expected.insert((format!("{prefix}_rseed_{i}"), format!("{prefix}rs{i}")));
+        }
+        for i in 0..40 {
+            let word = format!("{prefix}_rem_{i}");
+            let code = format!("{prefix}r{i}");
+            if set_user_word_removed(core, "keytao", root, &word, &code, true).is_ok() {
+                expected.insert((word, code));
+            }
+            if i < 10 {
+                let seed_idx = 10 + i;
+                let sword = format!("{prefix}_rseed_{seed_idx}");
+                let scode = format!("{prefix}rs{seed_idx}");
+                if set_user_word_removed(core, "keytao", root, &sword, &scode, false).is_err() {
+                    expected.insert((sword, scode));
+                }
+            }
+        }
+        expected
+    }
+
+    #[test]
+    #[ignore = "child process entry point invoked by multiprocess user_words tests"]
+    fn child_worker_entry() {
+        use std::io::{BufRead, Write as _};
+        let mode = std::env::var("KEYTAO_UW_CHILD_MODE").expect("KEYTAO_UW_CHILD_MODE");
+        let root = PathBuf::from(std::env::var("KEYTAO_UW_ROOT").expect("KEYTAO_UW_ROOT"));
+        match mode.as_str() {
+            "mixed" => {
+                let (_dir, core) = fixture();
+                package(
+                    &core,
+                    "keytao",
+                    &[(
+                        "keytao.extended.dict.yaml",
+                        "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+                    )],
+                );
+                let out_path = PathBuf::from(
+                    std::env::var("KEYTAO_UW_OUT").expect("KEYTAO_UW_OUT"),
+                );
+                println!("READY");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                let expected = run_mixed_100_ops(&core, &root, "c");
+                let serialized: Vec<(String, String, Option<String>)> =
+                    expected.into_iter().collect();
+                fs::write(out_path, serde_json::to_vec(&serialized).unwrap()).unwrap();
+            }
+            "removals" => {
+                let (_dir, core) = fixture();
+                package(
+                    &core,
+                    "keytao",
+                    &[(
+                        "keytao.extended.dict.yaml",
+                        "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+                    )],
+                );
+                let out_path = PathBuf::from(
+                    std::env::var("KEYTAO_UW_OUT").expect("KEYTAO_UW_OUT"),
+                );
+                println!("READY");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                let expected = run_removal_ops(&core, &root, "c");
+                let serialized: Vec<(String, String)> = expected.into_iter().collect();
+                fs::write(out_path, serde_json::to_vec(&serialized).unwrap()).unwrap();
+            }
+            "hold_lock" => {
+                let lock_path = root.join(USER_WORDS_LOCK_FILE);
+                let _lease = crate::package_fs::file_lease(&lock_path, false)
+                    .expect("child failed to acquire user words lock");
+                println!("LOCKED");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+            }
+            other => panic!("unknown KEYTAO_UW_CHILD_MODE: {other}"),
+        }
+    }
+
+    fn spawn_child_worker(
+        mode: &str,
+        root: &Path,
+        out_path: Option<&Path>,
+    ) -> (
+        std::process::Child,
+        std::io::BufReader<std::process::ChildStdout>,
+        std::process::ChildStdin,
+    ) {
+        use std::io::BufRead;
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "user_words::tests::child_worker_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("KEYTAO_UW_CHILD_MODE", mode)
+        .env("KEYTAO_UW_ROOT", root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+        if let Some(out) = out_path {
+            cmd.env("KEYTAO_UW_OUT", out);
+        }
+        let mut child = cmd.spawn().expect("spawn child worker");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let expected_banner = if mode == "hold_lock" { "LOCKED" } else { "READY" };
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).expect("read child stdout");
+            assert!(n > 0, "child exited before printing {expected_banner}");
+            if line.trim() == expected_banner {
+                break;
+            }
+        }
+        (child, stdout, stdin)
+    }
+
+    #[test]
+    fn two_processes_mixed_200_operations_preserve_exact_words() {
+        use std::io::Write as _;
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("shared-root");
+        fs::create_dir_all(&root).unwrap();
+        let mut initial = String::from(
+            "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n",
+        );
+        for prefix in ["p", "c"] {
+            for i in 0..40 {
+                initial.push_str(&format!("{prefix}_seed_{i}\t{prefix}s{i}\n"));
+            }
+        }
+        fs::write(root.join("keytao.user.dict.yaml"), &initial).unwrap();
+
+        let child_out = dir.path().join("child-mixed-expected.json");
+        let (mut child, _stdout, mut stdin) = spawn_child_worker("mixed", &root, Some(&child_out));
+        writeln!(stdin, "GO").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+
+        let mut expected = run_mixed_100_ops(&core, &root, "p");
+        let status = child.wait().unwrap();
+        assert!(status.success(), "child process failed: {status}");
+        let child_expected: Vec<(String, String, Option<String>)> =
+            serde_json::from_slice(&fs::read(&child_out).unwrap()).unwrap();
+        expected.extend(child_expected);
+
+        let actual: BTreeSet<(String, String, Option<String>)> =
+            list_user_words(&core, "keytao", &root)
+                .unwrap()
+                .into_iter()
+                .filter(|w| !w.remove)
+                .map(|w| (w.word, w.code, w.weight))
+                .collect();
+        let missing: Vec<_> = expected.difference(&actual).cloned().collect();
+        let extra: Vec<_> = actual.difference(&expected).cloned().collect();
+        assert_eq!(
+            actual, expected,
+            "multiprocess mismatch: missing={} ({missing:?}), extra={} ({extra:?})",
+            missing.len(),
+            extra.len()
+        );
+    }
+
+    #[test]
+    fn two_processes_concurrent_removals_preserve_exact_set() {
+        use std::io::Write as _;
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("shared-removals-root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("keytao.user.dict.yaml"),
+            "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n",
+        )
+        .unwrap();
+        let mut initial_removals = String::new();
+        for prefix in ["p", "c"] {
+            for i in 0..20 {
+                initial_removals.push_str(&format!("{prefix}_rseed_{i}\t{prefix}rs{i}\n"));
+            }
+        }
+        fs::write(root.join("keytao.user.remove.txt"), &initial_removals).unwrap();
+
+        let child_out = dir.path().join("child-removals-expected.json");
+        let (mut child, _stdout, mut stdin) =
+            spawn_child_worker("removals", &root, Some(&child_out));
+        writeln!(stdin, "GO").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+
+        let mut expected = run_removal_ops(&core, &root, "p");
+        let status = child.wait().unwrap();
+        assert!(status.success(), "child process failed: {status}");
+        let child_expected: Vec<(String, String)> =
+            serde_json::from_slice(&fs::read(&child_out).unwrap()).unwrap();
+        expected.extend(child_expected);
+
+        let actual: BTreeSet<(String, String)> = read_user_word_removals(&root)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.word, w.code))
+            .collect();
+        let missing: Vec<_> = expected.difference(&actual).cloned().collect();
+        let extra: Vec<_> = actual.difference(&expected).cloned().collect();
+        assert_eq!(
+            actual, expected,
+            "multiprocess removals mismatch: missing={} ({missing:?}), extra={} ({extra:?})",
+            missing.len(),
+            extra.len()
+        );
+    }
+
+    #[test]
+    fn third_process_holding_lock_causes_every_writer_to_timeout_without_changes() {
+        use std::io::Write as _;
+        let (dir, _setup_core) = fixture();
+        let root = dir.path().join("locked-root");
+        fs::create_dir_all(&root).unwrap();
+        let dict_path = root.join("keytao.user.dict.yaml");
+        let initial_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\nstock_dup\tsd\nkeep\tkp\n";
+        fs::write(&dict_path, initial_dict).unwrap();
+        let rem_path = root.join("keytao.user.remove.txt");
+        let initial_rem = "rem0\tr0\n";
+        fs::write(&rem_path, initial_rem).unwrap();
+
+        // Also prepare an isolated runtime dir for apply_quick_add_to_runtime.
+        let runtime_dir =
+            keytao_core::RuntimeDirs::isolated_user_data_dir(&root, "keytao").unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let runtime_dict_path = runtime_dir.join("keytao.user.dict.yaml");
+        let initial_runtime_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n";
+        fs::write(&runtime_dict_path, initial_runtime_dict).unwrap();
+
+        let (mut root_holder, _stdout1, mut root_stdin) =
+            spawn_child_worker("hold_lock", &root, None);
+        let (mut rt_holder, _stdout2, mut rt_stdin) =
+            spawn_child_worker("hold_lock", &runtime_dir, None);
+
+        let make_core = || {
+            let (d, c) = fixture();
+            package(
+                &c,
+                "keytao",
+                &[
+                    (
+                        "keytao.extended.dict.yaml",
+                        "---\nname: keytao.extended\nimport_tables: [keytao.user, keytao.stock]\n...\n",
+                    ),
+                    (
+                        "keytao.stock.dict.yaml",
+                        "---\nname: keytao.stock\n...\nstock_dup\tsd\n",
+                    ),
+                ],
+            );
+            (d, c)
+        };
+
+        let results: Vec<(&str, std::time::Duration, Result<(), String>)> =
+            std::thread::scope(|scope| {
+                let root_ref = &root;
+                let h_quick = scope.spawn(|| {
+                    let started = std::time::Instant::now();
+                    let res = quick_add_ime_user_word(
+                        root_ref,
+                        Some("keytao"),
+                        Some("keytao"),
+                        "快加词",
+                        "kjc",
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                    ("quick_add_ime_user_word", started.elapsed(), res)
+                });
+                let h_add = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = add_user_word(&c, "keytao", root_ref, "新增词", "xzc", None)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    ("add_user_word", started.elapsed(), res)
+                });
+                let h_batch = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = add_user_words_batch(&c, "keytao", root_ref, "批量词\tplc\n")
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    ("add_user_words_batch", started.elapsed(), res)
+                });
+                let h_update = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = update_user_word(
+                        &c,
+                        "keytao",
+                        root_ref,
+                        0,
+                        "keep",
+                        "kp",
+                        None,
+                        false,
+                        "changed",
+                        "ch",
+                        None,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                    ("update_user_word", started.elapsed(), res)
+                });
+                let h_delete = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = delete_user_word(
+                        &c, "keytao", root_ref, 0, "keep", "kp", None, false,
+                    )
+                    .map_err(|e| e.to_string());
+                    ("delete_user_word", started.elapsed(), res)
+                });
+                let h_remove = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = set_user_word_removed(
+                        &c, "keytao", root_ref, "stock_dup", "sd", true,
+                    )
+                    .map_err(|e| e.to_string());
+                    ("set_user_word_removed", started.elapsed(), res)
+                });
+                let h_reconcile = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = reconcile_user_words(&c, "keytao", root_ref, true)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    ("reconcile_user_words", started.elapsed(), res)
+                });
+                let h_runtime = scope.spawn(|| {
+                    let (_d, c) = make_core();
+                    let started = std::time::Instant::now();
+                    let res = apply_quick_add_to_runtime(
+                        &c,
+                        "keytao",
+                        root_ref,
+                        "keytao",
+                        &[("keep".into(), "kp".into())],
+                    )
+                    .map_err(|e| e.to_string());
+                    ("apply_quick_add_to_runtime", started.elapsed(), res)
+                });
+
+                vec![
+                    h_quick.join().unwrap(),
+                    h_add.join().unwrap(),
+                    h_batch.join().unwrap(),
+                    h_update.join().unwrap(),
+                    h_delete.join().unwrap(),
+                    h_remove.join().unwrap(),
+                    h_reconcile.join().unwrap(),
+                    h_runtime.join().unwrap(),
+                ]
+            });
+
+        let _ = writeln!(root_stdin, "RELEASE");
+        drop(root_stdin);
+        let _ = root_holder.wait();
+        let _ = writeln!(rt_stdin, "RELEASE");
+        drop(rt_stdin);
+        let _ = rt_holder.wait();
+
+        for (name, elapsed, res) in results {
+            let err = res.expect_err(&format!("{name} should have failed while lock held"));
+            assert!(
+                err.contains(USER_WORDS_LOCK_BUSY_MESSAGE),
+                "{name} returned unexpected error: {err}"
+            );
+            if name == "quick_add_ime_user_word" {
+                assert!(
+                    elapsed >= std::time::Duration::from_millis(800)
+                        && elapsed < std::time::Duration::from_secs(3),
+                    "{name} expected ~1s wait, got {elapsed:?}"
+                );
+            } else {
+                assert!(
+                    elapsed >= std::time::Duration::from_secs(4)
+                        && elapsed < std::time::Duration::from_secs(9),
+                    "{name} expected ~5s wait, got {elapsed:?}"
+                );
+            }
+        }
+
+        assert_eq!(fs::read_to_string(&dict_path).unwrap(), initial_dict);
+        assert_eq!(fs::read_to_string(&rem_path).unwrap(), initial_rem);
+        assert_eq!(
+            fs::read_to_string(&runtime_dict_path).unwrap(),
+            initial_runtime_dict
+        );
+
+        // Once released, writers succeed again.
+        let (_d, c) = make_core();
+        add_user_word(&c, "keytao", &root, "解锁词", "jsc", None).unwrap();
+        quick_add_ime_user_word(&root, Some("keytao"), Some("keytao"), "解锁快加", "jskj").unwrap();
+        let words: HashSet<String> = list_user_words(&c, "keytao", &root)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.word)
+            .collect();
+        assert!(words.contains("解锁词"));
+        assert!(words.contains("解锁快加"));
+    }
+
+    #[test]
+    fn eight_threads_over_all_writers_no_deadlock() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables: [keytao.user, keytao.stock]\n...\n",
+                ),
+                (
+                    "keytao.stock.dict.yaml",
+                    "---\nname: keytao.stock\n...\nstock_only\tso\n",
+                ),
+            ],
+        );
+        let core = std::sync::Arc::new(core);
+        let root = dir.path().join("threads-root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("keytao.user.dict.yaml"),
+            "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n",
+        )
+        .unwrap();
+        let runtime_dir =
+            keytao_core::RuntimeDirs::isolated_user_data_dir(&root, "keytao").unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(
+            runtime_dir.join("keytao.user.dict.yaml"),
+            "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n",
+        )
+        .unwrap();
+
+        let quick_added = std::sync::Mutex::new(Vec::<String>::new());
+        let quick_busy = std::sync::Mutex::new(Vec::<String>::new());
+        std::thread::scope(|scope| {
+            let root_ref = &root;
+            let quick_added_ref = &quick_added;
+            let quick_busy_ref = &quick_busy;
+            for tid in 0..8usize {
+                let c = std::sync::Arc::clone(&core);
+                scope.spawn(move || {
+                    for i in 0..15usize {
+                        match tid {
+                            0 => {
+                                add_user_word(
+                                    &c,
+                                    "keytao",
+                                    root_ref,
+                                    &format!("t0_{i}"),
+                                    &format!("za{i}"),
+                                    None,
+                                )
+                                .unwrap();
+                            }
+                            1 => {
+                                let word = format!("t1_{i}");
+                                match quick_add_ime_user_word(
+                                    root_ref,
+                                    Some("keytao"),
+                                    Some("keytao"),
+                                    &word,
+                                    &format!("zb{i}"),
+                                ) {
+                                    Ok(_) => quick_added_ref.lock().unwrap().push(word),
+                                    Err(err) => {
+                                        assert!(
+                                            err.to_string().contains(USER_WORDS_LOCK_BUSY_MESSAGE),
+                                            "unexpected quick_add error: {err}"
+                                        );
+                                        quick_busy_ref.lock().unwrap().push(word);
+                                    }
+                                }
+                            }
+                            2 => {
+                                add_user_words_batch(
+                                    &c,
+                                    "keytao",
+                                    root_ref,
+                                    &format!("t2_{i}\tzc{i}\n"),
+                                )
+                                .unwrap();
+                            }
+                            3 => {
+                                let w = format!("t3_{i}");
+                                let cd = format!("zd{i}");
+                                add_user_word(&c, "keytao", root_ref, &w, &cd, None).unwrap();
+                                update_user_word(
+                                    &c,
+                                    "keytao",
+                                    root_ref,
+                                    0,
+                                    &w,
+                                    &cd,
+                                    None,
+                                    false,
+                                    &format!("t3u_{i}"),
+                                    &format!("zdu{i}"),
+                                    Some("10".into()),
+                                )
+                                .unwrap();
+                            }
+                            4 => {
+                                let w = format!("t4_{i}");
+                                let cd = format!("ze{i}");
+                                add_user_word(&c, "keytao", root_ref, &w, &cd, None).unwrap();
+                                delete_user_word(&c, "keytao", root_ref, 0, &w, &cd, None, false)
+                                    .unwrap();
+                            }
+                            5 => {
+                                set_user_word_removed(
+                                    &c,
+                                    "keytao",
+                                    root_ref,
+                                    &format!("t5_{i}"),
+                                    &format!("zf{i}"),
+                                    true,
+                                )
+                                .unwrap();
+                            }
+                            6 => {
+                                let _ = reconcile_user_words(&c, "keytao", root_ref, true).unwrap();
+                                let _ = list_user_words(&c, "keytao", root_ref).unwrap();
+                                let _ = compare_user_words(&c, "keytao", root_ref).unwrap();
+                            }
+                            _ => {
+                                let w = format!("t7_{i}");
+                                let cd = format!("zg{i}");
+                                add_user_word(&c, "keytao", root_ref, &w, &cd, None).unwrap();
+                                apply_quick_add_to_runtime(
+                                    &c,
+                                    "keytao",
+                                    root_ref,
+                                    "keytao",
+                                    &[(w, cd)],
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let words: HashSet<String> = list_user_words(&core, "keytao", &root)
+            .unwrap()
+            .into_iter()
+            .filter(|w| !w.remove)
+            .map(|w| w.word)
+            .collect();
+        for i in 0..15 {
+            assert!(words.contains(&format!("t0_{i}")), "missing t0_{i}");
+            assert!(words.contains(&format!("t2_{i}")), "missing t2_{i}");
+            assert!(words.contains(&format!("t3u_{i}")), "missing t3u_{i}");
+            assert!(!words.contains(&format!("t4_{i}")), "t4_{i} not deleted");
+            assert!(words.contains(&format!("t7_{i}")), "missing t7_{i}");
+        }
+        for w in quick_added.into_inner().unwrap() {
+            assert!(words.contains(&w), "missing quick-added {w}");
+        }
+        for w in quick_busy.into_inner().unwrap() {
+            assert!(!words.contains(&w), "timed-out quick-add should not write {w}");
+        }
+        let removals: HashSet<String> = read_user_word_removals(&root)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.word)
+            .collect();
+        for i in 0..15 {
+            assert!(removals.contains(&format!("t5_{i}")), "missing removal t5_{i}");
+        }
+    }
+
+    #[test]
+    fn canonical_scheme_strips_builtin_prefix() {
+        assert_eq!(canonical_scheme("builtin/keytao"), "keytao");
+        assert_eq!(canonical_scheme("builtin/keytao-dz"), "keytao");
+        assert_eq!(canonical_scheme("builtin/xmjd-feiding"), "xmjd");
+        assert_eq!(canonical_scheme("builtin/xmjd"), "xmjd");
+        assert!(is_windows_sharing_violation(Some(32)));
+        assert!(!is_windows_sharing_violation(Some(5)));
+        assert!(!is_windows_sharing_violation(None));
+        assert!(is_busy_lock_error(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(!is_busy_lock_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 }

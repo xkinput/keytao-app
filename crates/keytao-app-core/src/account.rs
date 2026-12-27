@@ -548,6 +548,7 @@ fn save_base(
     root: &Path,
     account: i64,
     entries: &BTreeSet<(String, String, bool)>,
+    _lock: &crate::user_words::UserWordsLock,
 ) -> Result<(), CoreError> {
     let dictionary = root.join("keytao.user.dict.yaml");
     let content = std::fs::read_to_string(&dictionary)?;
@@ -1257,6 +1258,7 @@ async fn sync_user_dictionary_at(
             .user_words
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let lock = crate::user_words::lock_user_words(&root)?;
         if std::fs::read(&dictionary)? != snapshot
             || crate::user_words::read_user_word_removals(&root)? != marker_snapshot
         {
@@ -1265,7 +1267,7 @@ async fn sync_user_dictionary_at(
             ));
         }
         // Establish an instance before uploads so an interrupted first sync can advance its base.
-        save_base(&root, account, &base)?;
+        save_base(&root, account, &base, &lock)?;
         snapshot = std::fs::read(&dictionary)?;
     }
     let mut completed_base = base.clone();
@@ -1357,7 +1359,8 @@ async fn sync_user_dictionary_at(
                 .user_words
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            // Hold the edit lock from the content check through dictionary and base writes.
+            let lock = crate::user_words::lock_user_words(&root)?;
+            // Hold both process mutex and file lock from the content check through dictionary and base writes.
             let current = std::fs::read(&dictionary)?;
             let markers = crate::user_words::read_user_word_removals(&root)?;
             if current != snapshot || markers != marker_snapshot {
@@ -1389,6 +1392,7 @@ async fn sync_user_dictionary_at(
                 core,
                 &mut state,
                 &root,
+                &lock,
                 &current,
                 markers,
                 deletes.into_iter(),
@@ -1411,7 +1415,7 @@ async fn sync_user_dictionary_at(
                 next_base.retain(|key| !key.2);
                 next_base.extend(base.iter().filter(|key| key.2).cloned());
             }
-            save_base(&root, account, &next_base)?;
+            save_base(&root, account, &next_base, &lock)?;
             (import_table_patched, reload_stamp_path)
         };
         Ok((resulting, import_table_patched, reload_stamp_path))
@@ -1420,28 +1424,50 @@ async fn sync_user_dictionary_at(
     let (resulting, import_table_patched, reload_stamp_path) = match result {
         Ok(result) => result,
         Err(error) => {
-            let _guard = core
-                .user_words
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let current = std::fs::read(&dictionary)
-                .inspect_err(|read_error| {
-                    tracing::warn!(%read_error, "Failed to read user dictionary after sync failure");
-                })
-                .ok();
             let instance = std::str::from_utf8(&snapshot)
                 .ok()
                 .and_then(dictionary_instance);
-            if instance.is_some()
-                && instance
-                    == current
-                        .as_deref()
-                        .and_then(|content| std::str::from_utf8(content).ok())
-                        .and_then(dictionary_instance)
-            {
-                // Preserve acknowledged server changes without overwriting newer local edits.
-                if let Err(save_error) = save_base(&root, account, &completed_base) {
-                    tracing::warn!(%save_error, "Failed to persist user dictionary sync base");
+            if instance.is_some() {
+                let _guard = core
+                    .user_words
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                match crate::user_words::lock_user_words_with_timeout(
+                    &root,
+                    std::time::Duration::from_millis(200),
+                ) {
+                    Ok(lock) => {
+                        let current = std::fs::read(&dictionary)
+                            .inspect_err(|read_error| {
+                                tracing::warn!(
+                                    %read_error,
+                                    "Failed to read user dictionary after sync failure"
+                                );
+                            })
+                            .ok();
+                        if instance
+                            == current
+                                .as_deref()
+                                .and_then(|content| std::str::from_utf8(content).ok())
+                                .and_then(dictionary_instance)
+                        {
+                            // Preserve acknowledged server changes without overwriting newer local edits.
+                            if let Err(save_error) =
+                                save_base(&root, account, &completed_base, &lock)
+                            {
+                                tracing::warn!(
+                                    %save_error,
+                                    "Failed to persist user dictionary sync base"
+                                );
+                            }
+                        }
+                    }
+                    Err(lock_error) => {
+                        tracing::warn!(
+                            %lock_error,
+                            "Failed to lock user dictionary after sync failure"
+                        );
+                    }
                 }
             }
             return Err(error);

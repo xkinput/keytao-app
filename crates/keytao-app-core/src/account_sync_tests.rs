@@ -164,12 +164,21 @@ fn local(core: &Core, host: &Host) -> Vec<(String, String)> {
     entries
 }
 
+fn save_base_entries(
+    root: &Path,
+    account: i64,
+    entries: &BTreeSet<(String, String, bool)>,
+) -> Result<(), CoreError> {
+    let lock = user_words::lock_user_words(root)?;
+    super::save_base(root, account, entries, &lock)
+}
+
 fn save_base(
     root: &Path,
     account: i64,
     entries: &BTreeSet<(String, String)>,
 ) -> Result<(), CoreError> {
-    super::save_base(
+    save_base_entries(
         root,
         account,
         &entries
@@ -499,7 +508,7 @@ async fn regression_legacy_servers_keep_markers_local_and_sync_personal_words() 
             user_words::add_user_word(&core, "keytao", &host.0, "personal", "cccc", None).unwrap();
             let marker = ("stock".into(), "aaaa".into(), true);
             if previously_synced {
-                super::save_base(&host.0, 7, &BTreeSet::from([marker.clone()])).unwrap();
+                save_base_entries(&host.0, 7, &BTreeSet::from([marker.clone()])).unwrap();
             }
             let mut entries = Vec::new();
             if !empty_remote {
@@ -577,7 +586,7 @@ async fn regression_marker_upload_waits_for_explicit_server_support() {
 #[tokio::test]
 async fn regression_marker_deletion_history_survives_legacy_server() {
     let (_dir, core, host) = fixture();
-    super::save_base(
+    save_base_entries(
         &host.0,
         7,
         &BTreeSet::from([("stock".into(), "aaaa".into(), true)]),
@@ -700,7 +709,7 @@ async fn marker_deletions_preserve_same_word_personal_entries_on_both_sides() {
         let (_dir, core, host) = fixture();
         user_words::add_user_word(&core, "keytao", &host.0, "same", "aaaa", None).unwrap();
         user_words::set_user_word_removed(&core, "keytao", &host.0, "same", "aaaa", true).unwrap();
-        super::save_base(
+        save_base_entries(
             &host.0,
             7,
             &BTreeSet::from([
@@ -788,7 +797,7 @@ async fn marker_edit_during_sync_rejects_stale_pull() {
 async fn confirmed_deletions_match_remove_flag() {
     for remove in [false, true] {
         let (_dir, core, host) = fixture();
-        super::save_base(
+        save_base_entries(
             &host.0,
             7,
             &BTreeSet::from([
@@ -912,7 +921,7 @@ async fn sync_batches_personal_rows_and_removal_markers_together() {
     )
     .unwrap();
     std::fs::write(&markers, "drop-marker\tdddd\n").unwrap();
-    super::save_base(
+    save_base_entries(
         &host.0,
         7,
         &BTreeSet::from([
