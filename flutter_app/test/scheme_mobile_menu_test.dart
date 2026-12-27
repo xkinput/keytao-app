@@ -106,4 +106,80 @@ void main() {
       TargetPlatform.android,
     }),
   );
+
+  testWidgets(
+    'scheme menu sheet closes when its card disappears while open',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 500);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final platform = defaultTargetPlatform == TargetPlatform.iOS
+          ? BridgePlatform.ios
+          : BridgePlatform.android;
+      final controller = _LiveController(platform);
+      addTearDown(controller.dispose);
+      const gitKey = 'local-git-moran';
+      controller.installedPackages = [
+        ...controller.installedPackages,
+        const InstalledPackageDto(
+          schemeKey: gitKey,
+          source: 'git',
+          displayName: '魔然',
+          version: '2026.11.02',
+          active: false,
+          hasPackageZip: true,
+          supportsUserWords: true,
+          git: GitSchemeConfigDto(
+            repoUrl: 'https://github.com/rimeinn/rime-moran',
+            mode: 'release',
+          ),
+        ),
+      ];
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => SingleChildScrollView(
+                child: SchemeLibrarySections(controller: controller),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(schemeCard(gitKey));
+      await tester.pumpAndSettle();
+      await tester.tap(schemeMore(gitKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(DialogPane), findsOneWidget);
+      expect(menuLine('仓库地址'), findsOneWidget);
+
+      controller.update(() {
+        controller.installedPackages = [
+          for (final p in controller.installedPackages)
+            if (p.schemeKey != gitKey) p,
+        ];
+      });
+      await tester.pumpAndSettle();
+      expect(schemeCard(gitKey), findsNothing);
+      expect(find.byType(DialogPane), findsNothing);
+      expect(find.text('仓库地址'), findsNothing);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.android,
+    }),
+  );
+}
+
+class _LiveController extends ViewController {
+  _LiveController(super.platform);
+
+  void update(VoidCallback change) {
+    change();
+    notifyListeners();
+  }
 }

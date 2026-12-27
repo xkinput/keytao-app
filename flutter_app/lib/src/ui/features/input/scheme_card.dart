@@ -451,8 +451,32 @@ class _PackageMenu extends StatefulWidget {
 class _PackageMenuState extends State<_PackageMenu> {
   /// Of the [AppMenu] below, which has no controller to hand in.
   VoidCallback? _toggle;
+  Route<void>? _sheetRoute;
+  bool _closingSheet = false;
 
   String get _label => '更多操作，${widget.name}';
+
+  void _closeSheet() {
+    final route = _sheetRoute;
+    if (route == null || _closingSheet) return;
+    _closingSheet = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _closingSheet = false;
+      if (_sheetRoute == route) _sheetRoute = null;
+      if (!route.isActive) return;
+      if (route.isCurrent) {
+        route.navigator?.pop();
+      } else {
+        route.navigator?.removeRoute(route);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _closeSheet();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -498,27 +522,43 @@ class _PackageMenuState extends State<_PackageMenu> {
     );
   }
 
-  void _openSheet() => showAppDialog<void>(
-    context,
-    builder: (sheet) => ListenableBuilder(
-      listenable: widget.controller,
-      builder: (_, _) => DialogPane(
-        title: widget.name,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s16,
-          children: [
-            for (final group in mounted ? widget.read() : widget.groups)
-              if (group.isNotEmpty)
-                SettingGroup(
-                  children: [for (final entry in group) _line(sheet, entry)],
-                ),
-          ],
-        ),
-      ),
-    ),
-  );
+  void _openSheet() {
+    showAppDialog<void>(
+      context,
+      builder: (sheet) {
+        _sheetRoute = ModalRoute.of(sheet);
+        return ListenableBuilder(
+          listenable: widget.controller,
+          builder: (_, _) {
+            if (!mounted) {
+              _closeSheet();
+              return const SizedBox.shrink();
+            }
+            return DialogPane(
+              title: widget.name,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s16,
+                children: [
+                  for (final group in widget.read())
+                    if (group.isNotEmpty)
+                      SettingGroup(
+                        children: [
+                          for (final entry in group) _line(sheet, entry),
+                        ],
+                      ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    ).whenComplete(() {
+      _sheetRoute = null;
+      _closingSheet = false;
+    });
+  }
 
   Widget _line(BuildContext sheet, MenuEntry entry) {
     final onPress = entry.onPress;
@@ -549,6 +589,7 @@ class _PackageMenuState extends State<_PackageMenu> {
       chevron: entry.checked == true,
       endIcon: AppIcons.check,
       onPress: () {
+        _sheetRoute = null;
         Navigator.pop(sheet);
         onPress();
       },
