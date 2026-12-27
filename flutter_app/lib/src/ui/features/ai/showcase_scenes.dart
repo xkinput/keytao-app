@@ -350,8 +350,26 @@ class ShowcaseThemeTokens {
         !_validKeyStyleOverrides(baseKey)) {
       return false;
     }
+    if (theme['ui'] != null && _map(theme['ui']) == null) return false;
+    if (font['effectiveFamily'] != null && font['effectiveFamily'] is! String) {
+      return false;
+    }
+    if (modeHint['englishText'] != null && modeHint['englishText'] is! String) {
+      return false;
+    }
+    if (modeHint['chineseText'] != null && modeHint['chineseText'] is! String) {
+      return false;
+    }
     if (_rgba(keyboard['background']) == null ||
         !_validGradientField(keyboard['backgroundGradient'])) {
+      return false;
+    }
+    if (keyboard['backgroundGradientAngle'] != null &&
+        !_validFiniteNum(keyboard['backgroundGradientAngle'])) {
+      return false;
+    }
+    if (keyboard['backgroundImage'] != null &&
+        keyboard['backgroundImage'] is! String) {
       return false;
     }
     if (keyboard['backgroundOpacity'] != null) {
@@ -402,6 +420,10 @@ class ShowcaseThemeTokens {
     }
     if (candidateBar['selectedIndicatorColor'] != null &&
         _rgba(candidateBar['selectedIndicatorColor']) == null) {
+      return false;
+    }
+    if (candidateBar['commentFontSize'] != null &&
+        !_validPositiveNum(candidateBar['commentFontSize'])) {
       return false;
     }
     return true;
@@ -464,6 +486,14 @@ class ShowcaseThemeTokens {
     }
     if (style.containsKey('backgroundGradient') &&
         !_validGradientField(style['backgroundGradient'])) {
+      return false;
+    }
+    if (style['backgroundGradientAngle'] != null &&
+        !_validFiniteNum(style['backgroundGradientAngle'])) {
+      return false;
+    }
+    if (style['swipeHintVisible'] != null &&
+        style['swipeHintVisible'] is! bool) {
       return false;
     }
     return true;
@@ -1070,37 +1100,44 @@ class ShowcaseDemoScene extends StatelessWidget {
             keyboardLayoutJson: rawSettings.keyboardLayoutJson,
             message: rawSettings.message,
           );
+    // MobileKeyboardPreview derives its width and docked height from
+    // MediaQuery.size (mobile_keyboard_preview.dart); give it the drawn
+    // upright phone size (matching keyboard_pictures.dart) so it fills the
+    // 390 x 280 slot cleanly regardless of the host window's dimensions.
     return Positioned(
       left: 0,
       right: 0,
       top: 106,
       bottom: 0,
-      child: ClipRect(
-        child: FittedBox(
-          fit: BoxFit.contain,
-          alignment: Alignment.topCenter,
-          child: SizedBox(
-            width: 390,
-            child: CandidatePanelPreview(
-              userRoot: c.info.userRoot,
-              fontCatalog: SystemFontCatalog.forController(c),
-              theme: raw,
-              orientation: PanelOrientationDto.horizontal,
-              showPreedit: false,
-              candidateCount:
-                  c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
-              candidates: c.candidatePreviewCandidates,
-              keyboard: true,
-              showKeyboardCandidates: false,
-              editorPreview: true,
-              keyboardSettings: previewSettings,
-              keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
-              keyboardMnemonicHintsOverride: c.isMobile
-                  ? null
-                  : keyboard?.hasMnemonics == true,
-              spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
-              keyboardSchemeName: schemeName,
-              keyboardLogo: SchemaLogo(controller: c, size: 28),
+      child: MediaQuery(
+        data: MediaQuery.of(context).copyWith(size: const Size(390, 854)),
+        child: ClipRect(
+          child: FittedBox(
+            fit: BoxFit.contain,
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              width: 390,
+              child: CandidatePanelPreview(
+                userRoot: c.info.userRoot,
+                fontCatalog: SystemFontCatalog.forController(c),
+                theme: raw,
+                orientation: PanelOrientationDto.horizontal,
+                showPreedit: false,
+                candidateCount:
+                    c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
+                candidates: c.candidatePreviewCandidates,
+                keyboard: true,
+                showKeyboardCandidates: false,
+                editorPreview: true,
+                keyboardSettings: previewSettings,
+                keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+                keyboardMnemonicHintsOverride: c.isMobile
+                    ? null
+                    : keyboard?.hasMnemonics == true,
+                spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
+                keyboardSchemeName: schemeName,
+                keyboardLogo: SchemaLogo(controller: c, size: 28),
+              ),
             ),
           ),
         ),
@@ -1744,15 +1781,23 @@ class _OffsetUnderlinePainter extends CustomPainter {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
       return;
     }
-    const halfPeriod = 2.5;
-    const amplitude = 1.0;
+    const halfPeriod = 2.75;
+    // A quadratic Bezier's peak reaches half the control-point offset, so 2.25
+    // yields +-1.125 px centerline amplitude and ~3.33 px total stroked height
+    // (period 5.5 px), matching Blink's 1 px wavy underline.
+    const controlOffset = 2.25;
     final path = Path()..moveTo(0, y);
     var x = 0.0;
     var up = true;
     while (x < size.width) {
       final next = math.min(x + halfPeriod, size.width);
       final mid = (x + next) / 2;
-      path.quadraticBezierTo(mid, up ? y - amplitude : y + amplitude, next, y);
+      path.quadraticBezierTo(
+        mid,
+        up ? y - controlOffset : y + controlOffset,
+        next,
+        y,
+      );
       x = next;
       up = !up;
     }
