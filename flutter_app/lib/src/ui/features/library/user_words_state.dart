@@ -483,10 +483,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     }
     _enqueueUndoable();
     final deletion = _PendingDeletion(scheme: _scheme, entry: entry);
-    setState(() {
-      _undoable = deletion;
-      _error = null;
-    });
+    setState(() => _undoable = deletion);
     _syncSchemePending(deletion.scheme);
     _undoTimer = Timer(const Duration(seconds: 4), _enqueueUndoable);
   }

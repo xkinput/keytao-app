@@ -533,7 +533,9 @@ void main() {
       (tester) async {
         start(platform: platform);
         useWideWindow(tester, const Size(390, 844));
+        tester.view.viewPadding = FakeViewPadding(bottom: inset);
         tester.view.padding = FakeViewPadding(bottom: inset);
+        addTearDown(tester.view.resetViewPadding);
         addTearDown(tester.view.resetPadding);
         await open(tester);
 
@@ -549,6 +551,7 @@ void main() {
     'finding 7: phone chain editor keeps disabled back arrow and stable title while saving',
     (tester) async {
       start(platform: BridgePlatform.android);
+      core.editFailure = StateError('暂时无法写入');
       useWideWindow(tester, const Size(390, 844));
       await open(tester);
 
@@ -579,6 +582,8 @@ void main() {
 
       core.editGate!.complete();
       await tester.pumpAndSettle();
+      expect(find.textContaining('暂时无法写入'), findsOneWidget);
+      expect(backFinder, findsOneWidget);
     },
   );
 

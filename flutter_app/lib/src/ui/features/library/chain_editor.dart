@@ -276,9 +276,8 @@ class _ChainEditorState extends State<ChainEditor> {
       onLeave: widget.onLeave,
       child: EditorPane(
         window: widget.window,
-        onBack: phone
-            ? (_saving ? null : () => EditGuard.close(context))
-            : null,
+        fullPage: phone,
+        onBack: phone && !_saving ? () => EditGuard.close(context) : null,
         title: '同码词条 · ${inserting ? _targetCode : widget.code}',
         actions: [
           if (!phone)

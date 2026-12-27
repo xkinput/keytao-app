@@ -177,6 +177,9 @@ class _DictionaryEditorState extends _DictionaryLogic {
   }
 
   Widget _browser(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final bottomInset =
+        media.viewInsets.bottom > 0 ? 0.0 : media.padding.bottom;
     final deploy = _needsDeploy ? '重试部署' : '重新部署词库';
     final width = MediaQuery.sizeOf(context).width;
     final large = largeText(context);
@@ -227,7 +230,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
               ),
             )
           else if (_page != null || _loading)
-            _results(),
+            _results(bottomInset: bottomInset),
         ],
       ),
     );
@@ -397,7 +400,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
     _load(0);
   }
 
-  Widget _results() {
+  Widget _results({required double bottomInset}) {
     final page = _page;
     final code = _search.text.trim();
     final rows = page?.rows ?? const <core.DictionaryRowDto>[];
@@ -431,6 +434,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
         return SliverCard(
           sliver: SliverStickyFooter(
             footer: pager,
+            bottomInset: bottomInset,
             sliver: SliverList.builder(
               itemCount: lines.length + rows.length,
               itemBuilder: (context, index) => SliverCardLine(
@@ -464,48 +468,46 @@ class _DictionaryEditorState extends _DictionaryLogic {
     final ready = _ready && _page != null;
     const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
     return ToastDock(
-      child: PaletteScope(
-        palette: palette.onGlass,
-        child: Container(
-          decoration: BoxDecoration(
-            color: palette.chromeFill,
-            borderRadius: const BorderRadius.vertical(bottom: round),
-          ),
-          foregroundDecoration: BoxDecoration(
-            border: Border(top: BorderSide(color: palette.line)),
-          ),
-          padding: EdgeInsets.fromLTRB(
-            AppSpace.s16,
-            AppSpace.s4 + 1 - slop.top,
-            AppSpace.s8 - slop.right,
-            AppSpace.s4 - slop.bottom,
-          ),
-          child: Row(
-            spacing: AppSpace.s4 - slop.left,
-            children: [
-              Expanded(
-                child: Text(
-                  '${_offset + 1}–${_offset + page.rows.length} / ${page.total}',
-                  style: AppType.body
-                      .merge(AppType.tabular)
-                      .copyWith(color: palette.onGlass.muted),
+      child: ClipRRect(
+        borderRadius: const BorderRadius.vertical(bottom: round),
+        child: GlassSurface(
+          child: Container(
+            foregroundDecoration: BoxDecoration(
+              border: Border(top: BorderSide(color: palette.line)),
+            ),
+            padding: EdgeInsets.fromLTRB(
+              AppSpace.s16,
+              AppSpace.s4 + 1 - slop.top,
+              AppSpace.s8 - slop.right,
+              AppSpace.s4 - slop.bottom,
+            ),
+            child: Row(
+              spacing: AppSpace.s4 - slop.left,
+              children: [
+                Expanded(
+                  child: Text(
+                    '${_offset + 1}–${_offset + page.rows.length} / ${page.total}',
+                    style: AppType.body
+                        .merge(AppType.tabular)
+                        .copyWith(color: palette.onGlass.muted),
+                  ),
                 ),
-              ),
-              AppIconButton(
-                AppIcons.chevronLeft,
-                label: '上一页',
-                onPress: ready && _offset > 0
-                    ? () => _load(_offset - _pageSize)
-                    : null,
-              ),
-              AppIconButton(
-                AppIcons.chevronRight,
-                label: '下一页',
-                onPress: ready && _offset + _pageSize < page.total
-                    ? () => _load(_offset + _pageSize)
-                    : null,
-              ),
-            ],
+                AppIconButton(
+                  AppIcons.chevronLeft,
+                  label: '上一页',
+                  onPress: ready && _offset > 0
+                      ? () => _load(_offset - _pageSize)
+                      : null,
+                ),
+                AppIconButton(
+                  AppIcons.chevronRight,
+                  label: '下一页',
+                  onPress: ready && _offset + _pageSize < page.total
+                      ? () => _load(_offset + _pageSize)
+                      : null,
+                ),
+              ],
+            ),
           ),
         ),
       ),

@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../rust/api/core.dart' show DictionaryRowDto;
@@ -203,6 +206,12 @@ class DictionaryRow extends StatelessWidget {
       color: palette.muted,
     );
     final weightText = row.weight.isEmpty ? '—' : row.weight;
+    final table = Text(
+      row.table,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: meta,
+    );
     final weight = Text.rich(
       TextSpan(
         children: [
@@ -211,6 +220,7 @@ class DictionaryRow extends StatelessWidget {
         ],
       ),
       maxLines: 1,
+      overflow: TextOverflow.ellipsis,
     );
     return Row(
       spacing: AppSpace.s8,
@@ -221,38 +231,11 @@ class DictionaryRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               word,
-              LayoutBuilder(
-                builder: (context, box) {
-                  final narrow =
-                      box.maxWidth < MediaQuery.textScalerOf(context).scale(220);
-                  final table = ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: narrow ? box.maxWidth : box.maxWidth * 0.55,
-                    ),
-                    child: Text(
-                      row.table,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: meta,
-                    ),
-                  );
-                  if (narrow) {
-                    return Wrap(
-                      spacing: AppSpace.s8,
-                      runSpacing: AppSpace.s2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [code, table, weight],
-                    );
-                  }
-                  return Row(
-                    spacing: AppSpace.s8,
-                    children: [
-                      Expanded(child: code),
-                      table,
-                      weight,
-                    ],
-                  );
-                },
+              _PhoneMetaLine(
+                gap: AppSpace.s8,
+                code: code,
+                source: table,
+                weight: weight,
               ),
             ],
           ),
@@ -264,4 +247,127 @@ class DictionaryRow extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Lays out `[code, source, weight]` on one line: normal data matches the
+/// prototype grid (`1fr auto auto`), while tight widths keep [code] visible
+/// and shorten [source] before [weight] without overflowing.
+class _PhoneMetaLine extends MultiChildRenderObjectWidget {
+  _PhoneMetaLine({
+    required this.gap,
+    required Widget code,
+    required Widget source,
+    required Widget weight,
+  }) : super(children: [code, source, weight]);
+
+  final double gap;
+
+  @override
+  _RenderPhoneMetaLine createRenderObject(BuildContext context) =>
+      _RenderPhoneMetaLine(gap: gap);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderPhoneMetaLine renderObject,
+  ) => renderObject.gap = gap;
+}
+
+class _MetaParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderPhoneMetaLine extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _MetaParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _MetaParentData> {
+  _RenderPhoneMetaLine({required double gap}) : _gap = gap;
+
+  double _gap;
+  set gap(double value) {
+    if (value == _gap) return;
+    _gap = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _MetaParentData) {
+      child.parentData = _MetaParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final code = firstChild!;
+    final source = childAfter(code)!;
+    final weight = childAfter(source)!;
+    final maxWidth = constraints.maxWidth;
+    final avail = math.max(0.0, maxWidth - _gap * 2);
+    final codeW = code.getMaxIntrinsicWidth(double.infinity);
+    final sourceW = source.getMaxIntrinsicWidth(double.infinity);
+    final weightW = weight.getMaxIntrinsicWidth(double.infinity);
+
+    double codeAlloc, sourceAlloc, weightAlloc;
+    if (codeW + sourceW + weightW <= avail) {
+      sourceAlloc = sourceW;
+      weightAlloc = weightW;
+      codeAlloc = avail - sourceAlloc - weightAlloc;
+    } else {
+      codeAlloc = math.min(codeW, avail * 0.45);
+      final rem = math.max(0.0, avail - codeAlloc);
+      final minSource = math.min(sourceW, math.min(40.0, rem * 0.35));
+      if (weightW + minSource <= rem) {
+        weightAlloc = weightW;
+        sourceAlloc = math.min(sourceW, rem - weightAlloc);
+      } else {
+        sourceAlloc = minSource;
+        weightAlloc = math.max(0.0, rem - sourceAlloc);
+      }
+      codeAlloc = math.max(0.0, avail - sourceAlloc - weightAlloc);
+    }
+
+    code.layout(
+      BoxConstraints(minWidth: 0, maxWidth: codeAlloc),
+      parentUsesSize: true,
+    );
+    source.layout(
+      BoxConstraints(minWidth: 0, maxWidth: sourceAlloc),
+      parentUsesSize: true,
+    );
+    weight.layout(
+      BoxConstraints(minWidth: 0, maxWidth: weightAlloc),
+      parentUsesSize: true,
+    );
+
+    final height = math.max(
+      code.size.height,
+      math.max(source.size.height, weight.size.height),
+    );
+    size = constraints.constrain(Size(maxWidth, height));
+
+    final weightX = math.max(0.0, size.width - weight.size.width);
+    final sourceX = math.max(
+      code.size.width + _gap,
+      weightX - _gap - source.size.width,
+    );
+    (code.parentData! as _MetaParentData).offset = Offset(
+      0,
+      (size.height - code.size.height) / 2,
+    );
+    (source.parentData! as _MetaParentData).offset = Offset(
+      sourceX,
+      (size.height - source.size.height) / 2,
+    );
+    (weight.parentData! as _MetaParentData).offset = Offset(
+      weightX,
+      (size.height - weight.size.height) / 2,
+    );
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
 }

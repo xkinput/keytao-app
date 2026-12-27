@@ -151,6 +151,25 @@ class _UserWordsPageState extends _UserWordsLogic {
             _list(context, view),
         ],
       );
+      final stacked =
+          _selected.isNotEmpty &&
+          MediaQuery.sizeOf(context).width <
+              MediaQuery.textScalerOf(context).scale(360);
+      final media = MediaQuery.of(context);
+      final floatingBar =
+          submit && !side && media.viewInsets.bottom == 0
+          ? ToastDock(
+              child: GlassSurface(
+                radius: AppRadius.lg,
+                border: AppPalette.of(context).edge,
+                raised: true,
+                child: Padding(
+                  padding: const EdgeInsets.all(AppSpace.s8),
+                  child: _bar(view, stacked: stacked),
+                ),
+              ),
+            )
+          : null;
       final page = PageScaffold(
         title: '自造词',
         onBack: () => Navigator.maybePop(context),
@@ -186,20 +205,17 @@ class _UserWordsPageState extends _UserWordsLogic {
                   ),
                 ],
               )
-            : list,
+            : SliverStickyFooter(
+                sliver: list,
+                footer: floatingBar,
+                topGap: AppSpace.s16,
+                bottomInset: media.padding.bottom + AppSpace.s8,
+              ),
       );
-      final stacked =
-          _selected.isNotEmpty &&
-          MediaQuery.sizeOf(context).width <
-              MediaQuery.textScalerOf(context).scale(360);
       return LeaveGuard(
         dirty: () => _hasPendingDelete,
         ask: _leave,
-        child: PageWithBar(
-          bar: submit && !side ? _bar(view, stacked: stacked) : null,
-          lines: stacked ? 2 : 1,
-          child: page,
-        ),
+        child: page,
       );
     },
   );
@@ -335,6 +351,7 @@ class _UserWordsPageState extends _UserWordsLogic {
                     )),
               first: index == 0,
               last: index == rows.length + head - 1,
+              divider: index > 0 || !columns,
               child: index < head
                   ? UserWordsHead(ticks: ticks)
                   : _row(rows[index - head], view, columns, ticks),
@@ -517,6 +534,16 @@ class _UserWordsPageState extends _UserWordsLogic {
           onPress: () => widget.controller.open(keytaoWordPlatformUrl),
         ),
       ],
+      if (_contributes case final on?
+          when view.canContribute &&
+              WidthClass.of(context) != WidthClass.compact)
+        [
+          MenuEntry(
+            '自动创建公共词库草稿',
+            checked: on,
+            onPress: view.blocked ? null : () => _setContribution(!on),
+          ),
+        ],
     ],
   );
 }
