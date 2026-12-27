@@ -40,6 +40,8 @@ class _TryOutState extends State<TryOut> {
       label: title,
       hideLabel: true,
       placeholder: AppStrings.testInput,
+      radius: beside ? AppRadius.lg : null,
+      fill: AppPalette.of(context).surfaceFill,
       expands: beside,
       lines: AppDensity.of(context).isTouch ? 1 : 3,
       controller: _text,

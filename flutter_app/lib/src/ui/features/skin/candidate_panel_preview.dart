@@ -428,7 +428,7 @@ class CandidatePanelPreview extends StatelessWidget {
     '之后',
   ];
   static const _comments = [
-    '🚫',
+    '',
     '',
     '',
     '~a',
@@ -467,25 +467,28 @@ class CandidatePanelPreview extends StatelessWidget {
 
   Widget _build(BuildContext context, String? family) {
     if (keyboard) {
-      return MobileKeyboardPreview(
-        theme: theme,
-        userRoot: userRoot,
-        schemeName: keyboardSchemeName,
-        logo: keyboardLogo,
-        keyboardSettings: keyboardSettings,
-        layoutJsonOverride: keyboardLayoutJsonOverride,
-        mnemonicHintsOverride: keyboardMnemonicHintsOverride,
-        spaceVoiceAvailable: spaceVoiceAvailable,
-        candidates: this.candidates,
-        showCandidates: showKeyboardCandidates,
-        editorPreview: editorPreview,
-        fontFamily: family,
-        highlightPath: highlightPath,
-        onEditField: onEditField,
-        pressFxDemoNonce: pressFxDemoNonce,
-        focusedPreviewKey: focusedPreviewKey,
-        onFocusPreviewKey: onFocusPreviewKey,
-        pressedKey: pressedKey,
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: MobileKeyboardPreview(
+          theme: theme,
+          userRoot: userRoot,
+          schemeName: keyboardSchemeName,
+          logo: keyboardLogo,
+          keyboardSettings: keyboardSettings,
+          layoutJsonOverride: keyboardLayoutJsonOverride,
+          mnemonicHintsOverride: keyboardMnemonicHintsOverride,
+          spaceVoiceAvailable: spaceVoiceAvailable,
+          candidates: this.candidates,
+          showCandidates: showKeyboardCandidates,
+          editorPreview: editorPreview,
+          fontFamily: family,
+          highlightPath: highlightPath,
+          onEditField: onEditField,
+          pressFxDemoNonce: pressFxDemoNonce,
+          focusedPreviewKey: focusedPreviewKey,
+          onFocusPreviewKey: onFocusPreviewKey,
+          pressedKey: pressedKey,
+        ),
       );
     }
     final font = theme['font'] as Map<String, dynamic>;

@@ -148,6 +148,7 @@ class ShotController extends ViewController {
         ),
       ) {
     appUpdate = null;
+    candidatePreviewPageSize = 5;
     uiSettings = ImeUiSettingsDto(
       colorScheme: UiColorSchemeDto.auto,
       effectiveColorScheme: EffectiveColorSchemeDto.light,
