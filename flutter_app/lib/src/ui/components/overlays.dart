@@ -19,6 +19,8 @@ class MenuEntry {
   const MenuEntry(
     this.label, {
     this.subtitle,
+    this.tooltip,
+    this.semanticsLabel,
     this.icon,
     this.danger = false,
     this.checked,
@@ -29,6 +31,12 @@ class MenuEntry {
 
   /// A second line, such as why the entry is off.
   final String? subtitle;
+
+  /// Shown on hover or long press, such as why a disabled entry is off.
+  final String? tooltip;
+
+  /// In place of [label] for screen readers.
+  final String? semanticsLabel;
   final IconData? icon;
   final bool danger;
 
@@ -68,7 +76,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   );
   final _start = FocusNode(debugLabel: 'AppMenu first entry');
   double _width = 0, _room = double.infinity;
-  var _place = const _MenuPlace();
+  static const _place = _MenuPlace();
 
   @override
   void dispose() {
@@ -84,10 +92,15 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
     _width = trigger.width;
     // Of the window: the page around the button has taken its padding.
     final window = MediaQueryData.fromView(View.of(context));
-    _place = _MenuPlace(window.viewPadding);
+    final bars = EdgeInsets.fromLTRB(
+      math.max(window.viewPadding.left, window.viewInsets.left),
+      math.max(window.viewPadding.top, window.viewInsets.top),
+      math.max(window.viewPadding.right, window.viewInsets.right),
+      math.max(window.viewPadding.bottom, window.viewInsets.bottom),
+    );
     _room = math.max(
-      _place.above(trigger),
-      _place.below(MediaQuery.sizeOf(context), trigger),
+      _MenuPlace.above(trigger, bars),
+      _MenuPlace.below(MediaQuery.sizeOf(context), trigger, bars),
     );
     unawaited(_popover.toggle());
     if (!_popover.status.isForwardOrCompleted) return;
@@ -112,6 +125,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
         onChange: (_) => setState(() {}),
       ),
       style: FPopoverMenuStyleDelta.delta(
+        popoverPadding: const EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
         itemGroupStyle: const FItemGroupStyleDelta.delta(
           decoration: DecorationDelta.value(BoxDecoration()),
         ),
@@ -156,17 +170,20 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
 }
 
 /// Below its button and level with its left edge. Above it where only that has
-/// the room, and level with the right edge near the side of the window. The
-/// [bars] of the system stay free.
+/// the room, and level with the right edge near the side of the window.
+/// `FPopoverMenu` already removes the system bars from `view`.
 class _MenuPlace implements FPortalOverflow {
-  const _MenuPlace([this.bars = EdgeInsets.zero]);
-  final EdgeInsets bars;
+  const _MenuPlace();
 
   static const _gap = AppSpace.s4, _edge = AppSpace.s8;
 
-  double above(Rect button) => button.top - bars.top - _gap - _edge;
-  double below(Size view, Rect button) =>
-      view.height - bars.bottom - button.bottom - _gap - _edge;
+  static double above(Rect button, [EdgeInsets bars = EdgeInsets.zero]) =>
+      button.top - bars.top - _gap - _edge;
+  static double below(
+    Size view,
+    Rect button, [
+    EdgeInsets bars = EdgeInsets.zero,
+  ]) => view.height - bars.bottom - button.bottom - _gap - _edge;
 
   @override
   Offset call(Size view, FPortalChildRect child, FPortalRect portal) {
@@ -281,8 +298,14 @@ class _MenuLine extends StatelessWidget {
     final touch = density.isTouch;
     final radius = side == null ? AppRadius.sm : density.controlRadius;
     final iconSize = touch ? AppIconSize.normal : AppIconSize.small;
-    return Pressable(
-      label: [entry.label, ?entry.subtitle].join('，'),
+    final line = Pressable(
+      label:
+          entry.semanticsLabel ??
+          [
+            entry.label,
+            ?entry.subtitle,
+            if (entry.onPress == null && entry.subtitle == null) ?entry.tooltip,
+          ].join('，'),
       role: entry.checked == null
           ? SemanticsRole.menuItem
           : SemanticsRole.menuItemRadio,
@@ -347,6 +370,13 @@ class _MenuLine extends StatelessWidget {
         );
       },
     );
+    if (entry.tooltip case final tooltip?) {
+      return FTooltip(
+        tipBuilder: (context, _) => ExcludeSemantics(child: Text(tooltip)),
+        child: line,
+      );
+    }
+    return line;
   }
 }
 
@@ -449,22 +479,17 @@ Future<T?> showAppDialog<T>(
         if (fullPage) {
           return SizedBox(
             height: media.size.height,
-            child: FloatingLayer(
-              child: PaletteScope(
-                palette: palette.onGlass,
-                child: ColoredBox(
-                  color: palette.opaque.floatFill,
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: top,
-                      bottom: math.max(
-                        media.padding.bottom,
-                        media.viewInsets.bottom,
-                      ),
-                    ),
-                    child: pane,
+            child: FloatingSurface(
+              fullPage: true,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  top: top,
+                  bottom: math.max(
+                    media.padding.bottom,
+                    media.viewInsets.bottom,
                   ),
                 ),
+                child: pane,
               ),
             ),
           );

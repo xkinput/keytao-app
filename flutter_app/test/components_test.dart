@@ -8,6 +8,7 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/components/surface.dart' show FloatingSurface;
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -3439,6 +3440,183 @@ void main() {
         expect(android.tabletBtnTop, ios.tabletBtnTop);
         expect(android.stageGap8, ios.stageGap8);
         expect(android.stageGap8, 8);
+      },
+    );
+  });
+
+  group('wave 3 shared components', () {
+    testWidgets(
+      'full-page phone dialogs use translucent floatFill and stacked dialogs turn the lower one opaque',
+      (tester) async {
+        // Phone full-page dialog uses 90% translucent floatFill + BackdropFilter.
+        window(tester, const Size(390, 844));
+        late BuildContext phoneHost;
+        await show(
+          tester,
+          platform: BridgePlatform.ios,
+          Builder(
+            builder: (context) {
+              phoneHost = context;
+              return const SizedBox();
+            },
+          ),
+        );
+        final full = showAppDialog<void>(
+          phoneHost,
+          fullPage: true,
+          builder: (context) => const DialogPane(
+            title: '全屏弹层',
+            child: Text('内容'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final lightPalette = AppPalette.of(phoneHost).onGlass;
+        final sheetBox = tester.widget<ColoredBox>(
+          find
+              .descendant(
+                of: find.byType(FloatingSurface),
+                matching: find.byType(ColoredBox),
+              )
+              .first,
+        );
+        expect(sheetBox.color, lightPalette.floatFill);
+        expect(
+          find.descendant(
+            of: find.byType(FloatingSurface),
+            matching: find.byType(BackdropFilter),
+          ),
+          findsOneWidget,
+        );
+        Navigator.pop(phoneHost);
+        await tester.pumpAndSettle();
+        await full;
+
+        // Desktop stacked dialogs: lower dialog becomes opaque while top stays translucent.
+        window(tester, const Size(1200, 800));
+        late BuildContext deskHost;
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          Builder(
+            builder: (context) {
+              deskHost = context;
+              return const SizedBox();
+            },
+          ),
+        );
+        final first = showAppDialog<void>(
+          deskHost,
+          builder: (context) => const DialogPane(
+            title: '底层弹层',
+            child: Text('底层'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Color surfaceColor(int index) {
+          final surface = find.byType(FloatingSurface).at(index);
+          final container = tester.widget<Container>(
+            find
+                .descendant(
+                  of: surface,
+                  matching: find.byType(Container),
+                )
+                .first,
+          );
+          return (container.decoration! as AppDecoration).color!;
+        }
+
+        expect(surfaceColor(0), lightPalette.floatFill);
+        final second = showAppDialog<void>(
+          deskHost,
+          builder: (context) => const DialogPane(
+            title: '顶层弹层',
+            child: Text('顶层'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(surfaceColor(0), lightPalette.opaque.floatFill);
+        expect(surfaceColor(1), lightPalette.floatFill);
+        Navigator.pop(deskHost);
+        await tester.pumpAndSettle();
+        await second;
+        expect(surfaceColor(0), lightPalette.floatFill);
+        Navigator.pop(deskHost);
+        await tester.pumpAndSettle();
+        await first;
+      },
+    );
+
+    testWidgets(
+      'AppMenu fits the exact 8 px viewport margin without extra popover padding',
+      (tester) async {
+        window(tester, const Size(390, 844));
+        await show(
+          tester,
+          platform: BridgePlatform.ios,
+          Stack(
+            children: [
+              Positioned(
+                left: 206,
+                top: 6,
+                child: AppMenuButton(
+                  label: '更多',
+                  groups: [
+                    [
+                      MenuEntry('复制副本', onPress: () {}),
+                      MenuEntry('导出 JSON', onPress: () {}),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.tap(find.bySemanticsLabel('更多'));
+        await tester.pumpAndSettle();
+        final menuBox = tester.getRect(find.text('复制副本'));
+        // Menu stays aligned to button left (x=206) instead of flipping left to 74.
+        expect(menuBox.left, greaterThan(200));
+      },
+    );
+
+    testWidgets(
+      'disabled MenuEntry exposes tooltip and screen reader label on desktop',
+      (tester) async {
+        window(tester, const Size(1200, 800));
+        final semantics = tester.ensureSemantics();
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          Center(
+            child: AppMenuButton(
+              label: '操作',
+              groups: [
+                [
+                  const MenuEntry(
+                    '删除',
+                    tooltip: '当前正在使用，无法删除',
+                    onPress: null,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+        await tester.tap(find.bySemanticsLabel('操作'));
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsLabel('删除，当前正在使用，无法删除'), findsOneWidget);
+        final pointer = await tester.createGesture(
+          kind: ui.PointerDeviceKind.mouse,
+        );
+        await pointer.addPointer(location: Offset.zero);
+        await pointer.moveTo(tester.getCenter(find.text('删除')));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        expect(find.text('当前正在使用，无法删除'), findsOneWidget);
+        await pointer.removePointer();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        semantics.dispose();
       },
     );
   });

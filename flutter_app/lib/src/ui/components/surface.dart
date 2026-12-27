@@ -319,39 +319,71 @@ class _RenderAmbient extends RenderProxyBox {
   }
 }
 
-/// How many menus, dialogs and sheets are open. Chrome glass goes solid while
-/// this is not zero, so that never more than three regions blur at once.
-final _floating = ValueNotifier(0);
+/// The open menus, dialogs and sheets, bottom to top. Chrome glass goes solid
+/// while any layer is open, and every floating surface below the top one
+/// becomes opaque too (`base.css`: `[inert]` turns glass off).
+final _floating = _FloatingStack();
+
+class _FloatingStack extends ChangeNotifier {
+  final _layers = <Object>[];
+
+  bool get any => _layers.isNotEmpty;
+  bool isTop(Object layer) => _layers.isEmpty || identical(_layers.last, layer);
+
+  void push(Object layer) {
+    _layers.add(layer);
+    notifyListeners();
+  }
+
+  void remove(Object layer) {
+    if (_layers.remove(layer)) notifyListeners();
+  }
+}
 
 /// Marks its subtree as a floating layer for as long as it is mounted.
+///
+/// When [builder] is set, it also tells whether this layer is the top one.
 class FloatingLayer extends StatefulWidget {
-  const FloatingLayer({super.key, required this.child});
-  final Widget child;
+  const FloatingLayer({super.key, this.child, this.builder})
+    : assert(
+        (child == null) != (builder == null),
+        'Pass either child or builder.',
+      );
+
+  final Widget? child;
+  final Widget Function(BuildContext context, bool top)? builder;
 
   @override
   State<FloatingLayer> createState() => _FloatingLayerState();
 }
 
 class _FloatingLayerState extends State<FloatingLayer> {
-  // Mounting and unmounting happen while the tree is locked.
-  void _count(int change) => WidgetsBinding.instance.addPostFrameCallback(
-    (_) => _floating.value += change,
-  );
+  final _token = Object();
 
   @override
   void initState() {
     super.initState();
-    _count(1);
+    // Mounting and unmounting happen while the tree is locked.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _floating.push(_token);
+    });
   }
 
   @override
   void dispose() {
-    _count(-1);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _floating.remove(_token));
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    final builder = widget.builder;
+    if (builder == null) return widget.child!;
+    return ListenableBuilder(
+      listenable: _floating,
+      builder: (context, _) => builder(context, _floating.isTop(_token)),
+    );
+  }
 }
 
 /// Chrome glass: page header, bottom navigation, pinned preview.
@@ -389,11 +421,11 @@ class GlassSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return ValueListenableBuilder(
-      valueListenable: _floating,
+    return ListenableBuilder(
+      listenable: _floating,
       child: PaletteScope(palette: palette.onGlass, child: child),
-      builder: (context, floating, child) {
-        final blurs = active && palette.glass && floating == 0;
+      builder: (context, child) {
+        final blurs = active && palette.glass && !_floating.any;
         return DecoratedBox(
           decoration: AppDecoration(
             shadows: raised ? palette.shadowFloat : const [],
@@ -431,20 +463,32 @@ class GlassSurface extends StatelessWidget {
 /// Floating glass for dialogs and sheets. [animation] fades it in without
 /// breaking the blur: a [BackdropFilter] below a fade does not blend.
 class FloatingSurface extends StatelessWidget {
-  const FloatingSurface({super.key, this.animation, required this.child});
+  const FloatingSurface({
+    super.key,
+    this.animation,
+    this.fullPage = false,
+    required this.child,
+  });
   final Animation<double>? animation;
+
+  /// Fills the viewport edge to edge with no border or shadow, for phone
+  /// full-page sheets.
+  final bool fullPage;
   final Widget child;
 
   static const blur = 32.0;
 
   /// The same material for a menu: Forui paints its blur itself.
-  static AppDecoration decoration(AppPalette palette, {bool modal = false}) =>
-      AppDecoration(
-        color: palette.floatFill,
-        border: palette.edge,
-        shadows: modal ? palette.shadowModal : palette.shadowFloat,
-        radius: modal ? AppRadius.xl : AppRadius.md,
-      );
+  static AppDecoration decoration(
+    AppPalette palette, {
+    bool modal = false,
+    bool opaque = false,
+  }) => AppDecoration(
+    color: opaque ? palette.opaque.floatFill : palette.floatFill,
+    border: palette.edge,
+    shadows: modal ? palette.shadowModal : palette.shadowFloat,
+    radius: modal ? AppRadius.xl : AppRadius.md,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -452,42 +496,48 @@ class FloatingSurface extends StatelessWidget {
     final animation = this.animation ?? kAlwaysCompleteAnimation;
     const radius = BorderRadius.all(Radius.circular(AppRadius.xl));
     return FloatingLayer(
-      child: Stack(
-        fit: StackFit.passthrough,
-        children: [
-          if (palette.glass)
-            Positioned.fill(
-              child: ClipRRect(
-                borderRadius: radius,
-                child: AnimatedBuilder(
-                  animation: animation,
-                  builder: (context, _) => BackdropFilter(
-                    filter: ui.ImageFilter.blur(
-                      sigmaX: blur * animation.value,
-                      sigmaY: blur * animation.value,
-                    ),
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-              ),
-            ),
-          FadeTransition(
-            opacity: animation,
-            child: PaletteScope(
-              palette: palette,
-              child: Container(
-                decoration: decoration(palette, modal: true),
+      builder: (context, top) {
+        final blurs = palette.glass && top;
+        final content = fullPage
+            ? ColoredBox(
+                color: top ? palette.floatFill : palette.opaque.floatFill,
+                child: child,
+              )
+            : Container(
+                decoration: decoration(palette, modal: true, opaque: !top),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(
                     AppRadius.xl - AppDecoration.borderWidth,
                   ),
                   child: child,
                 ),
+              );
+        return Stack(
+          fit: StackFit.passthrough,
+          children: [
+            if (blurs)
+              Positioned.fill(
+                child: ClipRRect(
+                  borderRadius: fullPage ? BorderRadius.zero : radius,
+                  child: AnimatedBuilder(
+                    animation: animation,
+                    builder: (context, _) => BackdropFilter(
+                      filter: ui.ImageFilter.blur(
+                        sigmaX: blur * animation.value,
+                        sigmaY: blur * animation.value,
+                      ),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
               ),
+            FadeTransition(
+              opacity: animation,
+              child: PaletteScope(palette: palette, child: content),
             ),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 }
