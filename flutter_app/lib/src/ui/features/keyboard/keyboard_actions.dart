@@ -275,7 +275,7 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
                   theme: keyboardPreviewTheme(context, controller),
                   schemeName: keyboardSchemeName(controller),
                   layoutJson: preview.previewLayoutJson,
-                  mnemonics: preview.hasMnemonics,
+                  mnemonics: false,
                 ),
               ),
             ],

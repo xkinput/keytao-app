@@ -8,7 +8,6 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../theme.dart';
-import '../../schema_logo.dart' show SchemaLogo;
 import '../skin/candidate_panel_preview.dart';
 import '../skin/system_font_picker.dart';
 import '../skin/theme_background_preview.dart';
@@ -31,6 +30,7 @@ class ShowcaseThemeTokens {
     required this.candLabel,
     required this.candComment,
     required this.candSelBg,
+    required this.candSelGradient,
     required this.candSelFg,
     required this.candRadius,
     required this.enterFill,
@@ -60,6 +60,7 @@ class ShowcaseThemeTokens {
   final Color candLabel;
   final Color candComment;
   final Color candSelBg;
+  final LinearGradient? candSelGradient;
   final Color candSelFg;
   final double candRadius;
   final Color enterFill;
@@ -163,6 +164,10 @@ class ShowcaseThemeTokens {
     final candLabel = _rgba(cand?['labelColor']) ?? palette.accentUi;
     final candComment = _rgba(cand?['commentColor']) ?? palette.muted;
     final candSelBg = _rgba(cand?['selectedBackground']) ?? palette.accentSoft;
+    final candSelGrad = _gradient(
+      cand?['selectedBackgroundGradient'],
+      cand?['selectedBackgroundGradientAngle'],
+    );
     final candSelFg = _rgba(cand?['selectedForeground']) ?? palette.ink;
     final candR = _finiteDouble(cand?['cornerRadius'], 8.0).clamp(0.0, 10.0);
 
@@ -215,6 +220,7 @@ class ShowcaseThemeTokens {
       candLabel: candLabel,
       candComment: candComment,
       candSelBg: candSelBg,
+      candSelGradient: candSelGrad,
       candSelFg: candSelFg,
       candRadius: candR,
       enterFill: enterFill,
@@ -1136,7 +1142,6 @@ class ShowcaseDemoScene extends StatelessWidget {
                     : keyboard?.hasMnemonics == true,
                 spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
                 keyboardSchemeName: schemeName,
-                keyboardLogo: SchemaLogo(controller: c, size: 28),
               ),
             ),
           ),
@@ -1531,7 +1536,10 @@ class ShowcaseDemoScene extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
             decoration: BoxDecoration(
-              color: i == selectedIndex ? tokens.candSelBg : null,
+              color: i == selectedIndex && tokens.candSelGradient == null
+                  ? tokens.candSelBg
+                  : null,
+              gradient: i == selectedIndex ? tokens.candSelGradient : null,
               borderRadius: BorderRadius.circular(tokens.candRadius),
             ),
             child: Text(
@@ -1560,7 +1568,8 @@ class ShowcaseDemoScene extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
       decoration: BoxDecoration(
-        color: tokens.candSelBg,
+        color: tokens.candSelGradient == null ? tokens.candSelBg : null,
+        gradient: tokens.candSelGradient,
         borderRadius: BorderRadius.circular(tokens.candRadius),
       ),
       child: Row(

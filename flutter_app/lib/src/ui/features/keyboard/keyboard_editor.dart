@@ -456,7 +456,10 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
                     crossAxisAlignment: WrapCrossAlignment.center,
                     spacing: AppSpace.s8,
                     runSpacing: AppSpace.s8,
-                    children: [modes, if (draft != null) _state()],
+                    children: [
+                      modes,
+                      if (draft != null || _summary != null) _state(),
+                    ],
                   ),
                 ],
               ),
@@ -493,36 +496,41 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   }
 
   /// 未保存, 使用中, or the button that switches to this keyboard.
-  Widget _state() => _dirty
-      ? const StatusBadge('未保存', tone: Tone.warning)
-      : _isCurrent
-      ? const StatusBadge('使用中', tone: Tone.accent)
-      : AppButton(
-          '启用',
-          key: const ValueKey('keyboard-apply'),
-          semanticsLabel: '启用${_draft!.name}',
-          busy: working,
-          onPress: _free
-              ? () => perform(() async {
-                  await applyKeyboard(_id);
-                  say('已启用当前键盘');
-                })
-              : null,
-        );
+  Widget _state() {
+    final name = _draft?.name ?? _summary?.name ?? '';
+    return _dirty
+        ? const StatusBadge('未保存', tone: Tone.warning)
+        : _isCurrent
+        ? const StatusBadge('使用中', tone: Tone.accent)
+        : AppButton(
+            '启用',
+            key: const ValueKey('keyboard-apply'),
+            semanticsLabel: '启用$name',
+            busy: working,
+            onPress: _doc != null && _free
+                ? () => perform(() async {
+                    await applyKeyboard(_id);
+                    say('已启用当前键盘');
+                  })
+                : null,
+          );
+  }
 
   bool get _free => !working && !_saving && !controller.busy;
 
   List<Widget> _actions({required bool wide}) {
-    final doc = _doc;
-    if (doc == null) return const [];
+    final doc = _doc, summary = _summary;
+    if (doc == null && summary == null) return const [];
+    final builtIn = doc?.builtIn ?? summary!.builtIn;
+    final ready = doc != null;
     return [
-      if (wide) ...[StatusBadge(doc.builtIn ? '内置' : '自定义'), _state()],
+      if (wide) ...[StatusBadge(builtIn ? '内置' : '自定义'), _state()],
       AppMenuButton(
         key: const ValueKey('keyboard-more'),
         label: '更多',
         groups: keyboardMenu(
-          free: _free,
-          builtIn: doc.builtIn,
+          free: ready && _free,
+          builtIn: builtIn,
           onDuplicate: _duplicate,
           onRename: _rename,
           onCopy: () => perform(() => exportKeyboard(_id, copy: true)),
@@ -532,18 +540,22 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
             MenuEntry(
               '全部键盘',
               icon: AppIcons.layoutGrid,
-              onPress: _free ? _showLibrary : null,
+              onPress: ready && _free ? _showLibrary : null,
             ),
-            MenuEntry('原始 JSON', icon: AppIcons.code, onPress: _editJson),
+            MenuEntry(
+              '原始 JSON',
+              icon: AppIcons.code,
+              onPress: ready ? _editJson : null,
+            ),
           ],
         ),
       ),
       AppButton(
-        doc.builtIn ? '保存为自定义' : '保存',
+        builtIn ? '保存为自定义' : '保存',
         key: const ValueKey('keyboard-save'),
         rank: ButtonRank.primary,
         busy: _saving,
-        onPress: _dirty && !working ? _save : null,
+        onPress: ready && _dirty && !working ? _save : null,
       ),
     ];
   }
