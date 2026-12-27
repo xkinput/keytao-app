@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
+import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/shell_frame.dart' show AccountAiDot;
+import 'package:keytao/src/ui/shell_frame.dart'
+    show AccountAiDot, ShellFrame, openSubPage;
 import 'package:keytao/src/ui/theme.dart';
 
 /// Every component once, in the order of the prototype's demo page, with
@@ -12,9 +14,13 @@ import 'package:keytao/src/ui/theme.dart';
 class ComponentGallery extends StatefulWidget {
   const ComponentGallery({
     super.key,
+    this.controller,
     this.loading = false,
     this.signedIn = false,
   });
+
+  /// When set (parity screenshots), wraps the gallery in the real [ShellFrame].
+  final AppController? controller;
   final bool loading, signedIn;
 
   @override
@@ -60,37 +66,40 @@ class ComponentGalleryState extends State<ComponentGallery> {
   void toast() => showToast(context, '已复制链接');
   void reload() => setState(() => loading = !loading);
 
-  Future<void> changes() => Navigator.of(context).push(
-    PageRouteBuilder<void>(
-      pageBuilder: (context, _, _) => _framed(
-        PageScaffold(
-          title: '更新内容',
-          onBack: () => Navigator.pop(context),
-          form: true,
-          actions: [AppButton('复制', icon: AppIcons.copy, onPress: toast)],
+  Future<void> changes() {
+    final page = PageScaffold(
+      title: '更新内容',
+      onBack: () => Navigator.pop(context),
+      form: true,
+      actions: [AppButton('复制', icon: AppIcons.copy, onPress: toast)],
+      children: [
+        SettingGroup(
+          title: '2026.09.26',
           children: [
-            SettingGroup(
-              title: '2026.09.26',
-              children: [
-                for (final label in const ['新增 128 个词条', '修正 6 处编码', '调整重码顺序'])
-                  SettingTile(
-                    leading: Builder(
-                      builder: (context) => Icon(
-                        AppIcons.check,
-                        size: 16,
-                        color: AppPalette.of(context).muted,
-                      ),
-                    ),
-                    label: label,
+            for (final label in const ['新增 128 个词条', '修正 6 处编码', '调整重码顺序'])
+              SettingTile(
+                leading: Builder(
+                  builder: (context) => Icon(
+                    AppIcons.check,
+                    size: 16,
+                    color: AppPalette.of(context).muted,
                   ),
-              ],
-            ),
+                ),
+                label: label,
+              ),
           ],
         ),
-        bar: false,
+      ],
+    );
+    if (widget.controller case final controller?) {
+      return openSubPage(context, controller, (_) => page);
+    }
+    return Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        pageBuilder: (context, _, _) => _framed(page, bar: false),
       ),
-    ),
-  );
+    );
+  }
 
   Future<void> ask() async {
     if (await confirm(
@@ -525,18 +534,27 @@ class ComponentGalleryState extends State<ComponentGallery> {
     return _framed(page);
   }
 
-  Widget _framed(Widget page, {bool bar = true}) => AmbientGround(
-    child: PageChrome(
-      collapse: _collapse,
-      child: Builder(
-        builder: (context) => WidthClass.of(context) != WidthClass.compact
-            ? _withSidebar(page)
-            : bar
-            ? _withBar(page)
-            : page,
+  Widget _framed(Widget page, {bool bar = true}) {
+    if (widget.controller case final controller?) {
+      return ShellFrame(
+        controller: controller,
+        collapse: _collapse,
+        child: PageChrome(collapse: _collapse, child: page),
+      );
+    }
+    return AmbientGround(
+      child: PageChrome(
+        collapse: _collapse,
+        child: Builder(
+          builder: (context) => WidthClass.of(context) != WidthClass.compact
+              ? _withSidebar(page)
+              : bar
+              ? _withBar(page)
+              : page,
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget get _reload =>
       AppIconButton(AppIcons.refresh, label: '重新加载预览', onPress: reload);
