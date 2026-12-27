@@ -461,7 +461,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     final android = platform == TargetPlatform.android;
     final mobilePreview = ios || android;
     final screen = MediaQuery.sizeOf(context);
-    final width = mobilePreview && screen.width > 0 ? screen.width : 400.0;
+    final width = mobilePreview && screen.width > 0 ? screen.width : 390.0;
     final wide = screen.shortestSide >= 600 && screen.width >= 600;
     final compactLandscape =
         mobilePreview && screen.width > screen.height && !wide;
