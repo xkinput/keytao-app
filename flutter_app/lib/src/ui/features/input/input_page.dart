@@ -23,10 +23,6 @@ class InputPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final wide = WidthClass.of(context) >= WidthClass.expanded;
-    // The keyboard of a tablet cannot be read in a narrow card.
-    final beside = wide && !c.isMobile;
-    final hero = CurrentSchemeCard(controller: c, beside: beside);
-    final tryOut = TryOut(controller: c, beside: beside);
     final more = [
       if (SchemaSwitchesSection.shown(c)) SchemaSwitchesSection(controller: c),
       _tools(context),
@@ -35,13 +31,10 @@ class InputPage extends StatelessWidget {
       controller: c,
       page: AppPage.input,
       children: [
-        if (beside)
-          PageColumns(equal: true, children: [hero, tryOut])
-        else
-          hero,
+        CurrentSchemeCard(controller: c),
         if (c.userWordsReport != null || c.userWordsReportError != null)
           UserWordsNotice(controller: c),
-        if (!beside) tryOut,
+        TryOut(controller: c),
         // After a failed start only what is installed can be opened from here.
         if (c.startupError == null || c.installedPackages.isNotEmpty)
           SchemeLibrarySections(controller: c),

@@ -47,7 +47,7 @@ void main() {
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
-        for (final width in [390.0, 960.0]) {
+        for (final width in [390.0, 840.0, 960.0]) {
           tester.view.physicalSize = Size(width, 1200);
           await tester.pumpWidget(
             KeyTaoTheme(
@@ -56,20 +56,27 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          final current = finderRect(tester, 'current-schema-selector');
           final actions = finderRect(tester, 'input-deploy-button');
           final trial = finderRect(tester, 'workbench-trial-input');
           final schemeCard = finderRect(tester, 'workbench-current-card');
           final trialCard = finderRect(tester, 'workbench-trial-card');
+          final stage = finderRect(tester, 'candidate-preview-stage');
+          expect(trialCard.top, greaterThan(schemeCard.bottom));
+          expect(schemeCard.width, trialCard.width);
+          expect(schemeCard.bottom - actions.bottom, closeTo(17, 2.01));
+          // The actions are at the end of the line below the name.
+          if (width > 600) {
+            expect(actions.right, closeTo(schemeCard.right - 17, 2.01));
+            expect(schemeCard.height, lessThan(160));
+          }
           // The keyboard of a tablet needs the whole width.
           if (width < 840 || c.isMobile) {
-            expect(trial.top, greaterThan(current.bottom));
-            expect(trialCard.top, greaterThan(schemeCard.bottom));
+            expect(stage.top, greaterThan(trial.bottom));
+            expect(stage.width, trialCard.width);
           } else {
-            expect(trial.left, greaterThan(current.right));
-            expect(schemeCard.top, trialCard.top);
-            expect(schemeCard.bottom, trialCard.bottom);
-            expect(schemeCard.bottom - actions.bottom, closeTo(17, .01));
+            expect(stage.left, greaterThan(trial.right));
+            expect(stage.top, trial.top);
+            expect(stage.bottom, closeTo(trial.bottom, 2.01));
           }
           final shelf = find.byType(SchemeLibrarySections);
           expect(shelf, findsOneWidget);

@@ -87,10 +87,11 @@ void main() {
         find.byKey(const ValueKey('current-schema-selector')),
       );
       for (final button in buttons) {
-        expect(
-          tester.getRect(find.byWidget(button)).top,
-          greaterThan(schema.bottom),
-        );
+        // At the right end, on the line below the name.
+        final place = tester.getRect(find.byWidget(button));
+        expect(place.left, greaterThan(schema.right));
+        expect(place.center.dy, greaterThan(schema.center.dy));
+        expect(place.bottom, greaterThan(schema.bottom));
       }
 
       await tester.tap(find.byKey(const ValueKey('input-deploy-button')));

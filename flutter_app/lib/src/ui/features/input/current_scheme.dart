@@ -13,20 +13,12 @@ import 'status_line.dart';
 
 /// 当前方案: what types right now, and what it needs.
 class CurrentSchemeCard extends StatelessWidget {
-  const CurrentSchemeCard({
-    super.key,
-    required this.controller,
-    this.beside = false,
-  });
+  const CurrentSchemeCard({super.key, required this.controller});
   final AppController controller;
-
-  /// Next to 输入试打, which is the taller one: the buttons go to the bottom.
-  final bool beside;
 
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    final buttons = _buttons(context);
     final notes = _notes(context);
     final engine = c.libjd?.available == true || c.prefersLibjd
         ? Segmented<String>(
@@ -50,12 +42,27 @@ class CurrentSchemeCard extends StatelessWidget {
       look: CardLook.hero,
       title: '当前方案',
       trailing: [if (!short) ?engine],
-      actions: beside ? buttons : const [],
       children: [
         if (short && engine != null)
           Align(alignment: AlignmentDirectional.centerStart, child: engine),
-        if (beside)
-          _Heading(c)
+        if (WidthClass.of(context) >= WidthClass.medium)
+          // The buttons stay at the end; the lines below the name give way.
+          LayoutBuilder(
+            builder: (context, box) => Row(
+              spacing: AppSpace.s24,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(child: _Heading(c)),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth * .6),
+                  child: ActionBar(
+                    alignment: WrapAlignment.end,
+                    children: _buttons(context),
+                  ),
+                ),
+              ],
+            ),
+          )
         else
           Wrap(
             spacing: AppSpace.s24,
@@ -64,7 +71,7 @@ class CurrentSchemeCard extends StatelessWidget {
             crossAxisAlignment: WrapCrossAlignment.end,
             children: [
               _Heading(c),
-              ActionBar(children: buttons),
+              ActionBar(children: _buttons(context)),
             ],
           ),
         for (final note in notes) _Part(child: note),
@@ -370,7 +377,7 @@ class _Offer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) =>
-      WidthClass.of(context) == WidthClass.medium
+      WidthClass.of(context) >= WidthClass.medium
       ? Row(
           spacing: AppSpace.s16,
           children: [
