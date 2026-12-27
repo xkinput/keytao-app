@@ -982,9 +982,8 @@ fn normalize_colors(value: &mut Value) {
                     stops.iter_mut().for_each(normalize_color);
                 }
             } else if field == "shadowLayers" {
-                for layer in value.as_array_mut().into_iter().flatten() {
-                    normalize_color(&mut layer["color"]);
-                }
+                let layers = value.as_array_mut().into_iter().flatten();
+                layers.filter_map(|layer| layer.get_mut("color")).for_each(normalize_color);
             } else {
                 normalize_colors(value);
             }
@@ -1155,6 +1154,19 @@ mod tests {
             selected["pressedShadowColor"],
             json!({"red": 16, "green": 32, "blue": 48, "alpha": 64})
         );
+    }
+
+    /// A damaged or hand-edited file. Not every input method catches a panic.
+    #[test]
+    fn odd_shadow_layers_in_a_compiled_theme_do_not_panic() {
+        for layers in ["['#1C306838']", "[1, [2], null, {}]", "[{color: [], offsetY: x}]", "x"] {
+            let mobile = format!("{{keyboard: {{bubble: {{shadowLayers: {layers}}}}}}}");
+            let yaml = format!("themeHash: x\nmobile: {mobile}\ndark: {{mobile: {mobile}}}\n");
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let theme = resolve_compiled_theme_yaml(&yaml, scheme);
+                assert!(theme.mobile["keyboard"]["bubble"]["background"].is_object(), "{layers}");
+            }
+        }
     }
 
     fn press_fx_source(keyboard: Value) -> Value {
