@@ -5033,11 +5033,26 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  AiEntitlementState? aiEntitlement;
+  AiEntitlementState? _aiEntitlement;
+  Object? _aiEntitlementAccountId;
   String? aiEntitlementError;
   int _aiRefreshGeneration = 0;
+  Object? _aiRefreshAccountId;
+  Future<void>? _aiRefreshFlight;
   AiSubscriptionEntryReason? _aiSubscriptionRequested;
   (int, AiSubscriptionEntryReason)? _dismissedAiQuotaNotice;
+
+  AiEntitlementState? get aiEntitlement => _aiEntitlement;
+
+  AiEntitlementState? aiEntitlementFor(Object? accountId) =>
+      accountId != null && _aiEntitlementAccountId == accountId
+      ? _aiEntitlement
+      : null;
+
+  set aiEntitlement(AiEntitlementState? value) {
+    _aiEntitlement = value;
+    _aiEntitlementAccountId = value == null ? null : accountUser?.id;
+  }
 
   AiQuotaNotice? get aiQuotaNotice {
     if (accountUser == null) return null;
@@ -5251,22 +5266,75 @@ class AppController extends ChangeNotifier {
     return requested;
   }
 
-  Future<void> refreshAiEntitlement() async {
-    if (accountUser == null || _disposed) return;
-    final generation = ++_aiRefreshGeneration;
-    try {
-      final state = AiEntitlementState(await core.fetchAiEntitlement());
-      if (generation != _aiRefreshGeneration || _disposed) return;
-      aiEntitlement = state;
-      if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
-      billingService.listenForUpdates();
-      aiEntitlementError = null;
-      _pendingWebBillingSync = false;
-    } catch (failure) {
-      if (generation != _aiRefreshGeneration || _disposed) return;
-      aiEntitlementError = errorText(failure);
+  Future<void> ensureAiEntitlementLoaded() {
+    final accountId = accountUser?.id;
+    if (accountId == null || _disposed || aiEntitlementFor(accountId) != null) {
+      return Future<void>.value();
     }
-    _changed();
+    if (_aiRefreshAccountId == accountId && _aiRefreshFlight != null) {
+      return _aiRefreshFlight!;
+    }
+    var completed = false;
+    Future<void>? flight;
+    flight = () async {
+      try {
+        await refreshAiEntitlement();
+      } finally {
+        completed = true;
+        if (flight != null && identical(_aiRefreshFlight, flight)) {
+          _aiRefreshFlight = null;
+          _aiRefreshAccountId = null;
+        }
+      }
+    }();
+    if (!completed) {
+      _aiRefreshAccountId = accountId;
+      _aiRefreshFlight = flight;
+    }
+    return flight;
+  }
+
+  Future<void> refreshAiEntitlement() {
+    final accountId = accountUser?.id;
+    if (accountId == null || _disposed) return Future<void>.value();
+    final generation = ++_aiRefreshGeneration;
+    var completed = false;
+    Future<void>? flight;
+    flight = () async {
+      try {
+        final state = AiEntitlementState(await core.fetchAiEntitlement());
+        if (generation != _aiRefreshGeneration ||
+            accountUser?.id != accountId ||
+            _disposed) {
+          return;
+        }
+        _aiEntitlement = state;
+        _aiEntitlementAccountId = accountId;
+        if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
+        billingService.listenForUpdates();
+        aiEntitlementError = null;
+        _pendingWebBillingSync = false;
+      } catch (failure) {
+        if (generation != _aiRefreshGeneration ||
+            accountUser?.id != accountId ||
+            _disposed) {
+          return;
+        }
+        aiEntitlementError = errorText(failure);
+      } finally {
+        completed = true;
+        if (flight != null && identical(_aiRefreshFlight, flight)) {
+          _aiRefreshFlight = null;
+          _aiRefreshAccountId = null;
+        }
+      }
+      _changed();
+    }();
+    if (!completed) {
+      _aiRefreshAccountId = accountId;
+      _aiRefreshFlight = flight;
+    }
+    return flight;
   }
 
   Future<void> claimAiTrial() {

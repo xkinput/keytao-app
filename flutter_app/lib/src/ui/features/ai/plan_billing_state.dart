@@ -4,7 +4,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../billing/billing_service.dart'
-    show StoreBillingService, StoreRestoreReport;
+    show
+        StoreBillingService,
+        StorePurchaseResult,
+        StorePurchaseStatus,
+        StoreRestoreReport;
 import '../../components/components.dart';
 
 enum AiBillingAction { trial, buy, restore, web, redeem }
@@ -135,6 +139,48 @@ Future<void> runAiTrialClaim(
     flight.notify();
   }
 }
+
+AiBillingOutcome storePurchaseOutcome(
+  Object? accountId,
+  StorePurchaseResult result,
+) => switch (result.status) {
+  StorePurchaseStatus.verified => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.accent,
+    message: '订阅已同步。',
+    isToast: true,
+  ),
+  StorePurchaseStatus.paidUnverified => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.error,
+    message: result.accountSwitched
+        ? '账号已切换，请恢复购买。'
+        : result.message == null
+        ? '已收到扣款，但订单尚未完成验证，请点击「恢复购买」完成同步。'
+        : '${result.message} 已收到扣款，请点击「恢复购买」完成同步。',
+    isAccountSwitch: result.accountSwitched,
+  ),
+  StorePurchaseStatus.foreignAccount => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.accent,
+    message: '该订单属于其他账号，请登录购买时的账号后恢复。',
+  ),
+  StorePurchaseStatus.pending => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.accent,
+    message: '购买等待确认。',
+  ),
+  StorePurchaseStatus.cancelled => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.accent,
+    message: '购买已取消。',
+  ),
+  StorePurchaseStatus.error => AiBillingOutcome(
+    accountId: accountId,
+    tone: Tone.error,
+    message: result.message ?? '应用商店购买失败，请重试。',
+  ),
+};
 
 AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport report) {
   if (report.restored > 0 && report.failed == 0) {
