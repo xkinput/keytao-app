@@ -50,7 +50,12 @@ class _AiServiceSectionState extends State<AiServiceSection> {
   bool _showAdvanced = false;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.controller,
+    builder: (context, _) => _buildContent(context),
+  );
+
+  Widget _buildContent(BuildContext context) {
     final c = widget.controller;
     final colors = context.theme.colors;
     final typography = context.theme.typography.body;
@@ -58,6 +63,12 @@ class _AiServiceSectionState extends State<AiServiceSection> {
     final isMacOs = c.info.platform == BridgePlatform.macOs;
     final settings = c.cloudPredictionSettings;
     final editable = settings != null && c.accountUser != null && !c.busy;
+    final predictBlocked =
+        c.accountUser != null &&
+        c.aiEntitlement != null &&
+        !c.aiEntitlement!.canUsePredict;
+    final canTogglePredict =
+        editable && (settings.enabled || !predictBlocked);
     final notice = c.aiQuotaNotice;
     final reason = notice?.reason ?? AiSubscriptionEntryReason.general;
     final exhaustion = notice?.title;
@@ -182,10 +193,45 @@ class _AiServiceSectionState extends State<AiServiceSection> {
                 SwitchSetting(
                   '云端联想与纠错',
                   value: settings?.enabled ?? false,
-                  onChanged: editable
+                  onChanged: canTogglePredict
                       ? (value) => c.saveCloudPrediction(enabled: value)
                       : null,
                 ),
+                if (predictBlocked && !(settings?.enabled ?? false))
+                  Container(
+                    key: const ValueKey('ai-predict-quota-blocked'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.secondary,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        Text(
+                          '当前无可用云端联想额度（用完即停，不自动续费），开通或购买方案后可开启。',
+                          style: typography.xs.copyWith(
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                        ActionButton(
+                          '查看方案',
+                          compact: true,
+                          onPress: () => showAiSubscriptionDialog(
+                            context,
+                            c,
+                            reason: reason,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 Text(
                   '开启后，最近上屏文字与下划线预编辑候选会发送到 KeyTao 服务器生成实时联想与错别字纠错（已覆盖 macOS / Windows / Linux / iOS / Android）。',
                   style: typography.xs.copyWith(
@@ -799,7 +845,7 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
 
   void _onInputChanged(String value) {
     _liveDebounce?.cancel();
-    if (!_liveMode) return;
+    if (!_liveMode || widget.controller.aiTransformBlockedNotice != null) return;
     if (value.trim().isEmpty) {
       setState(() {
         _loading = false;
@@ -810,12 +856,26 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
       return;
     }
     _liveDebounce = Timer(const Duration(milliseconds: 750), () {
-      if (mounted && _liveMode) unawaited(_runTransform());
+      if (mounted &&
+          _liveMode &&
+          widget.controller.aiTransformBlockedNotice == null) {
+        unawaited(_runTransform());
+      }
     });
   }
 
   Future<void> _runTransform() async {
     _liveDebounce?.cancel();
+    final blocked = widget.controller.aiTransformBlockedNotice;
+    if (blocked != null) {
+      setState(() {
+        _loading = false;
+        _output = null;
+        _error = '${blocked.title}：${blocked.detail}';
+        _subscriptionReason = blocked.reason;
+      });
+      return;
+    }
     final text = _inputController.text.trim();
     if (text.isEmpty) {
       setState(() {
@@ -870,12 +930,21 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.controller,
+    builder: (context, _) => _buildContent(context),
+  );
+
+  Widget _buildContent(BuildContext context) {
     final c = widget.controller;
     final colors = context.theme.colors;
     final typography = context.theme.typography.body;
     final isMacOs = c.info.platform == BridgePlatform.macOs;
     final signedIn = c.accountUser != null;
+    final blockedNotice = c.aiTransformBlockedNotice;
+    final workbenchEnabled = signedIn && blockedNotice == null;
+    final dark = colors.brightness == Brightness.dark;
+    const amber = Color(0xFFD97706);
 
     Widget chip(String label, {required bool selected, required VoidCallback onTap}) {
       return MouseRegion(
@@ -932,7 +1001,8 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                       selected: !_translate,
                       onTap: () {
                         setState(() => _translate = false);
-                        if (_inputController.text.trim().isNotEmpty) {
+                        if (workbenchEnabled &&
+                            _inputController.text.trim().isNotEmpty) {
                           unawaited(_runTransform());
                         }
                       },
@@ -942,7 +1012,8 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                       selected: _translate,
                       onTap: () {
                         setState(() => _translate = true);
-                        if (_inputController.text.trim().isNotEmpty) {
+                        if (workbenchEnabled &&
+                            _inputController.text.trim().isNotEmpty) {
                           unawaited(_runTransform());
                         }
                       },
@@ -953,7 +1024,9 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                       onTap: () {
                         final next = !_liveMode;
                         setState(() => _liveMode = next);
-                        if (next && _inputController.text.trim().isNotEmpty) {
+                        if (next &&
+                            workbenchEnabled &&
+                            _inputController.text.trim().isNotEmpty) {
                           unawaited(_runTransform());
                         }
                       },
@@ -973,7 +1046,8 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                             selected: _targetLang == item.$1,
                             onTap: () {
                               setState(() => _targetLang = item.$1);
-                              if (_inputController.text.trim().isNotEmpty) {
+                              if (workbenchEnabled &&
+                                  _inputController.text.trim().isNotEmpty) {
                                 unawaited(_runTransform());
                               }
                             },
@@ -987,7 +1061,8 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                             selected: _style == item.$1,
                             onTap: () {
                               setState(() => _style = item.$1);
-                              if (_inputController.text.trim().isNotEmpty) {
+                              if (workbenchEnabled &&
+                                  _inputController.text.trim().isNotEmpty) {
                                 unawaited(_runTransform());
                               }
                             },
@@ -995,6 +1070,69 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                         )
                         .toList(),
             ),
+            if (blockedNotice != null)
+              Container(
+                key: const ValueKey('ai-workbench-quota-blocked'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: amber.withValues(alpha: dark ? .18 : .10),
+                  border: Border.all(
+                    color: amber.withValues(alpha: dark ? .45 : .32),
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 2,
+                      children: [
+                        Text(
+                          blockedNotice.title,
+                          style: typography.xs.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: colors.foreground,
+                          ),
+                        ),
+                        Text(
+                          blockedNotice.detail,
+                          style: typography.xs.copyWith(
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 6,
+                      children: [
+                        ActionButton(
+                          '刷新',
+                          compact: true,
+                          onPress: c.refreshAiEntitlement,
+                        ),
+                        ActionButton(
+                          blockedNotice.actionLabel,
+                          primary: true,
+                          compact: true,
+                          onPress: () => showAiSubscriptionDialog(
+                            context,
+                            c,
+                            reason: blockedNotice.reason,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             FTextField.multiline(
               control: FTextFieldControl.managed(
                 controller: _inputController,
@@ -1003,9 +1141,11 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
               focusNode: _inputFocus,
               minLines: 2,
               maxLines: 4,
-              enabled: signedIn,
+              enabled: workbenchEnabled,
               hint: !signedIn
                   ? '请先登录 KeyTao 账号以使用 AI 润色、翻译、边输边译与边输边润色'
+                  : blockedNotice != null
+                  ? '${blockedNotice.title}，${blockedNotice.detail}'
                   : _liveMode
                   ? (_translate
                         ? '输入内容后停顿片刻，将自动实时译为目标语言…'
@@ -1090,7 +1230,7 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                       _translate ? '立即翻译' : '立即润色',
                       primary: true,
                       compact: true,
-                      onPress: signedIn && !_loading ? _runTransform : null,
+                      onPress: workbenchEnabled && !_loading ? _runTransform : null,
                     ),
                   ],
                 ),

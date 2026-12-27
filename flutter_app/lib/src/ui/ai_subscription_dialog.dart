@@ -1078,7 +1078,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   runSpacing: 6,
                   children: [
                     Text(
-                      '订阅方案',
+                      '额度方案',
                       style: typography.md.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
@@ -1168,8 +1168,8 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                         : () => _run(() => _storePurchase(product)),
                     child: Text(
                       c.billingChannel == BillingChannel.appStore
-                          ? '通过 App Store 订阅'
-                          : '通过 Google Play 订阅',
+                          ? '通过 App Store 购买'
+                          : '通过 Google Play 购买',
                     ),
                   ),
                   Wrap(
@@ -1178,7 +1178,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     spacing: 12,
                     runSpacing: 4,
                     children: [
-                      Text('订阅按所选周期自动续订。', style: muted),
+                      Text(
+                        '一次性购买，不自动续费；用量或周期用完即停，按需再买。',
+                        style: muted,
+                      ),
                       Wrap(
                         spacing: 4,
                         children: [
@@ -1253,7 +1256,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     return [
       Divider(height: 1, color: colors.border),
       Text(
-        '将通过系统浏览器打开 KeyTao 网页端完成升级或查单；完成后点击网页「返回 KeyTao App」或切回本应用即可自动同步额度。',
+        '一次性购买，不自动续费；用量或周期用完即停，按需再买。将通过系统浏览器打开 KeyTao 网页端完成购买或查单；完成后点击网页「返回 KeyTao App」或切回本应用即可自动同步额度。',
         style: muted,
       ),
       Wrap(

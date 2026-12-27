@@ -15,6 +15,7 @@ import 'package:keytao/src/ui/ai_subscription_dialog.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart'
     hide LinearProgressIndicator, OutlinedButton, TextField;
 
@@ -374,7 +375,7 @@ void main() {
           'appAccountToken',
           'apple-account',
           'finishTransaction',
-          '通过 App Store 订阅',
+          '通过 App Store 购买',
         ),
         (
           BillingChannel.googlePlay,
@@ -382,10 +383,10 @@ void main() {
           'obfuscatedAccountId',
           'play-account',
           'acknowledgePurchase',
-          '通过 Google Play 订阅',
+          '通过 Google Play 购买',
         ),
       ]) {
-    testWidgets('renders $channel controls without third-party payments', (
+    testWidgets('renders $channel controls without third-party payments or auto-renewal', (
       tester,
     ) async {
       final controller = _Controller(
@@ -434,6 +435,9 @@ void main() {
       expect(lite.dx, pro.dx);
       expect(pro.dy, greaterThan(lite.dy));
       expect(find.text(label), findsOneWidget);
+      expect(find.text('一次性购买，不自动续费；用量或周期用完即停，按需再买。'), findsOneWidget);
+      expect(find.text('管理订阅'), findsNothing);
+      expect(find.textContaining('自动续订'), findsNothing);
       expect(find.text('恢复购买'), findsOneWidget);
       for (final method in [
         '查看购买方式',
@@ -985,4 +989,87 @@ void main() {
     expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
     expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
   });
+
+  testWidgets(
+    'AiPage hard-stops workbench and prediction toggle when quota is exhausted and unlocks when quota is available',
+    (tester) async {
+      final controller = _Controller(
+        platform: BridgePlatform.macOs,
+        status: 'ACTIVE',
+      )
+        ..activateOnRefresh = false
+        ..cloudPredictionSettings = const CloudPredictionSettingsDto(
+          enabled: false,
+          composing: true,
+          trigger: CloudPredictionTriggerDto.auto,
+          delayMs: 250,
+          digitSelect: false,
+          contextChars: 24,
+        );
+      await _pump(
+        tester,
+        controller,
+        size: const Size(1024, 1400),
+        body: AiPage(controller: controller),
+      );
+      expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsOneWidget);
+      expect(find.text('本月润色与翻译额度已用完'), findsOneWidget);
+
+      // Submit action button must be disabled when transform quota is 0.
+      final submitButton = tester.widget<ActionButton>(
+        find.ancestor(
+          of: find.text('立即润色'),
+          matching: find.byType(ActionButton),
+        ),
+      );
+      expect(submitButton.onPress, isNull);
+
+      // runAiTransform also hard-stops locally without sending a network request.
+      final blockedOutcome = await controller.runAiTransform(
+        text: '测试内容',
+        translate: false,
+        style: 'natural',
+        targetLang: 'en',
+      );
+      expect(blockedOutcome.result, isNull);
+      expect(
+        blockedOutcome.subscriptionReason,
+        AiSubscriptionEntryReason.monthlyQuotaExceeded,
+      );
+
+      // Once quota becomes available (e.g., via bonus pack), both workbench and prediction switch unlock.
+      controller.aiEntitlement = AiEntitlementState(
+        jsonEncode({
+          ...controller.aiEntitlement!.data,
+          'usage': {
+            'remaining': {
+              'dailyPredict': 100,
+              'dailyTransform': 10,
+              'monthlyPredict': 1000,
+              'monthlyTransform': 100,
+            },
+            'limits': {
+              'dailyPredict': 300,
+              'dailyTransform': 20,
+              'monthlyPredict': 6000,
+              'monthlyTransform': 300,
+            },
+            'bonus': {'predict': 0, 'transform': 0},
+          },
+        }),
+      );
+      controller.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsNothing);
+      expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsNothing);
+      final enabledSubmit = tester.widget<ActionButton>(
+        find.ancestor(
+          of: find.text('立即润色'),
+          matching: find.byType(ActionButton),
+        ),
+      );
+      expect(enabledSubmit.onPress, isNotNull);
+    },
+  );
 }
