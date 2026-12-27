@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart' show TextButton;
+import 'package:flutter/material.dart' show SelectableText, TextButton;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -542,6 +542,58 @@ void main() {
       ]);
       expect(relaunched, 1);
       expect(openedCommands, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'librime licence dialog lists shipped components without spdlog or fmt',
+    (tester) async {
+      final core = _AboutCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+      final controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: '1',
+          userRoot: '/isolated/keytao',
+        ),
+      );
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: controller.info.platform,
+          home: FScaffold(child: AboutPage(controller: controller)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final row = find.text('librime');
+      await tester.ensureVisible(row);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+
+      final dialog = find.byType(AppDialog);
+      expect(dialog, findsOneWidget);
+      final text = tester
+          .widget<SelectableText>(
+            find.descendant(of: dialog, matching: find.byType(SelectableText)),
+          )
+          .data!;
+      for (final component in const [
+        'chinese-ime-lm',
+        'librime-lua',
+        'Lua',
+        'librime-octagram',
+        'librime-predict',
+        'leveldb',
+        'marisa-trie',
+        'yaml-cpp',
+      ]) {
+        expect(text, contains('$component · '));
+      }
+      expect(text, isNot(contains('spdlog')));
+      expect(text, isNot(contains('fmt · ')));
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 }

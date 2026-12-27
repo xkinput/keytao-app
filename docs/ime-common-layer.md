@@ -9,7 +9,7 @@
 现在直接操作 librime 的代码在 `crates/keytao-core/src/lib.rs`：
 
 - `deploy()` 负责 `setup()`、`initialize()`、`full_deploy_and_wait()`。
-- `setup()` 每个进程只执行一次；glog 的首次日志目录不会随 finalize 或目录切换重置。每次 maintenance 前必须确保该实际目录存在，失败返回 Rust 错误，避免 librime 1.10 的日志清理任务抛 C++ 文件系统异常越过 C ABI。
+- `setup()` 每个进程只执行一次；librime 的首次日志目录不会随 finalize 或目录切换重置。每次 maintenance 前必须确保该实际目录存在，失败返回 Rust 错误，避免 librime 1.10 的日志清理任务抛 C++ 文件系统异常越过 C ABI。
 - `Engine::process_key_result()` 负责调用 `session.process_key(KeyEvent::new(...))`。
 - `extract_state()` 负责把 librime context/menu/status 转成统一 `ImeState`。
 
@@ -161,7 +161,7 @@ native key event
 
 候选、翻页、清空、提交一律调用 librime 官方 API（`RimeSelectCandidateOnCurrentPage`、`RimeHighlightCandidateOnCurrentPage`、`RimeDeleteCandidateOnCurrentPage`、`RimeChangePage`、`RimeCommitComposition`、`RimeClearComposition`、`RimeGetInput`），不再合成按键；只有旧 ABI 缺对应函数指针时才退回合成按键。这意味着通用层不再依赖 `default.yaml` 里 `-`/`=` 的 `key_binder` 绑定、也不依赖 Escape 绑定或 `select_keys` 的长度。
 
-**iOS 的 vendored librime**：`vendor/librime/ios` 由 `scripts/build-ios-librime.sh` 从 librime 1.17.0（tag commit `33e78140`）构建，与桌面/Android 同版本，`change_page` 与 `highlight_candidate_on_current_page` 和其他平台一样走官方 API，不再有 iOS 专属门控。
+**iOS 的 vendored librime**：`vendor/librime/ios` 由 `scripts/build-ios-librime.sh` 从 `scripts/librime-versions.env` 固定的 librime（现为 1.19.0，tag commit `49c36d6e`）构建，与桌面/Android 同版本，`change_page` 与 `highlight_candidate_on_current_page` 和其他平台一样走官方 API，不再有 iOS 专属门控。
 
 平台前端不应直接访问 librime context/menu/status，也不应绕过 core 自己解析候选。
 

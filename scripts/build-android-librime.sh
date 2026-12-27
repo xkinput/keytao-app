@@ -48,7 +48,7 @@ checkout_repo() {
 prepare_source() {
     checkout_repo https://github.com/rime/librime.git "$LIBRIME_VERSION" "$source_dir"
     git -C "$source_dir" submodule update --init --depth 1 \
-        deps/spdlog deps/leveldb deps/marisa-trie deps/opencc deps/yaml-cpp
+        deps/leveldb deps/marisa-trie deps/opencc deps/yaml-cpp
     # Upstream: fcitx5-android/prebuilder d7774b67a46237ed53aae913c7f02ddb367f647c.
     # Keep RimeSetOption save_options persistence and deprecated-config handling.
     if git -C "$source_dir" apply --check "$PATCH"; then
@@ -103,7 +103,7 @@ build_abi() {
         -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections"
         -DCMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections"
         -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_PREFIX_PATH="$prefix"
-        -DCMAKE_FIND_ROOT_PATH="$prefix" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH
+        -DCMAKE_FIND_ROOT_PATH="$prefix" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
         -DBUILD_SHARED_LIBS=OFF
     )
     note "Building Android librime dependencies for $abi"
@@ -128,13 +128,13 @@ build_abi() {
     esac
     rustup target add "$rust_target"
     build_ime_lm_ffi "$CACHE_ROOT/src/chinese-ime-lm" "$rust_target" "$BUILD_ROOT/ime-lm-cargo"
+    # librime looks for a Boost CMake package first; CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY keeps
+    # package search inside $prefix without hiding host build programs (make, ninja).
     build_project librime "$source_dir" \
         -DCIMELM_FFI_LIBRARY="$BUILD_ROOT/ime-lm-cargo/$rust_target/release/libchinese_ime_lm_ffi.a" \
         -DCIMELM_FFI_INCLUDE_DIR="$CACHE_ROOT/src/chinese-ime-lm/reference/ffi/include" \
         -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC=OFF -DBUILD_MERGED_PLUGINS=ON \
         -DENABLE_EXTERNAL_PLUGINS=OFF -DBUILD_TEST=OFF -DBUILD_DATA=OFF -DBUILD_SAMPLE=OFF -DBUILD_TOOLS=OFF \
-        -DCMAKE_CXX_STANDARD_LIBRARIES=-llog \
-        -DBoost_NO_SYSTEM_PATHS=ON -DBoost_NO_BOOST_CMAKE=ON \
         -DBoost_ROOT="$prefix" -DBoost_INCLUDE_DIR="$prefix/include" -DBOOST_ROOT="$prefix" \
         -DYamlCpp_INCLUDE_PATH="$prefix/include" -DYamlCpp_NEW_API="$prefix/include" -DYamlCpp_LIBRARY="$prefix/lib/libyaml-cpp.a" \
         -DLevelDb_INCLUDE_PATH="$prefix/include" -DLevelDb_LIBRARY="$prefix/lib/libleveldb.a" \

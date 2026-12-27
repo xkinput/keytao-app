@@ -2078,12 +2078,15 @@ mod tests {
                 },
                 &UiCapabilities::full_custom(),
             );
-            let baseline = renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+            // Hit areas snap to whole pixels. The default metrics are exact at 2x, so the
+            // ratio below does not multiply a rounding error in the baseline.
+            let baseline_scale = 2.0;
+            let baseline = renderer.render(&model, baseline_scale, theme.clone(), 1920.0, None);
             for font_size in [10.0, 20.0, 36.0] {
                 for dpi_scale in [1.0, 2.0] {
                     theme.font.size = font_size;
                     let rendered = renderer.render(&model, dpi_scale, theme.clone(), 1920.0, None);
-                    let ratio = font_size / default_theme.font.size * dpi_scale;
+                    let ratio = font_size / default_theme.font.size * dpi_scale / baseline_scale;
                     let original = baseline
                         .hit_areas
                         .candidates
@@ -2146,7 +2149,7 @@ mod tests {
             keytao_theme::UiColorScheme::Light,
             PanelOrientation::Horizontal,
             Some("#4A8DF6".into()),
-            20.0,
+            ResolvedImeTheme::default().font.size,
             Some(0.0),
             "#2468AC".into(),
         )
@@ -2160,8 +2163,9 @@ mod tests {
             let offset = ((y * panel.width + x) * 4) as usize;
             <[u8; 4]>::try_from(&panel.pixels[offset..offset + 4]).unwrap()
         };
-        assert_eq!(pixel(&rounded, 2, 2)[3], 0);
-        assert!(pixel(&square, 2, 2)[3] > 0);
+        // An empty panel is only as wide as its padding, which caps the corner radius.
+        assert_eq!(pixel(&rounded, 1, 1)[3], 0);
+        assert!(pixel(&square, 1, 1)[3] > 0);
         let background = pixel(&square, square.width / 2, 3);
         assert_eq!(background[3], 0xF2);
         for (actual, channel) in background[..3].iter().zip([0xACu16, 0x68, 0x24]) {
@@ -2179,7 +2183,10 @@ mod tests {
         let mut theme = ResolvedImeTheme::default();
         theme.mode_hint.shadow = false;
         let default = renderer.render_mode_hint(false, 1.0, theme.clone(), None);
-        assert_eq!((default.width, default.height), (48, 36));
+        assert_eq!(
+            (default.width, default.height),
+            (theme.mode_hint.width as u32, theme.mode_hint.height as u32)
+        );
         theme.mode_hint.english_text = "English".into();
         theme.mode_hint.font_size = 26.0;
         theme.mode_hint.width = 96.0;

@@ -31,7 +31,7 @@ jobs:
           for attempt in 1 2 3; do
             sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
               clang libclang-dev cmake ninja-build g++ pkg-config gdb \
-              libboost-regex-dev libsnappy-dev libfreetype6-dev \
+              libboost-dev libsnappy-dev libfreetype6-dev \
               libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libdbus-1-dev && break
             [ "$attempt" -lt 3 ] || exit 1
             sleep $((attempt * 5))
@@ -151,10 +151,10 @@ jobs:
         shell: pwsh
         run: |
           . ./vendor/librime/windows-x64/env.ps1
-          cargo test --locked -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -- --test-threads=1
+          cargo test --locked --no-fail-fast -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -- --test-threads=1
 
   apple-policy:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Read Rust toolchain pin
