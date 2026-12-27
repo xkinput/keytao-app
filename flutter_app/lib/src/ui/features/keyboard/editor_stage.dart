@@ -23,8 +23,6 @@ class EditorStage extends StatefulWidget {
     required this.picking,
     required this.onSelect,
     required this.onEdit,
-    this.previewTheme,
-    this.schemeName,
   });
 
   final AppController controller;
@@ -41,9 +39,6 @@ class EditorStage extends StatefulWidget {
   /// Another key, layer or language is edited.
   final void Function(VoidCallback change) onSelect;
   final void Function(VoidCallback change) onEdit;
-
-  final Map<String, dynamic>? previewTheme;
-  final String? schemeName;
 
   @override
   State<EditorStage> createState() => _EditorStageState();
@@ -225,7 +220,6 @@ class _EditorStageState extends State<EditorStage> {
   // ------------------------------------------------------------------- keys
 
   Map<String, dynamic> _theme(BuildContext context) =>
-      (_dark == null ? widget.previewTheme : null) ??
       keyboardPreviewTheme(context, widget.controller, dark: _dark);
 
   bool _isDark(BuildContext context) =>
@@ -240,7 +234,7 @@ class _EditorStageState extends State<EditorStage> {
         key: ValueKey('live-preview-${draft.id}-${draft.layer}'),
         userRoot: widget.controller.info.userRoot,
         theme: _theme(context),
-        schemeName: widget.schemeName ?? keyboardSchemeName(widget.controller),
+        schemeName: keyboardSchemeName(widget.controller),
         layoutOverride: draft.preview,
         layerName: draft.layer,
         asciiMode: draft.english,

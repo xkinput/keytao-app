@@ -20,8 +20,6 @@ Future<void> openKeyboardEditor(
   AppController controller, {
   String? id,
   bool fromLibrary = false,
-  Map<String, dynamic>? previewTheme,
-  String? schemeName,
 }) => openEditor(
   context,
   controller,
@@ -30,21 +28,7 @@ Future<void> openKeyboardEditor(
     work: work,
     initialKeyboardId: id,
     fromLibrary: fromLibrary,
-    previewTheme: previewTheme,
-    schemeName: schemeName,
   ),
-);
-
-Future<void> showKeyboardDetailPage(
-  BuildContext context, {
-  required AppController controller,
-  Map<String, dynamic>? previewTheme,
-  String? schemeName,
-}) => openKeyboardEditor(
-  context,
-  controller,
-  previewTheme: previewTheme,
-  schemeName: schemeName,
 );
 
 enum _Mode { keys, board }
@@ -58,8 +42,6 @@ class KeyboardDetailPage extends StatefulWidget {
     this.work,
     this.initialKeyboardId,
     this.fromLibrary = false,
-    this.previewTheme,
-    this.schemeName,
   });
 
   final AppController controller;
@@ -68,10 +50,6 @@ class KeyboardDetailPage extends StatefulWidget {
 
   /// The library lies below this page.
   final bool fromLibrary;
-
-  /// Without them the page shows the saved input theme.
-  final Map<String, dynamic>? previewTheme;
-  final String? schemeName;
 
   @override
   State<KeyboardDetailPage> createState() => _KeyboardDetailPageState();
@@ -424,8 +402,6 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       picking: _mode == _Mode.keys,
       onSelect: _select,
       onEdit: _change,
-      previewTheme: widget.previewTheme,
-      schemeName: widget.schemeName,
     );
     final modes = Segmented<_Mode>(
       key: const ValueKey('keyboard-editor-mode'),
