@@ -128,6 +128,7 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
             "productType" to productType,
             "purchaseToken" to purchase.purchaseToken,
             "orderId" to purchase.orderId,
+            "accountToken" to purchase.accountIdentifiers?.obfuscatedAccountId,
         )
     }
 

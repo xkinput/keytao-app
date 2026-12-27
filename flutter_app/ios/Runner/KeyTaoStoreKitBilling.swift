@@ -19,12 +19,16 @@ final class KeyTaoStoreKitBilling {
     private func payload(_ verification: VerificationResult<Transaction>) -> [String: String]? {
         guard case .verified(let transaction) = verification else { return nil }
         transactions[transaction.id] = transaction
-        return [
+        var data = [
             "status": "purchased",
             "productId": transaction.productID,
             "transactionId": String(transaction.id),
             "signedTransaction": verification.jwsRepresentation,
         ]
+        if let accountToken = transaction.appAccountToken?.uuidString {
+            data["accountToken"] = accountToken
+        }
+        return data
     }
 
     private func activeWindowScene() -> UIWindowScene? {
@@ -111,6 +115,8 @@ final class KeyTaoStoreKitBilling {
                     result(Array(restored.values))
                 default: result(FlutterMethodNotImplemented)
                 }
+            } catch BillingError.unverified {
+                result(FlutterError(code: "storekit_unverified", message: "StoreKit could not verify the transaction locally.", details: nil))
             } catch {
                 result(FlutterError(code: "storekit", message: error.localizedDescription, details: nil))
             }
