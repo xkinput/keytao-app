@@ -688,10 +688,11 @@ void main() {
         tester,
         IntrinsicWidth(child: segments(const ['中', '英文'], full: true)),
       );
-      // 48 at least, or the text with 12 on both sides, and 4 at the ends.
+      // 48 at least with the 4 of the tray, or the text with 12 on both sides
+      // and the 4 at the other end.
       expect(
         tester.getSize(find.byType(Segmented<String>)).width,
-        closeTo(48 + 28 + 24 + 8, 1),
+        closeTo(48 + 28 + 24 + 4, 1),
       );
     });
 
@@ -1028,7 +1029,11 @@ void main() {
         find.byType(ComponentGallery),
       )..toast();
       await settle(tester);
-      expect(blurs(tester), hasLength(3), reason: 'a toast is solid');
+      expect(
+        blurs(tester),
+        hasLength(3),
+        reason: 'solid beside a pinned stage',
+      );
 
       start(gallery.dialog());
       await settle(tester);

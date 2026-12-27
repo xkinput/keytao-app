@@ -336,32 +336,35 @@ class EmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpace.s16,
-        vertical: AppSpace.s32,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        spacing: AppSpace.s8,
-        children: [
-          Icon(icon, size: AppIconSize.large, color: palette.mutedControl),
-          Text(title, textAlign: TextAlign.center, style: AppType.strong),
-          if (description case final text?)
-            Text(
-              text,
-              textAlign: TextAlign.center,
-              style: AppType.body.copyWith(color: palette.muted),
-            ),
-          if (actions.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: AppSpace.s8),
-              child: ActionBar(
-                alignment: WrapAlignment.center,
-                children: actions,
+    return Center(
+      heightFactor: 1,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s16,
+          vertical: AppSpace.s32,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: [
+            Icon(icon, size: AppIconSize.large, color: palette.mutedControl),
+            Text(title, textAlign: TextAlign.center, style: AppType.strong),
+            if (description case final text?)
+              Text(
+                text,
+                textAlign: TextAlign.center,
+                style: AppType.body.copyWith(color: palette.muted),
               ),
-            ),
-        ],
+            if (actions.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpace.s8),
+                child: ActionBar(
+                  alignment: WrapAlignment.center,
+                  children: actions,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

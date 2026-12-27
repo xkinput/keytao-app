@@ -8,7 +8,7 @@ import '../theme/breakpoints.dart';
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
-import 'overlays.dart' show AppMenuButton;
+import 'overlays.dart' show AppMenuButton, ToastDock;
 import 'preview_stage.dart' show StickySlot;
 import 'surface.dart';
 
@@ -202,7 +202,7 @@ class _PageScaffoldState extends State<PageScaffold> {
               valueListenable: _scrolled,
               builder: (context, scrolled, child) =>
                   StickySlot(scrolled: scrolled && pinned, child: child!),
-              child: sticky,
+              child: ToastDock(stage: true, child: sticky),
             ),
           );
     return [
@@ -292,7 +292,8 @@ class _PageScaffoldState extends State<PageScaffold> {
                 bottom: foot,
                 height: bar,
                 child: Opacity(
-                  opacity: shown,
+                  // Behind the clock of a phone it must not be seen.
+                  opacity: top > 0 ? shown : 1,
                   child: Row(
                     spacing: AppSpace.s8,
                     children: [

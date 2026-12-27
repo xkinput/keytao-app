@@ -214,7 +214,8 @@ class AppUpdateView {
             ? controller.openAppUpdate
             : null,
       ),
-      if (restart)
+      // A dialog with an error has no room for it. The banner has.
+      if (restart && !(dialog && error != null))
         AppButton(
           AppStrings.openAppUpdatePackage(_locale),
           onPress: run

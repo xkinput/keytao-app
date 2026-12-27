@@ -472,7 +472,9 @@ Future<T?> showAppDialog<T>(
                 media.viewInsets.bottom,
           ),
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: media.size.height * .9),
+            constraints: BoxConstraints(
+              maxHeight: (media.size.height - 2 * AppSpace.s8) * .9,
+            ),
             child: FloatingSurface(child: pane),
           ),
         );
@@ -727,6 +729,9 @@ class _ToastHostState extends State<ToastHost> {
   double _bottom = 0;
   bool _following = false;
 
+  /// A pinned stage, the header and the navigation use the three blurs.
+  bool _solid = false;
+
   void _show(String message) {
     _toasts.remove(message)?.cancel();
     if (MediaQuery.supportsAnnounceOf(context)) {
@@ -739,6 +744,11 @@ class _ToastHostState extends State<ToastHost> {
       );
     }
     setState(() {
+      _solid = _docks.any(
+        (dock) =>
+            dock.widget.stage &&
+            dock.context.findRenderObject()?.attached == true,
+      );
       _bottom = _clearOfDocks();
       _toasts[message] = Timer(_time, () {
         if (mounted) setState(() => _toasts.remove(message));
@@ -762,14 +772,17 @@ class _ToastHostState extends State<ToastHost> {
   double _clearOfDocks() {
     final host = context.findRenderObject()! as RenderBox;
     final bars = [
-      for (final dock in _docks)
+      for (final dock in _docks.where((dock) => !dock.widget.stage))
         if (dock.context.findRenderObject()
                 // The bar of a page below another one is no part of the tree.
                 case RenderBox(attached: true, hasSize: true, :final size) &&
                 final box
             when size.height > 0)
-          box.localToGlobal(Offset.zero, ancestor: host) & size,
-    ]..sort((a, b) => b.top.compareTo(a.top));
+          (
+            place: box.localToGlobal(Offset.zero, ancestor: host) & size,
+            gap: dock.widget.gap,
+          ),
+    ]..sort((a, b) => b.place.top.compareTo(a.place.top));
     var bottom =
         math.max(
           MediaQuery.paddingOf(context).bottom,
@@ -777,10 +790,10 @@ class _ToastHostState extends State<ToastHost> {
         ) +
         AppSpace.s16;
     const toast = 44;
-    for (final bar in bars) {
+    for (final (:place, :gap) in bars) {
       final line = host.size.height - bottom;
-      if (bar.top < line && bar.bottom > line - toast) {
-        bottom = host.size.height - bar.top + AppSpace.s12;
+      if (place.top < line && place.bottom > line - toast) {
+        bottom = host.size.height - place.top + gap;
       }
     }
     return bottom;
@@ -808,8 +821,12 @@ class _ToastHostState extends State<ToastHost> {
             mainAxisSize: MainAxisSize.min,
             spacing: AppSpace.s8,
             children: [
-              for (final message in _toasts.keys)
-                _Toast(message, key: ValueKey(message)),
+              for (final (index, message) in _toasts.keys.indexed)
+                _Toast(
+                  message,
+                  key: ValueKey(message),
+                  solid: _solid || index > 0,
+                ),
             ],
           ),
         ),
@@ -818,23 +835,38 @@ class _ToastHostState extends State<ToastHost> {
   );
 }
 
-/// Always solid: header, pinned preview and navigation already blur.
 class _Toast extends StatelessWidget {
-  const _Toast(this.message, {super.key});
+  const _Toast(this.message, {super.key, required this.solid});
   final String message;
+  final bool solid;
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context).opaque;
+    final own = AppPalette.of(context), palette = solid ? own.opaque : own;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: AppMotion.of(context, AppMotion.mid),
       curve: AppMotion.ease,
-      builder: (context, value, child) => Opacity(
-        opacity: value,
-        child: Transform.translate(
-          offset: Offset(0, 8 * (1 - value)),
-          child: child,
+      builder: (context, value, child) => Transform.translate(
+        offset: Offset(0, 8 * (1 - value)),
+        child: Stack(
+          children: [
+            // An opacity around it would switch the blur off.
+            if (palette.glass)
+              Positioned.fill(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(
+                      sigmaX: FloatingSurface.blur * value,
+                      sigmaY: FloatingSurface.blur * value,
+                    ),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            Opacity(opacity: value, child: child),
+          ],
         ),
       ),
       child: Semantics(
@@ -866,7 +898,18 @@ class _Toast extends StatelessWidget {
 
 /// Marks a bar at the bottom of the window. Toasts stay above it.
 class ToastDock extends StatefulWidget {
-  const ToastDock({super.key, required this.child});
+  const ToastDock({
+    super.key,
+    this.gap = AppSpace.s12,
+    this.stage = false,
+    required this.child,
+  });
+
+  /// Between the bar and a toast.
+  final double gap;
+
+  /// The pinned preview of a page, not a bar: toasts are solid beside it.
+  final bool stage;
   final Widget child;
 
   @override

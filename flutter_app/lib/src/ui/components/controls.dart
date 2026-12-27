@@ -673,20 +673,16 @@ class Segmented<T extends Object> extends StatelessWidget {
   /// How wide options with these [names] are on one line.
   static double widthOf(BuildContext context, Iterable<String> names) {
     final style = DefaultTextStyle.of(context).style.merge(AppType.strong);
-    return names.fold(
-      _RenderSegmentTray._ends,
-      (sum, name) =>
-          sum +
-          math.max(
-            48,
+    return _RenderSegmentTray._ends +
+        _RenderSegmentTray._sum([
+          for (final name in names)
             AppSpace.s12 * 2 +
                 TextPainter.computeMaxIntrinsicWidth(
                   text: TextSpan(text: name, style: style),
                   textDirection: Directionality.of(context),
                   textScaler: MediaQuery.textScalerOf(context),
                 ).ceilToDouble(),
-          ),
-    );
+        ]);
   }
 
   @override
@@ -800,6 +796,21 @@ class _RenderSegmentTray extends RenderBox
 
   static const _ends = AppSpace.s4 * 2;
 
+  /// The options of one line with names of these widths: each takes 48 at
+  /// least, with the end of the tray beside it.
+  static List<double> _widths(List<double> names) => [
+    for (final (index, name) in names.indexed)
+      math.max(
+        48 -
+            (index == 0 ? _ends / 2 : 0) -
+            (index == names.length - 1 ? _ends / 2 : 0),
+        name,
+      ),
+  ];
+
+  static double _sum(List<double> names) =>
+      _widths(names).reduce((a, b) => a + b);
+
   /// A line with the space above and below it that also takes a finger.
   double get _line => _look.lineHeight + 2 * _look.slop;
 
@@ -810,26 +821,21 @@ class _RenderSegmentTray extends RenderBox
 
   (Size, List<Rect>) _arrange(double maxWidth) {
     final lines = <List<double>>[];
-    var used = 0.0, widest = 0.0;
+    final room = maxWidth - _ends;
     for (final child in getChildrenAsList()) {
-      final width = math.min(
-        child.getMaxIntrinsicWidth(double.infinity),
-        maxWidth - _ends,
-      );
+      final name = math.min(child.getMaxIntrinsicWidth(double.infinity), room);
       if (lines.isEmpty ||
-          used + width > maxWidth - _ends + precisionErrorTolerance) {
+          _sum([...lines.last, name]) > room + precisionErrorTolerance) {
         lines.add([]);
-        used = 0;
       }
-      lines.last.add(width);
-      used += width;
-      widest = math.max(widest, used);
+      lines.last.add(name);
     }
     final fill = maxWidth.isFinite && (_look.full || lines.length > 1);
-    final width = fill ? maxWidth : widest + _ends;
+    final width = fill ? maxWidth : lines.map(_sum).reduce(math.max) + _ends;
     final places = <Rect>[];
-    for (final (index, line) in lines.indexed) {
-      final free = width - _ends - line.reduce((a, b) => a + b);
+    for (final (index, names) in lines.indexed) {
+      final line = _widths(names);
+      final free = width - _ends - _sum(names);
       var left = _ends / 2;
       for (final own in line) {
         // As flex 1 1 auto: what is left goes to all alike.
@@ -978,10 +984,7 @@ class _SegmentState<T extends Object> extends State<_Segment<T>>
             ? palette.ink
             : palette.mutedControl;
         return ConstrainedBox(
-          constraints: const BoxConstraints(
-            minWidth: 48,
-            minHeight: double.infinity,
-          ),
+          constraints: const BoxConstraints(minHeight: double.infinity),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: AppSpace.s12),
             child: Row(
@@ -996,7 +999,7 @@ class _SegmentState<T extends Object> extends State<_Segment<T>>
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Stack(
-                      alignment: Alignment.center,
+                      alignment: AlignmentDirectional.centerStart,
                       children: [
                         // Holds the bold width, so that no choice moves text.
                         Visibility.maintain(
