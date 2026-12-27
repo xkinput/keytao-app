@@ -886,7 +886,23 @@ fn desktop_preview_smokes_a_shared_dictionary_from_a_small_temp_scheme() {
     runtime.init().unwrap();
     crate::deploy::record_result(&core, &root, true).unwrap();
     let preview = preview(&core, "xmjd", &root).unwrap();
-    assert_eq!(preview.files, ["default.custom.yaml", "xmjd6.schema.yaml"]);
+    let schema_size = std::fs::metadata(root.join("xmjd6.schema.yaml"))
+        .unwrap()
+        .len();
+    assert_eq!(preview.files.len(), 2);
+    assert_eq!(preview.files[0].name, "default.custom.yaml");
+    assert!(preview.files[0].size > 0);
+    assert_eq!(
+        preview.files[1],
+        UploadPreviewFile {
+            name: "xmjd6.schema.yaml".into(),
+            size: schema_size,
+        }
+    );
+    assert_eq!(
+        preview.total_size,
+        preview.files.iter().map(|entry| entry.size).sum::<u64>()
+    );
     assert!(preview.validation.contains("冒烟检查"));
 }
 
