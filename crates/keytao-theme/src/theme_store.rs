@@ -3578,10 +3578,20 @@ pub(crate) mod tests {
                     ("selected label".into(), TEXT, c.selected_background, c.selected_label_color),
                     ("selected comment".into(), TEXT, c.selected_background, c.selected_comment_color),
                     ("pressed candidate".into(), TEXT, c.pressed_background, c.pressed_foreground),
+                    ("pressed label".into(), TEXT, c.pressed_background, c.label_color),
+                    ("pressed comment".into(), TEXT, c.pressed_background, c.comment_color),
                     ("navigation".into(), LARGE, theme.panel.background, nav.foreground),
                     ("navigation hover".into(), LARGE, nav.hover_background, nav.foreground),
                     ("mode hint".into(), TEXT, hint.background, hint.foreground),
                 ]);
+                // A pressed candidate keeps the label colours it had. White ones on an accent and grey
+                // ones on a light panel share no fill, so here the candidate that is not selected wins.
+                if !matches!((id.as_str(), variant), ("keytao.macos" | "keytao.gnome", "light")) {
+                    pairs.extend([
+                        ("pressed selected label".into(), TEXT, c.pressed_background, c.selected_label_color),
+                        ("pressed selected comment".into(), TEXT, c.pressed_background, c.selected_comment_color),
+                    ]);
+                }
 
                 // iOS derives unset fields in its own way, so the presets leave none to it.
                 let mut overrides = source.value["mobile"].clone();

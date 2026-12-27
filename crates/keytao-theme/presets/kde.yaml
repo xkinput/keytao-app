@@ -58,7 +58,7 @@ light:
       selectedForeground: "#232629"
       selectedLabelColor: "#414A51"
       selectedCommentColor: "#515E66"
-      pressedBackground: "#BADCEF"
+      pressedBackground: "#D4E6F0"
       pressedForeground: "#232629"
     navigation: {foreground: "#232629", hoverBackground: "#D4E6F0"}
     modeHint: {background: "#EFF0F1", foreground: "#232629"}
@@ -88,7 +88,7 @@ dark:
       selectedForeground: "#FCFCFC"
       selectedLabelColor: "#D2D9DD"
       selectedCommentColor: "#ACBAC1"
-      pressedBackground: "#294D61"
+      pressedBackground: "#243843"
       pressedForeground: "#FCFCFC"
     navigation: {foreground: "#FCFCFC", hoverBackground: "#243843"}
     modeHint: {background: "#202326", foreground: "#FCFCFC"}

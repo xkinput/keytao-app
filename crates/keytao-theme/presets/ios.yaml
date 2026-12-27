@@ -104,7 +104,7 @@ dark:
       selectedForeground: "#FFFFFF"
       selectedLabelColor: "#FFFFFF"
       selectedCommentColor: "#FFFFFF"
-      pressedBackground: "#57575A"
+      pressedBackground: "#4B4B4E"
       pressedForeground: "#FFFFFF"
     navigation: {foreground: "#A3A3A4", hoverBackground: "#4B4B4E"}
     modeHint: {background: "#3F3F41", foreground: "#FFFFFF", borderColor: "#FFFFFF1F"}

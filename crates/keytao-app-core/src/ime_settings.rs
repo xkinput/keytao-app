@@ -3307,6 +3307,37 @@ mod tests {
     }
 
     #[test]
+    fn saving_shown_settings_keeps_the_system_theme() {
+        use keytao_theme::{theme_store, UiColorScheme};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.yaml");
+        std::fs::write(&path, "ui:\n  colorScheme: light\n").unwrap();
+        theme_store::apply_theme(&path, theme_store::SYSTEM_DEFAULT_THEME_ID).unwrap();
+
+        // The App writes back what it reads: with no change flag from the skin page, with no
+        // flags at all after a scheme profile was fetched.
+        for (scheme, changed) in [(UiColorScheme::Dark, Some(0)), (UiColorScheme::Auto, None)] {
+            let shown = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
+            keytao_theme::write_ime_ui_settings_to_path_with_changes(
+                &path,
+                scheme,
+                shown.orientation,
+                shown.accent_color_override,
+                shown.font_size,
+                shown.corner_radius,
+                shown.background_color,
+                changed,
+            )
+            .unwrap();
+            let saved: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["themeId"], theme_store::SYSTEM_DEFAULT_THEME_ID);
+            assert_eq!(saved["ui"]["colorScheme"], serde_yaml::to_value(scheme).unwrap());
+        }
+    }
+
+    #[test]
     fn test_write_ime_ui_settings_persists_candidate_font_size() {
         let dir = std::env::temp_dir().join(format!(
             "keytao-ime-ui-settings-test-{}",

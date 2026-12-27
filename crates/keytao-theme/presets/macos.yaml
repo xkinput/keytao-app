@@ -24,8 +24,6 @@ pc:
     selectedForeground: "#FFFFFF"
     selectedLabelColor: "#FFFFFF"
     selectedCommentColor: "#FFFFFF"
-    pressedBackground: "#1E6BFC"
-    pressedForeground: "#FFFFFF"
     labelSuffix: ""
     verticalFullWidth: true
   navigation: {buttonSize: 25.5, cornerRadius: 12.75}
@@ -65,7 +63,7 @@ light:
   common: {backgroundColor: "#F9F9F9"}
   pc:
     panel: {background: "#F9F9F9", borderColor: "#B1B1B1"}
-    candidate: {foreground: "#262626", labelColor: "#696969", commentColor: "#696969", hoverBackground: "#EAEAEA"}
+    candidate: {foreground: "#262626", labelColor: "#696969", commentColor: "#696969", hoverBackground: "#EAEAEA", pressedBackground: "#EAEAEA", pressedForeground: "#262626"}
     navigation: {foreground: "#858585", hoverBackground: "#EAEAEA"}
   mobile:
     keyboard:
@@ -86,7 +84,7 @@ dark:
   common: {backgroundColor: "#303030"}
   pc:
     panel: {background: "#303030", borderColor: "#050505"}
-    candidate: {foreground: "#DFDFDF", labelColor: "#AAAAAA", commentColor: "#AAAAAA", hoverBackground: "#3A3A3A"}
+    candidate: {foreground: "#DFDFDF", labelColor: "#AAAAAA", commentColor: "#AAAAAA", hoverBackground: "#3A3A3A", pressedBackground: "#3A3A3A", pressedForeground: "#DFDFDF"}
     navigation: {foreground: "#868686", hoverBackground: "#3A3A3A"}
   mobile:
     keyboard:

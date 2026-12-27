@@ -15,7 +15,7 @@ pc:
     commentPosition: inline
     cornerRadius: 8
     paddingX: 13.875
-    paddingY: 6.875
+    paddingY: 4.5 # 6 px in GNOME, whose text line is lower; minHeight gives the 30 px row
     inlineGap: 6.875
     minHeight: 34.5
     borderWidth: 0
@@ -24,8 +24,6 @@ pc:
     selectedForeground: "#FFFFFF"
     selectedLabelColor: "#FFFFFF"
     selectedCommentColor: "#FFFFFF"
-    pressedBackground: "#1C71D8"
-    pressedForeground: "#FFFFFF"
     labelSuffix: ""
     verticalFullWidth: true
   navigation: {buttonSize: 33.5, cornerRadius: 8}
@@ -57,7 +55,7 @@ light:
   common: {backgroundColor: "#FAFAFB"}
   pc:
     panel: {background: "#FAFAFB", borderColor: "#E6E6EB"}
-    candidate: {foreground: "#222226", labelColor: "#646467", commentColor: "#646467", hoverBackground: "#E1E1E7"}
+    candidate: {foreground: "#222226", labelColor: "#646467", commentColor: "#646467", hoverBackground: "#E1E1E7", pressedBackground: "#E1E1E7", pressedForeground: "#222226"}
     navigation: {foreground: "#222226", hoverBackground: "#E1E1E7"}
     modeHint: {background: "#FAFAFB", foreground: "#222226", borderColor: "#E6E6EB"}
   mobile:
@@ -80,7 +78,7 @@ dark:
   common: {backgroundColor: "#36363A"}
   pc:
     panel: {background: "#36363A", borderColor: "#424247"}
-    candidate: {foreground: "#FFFFFF", labelColor: "#B2B2B4", commentColor: "#B2B2B4", hoverBackground: "#434348"}
+    candidate: {foreground: "#FFFFFF", labelColor: "#B2B2B4", commentColor: "#B2B2B4", hoverBackground: "#434348", pressedBackground: "#434348", pressedForeground: "#FFFFFF"}
     navigation: {foreground: "#FFFFFF", hoverBackground: "#434348"}
     modeHint: {background: "#36363A", foreground: "#FFFFFF", borderColor: "#424247"}
   mobile:
