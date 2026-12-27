@@ -1321,6 +1321,21 @@ void main() {
       expect(cell(52), const Rect.fromLTWH(288, 0, 264, 52));
       expect(cell(100), const Rect.fromLTWH(288, 76, 264, 100));
       expect(tester.getSize(find.byType(Masonry)).height, 176);
+
+      // Sums of fractions can end a little below the height of the one card.
+      final uneven = [
+        for (var height = 238.001; height < 239; height += .001)
+          if (-24 + (height + 24) < height) height,
+      ];
+      expect(uneven, isNotEmpty);
+      for (final height in uneven.take(3)) {
+        cell = await lay([height]);
+        expect(cell(height).height, moreOrLessEquals(height));
+        expect(
+          tester.getSize(find.byType(Masonry)).height,
+          moreOrLessEquals(height),
+        );
+      }
     });
   });
 
@@ -1544,6 +1559,47 @@ void main() {
     await tester.pumpAndSettle();
     expect(title, findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a long menu stays out of the bars of the system', (tester) async {
+    window(tester, const Size(390, 844));
+    tester.view
+      ..padding = const FakeViewPadding(top: 59, bottom: 34)
+      ..viewPadding = const FakeViewPadding(top: 59, bottom: 34);
+    for (final (top, count) in const [(560.0, 30), (560.0, 11), (90.0, 30)]) {
+      await show(
+        tester,
+        platform: BridgePlatform.ios,
+        // The page has taken the padding already, as every page does.
+        SafeArea(
+          key: UniqueKey(),
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: EdgeInsets.only(top: top - 59),
+              child: AppMenuButton(
+                label: '更多',
+                groups: [
+                  [
+                    for (var i = 0; i < count; i++)
+                      MenuEntry('第 $i 项', onPress: () {}),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.bySemanticsLabel('更多'));
+      await tester.pumpAndSettle();
+      final menu = tester.getRect(find.byType(FItemGroup));
+      final reason = '$count entries below a button at $top: $menu';
+      expect(menu.top, greaterThanOrEqualTo(59 + 8), reason: reason);
+      expect(menu.bottom, lessThanOrEqualTo(844 - 34 - 8), reason: reason);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+    }
+    await tester.pump(const Duration(seconds: 2));
   });
 
   testWidgets('a text button opens a menu, and a long press is no tooltip', (
