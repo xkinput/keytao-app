@@ -24,6 +24,7 @@ Future<String?> showEnglishSwitchKeyDialog(
           '${isMacOs ? '' : '、Caps Lock'}），'
           '或按下组合键（如 Ctrl+Space、$alt+Space、F2）。',
       current: currentKey,
+      byScheme: formatSchemaEnglishSwitchKeys(schemaKeys, isMacOs: isMacOs),
       isMacOs: isMacOs,
       single: true,
       label: (key) =>
@@ -38,23 +39,19 @@ Future<String?> showSwitcherHotkeyDialog(
   required String currentKey,
   required bool isMacOs,
   List<String> schemaKeys = const [],
-}) {
-  final alt = isMacOs ? 'Option' : 'Alt';
-  return _record(
-    context,
-    (_) => _KeyRecorder(
-      title: '录制方案选单快捷键',
-      help:
-          '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、$alt+`），'
-          '或点击「禁用」释放快捷键。',
-      current: currentKey,
-      isMacOs: isMacOs,
-      single: false,
-      label: (key) =>
-          switcherHotkeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
-    ),
-  );
-}
+}) => _record(
+  context,
+  (_) => _KeyRecorder(
+    title: '录制方案选单快捷键',
+    help: '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、Alt+`），或点击「禁用」释放快捷键。',
+    current: currentKey,
+    byScheme: formatSchemaSwitcherHotkeys(schemaKeys, isMacOs: isMacOs),
+    isMacOs: isMacOs,
+    single: false,
+    label: (key) =>
+        switcherHotkeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
+  ),
+);
 
 Future<String?> _record(BuildContext context, WidgetBuilder builder) {
   FocusManager.instance.primaryFocus?.unfocus();
@@ -66,6 +63,7 @@ class _KeyRecorder extends StatefulWidget {
     required this.title,
     required this.help,
     required this.current,
+    this.byScheme,
     required this.isMacOs,
     required this.single,
     required this.label,
@@ -74,6 +72,7 @@ class _KeyRecorder extends StatefulWidget {
   final String title;
   final String help;
   final String current;
+  final String? byScheme;
   final bool isMacOs;
 
   /// Takes a modifier alone, and cannot be switched off.
@@ -245,9 +244,9 @@ class _KeyRecorderState extends State<_KeyRecorder> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
         children: [
           Text(widget.help),
+          const SizedBox(height: AppSpace.s16),
           Focus(
             focusNode: _focus,
             autofocus: true,
@@ -265,6 +264,7 @@ class _KeyRecorderState extends State<_KeyRecorder> {
               ),
             ),
           ),
+          const SizedBox(height: AppSpace.s8),
           Semantics(
             liveRegion: true,
             child: Text(
@@ -279,11 +279,14 @@ class _KeyRecorderState extends State<_KeyRecorder> {
 
   Widget _capture(AppPalette palette) {
     final captured = _pendingModifier == null ? _captured : null;
+    final current = widget.current == 'schema'
+        ? (widget.byScheme ?? '跟随方案')
+        : widget.label(widget.current);
     final text = _pendingModifier != null
         ? '松开以确认 ${widget.label(_pendingModifier!)}'
         : captured != null
         ? widget.label(captured)
-        : '等待按键…（当前：${widget.label(widget.current)}）';
+        : '等待按键…（当前：$current）';
     return Semantics(
       container: true,
       liveRegion: true,
@@ -332,7 +335,7 @@ class _KeyRecorderState extends State<_KeyRecorder> {
           child: Center(
             widthFactor: 1,
             heightFactor: 1,
-            child: Text(key, style: AppType.large),
+            child: Text(key, style: AppType.title),
           ),
         ),
       ],

@@ -125,7 +125,6 @@ void main() {
         if (c.isMobile) ...{
           '声音与触感': SkinTab.feedback,
           '键盘开关': SkinTab.keyboard,
-          '候选工具栏': SkinTab.keyboard,
           '键盘方案与键盘开关': SkinTab.keyboard,
         } else
           '候选设置': SkinTab.candidate,

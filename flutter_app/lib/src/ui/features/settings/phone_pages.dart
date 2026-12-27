@@ -4,7 +4,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../keyboard/keyboard_section.dart' show resetMobileKeyboard;
+import '../../components/controls.dart' show touchSlop;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart' show engineHint;
 import 'desktop_settings.dart' show ReduceMotionTile;
@@ -27,6 +27,7 @@ class SettingsSubPage extends StatelessWidget {
     title: title,
     onBack: () => Navigator.pop(context),
     form: true,
+    gap: AppSpace.s24,
     sticky: sticky,
     children: [
       Column(
@@ -65,19 +66,7 @@ class InputPage extends StatelessWidget {
         SettingGroup(
           title: '候选',
           children: [
-            SegmentedTile<String>(
-              key: const ValueKey('mobile-choice-englishMode'),
-              label: AppStrings.englishMode,
-              description: c.englishModeHint,
-              value: _english(c),
-              options: const {
-                'ascii': 'ASCII',
-                'schema': AppStrings.englishSchema,
-              },
-              onChanged: fields.enabled && c.englishReady
-                  ? (value) => c.saveAndroid({'englishMode': value})
-                  : null,
-            ),
+            _englishTile(context, c, fields),
             SettingTile(
               label: '候选个数',
               enabled: countable,
@@ -120,6 +109,66 @@ class InputPage extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _englishTile(
+    BuildContext context,
+    AppController c,
+    KeyboardFields fields,
+  ) {
+    const options = {'ascii': 'ASCII', 'schema': AppStrings.englishSchema};
+    if (c.englishReady) {
+      return SegmentedTile<String>(
+        key: const ValueKey('mobile-choice-englishMode'),
+        label: AppStrings.englishMode,
+        value: _english(c),
+        options: options,
+        onChanged: fields.enabled
+            ? (value) => c.saveAndroid({'englishMode': value})
+            : null,
+      );
+    }
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final slop = touchSlop(context).top;
+    return SettingTile.stacked(
+      key: const ValueKey('mobile-choice-englishMode'),
+      below: Padding(
+        padding: EdgeInsets.fromLTRB(0, AppSpace.s4, 0, AppSpace.s4 + slop),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s8 - slop,
+          children: [
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  AppStrings.englishMode,
+                  style: density.labelStyle.copyWith(color: palette.ink),
+                ),
+                if (c.englishModeHint case final hint?)
+                  Text(
+                    hint,
+                    style: AppType.caption.copyWith(
+                      color: palette.mutedControl,
+                    ),
+                  ),
+              ],
+            ),
+            Segmented<String>(
+              label: AppStrings.englishMode,
+              full: true,
+              options: options,
+              value: _english(c),
+              disabled: const {'schema'},
+              onChanged: fields.enabled ? (_) {} : null,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -252,12 +301,27 @@ class SystemPage extends StatelessWidget {
               danger: true,
               chevron: false,
               onPress: KeyboardFields(c).enabled
-                  ? () => resetMobileKeyboard(context, c)
+                  ? () => _resetKeyboard(context, c)
                   : null,
             ),
           ],
         ),
       ],
     );
+  }
+
+  Future<void> _resetKeyboard(
+    BuildContext context,
+    AppController controller,
+  ) async {
+    if (await confirm(
+      context,
+      title: '恢复键盘默认设置？',
+      text: '手势、尺寸、声音、剪贴板、工具栏和键盘布局都会恢复为默认值，常用短语会保留。',
+      ok: '恢复默认',
+      danger: true,
+    )) {
+      await controller.resetAndroidSettings();
+    }
   }
 }
