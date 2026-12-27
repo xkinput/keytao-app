@@ -747,7 +747,8 @@ fn plan_sentence_from_choices(
     }
 }
 
-pub fn plan_sentence_with_codes(
+#[cfg(test)]
+fn plan_sentence_with_codes(
     scheme_key: &str,
     text: &str,
     word_codes: &HashMap<String, Vec<String>>,
@@ -1065,10 +1066,7 @@ pub async fn fetch_learning_sentences_at(
     };
 
     let client = match cached_client(
-        ClientProfile::Addon {
-            timeout: Duration::from_secs(8),
-            follow_redirects: true,
-        },
+        ClientProfile::Learning,
         || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))

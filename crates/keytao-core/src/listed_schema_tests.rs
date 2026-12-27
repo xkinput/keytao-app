@@ -1,11 +1,12 @@
 use super::*;
+use serde_yaml::Value;
 use std::fs;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
     const CHILD: &str = "KEYTAO_LISTED_SCHEMA_TEST_ROOT";
-    const NAME: &str = "desktop::listed_schema_tests::listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs";
+    const NAME: &str = "rime::deploy::listed_schema_tests::listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs";
     let Some(root) = std::env::var_os(CHILD) else {
         let root = std::env::temp_dir().join(format!(
             "keytao-listed-schema-{}-{}",
@@ -22,7 +23,8 @@ fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -87,7 +89,7 @@ fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
     setup_only_for_process(
         root.to_string_lossy().into_owned(),
         shared.to_string_lossy().into_owned(),
-        DeployProcess::AndroidDeployer,
+        DeployProcess::PublicDeploy,
     )
     .unwrap();
     // Android setup loads these task modules before its per-schema worker runs.

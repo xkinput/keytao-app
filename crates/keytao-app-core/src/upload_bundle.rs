@@ -1,5 +1,6 @@
 use crate::{CoreError, packages::staging_relative};
 use keytao_core::RuntimeDirs;
+use serde::Serialize;
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,10 +11,17 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UploadBundleFile {
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Debug)]
 pub struct UploadBundle {
     pub bytes: Vec<u8>,
     pub files: Vec<String>,
+    pub file_entries: Vec<UploadBundleFile>,
     pub total_size: u64,
     pub sha256: String,
     schemas: BTreeMap<String, SchemaFiles>,
@@ -897,14 +905,20 @@ fn build_from(
             schema.dictionary_sources.insert(id.clone(), inputs);
         }
     }
-    let total_size = collector
-        .files
-        .values()
-        .map(BundleFile::len)
-        .chain(assets.values().copied())
-        .sum();
     let mut files: Vec<_> = collector.files.keys().chain(assets.keys()).cloned().collect();
     files.sort();
+    let file_entries: Vec<UploadBundleFile> = files
+        .iter()
+        .map(|name| UploadBundleFile {
+            name: name.clone(),
+            size: collector
+                .files
+                .get(name)
+                .map(BundleFile::len)
+                .unwrap_or_else(|| assets[name]),
+        })
+        .collect();
+    let total_size = file_entries.iter().map(|entry| entry.size).sum();
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -941,6 +955,7 @@ fn build_from(
     Ok(UploadBundle {
         bytes,
         files,
+        file_entries,
         total_size,
         sha256,
         schemas: collector.schemas,

@@ -20,8 +20,8 @@ Linux 入口是 `src/main.rs`：
 
 - Linux 平台编排：`crates/keytao-linux-ime/src/main.rs`
 - Linux runtime alias：`crates/keytao-linux-ime/src/engine.rs`
-- 通用 librime runtime/wrapper：`crates/keytao-core/src/lib.rs`
-- `ImeState` / `Candidate` / `KeyProcessResult`：`crates/keytao-core/src/lib.rs`
+- 通用 librime runtime/wrapper：`crates/keytao-core/src/runtime/` / `crates/keytao-core/src/rime/`
+- `ImeState` / `Candidate` / `KeyProcessResult`：`crates/keytao-core/src/state.rs`
 - librime 调用点：`keytao_core::deploy()` 里的 `setup()`、`initialize()`、`full_deploy_and_wait()`，以及 `Engine::process_key_result()` 里的 `session.process_key(KeyEvent::new(...))`
 - 候选窗像素渲染：`crates/keytao-linux-ime/src/panel.rs`
 
@@ -36,7 +36,7 @@ flowchart TD
     Main["Linux daemon entry<br/>crates/keytao-linux-ime/src/main.rs"]
     CoreEngine["CoreEngine / ImeSession aliases<br/>crates/keytao-linux-ime/src/engine.rs"]
     Runtime["ImeRuntime / ImeRuntimeSession<br/>keytao-core"]
-    Core["通用层 keytao-core<br/>crates/keytao-core/src/lib.rs"]
+    Core["通用层 keytao-core<br/>crates/keytao-core/src"]
     Librime["librime<br/>setup / initialize / process_key"]
     State["ImeState<br/>committed / preedit / candidates / ascii_mode"]
     Panel["PanelRenderer<br/>src/panel.rs"]

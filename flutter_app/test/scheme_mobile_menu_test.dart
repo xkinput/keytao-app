@@ -5,19 +5,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 void main() {
   testWidgets(
-    'scheme menu accepts touch across its 48px target after scrolling',
+    'scheme menu accepts touch across its whole target after scrolling',
     (tester) async {
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 844);
+      tester.view.physicalSize = const Size(390, 500);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final platform = defaultTargetPlatform == TargetPlatform.iOS
@@ -37,7 +37,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       final add = find.byKey(const ValueKey('add-scheme-button'));
-      expect(tester.widget<ActionButton>(add).iconOnly, true);
+      expect(tester.widget<AppIconButton>(add).label, '添加方案');
+      expect(tester.getSize(add).shortestSide, greaterThanOrEqualTo(44));
       final keytao = tester.getRect(
         find.byKey(const ValueKey('shelf-scheme-keytao')),
       );
@@ -45,61 +46,45 @@ void main() {
         find.byKey(const ValueKey('shelf-scheme-xmjd')),
       );
       expect(second.left, keytao.left);
-      expect(second.top - keytao.bottom, closeTo(8, .01));
-      final all = find.byKey(const ValueKey('scheme-tag-all'));
+      expect(second.top, keytao.bottom);
+      final all = segment('全部');
       final wubi = find.byKey(const ValueKey('shelf-scheme-local-rime-wubi86'));
       expect(wubi, findsNothing);
-      final recommended = find.byKey(const ValueKey('scheme-tag-recommended'));
-      await tester.drag(
-        recommended,
-        tester.getCenter(all) - tester.getCenter(recommended),
-      );
+      final recommended = segment('推荐');
+      await tester.tap(all);
       await tester.pumpAndSettle();
       for (final key in recommendedSchemes.keys) {
-        final repository = find.byKey(ValueKey('shelf-scheme-$key'));
-        expect(tester.getRect(repository).left, greaterThan(keytao.left));
-        expect(
-          find.descendant(
-            of: repository,
-            matching: find.byIcon(AppIcons.download),
-          ),
-          findsOneWidget,
+        final download = find.descendant(
+          of: find.byKey(ValueKey('shelf-scheme-$key')),
+          matching: find.widgetWithText(AppButton, '下载'),
         );
+        expect(download, findsOneWidget, reason: key);
       }
       await tester.tap(recommended);
       await tester.pumpAndSettle();
       expect(wubi, findsNothing);
-      final txjx = find.byKey(const ValueKey('shelf-scheme-txjx'));
-      final more = find.descendant(
-        of: txjx,
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.drag(
-        find.byKey(const ValueKey('scheme-shelf')),
-        const Offset(-160, 0),
-      );
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(more);
+      final more = schemeMore('txjx');
+      await tester.ensureVisible(schemeCard('txjx'));
       await tester.pumpAndSettle();
       final center = tester.getCenter(more);
-      for (final (dy, ms) in [(0.0, 50), (0.0, 550), (-23.0, 50), (23.0, 50)]) {
+      for (final (dy, ms) in [(0.0, 50), (0.0, 550), (-21.0, 50), (21.0, 50)]) {
         final finger = await tester.startGesture(center + Offset(0, dy));
         await tester.pump(Duration(milliseconds: ms));
         await finger.up();
         await tester.pumpAndSettle();
         expect(
-          find.widgetWithText(FItem, '仓库地址'),
+          menuLine('仓库地址'),
           findsOneWidget,
           reason: 'Touch for $ms ms at vertical offset $dy',
         );
         await tester.tapAt(const Offset(3, 3));
         await tester.pumpAndSettle();
-        expect(find.widgetWithText(FItem, '仓库地址'), findsNothing);
+        expect(find.text('仓库地址'), findsNothing);
       }
-      await tester.dragFrom(center, const Offset(-80, 0));
+      await tester.dragFrom(center, const Offset(0, -80));
       await tester.pumpAndSettle();
-      expect(tester.getCenter(more).dx, lessThan(center.dx));
-      expect(find.widgetWithText(FItem, '仓库地址'), findsNothing);
+      expect(tester.getCenter(more).dy, lessThan(center.dy));
+      expect(find.text('仓库地址'), findsNothing);
 
       final pinyin = find.byKey(const ValueKey('scheme-tag-pinyin'));
       final jiandao = find.byKey(const ValueKey('scheme-tag-jiandao'));
@@ -111,11 +96,90 @@ void main() {
       await tester.pump();
       await finger.up();
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(pinyin).dx, lessThan(tester.getTopLeft(jiandao).dx));
+      expect(
+        tester.getTopLeft(pinyin).dx,
+        lessThan(tester.getTopLeft(jiandao).dx),
+      );
     },
     variant: TargetPlatformVariant({
       TargetPlatform.iOS,
       TargetPlatform.android,
     }),
   );
+
+  testWidgets(
+    'scheme menu sheet closes when its card disappears while open',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 500);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final platform = defaultTargetPlatform == TargetPlatform.iOS
+          ? BridgePlatform.ios
+          : BridgePlatform.android;
+      final controller = _LiveController(platform);
+      addTearDown(controller.dispose);
+      const gitKey = 'local-git-moran';
+      controller.installedPackages = [
+        ...controller.installedPackages,
+        const InstalledPackageDto(
+          schemeKey: gitKey,
+          source: 'git',
+          displayName: '魔然',
+          version: '2026.11.02',
+          active: false,
+          hasPackageZip: true,
+          supportsUserWords: true,
+          git: GitSchemeConfigDto(
+            repoUrl: 'https://github.com/rimeinn/rime-moran',
+            mode: 'release',
+          ),
+        ),
+      ];
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => SingleChildScrollView(
+                child: SchemeLibrarySections(controller: controller),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(schemeCard(gitKey));
+      await tester.pumpAndSettle();
+      await tester.tap(schemeMore(gitKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(DialogPane), findsOneWidget);
+      expect(menuLine('仓库地址'), findsOneWidget);
+
+      controller.update(() {
+        controller.installedPackages = [
+          for (final p in controller.installedPackages)
+            if (p.schemeKey != gitKey) p,
+        ];
+      });
+      await tester.pumpAndSettle();
+      expect(schemeCard(gitKey), findsNothing);
+      expect(find.byType(DialogPane), findsNothing);
+      expect(find.text('仓库地址'), findsNothing);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.android,
+    }),
+  );
+}
+
+class _LiveController extends ViewController {
+  _LiveController(super.platform);
+
+  void update(VoidCallback change) {
+    change();
+    notifyListeners();
+  }
 }

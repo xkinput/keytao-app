@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -7,12 +6,17 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
-import 'package:keytao/src/ui/color_picker.dart';
 import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart'
+    show AppButton, AppIconButton, DialogPane;
+import 'package:keytao/src/ui/features/about/logs_page.dart' show LogsPage;
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/theme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/theme_library.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'scheme_menu.dart';
+import 'skin_fixture.dart' show byLabel;
 import 'view_fixture.dart';
 
 class _EditingController extends ViewController {
@@ -45,7 +49,6 @@ class _EditingController extends ViewController {
 
 class _ThemePresetApi implements RustLibApi {
   String current = 'default';
-  final motionChanges = <bool>[];
   final copied = <String>[];
 
   @override
@@ -63,11 +66,6 @@ class _ThemePresetApi implements RustLibApi {
         shareString: '',
         useFile: true,
       );
-
-  @override
-  Future<void> crateApiCoreSetReduceMotion({required bool enabled}) async {
-    motionChanges.add(enabled);
-  }
 
   @override
   Future<List<ThemeSummaryDto>> crateApiCoreGetThemeLibrary() async => [
@@ -167,7 +165,9 @@ Future<void> _pump(WidgetTester tester, ViewController c, Size size) async {
 }
 
 void main() {
-  testWidgets('theme card menus act on the selected card without applying it', (tester) async {
+  testWidgets('theme card menus act on the selected card without applying it', (
+    tester,
+  ) async {
     final api = _ThemePresetApi();
     RustLib.initMock(api: api);
     addTearDown(RustLib.dispose);
@@ -177,7 +177,12 @@ void main() {
       KeyTaoTheme(
         platform: BridgePlatform.macOs,
         home: FScaffold(
-          child: ThemeLibrarySection(controller: controller, quickSwitch: true),
+          child: SingleChildScrollView(
+            child: ThemeLibrarySection(
+              controller: controller,
+              quickSwitch: true,
+            ),
+          ),
         ),
       ),
     );
@@ -187,9 +192,8 @@ void main() {
       await tester.tap(target);
       await tester.pumpAndSettle();
     }
-    Finder action(String label) => find.byWidgetPredicate(
-      (widget) => widget is Icon && widget.semanticLabel == label,
-    );
+
+    const action = byLabel;
     await tap(action('默认 主题操作'));
     await tap(find.text('复制'));
     await tap(action('薄荷 主题操作'));
@@ -200,12 +204,13 @@ void main() {
     expect(controller.exports, ['mint']);
     await tap(action('薄荷 主题操作'));
     await tap(find.text('移出主题库'));
-    expect(find.byType(FProgress), findsNothing);
+    // Asks first.
+    expect(find.text('移出内置主题'), findsOneWidget);
     expect(controller.hidden, isEmpty);
-    await tap(find.text('移出主题库'));
+    await tap(find.widgetWithText(AppButton, '移出主题库'));
     expect(controller.hidden, {'mint'});
     expect(action('薄荷 主题操作'), findsNothing);
-    await tap(action('恢复内置主题'));
+    await tap(action('主题库操作'));
     await tap(find.text('恢复 薄荷'));
     expect(action('薄荷 主题操作'), findsOneWidget);
     expect(api.current, 'default');
@@ -213,55 +218,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets(
-    'settings motion setting keeps the navigator and honors system preference',
-    (tester) async {
-      final api = _ThemePresetApi();
-      RustLib.initMock(api: api);
-      addTearDown(RustLib.dispose);
-      final c = ViewController(BridgePlatform.ios)
-        ..activePage = AppPage.settings;
-      await _pump(tester, c, const Size(390, 844));
-      final navigator = find.byType(Navigator);
-      final original = tester.state<NavigatorState>(navigator);
-      bool effective() =>
-          MediaQuery.disableAnimationsOf(tester.element(navigator));
-      final setting = find.ancestor(
-        of: find.text('减少动画'),
-        matching: find.byType(SwitchSetting),
-      );
-      final toggle = find.descendant(
-        of: setting,
-        matching: find.byType(FSwitch),
-      );
-
-      expect(find.text('显示网站'), findsNothing);
-      expect(c.reduceMotion, isFalse);
-      expect(effective(), isFalse);
-      await tester.ensureVisible(toggle);
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-      expect(c.reduceMotion, isTrue);
-      expect(effective(), isTrue);
-      expect(tester.state<NavigatorState>(navigator), same(original));
-
-      final dispatcher = tester.binding.platformDispatcher;
-      dispatcher.accessibilityFeaturesTestValue =
-          const FakeAccessibilityFeatures(disableAnimations: true);
-      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
-      await tester.pumpAndSettle();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
-      expect(c.reduceMotion, isFalse);
-      expect(effective(), isTrue);
-      expect(api.motionChanges, [true, false]);
-      expect(tester.state<NavigatorState>(navigator), same(original));
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-  );
-
-  testWidgets('applying a keyboard theme on the skin page tints app colors', (
+  testWidgets('applying a keyboard theme leaves the app colors alone', (
     tester,
   ) async {
     final api = _ThemePresetApi();
@@ -272,18 +229,21 @@ void main() {
     await _pump(tester, controller, const Size(390, 844));
     final library = find.byType(ThemeLibrarySection);
     final originalContext = tester.element(library);
-    expect(ChromeAccent.of(originalContext), ChromeAccent.defaultColor);
-    final originalGround = AppPalette.of(originalContext).ground;
+    expect(
+      AppPalette.of(originalContext),
+      same(AppPalette.resolve(Brightness.light)),
+    );
     final mint = find.descendant(of: library, matching: find.text('薄荷'));
     await tester.ensureVisible(mint);
+    await tester.pump();
     await tester.tap(mint);
     await tester.pumpAndSettle();
     expect(api.current, 'mint');
     expect(controller.uiSettings?.accentColor, '#178E73');
     final context = tester.element(library);
-    expect(ChromeAccent.of(context), const Color(0xFF178E73));
-    expect(AppPalette.of(context).ground, isNot(originalGround));
-    expect(Theme.of(context).brightness, Brightness.dark);
+    // The mock saves 外观 = dark along with the theme; only that shows.
+    expect(AppPalette.of(context), same(AppPalette.resolve(Brightness.dark)));
+    expect(context.theme.colors.primary, AppPalette.accent);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
@@ -292,30 +252,34 @@ void main() {
       final c = ViewController(BridgePlatform.macOs)
         ..activePage = AppPage.input;
       await _pump(tester, c, size);
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('scheme-package-keytao')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(AppStrings.changelog));
-      await tester.pumpAndSettle();
-      expect(find.byType(FDialog), findsOneWidget);
+      await openSchemeMenu(tester, 'keytao');
+      await tapMenuLine(tester, AppStrings.changelog);
+      expect(find.byType(DialogPane), findsOneWidget);
       expect(find.text(c.changelogBody!), findsOneWidget);
       await tester.tap(find.text(AppStrings.close));
       await tester.pumpAndSettle();
-      final logs = find.descendant(of: find.byKey(const PageStorageKey('ime')), matching: find.text(AppStrings.operationLogCount(c.operationLogCount)));
+      final logs = find.descendant(
+        of: find.byKey(const PageStorageKey('ime')),
+        matching: find.text(AppStrings.operationLogCount(c.operationLogCount)),
+      );
       await tester.ensureVisible(logs);
+      await tester.pump();
       await tester.tap(logs);
       await tester.pumpAndSettle();
-      expect(find.text(AppStrings.operationLogs), findsOneWidget);
-      await tester.tap(find.text(AppStrings.clearOperationLogs));
+      // The log is a page of its own.
+      expect(find.byType(LogsPage), findsOneWidget);
+      expect(find.text(AppStrings.operationLogs), findsWidgets);
+      await tester.tap(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is AppIconButton &&
+              widget.label == AppStrings.clearOperationLogs,
+        ),
+      );
       await tester.pumpAndSettle();
+      await answer(tester, AppStrings.clear);
       expect(c.operationLogs, isEmpty);
       expect(find.text(AppStrings.noLogs), findsOneWidget);
-      await tester.tap(find.text(AppStrings.close));
-      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
@@ -328,23 +292,23 @@ void main() {
       ..activePage = AppPage.skin;
     await _pump(tester, c, const Size(720, 520));
     final picker = find.descendant(
-      of: find.byType(AccentPicker),
-      matching: find.byIcon(AppIcons.colorPicker),
+      of: find.byType(AccentPicker, skipOffstage: false),
+      matching: find.byIcon(AppIcons.colorPicker, skipOffstage: false),
+      skipOffstage: false,
     );
     await tester.ensureVisible(picker);
+    await tester.pumpAndSettle();
     await tester.tap(picker);
     await tester.pumpAndSettle();
     final field = find.descendant(
-      of: find.widgetWithText(FTextField, 'HEX'),
+      of: find.byKey(const ValueKey('theme-color-popup')),
       matching: find.byType(EditableText),
     );
     await tester.enterText(field, '#GGGGGG');
     await tester.pump();
     expect(
       tester
-          .widget<FButton>(
-            find.widgetWithText(FButton, AppStrings.apply),
-          )
+          .widget<AppButton>(find.widgetWithText(AppButton, AppStrings.apply))
           .onPress,
       isNull,
     );
@@ -358,48 +322,19 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets(
-    'mobile keyboard height commits a five percent step after dragging',
-    (tester) async {
-      final c = _EditingController(BridgePlatform.android)..activePage = AppPage.settings;
-      await _pump(tester, c, const Size(400, 860));
-      final row = find.widgetWithText(SliderSetting, AppStrings.keyboardHeight);
-      await tester.ensureVisible(row);
-      await tester.pumpAndSettle();
-      final slider = find.descendant(of: row, matching: find.byType(FSlider));
-      final rect = tester.getRect(slider);
-      final gesture = await tester.startGesture(
-        Offset(rect.left + rect.width / 3, rect.center.dy),
-      );
-      await gesture.moveTo(
-        Offset(rect.left + rect.width * .73, rect.center.dy),
-      );
-      await tester.pump();
-      expect(c.keyboardPatches, isEmpty);
-      await gesture.up();
-      await tester.pumpAndSettle();
-      final value = c.keyboardPatches.single['keyboardHeightScale'] as double;
-      expect(value, inInclusiveRange(85, 130));
-      expect(value % 5, 0);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.android),
-  );
-
   testWidgets('mobile phrases editor adds removes and reorders before saving', (
     tester,
   ) async {
     final c = _EditingController(BridgePlatform.android)
       ..activePage = AppPage.library;
     await _pump(tester, c, const Size(400, 860));
-    final row = find.widgetWithText(SettingRow, AppStrings.phrases);
+    final row = find.text(AppStrings.phrases);
     await tester.ensureVisible(row);
     await tester.pumpAndSettle();
-    await tester.tap(find.descendant(of: row, matching: find.text('编辑')));
+    await tester.tap(row);
     await tester.pumpAndSettle();
     final field = find.descendant(
-      of: find.byType(FDialog),
+      of: find.byType(DialogPane),
       matching: find.byType(EditableText),
     );
     await tester.enterText(field, '自定义');
@@ -409,7 +344,7 @@ void main() {
         .widget<ReorderableListView>(find.byType(ReorderableListView))
         .onReorderItem!(5, 0);
     await tester.pumpAndSettle();
-    await tester.tap(find.bySemanticsLabel('移除短语').first);
+    await tester.tap(find.bySemanticsLabel('移除短语，自定义'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -420,54 +355,7 @@ void main() {
       '稍等',
       '我在路上',
     ]);
-    expect(find.byType(FDialog), findsNothing);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
-
-  testWidgets('clipboard controls follow history and suggestion switches', (
-    tester,
-  ) async {
-    final c = _EditingController(BridgePlatform.android)..activePage = AppPage.settings;
-    await _pump(tester, c, const Size(400, 860));
-    SwitchSetting toggle(String label) =>
-        tester.widget<SwitchSetting>(find.widgetWithText(SwitchSetting, label));
-    SliderSetting slider(String label) =>
-        tester.widget<SliderSetting>(find.widgetWithText(SliderSetting, label));
-    for (final label in [
-      AppStrings.clipboardHistoryEnabled,
-      AppStrings.clipboardSuggestionEnabled,
-      AppStrings.clipboardReturnAfterPaste,
-      AppStrings.clipboardHideSensitive,
-    ]) {
-      expect(toggle(label).onChanged, isNotNull);
-      expect(toggle(label).hint, isNull);
-    }
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNotNull);
-    expect(
-      slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged,
-      isNotNull,
-    );
-
-    toggle(AppStrings.clipboardHistoryEnabled).onChanged!(false);
-    await tester.pumpAndSettle();
-    expect(toggle(AppStrings.clipboardHistoryEnabled).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardSuggestionEnabled).onChanged, isNull);
-    expect(toggle(AppStrings.clipboardReturnAfterPaste).onChanged, isNull);
-    expect(toggle(AppStrings.clipboardHideSensitive).onChanged, isNull);
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNull);
-    expect(slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged, isNull);
-    expect(c.androidSettings!.clipboardHideSensitive, isTrue);
-
-    toggle(AppStrings.clipboardHistoryEnabled).onChanged!(true);
-    await tester.pumpAndSettle();
-    toggle(AppStrings.clipboardSuggestionEnabled).onChanged!(false);
-    await tester.pumpAndSettle();
-    expect(slider(AppStrings.clipboardSuggestionTimeoutSec).onChanged, isNull);
-    expect(slider(AppStrings.clipboardHistoryLimit).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardReturnAfterPaste).onChanged, isNotNull);
-    expect(toggle(AppStrings.clipboardHideSensitive).onChanged, isNotNull);
-    expect(c.androidSettings!.clipboardSuggestionTimeoutSec, 30);
+    expect(find.byType(DialogPane), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));

@@ -1,11 +1,13 @@
 use super::*;
+use crate::english_mode::EnglishBackend;
+use serde_yaml::Value;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely() {
     const CHILD: &str = "KEYTAO_DESKTOP_SCOPE_TEST_ROOT";
-    const NAME: &str = "desktop::desktop_deploy_tests::desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely";
+    const NAME: &str = "rime::deploy::desktop_deploy_tests::desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely";
     let Some(root) = std::env::var_os(CHILD) else {
         let root = std::env::temp_dir().join(format!(
             "keytao-desktop-scope-{}-{}",
@@ -22,7 +24,8 @@ fn desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -83,7 +86,7 @@ fn desktop_deploy_rebuilds_only_changed_schemas_and_falls_back_safely() {
         deploy_for_process(
             root.to_string_lossy().into_owned(),
             root.to_string_lossy().into_owned(),
-            DeployProcess::DeployChild,
+            DeployProcess::PublicDeploy,
         )
         .unwrap()
     };

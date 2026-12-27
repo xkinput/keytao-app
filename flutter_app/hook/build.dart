@@ -37,7 +37,8 @@ void main(List<String> args) async {
         // Rust links for iOS 10 by default; the static Rime libraries need the
         // app's deployment target (___chkstk_darwin is missing before iOS 12).
         if (code.targetOS == OS.iOS)
-          'IPHONEOS_DEPLOYMENT_TARGET': '${code.iOS.targetVersion}.0',
+          'IPHONEOS_DEPLOYMENT_TARGET':
+              '${code.iOS.deploymentVersion.major}.${code.iOS.deploymentVersion.minor}',
       },
     ).run(input: input, output: output);
 

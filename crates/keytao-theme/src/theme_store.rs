@@ -3,6 +3,7 @@
 
 use crate::{
     material_you::{material_you_source, normalize_palette, MAX_PALETTE_BYTES, SYSTEM_THEME_ID},
+    mobile_theme::{composite_over, relative_luminance, rgba_value},
     share::{
         canonical_source_json, decode_theme_share, encode_theme_share, export_theme_source_json,
         resolve_import_conflict, ThemeImportDisposition, ThemeImportResolution,
@@ -12,7 +13,7 @@ use crate::{
         compile_theme, merge, parse_local_theme_source, parse_theme_source_yaml,
         resolve_theme_source, resolved_to_flat, ThemeSource,
     },
-    EffectiveColorScheme, UiColorScheme,
+    EffectiveColorScheme, ResolvedImeTheme, UiColorScheme,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -26,10 +27,24 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// The first v2 migration always uses this editable source identity.
 pub const CURRENT_THEME_ID: &str = "my.current";
-pub const DEFAULT_THEME_ID: &str = "keytao.default";
+const MIGRATED_THEME_NAME: &str = "Current theme";
+pub use crate::default_look::{DEFAULT_ACCENT, DEFAULT_THEME_ID};
+/// The default until 3.0. Whoever chose it or changed it keeps it.
+const LEGACY_DEFAULT_THEME_ID: &str = "keytao.default";
+/// 系统默认: stored as this id, resolved to the preset of the running system.
+pub const SYSTEM_DEFAULT_THEME_ID: &str = "keytao.system";
 const BUILT_IN_THEMES: &[(&str, &str)] = &[
-    (DEFAULT_THEME_ID, r#"{"version":3,"meta":{"id":"keytao.default","name":"默认","appearance":"both"}}"#),
+    // `parse_built_in_theme` fills in the empty ones.
+    (DEFAULT_THEME_ID, ""),
     (SYSTEM_THEME_ID, r#"{"version":3,"meta":{"id":"keytao.material-you","name":"Material You","appearance":"both"}}"#),
+    (SYSTEM_DEFAULT_THEME_ID, ""),
+    ("keytao.ios", include_str!("../presets/ios.yaml")),
+    ("keytao.macos", include_str!("../presets/macos.yaml")),
+    ("keytao.android", include_str!("../presets/android.yaml")),
+    ("keytao.windows", include_str!("../presets/windows.yaml")),
+    ("keytao.gnome", include_str!("../presets/gnome.yaml")),
+    ("keytao.kde", include_str!("../presets/kde.yaml")),
+    (LEGACY_DEFAULT_THEME_ID, r#"{"version":3,"meta":{"id":"keytao.default","name":"默认（旧版）","appearance":"both"}}"#),
     ("keytao.windows11", include_str!("../presets/windows11.yaml")),
     ("keytao.calm", include_str!("../presets/calm.yaml")),
     ("keytao.minimal", include_str!("../presets/minimal.yaml")),
@@ -147,7 +162,101 @@ fn built_in_theme() -> ThemeSource {
     parse_built_in_theme(DEFAULT_THEME_ID, BUILT_IN_THEMES[0].1)
 }
 
+/// What a theme draws in both appearances, without the local settings.
+fn look(source: &ThemeSource) -> [Value; 2] {
+    [EffectiveColorScheme::Light, EffectiveColorScheme::Dark].map(|scheme| {
+        let theme = resolve_theme_source(source, scheme);
+        json!([resolved_to_flat(&theme), theme.mobile, theme.ui.effective_color_scheme])
+    })
+}
+
+/// Whether nobody chose a theme yet: there is no theme id, or only the source that the first
+/// start of an earlier version wrote by itself, and it still looks like the default of then.
+/// An own accent, radius, font or color is a choice, and so is picking that default.
+fn is_unchosen(theme_path: &Path, base: &Value) -> Result<bool, String> {
+    if base.as_object().is_some_and(Map::is_empty) {
+        return Ok(true);
+    }
+    let yaml = value_yaml(base)?;
+    match base.get("themeId").and_then(Value::as_str) {
+        None => (),
+        Some(CURRENT_THEME_ID) => {
+            if let Ok(source) = read_source(theme_path, CURRENT_THEME_ID) {
+                return Ok(looks_untouched(&source) && !compiled_theme_has_manual_edits(&source, &yaml)?);
+            }
+        }
+        Some(_) => return Ok(false),
+    }
+    Ok(draws_old_default(|scheme| crate::resolve_compiled_theme_yaml(&yaml, scheme)))
+}
+
+fn looks_untouched(source: &ThemeSource) -> bool {
+    source.name() == MIGRATED_THEME_NAME
+        && draws_old_default(|scheme| resolve_theme_source(source, scheme))
+}
+
+/// A fixed light or dark setting of then was written into both appearances.
+fn draws_old_default(draw: impl Fn(EffectiveColorScheme) -> ResolvedImeTheme) -> bool {
+    const SCHEMES: [EffectiveColorScheme; 2] = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark];
+    let colors = |mut theme: ResolvedImeTheme| {
+        // The only field that stays with the appearance.
+        theme.mobile["isDark"].take();
+        json!([resolved_to_flat(&theme), theme.mobile])
+    };
+    let old = SCHEMES.map(|scheme| colors(crate::resolve_compiled_theme_yaml("", scheme)));
+    SCHEMES.into_iter().all(|scheme| old.contains(&colors(draw(scheme))))
+}
+
+/// The default look while nobody chose a theme. An unreadable store counts as a choice.
+pub(crate) fn unchosen_theme(
+    theme_path: Option<&Path>,
+    base: &Value,
+    system_scheme: EffectiveColorScheme,
+) -> Option<ResolvedImeTheme> {
+    let unchosen = theme_path.map_or(Ok(true), |path| is_unchosen(path, base));
+    if !unchosen.unwrap_or(false) {
+        return None;
+    }
+    let local = crate::resolve_legacy_theme_yaml(&value_yaml(base).ok()?, system_scheme).ui;
+    let mut theme = resolve_theme_source(&built_in_theme(), local.effective_color_scheme);
+    let crate::UiTheme { accent_color, corner_radius, background_color, .. } = theme.ui;
+    theme.ui = crate::UiTheme { accent_color, corner_radius, background_color, ..local };
+    Some(theme)
+}
+
+fn system_preset_for(os: &str, desktop: &str) -> &'static str {
+    match os {
+        "android" => "keytao.android",
+        "ios" => "keytao.ios",
+        "macos" => "keytao.macos",
+        "windows" => "keytao.windows",
+        // A colon-separated list, for example "ubuntu:GNOME".
+        _ if desktop.split(':').any(|name| name.eq_ignore_ascii_case("kde")) => "keytao.kde",
+        _ => "keytao.gnome",
+    }
+}
+
+/// The preset behind `keytao.system` on this device; every other id is its own.
+fn concrete_id(id: &str) -> &str {
+    if id != SYSTEM_DEFAULT_THEME_ID {
+        return id;
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    system_preset_for(std::env::consts::OS, &desktop)
+}
+
 fn parse_built_in_theme(id: &str, yaml: &str) -> ThemeSource {
+    if id == DEFAULT_THEME_ID {
+        return crate::default_look::source();
+    }
+    if id == SYSTEM_DEFAULT_THEME_ID {
+        let preset = concrete_id(id);
+        let yaml = built_in_yaml(preset).expect("system preset is built in");
+        let mut value = parse_built_in_theme(preset, yaml).value;
+        value["meta"]["id"] = json!(id);
+        value["meta"]["name"] = json!("系统默认");
+        return parse_source_value(value).expect("built-in theme source is valid");
+    }
     let source = parse_theme_source_yaml(yaml).expect("built-in theme source is valid");
     assert_eq!(source.id(), id);
     source
@@ -299,16 +408,6 @@ fn installed_sources(theme_path: &Path) -> Result<Vec<ThemeSource>, String> {
     Ok(sources)
 }
 
-fn rgba_from_json(value: &Value) -> Option<crate::RgbaColor> {
-    let map = value.as_object()?;
-    Some(crate::RgbaColor {
-        red: map.get("red")?.as_u64()?.min(255) as u8,
-        green: map.get("green")?.as_u64()?.min(255) as u8,
-        blue: map.get("blue")?.as_u64()?.min(255) as u8,
-        alpha: map.get("alpha")?.as_u64()?.min(255) as u8,
-    })
-}
-
 fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePreviewColors {
     let resolved = resolve_theme_source(source, scheme);
     let hex = |color: crate::RgbaColor| {
@@ -317,13 +416,6 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
             color.red, color.green, color.blue, color.alpha
         )
     };
-    let luminance = |c: crate::RgbaColor| {
-        let ch = |v: u8| {
-            let s = v as f32 / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * ch(c.red) + 0.7152 * ch(c.green) + 0.0722 * ch(c.blue)
-    };
     let mut background = resolved.panel.background;
     let mut foreground = resolved.candidate.foreground;
     let backdrop = if scheme == EffectiveColorScheme::Dark {
@@ -331,30 +423,20 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
     } else {
         crate::RgbaColor { red: 255, green: 255, blue: 255, alpha: 255 }
     };
-    let composite = |fg: crate::RgbaColor, bg: crate::RgbaColor| -> crate::RgbaColor {
-        let a = fg.alpha as f32 / 255.0;
-        let inv = 1.0 - a;
-        crate::RgbaColor {
-            red: (fg.red as f32 * a + bg.red as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            green: (fg.green as f32 * a + bg.green as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            blue: (fg.blue as f32 * a + bg.blue as f32 * inv).round().clamp(0.0, 255.0) as u8,
-            alpha: 255,
-        }
-    };
     // When a light theme uses a dark desktop glass panel (e.g. liquid-glass),
     // show its light UI surface and foreground in the light swatch preview.
     if scheme == EffectiveColorScheme::Light
-        && luminance(composite(background, backdrop)) < 0.35
+        && relative_luminance(composite_over(background, backdrop)) < 0.35
         && resolved
             .ui
             .background_color
-            .is_some_and(|bg| luminance(bg) >= 0.5)
+            .is_some_and(|bg| relative_luminance(bg) >= 0.5)
     {
         background = resolved.ui.background_color.unwrap();
         if let Some(fg) = resolved
             .mobile
             .pointer("/candidateBar/foreground")
-            .and_then(rgba_from_json)
+            .and_then(rgba_value)
         {
             foreground = fg;
         }
@@ -365,9 +447,9 @@ fn preview_colors(source: &ThemeSource, scheme: EffectiveColorScheme) -> ThemePr
             .ui
             .background_color
             .filter(|bg| bg.alpha >= 220)
-            .unwrap_or_else(|| composite(background, backdrop));
+            .unwrap_or_else(|| composite_over(background, backdrop));
     } else if background.alpha < 255 {
-        background = composite(background, backdrop);
+        background = composite_over(background, backdrop);
     }
     ThemePreviewColors {
         background: hex(background),
@@ -406,10 +488,11 @@ pub fn list_themes(theme_path: &Path) -> Result<Vec<ThemeSummary>, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
-    let current = base
-        .get("themeId")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_THEME_ID);
+    let current = if is_unchosen(theme_path, &base)? {
+        DEFAULT_THEME_ID
+    } else {
+        base.get("themeId").and_then(Value::as_str).unwrap_or(LEGACY_DEFAULT_THEME_ID)
+    };
     installed_sources(theme_path)?
         .into_iter()
         .map(|source| {
@@ -445,6 +528,10 @@ fn write_compiled(theme_path: &Path, source: &ThemeSource, base: &Value) -> Resu
     check_store_path(theme_path, theme_path)?;
     let compiled = compile_theme(source, &value_yaml(base)?)?;
     let compiled = serde_yaml::from_str(&compiled).map_err(|error| error.to_string())?;
+    // A built-in theme has no library file that would have created the directory.
+    if let Some(parent) = theme_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
     crate::write_theme_yaml_atomic(theme_path, &compiled)
 }
 
@@ -452,8 +539,12 @@ fn write_compiled(theme_path: &Path, source: &ThemeSource, base: &Value) -> Resu
 pub fn apply_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
-    let source = read_source(theme_path, id)?;
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    let mut source = read_source(theme_path, id)?;
+    // Picking the untouched look of an earlier version is a choice; its own id would not say so.
+    if id == CURRENT_THEME_ID && looks_untouched(&source) {
+        source = read_source(theme_path, LEGACY_DEFAULT_THEME_ID)?;
+    }
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     write_compiled(theme_path, &source, &read_base(theme_path)?)
 }
 
@@ -498,6 +589,7 @@ fn write_store_file_atomic(path: &Path, content: &str) -> Result<(), String> {
 /// Duplicate into the editable namespace without changing the active theme.
 pub fn duplicate_theme(theme_path: &Path, id: &str) -> Result<String, String> {
     let _lock = lock_store();
+    let id = concrete_id(id);
     let mut source = read_source(theme_path, id)?;
     let base = format!(
         "my.{}",
@@ -564,7 +656,7 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     let base = read_base(theme_path)?;
     if base.get("themeId").and_then(Value::as_str) == Some(id) {
         if read_source(theme_path, id).is_ok() {
-            resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+            resolve_manual_theme_edits_unlocked(theme_path)?;
         } else {
             backup_manual_theme(theme_path)?;
         }
@@ -575,6 +667,7 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
 
 pub fn export_theme(theme_path: &Path, id: &str) -> Result<ThemeExport, String> {
     let _lock = lock_store();
+    let id = concrete_id(id);
     let source = read_source(theme_path, id)?;
     let json = export_theme_source_json(&source)?;
     let share_string = encode_theme_share(&source)?;
@@ -662,7 +755,7 @@ pub fn import_theme(
         let base = read_base(theme_path)?;
         if base.get("themeId").and_then(Value::as_str) == Some(source.id()) {
             if read_source(theme_path, source.id()).is_ok() {
-                resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+                resolve_manual_theme_edits_unlocked(theme_path)?;
             } else {
                 backup_manual_theme(theme_path)?;
             }
@@ -681,14 +774,6 @@ pub fn import_theme(
         unknown: incoming.report.unknown,
         warnings: incoming.report.warnings,
     })
-}
-
-/// The App's conflict dialog defaults to preserving a manual edit as a new source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ManualThemeEditChoice {
-    #[default]
-    SaveAsNew,
-    Discard,
 }
 
 /// Migrate a local v2 document and pin every value changed by the new resolver.
@@ -785,6 +870,29 @@ fn source_path_from_base(theme_path: &Path, base: &Value) -> Result<Option<PathB
     Ok(Some(source_path(theme_path, source.id())))
 }
 
+/// The source behind what is drawn now, or `None` for an unmigrated v2 file.
+pub(crate) fn drawn_theme_source(
+    theme_path: Option<&Path>,
+) -> Result<Option<ThemeSource>, String> {
+    let Some(theme_path) = theme_path else {
+        return Ok(Some(built_in_theme()));
+    };
+    if is_unchosen(theme_path, &read_base(theme_path)?)? {
+        return Ok(Some(built_in_theme()));
+    }
+    read_current_theme_source(theme_path)
+}
+
+/// Whether nobody picked the shown accent: the system themes take it from the device, and the
+/// default look brings its own. A synced profile must not carry it to another theme.
+pub fn accent_comes_with_theme(theme_path: &Path, ui: &crate::UiTheme) -> bool {
+    let id = read_base(theme_path).map(|base| base["themeId"].clone()).unwrap_or_default();
+    id == SYSTEM_THEME_ID
+        || id == SYSTEM_DEFAULT_THEME_ID
+        || drawn_theme_source(Some(theme_path))
+            .is_ok_and(|source| source.is_some_and(|source| crate::default_look::brings_accent(&source.value, ui)))
+}
+
 /// Read the active v3 source without performing a migration or any writes.
 pub fn read_current_theme_source(theme_path: &Path) -> Result<Option<ThemeSource>, String> {
     let Some(path) = current_theme_source_path(theme_path)? else {
@@ -806,12 +914,13 @@ fn editor_snapshot_unlocked(
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
     let yaml = value_yaml(&base)?;
+    let unchosen = is_unchosen(theme_path, &base)?;
     let stored_source = read_current_theme_source(theme_path)?;
-    let has_stored_source = stored_source.is_some();
+    let has_stored_source = stored_source.is_some() && !unchosen;
     let mut source = match stored_source {
+        _ if unchosen => built_in_theme(),
         Some(source) => source,
-        None if base.as_object().is_some_and(Map::is_empty) => built_in_theme(),
-        None => migrate_v2_theme(&yaml, CURRENT_THEME_ID, "Current theme")?,
+        None => migrate_v2_theme(&yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME)?,
     };
     if has_stored_source && compiled_theme_has_manual_edits(&source, &yaml)? {
         let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
@@ -859,13 +968,12 @@ pub fn update_theme_editor(
     // Validate before any migration, backup, or fork can write to the store.
     crate::editor::edit_theme_source_field(&built_in_theme(), target, path, value.clone())?;
     let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     let source = read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
     let mut next = crate::editor::edit_theme_source_field(&source, target, path, value)?;
     let changed = canonical_source_json(&source)? != canonical_source_json(&next)?;
     if changed && is_built_in(source.id()) {
-        let id = unused_copy_id(theme_path, &format!("my.{}", &source.id()[7..]))?;
-        let name = unused_copy_name(theme_path, source.name())?;
+        let (id, name) = fork_identity(theme_path, &source)?;
         next.value["meta"]["id"] = json!(id);
         next.value["meta"]["name"] = json!(name);
         next = parse_source_value(next.value)?;
@@ -910,7 +1018,8 @@ pub fn set_theme_editor_color_scheme(
 /// Perform or resume the one-time migration without replacing existing sources.
 /// Rebuild from the compiled appearance when the active source was removed.
 /// Also move a legacy keyboard block only when `keyboard.yaml` does not exist.
-pub fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
+#[cfg(test)]
+fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
     let _lock = lock_store();
     check_store_path(theme_path, theme_path)?;
     let (base, _) = read_base_for_update(theme_path)?;
@@ -921,6 +1030,11 @@ fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, Stri
     let theme_id = base.get("themeId").and_then(Value::as_str);
     if theme_id.and_then(built_in_yaml).is_some() {
         return Ok(false);
+    }
+    if is_unchosen(theme_path, base)? {
+        extract_legacy_keyboard(theme_path, base)?;
+        write_compiled(theme_path, &built_in_theme(), base)?;
+        return Ok(true);
     }
     // Every selectable keytao.* theme must be in BUILT_IN_THEMES or it resets here.
     if theme_id.is_some_and(is_built_in) {
@@ -945,13 +1059,13 @@ fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, Stri
     } else {
         CURRENT_THEME_ID.into()
     };
-    let source = migrate_v2_theme(&yaml, &id, "Current theme")?;
+    let source = migrate_v2_theme(&yaml, &id, MIGRATED_THEME_NAME)?;
     save_source_and_compile(theme_path, &source, base)?;
     Ok(true)
 }
 
 /// Refresh an installed source at App startup without overwriting manual edits.
-/// A conflicting compiled file is left intact for `resolve_manual_theme_edits`.
+/// A conflicting compiled file is left intact for `resolve_manual_theme_edits_unlocked`.
 pub fn refresh_current_theme(theme_path: &Path) -> Result<bool, String> {
     let _lock = lock_store();
     refresh_current_theme_unlocked(theme_path)
@@ -1072,22 +1186,11 @@ pub fn compiled_theme_has_manual_edits(
     Ok(false)
 }
 
-/// Resolve a compiled-file conflict. `SaveAsNew` preserves the current v2 look;
-/// `Discard` reapplies the existing source. Return the active source path.
-/// Unrepresentable edits are backed up beside the compilation and logged before
-/// reapplying the source. A failed backup leaves the original files untouched.
-pub fn resolve_manual_theme_edits(
-    theme_path: &Path,
-    choice: ManualThemeEditChoice,
-) -> Result<PathBuf, String> {
-    let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, choice)
-}
-
-fn resolve_manual_theme_edits_unlocked(
-    theme_path: &Path,
-    choice: ManualThemeEditChoice,
-) -> Result<PathBuf, String> {
+/// Resolve a compiled-file conflict by saving the current v2 look as a new source.
+/// Return the active source path. Unrepresentable edits are backed up beside the
+/// compilation and logged before reapplying the source. A failed backup leaves the
+/// original files untouched.
+fn resolve_manual_theme_edits_unlocked(theme_path: &Path) -> Result<PathBuf, String> {
     check_store_path(theme_path, theme_path)?;
     let (mut base, backup) = read_base_for_update(theme_path)?;
     if migrate_theme_from_base(theme_path, &base)? {
@@ -1101,24 +1204,19 @@ fn resolve_manual_theme_edits_unlocked(
         }
         return Ok(source_path(theme_path, source.id()));
     }
-    let next = match choice {
-        ManualThemeEditChoice::Discard => source,
-        ManualThemeEditChoice::SaveAsNew => {
-            let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
-            match preserve_manual_changes(source.clone(), &base, &id) {
-                Ok(copy) => copy,
-                Err(error) => {
-                    let backup = match &backup {
-                        Some(path) => path.clone(),
-                        None => backup_manual_theme(theme_path)?,
-                    };
-                    eprintln!(
-                        "Warning: {error}; manual theme backed up to {}; continuing from the source",
-                        backup.display()
-                    );
-                    source
-                }
-            }
+    let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
+    let next = match preserve_manual_changes(source.clone(), &base, &id) {
+        Ok(copy) => copy,
+        Err(error) => {
+            let backup = match &backup {
+                Some(path) => path.clone(),
+                None => backup_manual_theme(theme_path)?,
+            };
+            eprintln!(
+                "Warning: {error}; manual theme backed up to {}; continuing from the source",
+                backup.display()
+            );
+            source
         }
     };
     save_source_and_compile(theme_path, &next, &base)?;
@@ -1289,7 +1387,7 @@ pub(crate) fn write_source_settings(
     changed_fields: Option<u8>,
 ) -> Result<(), String> {
     let _lock = lock_store();
-    resolve_manual_theme_edits_unlocked(theme_path, ManualThemeEditChoice::SaveAsNew)?;
+    resolve_manual_theme_edits_unlocked(theme_path)?;
     let mut source =
         read_current_theme_source(theme_path)?.ok_or("Missing current theme source")?;
     let built_in = is_built_in(source.id()).then(|| source.clone());
@@ -1315,18 +1413,8 @@ pub(crate) fn write_source_settings(
         )?
     };
     if let Some(original) = built_in {
-        let changed = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark]
-            .into_iter()
-            .any(|scheme| {
-                let before = resolve_theme_source(&original, scheme);
-                let after = resolve_theme_source(&source, scheme);
-                resolved_to_flat(&before) != resolved_to_flat(&after)
-                    || before.mobile != after.mobile
-                    || before.ui.effective_color_scheme != after.ui.effective_color_scheme
-            });
-        if changed {
-            let id = unused_copy_id(theme_path, &format!("my.{}", &source.id()[7..]))?;
-            let name = unused_copy_name(theme_path, original.name())?;
+        if look(&original) != look(&source) {
+            let (id, name) = fork_identity(theme_path, &original)?;
             source.value["meta"]["id"] = json!(id);
             source.value["meta"]["name"] = json!(name);
             source = parse_source_value(source.value)?;
@@ -1362,6 +1450,7 @@ pub(crate) fn edit_source_settings(
     let accent = accent_color.map(|s| if s.is_empty() { Value::Null } else { s.into() });
     let radius = corner_radius.map(|r| r.map_or(Value::Null, Value::from));
     let background = background_color.map(|s| if s.is_empty() { Value::Null } else { s.into() });
+    let before = source.value.clone();
     for (key, value) in [
         ("accentColor", accent),
         ("cornerRadius", radius),
@@ -1392,6 +1481,7 @@ pub(crate) fn edit_source_settings(
                         let next = replace_background_rgb(previous, &value);
                         set_optional(layer, &["pc", "panel", "background"], Some(next));
                     }
+                    remove_field(layer, &["pc", "panel", "backgroundGradient"]);
                 }
                 "cornerRadius" => remove_field(layer, &["pc", "panel", "cornerRadius"]),
                 "accentColor" => {
@@ -1418,6 +1508,7 @@ pub(crate) fn edit_source_settings(
             source.value["pc"][section][key] = value;
         }
     }
+    crate::default_look::follow_controls(&before, &mut source.value);
     parse_source_value(source.value)
 }
 
@@ -1569,6 +1660,13 @@ fn unused_copy_name(theme_path: &Path, original_name: &str) -> Result<String, St
         }
     }
     unreachable!()
+}
+
+/// The id and name an edited built-in continues under.
+fn fork_identity(theme_path: &Path, built_in: &ThemeSource) -> Result<(String, String), String> {
+    let source = read_source(theme_path, concrete_id(built_in.id()))?;
+    let id = unused_copy_id(theme_path, &format!("my.{}", &source.id()[7..]))?;
+    Ok((id, unused_copy_name(theme_path, source.name())?))
 }
 
 fn read_base(path: &Path) -> Result<Value, String> {
@@ -1808,6 +1906,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn system_default_follows_the_system_and_the_desktop() {
+        for (os, desktop, id) in [
+            ("android", "", "keytao.android"),
+            ("ios", "", "keytao.ios"),
+            ("macos", "KDE", "keytao.macos"),
+            ("windows", "", "keytao.windows"),
+            ("linux", "KDE", "keytao.kde"),
+            ("linux", "plasma:kde", "keytao.kde"),
+            ("linux", "ubuntu:GNOME", "keytao.gnome"),
+            ("linux", "sway", "keytao.gnome"),
+            ("linux", "", "keytao.gnome"),
+        ] {
+            assert_eq!(system_preset_for(os, desktop), id, "{os} {desktop}");
+        }
+    }
+
+    #[test]
+    fn system_default_keeps_its_id_until_it_is_copied_or_edited() {
+        let dir = TempDir::new();
+        let theme = dir.theme();
+        let preset = concrete_id(SYSTEM_DEFAULT_THEME_ID);
+        let system = preset.strip_prefix("keytao.").unwrap();
+        let name = parse_built_in_theme(preset, built_in_yaml(preset).unwrap()).name().to_owned();
+        let renderer = |theme: &Path| {
+            let scheme = EffectiveColorScheme::Dark;
+            crate::resolved_renderer_theme_json(
+                &crate::resolve_theme_from_paths_with_system_scheme(None, Some(theme), scheme),
+            )
+            .unwrap()
+        };
+
+        apply_theme(&theme, preset).unwrap();
+        let expected = renderer(&theme);
+        apply_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap();
+        assert_eq!(renderer(&theme), expected);
+        assert!(!refresh_current_theme(&theme).unwrap());
+        let listed = list_themes(&theme).unwrap();
+        let entry = listed.iter().find(|entry| entry.id == SYSTEM_DEFAULT_THEME_ID).unwrap();
+        assert_eq!((entry.name.as_str(), entry.category.as_str()), ("系统默认", "solid"));
+        assert!(entry.built_in && entry.current);
+
+        // The preset of another system, as left behind by a synced file or the last desktop.
+        let other = if system == "kde" { "keytao.gnome" } else { "keytao.kde" };
+        let mut stale = parse_built_in_theme(other, built_in_yaml(other).unwrap()).value;
+        stale["meta"]["id"] = json!(SYSTEM_DEFAULT_THEME_ID);
+        let base = read_base(&theme).unwrap();
+        write_compiled(&theme, &parse_source_value(stale).unwrap(), &base).unwrap();
+        assert_ne!(renderer(&theme), expected);
+        assert!(refresh_current_theme(&theme).unwrap());
+        assert_eq!(renderer(&theme), expected);
+        assert_eq!(read_base(&theme).unwrap()["themeId"], SYSTEM_DEFAULT_THEME_ID);
+
+        let exported: Value =
+            serde_json::from_str(&export_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap().json).unwrap();
+        assert_eq!(exported["meta"]["id"], preset);
+        assert_eq!(exported["meta"]["name"], name);
+        let copy = duplicate_theme(&theme, SYSTEM_DEFAULT_THEME_ID).unwrap();
+        assert!(copy.starts_with(&format!("my.{system}")), "{copy}");
+
+        crate::write_theme_ui_to_path(&theme, UiColorScheme::Auto, Some("#8B5CF6".into())).unwrap();
+        let edited = read_current_theme_source(&theme).unwrap().unwrap();
+        assert!(edited.id().starts_with(&format!("my.{system}")), "{}", edited.id());
+        assert!(edited.name().starts_with(&name), "{}", edited.name());
+    }
+
+    #[test]
     fn system_palette_listed_after_sidecar() {
         let dir = TempDir::new();
         let theme = dir.theme();
@@ -1928,7 +2092,7 @@ pub(crate) mod tests {
     #[test]
     fn editor_store_roundtrips_each_section_and_keeps_variants_separate() {
         let dir = TempDir::new();
-        apply_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap();
+        apply_theme(&dir.theme(), LEGACY_DEFAULT_THEME_ID).unwrap();
         let initial_count = installed_sources(&dir.theme()).unwrap().len();
         let platform = crate::editor::EditorPlatform::Macos;
         let fields = [
@@ -2205,49 +2369,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manual_edit_detection_preserves_by_default_and_can_discard() {
-        for choice in [
-            ManualThemeEditChoice::default(),
-            ManualThemeEditChoice::Discard,
-        ] {
-            let dir = TempDir::new();
-            fs::write(dir.theme(), "version: 2\n").unwrap();
-            migrate_current_theme_once(&dir.theme()).unwrap();
-            let original = fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap();
-            let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
-            let mut base = read_base(&dir.theme()).unwrap();
-            let mut bad_hash = base.clone();
-            bad_hash["themeHash"] = Value::String("0000000000000000".into());
-            assert!(
-                !compiled_theme_has_manual_edits(&source, &value_yaml(&bad_hash).unwrap()).unwrap()
-            );
-            base["ui"]["hideCandidatePanel"] = Value::Bool(true);
-            assert!(
-                !compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap()
-            );
-            base["candidate"]["labelSuffix"] = Value::String(")".into());
-            fs::write(dir.theme(), value_yaml(&base).unwrap()).unwrap();
-            assert!(compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap());
-            let path = resolve_manual_theme_edits(&dir.theme(), choice).unwrap();
-            let new = read_current_theme_source(&dir.theme()).unwrap().unwrap();
-            let compiled = read_base(&dir.theme()).unwrap();
-            assert!(
-                !compiled_theme_has_manual_edits(&new, &value_yaml(&compiled).unwrap()).unwrap()
-            );
-            assert_eq!(
-                fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
-                original
-            );
-            match choice {
-                ManualThemeEditChoice::SaveAsNew => {
-                    assert_eq!(path.file_name().unwrap(), "my.current-2.yaml");
-                    assert_eq!(compiled["candidate"]["labelSuffix"], ")");
-                }
-                ManualThemeEditChoice::Discard => {
-                    assert_eq!(compiled["candidate"]["labelSuffix"], ".")
-                }
-            }
-        }
+    fn manual_edit_detection_preserves_edits_as_a_new_source() {
+        let dir = TempDir::new();
+        fs::write(dir.theme(), "version: 2\npanel: {gap: 5}\n").unwrap();
+        migrate_current_theme_once(&dir.theme()).unwrap();
+        let original = fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap();
+        let source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+        let mut base = read_base(&dir.theme()).unwrap();
+        let mut bad_hash = base.clone();
+        bad_hash["themeHash"] = Value::String("0000000000000000".into());
+        assert!(
+            !compiled_theme_has_manual_edits(&source, &value_yaml(&bad_hash).unwrap()).unwrap()
+        );
+        base["ui"]["hideCandidatePanel"] = Value::Bool(true);
+        assert!(
+            !compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap()
+        );
+        base["candidate"]["labelSuffix"] = Value::String(")".into());
+        fs::write(dir.theme(), value_yaml(&base).unwrap()).unwrap();
+        assert!(compiled_theme_has_manual_edits(&source, &value_yaml(&base).unwrap()).unwrap());
+        let path = resolve_manual_theme_edits_unlocked(&dir.theme()).unwrap();
+        let new = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+        let compiled = read_base(&dir.theme()).unwrap();
+        assert!(
+            !compiled_theme_has_manual_edits(&new, &value_yaml(&compiled).unwrap()).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
+            original
+        );
+        assert_eq!(path.file_name().unwrap(), "my.current-2.yaml");
+        assert_eq!(compiled["candidate"]["labelSuffix"], ")");
     }
 
     #[test]
@@ -2275,7 +2427,7 @@ pub(crate) mod tests {
                 .unwrap()
             })
             .collect();
-        resolve_manual_theme_edits(&dir.theme(), ManualThemeEditChoice::default()).unwrap();
+        resolve_manual_theme_edits_unlocked(&dir.theme()).unwrap();
         let copy = read_current_theme_source(&dir.theme()).unwrap().unwrap();
         assert_eq!(copy.value["meta"]["author"], "Author");
         assert_eq!(copy.value["future"]["keep"], true);
@@ -2349,7 +2501,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         fs::write(
             dir.theme(),
-            "version: 2\nui:\n  showTrayModeIndicator: false\n",
+            "version: 2\nui:\n  showTrayModeIndicator: false\npanel:\n  gap: 5\n",
         )
         .unwrap();
         migrate_current_theme_once(&dir.theme()).unwrap();
@@ -2546,7 +2698,7 @@ pub(crate) mod tests {
         .unwrap();
         for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
             let theme = resolve(scheme);
-            let defaults = crate::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            let defaults = crate::resolve_compiled_theme_yaml("", scheme);
             assert_eq!(theme.ui.corner_radius, None);
             assert_eq!(theme.ui.background_color, None);
             assert_eq!(theme.panel.corner_radius, defaults.panel.corner_radius);
@@ -2747,6 +2899,7 @@ pub(crate) mod tests {
     fn local_source_edits_recompile_without_forking_or_losing_changes() {
         for refresh in [false, true] {
             let dir = TempDir::new();
+            fs::write(dir.theme(), "panel: {gap: 5}\n").unwrap();
             migrate_current_theme_once(&dir.theme()).unwrap();
             let mut source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
             source.value["common"]["accentColor"] = json!("#00FF00FF");
@@ -2922,7 +3075,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap()
                 .name(),
-            "默认 2"
+            "默认（旧版） 2"
         );
         for id in ["../escape", "con.theme", "my.nul"] {
             fs::write(
@@ -3188,6 +3341,128 @@ pub(crate) mod tests {
         }
     }
 
+    fn drawn(theme: &Path) -> crate::ResolvedImeTheme {
+        crate::resolve_theme_from_paths_with_system_scheme(None, Some(theme), EffectiveColorScheme::Light)
+    }
+
+    fn drawn_as(theme: &Path, id: &str) -> bool {
+        let source = read_source(theme, id).unwrap();
+        let expected = resolve_theme_source(&source, EffectiveColorScheme::Light);
+        let theme = drawn(theme);
+        resolved_to_flat(&theme) == resolved_to_flat(&expected) && theme.mobile == expected.mobile
+    }
+
+    /// What the first start of an earlier version left behind.
+    fn migrated_by_earlier_version(dir: &TempDir, yaml: &str) {
+        fs::write(dir.theme(), yaml).unwrap();
+        let source = migrate_v2_theme(yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME).unwrap();
+        save_source_and_compile(&dir.theme(), &source, &yaml_object(yaml).unwrap()).unwrap();
+        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], CURRENT_THEME_ID);
+    }
+
+    #[test]
+    fn nobody_who_never_chose_a_theme_keeps_the_old_default() {
+        let flags = "version: 2\nui: {colorScheme: dark, hideCandidatePanel: true}\n";
+        for (migrated, yaml) in [(false, ""), (false, flags), (true, ""), (true, flags)] {
+            let dir = TempDir::new();
+            let theme = dir.theme();
+            if migrated {
+                migrated_by_earlier_version(&dir, yaml);
+            } else if !yaml.is_empty() {
+                fs::write(&theme, yaml).unwrap();
+            }
+            // Drawn before anything is written, and the library and the editor agree.
+            if yaml.is_empty() {
+                assert!(drawn_as(&theme, DEFAULT_THEME_ID), "{migrated}");
+            }
+            assert!(!drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
+            let current = |theme: &Path| {
+                list_themes(theme).unwrap().into_iter().find(|entry| entry.current).unwrap().id
+            };
+            assert_eq!(current(&theme), DEFAULT_THEME_ID);
+            let platform = crate::editor::EditorPlatform::Macos;
+            let editor: Value = serde_json::from_str(&get_theme_editor(&theme, platform).unwrap()).unwrap();
+            assert_eq!(editor["source"]["meta"]["id"], DEFAULT_THEME_ID);
+            let before = crate::resolved_theme_json(&drawn(&theme)).unwrap();
+            assert!(refresh_current_theme(&theme).unwrap());
+            assert!(!refresh_current_theme(&theme).unwrap());
+            assert_eq!(crate::resolved_theme_json(&drawn(&theme)).unwrap(), before);
+            assert_eq!(current(&theme), DEFAULT_THEME_ID);
+            if !yaml.is_empty() {
+                assert_eq!(drawn(&theme).ui.color_scheme, UiColorScheme::Dark);
+                assert!(drawn(&theme).ui.hide_candidate_panel);
+            }
+        }
+    }
+
+    #[test]
+    fn every_choice_of_an_earlier_version_keeps_its_look() {
+        for own in [
+            "ui: {accentColor: '#D87A32'}\n",
+            "ui: {cornerRadius: 4}\n",
+            "ui: {backgroundColor: '#1B2A22'}\n",
+            "font: {size: 20}\n",
+            "font: {family: 'Songti SC'}\n",
+            "panel: {orientation: vertical}\n",
+        ] {
+            for migrated in [false, true] {
+                let dir = TempDir::new();
+                let theme = dir.theme();
+                if migrated {
+                    migrated_by_earlier_version(&dir, own);
+                } else {
+                    fs::write(&theme, own).unwrap();
+                }
+                let old = crate::resolve_compiled_theme_yaml(
+                    &fs::read_to_string(&theme).unwrap(),
+                    EffectiveColorScheme::Light,
+                );
+                let old = crate::resolved_theme_json(&old).unwrap();
+                assert_eq!(crate::resolved_theme_json(&drawn(&theme)).unwrap(), old, "{own}");
+                refresh_current_theme(&theme).unwrap();
+                assert_eq!(read_base(&theme).unwrap()["themeId"], CURRENT_THEME_ID, "{own}");
+                assert_eq!(resolved_to_flat(&drawn(&theme))["candidate"]["labelSuffix"], ".", "{own}");
+            }
+        }
+        // A hand edit of the file that the first start wrote is a choice too.
+        let dir = TempDir::new();
+        migrated_by_earlier_version(&dir, "");
+        let mut edited = read_base(&dir.theme()).unwrap();
+        edited["panel"]["gap"] = json!(9);
+        fs::write(dir.theme(), value_yaml(&edited).unwrap()).unwrap();
+        assert_eq!(drawn(&dir.theme()).panel.gap, 9.0);
+        assert_eq!(drawn(&dir.theme()).candidate.label_suffix, ".");
+    }
+
+    #[test]
+    fn the_old_default_stays_when_it_was_picked() {
+        let dir = TempDir::new();
+        let theme = dir.theme();
+        apply_theme(&theme, LEGACY_DEFAULT_THEME_ID).unwrap();
+        refresh_current_theme(&theme).unwrap();
+        assert!(drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
+        // The untouched entry of an earlier version looks like it and is stored under its id.
+        migrated_by_earlier_version(&dir, "");
+        apply_theme(&theme, DEFAULT_THEME_ID).unwrap();
+        apply_theme(&theme, CURRENT_THEME_ID).unwrap();
+        refresh_current_theme(&theme).unwrap();
+        assert_eq!(read_base(&theme).unwrap()["themeId"], LEGACY_DEFAULT_THEME_ID);
+        assert!(drawn_as(&theme, LEGACY_DEFAULT_THEME_ID));
+    }
+
+    #[test]
+    fn an_accent_on_a_fresh_install_recolors_the_new_default() {
+        let dir = TempDir::new();
+        let theme = dir.theme();
+        crate::write_theme_ui_to_path(&theme, UiColorScheme::Auto, Some("#0F9F8F".into())).unwrap();
+        assert_eq!(read_base(&theme).unwrap()["themeId"], "my.standard-2");
+        let own = drawn(&theme);
+        let enter = &own.mobile["keyboard"]["keyTypes"]["enter"]["backgroundGradient"][0];
+        assert_eq!(rgba(enter), crate::parse_color("#0F9F8F").unwrap());
+        assert_eq!(own.candidate.label_suffix, "");
+        assert_eq!(own.panel.shadow_layers.len(), 2);
+    }
+
     #[test]
     fn embedded_presets_apply_and_keep_their_ids_on_restart() {
         let dir = TempDir::new();
@@ -3225,7 +3500,7 @@ pub(crate) mod tests {
     }
 
     fn rgba(value: &Value) -> crate::RgbaColor {
-        rgba_from_json(value).unwrap()
+        rgba_value(value).unwrap()
     }
 
     fn over(fg: crate::RgbaColor, bg: crate::RgbaColor) -> crate::RgbaColor {
@@ -3404,7 +3679,7 @@ pub(crate) mod tests {
         let solid_count = listed.iter().filter(|t| t.category == "solid").count();
         let image_count = listed.iter().filter(|t| t.category == "image").count();
         let diy_count = listed.iter().filter(|t| t.category == "diy").count();
-        assert_eq!(solid_count, 13);
+        assert_eq!(solid_count, 21);
         assert_eq!(image_count, 7);
         assert_eq!(diy_count, 15);
         assert_eq!(
@@ -3495,6 +3770,139 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every text of the system presets on every surface it is drawn on.
+    #[test]
+    fn system_presets_are_readable_on_every_surface() {
+        const TEXT: f64 = 4.5;
+        const LARGE: f64 = 3.0; // key letters and icons
+        let color = |value: &Value| rgba(value);
+        let mut failures = Vec::new();
+        for id in ["ios", "macos", "android", "windows", "gnome", "kde"] {
+            let id = format!("keytao.{id}");
+            let source = parse_built_in_theme(&id, built_in_yaml(&id).unwrap());
+            for (scheme, variant) in
+                [(EffectiveColorScheme::Light, "light"), (EffectiveColorScheme::Dark, "dark")]
+            {
+                let theme = resolve_theme_source(&source, scheme);
+                let mut pairs = Vec::new();
+
+                let c = &theme.candidate;
+                for (surface, background) in
+                    [("panel", theme.panel.background), ("hover", c.hover_background)]
+                {
+                    pairs.extend([
+                        (format!("{surface} candidate"), TEXT, background, c.foreground),
+                        (format!("{surface} label"), TEXT, background, c.label_color),
+                        (format!("{surface} comment"), TEXT, background, c.comment_color),
+                    ]);
+                }
+                let (nav, hint) = (&theme.navigation, &theme.mode_hint);
+                pairs.extend([
+                    ("selected candidate".into(), TEXT, c.selected_background, c.selected_foreground),
+                    ("selected label".into(), TEXT, c.selected_background, c.selected_label_color),
+                    ("selected comment".into(), TEXT, c.selected_background, c.selected_comment_color),
+                    ("pressed candidate".into(), TEXT, c.pressed_background, c.pressed_foreground),
+                    ("pressed label".into(), TEXT, c.pressed_background, c.label_color),
+                    ("pressed comment".into(), TEXT, c.pressed_background, c.comment_color),
+                    ("navigation".into(), LARGE, theme.panel.background, nav.foreground),
+                    ("navigation hover".into(), LARGE, nav.hover_background, nav.foreground),
+                    ("mode hint".into(), TEXT, hint.background, hint.foreground),
+                ]);
+                // A pressed candidate keeps the label colours it had. White ones on an accent and grey
+                // ones on a light panel share no fill, so here the candidate that is not selected wins.
+                if !matches!((id.as_str(), variant), ("keytao.macos" | "keytao.gnome", "light")) {
+                    pairs.extend([
+                        ("pressed selected label".into(), TEXT, c.pressed_background, c.selected_label_color),
+                        ("pressed selected comment".into(), TEXT, c.pressed_background, c.selected_comment_color),
+                    ]);
+                }
+
+                // iOS derives unset fields in its own way, so the presets leave none to it.
+                let mut overrides = source.value["mobile"].clone();
+                merge(&mut overrides, &source.value[variant]["mobile"]);
+                let mobile = &theme.mobile;
+                for ios in [false, true] {
+                    let dark = scheme == EffectiveColorScheme::Dark;
+                    let resolved = crate::mobile_theme::resolve_mobile_theme_for_platform(
+                        &theme, &overrides, dark, ios,
+                    );
+                    assert!(&resolved == mobile, "{id} {variant} ios={ios}");
+                }
+
+                let ground = color(&mobile["keyboard"]["background"]);
+                for (key, large, spec) in [
+                    ("letter", true, json!({"label": "a"})),
+                    ("accent", false, json!({"label": "a", "style": "accent"})),
+                    ("mode", false, json!({"label": "m", "action": {"type": "mode"}})),
+                    ("space", false, json!({"label": "s", "action": {"type": "space"}})),
+                    ("enter", false, json!({"label": "e", "action": {"type": "enter"}})),
+                    ("backspace", true, json!({"label": "b", "action": {"type": "backspace"}})),
+                    ("shift", true, json!({"label": "s", "action": {"type": "shift"}})),
+                ] {
+                    let spec = serde_json::from_value(spec).unwrap();
+                    let min = if large { LARGE } else { TEXT };
+                    for (state, selected, shift_on) in
+                        [("", false, false), (" selected", true, false), (" on", false, true)]
+                    {
+                        let style = crate::mobile_theme::resolve_mobile_key_style_at(
+                            mobile, &spec, None, false, selected, shift_on,
+                        );
+                        let up = over(color(&style["background"]), ground);
+                        let down = over(color(&style["pressedBackground"]), ground);
+                        let hint = color(&style["hintForeground"]);
+                        pairs.extend([
+                            (format!("{key}{state}"), min, up, color(&style["foreground"])),
+                            (format!("{key}{state} hint"), TEXT, up, hint),
+                            (format!("{key}{state} pressed"), min, down, color(&style["pressedForeground"])),
+                            (format!("{key}{state} pressed hint"), TEXT, down, hint),
+                        ]);
+                    }
+                }
+
+                let tools = &mobile["keyboard"]["toolbar"];
+                let bar = &mobile["candidateBar"];
+                let strip = over(color(&bar["background"]), ground);
+                for (text, surface, under, fields) in [
+                    (tools, "background", ground, &["foreground"][..]),
+                    (tools, "buttonBackground", ground, &["foreground"]),
+                    (tools, "activeBackground", ground, &["foreground"]),
+                    (tools, "selectedBackground", ground, &["selectedForeground"]),
+                    (tools, "pressedBackground", ground, &["selectedForeground"]),
+                    (bar, "background", ground, &["preeditForeground"]),
+                    (bar, "itemBackground", strip, &["foreground", "labelColor", "commentColor"]),
+                    (bar, "expandedBackground", ground, &["foreground", "labelColor", "commentColor"]),
+                    (
+                        bar,
+                        "selectedBackground",
+                        strip,
+                        &["selectedForeground", "selectedLabelColor", "selectedCommentColor"],
+                    ),
+                ] {
+                    for field in fields {
+                        let background = over(color(&text[surface]), under);
+                        pairs.push((format!("{surface} {field}"), TEXT, background, color(&text[*field])));
+                    }
+                }
+
+                // Each end of the bubble, and its solid colour for readers without gradients.
+                let bubble = &mobile["keyboard"]["bubble"];
+                let ends = bubble["backgroundGradient"].as_array().into_iter().flatten();
+                for fill in ends.chain([&bubble["background"]]) {
+                    pairs.push(("bubble".into(), TEXT, color(fill), color(&bubble["foreground"])));
+                }
+
+                for (name, min, background, foreground) in pairs {
+                    assert_eq!(background.alpha, 255, "{id} {variant} {name}");
+                    let ratio = f64::from(crate::contrast_ratio(background, foreground));
+                    if ratio < min {
+                        failures.push(format!("{id} {variant} {name}: {ratio:.2} < {min}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn library_builtin_protection_and_fork_names_are_stable() {
         let dir = TempDir::new();
@@ -3526,32 +3934,32 @@ pub(crate) mod tests {
             DEFAULT_THEME_ID
         );
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
-        assert!(!source_path(&dir.theme(), "my.default-2").exists());
+        assert!(!source_path(&dir.theme(), "my.standard-2").exists());
         assert_eq!(
             duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.default-2"
+            "my.standard-2"
         );
         assert_eq!(
             duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.default-3"
+            "my.standard-3"
         );
         crate::write_theme_ui_to_path(&dir.theme(), UiColorScheme::Auto, Some("#123456".into()))
             .unwrap();
-        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], "my.default-4");
+        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], "my.standard-4");
         let builtin = import_source(DEFAULT_THEME_ID, json!({"common":{"accentColor":"#F00"}}));
         let preview = preview_theme_import(&dir.theme(), &builtin).unwrap();
         assert!(preview.conflict && !preview.can_overwrite);
         let result = import_theme(&dir.theme(), &builtin, true).unwrap();
         assert_eq!(result.disposition, "copied");
-        assert_eq!(result.id, "my.default-5");
+        assert_eq!(result.id, "my.standard-5");
         assert!(delete_theme(&dir.theme(), "keytao.other").is_err());
-        delete_theme(&dir.theme(), "my.default-4").unwrap();
+        delete_theme(&dir.theme(), "my.standard-4").unwrap();
         assert_eq!(
             read_base(&dir.theme()).unwrap()["themeId"],
             DEFAULT_THEME_ID
         );
         assert!(refresh_current_theme(&dir.theme()).is_ok());
-        assert!(!source_path(&dir.theme(), "my.default-4").exists());
+        assert!(!source_path(&dir.theme(), "my.standard-4").exists());
     }
 
     #[test]
@@ -3670,6 +4078,17 @@ pub(crate) mod tests {
             fs::read(source_path(&dir.theme(), source.id())).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn a_share_from_before_a_built_in_was_renamed_is_not_a_new_theme() {
+        let dir = TempDir::new();
+        let mut old = json!({"version":3,"meta":{"id":"keytao.default","name":"默认","appearance":"both"}});
+        let imported = import_theme(&dir.theme(), &old.to_string(), false).unwrap();
+        assert_eq!(imported.disposition, "alreadyInstalled");
+        old["common"]["accentColor"] = json!("#123456");
+        let imported = import_theme(&dir.theme(), &old.to_string(), false).unwrap();
+        assert_eq!(imported.disposition, "copied");
     }
 
     #[cfg(unix)]

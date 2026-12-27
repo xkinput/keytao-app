@@ -995,7 +995,16 @@ async fn interrupted_upload_preserves_base_for_later_local_deletion() {
             .into_iter()
             .find(|entry| entry.word == "A")
             .unwrap();
-        user_words::delete_user_word(&core, "keytao", &host.0, entry.id, &entry.word, &entry.code)
+        user_words::delete_user_word(
+            &core,
+            "keytao",
+            &host.0,
+            entry.id,
+            &entry.word,
+            &entry.code,
+            entry.weight.as_deref(),
+            entry.remove,
+        )
             .unwrap();
         sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock.url, None)
             .await
@@ -1058,7 +1067,16 @@ async fn failed_sync_records_matching_entries_for_later_local_deletion() {
         .into_iter()
         .find(|entry| entry.word == "shared")
         .unwrap();
-    user_words::delete_user_word(&core, "keytao", &host.0, entry.id, &entry.word, &entry.code)
+    user_words::delete_user_word(
+        &core,
+        "keytao",
+        &host.0,
+        entry.id,
+        &entry.word,
+        &entry.code,
+        entry.weight.as_deref(),
+        entry.remove,
+    )
         .unwrap();
     sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock.url, None)
         .await
@@ -1124,7 +1142,16 @@ async fn deleting_last_synced_word_propagates_to_server_and_empty_base() {
     let entry = user_words::list_user_words(&core, "keytao", &host.0)
         .unwrap()
         .remove(0);
-    user_words::delete_user_word(&core, "keytao", &host.0, entry.id, &entry.word, &entry.code)
+    user_words::delete_user_word(
+        &core,
+        "keytao",
+        &host.0,
+        entry.id,
+        &entry.word,
+        &entry.code,
+        entry.weight.as_deref(),
+        entry.remove,
+    )
         .unwrap();
     let deleted = std::fs::read_to_string(&path).unwrap();
     assert!(!deleted.contains("KeyTaoTest"));
@@ -1161,7 +1188,16 @@ async fn deleting_all_base_words_with_new_local_word_still_deletes_on_server() {
     let entry = user_words::list_user_words(&core, "keytao", &host.0)
         .unwrap()
         .remove(0);
-    user_words::delete_user_word(&core, "keytao", &host.0, entry.id, &entry.word, &entry.code)
+    user_words::delete_user_word(
+        &core,
+        "keytao",
+        &host.0,
+        entry.id,
+        &entry.word,
+        &entry.code,
+        entry.weight.as_deref(),
+        entry.remove,
+    )
         .unwrap();
     user_words::add_user_word(&core, "keytao", &host.0, "new", "nnnn", None).unwrap();
     let mock = server(vec![
@@ -1212,9 +1248,9 @@ async fn local_edit_during_sync_preserves_dictionary_and_records_uploaded_base()
                 let entry = user_words::list_user_words(&editing_core, "keytao", &root).unwrap()
                     .into_iter().find(|entry| entry.word == "KeyTaoTest").unwrap();
                 if delete_word {
-                    user_words::delete_user_word(&editing_core, "keytao", &root, entry.id, &entry.word, &entry.code).unwrap();
+                    user_words::delete_user_word(&editing_core, "keytao", &root, entry.id, &entry.word, &entry.code, entry.weight.as_deref(), entry.remove).unwrap();
                 } else {
-                    user_words::update_user_word(&editing_core, "keytao", &root, entry.id, &entry.word, &entry.code, &entry.word, &entry.code, Some("321".into())).unwrap();
+                    user_words::update_user_word(&editing_core, "keytao", &root, entry.id, &entry.word, &entry.code, entry.weight.as_deref(), entry.remove, &entry.word, &entry.code, Some("321".into())).unwrap();
                 }
                 *edited_copy.lock().unwrap() = std::fs::read(root.join("keytao.user.dict.yaml")).unwrap();
             }
@@ -1258,7 +1294,16 @@ async fn review_readd_during_server_delete_survives_next_sync() {
         .into_iter()
         .find(|entry| entry.word == "X")
         .unwrap();
-    user_words::delete_user_word(&core, "keytao", &host.0, entry.id, &entry.word, &entry.code)
+    user_words::delete_user_word(
+        &core,
+        "keytao",
+        &host.0,
+        entry.id,
+        &entry.word,
+        &entry.code,
+        entry.weight.as_deref(),
+        entry.remove,
+    )
         .unwrap();
     let edited = Arc::new(std::sync::Mutex::new(Vec::new()));
     let edited_copy = edited.clone();
@@ -1376,6 +1421,8 @@ async fn review_delete_during_upload_not_resurrected() {
                         entry.id,
                         &entry.word,
                         &entry.code,
+                        entry.weight.as_deref(),
+                        entry.remove,
                     )
                     .unwrap();
                     *edited_copy.lock().unwrap() =
@@ -2131,6 +2178,8 @@ async fn confirmed_deletions_recheck_growth(delete_on_server: bool, extra: usize
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
             )
             .unwrap();
         }

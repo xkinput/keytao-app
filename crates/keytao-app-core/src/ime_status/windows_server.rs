@@ -13,13 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    pipe_io::classify_read,
-    server_recovery::{HelloFailure, can_manage_server},
-};
+use super::server_recovery::{HelloFailure, can_manage_server};
 use keytao_ime_ipc::{
-    ClientRole, EngineMode, PROTOCOL_VERSION, Request, RequestEnvelope, Response, read_response,
-    write_frame,
+    ClientRole, EngineMode, PROTOCOL_VERSION, Request, RequestEnvelope, Response, classify_read,
+    read_response, write_frame,
 };
 use windows::{
     Win32::{

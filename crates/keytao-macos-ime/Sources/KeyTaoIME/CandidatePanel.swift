@@ -252,8 +252,11 @@ class CandidatePanel: NSPanel {
             : NSSize(width: min(innerWidth, max(optionWidths.max() ?? 0, navInHeader ? 0 : navigationTotalWidth)),
                      height: optionHeights.reduce(candidateNavHeight, +) + distance)
         let hasCandidatesBelow = !model.candidates.isEmpty || (!navInHeader && !navigation.isEmpty)
-        let headerRowHeight = hasPreedit ? (navInHeader ? max(preeditSize.height, navigationSize) : preeditSize.height) : 0
-        let headerMinWidth = hasPreedit ? (navInHeader ? min(innerWidth, preeditSize.width + gap + navigationTotalWidth) : preeditSize.width) : 0
+        let preeditPadding = theme.panel.preeditPaddingX ?? 0
+        let preeditRowHeight = max(preeditSize.height, theme.panel.preeditMinHeight ?? 0)
+        let preeditRowWidth = min(innerWidth, preeditSize.width + 2 * preeditPadding)
+        let headerRowHeight = hasPreedit ? (navInHeader ? max(preeditRowHeight, navigationSize) : preeditRowHeight) : 0
+        let headerMinWidth = hasPreedit ? (navInHeader ? min(innerWidth, preeditRowWidth + gap + navigationTotalWidth) : preeditRowWidth) : 0
         let preeditHeight = headerRowHeight + (hasPreedit && hasCandidatesBelow ? theme.panel.preeditGap : 0)
         let naturalHeight = preeditHeight + candidateSize.height + theme.panel.paddingTop + theme.panel.paddingBottom
         let panelSize = NSSize(
@@ -308,10 +311,10 @@ class CandidatePanel: NSPanel {
         shadowBackdrop.updateGeometry(in: windowSize, rects: shadowRects, scale: scale)
         let top = panelSize.height - theme.panel.paddingTop
         let panelInnerWidth = max(1, panelSize.width - horizontalPadding)
-        let preeditWidthLimit = navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth
+        let preeditWidthLimit = max(0, (navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth) - 2 * preeditPadding)
         let preeditY = top - headerRowHeight + ((headerRowHeight - preeditSize.height) / 2).rounded()
         preeditField.frame = preeditField.frame(forAlignmentRect: NSRect(
-            x: theme.panel.paddingLeft, y: preeditY, width: min(preeditSize.width, preeditWidthLimit), height: preeditSize.height
+            x: theme.panel.paddingLeft + preeditPadding, y: preeditY, width: min(preeditSize.width, preeditWidthLimit), height: preeditSize.height
         ))
         candidateContent.frame = NSRect(
             x: theme.panel.paddingLeft, y: top - preeditHeight - candidateSize.height,
@@ -338,30 +341,25 @@ class CandidatePanel: NSPanel {
             offset += (horizontal ? width : height) + gap
         }
 
+        var navX: CGFloat
+        let navY: CGFloat
+        let rightEdge: CGFloat
         if navInHeader {
-            let rightEdge = panelSize.width - theme.panel.paddingRight
-            var navX = max(theme.panel.paddingLeft, rightEdge - navigationTotalWidth)
-            let navY = top - headerRowHeight + ((headerRowHeight - navigationSize) / 2).rounded()
-            for button in navigation {
-                let x = navX.rounded()
-                button.frame = NSRect(x: x, y: navY,
-                                      width: max(0, min(rightEdge, (navX + navigationSize).rounded()) - x),
-                                      height: navigationSize)
-                button.placeLabel()
-                navX += navigationSize + gap
-            }
+            rightEdge = panelSize.width - theme.panel.paddingRight
+            navX = max(theme.panel.paddingLeft, rightEdge - navigationTotalWidth)
+            navY = top - headerRowHeight + ((headerRowHeight - navigationSize) / 2).rounded()
         } else {
-            var navX = candidateContent.frame.minX + (horizontal ? offset : 0)
-            let navY = candidateContent.frame.minY + (horizontal ? ((candidateSize.height - candidateNavHeight) / 2).rounded() : 0)
-            let rightEdge = candidateContent.frame.maxX
-            for button in navigation {
-                let x = navX.rounded()
-                button.frame = NSRect(x: x, y: navY,
-                                      width: max(0, min(rightEdge, (navX + navigationSize).rounded()) - x),
-                                      height: navigationSize)
-                button.placeLabel()
-                navX += navigationSize + gap
-            }
+            navX = candidateContent.frame.minX + (horizontal ? offset : 0)
+            navY = candidateContent.frame.minY + (horizontal ? ((candidateSize.height - candidateNavHeight) / 2).rounded() : 0)
+            rightEdge = candidateContent.frame.maxX
+        }
+        for button in navigation {
+            let x = navX.rounded()
+            button.frame = NSRect(x: x, y: navY,
+                                  width: max(0, min(rightEdge, (navX + navigationSize).rounded()) - x),
+                                  height: navigationSize)
+            button.placeLabel()
+            navX += navigationSize + gap
         }
 
         shadowBackdrop.isHidden = (!showNative && !showsCloud) || !theme.panel.shadow
@@ -423,21 +421,7 @@ class CandidatePanel: NSPanel {
             let width = min(min(maxWidth, CloudCardLayout.maximumWidth), ceil(rowHeight + CloudCardLayout.padX * 2))
             let height = rowHeight + CloudCardLayout.padY * 2
             let radius = height / 2
-            let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
-                isLiquidMaterial: theme.panel.material == .liquid,
-                isLightScheme: theme.ui.effectiveColorScheme == .light,
-                foregroundRed: ink.red,
-                foregroundGreen: ink.green,
-                foregroundBlue: ink.blue
-            )
-            cloudBackdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background,
-                                material: theme.panel.material, radius: radius,
-                                scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
-                                showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
-            cloudCard.layer?.cornerRadius = radius
-            cloudCard.layer?.masksToBounds = !cloudBackdrop.usesNativeGlass
-            cloudCard.layer?.borderColor = theme.panel.borderColor.cgColor
-            cloudCard.layer?.borderWidth = theme.panel.borderWidth
+            styleCloudCard(theme: theme, radius: radius)
             cloudSparkle.frame = NSRect(x: (width - iconWidth) / 2, y: (height - iconWidth) / 2,
                                         width: iconWidth, height: iconWidth)
             cloudSparkle.update(color: aiColor, loading: true)
@@ -491,21 +475,7 @@ class CandidatePanel: NSPanel {
                                      tabInHeader: tabInHeader, tabBeforeFirst: tabBeforeFirst,
                                      rowHeight: rowHeight)
         let radius = min(theme.panel.cornerRadius, layout.rowCount == 1 ? layout.size.height / 2 : 14)
-        let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
-            isLiquidMaterial: theme.panel.material == .liquid,
-            isLightScheme: theme.ui.effectiveColorScheme == .light,
-            foregroundRed: ink.red,
-            foregroundGreen: ink.green,
-            foregroundBlue: ink.blue
-        )
-        cloudBackdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background,
-                            material: theme.panel.material, radius: radius,
-                            scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
-                            showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
-        cloudCard.layer?.cornerRadius = radius
-        cloudCard.layer?.masksToBounds = !cloudBackdrop.usesNativeGlass
-        cloudCard.layer?.borderColor = theme.panel.borderColor.cgColor
-        cloudCard.layer?.borderWidth = theme.panel.borderWidth
+        styleCloudCard(theme: theme, radius: radius)
         let chipRadius = max(5, min(style.cornerRadius, radius - CloudCardLayout.padY))
         let rowY = layout.topRowY
         let iconFrame = NSRect(x: CloudCardLayout.padX, y: rowY + (rowHeight - iconWidth) / 2,
@@ -533,6 +503,27 @@ class CandidatePanel: NSPanel {
         return layout.size
     }
 
+    private func styleCloudCard(theme: ImeTheme, radius: CGFloat) {
+        let ink = theme.candidate.foreground
+        let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
+            isLiquidMaterial: theme.panel.material == .liquid,
+            isLightScheme: theme.ui.effectiveColorScheme == .light,
+            foregroundRed: ink.red,
+            foregroundGreen: ink.green,
+            foregroundBlue: ink.blue
+        )
+        cloudBackdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background,
+                            material: theme.panel.material, radius: radius,
+                            scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
+                            showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
+        cloudBackdrop.finish(ThemeGradient(theme.panel.backgroundGradient, theme.panel.backgroundGradientAngle),
+                             highlight: theme.panel.highlightColor, radius: radius, borderWidth: theme.panel.borderWidth)
+        cloudCard.layer?.cornerRadius = radius
+        cloudCard.layer?.masksToBounds = !cloudBackdrop.usesNativeGlass
+        cloudCard.layer?.borderColor = theme.panel.borderColor.cgColor
+        cloudCard.layer?.borderWidth = theme.panel.borderWidth
+    }
+
     private func apply(_ theme: ImeTheme) {
         let ink = theme.candidate.foreground
         let needsDarkGlass = GlassBackdropPolicy.requiresDarkGlass(
@@ -545,6 +536,8 @@ class CandidatePanel: NSPanel {
         backdrop.apply(theme.panel.backgroundImage, fill: theme.panel.background, material: theme.panel.material,
                        radius: theme.panel.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.panel.borderWidth == 0, strongGlassTint: needsDarkGlass)
+        backdrop.finish(ThemeGradient(theme.panel.backgroundGradient, theme.panel.backgroundGradientAngle),
+                        highlight: theme.panel.highlightColor, radius: theme.panel.cornerRadius, borderWidth: theme.panel.borderWidth)
         let shadow = theme.panel.shadowStyle
         let glassScheme = backdrop.nativeGlassScheme
         chromeInset = theme.panel.shadow
@@ -839,6 +832,9 @@ private final class CandidateOptionView: NSControl {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if let gradient = selectedGradient, let context = NSGraphicsContext.current?.cgContext {
+            gradient.fill(bounds, radius: style.cornerRadius, in: context)
+        }
         guard isSelectedOption, let color = style.selectedIndicatorColor, color.alpha > 0 else { return }
         let width = min(3, style.paddingX / 3, bounds.width / 3, bounds.height / 3)
         guard width > 0 else { return }
@@ -888,11 +884,16 @@ private final class CandidateOptionView: NSControl {
         }
     }
 
+    private var selectedGradient: ThemeGradient? {
+        guard isSelectedOption, !pressed else { return nil }
+        return ThemeGradient(style.selectedBackgroundGradient, style.selectedBackgroundGradientAngle)
+    }
+
     private func applyState() {
         let background = pressed ? style.pressedBackground
             : isSelectedOption ? style.selectedBackground
             : hovered ? style.hoverBackground : style.background
-        layer?.backgroundColor = background.cgColor
+        layer?.backgroundColor = selectedGradient == nil ? background.cgColor : nil
         layer?.cornerRadius = style.cornerRadius
         let showsGlassRim = usesNativeGlass && isSelectedOption
         glassRim.isHidden = !showsGlassRim

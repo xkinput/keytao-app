@@ -17,8 +17,7 @@ private func expectClose(_ actual: CGFloat?, _ expected: CGFloat, tolerance: CGF
 }
 
 // 1. Built-in light Liquid Glass (#FCFDFFBA + dark ink #142238):
-//    stays on live `.clear` (avoids `.regular` inactive grey collapse in non-activating panels),
-//    uses a 17.5% white tint and enables the optical outer rim.
+//    uses a 17.5% white tint.
 expect(
     !GlassBackdropPolicy.requiresDarkGlass(
         isLiquidMaterial: true,
@@ -29,14 +28,6 @@ expect(
     ),
     "white light Liquid Glass with dark ink must not force dark glass"
 )
-expect(
-    !GlassBackdropPolicy.prefersRegularGlass(
-        isDarkGlass: false,
-        hasBackgroundImage: false,
-        strongGlassTint: false
-    ),
-    "floating non-activating light Liquid Glass stays on live .clear style"
-)
 expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
         fillAlpha: 0xBA,
@@ -46,14 +37,6 @@ expectClose(
     ),
     0.175,
     "neutral white light Liquid Glass uses a 17.5% tint"
-)
-expect(
-    GlassBackdropPolicy.showsSyntheticOuterRim(requested: true, isDarkGlass: false),
-    "light borderless .clear Liquid Glass renders optical dome sheen and hairline rim"
-)
-expect(
-    !GlassBackdropPolicy.showsSyntheticOuterRim(requested: false, isDarkGlass: false),
-    "light outer rim respects requested=false"
 )
 
 // 2. Colored custom light Liquid Glass (e.g., pastel rose #FFDDE8C0) uses `.clear` + delicate 24% tint.
@@ -79,14 +62,6 @@ expect(
     ),
     "dark scheme does not set light-mode dark-glass override"
 )
-expect(
-    !GlassBackdropPolicy.prefersRegularGlass(
-        isDarkGlass: true,
-        hasBackgroundImage: false,
-        strongGlassTint: false
-    ),
-    "dark Liquid Glass preserves .clear style"
-)
 expectClose(
     GlassBackdropPolicy.liquidGlassTintAlpha(
         fillAlpha: 0x66,
@@ -103,14 +78,6 @@ expectClose(
     ),
     0.44,
     "opaque dark theme fills are capped to preserve native glass transparency"
-)
-expect(
-    GlassBackdropPolicy.showsSyntheticOuterRim(requested: true, isDarkGlass: true),
-    "dark .clear Liquid Glass keeps synthetic outer rim when borderless"
-)
-expect(
-    !GlassBackdropPolicy.showsSyntheticOuterRim(requested: false, isDarkGlass: true),
-    "dark outer rim respects requested=false"
 )
 
 // 4. Custom light theme that explicitly pairs Liquid Glass with white ink keeps dark-glass safeguard.

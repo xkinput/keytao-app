@@ -1,8 +1,9 @@
 //! Resolved mobile appearance. Layout and geometry remain in `keyboard.yaml`.
 //!
 //! Colors use the same RGBA objects as the desktop resolved JSON. Adapters can
-//! render this object directly and use [`resolve_mobile_key_style`] for the
-//! current key, mode, and state; no color derivation belongs in adapters.
+//! render this object directly; no color derivation belongs in adapters. The
+//! test-only `resolve_mobile_key_style` is the reference for the per-key style
+//! rules that the native adapters implement.
 
 use std::sync::OnceLock;
 
@@ -21,7 +22,7 @@ pub fn resolve_mobile_theme(pc: &ResolvedImeTheme, overrides: &Value, is_dark: b
     resolve_mobile_theme_for_platform(pc, overrides, is_dark, cfg!(target_os = "ios"))
 }
 
-fn resolve_mobile_theme_for_platform(
+pub(crate) fn resolve_mobile_theme_for_platform(
     pc: &ResolvedImeTheme,
     overrides: &Value,
     is_dark: bool,
@@ -51,10 +52,13 @@ fn resolve_mobile_theme_for_platform(
         if let Some(key) = keyboard.get_mut("key") {
             inject_gradient_average(key);
         }
-        for group in ["keyTypes", "keyClasses"] {
+        for group in ["keyTypes", "keyClasses", "keyStates"] {
             if let Some(layers) = keyboard.get_mut(group).and_then(Value::as_object_mut) {
                 layers.values_mut().for_each(inject_gradient_average);
             }
+        }
+        if let Some(bubble) = keyboard.get_mut("bubble") {
+            inject_gradient_average(bubble);
         }
     }
 
@@ -249,6 +253,15 @@ fn resolve_mobile_theme_for_platform(
     if let Some(indicator) = pc.candidate.selected_indicator_color {
         mobile["candidateBar"]["selectedIndicatorColor"] = color(indicator);
     }
+    if !pc.candidate.selected_background_gradient.is_empty()
+        && overrides["candidateBar"].get("selectedBackground").is_none()
+    {
+        mobile["candidateBar"]["selectedBackgroundGradient"] =
+            json!(pc.candidate.selected_background_gradient);
+        if let Some(angle) = pc.candidate.selected_background_gradient_angle {
+            mobile["candidateBar"]["selectedBackgroundGradientAngle"] = json!(angle);
+        }
+    }
 
     merge(&mut mobile, &overrides);
     let keyboard_overrides = &overrides["keyboard"];
@@ -330,8 +343,22 @@ fn resolve_mobile_theme_for_platform(
         &mut shift_on,
         &overrides["keyboard"]["keyStates"]["shiftOn"],
     );
+    if let Some(angle) = overrides.pointer("/keyboard/keyStates/shiftOn/backgroundGradientAngle") {
+        shift_on.insert("backgroundGradientAngle".into(), angle.clone());
+    }
     mobile["keyboard"]["keyStates"]["shiftOn"] = Value::Object(shift_on);
     pin_key_fills(&mut mobile["keyboard"], &overrides);
+    if mobile["keyboard"]["bubble"].is_object() {
+        let key = &mobile["keyboard"]["key"];
+        let defaults = json!({
+            "background": key["pressedBackground"], "foreground": key["pressedForeground"],
+            "borderColor": color(with_alpha(accent, 0)), "cornerRadius": key["cornerRadius"],
+            "shadowLayers": [], "gap": 0, "fontSize": 28,
+        });
+        let own = mobile["keyboard"]["bubble"].take();
+        mobile["keyboard"]["bubble"] = defaults;
+        merge(&mut mobile["keyboard"]["bubble"], &own);
+    }
     ensure_derived_mobile_contrast(
         &mut mobile,
         &overrides,
@@ -341,7 +368,11 @@ fn resolve_mobile_theme_for_platform(
         flipped_background.map(|_| accent_surface(0.22, None)),
     );
     resolve_keyboard_texture(&mut mobile["keyboard"], base_backdrop);
+    let radius = mobile["keyboard"]["bubble"]["cornerRadius"].as_f64();
     sanitize_numbers(&mut mobile);
+    if let Some(radius) = radius {
+        mobile["keyboard"]["bubble"]["cornerRadius"] = json!(radius.clamp(0.0, MAX_BUBBLE_RADIUS));
+    }
     mobile
 }
 
@@ -365,13 +396,14 @@ fn pin_key_fills(keyboard: &mut Value, overrides: &Value) {
         return;
     }
     // shiftOn shows `key.background` by default, so it takes the key fill too.
+    let own_fill = overrides.pointer("/keyboard/keyStates/shiftOn/backgroundGradient").cloned();
     let shift_on_fill = overrides
         .pointer("/keyboard/keyStates/shiftOn/background")
         .is_none()
         .then(|| keyboard["key"].get("backgroundGradient").cloned())
         .flatten();
     keyboard["keyStates"]["shiftOn"]["backgroundGradient"] =
-        shift_on_fill.unwrap_or_else(|| json!([]));
+        own_fill.or(shift_on_fill).unwrap_or_else(|| json!([]));
     for group in ["keyTypes", "keyClasses", "keyStates", "keyRows", "keyIds"] {
         for layer in keyboard
             .get_mut(group)
@@ -430,7 +462,7 @@ fn resolve_keyboard_texture(keyboard: &mut Value, backdrop: RgbaColor) {
     keyboard.insert(FIELDS[2].into(), json!(scale));
 }
 
-fn rgba_value(value: &Value) -> Option<RgbaColor> {
+pub(crate) fn rgba_value(value: &Value) -> Option<RgbaColor> {
     let object = value.as_object()?;
     Some(RgbaColor {
         red: object.get("red")?.as_u64()?.min(255) as u8,
@@ -458,7 +490,7 @@ fn gradient_average(value: &Value) -> Option<RgbaColor> {
     })
 }
 
-fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
+pub(crate) fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
     let a = fg.alpha as f32 / 255.0;
     let inv = 1.0 - a;
     RgbaColor {
@@ -469,7 +501,7 @@ fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
     }
 }
 
-fn relative_luminance(c: RgbaColor) -> f32 {
+pub(crate) fn relative_luminance(c: RgbaColor) -> f32 {
     fn channel(v: u8) -> f32 {
         let s = v as f32 / 255.0;
         if s <= 0.04045 {
@@ -686,7 +718,8 @@ fn ensure_derived_mobile_contrast(
 ///
 /// Function subtypes inherit `function`; shift inherits `character`.
 /// States only override colors, and `shiftOn` only applies to a shift action.
-pub fn resolve_mobile_key_style(
+#[cfg(test)]
+pub(crate) fn resolve_mobile_key_style(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
     ascii_mode: bool,
@@ -700,7 +733,8 @@ pub fn resolve_mobile_key_style(
 /// after the base key type (non-shift character keys whose value is one a-z or
 /// 0-9 character) and `keyIds.<value>` after the classes. `row` is the authored
 /// row on the letters layer, else None.
-pub fn resolve_mobile_key_style_at(
+#[cfg(test)]
+pub(crate) fn resolve_mobile_key_style_at(
     mobile: &Value,
     key: &crate::mobile_layout::MobileKey,
     row: Option<usize>,
@@ -747,26 +781,41 @@ pub fn resolve_mobile_key_style_at(
                 state.insert("background".into(), background.clone());
             }
         }
+        if let Some(angle) = keyboard["keyStates"]["selected"].get("backgroundGradientAngle") {
+            state.insert("backgroundGradientAngle".into(), angle.clone());
+        }
         merge(&mut style, &Value::Object(state));
     }
     if shift_on && command == "shift" {
         let mut state = Map::new();
         overlay_colors(&mut state, &keyboard["keyStates"]["shiftOn"]);
+        if let Some(angle) = keyboard["keyStates"]["shiftOn"].get("backgroundGradientAngle") {
+            state.insert("backgroundGradientAngle".into(), angle.clone());
+        }
         merge(&mut style, &Value::Object(state));
     }
     style
 }
 
+#[cfg(test)]
 fn merge_colors(style: &mut Value, source: &Value) {
     let mut colors = Map::new();
     overlay_colors(&mut colors, source);
     merge(style, &Value::Object(colors));
 }
 
+/// A bubble of the largest size may be round.
+pub(crate) const MAX_BUBBLE_RADIUS: f64 = 48.0;
+
 /// Shared source-validation and final-resolution ranges for mobile appearance.
 pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {
     let (min, max) = match field {
-        "backgroundGradientAngle" => (0.0, 360.0),
+        "backgroundGradientAngle" | "selectedBackgroundGradientAngle" => (0.0, 360.0),
+        "keyInsetX" | "keyInsetY" => (0.0, 4.0),
+        // Of the bubble. A negative gap lets it overlap its key.
+        "width" | "height" => (0.0, 96.0),
+        "gap" => (-12.0, 16.0),
+        "fontSize" => (16.0, 48.0),
         "backgroundOpacity" => (0.0, 1.0),
         "borderWidth" | "buttonBorderWidth" => (0.0, 2.0),
         "selectedBorderWidth" => (0.0, 3.0),
@@ -783,12 +832,13 @@ pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {
         "popupEnterDuration" => (0.0, 350.0),
         "backgroundTextureScale" => (0.5, 2.0),
         "fontScale" | "hintFontScale" => (0.8, 1.3),
-        "commentFontSize" => (9.0, 24.0),
+        "commentFontSize" | "labelFontSize" => (9.0, 24.0),
         _ => return None,
     };
     value.is_finite().then(|| value.clamp(min, max))
 }
 
+#[cfg(test)]
 fn effective_command_type(key: &crate::mobile_layout::MobileKey, ascii_mode: bool) -> &str {
     if ascii_mode {
         if let Some(action) = &key.ascii_action {
@@ -839,7 +889,7 @@ pub(crate) fn apply_background_opacity(mobile: &mut Value) {
                     || field == "backgroundTextureColor"
                 {
                     scale_alpha(value, opacity);
-                } else if field == "backgroundGradient" {
+                } else if is_gradient_field(field) {
                     for stop in value.as_array_mut().into_iter().flatten() {
                         scale_alpha(stop, opacity);
                     }
@@ -884,7 +934,12 @@ fn is_color_field(field: &str) -> bool {
             | "preeditBackground"
             | "expandedBackground"
             | "backgroundTextureColor"
+            | "separatorColor"
     )
+}
+
+fn is_gradient_field(field: &str) -> bool {
+    matches!(field, "backgroundGradient" | "selectedBackgroundGradient")
 }
 
 fn overlay_colors(target: &mut Map<String, Value>, source: &Value) {
@@ -922,10 +977,13 @@ fn normalize_colors(value: &mut Value) {
         for (field, value) in object {
             if is_color_field(field) {
                 normalize_color(value);
-            } else if field == "backgroundGradient" {
+            } else if is_gradient_field(field) {
                 if let Some(stops) = value.as_array_mut() {
                     stops.iter_mut().for_each(normalize_color);
                 }
+            } else if field == "shadowLayers" {
+                let layers = value.as_array_mut().into_iter().flatten();
+                layers.filter_map(|layer| layer.get_mut("color")).for_each(normalize_color);
             } else {
                 normalize_colors(value);
             }
@@ -952,7 +1010,7 @@ fn sanitize_numbers(value: &mut Value) {
 mod tests {
     use super::*;
     use crate::source::{parse_theme_source_json, resolve_theme_source};
-    use crate::{resolve_theme_with_pending_settings, EffectiveColorScheme};
+    use crate::{resolve_compiled_theme_yaml, EffectiveColorScheme};
 
     fn gradient_source(keyboard: Value) -> Value {
         json!({
@@ -1096,6 +1154,19 @@ mod tests {
             selected["pressedShadowColor"],
             json!({"red": 16, "green": 32, "blue": 48, "alpha": 64})
         );
+    }
+
+    /// A damaged or hand-edited file. Not every input method catches a panic.
+    #[test]
+    fn odd_shadow_layers_in_a_compiled_theme_do_not_panic() {
+        for layers in ["['#1C306838']", "[1, [2], null, {}]", "[{color: [], offsetY: x}]", "x"] {
+            let mobile = format!("{{keyboard: {{bubble: {{shadowLayers: {layers}}}}}}}");
+            let yaml = format!("themeHash: x\nmobile: {mobile}\ndark: {{mobile: {mobile}}}\n");
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let theme = resolve_compiled_theme_yaml(&yaml, scheme);
+                assert!(theme.mobile["keyboard"]["bubble"]["background"].is_object(), "{layers}");
+            }
+        }
     }
 
     fn press_fx_source(keyboard: Value) -> Value {
@@ -1844,7 +1915,7 @@ mod tests {
         } else {
             EffectiveColorScheme::Light
         };
-        let pc = resolve_theme_with_pending_settings(None, None, scheme, None);
+        let pc = resolve_compiled_theme_yaml("", scheme);
         resolve_mobile_theme(&pc, &overrides, dark)
     }
 
@@ -1870,7 +1941,7 @@ mod tests {
             } else {
                 EffectiveColorScheme::Light
             };
-            let mut pc = resolve_theme_with_pending_settings(None, None, scheme, None);
+            let mut pc = resolve_compiled_theme_yaml("", scheme);
             pc.ui.accent_color = parse_color("#8060C080");
             for ios in [false, true] {
                 let mobile = resolve_mobile_theme_for_platform(&pc, &json!({}), dark, ios);
@@ -1935,7 +2006,7 @@ mod tests {
             (EffectiveColorScheme::Light, "mobile"),
             (EffectiveColorScheme::Dark, "dark"),
         ] {
-            let mut theme = resolve_theme_with_pending_settings(None, None, scheme, None);
+            let mut theme = resolve_compiled_theme_yaml("", scheme);
             let custom = color(parse_color("#11223344").unwrap());
             let selected = color(parse_color("#55667788").unwrap());
             let soft = color(parse_color("#99AABBCC").unwrap());
@@ -1964,7 +2035,7 @@ mod tests {
             } else {
                 EffectiveColorScheme::Light
             };
-            let mut pc = resolve_theme_with_pending_settings(None, None, scheme, None);
+            let mut pc = resolve_compiled_theme_yaml("", scheme);
             pc.panel.background = parse_color("#10203040").unwrap();
             pc.ui.accent_color = parse_color("#A0B0C080");
             let mobile = resolve_mobile_theme_for_platform(&pc, &json!({}), dark, false);
@@ -2040,7 +2111,7 @@ mod tests {
             (EffectiveColorScheme::Light, false),
             (EffectiveColorScheme::Dark, true),
         ] {
-            let pc = resolve_theme_with_pending_settings(None, None, scheme, None);
+            let pc = resolve_compiled_theme_yaml("", scheme);
             for ios in [false, true] {
                 for overrides in [
                     json!({}),
@@ -2087,7 +2158,7 @@ mod tests {
                 include_str!("../tests/fixtures/default-ios-dark.json"),
             ),
         ] {
-            let pc = resolve_theme_with_pending_settings(None, None, scheme, None);
+            let pc = resolve_compiled_theme_yaml("", scheme);
             let expected: Value = serde_json::from_str(fixture).unwrap();
             assert_eq!(
                 resolve_mobile_theme_for_platform(&pc, &json!({}), dark, true),

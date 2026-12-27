@@ -1320,16 +1320,6 @@ pub extern "C" fn keytao_session_raw_input(session: *mut c_void) -> *mut c_char 
     })
 }
 
-/// Return the live candidate package key. Free the result with keytao_free_string().
-#[no_mangle]
-pub extern "C" fn keytao_session_loaded_package_key(session: *mut c_void) -> *mut c_char {
-    guard("keytao_session_loaded_package_key", std::ptr::null_mut(), || {
-        session_handle(session)
-            .and_then(|handle| handle.session.loaded_package_key())
-            .map_or(std::ptr::null_mut(), |key| to_cstring(&key))
-    })
-}
-
 /// Return whether a per-client session is in ASCII mode.
 #[no_mangle]
 pub extern "C" fn keytao_session_get_ascii_mode(session: *mut c_void) -> bool {
@@ -1373,10 +1363,6 @@ pub const KEYTAO_CAP_CANDIDATE_DELETION: u32 = 8;
 /// replays the `-`/`=` bindings of the default `key_binder` preset, which many
 /// schemas never import — so the frontend must not offer page up/down controls.
 pub const KEYTAO_CAP_NATIVE_PAGING: u32 = 16;
-/// Bit 5. `RimeCommitComposition`. Without it, committing sends `Return`.
-pub const KEYTAO_CAP_COMMIT_COMPOSITION: u32 = 32;
-/// Bit 6. `RimeClearComposition`. Without it, discarding sends `Escape`.
-pub const KEYTAO_CAP_CLEAR_COMPOSITION: u32 = 64;
 
 fn capability_bits(capabilities: EngineCapabilities) -> u32 {
     let mut bits = 0;
@@ -1398,11 +1384,6 @@ fn capability_bits(capabilities: EngineCapabilities) -> u32 {
             capabilities.candidate_deletion,
         ),
         (KEYTAO_CAP_NATIVE_PAGING, capabilities.native_paging),
-        (
-            KEYTAO_CAP_COMMIT_COMPOSITION,
-            capabilities.commit_composition,
-        ),
-        (KEYTAO_CAP_CLEAR_COMPOSITION, capabilities.clear_composition),
     ] {
         if present {
             bits |= bit;
@@ -2753,7 +2734,7 @@ light:
         let theme = resolve_theme_from_paths(None, Some(&path));
         assert_eq!(theme.ui.corner_radius, Some(24.0));
         assert_eq!(theme.panel.background.red, 0x65);
-        assert_eq!(theme.panel.background.alpha, 0xF2);
+        assert_eq!(theme.panel.background.alpha, 0xFF);
         let before = std::fs::read(&path).unwrap();
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(!keytao_write_theme_appearance(
@@ -2775,7 +2756,8 @@ light:
         let theme = resolve_theme_from_paths(None, Some(&path));
         assert_eq!(theme.ui.corner_radius, None);
         assert_eq!(theme.ui.background_color, None);
-        assert_eq!(theme.ui.accent_color, None);
+        // Back to the accent of the default look.
+        assert_eq!(theme.ui.accent_color.map(|color| color.red), Some(0x3B));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3157,20 +3139,6 @@ light:
                 KEYTAO_CAP_NATIVE_PAGING,
                 EngineCapabilities {
                     native_paging: true,
-                    ..EngineCapabilities::none()
-                },
-            ),
-            (
-                KEYTAO_CAP_COMMIT_COMPOSITION,
-                EngineCapabilities {
-                    commit_composition: true,
-                    ..EngineCapabilities::none()
-                },
-            ),
-            (
-                KEYTAO_CAP_CLEAR_COMPOSITION,
-                EngineCapabilities {
-                    clear_composition: true,
                     ..EngineCapabilities::none()
                 },
             ),

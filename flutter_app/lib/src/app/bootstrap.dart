@@ -53,10 +53,6 @@ const appVersion = String.fromEnvironment(
   'KEYTAO_VERSION',
   defaultValue: String.fromEnvironment('FLUTTER_BUILD_NAME'),
 );
-const flutterVersion = String.fromEnvironment(
-  'FLUTTER_VERSION',
-  defaultValue: '3.47.5',
-);
 
 BridgePlatform hostPlatform() => switch (Platform.operatingSystem) {
   'macos' => BridgePlatform.macOs,

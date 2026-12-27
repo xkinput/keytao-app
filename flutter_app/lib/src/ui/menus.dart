@@ -1,14 +1,14 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
 import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
-import 'widgets.dart';
+import 'components/components.dart';
+import 'shell_frame.dart';
 
 class AppMenus extends StatelessWidget {
   const AppMenus({
@@ -42,8 +42,9 @@ class AppMenus extends StatelessWidget {
               '${index + 1}',
               meta: usesCommand,
               control: !usesCommand,
-            ): () =>
-                controller?.selectPage(page),
+            ): () {
+              if (controller case final controller?) goToPage(controller, page);
+            },
         },
         child: Focus(autofocus: true, child: child),
       );
@@ -96,7 +97,7 @@ class AppMenus extends StatelessWidget {
                 ),
                 onSelected: controller == null
                     ? null
-                    : () => controller!.selectPage(page),
+                    : () => goToPage(controller!, page),
               ),
           ],
         ),
@@ -167,19 +168,19 @@ class _AppErrorPresenterState extends State<AppErrorPresenter> {
       final error = _pending;
       _pending = null;
       if (error != null) {
-        await showFDialog<void>(
-          context: context,
-          builder: (context, _, animation) => AppDialog(
+        await showAppDialog<void>(
+          context,
+          builder: (context) => DialogPane(
             title: '操作失败',
-            animation: animation,
             actions: [
-              ActionButton(
+              AppButton(
                 '好',
-                primary: true,
+                rank: ButtonRank.primary,
+                autofocus: true,
                 onPress: () => Navigator.pop(context),
               ),
             ],
-            child: SelectableText(error),
+            child: SelectionArea(child: Text(error)),
           ),
         );
       }

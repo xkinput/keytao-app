@@ -7,7 +7,7 @@ import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/shell.dart';
 
 import 'controller_parity_test.dart' show FakeAndroid, FakeCore;

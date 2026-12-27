@@ -1,5 +1,5 @@
 use crate::{
-    desktop,
+    rime,
     runtime_dirs::{
         BUILD_GENERATION_MARKER, BUILD_GENERATION_PREFIX, PREVIOUS_BUILD, runtime_build_dir,
     },
@@ -96,7 +96,7 @@ pub fn deploy_packages(
             package_data_root,
             targets,
             progress,
-            |dirs, steps| desktop::deploy_resolved_runtime(control_root, dirs, steps),
+            |dirs, steps| rime::deploy_resolved_runtime(control_root, dirs, steps),
         )
     })
 }

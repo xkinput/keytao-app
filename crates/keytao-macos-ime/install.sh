@@ -3,7 +3,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="${KEYTAO_MACOS_BUILD_DIR:-/tmp/keytao-macos-ime-build}"
 PROFILE="${1:-release}"
 APP="/Library/Input Methods/KeyTao.app"

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/app.dart';
@@ -11,15 +11,43 @@ import 'package:keytao/src/app/options.dart' show AppPage, AppViewOptions;
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/package_orphans.dart';
-import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/scheme_page.dart' show SchemePackageRow;
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/package_orphans.dart';
+import 'package:keytao/src/ui/features/settings/settings_page.dart' show MacosImeCard;
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:keytao/src/ui/schema_logo.dart' show SchemaLogo;
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
+
+/// Rime itself also switches to the package it is told to.
+class _ActivatingCore extends _FollowupsCore {
+  @override
+  Future<void> crateApiCoreSwitchPackage({
+    required String packageKey,
+    String? schemaId,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('switchPackage:$packageKey:${schemaId ?? ''}');
+    customInstalledPackages = [
+      for (final package in customInstalledPackages!)
+        InstalledPackageDto(
+          schemeKey: package.schemeKey,
+          active: package.schemeKey == packageKey,
+          hasPackageZip: true,
+        ),
+    ];
+    local = LocalSchemaDto(
+      installed: true,
+      deployed: true,
+      installedScheme: packageKey,
+      schemas: [packageKey],
+    );
+  }
+}
 
 class _FollowupsCore extends FakeCore {
   _FollowupsCore() {
@@ -105,7 +133,6 @@ class _FollowupsCore extends FakeCore {
   @override
   Future<void> crateApiCoreDownloadSchemePackage({
     required String schemeKey,
-    required String source,
   }) async {
     calls.add('downloadSchemePackage:$schemeKey');
     await _storeDownloadedPackage(schemeKey);
@@ -486,7 +513,7 @@ void main() {
           platform: BridgePlatform.macOs,
           home: Builder(
             builder: (context) => FScaffold(
-              child: ActionButton(
+              child: AppButton(
                 '打开清理',
                 onPress: () => showPackageOrphans(context, c),
               ),
@@ -511,6 +538,10 @@ void main() {
 
       await tester.tap(find.text('移到废纸篓 (4)'));
       await tester.pumpAndSettle();
+      expect(c.trashedFiles, isEmpty);
+      expect(find.text('将选中的 4 项移到废纸篓？'), findsOneWidget);
+      await tester.tap(find.text('移到废纸篓'));
+      await tester.pumpAndSettle();
 
       expect(c.trashedFiles, ['JD6_userdata/a.txt', '.DS_Store']);
       expect(c.trashedBackups, [
@@ -520,6 +551,56 @@ void main() {
       expect(find.text('迁移备份'), findsOneWidget);
       expect(c.report.files.single.path, 'migrations/retained');
       expect(find.text('全选'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'orphan dialog formats controller operation logs without parsing dates',
+    (tester) async {
+      final c = _OrphanController();
+      c.operationLogs
+        ..clear()
+        ..addAll(const [
+          '[21:38:02] [DEPLOY] 键道6 部署完成',
+          '2026-12-26 21:38 [DEPLOY] 旧格式行',
+        ]);
+      addTearDown(c.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: Builder(
+            builder: (context) => FScaffold(
+              child: AppButton(
+                '打开清理',
+                onPress: () => showPackageOrphans(context, c),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开清理'));
+      await tester.pumpAndSettle();
+
+      List<String> spansOf(String substring) {
+        final widget = tester
+            .widgetList<Text>(find.byType(Text))
+            .singleWhere(
+              (text) =>
+                  (text.textSpan?.toPlainText() ?? '').contains(substring),
+            );
+        final root = widget.textSpan! as TextSpan;
+        return [for (final child in root.children ?? const []) child.toPlainText()];
+      }
+
+      expect(spansOf('键道6 部署完成'), ['21:38', ' [DEPLOY] 键道6 部署完成']);
+      expect(spansOf('旧格式行'), ['2026-12-26 21:38 [DEPLOY] 旧格式行']);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -594,7 +675,7 @@ void main() {
       c.notifyListeners();
       await tester.pumpAndSettle();
 
-      expect(find.byType(AppDialog), findsNothing);
+      expect(find.byType(DialogPane), findsNothing);
       expect(find.text('方案目录已更新，旧文件已备份。'), findsOneWidget);
       expect(find.text(backup.path), findsNothing);
       expect(find.text('查看备份'), findsOneWidget);
@@ -614,11 +695,11 @@ void main() {
       expect(find.text('清理残留文件'), findsOneWidget);
       await tester.tap(find.text('清理残留文件'));
       await tester.pumpAndSettle();
-      expect(find.text(backup.path), findsOneWidget);
+      expect(find.text('migrations/$backupName'), findsOneWidget);
       expect(find.text('没有发现残留文件。'), findsNothing);
       expect(find.text('全选'), findsNothing);
       final row = find.ancestor(
-        of: find.text(backup.path), matching: find.byType(Column),
+        of: find.text('migrations/$backupName'), matching: find.byType(Column),
       ).first;
       await tester.tap(find.descendant(of: row, matching: find.text('打开目录')));
       await tester.pumpAndSettle();
@@ -713,6 +794,76 @@ void main() {
     },
   );
 
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {
+    testWidgets('${platform.name}: 部署 after a failed deployment activates '
+        'the scheme', (tester) async {
+      final api = _ActivatingCore()
+        ..customInstalledPackages = const [
+          InstalledPackageDto(
+            schemeKey: 'keytao',
+            active: true,
+            hasPackageZip: true,
+          ),
+          InstalledPackageDto(
+            schemeKey: 'xmjd',
+            active: false,
+            hasPackageZip: true,
+          ),
+        ];
+      RustLib.initMock(api: api);
+      const channel = MethodChannel('keytao/android');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => {'granted': true, 'writable': true},
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final c =
+          AppController(
+              info: BridgeInfo(
+                platform: platform,
+                appVersion: '3.0.4',
+                userRoot: '/rime',
+              ),
+            )
+            ..local = deployedLocal
+            ..installedPackages = api.customInstalledPackages!;
+      c.deploySteps.add(
+        const DeployStep(
+          '星猫键道 部署失败',
+          DeployStepState.failed,
+          packageKey: 'xmjd',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: c,
+              builder: (_, _) =>
+                  SchemePackageRow(controller: c, schemeKey: 'xmjd'),
+            ),
+          ),
+        ),
+      );
+      expect(c.activeSchemeKey, 'keytao');
+      expect(find.text('部署失败'), findsOneWidget);
+      await tester.tap(schemeButton('xmjd', '部署'));
+      await tester.pumpAndSettle();
+      expect(
+        api.calls.where(RegExp('^(switchPackage|deploy)').hasMatch),
+        ['switchPackage:xmjd:'],
+      );
+      expect(c.activeSchemeKey, 'xmjd');
+    });
+  }
+
   testWidgets(
     'ime-jd import shows dictionary progress only on its card and then shows active state',
     (tester) async {
@@ -783,20 +934,21 @@ void main() {
       );
       Finder inCard(String key, Finder child) =>
           find.descendant(of: find.byKey(ValueKey(key)), matching: child);
-      await tester.tap(inCard(target, find.text('使用')));
+      await tester.tap(inCard(target, find.text('部署')));
       await tester.pump();
       expect(api.calls, contains('importLibjd:$target'));
       final progress = find.text('正在转换词库 1/2');
       expect(inCard(target, progress), findsOneWidget);
       expect(inCard(other, progress), findsNothing);
-      expect(inCard(target, find.byType(FDeterminateProgress)), findsOneWidget);
+      expect(inCard(target, find.byType(AppProgress)), findsOneWidget);
+      expect(inCard(other, find.byType(AppProgress)), findsNothing);
       expect(find.text('使用中'), findsNothing);
 
       api.libjdImportGate!.complete(0);
       await tester.pumpAndSettle();
       expect(inCard(target, find.text('使用中')), findsOneWidget);
       expect(inCard(target, find.text('切回 Rime')), findsNothing);
-      expect(inCard(other, find.text('使用')), findsOneWidget);
+      expect(inCard(other, find.text('部署')), findsOneWidget);
       expect(progress, findsNothing);
       expect(c.activeSchemeKey, target);
     },
@@ -874,17 +1026,16 @@ void main() {
       final schemeSelector = find.byKey(
         const ValueKey('current-schema-selector'),
       );
-      expect(find.text('当前方案 ·'), findsOneWidget);
-      expect(
-        find.descendant(of: engineSelector, matching: find.text('Rime')),
-        findsOneWidget,
-      );
+      expect(find.text('当前方案'), findsOneWidget);
+      String engine() =>
+          tester.widget<Segmented<String>>(engineSelector).value!;
+      expect(engine(), 'rime');
       expect(find.text('已部署'), findsNothing);
       expect(find.byKey(const ValueKey('input-deploy-button')), findsOneWidget);
-      expect(find.widgetWithText(ActionButton, '重新部署'), findsNothing);
+      expect(find.widgetWithText(AppButton, '重新部署'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('nav-settings')));
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(SwitchSetting, '算法引擎'), findsOneWidget);
+      expect(find.text('算法引擎'), findsOneWidget);
       expect(find.text('切换引擎'), findsNothing);
       expect(find.text('切换方案'), findsNothing);
       await c.refreshCandidatePreview();
@@ -902,10 +1053,8 @@ void main() {
         buildAvailable: true,
         schemas: ['keytao'],
       );
-      await tester.tap(engineSelector);
-      await tester.pumpAndSettle();
       api.engineSwitchGate = Completer<void>();
-      await tester.tap(find.widgetWithText(FItem, 'ime-jd'));
+      await tester.tap(segment('ime-jd'));
       await tester.pump();
       expect(find.text('切换中'), findsOneWidget);
       api.previewWord = 'ime-jd预览';
@@ -917,10 +1066,7 @@ void main() {
       // instead of leaving the user on a manual "未转换 / 前往方案页" prompt.
       expect(api.calls, contains('importLibjd:keytao'));
       expect(c.isUsingLibjd, isTrue);
-      expect(
-        find.descendant(of: engineSelector, matching: find.text('ime-jd')),
-        findsOneWidget,
-      );
+      expect(engine(), 'libjd_engine');
       expect(c.candidatePreviewCandidates.single.text, 'ime-jd预览');
       expect(find.text('未转换'), findsNothing);
       expect(find.text('已部署'), findsNothing);
@@ -934,13 +1080,9 @@ void main() {
       final firstPreview = c.refreshCandidatePreview();
       await tester.tap(schemeSelector);
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FItem, '星猫键道'));
-      await tester.pumpAndSettle();
+      await tapMenuLine(tester, '星猫键道 · 转换后可用');
       expect(api.calls, contains('convertSchema:xmjd:xmjd6'));
-      expect(
-        find.descendant(of: engineSelector, matching: find.text('ime-jd')),
-        findsOneWidget,
-      );
+      expect(engine(), 'libjd_engine');
       api.previewWord = '星猫预览';
       stalePreview.complete(
         '{"page_size":5,"candidates":[{"text":"过期待选","comment":""}]}',
@@ -1006,17 +1148,8 @@ void main() {
       expect(api.calls, contains('switchPackage:xmjd:'));
       expect(api.calls, isNot(contains('importLibjd:xmjd')));
       await tester.pumpAndSettle();
-      final xmjdMenu = find.descendant(
-        of: find.byWidgetPredicate(
-          (widget) => widget is SchemePackageRow && widget.schemeKey == 'xmjd',
-        ),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(xmjdMenu);
-      await tester.tap(xmjdMenu);
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FItem, '选择转换方案'));
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, 'xmjd');
+      await tapMenuLine(tester, '选择转换方案');
       expect(find.text('星猫备用方案'), findsOneWidget);
       await tester.tap(find.text('星猫备用方案'));
       await tester.pump();
@@ -1044,10 +1177,7 @@ void main() {
       expect(await c.setInputEngine('rime'), isTrue);
       await tester.pumpAndSettle();
       expect(api.calls, contains('deployDefault'));
-      expect(
-        find.descendant(of: engineSelector, matching: find.text('Rime')),
-        findsOneWidget,
-      );
+      expect(engine(), 'rime');
       expect(find.text('未部署'), findsNothing);
       expect(find.text('请先安装输入方案。'), findsNothing);
       expect(c.canDeploy, isTrue);
@@ -1157,7 +1287,7 @@ void main() {
       expect(find.text('dev'), findsOneWidget);
 
       // 2. Switch to Release mode and configure a fixed latest filename.
-      await tester.tap(find.text('Release 发布包'));
+      await tester.tap(segment('Release 发布包'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('git-scheme-url')),
@@ -1192,15 +1322,8 @@ void main() {
       final remembered = find.byKey(
         const ValueKey('add-remembered-git-scheme-local-git-demo'),
       );
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('scheme-package-local-git-demo')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('配置 Git 来源'));
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, 'local-git-demo');
+      await tapMenuLine(tester, '配置 Git 来源');
       expect(find.text('配置 Git 方案'), findsOneWidget);
 
       final urlField = tester.widget<EditableText>(
@@ -1230,6 +1353,8 @@ void main() {
       c.installedPackages = const [];
       api.customInstalledPackages = const [];
       await c.loadSchemeSyncState();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(addScheme);
       await tester.pumpAndSettle();
       await tester.tap(addScheme);
       await tester.pumpAndSettle();

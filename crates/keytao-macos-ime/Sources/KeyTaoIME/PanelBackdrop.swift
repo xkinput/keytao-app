@@ -10,6 +10,7 @@ final class PanelBackdrop {
     private var currentMaterial: CandidatePanelMaterial = .flat
     private let tintView = NSView()
     private let glassRim = GlassRimView()
+    private let finish = FinishView()
     private var maskRadius: CGFloat?
     private(set) var usesDarkGlass = false
 
@@ -38,6 +39,19 @@ final class PanelBackdrop {
         layer.frame = content.bounds
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         content.layer?.insertSublayer(layer, at: 0)
+        finish.frame = content.bounds
+        finish.autoresizingMask = [.width, .height]
+        finish.layerContentsRedrawPolicy = .duringViewResize
+        finish.isHidden = true
+        content.addSubview(finish, positioned: .below, relativeTo: nil)
+    }
+
+    /// The gradient and the light line belong to a flat panel. An image or a material wins over them.
+    func finish(_ gradient: ThemeGradient?, highlight: ThemeColor?, radius: CGFloat, borderWidth: CGFloat) {
+        let flat = currentMaterial == .flat
+        finish.look = .init(gradient: flat && layer.contents == nil ? gradient : nil,
+                            highlight: flat ? highlight : nil, radius: radius, borderWidth: borderWidth)
+        finish.isHidden = !flat || gradient == nil && highlight == nil
     }
 
     func apply(_ id: String?, fill: ThemeColor, material: CandidatePanelMaterial?, radius: CGFloat,
@@ -109,19 +123,12 @@ final class PanelBackdrop {
         }
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView {
-            let preferredStyle: NSGlassEffectView.Style = GlassBackdropPolicy.prefersRegularGlass(
-                isDarkGlass: usesDarkGlass,
-                hasBackgroundImage: image != nil,
-                strongGlassTint: strongGlassTint
-            ) ? .regular : .clear
-            if glass.style != preferredStyle { glass.style = preferredStyle }
+            // `.clear` stays live and refractive while the host text app keeps key focus;
+            // `.regular` collapses into its inactive muted grey in non-activating panels.
+            if glass.style != .clear { glass.style = .clear }
             if glass.cornerRadius != radius { glass.cornerRadius = radius }
             if layer.cornerRadius != radius { layer.cornerRadius = radius }
-            let showsRim = GlassBackdropPolicy.showsSyntheticOuterRim(
-                requested: showsGlassRim,
-                isDarkGlass: usesDarkGlass
-            )
-            glassRim.isHidden = !showsRim
+            glassRim.isHidden = !showsGlassRim
             if glassRim.radius != radius { glassRim.radius = radius }
             glassRim.appearanceStyle = usesDarkGlass ? .darkOuterRim : .lightOuterGlass
             let tint: NSColor?
@@ -138,6 +145,38 @@ final class PanelBackdrop {
             if glass.tintColor != tint { glass.tintColor = tint }
         }
         #endif
+    }
+
+    private final class FinishView: NSView {
+        struct Look: Equatable {
+            var gradient: ThemeGradient?
+            var highlight: ThemeColor?
+            var radius: CGFloat
+            var borderWidth: CGFloat
+        }
+
+        var look: Look? {
+            didSet { if oldValue != look { needsDisplay = true } }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let look, let context = NSGraphicsContext.current?.cgContext else { return }
+            look.gradient?.fill(bounds, radius: look.radius, in: context)
+            // It follows the corners and fades out on them, like an inset shadow of one pixel.
+            let inset = max(1, look.borderWidth) + 0.5
+            let line = bounds.insetBy(dx: inset, dy: inset)
+            guard let highlight = look.highlight, line.width > 0, line.height > 0 else { return }
+            let corner = max(1, min(look.radius - inset, line.width / 2, line.height / 2))
+            context.addPath(CGPath(roundedRect: line, cornerWidth: corner, cornerHeight: corner, transform: nil))
+            context.setLineWidth(1)
+            context.replacePathWithStrokedPath()
+            context.clip()
+            NSGradient(starting: highlight.nsColor, ending: highlight.nsColor.withAlphaComponent(0))?
+                .draw(from: NSPoint(x: line.midX, y: line.maxY), to: NSPoint(x: line.midX, y: line.maxY - corner),
+                      options: [.drawsBeforeStartingLocation])
+        }
     }
 
     final class GlassRimView: NSView {
@@ -365,7 +404,13 @@ final class PanelShadowBackdropView: NSView {
             shadowLayer.shadowColor = style?.color.cgColor
             shadowLayer.shadowOffset = CGSize(width: 0, height: -(style?.offsetY ?? 0))
             shadowLayer.shadowRadius = (style?.blurRadius ?? 0) / 2
-            contactShadowLayer.isHidden = true
+            contactShadowLayer.isHidden = style?.contact == nil
+            if let contact = style?.contact {
+                contactShadowLayer.shadowOpacity = 1
+                contactShadowLayer.shadowColor = contact.color.cgColor
+                contactShadowLayer.shadowOffset = CGSize(width: 0, height: -contact.offsetY)
+                contactShadowLayer.shadowRadius = contact.blurRadius / 2
+            }
         }
     }
 

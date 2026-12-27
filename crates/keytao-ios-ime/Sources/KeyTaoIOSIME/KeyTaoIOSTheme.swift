@@ -340,8 +340,29 @@ public struct KeyTaoImeTheme: Codable {
         }
     }
 
+    public struct ShadowLayer: Codable {
+        public var color: KeyTaoThemeColor
+        public var offsetY: CGFloat
+        public var blurRadius: CGFloat
+    }
+
     public struct Mobile: Codable {
         public struct Keyboard: Codable {
+            /// The bubble above a pressed key. Without a width or height, or with 0, it follows the key.
+            public struct Bubble: Codable {
+                public var background: KeyTaoThemeColor
+                public var backgroundGradient: [KeyTaoThemeColor]?
+                public var backgroundGradientAngle: CGFloat?
+                public var foreground: KeyTaoThemeColor
+                public var borderColor: KeyTaoThemeColor
+                public var cornerRadius: CGFloat
+                public var shadowLayers: [ShadowLayer]?
+                public var width: CGFloat?
+                public var height: CGFloat?
+                public var gap: CGFloat
+                public var fontSize: CGFloat
+            }
+
             public struct Toolbar: Codable {
                 public var background: KeyTaoThemeColor
                 public var foreground: KeyTaoThemeColor
@@ -386,6 +407,10 @@ public struct KeyTaoImeTheme: Codable {
             public var backgroundTexture: String?
             public var backgroundTextureColor: KeyTaoThemeColor?
             public var backgroundTextureScale: CGFloat?
+            public var keyInsetX: CGFloat?
+            public var keyInsetY: CGFloat?
+            public var enterIcon: Bool?
+            public var bubble: Bubble?
 
             public var resolvedKeyPressDuration: TimeInterval {
                 guard let ms = motion?.keyPressDuration, ms.isFinite else { return KeyTaoMotion.keyPressDuration }
@@ -434,6 +459,11 @@ public struct KeyTaoImeTheme: Codable {
             public var preeditForeground: KeyTaoThemeColor
             public var preeditBackground: KeyTaoThemeColor
             public var expandedBackground: KeyTaoThemeColor
+            public var selectedBackgroundGradient: [KeyTaoThemeColor]?
+            public var selectedBackgroundGradientAngle: CGFloat?
+            public var labelSuffix: String?
+            public var labelFontSize: CGFloat?
+            public var separatorColor: KeyTaoThemeColor?
         }
 
         public var isDark: Bool
@@ -455,6 +485,13 @@ public struct KeyTaoImeTheme: Codable {
         return keyboard.key.hasPressFx
             || keyboard.keyTypes.values.contains(where: \.hasPressFx)
             || keyboard.keyClasses.values.contains(where: \.hasPressFx)
+    }
+
+    /// The label of a candidate in the bar. The runtime builds it for the panel of a desktop.
+    func candidateLabel(_ label: String) -> String {
+        guard let suffix = mobile.candidateBar.labelSuffix else { return label }
+        let number = label.hasSuffix(candidate.labelSuffix) ? String(label.dropLast(candidate.labelSuffix.count)) : label
+        return number + suffix
     }
 
     public static let fallback: KeyTaoImeTheme = {
@@ -502,16 +539,6 @@ enum KeyTaoIOSThemeResolver {
         systemColorScheme: KeyTaoEffectiveColorScheme?
     ) -> KeyTaoImeTheme {
         decode(json: resolveJson(userThemePath: userThemePath, systemColorScheme: systemColorScheme)) ?? .fallback
-    }
-
-    private static func withOptionalCString<Result>(
-        _ value: String?,
-        _ body: (UnsafePointer<CChar>?) -> Result
-    ) -> Result {
-        if let value {
-            return value.withCString { body($0) }
-        }
-        return body(nil)
     }
 }
 

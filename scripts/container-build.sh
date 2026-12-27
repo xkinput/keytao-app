@@ -58,19 +58,11 @@ copy_selected_deps() {
 }
 
 prepare_linux_runtime() {
-  local candidate rime_data_src='' rime_lib copied lib
+  local rime_lib copied lib
   mkdir -p "$LINUX_RUNTIME_LIB_DIR" "$LINUX_RUNTIME_RIME_DATA_DIR"
   cp crates/keytao-theme/default-theme.yaml "$LINUX_RUNTIME_DIR/default-theme.yaml"
-  for candidate in "${KEYTAO_RIME_SHARED_DATA_DIR:-}" "${RIME_SHARED_DATA_DIR:-}" \
-    "${RIME_DATA_DIR:-}" /usr/share/rime-data /usr/local/share/rime-data; do
-    if [[ -f "$candidate/default.yaml" ]]; then rime_data_src="$candidate"; break; fi
-  done
-  if [[ -z "$rime_data_src" ]]; then
-    # Reuse the old build's data fetcher when the image has no shared Rime data.
-    bash scripts/fetch-librime.sh --platform linux --destination "$WORK_DIR/target/keytao-linux-rime"
-    rime_data_src="$WORK_DIR/target/keytao-linux-rime/rime-data"
-  fi
-  cp -aL "$rime_data_src/." "$LINUX_RUNTIME_RIME_DATA_DIR/"
+  bash scripts/fetch-librime.sh --platform linux --destination "$WORK_DIR/target/keytao-linux-rime"
+  cp -aL "$WORK_DIR/target/keytao-linux-rime/rime-data/." "$LINUX_RUNTIME_RIME_DATA_DIR/"
   if [[ ! -d "$LINUX_RUNTIME_RIME_DATA_DIR/opencc" ]]; then
     cp -aL /usr/share/opencc "$LINUX_RUNTIME_RIME_DATA_DIR/opencc"
   fi

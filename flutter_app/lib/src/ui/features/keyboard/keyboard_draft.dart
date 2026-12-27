@@ -1,0 +1,522 @@
+import 'dart:convert';
+import 'dart:math' as math;
+
+typedef KeyRow = List<Map<String, dynamic>>;
+
+/// Key fields that English edits through their ascii variant.
+const _asciiFields = {
+  'label': 'asciiLabel',
+  'value': 'asciiValue',
+  'action': 'asciiAction',
+  'longPress': 'asciiLongPress',
+  'alternates': 'asciiAlternates',
+};
+
+const builtInLayers = {'letters': '主键盘', 'numbers': '数字层', 'symbols': '符号层'};
+
+String layerLabel(String layer) => builtInLayers[layer] ?? layer;
+
+/// A keyboard layout while it is edited: the document, the selected key and
+/// every change to them.
+class KeyboardDraft {
+  KeyboardDraft(this.id, String layoutJson, {this._english = false})
+    : _opened = id,
+      layout = jsonDecode(layoutJson) as Map<String, dynamic> {
+    _selectFirst();
+  }
+
+  String id;
+  final String _opened;
+  Map<String, dynamic> layout;
+  bool dirty = false;
+
+  String _layer = 'letters';
+  String get layer => _layer;
+
+  (int, int)? _selected;
+  (int, int)? get selected => _selected;
+
+  /// English edits its own letters, and its variants on the other layers.
+  bool _english;
+  bool get english => _english;
+
+  // Hints the editor filled from a swipe, by field, for the key it filled.
+  final Map<String, String> _autoHints = {};
+  Object? _autoHintOwner;
+
+  // ---------------------------------------------------------------- reading
+
+  String get name => (layout['name'] as String?) ?? '';
+  bool get hasMnemonics => layout['hasMnemonics'] == true;
+
+  /// The layout as the preview draws it.
+  Map<String, dynamic> get preview =>
+      english && (layout['asciiRows'] as List?)?.isNotEmpty == true
+      ? {
+          ...layout,
+          'rows': layout['asciiRows'],
+          if (layout['numberRow'] == 'embedded') 'numberRow': 'auto',
+        }
+      : layout;
+
+  String get _lettersField => english ? 'asciiRows' : 'rows';
+
+  List<KeyRow> _rowsOf(String layer) => _parse(switch (layer) {
+    'letters' => layout[_lettersField],
+    'numbers' => layout['numberRows'],
+    'symbols' => layout['symbolRows'],
+    _ => (layout['layers'] as Map<String, dynamic>?)?[layer],
+  });
+
+  static List<KeyRow> _parse(Object? raw) {
+    if (raw is! List) return [];
+    return [
+      for (final row in raw)
+        if (row is List)
+          [
+            for (final key in row)
+              if (key is Map) Map<String, dynamic>.from(key),
+          ],
+    ];
+  }
+
+  /// The keys of the current layer.
+  List<KeyRow> get rows => _rowsOf(_layer);
+
+  List<String> get layers {
+    final custom =
+        ((layout['layers'] as Map?)?.keys ?? const <dynamic>[])
+            .map((name) => name.toString())
+            .where(
+              (name) => name.isNotEmpty && !builtInLayers.containsKey(name),
+            )
+            .toList()
+          ..sort();
+    return [...builtInLayers.keys, ...custom];
+  }
+
+  List<String> get groups =>
+      ((layout['keyGroups'] as Map?)?.keys ?? const <dynamic>[])
+          .map((name) => name.toString())
+          .toList();
+
+  Map<String, dynamic>? get key {
+    final at = _selected;
+    if (at == null) return null;
+    final rows = this.rows;
+    if (at.$1 < 0 || at.$1 >= rows.length) return null;
+    if (at.$2 < 0 || at.$2 >= rows[at.$1].length) return null;
+    return rows[at.$1][at.$2];
+  }
+
+  /// Names a text field on [what]. The first save of a built-in keyboard
+  /// changes the [id], but not what is being typed.
+  String scopeOf(String what) => '$_opened-$what';
+
+  /// Names the selected key for the text fields that edit it.
+  String get scope => scopeOf(
+    '$_layer-${english ? 'en' : 'zh'}-${_selected?.$1}-${_selected?.$2}',
+  );
+
+  /// The English letters are a layout of their own, apart from the Chinese
+  /// ones.
+  bool get _ownEnglishLayer => english && _layer == 'letters';
+
+  /// Chinese and English share what is edited.
+  bool get shared => english && _layer != 'letters';
+
+  /// The ascii variant in English, or the base value when unset.
+  Object? value(String field) {
+    final key = this.key;
+    if (key == null) return null;
+    if (!english) return key[field];
+    final ascii = _asciiFields[field];
+    if (ascii == null) return key[field];
+    if (key.containsKey(ascii)) {
+      final own = key[ascii];
+      if (_ownEnglishLayer) return own;
+      return own == null || own is List && own.isEmpty ? key[field] : own;
+    }
+    return key[field];
+  }
+
+  Map<String, dynamic>? command(String field) => commandOf(value(field));
+
+  static Map<String, dynamic>? commandOf(Object? raw) =>
+      raw is Map ? Map<String, dynamic>.from(raw) : null;
+
+  // -------------------------------------------------------------- selection
+
+  void _selectFirst() {
+    final rows = this.rows;
+    _selected = rows.isNotEmpty && rows.first.isNotEmpty ? (0, 0) : null;
+  }
+
+  void select(int row, int column) => _selected = (row, column);
+
+  /// Moves the selection to a neighbour; at an edge it stays.
+  void moveSelection(int rows, int columns) {
+    final all = this.rows, at = _selected;
+    if (at == null || all.isEmpty) return _selectFirst();
+    final row = (at.$1 + rows).clamp(0, all.length - 1);
+    if (all[row].isEmpty) return;
+    _selected = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
+  }
+
+  /// Goes on with the document that was saved. What changed since [sent] went
+  /// to the core stays, and still has to be saved.
+  void rebase(String id, String layoutJson, {required String sent}) {
+    final before = jsonDecode(sent) as Map<String, dynamic>, now = layout;
+    this.id = id;
+    layout = jsonDecode(layoutJson) as Map<String, dynamic>;
+    dirty = false;
+    for (final field in {...before.keys, ...now.keys}) {
+      if (jsonEncode(before[field]) == jsonEncode(now[field])) continue;
+      dirty = true;
+      if (now.containsKey(field)) {
+        layout[field] = now[field];
+      } else {
+        layout.remove(field);
+      }
+    }
+    if (!layers.contains(_layer)) _layer = 'letters';
+    if (key == null) _selectFirst();
+  }
+
+  void openLayer(String layer) {
+    _layer = layer;
+    _selectFirst();
+  }
+
+  void setEnglish(bool english) {
+    if (_english == english) return;
+    _english = english;
+    if (_layer == 'symbols' || _layer == 'symbols_en') {
+      _layer = english && layers.contains('symbols_en')
+          ? 'symbols_en'
+          : 'symbols';
+    }
+    if (key == null) _selectFirst();
+  }
+
+  // ---------------------------------------------------------------- changes
+
+  void _edit(void Function() change) {
+    change();
+    _updateMnemonics();
+    dirty = true;
+  }
+
+  /// Changes a field of the board. Null removes it.
+  void setBoard(String field, Object? value) => _edit(() {
+    if (value == null) {
+      layout.remove(field);
+    } else {
+      layout[field] = value;
+    }
+  });
+
+  /// Changes the selected key.
+  void editKey(void Function(Map<String, dynamic> key) change) {
+    final at = _selected;
+    if (at == null) return;
+    _edit(() {
+      final rows = this.rows;
+      if (at.$1 < 0 ||
+          at.$1 >= rows.length ||
+          at.$2 < 0 ||
+          at.$2 >= rows[at.$1].length) {
+        return;
+      }
+      final key = Map<String, dynamic>.from(rows[at.$1][at.$2]);
+      change(key);
+      rows[at.$1][at.$2] = key;
+      _write(_layer, rows);
+    });
+  }
+
+  /// Sets a field that both languages share. Null and '' remove it.
+  void setKey(String field, Object? value) => editKey((key) {
+    if (value == null || value == '') {
+      key.remove(field);
+    } else {
+      key[field] = value;
+    }
+  });
+
+  /// Sets a field for the current language; an empty value clears it. On the
+  /// English letters, clearing removes both an old `ascii*` override and the
+  /// base field, so that the key stays empty instead of going back to a
+  /// cloned default.
+  void setValue(String field, Object? value) => editKey((key) {
+    final isEmpty =
+        value == null || value == '' || (value is List && value.isEmpty);
+    var target = field;
+    if (_ownEnglishLayer) {
+      key.remove(_asciiFields[field]);
+    } else if (english) {
+      target = _asciiFields[field] ?? field;
+    }
+    if (!isEmpty) {
+      key[target] = value;
+    } else if (target == 'label' || target == 'value') {
+      key[target] = '';
+    } else {
+      key.remove(target);
+    }
+  });
+
+  /// Sets a swipe and keeps the matching hint filled with its text.
+  void setSwipe(String field, Map<String, dynamic>? command) {
+    final owner = (id, _layer, english, _selected);
+    if (_autoHintOwner != owner) {
+      _autoHints.clear();
+      _autoHintOwner = owner;
+    }
+    editKey((key) {
+      if (command == null) {
+        key.remove(field);
+      } else {
+        key[field] = command;
+      }
+      final hintField = switch (field) {
+        'swipeUp' => 'hint',
+        'swipeDown' => 'bottomHint',
+        _ => null,
+      };
+      if (hintField == null) return;
+      final current = (key[hintField] as String?) ?? '';
+      // Never touch a hint the user typed or the file brought.
+      if (current.isNotEmpty && current != _autoHints[hintField]) return;
+      // The text-producing commands, as the effect test treats them.
+      final text =
+          const {'input', 'directInput', 'rimeInput'}.contains(command?['type'])
+          ? (command!['value'] as String?) ?? ''
+          : '';
+      if (text.isEmpty) {
+        key.remove(hintField);
+        _autoHints.remove(hintField);
+      } else {
+        key[hintField] = text;
+        _autoHints[hintField] = text;
+      }
+    });
+  }
+
+  /// Changes a field inside [part] of the key, such as `slots`. What is empty
+  /// goes.
+  void setPart(String part, String field, Object? value) => editKey((key) {
+    final next = {
+      if (key[part] case final Map old) ...Map<String, dynamic>.from(old),
+      field: value,
+    };
+    next.removeWhere(
+      (_, value) =>
+          value == null || value == '' || value is List && value.isEmpty,
+    );
+    if (next.isEmpty) {
+      key.remove(part);
+    } else {
+      key[part] = next;
+    }
+  });
+
+  void _write(String layer, List<KeyRow> rows) {
+    switch (layer) {
+      case 'letters':
+        layout[_lettersField] = rows;
+      case 'numbers':
+        layout['numberRows'] = rows;
+      case 'symbols':
+        layout['symbolRows'] = rows;
+      default:
+        layout['layers'] = {..._customLayers, layer: rows};
+    }
+  }
+
+  Map<String, dynamic> get _customLayers =>
+      Map<String, dynamic>.from((layout['layers'] as Map?) ?? const {});
+
+  void _updateMnemonics() {
+    bool any(List<KeyRow> rows) => rows.any(
+      (row) => row.any((key) {
+        final mnemonic = key['mnemonic'];
+        if (mnemonic is! Map) return false;
+        final top = (mnemonic['top'] as String?)?.trim() ?? '';
+        final badge = (mnemonic['topBadge'] as String?)?.trim() ?? '';
+        final bottom = (mnemonic['bottomLines'] as List?) ?? const [];
+        return top.isNotEmpty ||
+            badge.isNotEmpty ||
+            bottom.any((line) => line.toString().trim().isNotEmpty);
+      }),
+    );
+    layout['hasMnemonics'] =
+        any(_parse(layout['rows'])) ||
+        _customLayers.keys.any((name) => any(_rowsOf(name)));
+  }
+
+  /// Takes a whole layout, from the JSON dialog.
+  void replaceLayout(Map<String, dynamic> next) => _edit(() {
+    layout = _copy(next);
+    _autoHints.clear();
+    openLayer('letters');
+  });
+
+  static Map<String, dynamic> _copy(Map<String, dynamic> source) =>
+      jsonDecode(jsonEncode(source)) as Map<String, dynamic>;
+
+  // ----------------------------------------------------------------- layers
+
+  void addLayer(String name) => _edit(() {
+    layout['layers'] = _customLayers
+      ..putIfAbsent(
+        name,
+        () => [
+          [
+            {'label': '1', 'value': '1'},
+            {'label': '2', 'value': '2'},
+            {'label': '3', 'value': '3'},
+            {
+              'label': '返回',
+              'action': {'type': 'keyboardMode', 'value': 'back'},
+            },
+          ],
+        ],
+      );
+    _layer = name;
+    _selected = (0, 0);
+  });
+
+  void deleteLayer(String name) {
+    if (builtInLayers.containsKey(name)) return;
+    _edit(() {
+      layout['layers'] = _customLayers..remove(name);
+      if (_layer == name) openLayer('letters');
+    });
+  }
+
+  // ----------------------------------------------------------- keys and rows
+
+  bool get canMoveLeft => (_selected?.$2 ?? 0) > 0;
+  bool get canMoveRight =>
+      key != null && _selected!.$2 < rows[_selected!.$1].length - 1;
+  bool get canDeleteKey => key != null && rows[_selected!.$1].length > 1;
+  bool get canDeleteRow => key != null && rows.length > 1;
+
+  void _editRows(void Function(List<KeyRow> rows, int row, int column) change) {
+    final at = _selected;
+    if (at == null) return;
+    _edit(() {
+      final rows = this.rows;
+      if (at.$1 >= rows.length) return;
+      change(rows, at.$1, at.$2);
+      _write(_layer, rows);
+    });
+  }
+
+  void insertKey({required bool after}) => _editRows((rows, row, column) {
+    final index = after ? column + 1 : column;
+    rows[row].insert(index, {'label': '新', 'value': '新'});
+    _selected = (row, index);
+  });
+
+  void duplicateKey() => _editRows((rows, row, column) {
+    if (column >= rows[row].length) return;
+    rows[row].insert(column + 1, _copy(rows[row][column]));
+    _selected = (row, column + 1);
+  });
+
+  void moveKey(int delta) => _editRows((rows, row, column) {
+    final next = column + delta;
+    if (next < 0 || next >= rows[row].length) return;
+    rows[row].insert(next, rows[row].removeAt(column));
+    _selected = (row, next);
+  });
+
+  void deleteKey() => _editRows((rows, row, column) {
+    if (rows[row].length <= 1) return;
+    rows[row].removeAt(column);
+    _autoHints.clear();
+    _selected = (row, math.min(column, rows[row].length - 1));
+  });
+
+  void insertRow({required bool below}) => _editRows((rows, row, _) {
+    final index = below ? row + 1 : row;
+    rows.insert(index, [
+      for (final letter in const ['a', 'b', 'c'])
+        {'label': letter, 'value': letter},
+    ]);
+    _selected = (index, 0);
+  });
+
+  void deleteRow() => _editRows((rows, row, _) {
+    if (rows.length <= 1) return;
+    rows.removeAt(row);
+    _autoHints.clear();
+    _selected = (math.min(row, rows.length - 1), 0);
+  });
+
+  // ----------------------------------------------------------- colour groups
+
+  Map<String, dynamic> get _groups =>
+      Map<String, dynamic>.from((layout['keyGroups'] as Map?) ?? const {});
+
+  void addGroup() => _edit(() {
+    final groups = _groups;
+    var index = groups.length + 1;
+    while (groups.containsKey('group$index')) {
+      index++;
+    }
+    groups['group$index'] = {
+      'light': {'background': '#E8F0FE', 'foreground': '#1A365D'},
+      'dark': {'background': '#2A3B55', 'foreground': '#E2EEFF'},
+    };
+    layout['keyGroups'] = groups;
+  });
+
+  String groupColor(String group, String mode, String field) =>
+      (((_groups[group] as Map?)?[mode] as Map?)?[field] as String?) ?? '';
+
+  /// An empty [color] goes back to the colour of the theme.
+  void setGroupColor(
+    String group,
+    String mode,
+    String field,
+    String color,
+  ) => _edit(() {
+    final groups = _groups;
+    final data = Map<String, dynamic>.from((groups[group] as Map?) ?? const {});
+    final colors = Map<String, dynamic>.from((data[mode] as Map?) ?? const {});
+    if (color.trim().isEmpty) {
+      colors.remove(field);
+    } else {
+      colors[field] = color.trim();
+    }
+    groups[group] = data..[mode] = colors;
+    layout['keyGroups'] = groups;
+  });
+
+  /// Keys of the group go back to the colours of the theme.
+  void deleteGroup(String group) => _edit(() {
+    layout['keyGroups'] = _groups..remove(group);
+    void clear(Object? rows) {
+      if (rows is! List) return;
+      for (final row in rows) {
+        if (row is! List) continue;
+        for (final key in row) {
+          if (key is Map && key['group'] == group) key.remove('group');
+        }
+      }
+    }
+
+    for (final field in const [
+      'rows',
+      'asciiRows',
+      'numberRows',
+      'symbolRows',
+    ]) {
+      clear(layout[field]);
+    }
+    _customLayers.values.forEach(clear);
+  });
+}

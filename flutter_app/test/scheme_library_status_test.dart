@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -6,13 +5,15 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
-import 'package:keytao/src/ui/settings.dart' show AccountCard;
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
+import 'package:keytao/src/ui/features/library/account_card.dart'
+    show AccountCard;
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 const _saveFailure = '方案偏好保存失败';
@@ -144,13 +145,28 @@ void main() {
     await _pumpPage(tester, c);
 
     final status = find.byKey(const ValueKey('scheme-library-status'));
-    final cancel = find.widgetWithText(ActionButton, AppStrings.cancel);
+    final cancel = find.widgetWithText(AppButton, AppStrings.cancel);
     expect(find.text('方案库'), findsOneWidget);
     expect(c.canCancelDownload, isTrue);
-    expect(status, findsOneWidget);
+    // The card of the scheme shows its own download.
+    expect(status, findsNothing);
+    expect(cancel, findsOneWidget);
+    expect(schemeButton('txjx', AppStrings.cancel), findsOneWidget);
+    expect(tester.widget<AppButton>(cancel).onPress, isNotNull);
+
+    // A scheme without a card shows it above the library.
+    c.update(() => c.installingSchemeKey = 'local-new');
+    await tester.pumpAndSettle();
     expect(cancel, findsOneWidget);
     expect(find.descendant(of: status, matching: cancel), findsOneWidget);
-    expect(tester.widget<ActionButton>(cancel).onPress, isNotNull);
+    expect(
+      tester
+          .widget<AppProgress>(
+            find.descendant(of: status, matching: find.byType(AppProgress)),
+          )
+          .value,
+      .42,
+    );
     await tester.ensureVisible(cancel);
     await tester.pumpAndSettle();
     await tester.tap(cancel);
@@ -189,7 +205,7 @@ void main() {
     expect(c.canCancelDownload, isTrue);
     expect(c.isManagingLibjd, isTrue);
     expect(status, findsNothing);
-    expect(find.widgetWithText(ActionButton, AppStrings.cancel), findsNothing);
+    expect(find.widgetWithText(AppButton, AppStrings.cancel), findsNothing);
     expect(api.cancelCalls, 0);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -215,7 +231,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.widgetWithText(ActionButton, AppStrings.cancel),
+        find.widgetWithText(AppButton, AppStrings.cancel),
         findsNothing,
       );
 
@@ -237,19 +253,8 @@ void main() {
       expect(c.accountUser, isNull);
       expect(find.byKey(const ValueKey('scheme-library-status')), findsNothing);
 
-      final hide = find.byKey(const ValueKey('hide-scheme-txjx'));
-      expect(hide, findsNothing);
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('shelf-scheme-txjx')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.pumpAndSettle();
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(hide);
-      await tester.tap(hide);
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, 'txjx');
+      await tapMenuLine(tester, '隐藏方案');
       expect(api.settingsWrites, 1);
       expect(c.schemeSyncError, _saveFailure);
       expect(
@@ -260,7 +265,7 @@ void main() {
         findsNothing,
       );
       expect(
-        find.widgetWithText(ActionButton, AppStrings.cancel),
+        find.widgetWithText(AppButton, AppStrings.cancel),
         findsNothing,
       );
 
@@ -309,10 +314,10 @@ void main() {
         find.descendant(of: status, matching: find.text(_installFailure)),
         findsOneWidget,
       );
-      final cancel = find.widgetWithText(ActionButton, AppStrings.cancel);
+      final cancel = find.widgetWithText(AppButton, AppStrings.cancel);
       expect(cancel, findsOneWidget);
-      expect(find.descendant(of: status, matching: cancel), findsOneWidget);
-      expect(tester.widget<ActionButton>(cancel).onPress, isNotNull);
+      expect(schemeButton('txjx', AppStrings.cancel), findsOneWidget);
+      expect(tester.widget<AppButton>(cancel).onPress, isNotNull);
       await tester.ensureVisible(cancel);
       await tester.pumpAndSettle();
       await tester.tap(cancel);

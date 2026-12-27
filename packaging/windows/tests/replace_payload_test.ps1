@@ -1,5 +1,5 @@
 param(
-    [string]$MakeNsis = (Join-Path $env:LOCALAPPDATA 'tauri\NSIS\makensis.exe'),
+    [string]$MakeNsis = 'makensis.exe',
     [string]$Clang = 'clang.exe'
 )
 
@@ -7,6 +7,9 @@ param(
 # installation, input method, user process or pending-reboot registry is touched.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if (-not (Get-Command $MakeNsis -ErrorAction SilentlyContinue)) {
+    $MakeNsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+}
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).ProviderPath
 $testRoot = Join-Path $repoRoot ('target\keytao-payload-tests\' + [Guid]::NewGuid().ToString('N'))
 $bundle = Join-Path $testRoot 'bundle'

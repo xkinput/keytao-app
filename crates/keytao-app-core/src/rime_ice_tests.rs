@@ -11,32 +11,6 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 #[path = "../../keytao-core/tests/support/smoke_fixture.rs"]
 mod smoke_fixture;
 
-const ARCHIVE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const RELEASES_ATOM_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-  <id>tag:github.com,2008:https://github.com/iDvel/rime-ice/releases</id>
-  <entry>
-    <id>tag:github.com,2008:Repository/334110599/nightly</id>
-    <link href="https://github.com/iDvel/rime-ice/releases/tag/nightly"/>
-  </entry>
-  <entry><id>tag:github.com,2008:Repository/334110599/2026.03.01</id></entry>
-  <entry>
-    <id>
-      tag:github.com,2008:Repository/334110599/2026.06.30
-    </id>
-    <link href="https://github.com/iDvel/rime-ice/releases/tag/2026.06.30"/>
-    <content type="html">&lt;a href="/releases/tag/2099.01.01"&gt;ignore&lt;/a&gt;</content>
-  </entry>
-  <entry><id>tag:github.com,2008:Repository/334110599/v2026.12.01</id></entry>
-  <entry><id>tag:github.com,2008:Repository/334110599/2026.13.01</id></entry>
-  <entry><id>tag:github.com,2008:Repository/334110599/2026.05.31</id></entry>
-</feed>"#;
-const UNDATED_ATOM_FIXTURE: &str = r#"<feed xmlns="http://www.w3.org/2005/Atom">
-  <entry><id>tag:github.com,2008:Repository/334110599/nightly</id></entry>
-  <entry><id>tag:github.com,2008:Repository/334110599/v1.0</id></entry>
-</feed>"#;
-const RELEASES_API_FIXTURE: &str = r#"[{"tag_name":"2026.06.30","assets":[{"name":"full.zip"}]}]"#;
-
 struct TestRoot {
     dir: tempfile::TempDir,
     _serial: MutexGuard<'static, ()>,
@@ -44,7 +18,7 @@ struct TestRoot {
 
 impl TestRoot {
     fn new() -> Self {
-        let serial = wanxiang::TEST_SERIAL
+        let serial = crate::wanxiang::TEST_SERIAL
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         Self {
@@ -61,8 +35,7 @@ fn package(version: &str) -> RemotePackage {
     RemotePackage {
         version: version.into(),
         source: format!("https://github.com/iDvel/rime-ice/tree/{version}"),
-        download_url: "https://example.invalid/full.zip".into(),
-        download_bytes: None,
+        file: Default::default(),
     }
 }
 
@@ -144,132 +117,13 @@ fn stage(receipt: &InstallReceipt, package: &RemotePackage) -> Vec<InstalledFile
     extract(&archive, &receipt.work.join("files"), package).unwrap()
 }
 
-fn install_fixture(root: &Path, version: &str) {
-    let mut receipt = InstallReceipt::new(root).unwrap();
-    let package = package(version);
-    let files = stage(&receipt, &package);
-    commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into()).unwrap();
-    receipt.finish().unwrap();
-}
-
 #[test]
-fn atom_discovers_newest_dated_release_and_builds_package_urls() {
-    let release = release_package_from_atom(RELEASES_ATOM_FIXTURE).unwrap();
-    assert_eq!(release.version, "2026.06.30");
-    assert_eq!(
-        release.source,
-        "https://github.com/iDvel/rime-ice/tree/2026.06.30"
-    );
-    assert_eq!(
-        release.download_url,
-        "https://github.com/iDvel/rime-ice/releases/download/2026.06.30/full.zip"
-    );
-    assert_eq!(release.download_bytes, None);
-}
-
-#[test]
-fn atom_without_dated_releases_returns_a_clear_error() {
-    assert_eq!(
-        release_package_from_atom(UNDATED_ATOM_FIXTURE)
-            .err()
-            .unwrap(),
-        "雾凇拼音发布订阅中没有 YYYY.MM.DD 版本"
-    );
-}
-
-#[tokio::test]
-async fn atom_success_does_not_query_the_api() {
-    let release = latest_package_with(|url| {
-        assert_eq!(url, RELEASES_ATOM);
-        std::future::ready(Ok(RELEASES_ATOM_FIXTURE.into()))
-    })
-    .await
-    .unwrap();
-    assert_eq!(release.version, "2026.06.30");
-}
-
-#[tokio::test]
-async fn atom_fetch_or_parse_failure_falls_back_to_the_api_once() {
-    for feed in [Err("HTTP 502".into()), Ok(UNDATED_ATOM_FIXTURE.into())] {
-        let calls = std::cell::RefCell::new(Vec::new());
-        let release = latest_package_with(|url| {
-            calls.borrow_mut().push(url);
-            std::future::ready(if url == RELEASES_ATOM {
-                feed.clone()
-            } else {
-                Ok(RELEASES_API_FIXTURE.into())
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(release.version, "2026.06.30");
-        assert_eq!(*calls.borrow(), [RELEASES_ATOM, RELEASES]);
-    }
-}
-
-#[tokio::test]
-async fn failed_api_fallback_preserves_both_errors_without_retrying() {
-    for api in [Err("HTTP 403 rate limit exceeded".into()), Ok("[]".into())] {
-        let calls = std::cell::RefCell::new(Vec::new());
-        let error = latest_package_with(|url| {
-            calls.borrow_mut().push(url);
-            std::future::ready(if url == RELEASES_ATOM {
-                Ok(UNDATED_ATOM_FIXTURE.into())
-            } else {
-                api.clone()
-            })
-        })
-        .await
-        .err()
-        .unwrap();
-        assert!(error.contains("没有 YYYY.MM.DD 版本"), "{error}");
-        assert!(error.contains("API 回退"), "{error}");
-        assert!(
-            error.contains("HTTP 403 rate limit exceeded") || error.contains("full.zip"),
-            "{error}"
-        );
-        assert_eq!(*calls.borrow(), [RELEASES_ATOM, RELEASES]);
-    }
-}
-
-#[test]
-fn discovers_newest_dated_full_release_without_the_mutable_nightly_tag() {
-    let release = release_package(
-        r#"[
-        {"tag_name":"nightly","assets":[{"name":"full.zip"}]},
-        {"tag_name":"2026.03.01","assets":[{"name":"full.zip"}]},
-        {"tag_name":"2026.06.30","assets":[{"name":"full.zip"}]},
-        {"tag_name":"2026.07.01","draft":true,"assets":[{"name":"full.zip"}]},
-        {"tag_name":"2026.08.01","prerelease":true,"assets":[{"name":"full.zip"}]},
-        {"tag_name":"2026.09.01","assets":[{"name":"other.zip"}]}
-    ]"#,
-    )
-    .unwrap();
-    assert_eq!(release.version, "2026.06.30");
-    assert_eq!(
-        release.download_url,
-        "https://github.com/iDvel/rime-ice/releases/download/2026.06.30/full.zip"
-    );
-    for tag in [
-        "nightly",
-        "../../2026.01.01",
-        "2026.00.12",
-        "2026.13.01",
-        "2026.01.00",
-    ] {
-        assert!(!valid_version(tag));
-    }
-    assert!(release_package(r#"[{"tag_name":"nightly","assets":[{"name":"full.zip"}]}]"#).is_err());
-}
-
-#[test]
-fn installed_sources_keep_generic_rime_layout_and_skip_host_files() {
+fn staged_sources_keep_generic_rime_layout_and_skip_host_files() {
     let root = TestRoot::new();
-    fs::write(root.path().join("default.yaml"), "existing default").unwrap();
-    install_fixture(root.path(), "2026.06.30");
-    assert!(status_at(root.path()).installed);
-    assert!(!status_at(root.path()).deployed);
-    let schema = fs::read_to_string(root.path().join("rime_ice.schema.yaml")).unwrap();
+    let receipt = InstallReceipt::new(root.path()).unwrap();
+    stage(&receipt, &package("2026.06.30"));
+    let files = receipt.work.join("files");
+    let schema = fs::read_to_string(files.join("rime_ice.schema.yaml")).unwrap();
     for expected in [
         "lua_translator@*date_translator",
         "lua_processor@*select_character",
@@ -282,15 +136,15 @@ fn installed_sources_keep_generic_rime_layout_and_skip_host_files() {
         assert!(schema.contains(expected), "{expected}");
     }
     assert!(
-        fs::read_to_string(root.path().join("rime_ice.dict.yaml"))
+        fs::read_to_string(files.join("rime_ice.dict.yaml"))
             .unwrap()
             .contains("  - cn_dicts/base")
     );
-    assert!(root.path().join("double_pinyin_flypy.schema.yaml").is_file());
-    assert!(root.path().join("cn_dicts/tencent.dict.yaml").is_file());
-    assert!(root.path().join("cn_dicts/41448.dict.yaml").is_file());
+    assert!(files.join("double_pinyin_flypy.schema.yaml").is_file());
+    assert!(files.join("cn_dicts/tencent.dict.yaml").is_file());
+    assert!(files.join("cn_dicts/41448.dict.yaml").is_file());
     for excluded in ["squirrel.yaml", "weasel.yaml"] {
-        assert!(!root.path().join(excluded).exists(), "{excluded}");
+        assert!(!files.join(excluded).exists(), "{excluded}");
     }
     for (name, expected) in [
         (
@@ -310,140 +164,12 @@ fn installed_sources_keep_generic_rime_layout_and_skip_host_files() {
         (NOTICE, "GPL-3.0-only"),
     ] {
         assert!(
-            fs::read_to_string(root.path().join(name))
+            fs::read_to_string(files.join(name))
                 .unwrap()
                 .contains(expected),
             "{name}: {expected}"
         );
     }
-    assert_eq!(
-        fs::read_to_string(root.path().join("default.yaml")).unwrap(),
-        "existing default"
-    );
-}
-
-#[test]
-fn conflict_preflight_preserves_unowned_files_and_existing_install() {
-    let root = TestRoot::new();
-    fs::write(root.path().join("melt_eng.schema.yaml"), "another package").unwrap();
-    let mut receipt = InstallReceipt::new(root.path()).unwrap();
-    let package = package("2026.06.30");
-    let files = stage(&receipt, &package);
-    assert!(
-        commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into())
-            .unwrap_err()
-            .contains("冲突")
-    );
-    drop(receipt);
-    assert_eq!(
-        fs::read_to_string(root.path().join("melt_eng.schema.yaml")).unwrap(),
-        "another package"
-    );
-    assert!(!root.path().join("rime_ice.schema.yaml").exists());
-    assert!(!root.path().join(MANIFEST).exists());
-}
-
-#[test]
-fn updates_and_uninstalls_roll_back_and_preserve_user_files() {
-    let root = TestRoot::new();
-    install_fixture(root.path(), "2026.03.01");
-    let original = fs::read(root.path().join(MANIFEST)).unwrap();
-    let notice = fs::read(root.path().join(NOTICE)).unwrap();
-    {
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let package = package("2026.06.30");
-        let files = stage(&receipt, &package);
-        commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into()).unwrap();
-        assert_eq!(status_at(root.path()).version, "2026.06.30");
-    }
-    assert_eq!(fs::read(root.path().join(MANIFEST)).unwrap(), original);
-    assert_eq!(fs::read(root.path().join(NOTICE)).unwrap(), notice);
-    {
-        let _receipt = uninstall(root.path()).unwrap();
-        assert!(!status_at(root.path()).installed);
-    }
-    assert_eq!(fs::read(root.path().join(MANIFEST)).unwrap(), original);
-    install_fixture(root.path(), "2026.06.30");
-    fs::write(
-        root.path().join("rime_ice_custom_phrase.txt"),
-        "private phrase",
-    )
-    .unwrap();
-    fs::write(root.path().join("rime_ice.custom.yaml"), "private custom").unwrap();
-    fs::create_dir(root.path().join("rime_ice.userdb")).unwrap();
-    uninstall(root.path()).unwrap().finish().unwrap();
-    assert!(!root.path().join(MANIFEST).exists());
-    assert!(!root.path().join("rime_ice.schema.yaml").exists());
-    assert_eq!(
-        fs::read_to_string(root.path().join("rime_ice_custom_phrase.txt")).unwrap(),
-        "private phrase"
-    );
-    assert!(root.path().join("rime_ice.custom.yaml").is_file());
-    assert!(root.path().join("rime_ice.userdb").is_dir());
-}
-
-#[test]
-fn updates_refuse_locally_modified_owned_sources() {
-    let root = TestRoot::new();
-    install_fixture(root.path(), "2026.03.01");
-    fs::write(root.path().join(NOTICE), "private edits").unwrap();
-    let original_manifest = fs::read(root.path().join(MANIFEST)).unwrap();
-    let mut receipt = InstallReceipt::new(root.path()).unwrap();
-    let package = package("2026.06.30");
-    let files = stage(&receipt, &package);
-    assert!(commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into()).is_err());
-    drop(receipt);
-    assert_eq!(
-        fs::read(root.path().join(MANIFEST)).unwrap(),
-        original_manifest
-    );
-    assert_eq!(
-        fs::read_to_string(root.path().join(NOTICE)).unwrap(),
-        "private edits"
-    );
-}
-
-#[test]
-fn schema_registration_preserves_primary_and_other_addons() {
-    let root = TestRoot::new();
-    let path = root.path().join("default.custom.yaml");
-    fs::write(&path, "patch:\n  schema_list:\n    - schema: keytao\n    - schema: wanxiang\n    - schema: easy_en\n  menu/page_size: 7\n").unwrap();
-    for installed in [true, true, false] {
-        crate::addon::write_addon_schema_list(root.path(), SCHEMA_ID, installed).unwrap();
-        let content = fs::read_to_string(&path).unwrap();
-        let schemas = crate::scheme_files::parse_schema_list(&content);
-        assert_eq!(
-            schemas.iter().filter(|schema| *schema == SCHEMA_ID).count(),
-            usize::from(installed)
-        );
-        assert!(schemas.iter().any(|schema| schema == "keytao"));
-        assert!(schemas.iter().any(|schema| schema == "wanxiang"));
-        assert!(schemas.iter().any(|schema| schema == "easy_en"));
-        assert!(content.contains("menu/page_size: 7"));
-    }
-}
-
-#[test]
-fn dropping_receipt_restores_schema_list_and_sources_together() {
-    let root = TestRoot::new();
-    let config = root.path().join("default.custom.yaml");
-    let original = "patch:\n  schema_list:\n    - schema: keytao\n    - schema: wanxiang\n";
-    fs::write(&config, original).unwrap();
-    {
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let package = package("2026.06.30");
-        let files = stage(&receipt, &package);
-        commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into()).unwrap();
-        write_schema_list_transaction(&mut receipt, SCHEMA_ID, true, root.path()).unwrap();
-        assert!(
-            crate::scheme_files::parse_schema_list(&fs::read_to_string(&config).unwrap())
-                .iter()
-                .any(|schema| schema == SCHEMA_ID)
-        );
-    }
-    assert_eq!(fs::read_to_string(&config).unwrap(), original);
-    assert!(!root.path().join("rime_ice.schema.yaml").exists());
-    assert!(!root.path().join(MANIFEST).exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -463,7 +189,7 @@ async fn standalone_rime_ice_installs_deploys_and_uninstalls_without_a_main_sche
     let status = manage_rime_ice_with(&host.core, true, &host, |mut receipt| async move {
         let package = package("2026.06.30");
         let files = stage(&receipt, &package);
-        commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into())?;
+        ADDON.commit_files(&mut receipt, files, &package, "a".repeat(64))?;
         Ok(receipt)
     })
     .await
@@ -514,7 +240,7 @@ async fn standalone_rime_ice_installs_deploys_and_uninstalls_without_a_main_sche
     let status = manage_rime_ice_with(&host.core, true, &host, |mut receipt| async move {
         let package = package("2026.07.01");
         let files = stage(&receipt, &package);
-        commit_files(&mut receipt, files, &package, ARCHIVE_HASH.into())?;
+        ADDON.commit_files(&mut receipt, files, &package, "a".repeat(64))?;
         Ok(receipt)
     })
     .await
@@ -587,13 +313,7 @@ fn official_package_deploys_and_inputs_with_namespaced_lua() {
     let mut receipt = InstallReceipt::new(root.path()).unwrap();
     let package = package("2026.06.30");
     let files = extract(&archive, &receipt.work.join("files"), &package).unwrap();
-    commit_files(
-        &mut receipt,
-        files,
-        &package,
-        wanxiang::fingerprint(&archive).unwrap().0,
-    )
-    .unwrap();
+    receipt.install_flat(&files);
     receipt.finish().unwrap();
     fs::write(
         root.path().join("default.custom.yaml"),
@@ -605,7 +325,7 @@ fn official_package_deploys_and_inputs_with_namespaced_lua() {
         serde_json::to_vec(
             &serde_json::json!({"root":root.path().canonicalize().unwrap(),
             "scheme_key":"local-rime-ice-smoke", "manifest":{"rime_ice.schema.yaml":
-                wanxiang::fingerprint(&root.path().join("rime_ice.schema.yaml")).unwrap().0}}),
+                crate::wanxiang::fingerprint(&root.path().join("rime_ice.schema.yaml")).unwrap().0}}),
         )
         .unwrap(),
     )
@@ -660,7 +380,7 @@ fn official_package_deploys_and_inputs_with_namespaced_lua() {
     }
     assert!(state.candidates.iter().any(|candidate| candidate.text.len() == 36
         && candidate.text.matches('-').count() == 4), "UUID Lua translator: {:?}", state.candidates);
-    assert!(status_at(root.path()).deployed);
+    assert!(root.path().join("build/rime_ice.table.bin").is_file());
     if let Ok(logs) = fs::read_dir(root.path().join("log")) {
         for log in logs {
             let path = log.unwrap().path();

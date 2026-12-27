@@ -1,11 +1,10 @@
-use super::{AppUpdateInfo, RELEASES, includes_prereleases, parse_version, update_runtime};
+use super::{AppUpdateInfo, includes_prereleases, parse_version, update_runtime};
 use crate::{
     AppRuntime, Core,
+    cdn::{AppReleaseIndex, CdnReleaseAsset},
     download::{download_with_progress, emit_progress},
-    http_client::{ClientProfile, cached_client},
 };
 use keytao_core::runtime_log::AppOperation;
-use reqwest::{Client, redirect::Policy};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +15,6 @@ use std::{
 };
 
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ASSET_PAGE_BYTES: usize = 512 * 1024;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
 const PACKAGE_ASSET_SUFFIXES: &[&str] = &[
     "-macos.dmg",
@@ -122,158 +120,24 @@ fn validate_version(
     )
 }
 
-fn asset_href(tag: &str, filename: &str) -> String {
-    format!("href=\"/xkinput/keytao-app/releases/download/{tag}/{filename}\"")
-}
-
-fn asset_digest(page: &str, tag: &str, filename: &str) -> Option<[u8; 32]> {
-    // shortcut: read GitHub's asset markup until releases provide a checksum file.
-    let href = asset_href(tag, filename);
-    let label = format!("aria-label=\"Copy to clipboard digest for {filename}\"");
-    let mut items = page.split("<li ").skip(1).filter_map(|item| {
-        let item = item.split_once("</li>")?.0;
-        item.contains(&href).then_some(item)
-    });
-    let item = items.next()?;
-    if items.next().is_some() {
-        return None;
-    }
-    let digest = item.split("<clipboard-copy ").skip(1).find_map(|copy| {
-        let attributes = copy.split_once('>')?.0;
-        if !attributes.contains(&label) {
-            return None;
-        }
-        attributes
-            .split_once(" value=\"sha256:")?
-            .1
-            .split_once('"')
-            .map(|(value, _)| value)
-    })?;
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
-}
-
-fn package_asset_for_runtime(
-    page: &str,
+fn package_asset<'a>(
+    index: &'a AppReleaseIndex,
     tag: &str,
     runtime: AppRuntime,
     version: &Version,
     suffix: &str,
-) -> Option<(String, [u8; 32])> {
+) -> Option<&'a CdnReleaseAsset> {
+    let release = index.releases.iter().find(|release| release.tag == tag)?;
     let prefix = runtime.asset_prefix();
-    let mut filename = format!("{prefix}{version}-{suffix}");
-    if matches!(suffix, "macos-arm64.dmg" | "macos-x86_64.dmg")
-        && !page.contains(&asset_href(tag, &filename))
-    {
-        filename = format!("{prefix}{version}-macos.dmg");
-    }
-    let digest = asset_digest(page, tag, &filename)?;
-    Some((filename, digest))
-}
-
-#[cfg(test)]
-fn package_asset(
-    page: &str,
-    tag: &str,
-    version: &Version,
-    suffix: &str,
-) -> Option<(String, [u8; 32])> {
-    package_asset_for_runtime(page, tag, AppRuntime::Flutter, version, suffix)
-}
-
-fn client() -> Result<Client, String> {
-    cached_client(ClientProfile::UpdatePackage, || {
-        let builder = Client::builder()
-            .user_agent("keytao-app-updater")
-            .connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(30))
-            .https_only(cfg!(not(test)))
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() < 5
-                    && crate::cdn::is_allowed_update_redirect_host(attempt.url())
-                {
-                    attempt.follow()
-                } else {
-                    attempt.error("Unexpected KeyTao update redirect")
-                }
-            }));
-        #[cfg(test)]
-        let builder = builder.no_proxy();
-        builder
+    let find = |suffix: &str| {
+        let name = format!("{prefix}{version}-{suffix}");
+        release.assets.iter().find(|asset| asset.name == name)
+    };
+    find(suffix).or_else(|| {
+        matches!(suffix, "macos-arm64.dmg" | "macos-x86_64.dmg")
+            .then(|| find("macos.dmg"))
+            .flatten()
     })
-}
-
-fn cdn_package_asset_for_runtime(
-    index: &crate::cdn::AppReleaseIndex,
-    cdn_base: &str,
-    tag: &str,
-    runtime: AppRuntime,
-    version: &Version,
-    suffix: &str,
-) -> Option<(String, [u8; 32], String)> {
-    let release = index.releases.iter().find(|rel| rel.tag == tag)?;
-    let prefix = runtime.asset_prefix();
-    let preferred = format!("{prefix}{version}-{suffix}");
-    let asset = release
-        .assets
-        .iter()
-        .find(|item| item.name == preferred)
-        .or_else(|| {
-            matches!(suffix, "macos-arm64.dmg" | "macos-x86_64.dmg").then(|| {
-                let universal = format!("{prefix}{version}-macos.dmg");
-                release.assets.iter().find(|item| item.name == universal)
-            })?
-        })?;
-    let digest = crate::cdn::parse_sha256_hex(&asset.sha256)?;
-    if !crate::cdn::is_allowed_cdn_asset_url(&asset.url, cdn_base) {
-        return None;
-    }
-    Some((asset.name.clone(), digest, asset.url.clone()))
-}
-
-async fn fetch_package_asset(
-    client: &Client,
-    tag: &str,
-    runtime: AppRuntime,
-    version: &Version,
-    suffix: &str,
-) -> Result<Option<(String, [u8; 32])>, String> {
-    let mut response = client
-        .get(format!("{RELEASES}/expanded_assets/{tag}"))
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|error| error.without_url().to_string())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    response = response
-        .error_for_status()
-        .map_err(|error| error.without_url().to_string())?;
-    let mut page = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| error.without_url().to_string())?
-    {
-        if page.len() + chunk.len() > MAX_ASSET_PAGE_BYTES {
-            return Err("GitHub 发布资产列表超过大小限制".into());
-        }
-        page.extend_from_slice(&chunk);
-    }
-    Ok(package_asset_for_runtime(
-        &String::from_utf8_lossy(&page),
-        tag,
-        runtime,
-        version,
-        suffix,
-    ))
 }
 
 fn verified_file(path: &Path, digest: [u8; 32]) -> Result<File, String> {
@@ -492,18 +356,17 @@ pub(crate) fn prune_app_update_cache(core: &Core) {
     }
 }
 
-async fn download_update_from_url(
+async fn download_package(
     core: &Core,
-    client: &Client,
-    target_url: String,
-    cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
-) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    asset: &CdnReleaseAsset,
+) -> Result<tempfile::NamedTempFile, String> {
+    let (_cancel_sender, mut cancel) = tokio::sync::watch::channel(0);
     let mut last_percent = 0;
     download_with_progress(
         core,
-        client.get(target_url),
-        cancel_rx,
-        None,
+        asset.file.request()?,
+        &mut cancel,
+        Some(&asset.file),
         Some(MAX_PACKAGE_BYTES),
         |received, total| {
             if total != 0 {
@@ -516,6 +379,7 @@ async fn download_update_from_url(
         },
     )
     .await
+    .map(|(temp, _)| temp)
 }
 
 pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, String> {
@@ -547,24 +411,18 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
     else {
         return Ok(false);
     };
-    let client = client()?;
     let tag = target_runtime.format_tag(&version);
-    let resolved_cdn = if let Some((cdn_base, index)) = crate::cdn::fetch_app_release_index().await {
-        cdn_package_asset_for_runtime(&index, &cdn_base, &tag, target_runtime, &version, suffix)
-    } else {
-        None
+    let index = crate::cdn::app_release_index().await?;
+    let Some(asset) = package_asset(&index, &tag, target_runtime, &version, suffix) else {
+        return Ok(false);
     };
-    let (filename, digest, cdn_url) = match resolved_cdn {
-        Some((filename, digest, cdn_url)) => (filename, digest, Some(cdn_url)),
-        None => {
-            let Some((filename, digest)) =
-                fetch_package_asset(&client, &tag, target_runtime, &version, suffix).await?
-            else {
-                return Ok(false);
-            };
-            (filename, digest, None)
-        }
-    };
+    let filename = asset.name.clone();
+    let digest = asset
+        .file
+        .sha256
+        .as_deref()
+        .and_then(crate::cdn::parse_sha256_hex)
+        .ok_or("升级包缺少校验信息，请稍后重试")?;
     let cache_root = &core.env().cache_dir;
     let cache = cache_root.join("app-updates");
     verified_update_cache(cache_root)?;
@@ -582,20 +440,13 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
     let temp = if cached {
         None
     } else {
-        let (_cancel_sender, mut cancel) = tokio::sync::watch::channel(0);
-        let github_url = format!("{RELEASES}/download/{tag}/{filename}");
         emit_progress(core, "app_update_downloading", 0, "正在下载升级包");
-        let (temp, _) = if let Some(primary_cdn_url) = cdn_url {
-            match download_update_from_url(core, &client, primary_cdn_url, &mut cancel).await {
-                Ok(done) => done,
-                Err(error) if error == crate::download::DOWNLOAD_CANCELLED => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "CDN app update download failed; retrying from GitHub Releases");
-                    download_update_from_url(core, &client, github_url, &mut cancel).await?
-                }
+        let temp = match download_package(core, asset).await {
+            Ok(temp) => temp,
+            Err(error) => {
+                crate::cdn::forget_manifests().await;
+                return Err(error);
             }
-        } else {
-            download_update_from_url(core, &client, github_url, &mut cancel).await?
         };
         emit_progress(core, "app_update_verifying", 100, "正在校验升级包");
         Some(temp)
@@ -711,67 +562,68 @@ pub async fn open_app_update_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cdn::{
+        tests::{TestCdn, assert_only_the_cdn_was_contacted, with},
+        with_test_cdn_base,
+    };
+    use serde_json::json;
 
-    fn release_asset(tag: &str, filename: &str, checksum: &str) -> String {
-        format!(
-            "<li class=\"asset\"><a href=\"/xkinput/keytao-app/releases/download/{tag}/{filename}\"></a><clipboard-copy aria-label=\"Copy to clipboard digest for {filename}\" value=\"sha256:{checksum}\"></clipboard-copy></li>"
-        )
+    fn index(assets: &[&str]) -> AppReleaseIndex {
+        let assets: Vec<_> = assets.iter().map(|name| json!({"name": name})).collect();
+        serde_json::from_value(json!({"releases": [
+            {"tag": "v1.2.15", "assets": [{"name": "keytao-app-1.2.16-linux-x86_64.rpm"}]},
+            {"tag": "v1.2.16", "assets": assets},
+        ]}))
+        .unwrap()
     }
 
     #[test]
-    fn digest_must_belong_to_the_exact_published_asset() {
-        let tag = "v1.2.16";
-        let filename = "keytao-app-1.2.16-macos.dmg";
-        let checksum = "ab".repeat(32);
-        let item = release_asset(tag, filename, &checksum);
-        assert_eq!(asset_digest(&item, tag, filename), Some([0xab; 32]));
-        assert_eq!(
-            asset_digest(
-                &item.replace("digest for keytao-app", "digest for another"),
-                tag,
-                filename
-            ),
-            None
-        );
-        assert_eq!(
-            asset_digest(
-                &item.replace(checksum.as_str(), "not-a-digest"),
-                tag,
-                filename
-            ),
-            None
-        );
-        assert_eq!(asset_digest(&item.repeat(2), tag, filename), None);
-    }
-
-    #[test]
-    fn macos_falls_back_to_universal_only_when_the_architecture_asset_is_missing() {
+    fn package_must_belong_to_the_exact_release_and_architecture() {
         let version = Version::new(1, 2, 16);
-        let tag = "v1.2.16";
-        let universal_name = "keytao-app-1.2.16-macos.dmg";
-        let universal = release_asset(tag, universal_name, &"ab".repeat(32));
+        let find = |index: &AppReleaseIndex, tag: &str, suffix: &str| {
+            package_asset(index, tag, AppRuntime::Flutter, &version, suffix)
+                .map(|asset| asset.name.clone())
+        };
+        let universal = "keytao-app-1.2.16-macos.dmg";
+        let only_universal = index(&[universal, "exact-1.2.16-linux-x86_64.rpm"]);
         for suffix in ["macos-arm64.dmg", "macos-x86_64.dmg"] {
-            let filename = format!("keytao-app-{version}-{suffix}");
-            let arch_asset = release_asset(tag, &filename, &"cd".repeat(32));
-            assert_eq!(
-                package_asset(&format!("{universal}{arch_asset}"), tag, &version, suffix),
-                Some((filename.clone(), [0xcd; 32]))
-            );
-            assert_eq!(
-                package_asset(&universal, tag, &version, suffix),
-                Some((universal_name.to_owned(), [0xab; 32]))
-            );
-            let invalid_arch_asset = release_asset(tag, &filename, "invalid");
-            assert_eq!(
-                package_asset(
-                    &format!("{universal}{invalid_arch_asset}"),
-                    tag,
-                    &version,
-                    suffix
-                ),
-                None
-            );
+            let name = format!("keytao-app-1.2.16-{suffix}");
+            assert_eq!(find(&index(&[universal, &name]), "v1.2.16", suffix), Some(name));
+            assert_eq!(find(&only_universal, "v1.2.16", suffix).as_deref(), Some(universal));
         }
+        assert_eq!(find(&only_universal, "v1.2.16", "linux-x86_64.rpm"), None);
+        assert_eq!(find(&only_universal, "v9.9.9", "macos.dmg"), None);
+    }
+
+    #[tokio::test]
+    async fn downloads_only_a_verified_package_from_the_cdn() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::tests::open_android_core(dir.path());
+        let cdn = TestCdn::start().await;
+        let entry = cdn.file("package.apk", b"package");
+        let download = |entry: &serde_json::Value| {
+            let asset = serde_json::from_value(with(entry.clone(), json!({"name": "p"}))).unwrap();
+            let core = &core;
+            with_test_cdn_base(&cdn.base, async move { download_package(core, &asset).await })
+        };
+        let error = |change| {
+            let result = download(&with(entry.clone(), change));
+            async { result.await.err().unwrap() }
+        };
+        for change in [
+            json!({"sha256": null}),
+            json!({"sha256": "ab"}),
+            json!({"url": "https://github.com/xkinput/keytao-app/package.apk"}),
+        ] {
+            assert_eq!(error(change).await, crate::cdn::INVALID_FILE);
+        }
+        assert!(cdn.requests().is_empty());
+        assert_eq!(error(json!({"sha256": "ab".repeat(32)})).await, crate::cdn::DIGEST_MISMATCH);
+        cdn.set("/package.apk", 502, "");
+        assert_eq!(error(json!({})).await, "下载服务器暂时不可用（HTTP 502），请稍后重试");
+        cdn.set("/package.apk", 200, b"package");
+        assert_eq!(fs::read(download(&entry).await.unwrap().path()).unwrap(), b"package");
+        assert_only_the_cdn_was_contacted();
     }
 
     #[test]

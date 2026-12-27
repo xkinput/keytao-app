@@ -1,204 +1,116 @@
-import 'dart:math' as math;
-
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
-import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/theme.dart';
-
-import 'view_fixture.dart';
-
-class _SkinController extends ViewController {
-  _SkinController() : super(BridgePlatform.macOs);
-  bool custom = false;
-  bool failRead = false;
-  int reads = 0;
-
-  void applyCustomSkin() {
-    custom = true;
-    skinRevision++;
-    notifyListeners();
-  }
-
-  @override
-  Future<Map<String, dynamic>> getThemeEditor() async {
-    reads++;
-    if (failRead) throw StateError('Skin read failed');
-    final snapshot = await super.getThemeEditor();
-    if (custom) {
-      final dark = snapshot['resolvedDark'];
-      dark['panel']['background'] = {
-        'alpha': 255,
-        'red': 9,
-        'green': 40,
-        'blue': 28,
-      };
-      dark['candidate']['foreground'] = dark['panel']['background'];
-      snapshot['resolvedLight'] = dark;
-    }
-    return snapshot;
-  }
-}
-
-double contrastRatio(Color foreground, Color background) {
-  final first = foreground.computeLuminance();
-  final second = background.computeLuminance();
-  return (math.max(first, second) + .05) / (math.min(first, second) + .05);
-}
+import 'package:material_ui/material_ui.dart';
 
 void main() {
-  testWidgets('skin read failure between frames falls back and can recover', (
+  testWidgets('外观 alone picks light or dark, on every platform', (
     tester,
   ) async {
-    final controller = _SkinController();
-    addTearDown(controller.dispose);
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     final key = GlobalKey();
-    await tester.pumpWidget(
-      ActiveSkinTheme(
-        controller: controller,
-        home: SizedBox(key: key),
-      ),
-    );
-    await tester.pumpAndSettle();
-    controller.failRead = true;
-    controller.applyCustomSkin();
-    await tester.idle();
-    await tester.pumpAndSettle();
-    final context = key.currentContext!;
-    expect(tester.takeException(), isNull);
-    expect(
-      AppPalette.of(context).ground,
-      AppPalette.forAccent(
-        Theme.of(context).brightness,
-        ChromeAccent.defaultColor,
-      ).ground,
-    );
-    controller.failRead = false;
-    controller.applyCustomSkin();
-    await tester.pumpAndSettle();
-    expect(Theme.of(context).brightness, Brightness.dark);
-    expect(controller.reads, 3);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
-
-  testWidgets(
-    'app uses both skin variants and updates when a custom skin keeps the same accent',
-    (tester) async {
-      final controller = _SkinController();
-      addTearDown(controller.dispose);
-      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
-      final key = GlobalKey();
-      final dispatcher = tester.platformDispatcher;
-      dispatcher.platformBrightnessTestValue = Brightness.light;
-      await tester.pumpWidget(
-        ActiveSkinTheme(
-          controller: controller,
-          home: SizedBox(key: key),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      final context = key.currentContext!;
-      final light = AppPalette.of(context).ground;
-      final accent = ChromeAccent.of(context);
-      dispatcher.platformBrightnessTestValue = Brightness.dark;
-      await tester.pumpAndSettle();
-      final dark = AppPalette.of(context).ground;
-      expect(Theme.of(context).brightness, Brightness.dark);
-      expect(dark, isNot(light));
-      expect(controller.reads, 1);
-
-      dispatcher.platformBrightnessTestValue = Brightness.light;
-      controller.applyCustomSkin();
-      await tester.pumpAndSettle();
-      final custom = AppPalette.of(context);
-      expect(custom.ground, isNot(dark));
-      expect(ChromeAccent.of(context), accent);
-      expect(Theme.of(context).brightness, Brightness.dark);
-      expect(Theme.of(context).scaffoldBackgroundColor, custom.ground);
-      expect(context.theme.colors.background, custom.ground);
-      expect(context.theme.colors.card, custom.surface);
-      expect(context.theme.colors.primary, accent);
-      expect(context.theme.colors.foreground, custom.ink);
-      for (final bg in [custom.ground, custom.surface, custom.controlSurface]) {
-        expect(contrastRatio(custom.ink, bg), greaterThanOrEqualTo(4.5));
-        expect(contrastRatio(custom.muted, bg), greaterThanOrEqualTo(4.5));
-      }
-      expect(controller.reads, 2);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
-
-  test('translucent skin accent is composited over an opaque ground', () async {
-    final controller = _SkinController();
-    addTearDown(controller.dispose);
-    final snapshot = await controller.getThemeEditor();
-    const rawAccent = Color(0x803264D0);
-    for (final (brightness, variant) in [
-      (Brightness.light, 'resolvedLight'),
-      (Brightness.dark, 'resolvedDark'),
-    ]) {
-      final skin = snapshot[variant] as Map<String, dynamic>;
-      skin['ui']['accentColor'] = {
-        'alpha': 128,
-        'red': 50,
-        'green': 100,
-        'blue': 208,
-      };
-      if (brightness == Brightness.light) {
-        skin['ui']['backgroundColor'] = {
-          'alpha': 255,
-          'red': 255,
-          'green': 255,
-          'blue': 255,
-        };
-      }
-      final result = AppPalette.fromSkin(skin, brightness, mobile: false);
-      expect(result.accent.a, 1);
-      expect(result.accent, Color.alphaBlend(rawAccent, result.palette.ground));
-    }
-  });
-
-  test('accent tint keeps app text at WCAG AA contrast', () {
-    for (final brightness in Brightness.values) {
-      final base = brightness == Brightness.dark
-          ? AppPalette.dark
-          : AppPalette.light;
-      for (final accent in const [
-        Color(0xFF000000),
-        Color(0xFFFFFFFF),
-        ChromeAccent.defaultColor,
-        Color(0xFFFFC301),
-        Color(0xFF0F9F8F),
-      ]) {
-        final palette = AppPalette.forAccent(brightness, accent);
-        expect(
-          contrastRatio(ChromeAccent.foreground(accent), accent),
-          greaterThanOrEqualTo(4.5),
-        );
-        expect(palette.ink, base.ink);
-        expect(palette.muted, base.muted);
-        expect(palette.mutedSecondary, base.mutedSecondary);
-        expect(palette.success, base.success);
-        expect(palette.successForeground, base.successForeground);
-        expect(palette.error, base.error);
-        for (final (background, neutral) in [
-          (palette.ground, base.ground),
-          (palette.surface, base.surface),
-          (palette.controlSurface, base.controlSurface),
-          (palette.hairline, base.hairline),
+    for (final platform in BridgePlatform.values) {
+      for (final system in Brightness.values) {
+        tester.platformDispatcher.platformBrightnessTestValue = system;
+        for (final (scheme, expected) in [
+          (UiColorSchemeDto.auto, system),
+          (UiColorSchemeDto.light, Brightness.light),
+          (UiColorSchemeDto.dark, Brightness.dark),
         ]) {
-          expect(background, isNot(neutral));
-          for (final foreground in [palette.ink, palette.muted]) {
-            expect(
-              contrastRatio(foreground, background),
-              greaterThanOrEqualTo(4.5),
-              reason: '$brightness with $accent, $foreground on $background',
-            );
-          }
+          await tester.pumpWidget(
+            KeyTaoTheme(
+              platform: platform,
+              scheme: scheme,
+              home: SizedBox(key: key),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final context = key.currentContext!;
+          final palette = AppPalette.of(context);
+          expect(palette, same(AppPalette.resolve(expected)));
+          expect(Theme.of(context).brightness, expected);
+          expect(Theme.of(context).scaffoldBackgroundColor, palette.ground);
+          expect(context.theme.colors.background, palette.ground);
+          expect(context.theme.colors.card, palette.surface);
+          expect(context.theme.colors.foreground, palette.ink);
+          expect(context.theme.colors.primary, const Color(0xFF3B73D9));
         }
       }
     }
+  });
+
+  testWidgets('high contrast and the App switch both turn glass off', (
+    tester,
+  ) async {
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    final key = GlobalKey();
+    Future<bool> glass({bool on = true}) async {
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          glass: on,
+          home: SizedBox(key: key),
+        ),
+      );
+      return AppPalette.of(key.currentContext!).glass;
+    }
+
+    expect(await glass(), isTrue);
+    expect(await glass(on: false), isFalse);
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(highContrast: true);
+    expect(await glass(), isFalse);
+  });
+
+  testWidgets('减少动画 reaches Forui and keeps the focus highlight live', (
+    tester,
+  ) async {
+    final key = GlobalKey();
+    final app = KeyTaoTheme(
+      platform: BridgePlatform.macOs,
+      home: SizedBox(key: key),
+    );
+    Future<FAccessibilityContext> pump({required bool reduce}) async {
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData.fromView(
+            tester.view,
+          ).copyWith(disableAnimations: reduce),
+          child: app,
+        ),
+      );
+      return key.currentContext!.accessibility;
+    }
+
+    expect((await pump(reduce: false)).motion, FAccessibilityMotion.all);
+    expect((await pump(reduce: true)).motion, FAccessibilityMotion.disabled);
+    addTearDown(
+      () => FocusManager.instance.highlightStrategy =
+          FocusHighlightStrategy.automatic,
+    );
+    for (final (strategy, highlight) in [
+      (FocusHighlightStrategy.alwaysTouch, false),
+      (FocusHighlightStrategy.alwaysTraditional, true),
+    ]) {
+      FocusManager.instance.highlightStrategy = strategy;
+      await tester.pump();
+      expect(key.currentContext!.accessibility.focusHighlight, highlight);
+    }
+  });
+
+  test('width classes change at 600, 840 and 1200', () {
+    expect(
+      [0.0, 599.9, 600.0, 839.9, 840.0, 1199.9, 1200.0].map(WidthClass.from),
+      [
+        WidthClass.compact,
+        WidthClass.compact,
+        WidthClass.medium,
+        WidthClass.medium,
+        WidthClass.expanded,
+        WidthClass.expanded,
+        WidthClass.large,
+      ],
+    );
   });
 }

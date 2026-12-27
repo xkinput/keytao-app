@@ -51,13 +51,18 @@ PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::fu
 | 排列方向 | `pc.panel.orientation` | vertical\|horizontal | horizontal | M W Lp ✓ | 已有 | P0 |
 | 面板背景 | `pc.panel.background` | color | `#F8FAFFF2` / dark `#171A20F2` | M W Lp ✓ | 已有 | P0 |
 | 候选框与模式提示背景图 | `pc.panel.backgroundImage` | 本地图片 ID | 无 | M W Lp ✓ | 各自居中裁切，填满对应面板 | P1 |
+| 面板渐变 | `pc.panel.backgroundGradient`、`backgroundGradientAngle` | 2–3 个 color，等距排列；0–360°（CSS 约定） | 无；180° | M W Lp ✓ | 候选框与模式提示都绘制。有背景图或启用磨砂、液态材质时用图片或纯色。未设 `background` 时取色标平均色 | P1 |
+| 面板顶部高光 | `pc.panel.highlightColor` | color | 无 | M W Lp ✓ | 边框内侧顶部的 1 px 亮线，到圆角处淡出 | P2 |
 | 面板边框色、宽 | `pc.panel.borderColor`、`borderWidth` | color、0–4 | `#B8C3D0`、1 | M W Lp ✓ | 已有 | P0 |
 | 面板圆角 | `pc.panel.cornerRadius` | 0–28 | 16 | M W Lp ✓ | 已有 | P0 |
 | 内边距 | `pc.panel.paddingX`、`paddingY` | 0–32、0–28 | 10、10 | M W Lp ✓ | 已有 | P0 |
 | 候选间距 | `pc.panel.gap` | 0–24 | 4 | M W Lp ✓ | 已有 | P0 |
 | 编码与候选的间距 | `pc.panel.preeditGap` | 0–48 | 10 | M W Lp ✓ | 已有 | P1 |
+| 编码行的左右留白 | `pc.panel.preeditPaddingX` | 0–28 | 无（0） | M W Lp ✓ | 加在 `paddingX` 之内，只移动编码 | P2 |
+| 编码行的最小高度 | `pc.panel.preeditMinHeight` | 0–48 | 无（文字高度） | M W Lp ✓ | 文字垂直居中 | P2 |
 | 尺寸限制 | `pc.panel.minWidth`、`maxWidth`、`maxHeight`、`screenMargin` | 0–480、160–2400、80–1600、0–40 | `minWidth` 为 0 时按内容宽度，其他见默认文件 | M W Lp ✓ | 已有，`maxWidth` 照常保留（B.4） | P2 |
 | 面板阴影 | `pc.panel.shadow` | bool | true | M✓ W○ Lp○ | 已有，Windows 未实现 | P1 |
+| 面板阴影层 | `pc.panel.shadowLayers` | 1–2 层，每层为 `{color, offsetY, blurRadius}`，偏移 0–16、模糊 0–32 | 一层默认阴影 | M W Lp ✓ | 第一层在最上面，与 CSS 相同。`shadow: false` 时不绘制 | P2 |
 | 候选字号 | `pc.font.size` | 10–36 | 20 | M W Lp ✓ | 已有（`font.size`） | P0 |
 | 序号、注释、编码字号 | `pc.font.labelSize`、`commentSize`、`preeditSize` | 9–28 | 15、16、15 | M W Lp ✓ | 已有 | P1 |
 | 候选底色 | `pc.candidate.background` | color | 见 `crates/keytao-theme/default-theme.yaml:42` | M W Lp ✓ | 已有（`lib.rs:409`） | P1 |
@@ -66,6 +71,7 @@ PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::fu
 | 序号色（普通、高亮） | `pc.candidate.labelColor`、`selectedLabelColor` | color | `#7F8D9C`、accent | M W Lp ✓ | 已有 | P0 |
 | 注释色（普通、高亮） | `pc.candidate.commentColor`、`selectedCommentColor` | color | 以 YAML 为准（B.9） | M W Lp ✓ | 已有 | P0 |
 | 悬停背景 | `pc.candidate.hoverBackground` | color | `#F1F6FF` | M✓ W○ Lp○ | 已有 | P1 |
+| 高亮渐变 | `pc.candidate.selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 无；180° | M W Lp ✓ | 盖住 `selectedBackground`，手机候选栏默认沿用 | P2 |
 | 按下背景、文字 | `pc.candidate.pressedBackground`、`pressedForeground` | color | `#D4E7FF`、`#14233B` | M W Lp ✓ | 已有 | P2 |
 | 候选边框 | `pc.candidate.borderColor`、`selectedBorderColor`、`borderWidth` | color、0–3 | transparent、`#5DA7D7`、1 | M W Lp ✓ | 已有 | P1 |
 | 高亮圆角 | `pc.candidate.cornerRadius` | 0–24 | 11 | M W Lp ✓ | 已有 | P0 |
@@ -108,6 +114,9 @@ Lk 列全部为 —，表中省略。
 | Shift 开 | `keyStates.shiftOn.*` | KeyStyle 颜色子集，仅作用于 shift 键 | 继承强调键类颜色；底色取 `key.background`，边框色取 `pc.candidate.selectedBorderColor` | ✓ | ✓ | 可覆盖颜色，包括阴影色 | P1 |
 | 按行配色 | `keyRows."0"`–`"7"`.* | KeyStyle 颜色子集 | 无 | ○ | ○ | 字母层中键值为单个 `a`–`z`、`0`–`9` 的字符键（不含 Shift），见 B.7 | P1 |
 | 单键配色 | `keyIds.<键值>`.* | KeyStyle 颜色子集，键值为 `a`–`z`、`0`–`9` | 无 | ○ | ○ | 按当前模式的键值匹配，见 B.7 | P1 |
+| 键帽内缩 | `mobile.keyboard.keyInsetX`、`keyInsetY` | 0–4 dp/pt | 0 | ✓ | ✓ | 只缩小画出的键帽，触摸范围不变 | P2 |
+| 回车箭头 | `mobile.keyboard.enterIcon` | bool | false | ✓ | ✓ | 把「换行」画成箭头，「发送」「搜索」等动作名仍显示文字 | P2 |
+| 按键气泡 | `mobile.keyboard.bubble.*` | `background`、`backgroundGradient`、`backgroundGradientAngle`、`foreground`、`borderColor`、`cornerRadius` 0–48、`shadowLayers`、`width` 与 `height` 0–96、`gap` -12–16、`fontSize` 16–48 | 未设 `bubble` 时沿用按下的键帽 | ✓ | ✓ | `width`、`height` 为 0 时跟随按键大小；`gap` 是气泡与按键的距离，负值为重叠。Android 需 API 28 才绘制阴影 | P2 |
 | 按键边框 | `key.borderColor`、`borderWidth` | color、0–2 | light `#1A222C1C`，dark `#FFFFFF16`（iOS `#FFFFFF17`）；宽 1 | ✓ | ✓ | 随按键样式叠加 | P1 |
 | 按键阴影 | `key.shadowColor`、`shadowOffsetX`、`shadowOffsetY` | color、-4–4、0–4 | `#1A222C1C`、0、1.6 | ◐ | ◐ | 彩色阴影，正值向右、向下。原生端暂未绘制 `shadowOffsetX` | P1 |
 | 阴影模糊 | `key.shadowBlur` | 0–8 | 0 | ✓（API 28+） | ✓ | 垂直偏移为 0 时可绘制环绕键帽的发光 | P1 |
@@ -148,6 +157,9 @@ Lk 列全部为 —，表中省略。
 | 显示注释 | `showComment` | bool | true | ◐ | ◐ | 新增 | P1 |
 | 编码行 | `preeditForeground`、`preeditBackground` | color | 继承 `candidate.foreground`、transparent | ◐ | ◐ | 新增 | P1 |
 | 展开候选面板背景 | `expandedBackground` | color | `mobile.keyboard.background` | ◐ | ◐ | 新增 | P2 |
+| 高亮渐变 | `selectedBackgroundGradient`、`selectedBackgroundGradientAngle` | 2–3 个 color；0–360° | 继承 `pc.candidate.*` | ✓ | ✓ | 液态材质用纯色 | P2 |
+| 序号后缀、字号 | `labelSuffix`、`labelFontSize` | ≤4 字素簇、9–24 | 继承 `pc.candidate.labelSuffix`、14 | ✓ | ✓ | 字号随候选字号缩放 | P2 |
+| 候选间分隔线 | `separatorColor` | color | 无 | ✓ | ✓ | 1×22 的竖线，画在间距中央，高亮候选两侧不画 | P2 |
 | 栏高 | `candidateBarHeight` | — | 52 | ✓ | ✓ | 已有，**留在 keyboard.yaml** | — |
 
 ### A.5 不属于主题的现有设置
@@ -278,7 +290,7 @@ dark:
 | 字段 | 类型 |
 |---|---|
 | `background`、`foreground`、`hintForeground` | color |
-| `backgroundGradient` | 2–3 个 color，等距排列，`[]` 关闭。同一层里渐变优先于 `background`；跨层时，最后叠加且设置了其中任一项的层生效，所以 `keyTypes.function`、`keyRows`、`keyIds` 的纯色会盖住 `key` 的渐变。未设 `background` 时取色标平均色。可设在 `key`、`keyTypes.*`、`keyClasses.*` |
+| `backgroundGradient` | 2–3 个 color，等距排列，`[]` 关闭。同一层里渐变优先于 `background`；跨层时，最后叠加且设置了其中任一项的层生效，所以 `keyTypes.function`、`keyRows`、`keyIds` 的纯色会盖住 `key` 的渐变。未设 `background` 时取色标平均色。可设在 `key`、`keyTypes.*`、`keyClasses.*`、`keyStates.*` |
 | `backgroundGradientAngle` | 0–360°，CSS 约定，0° 向上，默认 180° |
 | `pressedBackground`、`pressedForeground` | color |
 | `borderColor` | color |
@@ -547,7 +559,11 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
                 "propertyNames": { "enum": ["background", "foreground", "hintForeground", "pressedBackground", "pressedForeground", "borderColor", "shadowColor", "pressedShadowColor"] },
                 "additionalProperties": { "$ref": "#/$defs/color" } } },
             "toolbar": { "type": "object" },
-            "floating": { "type": "object" }
+            "floating": { "type": "object" },
+            "keyInsetX": { "type": "number" },
+            "keyInsetY": { "type": "number" },
+            "enterIcon": { "type": "boolean" },
+            "bubble": { "type": "object" }
           }
         },
         "candidateBar": { "type": "object" }
@@ -893,11 +909,30 @@ Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板�
 
 使用 Material You 时，App 的强调色覆盖暂停生效。iOS 和桌面端不列出此主题。
 
+### 默认主题
+
+没有选过主题时使用「KeyTao 默认」（`keytao.standard`）。旧的默认主题叫「默认（旧版）」，id 仍是 `keytao.default`，配色不变。
+
+以下情况算作没有选过主题：
+
+- 没有 `theme.yaml`，或文件无法读取；
+- 文件没有 `themeId`，或 `themeId` 是自动生成的 `my.current`，并且浅色和深色都与旧默认完全相同。浅色、深色、自动的选择和行为开关不计入比较。
+
+明确选过 `keytao.default`，或改过强调色、背景色、圆角、字体、排列方向、尺寸中任何一项，都保留原来的样子。
+
+在「KeyTao 默认」上改强调色、背景色或圆角时，键盘底色、键帽、回车键、高亮和候选框的渐变一起换色，结果保存为自己的主题。
+
+### 系统默认
+
+系统默认（`keytao.system`）使用当前系统的主题：Android、iOS、macOS、Windows 分别对应 `keytao.android`、`keytao.ios`、`keytao.macos`、`keytao.windows`；Linux 读取 `XDG_CURRENT_DESKTOP`，含 `KDE` 时用 `keytao.kde`，其余用 `keytao.gnome`。`theme.yaml` 中的 `themeId` 保持 `keytao.system`，换到另一个系统或桌面后重新解析。
+
+复制、导出或编辑它时，得到的是当前系统那一款的普通主题，例如在 macOS 上编辑后成为 `my.macos`。云同步只记录选中了系统默认，强调色、圆角、背景、排列方向和字号由每台设备自己的主题决定。
+
 ### 主题库分类
 
 | 分类 | 收录规则 |
 | --- | --- |
-| 纯色 | 其余内置主题，包括调色板可用时的 Material You |
+| 纯色 | 其余内置主题，包括 KeyTao 默认、系统默认、六款系统主题和调色板可用时的 Material You |
 | 图片 | 任一外观下，桌面候选面板或手机键盘带背景图的内置主题 |
 | DIY | `DIY_BUILT_IN_IDS` 中的 13 款内置设计主题，以及所有用户主题 |
 

@@ -1,17 +1,19 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/library_page.dart';
-import 'package:keytao/src/ui/settings.dart' show AccountCard;
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/library/account_card.dart'
+    show AccountCard;
+import 'package:keytao/src/ui/features/library/library_page.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
 final _initial = RimeSyncSettingsDto(
   installationId: 'desktop',
@@ -183,7 +185,7 @@ void main() {
           );
           expect(
             find.descendant(
-              of: find.byKey(const ValueKey('current-scheme-actions')),
+              of: find.byKey(const ValueKey('workbench-current-card')),
               matching: button,
             ),
             findsOneWidget,
@@ -200,13 +202,13 @@ void main() {
         await tester.tap(settingsButton);
         await tester.pumpAndSettle();
         expect(core.syncCalls, 0);
-        expect(find.byType(AppDialog), findsOneWidget);
+        expect(find.byType(DialogPane), findsOneWidget);
         expect(find.text('同步文件夹名称'), findsOneWidget);
         expect(find.text('同步路径'), findsOneWidget);
         expect(controller.rimeSyncSettings, _initial);
         await tester.tap(find.text('关闭'));
         await tester.pumpAndSettle();
-        expect(find.byType(AppDialog), findsNothing);
+        expect(find.byType(DialogPane), findsNothing);
       }
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -230,45 +232,45 @@ void main() {
     expect(core.syncCalls, 1);
     expect(core.saves, isEmpty);
     expect(controller.rimeSyncing, isTrue);
-    expect(find.byType(AppDialog), findsNothing);
-    expect(tester.widget<ActionButton>(sync).onPress, isNull);
-    expect(tester.widget<FButton>(settings).onPress, isNull);
+    expect(find.byType(DialogPane), findsNothing);
+    expect(tester.widget<AppButton>(sync).busy, isTrue);
+    expect(tester.widget<AppIconButton>(settings).onPress, isNull);
     core.sync!.complete();
     await tester.pumpAndSettle();
     expect(controller.rimeSyncing, isFalse);
     expect(controller.rimeSyncSettings, _initial);
-    expect(tester.widget<ActionButton>(sync).onPress, isNotNull);
-    expect(tester.widget<FButton>(settings).onPress, isNotNull);
+    expect(tester.widget<AppButton>(sync).onPress, isNotNull);
+    expect(tester.widget<AppIconButton>(settings).onPress, isNotNull);
     core.sync = Completer<void>();
     await tester.tap(sync);
     await tester.pump();
     core.sync!.completeError(StateError('IME is not running'));
     await tester.pumpAndSettle();
     expect(core.syncCalls, 2);
-    expect(
-      find.widgetWithText(ErrorMessage, 'IME is not running'),
-      findsOneWidget,
-    );
-    expect(find.byType(AppDialog), findsNothing);
+    expect(find.text('IME is not running'), findsOneWidget);
+    expect(find.byType(DialogPane), findsNothing);
     await tester.tap(settings);
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
     expect(core.syncCalls, 2);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('macOS library keeps account configuration alongside home Rime sync', (tester) async {
-    await _show(tester, controller, library: true);
+  testWidgets(
+    'macOS library keeps account configuration alongside home Rime sync',
+    (tester) async {
+      await _show(tester, controller, library: true);
 
-    expect(find.byType(LibraryPage), findsOneWidget);
-    expect(find.byType(AccountCard), findsOneWidget);
-    expect(find.text('账号与同步'), findsOneWidget);
-    expect(find.byKey(const ValueKey('rime-sync-button')), findsNothing);
-    expect(find.byType(AppDialog), findsNothing);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      expect(find.byType(LibraryPage), findsOneWidget);
+      expect(find.byType(AccountCard), findsOneWidget);
+      expect(find.text('账号与同步'), findsOneWidget);
+      expect(find.byKey(const ValueKey('rime-sync-button')), findsNothing);
+      expect(find.byType(DialogPane), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   for (final savedPath in [
     '',
@@ -286,12 +288,7 @@ void main() {
       final path = find.byKey(const ValueKey('rime-sync-directory'));
       const draft = '/isolated/unsaved-sync';
       await tester.enterText(path, draft);
-      await tester.tap(
-        find.descendant(
-          of: find.widgetWithText(SettingRow, '同步文件夹名称'),
-          matching: find.text('重置'),
-        ),
-      );
+      await tester.tap(find.bySemanticsLabel('重置 同步文件夹名称'));
       await tester.pumpAndSettle();
 
       expect(core.saves, [(installationId: _newId, syncDir: savedPath)]);
@@ -318,12 +315,7 @@ void main() {
         const draft = 'unsaved-desktop';
         final id = find.byKey(const ValueKey('rime-sync-installation-id'));
         await tester.enterText(id, draft);
-        await tester.tap(
-          find.descendant(
-            of: find.widgetWithText(SettingRow, '同步路径'),
-            matching: find.text(action),
-          ),
-        );
+        await tester.tap(find.bySemanticsLabel('$action 同步路径'));
         await tester.pumpAndSettle();
 
         expect(core.saves, [
@@ -342,6 +334,50 @@ void main() {
       },
     );
   }
+
+  testWidgets('a changed value is not dropped without a question', (
+    tester,
+  ) async {
+    controller.dispose();
+    controller = _SyncController(BridgePlatform.windows);
+    await _show(tester, controller);
+    Future<void> open() async {
+      await tester.tap(find.byKey(const ValueKey('rime-sync-button')));
+      await tester.pumpAndSettle();
+    }
+
+    final close = find.text('关闭');
+    await open();
+    await tester.enterText(
+      find.byKey(const ValueKey('rime-sync-directory')),
+      '/isolated/unsaved-sync',
+    );
+    await tester.pump();
+    for (final leave in <Future<void> Function()>[
+      () => tester.tap(close),
+      () => tester.tapAt(const Offset(5, 5)),
+      () => tester.sendKeyEvent(LogicalKeyboardKey.escape),
+    ]) {
+      await leave();
+      await tester.pumpAndSettle();
+      expect(find.text('放弃未保存的修改？'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('/isolated/unsaved-sync'), findsOneWidget);
+    }
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('放弃'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsNothing);
+    expect(core.saves, isEmpty);
+
+    await open();
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('pinned legacy path displays and saves as the default', (
     tester,
@@ -434,8 +470,8 @@ void main() {
 
     expect(
       find.descendant(
-        of: find.byType(AppDialog),
-        matching: find.widgetWithText(ErrorMessage, error),
+        of: find.byType(DialogPane),
+        matching: find.widgetWithText(NoticeBanner, error),
       ),
       findsOneWidget,
     );
@@ -470,17 +506,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(core.saves.last.installationId, 'new-desktop');
 
-      await tester.tap(find.text('选择'));
+      await tester.tap(find.bySemanticsLabel('选择 同步路径'));
       await tester.pumpAndSettle();
       expect(core.saves.last.syncDir, '/isolated/picked-sync');
       expect(pathText(), '/isolated/picked-sync');
 
-      await tester.tap(
-        find.descendant(
-          of: find.widgetWithText(SettingRow, '同步路径'),
-          matching: find.text('重置'),
-        ),
-      );
+      await tester.tap(find.bySemanticsLabel('重置 同步路径'));
       await tester.pumpAndSettle();
       expect(core.saves.last.syncDir, isEmpty);
       expect(pathText(), _initial.defaultSyncDir);
@@ -502,10 +533,13 @@ void main() {
       await tester.pump();
       expect(core.saves.last.syncDir, '/isolated/run-sync');
       expect(
-        find.descendant(of: find.byType(AppDialog), matching: find.text('同步中')),
+        find.descendant(
+          of: find.byType(DialogPane),
+          matching: find.widgetWithText(AppButton, '同步中'),
+        ),
         findsOneWidget,
       );
-      expect(find.byType(FProgress), findsWidgets);
+      expect(find.byType(AppProgress), findsWidgets);
       expect(controller.busy, isTrue);
       core.lastSyncAt = BigInt.from(
         DateTime(2026, 11, 25, 10, 20).millisecondsSinceEpoch,
@@ -514,7 +548,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.byType(AppDialog),
+          of: find.byType(DialogPane),
           matching: find.text('上次同步 2026-11-25 10:20'),
         ),
         findsOneWidget,
@@ -528,8 +562,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.byType(AppDialog),
-          matching: find.widgetWithText(ErrorMessage, 'IME is not running'),
+          of: find.byType(DialogPane),
+          matching: find.widgetWithText(NoticeBanner, 'IME is not running'),
         ),
         findsOneWidget,
       );
@@ -542,9 +576,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.byType(AppDialog),
+          of: find.byType(DialogPane),
           matching: find.widgetWithText(
-            ErrorMessage,
+            NoticeBanner,
             'Invalid installation_id',
           ),
         ),

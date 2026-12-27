@@ -1,16 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/candidate_panel_preview.dart';
-import 'package:keytao/src/ui/system_font_picker.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/system_font_picker.dart';
+import 'package:keytao/src/ui/features/skin/theme_editor.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/theme_editor.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
 
@@ -145,18 +145,24 @@ void main() {
         KeyTaoTheme(
           platform: BridgePlatform.macOs,
           home: FScaffold(
-            child: Center(
-              child: SizedBox(
-                width: 400,
-                height: 280,
-                child: SystemFontPicker(catalog: catalog, selected: ''),
+            child: Builder(
+              builder: (context) => AppButton(
+                '选择字体',
+                onPress: () => showThemeFontPicker(
+                  context,
+                  controller: controller,
+                  selected: '',
+                ),
               ),
             ),
           ),
         ),
       );
+      await tester.tap(find.text('选择字体'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       expect(controller.listingCalls, 1);
-      expect(find.byType(FProgress), findsOneWidget);
+      expect(find.byType(AppProgress), findsOneWidget);
       controller.listing.complete([
         for (var index = 0; index < 100; index++)
           SystemFontFamilyDto(
@@ -207,8 +213,7 @@ void main() {
       final load = catalog.load('Font 0')!;
       expect(catalog.usesFontLoader, isTrue);
       expect(catalog.load('Font 0'), same(load));
-      final alias = await load;
-      expect(catalog.alias('Font 0'), alias);
+      expect(await load, isNotNull);
       expect(controller.loads, ['Font 0']);
     });
     expect(tester.takeException(), isNull);
@@ -240,41 +245,37 @@ void main() {
     await tester.pumpWidget(
       KeyTaoTheme(
         platform: BridgePlatform.macOs,
-        home: FScaffold(child: ThemeEditorSection(controller: controller)),
+        home: FScaffold(
+          child: Builder(
+            builder: (context) => AppButton(
+              '编辑主题',
+              onPress: () =>
+                  showThemeEditorDialog(context, controller: controller),
+            ),
+          ),
+        ),
       ),
     );
+    await tester.tap(find.text('编辑主题'));
     await tester.pumpAndSettle();
     expect(controller.listingCalls, 0);
     await tester.tap(find.text('字体'));
     await tester.pumpAndSettle();
-    final field = find.byKey(
-      const ValueKey(('theme-control', 'common.font.family')),
-    );
-    await tester.tap(find.descendant(of: field, matching: find.text('默认')));
+    await tester.tap(find.text('默认').first);
     await tester.pumpAndSettle();
     expect(controller.listingCalls, 1);
     await tester.tap(find.text('测试字体'));
     await tester.pumpAndSettle();
-    expect(controller.writes, hasLength(1));
-    expect(controller.writes.single.$1, 'common.font');
-    expect(controller.writes.single.$2, {
-      'family': 'Fixture Sans',
-      'weight': 'medium',
-    });
-    final bold = tester.widget<ActionButton>(
+    expect(controller.writes, isEmpty);
+    final weight = tester.widget<AppSelect<String>>(
       find.byWidgetPredicate(
-        (widget) => widget is ActionButton && widget.label == '粗',
+        (widget) => widget is AppSelect<String> && widget.label == '字重',
       ),
     );
-    expect(bold.onPress, isNull);
-    expect(bold.primary, isFalse);
-    final medium = tester.widget<ActionButton>(
-      find.byWidgetPredicate(
-        (widget) => widget is ActionButton && widget.label == '中等',
-      ),
-    );
-    expect(medium.onPress, isNotNull);
-    expect(medium.primary, isTrue);
+    expect(weight.options.keys, ['regular', 'medium']);
+    expect(weight.options, isNot(contains('bold')));
+    expect(weight.value, 'medium');
+    expect(weight.onChanged, isNotNull);
     final preview = find.byType(CandidatePanelPreview);
     final hint = find.byWidgetPredicate(
       (widget) => widget is Semantics && widget.properties.label == '模式提示预览',
@@ -291,6 +292,14 @@ void main() {
         findsWidgets,
       );
     }
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(controller.writes, hasLength(1));
+    expect(controller.writes.single.$1, 'common.font');
+    expect(controller.writes.single.$2, {
+      'family': 'Fixture Sans',
+      'weight': 'medium',
+    });
     expect(controller.loads, isEmpty);
     expect(tester.takeException(), isNull);
   });

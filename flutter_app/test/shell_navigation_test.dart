@@ -1,11 +1,16 @@
+import 'dart:ui' show Tristate;
+
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/options.dart'
     show AppPage, keytaoWordPlatformUrl, repositoryUrl;
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/about/logs_page.dart';
 
 import 'view_fixture.dart';
 
@@ -88,14 +93,6 @@ void main() {
     expect(close, findsNothing);
     expect(controller.opened, [repositoryUrl]);
     expect(tester.takeException(), isNull);
-  });
-
-  test('page IDs stay stable and legacy debug IDs open about', () {
-    expect(AppPage.fromId('debug'), AppPage.about);
-    for (final page in AppPage.values) {
-      expect(AppPage.fromId(page.id), page);
-    }
-    expect(AppPage.fromId('unknown'), isNull);
   });
 
   for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {
@@ -242,8 +239,7 @@ void main() {
       }
 
 
-      expect(AppPage.fromId('scheme'), AppPage.scheme);
-      controller.selectPage(AppPage.fromId('scheme')!);
+      controller.selectPage(AppPage.scheme);
       await tester.pumpAndSettle();
       expect(controller.activePage, AppPage.input);
       expect(find.byKey(const PageStorageKey('ime')), findsOneWidget);
@@ -269,21 +265,35 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('nav-settings')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('settings-about')));
+      final about = find.byKey(const ValueKey('settings-about'));
+      await tester.ensureVisible(about);
+      await tester.pumpAndSettle();
+      await tester.tap(about);
       await tester.pumpAndSettle();
       expect(find.byKey(const PageStorageKey('about')), findsOneWidget);
-      final platformLink = find.byKey(const ValueKey('about-word-platform'));
-      await tester.ensureVisible(platformLink);
-      await tester.tap(platformLink);
-      expect(controller.opened, [keytaoWordPlatformUrl]);
-      for (final name in ['KeyTao', 'keytao-app', 'keytao-next', 'keytao-bot']) {
-        final link = find.bySemanticsLabel('打开 $name 的 GitHub 首页');
+      // The page lies above the bar, which has no place for it.
+      expect(find.byKey(const ValueKey('nav-settings')), findsNothing);
+      for (final (name, url) in [
+        ('键道加词平台', keytaoWordPlatformUrl),
+        for (final name in ['KeyTao', 'keytao-app', 'keytao-next', 'keytao-bot'])
+          (name, 'https://github.com/xkinput/$name'),
+      ]) {
+        final link = find.widgetWithText(SettingTile, name);
         await tester.ensureVisible(link);
+        await tester.pump();
         await tester.tap(link);
-        expect(controller.opened.last, 'https://github.com/xkinput/$name');
+        expect(controller.opened.last, url);
       }
-      await tester.tap(find.byKey(const ValueKey('about-back')));
+      // The header left with the scrolling. It is back at the top.
+      await tester.fling(
+        find.byKey(const PageStorageKey('about')),
+        const Offset(0, 600),
+        3000,
+      );
       await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('返回'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const PageStorageKey('about')), findsNothing);
       expect(controller.activePage, AppPage.settings);
       expect(find.byKey(const ValueKey('settings-about')), findsOneWidget);
     });
@@ -293,14 +303,26 @@ void main() {
     final controller = await mountShell(tester, _desktopPlatform);
     await tester.tap(find.byKey(const ValueKey('nav-skin')));
     await tester.pumpAndSettle();
-    final editable = find.byWidgetPredicate(
-      (widget) =>
-          widget is EditableText &&
-          widget.controller.text == controller.uiSettings!.themePath,
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = call.arguments['text'] as String;
+        }
+        return null;
+      },
     );
-    await tester.ensureVisible(editable);
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final path = find.text(controller.uiSettings!.themePath!);
+    await tester.ensureVisible(path);
     await tester.pumpAndSettle();
-    final bounds = tester.getRect(editable);
+    final bounds = tester.getRect(path);
     final drag = await tester.startGesture(
       Offset(bounds.left + 75, bounds.center.dy),
       kind: PointerDeviceKind.mouse,
@@ -314,10 +336,15 @@ void main() {
     expect(offsetOf(tester, 'skin'), 0);
     await drag.up();
     await tester.pumpAndSettle();
-    expect(
-      tester.widget<EditableText>(editable).controller.selection.isCollapsed,
-      isFalse,
-    );
+    final command = _desktopPlatform == BridgePlatform.macOs
+        ? LogicalKeyboardKey.meta
+        : LogicalKeyboardKey.control;
+    await tester.sendKeyDownEvent(command);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(command);
+    await tester.pump();
+    expect(copied, isNotEmpty);
+    expect(controller.uiSettings!.themePath, contains(copied));
     expect(controller.activePage, AppPage.skin);
   }, variant: _desktopPlatforms);
 
@@ -416,35 +443,45 @@ void main() {
   }
 
 
-  testWidgets('mobile chrome uses less space while scrolling', (tester) async {
+  testWidgets('the phone header and bar leave with the scrolling', (
+    tester,
+  ) async {
     await mountShell(tester, BridgePlatform.android);
     final nav = find.byKey(const ValueKey('nav-ime'));
     final page = find.byKey(const PageStorageKey('ime'));
-    final inactivePage = find.byKey(
+    final header = find.descendant(
+      of: page,
+      matching: find.bySemanticsLabel(RegExp('Star\$')),
+    );
+    final other = find.byKey(
       const PageStorageKey('skin'),
       skipOffstage: false,
     );
-    final inactiveHeight = tester.getSize(inactivePage).height;
-    final expandedHeight = tester.getSize(page).height;
+    final size = tester.getSize(page);
+    final top = tester.getTopLeft(nav).dy;
     expect(nav.hitTestable(), findsOneWidget);
 
+    // Both follow the finger and stop with it.
     final swipe = await tester.startGesture(const Offset(12, 310));
     await swipe.moveBy(const Offset(0, -24));
     await swipe.moveBy(const Offset(0, -28));
     await tester.pump();
-    final partialHeight = tester.getSize(page).height;
-    expect(partialHeight, greaterThan(expandedHeight));
-    expect(tester.getSize(inactivePage).height, inactiveHeight);
+    final partial = tester.getTopLeft(nav).dy;
+    expect(partial, greaterThan(top));
     await tester.pump(const Duration(milliseconds: 150));
-    expect(tester.getSize(page).height, partialHeight);
+    expect(tester.getTopLeft(nav).dy, partial);
     await swipe.moveBy(const Offset(0, -24));
     await tester.pump();
-    expect(tester.getSize(page).height, greaterThan(partialHeight));
+    expect(tester.getTopLeft(nav).dy, greaterThan(partial));
     await swipe.moveBy(const Offset(0, -100));
     await tester.pump();
     expect(nav.hitTestable(), findsNothing);
-    final collapsedHeight = tester.getSize(page).height;
-    expect(tester.getSize(inactivePage).height, inactiveHeight);
+    expect(header.hitTestable(), findsNothing);
+    final gone = tester.getTopLeft(nav).dy;
+    expect(gone, greaterThan(800));
+    // Nothing is laid out again for that, not even a hidden page.
+    expect(tester.getSize(page), size);
+    expect(tester.getSize(other), size);
     await swipe.up();
     await tester.pumpAndSettle();
 
@@ -452,24 +489,124 @@ void main() {
     await reverse.moveBy(const Offset(0, 24));
     await reverse.moveBy(const Offset(0, 40));
     await tester.pump();
-    expect(
-      tester.getSize(page).height,
-      inExclusiveRange(expandedHeight, collapsedHeight),
-    );
+    expect(tester.getTopLeft(nav).dy, inExclusiveRange(top, gone));
     await reverse.moveBy(const Offset(0, 140));
     await reverse.up();
     await tester.pumpAndSettle();
     expect(nav.hitTestable(), findsOneWidget);
-    expect(tester.getSize(page).height, expandedHeight);
+    expect(tester.getTopLeft(nav).dy, top);
 
     tester.view.physicalSize = const Size(390, 860);
     await tester.pumpAndSettle();
-    final resizedHeight = tester.getSize(page).height;
-    expect(tester.getSize(inactivePage).height, inactiveHeight);
+    expect(tester.getSize(other), size);
     await tester.tap(find.byKey(const ValueKey('nav-skin')));
     await tester.pumpAndSettle();
-    expect(tester.getSize(inactivePage).height, resizedHeight);
+    expect(tester.getSize(other), const Size(390, 860));
   });
+
+  testWidgets('the end of every page stays above the bar', (tester) async {
+    final controller = await mountShell(tester, BridgePlatform.android);
+    tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 34);
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 34);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetPadding);
+    for (final page in controller.visiblePages) {
+      controller.selectPage(page);
+      await tester.pumpAndSettle();
+      final bar = tester.getRect(find.byKey(ValueKey('nav-${page.id}')));
+      expect(bar.bottom, 800 - 34 - 12 - 1, reason: page.id);
+      final scroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byKey(PageStorageKey(page.id)),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      scroll.jumpTo(scroll.maxScrollExtent);
+      await tester.pumpAndSettle();
+      // The last box of the page, without the space below it.
+      final end = tester
+          .getRect(
+            find
+                .descendant(
+                  of: find.descendant(
+                    of: find.byKey(PageStorageKey(page.id)),
+                    matching: find.byKey(const ValueKey('page-content')),
+                  ),
+                  matching: find.byType(Column),
+                )
+                .first,
+          )
+          .bottom;
+      expect(end, lessThan(bar.top), reason: page.id);
+    }
+  });
+
+  testWidgets('the phone bar makes room for the keyboard and comes back to '
+      'the keyboard focus', (tester) async {
+    await mountShell(tester, BridgePlatform.android);
+    final nav = find.byKey(const ValueKey('nav-ime'));
+    final top = tester.getTopLeft(nav).dy;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(nav, findsNothing);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(nav.hitTestable(), findsOneWidget);
+
+    await tester.dragFrom(const Offset(12, 310), const Offset(0, -240));
+    await tester.pumpAndSettle();
+    expect(nav.hitTestable(), findsNothing);
+    Focus.of(
+      tester.element(find.descendant(of: nav, matching: find.byType(Icon))),
+    ).requestFocus();
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(nav).dy, top);
+  });
+
+  for (final (width, look) in [
+    (390.0, 'bar'),
+    (599.0, 'bar'),
+    (600.0, 'rail'),
+    (839.0, 'rail'),
+    (840.0, 'sidebar'),
+    (1440.0, 'sidebar'),
+  ]) {
+    testWidgets('a window of $width shows the $look', (tester) async {
+      final controller = await mountShell(
+        tester,
+        BridgePlatform.macOs,
+        size: Size(width, 700),
+      );
+      final page = tester.getRect(find.byKey(const PageStorageKey('ime')));
+      expect(page.left, switch (look) {
+        'bar' => 0,
+        'rail' => 72,
+        _ => 200,
+      });
+      final first = tester.getRect(find.byKey(const ValueKey('nav-ime')));
+      final last = tester.getRect(find.byKey(const ValueKey('nav-about')));
+      if (look == 'bar') {
+        expect(first.top, last.top);
+        // 12 above the edge, and a line of glass around.
+        expect(first.bottom, 700 - 12 - 1);
+      } else {
+        expect(first.left, last.left);
+        expect(last.top, greaterThan(first.bottom));
+      }
+      // 日志 and 账号 are always one step away.
+      final logs = find.byKey(const ValueKey('open-logs'));
+      expect(logs, look == 'bar' ? findsNothing : findsOneWidget);
+      expect(find.bySemanticsLabel('注册登录体验 AI 功能与云端同步'), findsOneWidget);
+      expect(find.byKey(const ValueKey('account-ai-badge')), findsOneWidget);
+      expect(controller.logRefreshes, 0);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('navigation returns when expanded content fits the viewport', (
     tester,
@@ -492,6 +629,120 @@ void main() {
     await tester.dragFrom(const Offset(12, 310), const Offset(0, -80));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('nav-ime')).hitTestable(), findsOneWidget);
+  });
+
+  group('a page above the main ones', () {
+    final logs = find.byType(LogsPage);
+
+    testWidgets('closes with its button, a page and a shortcut', (
+      tester,
+    ) async {
+      final controller = await mountShell(tester, BridgePlatform.windows);
+      final open = find.byKey(const ValueKey('open-logs'));
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(logs, findsOneWidget);
+      expect(controller.logRefreshes, 1);
+      // The sidebar stays, and marks the page below.
+      expect(
+        tester
+            .getSemantics(find.bySemanticsLabel('输入工作台').first)
+            .flagsCollection
+            .isSelected,
+        Tristate.isTrue,
+      );
+      await tester.tap(find.bySemanticsLabel('返回'));
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(controller.activePage, AppPage.input);
+
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('nav-skin')));
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(controller.activePage, AppPage.skin);
+
+      // Also to the page that is below it anyway.
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('nav-skin')));
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(controller.activePage, AppPage.skin);
+
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      Focus.of(tester.element(logs)).requestFocus();
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit1, character: '1');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(controller.activePage, AppPage.input);
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    testWidgets('closes with the back button of the system', (tester) async {
+      final controller = await mountShell(tester, BridgePlatform.android);
+      await tester.tap(find.byKey(const ValueKey('nav-settings')));
+      await tester.pumpAndSettle();
+      final about = find.byKey(const ValueKey('settings-about'));
+      await tester.ensureVisible(about);
+      await tester.pumpAndSettle();
+      await tester.tap(about);
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('about-logs'));
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(logs, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(row, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(row, findsNothing);
+      expect(controller.activePage, AppPage.settings);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('leaves a dialog above it alone', (tester) async {
+      final controller = await mountShell(tester, BridgePlatform.macOs);
+      await tester.tap(find.byKey(const ValueKey('open-logs')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('清空日志'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DialogPane), findsOneWidget);
+      controller.selectPage(AppPage.library);
+      await tester.pumpAndSettle();
+      expect(logs, findsNothing);
+      expect(find.byType(DialogPane), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(DialogPane),
+          matching: find.text('取消'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.activePage, AppPage.library);
+      expect(controller.operationLogs, isNotEmpty);
+      expect(find.byKey(const PageStorageKey('library')), findsOneWidget);
+    });
+
+    testWidgets('follows the changes of the App', (tester) async {
+      final controller = await mountShell(tester, BridgePlatform.macOs);
+      await tester.tap(find.byKey(const ValueKey('open-logs')));
+      await tester.pumpAndSettle();
+      final line = find.text(controller.operationLogs.first);
+      expect(line, findsOneWidget);
+      controller.clearOperationLogs();
+      await tester.pumpAndSettle();
+      expect(line, findsNothing);
+      expect(find.text('暂无日志'), findsOneWidget);
+    });
   });
 
   testWidgets('system reduced motion makes tab changes immediate', (
@@ -563,7 +814,10 @@ void main() {
     await tester.tap(find.text('账号'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('login-browser-button')));
-    await tester.pumpAndSettle();
+    // Turns as long as the browser has not come back.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('已在系统浏览器中打开授权页'), findsOneWidget);
 
     expect(controller.opened, hasLength(1));
     final authUri = Uri.parse(controller.opened.single);
@@ -582,7 +836,8 @@ void main() {
       ),
       isTrue,
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     expect(controller.exchanged, isEmpty);
     expect(controller.accountUser, isNull);
 
@@ -598,6 +853,10 @@ void main() {
     expect(controller.exchanged.single.$1, 'valid_code');
     expect(controller.exchanged.single.$2.length, 43);
     expect(controller.accountUser?.name, 'pkce_user');
+    expect(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('我的')),
+      findsOneWidget,
+    );
   });
 }
 

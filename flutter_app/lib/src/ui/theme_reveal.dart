@@ -5,6 +5,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/widgets.dart';
 
+import 'theme/tokens.dart';
+
 class ThemeReveal extends StatefulWidget {
   const ThemeReveal({super.key, required this.brightness, required this.child});
 
@@ -24,7 +26,7 @@ class ThemeReveal extends StatefulWidget {
       return await change();
     } finally {
       if (identical(state._arm, arm)) {
-        // The effective brightness may change after the active skin reloads.
+        // The new brightness may arrive a moment after the setting is saved.
         state._armExpiry = Timer(const Duration(seconds: 1), state._disarm);
       }
     }
@@ -69,7 +71,7 @@ class _ThemeRevealState extends State<ThemeReveal>
     _disarm();
     _image?.dispose();
     _image = null;
-    if (MediaQuery.disableAnimationsOf(context) ||
+    if (AppMotion.reduced(context) ||
         MediaQuery.accessibleNavigationOf(context)) {
       return;
     }

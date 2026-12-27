@@ -105,13 +105,12 @@ client 对 server 做以下检查：
 - 握手：`Hello{protocol: u32, client_build, is_appcontainer}` → `HelloOk{protocol, server_build}`。server 接受 `protocol ∈ {N, N-1}`，其它版本回 `HelloErr`，客户端就回到 fallback。
 - reload 后旧 session 回 `Err(NotReady)`，沿用 busy/not-ready 到 `None` 的映射；客户端标记连接失效，由现有 reload 流程重新 `CreateSession`。
 
-请求与 trait 一一对应：
+请求与 trait 一一对应（`drop_session` 只关闭连接，不发请求）：
 
 | Request | Response | trait 方法 | 调用线程 / 频率 |
 |---|---|---|---|
 | `Hello{..}` | `HelloOk` / `HelloErr` | （连接时） | build 线程 |
 | `CreateSession` | `Handle{schema_id}` / `Err(String)` | `build` | warmup/reload 线程 |
-| `DropSession` | `Ok` | `drop_session` | reload / deactivate |
 | `ProcessKeys{keys}` | `Key(Option<KeyProcessResult>)` | `process_key` / `process_keys` | TSF STA，每键 |
 | `ProcessEnter` | `Key(Option<KeyProcessResult>)` | `process_enter` | TSF STA |
 | `SelectCandidate{index}` | `State(Option<ImeState>)` | `select_candidate_on_page` | 候选窗 wnd_proc |

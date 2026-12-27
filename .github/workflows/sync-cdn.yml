@@ -2,7 +2,10 @@ name: Sync CDN
 
 'on':
   schedule:
-    # Twice a week: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
+    # Schemes and add-ons. The App has no other source, so this is the delay of a new version.
+    # Not near the full sync below: a queued run replaces a release that waits in this group.
+    - cron: '17 2-22/4 * * *'
+    # Everything, also models and app releases: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
     - cron: '0 4 * * 3,6'
   workflow_dispatch:
     inputs:
@@ -31,10 +34,11 @@ concurrency:
 
 jobs:
   sync-cdn:
+    if: github.repository == 'xkinput/keytao-app'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: |
             scripts/sync-release-cdn.mjs
@@ -43,12 +47,12 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Sync app release index and backfill missing assets
-        if: github.event_name != 'workflow_dispatch' || inputs.backfill_app_releases
+        if: github.event.schedule == '0 4 * * 3,6' || inputs.backfill_app_releases
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -62,10 +66,10 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --sync-index \
             --backfill-from-github \
-            --backfill-limit "$BACKFILL_LIMIT" \
-            --skip-if-unconfigured
+            --backfill-limit "$BACKFILL_LIMIT"
 
       - name: Sync in-app schemes, addons, models, and recommended Git archives
+        if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -73,10 +77,10 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
           CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
-          SYNC_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_models }}
+          SYNC_MODELS: ${{ github.event.schedule == '0 4 * * 3,6' || inputs.sync_models }}
         run: |
           extra_args=()
-          if [ "$SYNC_MODELS" = "false" ]; then
+          if [ "$SYNC_MODELS" != "true" ]; then
             extra_args+=(--skip-models)
           fi
-          node scripts/sync-schemes-cdn.mjs --skip-if-unconfigured "${extra_args[@]}"
+          node scripts/sync-schemes-cdn.mjs "${extra_args[@]}"

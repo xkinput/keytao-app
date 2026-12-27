@@ -7,7 +7,7 @@ use keytao_core::ImeState;
 use keytao_theme::{
     panel_hit::{fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect},
     preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput,
-    CandidatePanelModel, CommentPosition, PanelOrientation, ResolvedImeTheme, RgbaColor,
+    CandidatePanelModel, CommentPosition, PanelOrientation, PanelShadow, ResolvedImeTheme, RgbaColor,
     ThemeCandidate, ThemeResolver, UiCapabilities,
 };
 use std::{
@@ -23,7 +23,9 @@ use tiny_skia::*;
 mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
-use panel_background::{draw_rounded_rect, PanelBackground};
+use panel_background::{
+    draw_finished_rect, draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AiPanelBadge {
@@ -261,7 +263,7 @@ enum ColorEmojiBackend {
     Unavailable,
 }
 
-type ShadowCacheKey = (u32, u32, u32, u32);
+type ShadowCacheKey = (u32, u32, f32, f32, PanelShadow);
 
 struct CandidateMeasurements {
     width: f32,
@@ -456,6 +458,7 @@ impl PanelRenderer {
                 theme.panel.border_width,
                 None,
                 theme.panel.material,
+                Finish::panel(&theme, scale),
             );
             let icon_size = (18.0 * scale).min(option_height * 0.72);
             ai_sparkle::draw_ai_sparkle(
@@ -466,7 +469,8 @@ impl PanelRenderer {
                 ai_color,
                 ai_phase,
             );
-            let (pm, inset) = self.with_panel_shadow(pm, pill_h as f32 * 0.5, theme.panel.shadow, scale);
+            let shadow = resolved_panel_shadow(theme.panel.shadow, &theme.panel.shadow_layers);
+            let (pm, inset) = self.with_panel_shadow(pm, pill_h as f32 * 0.5, shadow, scale);
             let (width, height) = (pm.width(), pm.height());
             let mut out = pm.take();
             for px in out.chunks_exact_mut(4) {
@@ -515,11 +519,13 @@ impl PanelRenderer {
             show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
+        let preedit_padding = theme.panel.preedit_padding_x.unwrap_or(0.0);
         let header_row_height = if has_preedit {
+            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
             let base = if nav_in_header {
-                preedit_size.max(nav_button)
+                line.max(nav_button)
             } else {
-                preedit_size
+                line
             };
             if show_ai_badge && model.orientation == PanelOrientation::Vertical {
                 base.max(ai_badge_slot)
@@ -538,7 +544,7 @@ impl PanelRenderer {
             0.0
         };
         let screen_max_width = (available_width
-            - resolved_panel_shadow(theme.panel.shadow)
+            - resolved_panel_shadow(theme.panel.shadow, &theme.panel.shadow_layers)
                 .map_or(0.0, |shadow| (shadow.margin * scale).ceil() * 2.0))
         .floor()
         .max(1.0);
@@ -606,7 +612,7 @@ impl PanelRenderer {
         let preedit_width = model
             .preedit
             .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size))
+            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
             .unwrap_or(0.0);
         let header_width = if has_preedit {
             let mut width = preedit_width;
@@ -675,6 +681,7 @@ impl PanelRenderer {
             theme.panel.border_width,
             None,
             theme.panel.material,
+            Finish::panel(&theme, scale),
         );
 
         let mut y = panel_pad_top;
@@ -683,7 +690,7 @@ impl PanelRenderer {
             self.draw_text_with_caret(
                 &mut pm,
                 preedit,
-                panel_pad_left,
+                panel_pad_left + preedit_padding,
                 preedit_top + preedit_size,
                 bgra(theme.candidate.foreground),
                 preedit_size,
@@ -861,8 +868,8 @@ impl PanelRenderer {
                 );
             }
         }
-        let (pm, inset) =
-            self.with_panel_shadow(pm, theme.panel.corner_radius, theme.panel.shadow, scale);
+        let shadow = resolved_panel_shadow(theme.panel.shadow, &theme.panel.shadow_layers);
+        let (pm, inset) = self.with_panel_shadow(pm, theme.panel.corner_radius, shadow, scale);
         let (width, height) = (pm.width(), pm.height());
         // Preserve Windows' integer-pixel hit bounds after drawing at subpixel positions.
         for rect in hit_areas
@@ -935,6 +942,7 @@ impl PanelRenderer {
             theme.mode_hint.border_width,
             Some(scale),
             theme.panel.material,
+            Finish::mode_hint(&theme, scale),
         );
 
         let x = (width as f32 - text_width) * 0.5 - text_left;
@@ -956,7 +964,7 @@ impl PanelRenderer {
         let (pm, shadow_inset) = self.with_panel_shadow(
             pm,
             theme.mode_hint.corner_radius,
-            theme.mode_hint.shadow,
+            resolved_panel_shadow(theme.mode_hint.shadow, &theme.panel.shadow_layers),
             scale,
         );
         let (width, height) = (pm.width(), pm.height());
@@ -1019,7 +1027,12 @@ impl PanelRenderer {
         } else {
             option.border_color
         };
-        draw_rounded_rect(
+        let finish = if candidate.selected && !pressed {
+            Finish::selection(theme)
+        } else {
+            Finish::default()
+        };
+        draw_finished_rect(
             pm,
             x,
             y,
@@ -1029,6 +1042,7 @@ impl PanelRenderer {
             background,
             border,
             option.border_width,
+            finish,
         );
 
         let label_x = x + option.padding_x;
@@ -1454,41 +1468,24 @@ impl PanelRenderer {
         &self,
         body: Pixmap,
         radius: f32,
-        enabled: bool,
+        shadow: Option<PanelShadow>,
         scale: f32,
     ) -> (Pixmap, u32) {
-        if resolved_panel_shadow(enabled).is_none() {
+        let Some(shadow) = shadow else {
             return (body, 0);
-        }
-        let key = (body.width(), body.height(), radius.to_bits(), scale.to_bits());
-        let (mut result, inset) = {
-            let mut cache = self.shadow_cache.borrow_mut();
-            if let Some((cached_key, cached_pixmap, cached_inset)) = cache.as_ref() {
-                if *cached_key == key {
-                    (cached_pixmap.clone(), *cached_inset)
-                } else {
-                    let Some((built, inset)) = build_panel_shadow_backdrop(
-                        body.width(),
-                        body.height(),
-                        radius,
-                        enabled,
-                        scale,
-                    ) else {
-                        return (body, 0);
-                    };
-                    *cache = Some((key, built.clone(), inset));
-                    (built, inset)
-                }
-            } else {
-                let Some((built, inset)) =
-                    build_panel_shadow_backdrop(body.width(), body.height(), radius, enabled, scale)
-                else {
-                    return (body, 0);
-                };
-                *cache = Some((key, built.clone(), inset));
-                (built, inset)
-            }
         };
+        let key = (body.width(), body.height(), radius, scale, shadow);
+        let mut cache = self.shadow_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, ..)| *cached != key) {
+            // The old one goes first: a host process never holds two.
+            *cache = None;
+            *cache = shadow_backdrop(body.width(), body.height(), radius, &shadow, scale)
+                .map(|(backdrop, inset)| (key, backdrop, inset));
+        }
+        let Some((_, backdrop, inset)) = cache.as_ref() else {
+            return (body, 0);
+        };
+        let (mut result, inset) = (backdrop.clone(), *inset);
         result.draw_pixmap(
             inset as i32,
             inset as i32,
@@ -1532,6 +1529,7 @@ fn scale_candidate_ui_metrics(theme: &mut ResolvedImeTheme, scale: f32) -> f32 {
     theme.panel.padding_left *= scale;
     theme.panel.gap *= scale;
     theme.panel.preedit_gap *= scale;
+    theme.panel.scale_preedit(scale);
     theme.panel.min_width *= scale;
     theme.panel.max_height *= scale;
     theme.panel.screen_margin *= scale;
@@ -1658,68 +1656,6 @@ fn preedit_with_caret(state: &ImeState) -> String {
 fn bgra(color: RgbaColor) -> [u8; 4] {
     [color.blue, color.green, color.red, color.alpha]
 }
-
-fn build_panel_shadow_backdrop(
-    body_width: u32,
-    body_height: u32,
-    radius: f32,
-    enabled: bool,
-    scale: f32,
-) -> Option<(Pixmap, u32)> {
-    let shadow = resolved_panel_shadow(enabled)?;
-    let inset = (shadow.margin * scale).ceil() as u32;
-    let mut result = Pixmap::new(body_width + inset * 2, body_height + inset * 2)?;
-    let half_width = body_width as f32 * 0.5;
-    let half_height = body_height as f32 * 0.5;
-    let radius = radius.min(half_width).min(half_height);
-    let sigma = shadow.blur_radius * scale * 0.5;
-    let offset_y = shadow.offset_y * scale;
-    let width = result.width() as usize;
-    let height = result.height() as usize;
-    let center_x = inset as f32 + half_width;
-    let center_y = inset as f32 + half_height;
-    let inner_x_start = ((inset as f32 + radius).ceil() as usize).min(width);
-    let inner_x_end = ((inset as f32 + body_width as f32 - radius).floor() as usize)
-        .max(inner_x_start)
-        .min(width);
-    let inner_y_start = ((inset as f32 + radius).ceil() as usize).min(height);
-    let inner_y_end = ((inset as f32 + body_height as f32 - radius).floor() as usize)
-        .max(inner_y_start)
-        .min(height);
-    let data = result.data_mut();
-    for py in 0..height {
-        let y = py as f32 + 0.5 - center_y;
-        let body_y = y.abs() - half_height + radius;
-        let dy = (y - offset_y).abs() - half_height + radius;
-        let in_inner_y = py >= inner_y_start && py < inner_y_end;
-        let row_offset = py * width * 4;
-        for px in 0..width {
-            if in_inner_y && px >= inner_x_start && px < inner_x_end {
-                continue;
-            }
-            let dx = (px as f32 + 0.5 - center_x).abs() - half_width + radius;
-            // The shadow is exterior chrome and must not tint a translucent panel.
-            if dx.max(0.0).hypot(body_y.max(0.0)) + dx.max(body_y).min(0.0) <= radius {
-                continue;
-            }
-            let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
-            let coverage = if distance <= 0.0 {
-                1.0
-            } else {
-                (-0.5 * (distance / sigma).powi(2)).exp()
-            };
-            let alpha = shadow.color.alpha as f32 * coverage / 255.0;
-            let off = row_offset + px * 4;
-            data[off] = (shadow.color.red as f32 * alpha).round() as u8;
-            data[off + 1] = (shadow.color.green as f32 * alpha).round() as u8;
-            data[off + 2] = (shadow.color.blue as f32 * alpha).round() as u8;
-            data[off + 3] = (255.0_f32 * alpha).round() as u8;
-        }
-    }
-    Some((result, inset))
-}
-
-
 
 #[cfg(test)]
 mod tests {
@@ -2118,6 +2054,7 @@ mod tests {
     fn appearance_file_updates_reach_panel_pixels_without_engine_transport() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("theme.yaml");
+        keytao_theme::theme_store::apply_theme(&path, "keytao.default").unwrap();
         let resolver = keytao_theme::ThemeResolver::with_system_scheme(
             None,
             Some(path.clone()),

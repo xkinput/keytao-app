@@ -389,7 +389,7 @@ iOS extension 在 `viewWillAppear()` / `textDidChange()` 等轻量生命周期�
 
 - `getPaths`：由 iOS channel 返回 App Group 下的 `keytao` 用户目录。
 - `check_local_schema` / `get_component_versions`：读取同一 App Group 目录。
-- `install_scheme_from_url`：下载方案 zip，复用通用 `smart_install()` 合并 `default.custom.yaml` 和 `rime.lua`，落盘到 App Group。
+- `install_scheme_from_url`：下载方案 zip，交给通用 `install_live_scheme()` 存为方案包，落盘到 App Group。
 - `deploy_default`：调用 `keytao_core::deploy(user, shared)`，shared data 优先查 App Group、`rime-data`、`shared` 和 bundle runtime。
 - `get_ime_ui_settings` / `set_ime_ui_settings`：读写 `theme.yaml`，并写 reload stamp。
 - 首次安装/部署/保存 UI 时，如果 App Group 中没有 `ios_ime.json`，主 App 会写入与 Swift bundle fallback 同源的默认移动端布局。

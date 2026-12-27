@@ -624,11 +624,19 @@ pub fn compare_user_words(
     if package.user_name.is_none() {
         return Ok(Vec::new());
     }
+    let create = is_active_scheme(core, scheme, root);
     let path = user_path(core, &package, root, false);
     let missing = path
         .as_ref()
         .is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
     let entries = path.and_then(|path| {
+        if missing && !create {
+            return if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl") {
+                read_user_word_removals(root)
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let bytes = if missing {
             package.user_template()?.into_owned()
         } else {
@@ -642,7 +650,7 @@ pub fn compare_user_words(
         &dictionaries,
         entries.as_deref().unwrap_or_default(),
     )?;
-    let entries = if missing {
+    let entries = if missing && create {
         let path = user_path(core, &package, root, true)?;
         let current = user_entries(&fs::read(path)?, scheme, root)?;
         if entries.as_ref().ok() != Some(&current) {
@@ -829,6 +837,34 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
 }
 
 const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请稍后重试";
+
+fn lock_user_words(parent: &Path) -> Result<fs::File, CoreError> {
+    lock_user_words_with_timeout(parent, USER_WORDS_LOCK_TIMEOUT)
+}
+
+fn lock_user_words_with_timeout(
+    parent: &Path,
+    timeout: std::time::Duration,
+) -> Result<fs::File, CoreError> {
+    let lock_path = parent.join(USER_WORDS_LOCK_FILE);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match crate::package_fs::file_lease(&lock_path, false) {
+            Ok(lease) => return Ok(lease),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(CoreError::Other(USER_WORDS_LOCK_BUSY_MESSAGE.into()));
+                }
+                std::thread::sleep((deadline - now).min(USER_WORDS_LOCK_RETRY_STEP));
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+}
 
 #[cfg(any(target_os = "android", test))]
 fn ignore_android_fchmod_error(error: &std::io::Error) -> bool {
@@ -873,7 +909,7 @@ fn user_path(
     if create && !path.try_exists()? {
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent)?;
-        let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+        let _lease = lock_user_words(parent)?;
         if !path.try_exists()? {
             let bytes = package.user_template()?;
             Dictionary::parse(&bytes)?;
@@ -1238,12 +1274,28 @@ impl Dictionary {
     }
 }
 
+fn canonical_scheme(scheme: &str) -> &str {
+    match scheme {
+        "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
+        "xmjd-feiding" => "xmjd",
+        _ => scheme,
+    }
+}
+
+fn is_active_scheme(core: &Core, scheme: &str, root: &Path) -> bool {
+    let active = keytao_core::RuntimeDirs::active_package_key(root)
+        .or_else(|| core.state().active_scheme);
+    let active = active.as_deref().unwrap_or("keytao");
+    canonical_scheme(active) == canonical_scheme(scheme)
+}
+
 pub fn list_user_words(core: &Core, scheme: &str, root: &Path) -> Result<Vec<UserWord>, CoreError> {
     let mut state = core
         .user_words
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    read_user_words_locked(core, &mut state, scheme, root).map(|(_, entries)| entries)
+    let create = is_active_scheme(core, scheme, root);
+    read_user_words_locked_opt(core, &mut state, scheme, root, create).map(|(_, entries)| entries)
 }
 
 pub(crate) fn read_user_words_locked(
@@ -1252,11 +1304,34 @@ pub(crate) fn read_user_words_locked(
     scheme: &str,
     root: &Path,
 ) -> Result<(Vec<u8>, Vec<UserWord>), CoreError> {
+    read_user_words_locked_opt(core, state, scheme, root, true)
+}
+
+fn read_user_words_locked_opt(
+    core: &Core,
+    state: &mut UserWordsState,
+    scheme: &str,
+    root: &Path,
+    create: bool,
+) -> Result<(Vec<u8>, Vec<UserWord>), CoreError> {
     let package = package_data(state, core, scheme)?;
     if package.user_name.is_none() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let content = fs::read(user_path(core, &package, root, true)?)?;
+    let path = user_path(core, &package, root, create)?;
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+            let entries = if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl")
+            {
+                read_user_word_removals(root)?
+            } else {
+                Vec::new()
+            };
+            return Ok((Vec::new(), entries));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
     let entries = user_entries(&content, scheme, root)?;
     Ok((content, entries))
 }
@@ -1614,6 +1689,36 @@ pub fn add_user_words_batch(
     })
 }
 
+fn resolve_user_word_line(
+    dictionary: &Dictionary,
+    id: u32,
+    expected_word: &str,
+    expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
+) -> Result<usize, CoreError> {
+    let entries = dictionary.entries();
+    let matches = |entry: &UserWord| {
+        entry.word == expected_word
+            && entry.code == expected_code
+            && entry.weight.as_deref() == expected_weight
+            && entry.remove == expected_remove
+    };
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.id == id && matches(entry))
+    {
+        return Ok(entry.id as usize);
+    }
+    entries
+        .iter()
+        .filter(|entry| matches(entry))
+        .min_by_key(|entry| (entry.id.abs_diff(id), entry.id))
+        .map(|entry| entry.id as usize)
+        .ok_or_else(|| CoreError::Other("Stale user word; reload the list".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_user_word(
     core: &Core,
     scheme: &str,
@@ -1621,6 +1726,8 @@ pub fn update_user_word(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
     word: &str,
     code: &str,
     weight: Option<String>,
@@ -1631,17 +1738,25 @@ pub fn update_user_word(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let package = package_data(&mut state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
-    let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
-    if !dictionary
-        .entries()
-        .iter()
-        .any(|entry| entry.id == id && entry.word == expected_word && entry.code == expected_code)
-    {
-        return Err(CoreError::Other("Stale user word; reload the list".into()));
-    }
-    dictionary.lines[id as usize] = dictionary.row(
-        Some(&dictionary.lines[id as usize]),
+    let path = user_path(core, &package, root, false)?;
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Other("Stale user word; reload the list".into()));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let mut dictionary = Dictionary::parse(&content)?;
+    let line = resolve_user_word_line(
+        &dictionary,
+        id,
+        expected_word,
+        expected_code,
+        expected_weight,
+        expected_remove,
+    )?;
+    dictionary.lines[line] = dictionary.row(
+        Some(&dictionary.lines[line]),
         word,
         code,
         weight.as_deref(),
@@ -1653,6 +1768,7 @@ pub fn update_user_word(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn delete_user_word(
     core: &Core,
     scheme: &str,
@@ -1660,6 +1776,8 @@ pub fn delete_user_word(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
 ) -> Result<(), CoreError> {
     let mut state = core
         .user_words
@@ -1673,9 +1791,12 @@ pub fn delete_user_word(
         id,
         expected_word,
         expected_code,
+        expected_weight,
+        expected_remove,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_user_word_locked(
     core: &Core,
     state: &mut UserWordsState,
@@ -1684,18 +1805,36 @@ pub(crate) fn delete_user_word_locked(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
 ) -> Result<(), CoreError> {
     let package = package_data(state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
-    let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
-    if !dictionary
-        .entries()
-        .iter()
-        .any(|entry| entry.id == id && entry.word == expected_word && entry.code == expected_code)
-    {
+    let path = user_path(core, &package, root, false)?;
+    if !path.try_exists()? {
         return Err(CoreError::Other("Stale user word; reload the list".into()));
     }
-    dictionary.lines.remove(id as usize);
+    let _lease = if let Some(parent) = path.parent() {
+        Some(lock_user_words(parent)?)
+    } else {
+        None
+    };
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Other("Stale user word; reload the list".into()));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let mut dictionary = Dictionary::parse(&content)?;
+    let line = resolve_user_word_line(
+        &dictionary,
+        id,
+        expected_word,
+        expected_code,
+        expected_weight,
+        expected_remove,
+    )?;
+    dictionary.lines.remove(line);
     dictionary.write(&path)?;
     Ok(())
 }
@@ -1724,7 +1863,7 @@ fn append_quick_add_file(path: &Path, dict_name: &str, word: &str, code: &str) -
     if !path.try_exists()? {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
-            let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+            let _lease = lock_user_words(parent)?;
             if !path.try_exists()? {
                 let bytes = default_user_dict_bytes(dict_name);
                 Dictionary::parse(&bytes)?;
@@ -1908,7 +2047,17 @@ mod tests {
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].word, "自造词");
         assert_eq!(list_user_words(&core, "keytao", &root).unwrap(), words);
-        delete_user_word(&core, "keytao-bj", &root, words[0].id, "自造词", "zici").unwrap();
+        delete_user_word(
+            &core,
+            "keytao-bj",
+            &root,
+            words[0].id,
+            "自造词",
+            "zici",
+            words[0].weight.as_deref(),
+            words[0].remove,
+        )
+        .unwrap();
         assert!(list_user_words(&core, "keytao-dz", &root).unwrap().is_empty());
     }
 
@@ -2222,6 +2371,8 @@ mod tests {
     fn header_only_main_dictionary_supports_comparison() {
         for scheme in ["xmjd", "xmjd-feiding"] {
             let (dir, core) = fixture();
+            core.update_state(|state| state.active_scheme = Some(scheme.into()))
+                .unwrap();
             package(
                 &core,
                 scheme,
@@ -2389,19 +2540,88 @@ mod tests {
         let entry = list_user_words(&core, "keytao", dir.path())
             .unwrap()
             .remove(0);
+
+        // Inserted line before the target moves its id: delete finds the nearest full match.
         for inserted in ["other\tabc", "old\txyz"] {
             let shifted = format!("{header}{inserted}\nold\tabc\nother\txyz\n");
             fs::write(&path, &shifted).unwrap();
-            let result = delete_user_word(
+            delete_user_word(
                 &core,
                 "keytao",
                 dir.path(),
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{header}{inserted}\nother\txyz\n")
             );
-            assert_eq!(fs::read(&path).unwrap(), shifted.as_bytes());
+        }
+
+        // Removed line before the target moves its id down: delete finds it without touching another weight.
+        fs::write(
+            &path,
+            format!("{header}first\taaa\nsame\tcc\t100\nsame\tcc\t200\n"),
+        )
+        .unwrap();
+        let listed = list_user_words(&core, "keytao", dir.path()).unwrap();
+        let w100 = &listed[1];
+        fs::write(&path, format!("{header}same\tcc\t100\nsame\tcc\t200\n")).unwrap();
+        delete_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            w100.id,
+            &w100.word,
+            &w100.code,
+            w100.weight.as_deref(),
+            w100.remove,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}same\tcc\t200\n")
+        );
+
+        // Two fully equal lines: deleting one removes the nearest matching line and keeps the other.
+        fs::write(&path, format!("{header}dup\tdd\t5\nmid\tmm\ndup\tdd\t5\n")).unwrap();
+        let dup_list = list_user_words(&core, "keytao", dir.path()).unwrap();
+        delete_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            dup_list[2].id,
+            &dup_list[2].word,
+            &dup_list[2].code,
+            dup_list[2].weight.as_deref(),
+            dup_list[2].remove,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}dup\tdd\t5\nmid\tmm\n")
+        );
+
+        // Nothing fits (different weight, different remove mark, or already gone): stale, file untouched.
+        let untouched = format!("{header}same\tcc\t200\n-same\tcc\n");
+        fs::write(&path, &untouched).unwrap();
+        for (weight, remove) in [(Some("100"), false), (Some("200"), true), (None, false)] {
+            let result = delete_user_word(
+                &core,
+                "keytao",
+                dir.path(),
+                3,
+                "same",
+                "cc",
+                weight,
+                remove,
+            );
             assert!(result.unwrap_err().to_string().contains("Stale user word"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), untouched);
         }
     }
 
@@ -2414,22 +2634,100 @@ mod tests {
         let entry = list_user_words(&core, "keytao", dir.path())
             .unwrap()
             .remove(0);
+
+        // Inserted line before the target moves its id: update finds the nearest full match.
         for inserted in ["other\tabc", "old\txyz"] {
             let shifted = format!("{header}{inserted}\nold\tabc\nother\txyz\n");
             fs::write(&path, &shifted).unwrap();
-            let result = update_user_word(
+            update_user_word(
                 &core,
                 "keytao",
                 dir.path(),
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
+                "new",
+                "def",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{header}{inserted}\nnew\tdef\nother\txyz\n")
+            );
+        }
+
+        // Removed line before the target with two weights: update edits only the matching weight.
+        fs::write(
+            &path,
+            format!("{header}first\taaa\nsame\tcc\t100\nsame\tcc\t200\n"),
+        )
+        .unwrap();
+        let listed = list_user_words(&core, "keytao", dir.path()).unwrap();
+        let w100 = &listed[1];
+        fs::write(&path, format!("{header}same\tcc\t100\nsame\tcc\t200\n")).unwrap();
+        update_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            w100.id,
+            &w100.word,
+            &w100.code,
+            w100.weight.as_deref(),
+            w100.remove,
+            "edited",
+            "ed",
+            Some("100".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}edited\ted\t100\nsame\tcc\t200\n")
+        );
+
+        // Two fully equal lines: updating one updates the nearest matching line and keeps the other.
+        fs::write(&path, format!("{header}dup\tdd\t5\nmid\tmm\ndup\tdd\t5\n")).unwrap();
+        let dup_list = list_user_words(&core, "keytao", dir.path()).unwrap();
+        update_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            dup_list[2].id,
+            &dup_list[2].word,
+            &dup_list[2].code,
+            dup_list[2].weight.as_deref(),
+            dup_list[2].remove,
+            "dup2",
+            "dd",
+            Some("5".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}dup\tdd\t5\nmid\tmm\ndup2\tdd\t5\n")
+        );
+
+        // Nothing fits: stale, file untouched.
+        let untouched = format!("{header}same\tcc\t200\n");
+        fs::write(&path, &untouched).unwrap();
+        for (weight, remove) in [(Some("100"), false), (Some("200"), true), (None, false)] {
+            let result = update_user_word(
+                &core,
+                "keytao",
+                dir.path(),
+                3,
+                "same",
+                "cc",
+                weight,
+                remove,
                 "new",
                 "def",
                 None,
             );
-            assert_eq!(fs::read(&path).unwrap(), shifted.as_bytes());
             assert!(result.unwrap_err().to_string().contains("Stale user word"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), untouched);
         }
     }
 
@@ -2447,6 +2745,8 @@ mod tests {
             entries[0].id,
             &entries[0].word,
             &entries[0].code,
+            entries[0].weight.as_deref(),
+            entries[0].remove,
             "new",
             "def",
             Some("30".into()),
@@ -2520,6 +2820,8 @@ mod tests {
                     id,
                     "old",
                     "abc",
+                    None,
+                    false,
                     word,
                     code,
                     None
@@ -2650,6 +2952,8 @@ mod tests {
     #[test]
     fn comparison_classifies_all_four_cases_and_two_column_imports() {
         let (dir, core) = fixture();
+        core.update_state(|state| state.active_scheme = Some("xmjd".into()))
+            .unwrap();
         package(
             &core,
             "xmjd",
@@ -2750,6 +3054,8 @@ mod tests {
                 id,
                 "old",
                 "abc",
+                None,
+                false,
                 " #tag",
                 "abc",
                 None
@@ -2783,7 +3089,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         let id = list_user_words(&core, "keytao", dir.path()).unwrap()[0].id;
-        delete_user_word(&core, "keytao", dir.path(), id, "old", "abc").unwrap();
+        delete_user_word(&core, "keytao", dir.path(), id, "old", "abc", None, false).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "---\nname: keytao.user\n...\n# keep\nother\txyz"
@@ -2809,6 +3115,8 @@ mod tests {
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
             )
             .unwrap();
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -2886,6 +3194,8 @@ mod tests {
                     4,
                     "official",
                     "abc",
+                    None,
+                    false,
                     "custom",
                     "xyz",
                     None,
@@ -2895,9 +3205,18 @@ mod tests {
                 "该方案不支持自造词"
             );
             assert_eq!(
-                delete_user_word(&core, scheme, dir.path(), 4, "official", "abc")
-                    .unwrap_err()
-                    .to_string(),
+                delete_user_word(
+                    &core,
+                    scheme,
+                    dir.path(),
+                    4,
+                    "official",
+                    "abc",
+                    None,
+                    false,
+                )
+                .unwrap_err()
+                .to_string(),
                 "该方案不支持自造词"
             );
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -3080,5 +3399,256 @@ mod tests {
         assert!(!ignore_android_fchmod_error(&std::io::Error::from(
             std::io::ErrorKind::InvalidInput
         )));
+    }
+
+    #[test]
+    fn list_user_words_creates_no_file_in_read_only_folder() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "xmjd",
+            &[(
+                "xmjd6.extended.dict.yaml",
+                "---\nname: xmjd6.extended\nimport_tables: [xmjd6.user]\n...\n",
+            )],
+        );
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("readonly-root");
+        fs::create_dir_all(&root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(root.clone())
+        };
+
+        core.update_state(|state| state.active_scheme = Some("keytao".into()))
+            .unwrap();
+        assert!(list_user_words(&core, "xmjd", &root).unwrap().is_empty());
+        assert!(!root.join("xmjd6.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+
+        core.update_state(|state| state.active_scheme = Some("xmjd".into()))
+            .unwrap();
+        assert!(list_user_words(&core, "keytao", &root).unwrap().is_empty());
+        assert!(!root.join("keytao.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn update_and_delete_create_no_file_when_missing() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("readonly-missing");
+        fs::create_dir_all(&root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(root.clone())
+        };
+
+        let update_err = update_user_word(
+            &core,
+            "keytao",
+            &root,
+            0,
+            "词1",
+            "c1",
+            None,
+            false,
+            "词2",
+            "c2",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(update_err.contains("Stale user word"), "{update_err}");
+        let delete_err = delete_user_word(&core, "keytao", &root, 0, "词1", "c1", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(delete_err.contains("Stale user word"), "{delete_err}");
+        assert!(!root.join("keytao.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn delete_returns_lock_error_when_lock_held_and_succeeds_after_release() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path();
+        let dict_path = root.join("keytao.user.dict.yaml");
+        let initial = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n词1\tc1\n词2\tc2\n";
+        fs::write(&dict_path, initial).unwrap();
+        let words = list_user_words(&core, "keytao", root).unwrap();
+        let target = &words[0];
+
+        let held = crate::package_fs::file_lease(&root.join(USER_WORDS_LOCK_FILE), false).unwrap();
+        let started = std::time::Instant::now();
+        let err = delete_user_word(
+            &core,
+            "keytao",
+            root,
+            target.id,
+            &target.word,
+            &target.code,
+            target.weight.as_deref(),
+            target.remove,
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("词库正被其他程序使用，请稍后重试"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_secs(4)
+                && elapsed < std::time::Duration::from_secs(9),
+            "expected ~5s wait, got {elapsed:?}"
+        );
+        assert_eq!(fs::read_to_string(&dict_path).unwrap(), initial);
+
+        drop(held);
+        delete_user_word(
+            &core,
+            "keytao",
+            root,
+            target.id,
+            &target.word,
+            &target.code,
+            target.weight.as_deref(),
+            target.remove,
+        )
+        .unwrap();
+        let remaining = list_user_words(&core, "keytao", root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].word, "词2");
+    }
+
+    #[test]
+    fn compare_user_words_creates_no_file_for_inactive_scheme() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables: [keytao.user, keytao.stock]\n...\n",
+                ),
+                (
+                    "keytao.stock.dict.yaml",
+                    "---\nname: keytao.stock\n...\n测试\tcs\n",
+                ),
+            ],
+        );
+        package(
+            &core,
+            "xmjd",
+            &[
+                (
+                    "xmjd6.dict.yaml",
+                    "---\nname: xmjd6\nimport_tables: [xmjd6.user, xmjd6.stock]\n...\n",
+                ),
+                (
+                    "xmjd6.stock.dict.yaml",
+                    "---\nname: xmjd6.stock\n...\n星词\txc\n",
+                ),
+            ],
+        );
+        let readonly_root = dir.path().join("readonly-compare");
+        fs::create_dir_all(&readonly_root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&readonly_root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(readonly_root.clone())
+        };
+
+        core.update_state(|state| state.active_scheme = Some("keytao".into()))
+            .unwrap();
+        assert!(
+            compare_user_words(&core, "xmjd", &readonly_root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!readonly_root.join("xmjd6.user.dict.yaml").exists());
+        assert!(!readonly_root.join(USER_WORDS_LOCK_FILE).exists());
+
+        // Active scheme still creates its user dictionary on purpose.
+        let active_root = dir.path().join("active-compare");
+        fs::create_dir_all(&active_root).unwrap();
+        assert!(
+            compare_user_words(&core, "keytao", &active_root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(active_root.join("keytao.user.dict.yaml").exists());
+    }
+
+    #[test]
+    fn lock_user_words_returns_non_wouldblock_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent = dir.path().join("does-not-exist");
+        let started = std::time::Instant::now();
+        let err = lock_user_words(&missing_parent).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "non-WouldBlock error should return immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, CoreError::Io(_)), "unexpected error: {err:?}");
     }
 }

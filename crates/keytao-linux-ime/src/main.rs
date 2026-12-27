@@ -667,6 +667,14 @@ fn main() {
         let desktop = std::env::var("XDG_CURRENT_DESKTOP")
             .unwrap_or_default()
             .to_lowercase();
+        // 系统默认 follows the desktop, which may not be the one of the last session.
+        if let Some(theme) = keytao_theme::default_user_theme_path()
+            .filter(|theme| !desktop.is_empty() && theme.is_file())
+        {
+            if let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme) {
+                tracing::warn!("cannot refresh the theme: {error}");
+            }
+        }
         // Keep in sync with ibusSystemPanelDesktop in flutter_app/lib/src/app/controller.dart.
         let is_gnome = desktop
             .split(':')

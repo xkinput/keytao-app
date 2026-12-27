@@ -198,7 +198,7 @@
             snappy
             libunwind
             zlib
-          ] ++ pkgs.lib.optional (pkgs.lib.versionOlder releaseVersion "2.3.0") pkgs.webkitgtk_4_1;
+          ];
           # Flutter loads GL/EGL dynamically, so DT_NEEDED alone is insufficient.
           runtimeDependencies = [ pkgs.libglvnd ];
           unpackPhase = ''
@@ -268,7 +268,6 @@
             pkgs.patchelf
             pkgs.pkg-config
             pkgs.sccache
-            pkgs.mold
           ];
 
           # Runtime libraries: placed in buildInputs so the Nix cc-wrapper
@@ -300,7 +299,6 @@
           shellHook = ''
             export JAVA_HOME="${pkgs.jdk17}"
             export RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache"
-            export MOLD_PATH="${pkgs.mold}/bin/mold"
             export CARGO_INCREMENTAL=0
 
           ''
@@ -328,9 +326,7 @@
                         export RUSTFLAGS="-C link-arg=-Wl,-rpath,${pkgs.lib.makeLibraryPath runtimeLibs}"
 
                         # Nix's mkShell sets DEVELOPER_DIR / SDKROOT to the Nix apple-sdk, which
-                        # lacks libiconv.tbd stubs. Cargo is configured to use /usr/bin/clang as
-                        # linker for host builds, so we point
-                        # SDKROOT at the Xcode CLT SDK so /usr/bin/clang can find system libs.
+                        # lacks libiconv.tbd stubs, so point SDKROOT at the Xcode CLT SDK.
                         unset DEVELOPER_DIR
                         # Try CLT SDK paths in order of preference; fall back to leaving SDKROOT as-is.
                         for _sdk_candidate in \

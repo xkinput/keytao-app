@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'words_fixture.dart';
 
 const _entry = UserWordDto(id: 0, word: '测试词', code: 'csci');
 const _conflictingEntry = UserWordDto(id: 1, word: '冲突词', code: 'cfci');
@@ -142,6 +145,7 @@ void main() {
     WidgetTester tester, {
     String schemeKey = 'local-a',
   }) async {
+    useWideWindow(tester);
     await tester.pumpWidget(
       KeyTaoTheme(
         platform: controller.info.platform,
@@ -154,15 +158,17 @@ void main() {
     expect(core.deleted, isEmpty);
   }
 
-  testWidgets('undo snackbar expires and commits deletion once', (
+  testWidgets('the undo line expires after 4 s and commits deletion once', (
     tester,
   ) async {
     await openPage(tester);
-    final snackbar = tester.widget<SnackBar>(find.byType(SnackBar));
-    expect(snackbar.persist, isFalse);
-    expect(snackbar.duration, const Duration(seconds: 4));
+    expect(find.text('已删除 ${_entry.word}'), findsOneWidget);
+    expect(find.text('撤销'), findsOneWidget);
+    // openPage lets the line appear, which takes less than a second.
+    await tester.pump(const Duration(seconds: 3));
+    expect(core.deleted, isEmpty);
 
-    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
 
     expect(core.deleted, hasLength(1));
@@ -171,6 +177,8 @@ void main() {
       #id: _entry.id,
       #expectedWord: _entry.word,
       #expectedCode: _entry.code,
+      #expectedWeight: _entry.weight,
+      #expectedRemove: _entry.remove,
     });
     expect(controller.busy, isFalse);
   });
@@ -205,7 +213,7 @@ void main() {
     'switching schemes commits the pending word to its original scheme',
     (tester) async {
       await openPage(tester);
-      await tester.tap(find.text('local-b'));
+      await pick(tester, '方案', 'local-b');
       await tester.pumpAndSettle();
 
       expect(core.deleted, hasLength(1));
@@ -294,8 +302,7 @@ void main() {
   ) async {
     await openPage(tester);
     core.deleteGate = Completer<void>();
-    await tester.tap(find.text('local-b'));
-    await tester.pump();
+    await pick(tester, '方案', 'local-b');
     expect(core.deleted, hasLength(1));
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -318,7 +325,7 @@ void main() {
     expect(core.deleted, hasLength(1));
     expect(find.text(_entry.word), findsOneWidget);
     expect(find.textContaining('删除失败'), findsOneWidget);
-    expect(find.text('添加自造词'), findsNothing);
+    expect(find.text('快捷添加自造词'), findsNothing);
     expect(controller.busy, isFalse);
   });
 
@@ -338,19 +345,19 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a previous snackbar cannot commit or undo a newer deletion', (
+  testWidgets('the time of an undone deletion does not end a newer one', (
     tester,
   ) async {
     await openPage(tester);
-    final oldUndo = tester.widget<SnackBar>(find.byType(SnackBar)).action!;
+    await tester.pump(const Duration(seconds: 2));
     await tester.tap(find.text('撤销'));
     await tester.pump(const Duration(milliseconds: 1));
     await tester.tap(find.bySemanticsLabel('删除 ${_entry.word}'));
     await tester.pumpAndSettle();
+    // The first 4 s are over by now.
+    await tester.pump(const Duration(seconds: 3));
 
     expect(core.deleted, isEmpty);
-    oldUndo.onPressed();
-    await tester.pump();
     expect(find.text(_entry.word), findsNothing);
     await tester.tap(find.text('撤销'));
     await tester.pumpAndSettle();
@@ -359,5 +366,16 @@ void main() {
     expect(core.deleted, isEmpty);
     expect(find.text(_entry.word), findsOneWidget);
     expect(controller.busy, isFalse);
+  });
+
+  testWidgets('undo stays in reach while the list is filtered', (tester) async {
+    await openPage(tester);
+    await tester.enterText(find.byType(EditableText), 'zzz');
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的词语'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    expect(core.deleted, isEmpty);
   });
 }

@@ -523,6 +523,10 @@ async fn download_small_bytes(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
+    read_small_body(response, max_bytes).await
+}
+
+async fn read_small_body(response: reqwest::Response, max_bytes: u64) -> Result<Vec<u8>, String> {
     if response.content_length().is_some_and(|len| len > max_bytes) {
         return Err("file exceeds size limit".into());
     }
@@ -692,6 +696,39 @@ fn raw_ico_download_url(parsed: &ParsedLogoRepo, entry: &RepoIcoEntry) -> String
     }
 }
 
+/// Icons of built-in schemes, named by their upstream address in the CDN manifest's `mirrors`.
+/// The other built-in packages have no icon in their repository.
+const BUILT_IN_LOGOS: &[(&str, &str)] = &[
+    ("keytao", "https://raw.githubusercontent.com/xkinput/KeyTao/HEAD/rime/logo.ico"),
+    ("xmjd", "https://raw.githubusercontent.com/hugh7007/xmjd6-rere/HEAD/xmjd6.ico"),
+    ("xmjd-feiding", "https://raw.githubusercontent.com/hugh7007/xmjd6-rere/HEAD/xmjd6.ico"),
+    ("txjx", "https://raw.githubusercontent.com/wzxmer/rime-txjx/HEAD/tian.ico"),
+    ("keydo", "https://raw.githubusercontent.com/pingshunhuangalex/rime-keydo/HEAD/rime/logo.ico"),
+];
+
+async fn built_in_logo(scheme_key: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some((_, upstream)) = BUILT_IN_LOGOS.iter().find(|(key, _)| *key == scheme_key) else {
+        return Ok(None);
+    };
+    let file = crate::cdn::schemes_manifest()
+        .await?
+        .mirrors
+        .remove(*upstream)
+        .ok_or("the CDN has no icon for this scheme")?;
+    let response = crate::cdn::send(file.request()?).await?;
+    let bytes = read_small_body(response, MAX_SOURCE_BYTES).await?;
+    if !file.matches(&Sha256::digest(&bytes)) {
+        return Err(crate::cdn::DIGEST_MISMATCH.into());
+    }
+    Ok(Some(bytes))
+}
+
+fn is_built_in(key: &str) -> bool {
+    crate::scheme::BUILTIN_SCHEMES.contains(&key)
+        || crate::addon_store::IDS.contains(&key)
+        || super::git_import::recommended_scheme(key).is_some()
+}
+
 pub async fn remote_scheme_logo(
     core: &Core,
     scheme_key: &str,
@@ -708,6 +745,31 @@ pub async fn remote_scheme_logo(
     } else {
         None
     };
+    if is_built_in(scheme_key) {
+        let downloaded = std::sync::OnceLock::new();
+        return remote_scheme_logo_with(
+            &core.env().cache_dir,
+            now_unix,
+            has_real,
+            real_logo,
+            scheme_key,
+            repo_url.trim(),
+            || async {
+                Ok(built_in_logo(scheme_key)
+                    .await?
+                    .map(|bytes| {
+                        downloaded.set(bytes).ok();
+                        RepoIcoEntry { git_ref: "HEAD".into(), path: "logo.ico".into() }
+                    })
+                    .into_iter()
+                    .collect())
+            },
+            |_| async { downloaded.get().cloned().ok_or_else(String::new) },
+        )
+        .await
+        .map(|opt| opt.map(|p| p.to_string_lossy().into_owned()))
+        .map_err(CoreError::Other);
+    }
     let parsed = parse_logo_repo_url(repo_url, branch).map_err(CoreError::Other)?;
     let client = crate::scheme::build_client(core).map_err(CoreError::Other)?;
     let parsed_for_list = parsed.clone();

@@ -81,10 +81,10 @@ fn inconclusive_notes(state: &ImeState, capabilities: EngineCapabilities) -> Vec
     if state.is_last_page {
         notes.push("a single page never exercises paging".into());
     }
-    if !capabilities.supports_native_paging() {
+    if !capabilities.native_paging {
         notes.push("this librime pages through the `-`/`=` bindings".into());
     }
-    if !capabilities.supports_candidate_selection() {
+    if !capabilities.candidate_selection {
         notes.push("this librime selects through select keys".into());
     }
     notes

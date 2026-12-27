@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     Core, CoreError,
-    download::{DOWNLOAD_CANCELLED, download_to_temp_with, emit_progress},
+    cdn::CdnFile,
+    download::{DOWNLOAD_CANCELLED, download_cdn_to_temp, download_to_temp_with, emit_progress},
     generic_rime::DEFAULT_MAX_EXPANDED_BYTES as MAX_EXPANDED_BYTES,
     package_store::PackageStore,
     scheme::build_client,
@@ -96,6 +97,8 @@ impl ParsedHost {
 
 struct ResolvedDownload {
     download_url: String,
+    /// Set for a recommended scheme, which comes from the CDN.
+    cdn_file: Option<CdnFile>,
     version_hint: Option<String>,
 }
 
@@ -388,7 +391,7 @@ fn matches_pattern(pattern: &str, candidate: &str) -> bool {
     true
 }
 
-pub(crate) fn pick_release_asset(
+fn pick_release_asset(
     release: &serde_json::Value,
     asset_name: Option<&str>,
     repo_name: &str,
@@ -462,13 +465,13 @@ pub(crate) fn pick_release_asset(
     Some((zipball, tag))
 }
 
-pub(crate) enum ApiResult {
+enum ApiResult {
     Json(serde_json::Value),
     NotFound,
     RateLimited,
 }
 
-pub(crate) async fn fetch_api_json(client: &reqwest::Client, url: &str) -> Result<ApiResult, CoreError> {
+async fn fetch_api_json(client: &reqwest::Client, url: &str) -> Result<ApiResult, CoreError> {
     let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json, application/json")
@@ -505,6 +508,16 @@ async fn resolve_download(
     config: &GitSchemeConfig,
     host: &ParsedHost,
 ) -> Result<ResolvedDownload, CoreError> {
+    if on_cdn(config) {
+        let package = crate::cdn::git_package(&config.repo_url)
+            .await
+            .map_err(CoreError::Other)?;
+        return Ok(ResolvedDownload {
+            download_url: package.file.url.clone(),
+            cdn_file: Some(package.file),
+            version_hint: Some(package.version),
+        });
+    }
     let client = build_client(core).map_err(CoreError::Other)?;
     match host {
         ParsedHost::GitHub {
@@ -522,6 +535,7 @@ async fn resolve_download(
                 {
                     return Ok(ResolvedDownload {
                         download_url: format!("{web_base}/{owner}/{repo}/releases/download/{tag}/{file}"),
+                        cdn_file: None,
                         version_hint: Some(tag.to_owned()),
                     });
                 }
@@ -541,6 +555,7 @@ async fn resolve_download(
                         ) {
                             return Ok(ResolvedDownload {
                                 download_url,
+                                cdn_file: None,
                                 version_hint,
                             });
                         }
@@ -555,6 +570,7 @@ async fn resolve_download(
                                 download_url: format!(
                                     "{web_base}/{owner}/{repo}/releases/latest/download/{exact}"
                                 ),
+                                cdn_file: None,
                                 version_hint: None,
                             });
                         }
@@ -582,6 +598,7 @@ async fn resolve_download(
                             ) {
                                 return Ok(ResolvedDownload {
                                     download_url,
+                                    cdn_file: None,
                                     version_hint,
                                 });
                             }
@@ -598,18 +615,6 @@ async fn resolve_download(
                 }
             }
             GitSchemeMode::Branch => {
-                if api_base == "https://api.github.com"
-                    && let Some(entry) =
-                        crate::cdn::git_branch_entry(&config.repo_url, config.branch.as_deref()).await
-                {
-                    let fallback = entry.fallback_url.unwrap_or_else(|| {
-                        format!("{codeload_base}/{owner}/{repo}/zip/refs/heads/{}", entry.branch)
-                    });
-                    return Ok(ResolvedDownload {
-                        download_url: fallback,
-                        version_hint: Some(entry.version),
-                    });
-                }
                 let mut branch = config.branch.clone();
                 if branch.is_none() {
                     let repo_api = format!("{api_base}/repos/{owner}/{repo}");
@@ -636,6 +641,7 @@ async fn resolve_download(
                 };
                 Ok(ResolvedDownload {
                     download_url,
+                    cdn_file: None,
                     version_hint,
                 })
             }
@@ -661,6 +667,7 @@ async fn resolve_download(
                     ) {
                         return Ok(ResolvedDownload {
                             download_url,
+                            cdn_file: None,
                             version_hint,
                         });
                     }
@@ -683,6 +690,7 @@ async fn resolve_download(
                             ) {
                                 return Ok(ResolvedDownload {
                                     download_url,
+                                    cdn_file: None,
                                     version_hint,
                                 });
                             }
@@ -719,6 +727,7 @@ async fn resolve_download(
                 };
                 Ok(ResolvedDownload {
                     download_url: format!("{web_base}/{owner}/{repo}/repository/archive/{branch}.zip"),
+                    cdn_file: None,
                     version_hint,
                 })
             }
@@ -727,6 +736,7 @@ async fn resolve_download(
             if is_archive_asset_name(url) {
                 return Ok(ResolvedDownload {
                     download_url: url.clone(),
+                    cdn_file: None,
                     version_hint: None,
                 });
             }
@@ -735,6 +745,7 @@ async fn resolve_download(
                     if let Some(asset) = &config.asset_name {
                         Ok(ResolvedDownload {
                             download_url: format!("{url}/releases/latest/download/{asset}"),
+                            cdn_file: None,
                             version_hint: None,
                         })
                     } else {
@@ -752,6 +763,7 @@ async fn resolve_download(
                     };
                     Ok(ResolvedDownload {
                         download_url,
+                        cdn_file: None,
                         version_hint: None,
                     })
                 }
@@ -887,42 +899,6 @@ fn locate_scheme_root(root: &Path) -> Result<PathBuf, CoreError> {
     ))
 }
 
-async fn download_git_archive_with_cdn(
-    core: &Core,
-    client: &reqwest::Client,
-    url: &str,
-    cancel: &mut tokio::sync::watch::Receiver<u64>,
-) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), CoreError> {
-    if let Some(mirror) = crate::cdn::resolve_mirror(url).await
-        && mirror.cdn_url != url
-    {
-        match download_to_temp_with(
-            core,
-            client.get(&mirror.cdn_url),
-            cancel,
-            mirror.size,
-            Some(MAX_EXPANDED_BYTES),
-        )
-        .await
-        {
-            Ok(done) => return Ok(done),
-            Err(error) if error == DOWNLOAD_CANCELLED => return Err(CoreError::Other(error)),
-            Err(error) => {
-                tracing::warn!(%error, "CDN git archive download failed; falling back to upstream");
-            }
-        }
-    }
-    download_to_temp_with(
-        core,
-        client.get(url),
-        cancel,
-        None,
-        Some(MAX_EXPANDED_BYTES),
-    )
-    .await
-    .map_err(CoreError::Other)
-}
-
 pub async fn import_git_scheme(
     core: &Core,
     user_root: &Path,
@@ -934,9 +910,7 @@ pub async fn import_git_scheme(
     crate::package_migration::ensure_before_write(core, user_root).await?;
 
     let (normalized, host) = normalize_config(config)?;
-    let recommendation = RECOMMENDED_SCHEMES.iter().find(|entry| {
-        normalized.repo_url == entry.repo && normalized.schema_id.as_deref() == Some(entry.schema)
-    });
+    let recommendation = recommendation(&normalized);
     let mut cancel = core.download_cancel.subscribe();
     cancel.borrow_and_update();
 
@@ -947,21 +921,40 @@ pub async fn import_git_scheme(
         resolved = resolve_download(core, &normalized, &host) => resolved?,
     };
 
-    let client = build_client(core).map_err(CoreError::Other)?;
-    let (downloaded, headers) =
-        download_git_archive_with_cdn(core, &client, &resolved.download_url, &mut cancel).await?;
-    let version = resolved.stable_version().map(str::to_owned)
-        .or_else(|| ResolvedDownload::archive_version(&headers))
-        .or(resolved.version_hint);
+    let (downloaded, version) = match &resolved.cdn_file {
+        Some(file) => {
+            let archive = download_cdn_to_temp(core, file, &mut cancel, MAX_EXPANDED_BYTES)
+                .await
+                .map_err(CoreError::Other)?;
+            (archive, resolved.version_hint)
+        }
+        None => {
+            let client = build_client(core).map_err(CoreError::Other)?;
+            let (archive, headers) = download_to_temp_with(
+                core,
+                client.get(&resolved.download_url),
+                &mut cancel,
+                None,
+                Some(MAX_EXPANDED_BYTES),
+            )
+            .await
+            .map_err(CoreError::Other)?;
+            let version = resolved
+                .stable_version()
+                .map(str::to_owned)
+                .or_else(|| ResolvedDownload::archive_version(&headers))
+                .or(resolved.version_hint);
+            (archive, version)
+        }
+    };
 
     let lookup = if recommendation.is_some_and(|entry| entry.pinyin_lookup) {
-        let (archive, _) = download_git_archive_with_cdn(
-            core,
-            &client,
-            "https://codeload.github.com/rime/rime-pinyin-simp/zip/refs/heads/master",
-            &mut cancel,
-        )
-        .await?;
+        let package = crate::cdn::git_package(PINYIN_LOOKUP_REPO)
+            .await
+            .map_err(CoreError::Other)?;
+        let archive = download_cdn_to_temp(core, &package.file, &mut cancel, MAX_EXPANDED_BYTES)
+            .await
+            .map_err(CoreError::Other)?;
         Some(archive)
     } else {
         None
@@ -1043,6 +1036,7 @@ pub(super) struct RecommendedGitScheme {
     pinyin_lookup: bool,
 }
 
+const PINYIN_LOOKUP_REPO: &str = "https://github.com/rime/rime-pinyin-simp";
 const RECOMMENDED_SCHEMES: &[RecommendedGitScheme] = &[
     RecommendedGitScheme {
         key: "local-rime-wubi86",
@@ -1080,6 +1074,20 @@ const RECOMMENDED_SCHEMES: &[RecommendedGitScheme] = &[
 
 pub(super) fn recommended_scheme(key: &str) -> Option<&'static RecommendedGitScheme> {
     RECOMMENDED_SCHEMES.iter().find(|entry| entry.key == key)
+}
+
+/// A repository that the user enters has no schema id, even when it is one of these.
+fn recommendation(config: &GitSchemeConfig) -> Option<&'static RecommendedGitScheme> {
+    RECOMMENDED_SCHEMES.iter().find(|entry| {
+        config.repo_url == entry.repo && config.schema_id.as_deref() == Some(entry.schema)
+    })
+}
+
+/// The CDN is the source of a recommended scheme unless the user chose another branch or release.
+pub(super) fn on_cdn(config: &GitSchemeConfig) -> bool {
+    recommendation(config).is_some()
+        && config.mode == GitSchemeMode::Branch
+        && config.branch.is_none()
 }
 
 impl RecommendedGitScheme {
@@ -1142,6 +1150,9 @@ pub(super) async fn check_git_scheme_latest_version(
 ) -> Result<Option<String>, CoreError> {
     let (normalized, host) = normalize_config(config.clone())?;
     let resolved = resolve_download(core, &normalized, &host).await?;
+    if resolved.cdn_file.is_some() {
+        return Ok(resolved.version_hint);
+    }
     if let Some(version) = resolved.stable_version() {
         return Ok(Some(version.to_owned()));
     }

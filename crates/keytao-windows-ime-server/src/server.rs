@@ -258,7 +258,7 @@ impl Read for DeadlinePipe {
                 )
             }
             .map_err(|error| error.code().0 & 0xffff);
-            match crate::pipe_io::classify_read(result, bytes_read)? {
+            match keytao_ime_ipc::classify_read(result, bytes_read)? {
                 Some(count) => return Ok(count),
                 None => self.wait()?,
             }
@@ -933,10 +933,6 @@ fn dispatch(request: &Request, session: &mut ClientSession, runtime: &Mutex<Runt
                 Err(error) => Response::Err(error),
             }
         }
-        Request::DropSession => {
-            *session = ClientSession::default();
-            Response::Ok
-        }
         Request::Generation => {
             // Bind the client's baseline to the session, even if a deploy races its first query.
             if let Some(generation) = session.initial_generation.take() {
@@ -1012,7 +1008,6 @@ mod tests {
             Request::Generation,
             Request::Reset,
             Request::CreateSession,
-            Request::DropSession,
             Request::SetEnglishMode { enabled: true },
             Request::SetContextAsciiMode { enabled: None },
         ] {

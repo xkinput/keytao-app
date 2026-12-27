@@ -529,7 +529,6 @@ class _PressFxKeyBinding extends ChangeNotifier {
   int? layerCol;
   int? _pointer;
   _PressStroke? _released;
-  String? _glyphBeforeUp;
   int _pressedAtMs = 0;
   Timer? _minHoldReleaseTimer;
 
@@ -569,7 +568,6 @@ class _PressFxKeyBinding extends ChangeNotifier {
       _pointer = event.pointer;
       _pressedAtMs = DateTime.now().millisecondsSinceEpoch;
       _released = null;
-      _glyphBeforeUp = null;
       controller.press(
         this,
         fx,
@@ -581,7 +579,6 @@ class _PressFxKeyBinding extends ChangeNotifier {
     onPointerUp: (event) {
       if (event.pointer != _pointer) return;
       _pointer = null;
-      final glyph = _glyphBeforeUp ?? autoGlyph;
       final elapsed = DateTime.now().millisecondsSinceEpoch - _pressedAtMs;
       final holdRemaining = minVisualHoldMs - elapsed;
       if (minVisualHoldMs > 0 &&
@@ -594,13 +591,13 @@ class _PressFxKeyBinding extends ChangeNotifier {
             _minHoldReleaseTimer = null;
             if (!controller.keys.contains(this)) return;
             _released = controller.release(this);
-            if (glyph != null) showGlyph(glyph);
+            if (autoGlyph != null) showGlyph(autoGlyph);
           },
         );
         return;
       }
       _released = controller.release(this);
-      if (glyph != null) showGlyph(glyph);
+      if (autoGlyph != null) showGlyph(autoGlyph);
     },
     onPointerCancel: (event) {
       if (event.pointer != _pointer) return;
@@ -639,48 +636,7 @@ class _PressFxKeyBinding extends ChangeNotifier {
     if (stroke != null) {
       _released = null;
       controller.showGlyph(stroke, glyph);
-    } else if (_pointer != null) {
-      _glyphBeforeUp = glyph;
     }
-  }
-
-  void dispatch(_InteractivePreviewKey key, KeyboardPreviewGesture gesture) {
-    final source = key.keySource ?? const <String, dynamic>{};
-    final alternates = key.asciiMode
-        ? source['asciiAlternates'] ?? source['alternates']
-        : source['alternates'];
-    if (gesture == KeyboardPreviewGesture.longPress &&
-        alternates is List &&
-        alternates.isNotEmpty) {
-      _released = null;
-      _glyphBeforeUp = null;
-      controller.clearActivity();
-      key.onGesture(gesture);
-      return;
-    }
-    key.onGesture(gesture);
-    if (key.glyph == null) return;
-    final plain = switch (gesture) {
-      KeyboardPreviewGesture.tap => key.plainTap,
-      KeyboardPreviewGesture.longPress => _isPlainCommand(
-        key.asciiMode
-            ? source['asciiLongPress'] ?? source['longPress']
-            : source['longPress'],
-        fallback: key.plainTap,
-      ),
-      KeyboardPreviewGesture.swipeUp => _isPlainCommand(
-        source['swipeUp'],
-        fallback:
-            source['hint'] is String &&
-            (source['hint'] as String).trim().isNotEmpty,
-      ),
-      KeyboardPreviewGesture.swipeDown ||
-      KeyboardPreviewGesture.swipeLeft ||
-      KeyboardPreviewGesture.swipeRight => _isPlainCommand(
-        source[gesture.name],
-      ),
-    };
-    if (plain) showGlyph(key.glyph);
   }
 
   void refresh() => notifyListeners();
@@ -693,9 +649,6 @@ class _PressFxKeyBinding extends ChangeNotifier {
     super.dispose();
   }
 }
-
-bool _isPlainCommand(Object? value, {bool fallback = false}) =>
-    value is Map ? _plainPressActions.contains(value['type']) : fallback;
 
 class _PressFxController extends ChangeNotifier {
   _PressFxController(TickerProvider provider) {
@@ -978,25 +931,6 @@ class _PressFxController extends ChangeNotifier {
     for (final pulse in [..._near, ?_wave, ?_domino]) {
       pulse.targets.remove(key);
     }
-  }
-
-  void clearActivity() {
-    _demoReleaseTimer?.cancel();
-    _demoReleaseTimer = null;
-    _demoTarget = null;
-    final changes = {..._strokes.keys, ..._neighborFrames.keys};
-    _strokes.clear();
-    _neighborFrames.clear();
-    _bursts.clear();
-    _near.clear();
-    _wave = _domino = null;
-    _shake = null;
-    shake.value = 0;
-    _ticker.stop();
-    for (final key in changes) {
-      key.refresh();
-    }
-    notifyListeners();
   }
 
   @override

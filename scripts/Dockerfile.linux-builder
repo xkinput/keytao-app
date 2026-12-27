@@ -14,7 +14,6 @@ RUN set -e; for attempt in 1 2 3; do \
             unzip xz-utils zip \
             dpkg-dev rpm cpio \
             cmake ninja-build \
-            mold \
             clang libclang-dev \
             libgtk-3-dev \
             liblzma-dev libglu1-mesa libegl1 \
@@ -34,7 +33,7 @@ RUN set -e; for attempt in 1 2 3; do \
     && command -v dpkg-deb dpkg-shlibdeps rpmbuild rpm2cpio cpio patchelf readelf
 
 # A source checkout lets Flutter select the native x64/arm64 engine artifacts.
-ARG FLUTTER_VERSION=3.47.5
+ARG FLUTTER_VERSION=3.50.4
 RUN git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter \
     && flutter config --no-analytics --enable-linux-desktop \
     && flutter precache --linux \

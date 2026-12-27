@@ -3,7 +3,6 @@ import 'dart:ui' show Locale;
 // Keep dynamic copy here so both platform layouts share the same wording.
 abstract final class AppStrings {
   static const title = 'KeyTao 键道';
-  static const tagline = '键道，基于 librime 的跨平台原生输入法';
   static const migratingPackageDirs = '正在迁移方案目录…';
   static const retryPackageMigration = '迁移失败，重试';
   static const appUpdate = 'KeyTao 有新版本可用';
@@ -14,10 +13,6 @@ abstract final class AppStrings {
   static const library = '词库与设置';
   static const selectSchemas = '选择方案';
   static const about = '关于';
-  static const localSchemeTitle = '本地方案';
-  static const addonTitle = '附加功能';
-  static const schemesSectionTitle = '方案';
-  static const modelsTitle = '模型';
   static const imeSettings = '输入法设置';
   static const username = '用户名';
   static const password = '密码';
@@ -38,10 +33,8 @@ abstract final class AppStrings {
   static const notRegistered = '未注册';
   static const runtime = '运行时';
   static const registeredPath = '已注册';
-  static const profile = 'Profile';
   static const running = '运行中';
   static const notRunning = '未启动';
-  static const command = '命令';
   static const kdeSession = 'KDE 会话';
   static const nonKdeSession = '非 KDE 会话';
   static const iosOnboarding = '启用 KeyTao 键盘';
@@ -50,29 +43,22 @@ abstract final class AppStrings {
   static const iosAddKeyboard = '进入 设置 > 通用 > 键盘 > 键盘 > 添加新键盘。';
   static const iosChooseKeyboard = '在第三方键盘中选择 KeyTao 输入法。';
   static const iosEnableFullAccess = '请为 KeyTao 开启“允许完全访问”。';
-  static const iosInstallDeploy = '回到 KeyTao 主 App，安装方案并执行部署。';
   static const iosGlobe = '打开任意普通文本框，长按地球键并选择 KeyTao 输入法。';
   static const iosFullAccessDescription = '允许完全访问后，键盘才能使用主 App 中的方案和主题。';
   static const iosKeyboardStatusRefresh = '打开一次 KeyTao 键盘即可刷新状态。';
   static const iosKeyboardReady = '已启用 · 已允许完全访问';
-  static const mobileKeyboard = '移动端键盘';
   static const openDirectory = '打开目录';
   static const wanxiang = '万象拼音';
   static const wanxiangUpdateTitle = '更新万象拼音';
   static const wanxiangUpdateMessage = '更新后方案将切换到上游完整版，旧版学习记录不会保留。';
-  static const wanxiangGrammar = '语法模型';
   static const grammarModelMenu = '语法模型';
   static const grammarModelOff = '关闭';
-  static const wanxiangModelTitle = '万象语法模型（简体）';
-  static const enableWanxiangGrammar = '启用万象模型';
-  static const wanxiangGrammarNeedDownload = '请先在「附加功能 → 模型」中下载万象语法模型';
   static const wanxiangGrammarUnavailable = '语法模型不可用';
   static const rimeIce = '雾凇拼音';
   static const rimeMint = '薄荷拼音';
   static const rimeFrost = '白霜拼音';
   static const rimeSnow = '冰雪键道';
   static const rimeLssp = '李氏三拼';
-  static const wanxiangVariant = '万象拼音版本';
   static const wanxiangVariants = {
     'base': '基础版',
     'pure': '纯净',
@@ -89,15 +75,11 @@ abstract final class AppStrings {
   };
   static const checking = '检测中';
   static const notInstalled = '未安装';
-  static const install = '安装';
   static const download = '下载';
-  static const replace = '替换';
   static const installScheme = download;
   static const updateScheme = '更新方案';
   static const update = '更新';
-  static const deployed = '已部署';
   static const unknownVersion = '未知版本';
-  static const redeploy = '重新部署';
   static const algorithmEngine = '算法引擎';
   static const algorithmEngineHint = '关闭后暂停组字与候选，重新开启即可恢复。';
   static const macosAlgorithmEngineHint = '关闭后退出 KeyTao 输入法，开启后可在系统菜单重新选择。';
@@ -125,10 +107,8 @@ abstract final class AppStrings {
   static const schemeMissing = '未安装方案';
   static const pendingDeploy = '待部署';
   static const usable = '可使用';
-  static const systemLocation = '系统位置';
   static const directory = '目录';
   static const selection = '选择';
-  static const checkLocal = '检查本地';
   static const checkUpdate = '检查新版本';
   static const changelog = '更新内容';
   static const releaseFailure = '获取版本信息失败：';
@@ -143,22 +123,15 @@ abstract final class AppStrings {
   static const apply = '应用';
   static const refresh = '刷新';
   static const embedded = '嵌入模式';
-  static const on = '开启';
-  static const off = '关闭';
   static const englishMode = '英文模式';
   static const englishSwitchKey = '切换中英键';
   static const switcherHotkey = '方案选单快捷键';
   static const englishSchema = '英文方案';
-  static const englishAscii = 'ASCII 模式';
   static const englishHint = '请在方案库下载 Easy English，即可在 Rime 各方案中切换英文。';
-  static const auto = '自动';
-  static const light = '白天';
-  static const dark = '夜间';
   static const candidateFontSize = '候选字号';
   static const candidatePanelMaxWidth = '候选条最大宽度';
   static const voiceInput = '语音输入';
   static const voiceInputEnabled = '启用长按空格语音输入';
-  static const voiceInputEnabledHint = '关闭后空格键不再显示话筒图标，也不会在长按空格时启动语音输入。';
   static const voiceEngine = '当前语音引擎';
   static const voicePermission = '录音权限';
   static const voicePermissionGranted = '已开启';
@@ -174,15 +147,11 @@ abstract final class AppStrings {
   static const voiceFollowSystem = '跟随系统';
   static const voiceChooseModel = '语音引擎设置';
   static const voiceModelSettingsUnavailable = '当前没有可打开的语音引擎设置页。';
-  static const voiceIosHint = 'iOS 第三方输入法暂不支持直接调用系统听写，请点击系统键盘底部的听写按钮使用语音输入。';
   static const accentColor = '主题色';
   static const chooseAccentColor = '选择主题色';
-  static const theme = '主题';
   static const openTheme = '打开主题配置';
   static const ibusThemeUnsupported = 'IBus 主题不支持修改';
   static const ibusUnsupported = '不支持 IBus';
-  static const gestures = '手势与时序';
-  static const layout = '布局';
   static const longPressDelay = '长按延迟';
   static const keyboardHeight = '键盘高度';
   static const deleteSpeed = '删除速度';
@@ -193,18 +162,14 @@ abstract final class AppStrings {
   static const selectThenDelete = '选中后删除';
   static const immediateDelete = '即时删除';
   static const flickKeys = '下拉输入角标符号';
-  static const flickKeysHint = '与常驻数字行功能部分重叠';
   static const doubleSpacePeriod = '双击空格输入句号';
   static const symbolAutoReturn = '输入符号后返回字母';
   static const phrases = '常用短语';
   static const clipboard = '剪贴板';
   static const clipboardHistoryEnabled = '记录剪贴板历史';
-  static const clipboardHistoryLimit = '剪贴板历史记录上限';
   static const clipboardSuggestionEnabled = '显示剪贴板提示';
-  static const clipboardSuggestionTimeoutSec = '剪贴板提示超时';
   static const clipboardReturnAfterPaste = '粘贴后返回';
   static const clipboardHideSensitive = '隐藏敏感信息（如密码）';
-  static const doubleSpaceHint = '1100ms 内连按两次';
   static const swipeThreshold = '滑动判定阈值';
   static const floatingPortrait = '竖屏悬浮键盘';
   static const keyboardFlushBottom = '键盘贴底显示';
@@ -236,11 +201,6 @@ abstract final class AppStrings {
   static const recheck = '重新检测';
   static const runtimeLogs = '运行日志';
   static const structuredRuntimeLogs = '结构化运行日志';
-  static const imeLogs = 'keytao-ime (系统服务进程)';
-  static const appLogs = 'keytao-app (当前界面进程)';
-  static const logsEnabled = '已开启';
-  static const logsDisabled = '已关闭';
-  static const readingLogSettings = '读取设置中';
   static const logLevel = '级别';
   static const readLogSettingsFailure = '读取日志设置失败';
   static const readRuntimeLogFailure = '读取运行日志失败';
@@ -256,9 +216,6 @@ abstract final class AppStrings {
   static const openLogDirectory = '打开日志目录';
   static const copyPath = '复制路径';
   static const clear = '清空';
-  static const keytaoVersion = 'KeyTao IM 版本';
-  static const librimeVersion = 'librime 版本';
-  static const openccVersion = 'OpenCC 版本';
   static const platform = '平台';
   static const easyEnglishRemoved = '[ADDON] Easy English 已卸载';
   static const wanxiangInstalled = '[ADDON] 万象拼音已安装并部署';
@@ -390,7 +347,6 @@ abstract final class AppStrings {
   static const appUpdateReopenManually = '更新已安装，请重新打开 KeyTao';
   static String changelogTitle(String release) => '$release 更新内容';
   static String operationLogCount(int count) => '日志 ($count)';
-  static String useColor(String hex) => '使用颜色 $hex';
   static String toggle(String label) => '切换$label';
   static String floatingScale(String label) => '$label缩放';
   static String permissionDescription(String? path) =>

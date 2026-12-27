@@ -18,12 +18,12 @@ check(input && input['default'] == '' && input['required'] == false, 'Dispatch d
 check(workflow['permissions'] == { 'contents' => 'read' }, 'Builds must have read-only repository access')
 check(!source.match?(/tauri|pnpm|macos-15-intel/i), 'No legacy Tauri build legs')
 builds = %w[build-desktop build-android build-ios]
-check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release sync-cdn-release]).sort, 'Unexpected job set')
+check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release]).sort, 'Unexpected job set')
 nix = jobs.fetch('build-nix')
 check(nix['if'] == "github.event_name == 'workflow_dispatch'", 'Nix must run only during dispatch pre-runs')
 check(nix['runs-on'] == 'ubuntu-latest' && !nix.key?('needs'), 'Nix must independently repackage the published release')
 check(!nix.key?('permissions'), 'Nix must inherit read-only permissions')
-check(nix['steps'].map { |s| s['uses'] }.compact == %w[actions/checkout@v4 cachix/install-nix-action@v31], 'Nix needs checkout and installer')
+check(nix['steps'].map { |s| s['uses'] }.compact == %w[actions/checkout@v7 cachix/install-nix-action@v32], 'Nix needs checkout and installer')
 check(nix['steps'].map { |s| s['run'] }.compact == [
   'nix build .#packages.x86_64-linux.default --print-build-logs',
   'nix flake check --no-build'
@@ -32,15 +32,19 @@ release = jobs.fetch('create-release')
 check(release['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'Release must be tag-push-only')
 check(release['needs'].sort == (builds + ['prepare']).sort, 'Release must wait for every build')
 check(release['permissions'] == { 'contents' => 'write' }, 'Release needs contents write access')
-check(release['concurrency'] == { 'group' => 'publish-release-${{ github.ref }}', 'cancel-in-progress' => false }, 'Serialize publication of each tag')
-check(release['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v4' && s.dig('with', 'merge-multiple') }, 'Release must collect all artifacts')
+check(release['concurrency'] == { 'group' => 'sync-keytao-public-cdn', 'cancel-in-progress' => false }, 'Serialize publication with every writer of the CDN index')
+sync_cdn = YAML.safe_load(File.read('.github/workflows/sync-cdn.yml'))
+check(sync_cdn['concurrency'] == release['concurrency'], 'The CDN sync must share the concurrency group of the release')
+check(release['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v8' && s.dig('with', 'merge-multiple') }, 'Release must collect all artifacts')
 release_steps = release.fetch('steps')
 create_index = release_steps.index { |s| s['id'] == 'create' }
 upload_index = release_steps.index { |s| s['run'] == 'gh release upload "$GITHUB_REF_NAME" dist/release-upload/* --clobber' }
 notes_index = release_steps.index { |s| s.fetch('run', '').include?('node scripts/release-download-table.mjs ') }
+cdn_index = release_steps.index { |s| s['run'] == 'node scripts/sync-release-cdn.mjs --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --assets-dir dist/release-upload --sync-index' }
 publish_index = release_steps.index { |s| s['run'] == 'gh release edit "$GITHUB_REF_NAME" --draft=false' }
-check(create_index && upload_index && notes_index && publish_index && create_index < upload_index && upload_index < notes_index && notes_index < publish_index, 'Release must create a draft, upload all assets, add the download table, then publish')
-check([create_index, upload_index, notes_index, publish_index].all? { |i| !release_steps[i].key?('if') && !release_steps[i]['continue-on-error'] }, 'Release steps must run in order and stop on failure')
+order = [create_index, upload_index, notes_index, cdn_index, publish_index]
+check(order.all? && order == order.sort, 'Release must create a draft, upload all assets, add the download table, copy the assets to the CDN, then publish')
+check(order.all? { |i| !release_steps[i].key?('if') && !release_steps[i]['continue-on-error'] }, 'Release steps must run in order and stop on failure')
 check(release_steps[notes_index]['run'].start_with?("set -euo pipefail\n"), 'A failed notes fetch must not overwrite the handwritten notes')
 
 sync_nix = jobs.fetch('sync-nix-release')
@@ -51,8 +55,8 @@ check(sync_nix['permissions'] == { 'contents' => 'write' }, 'Nix release sync ne
 check(sync_nix['concurrency'] == { 'group' => 'sync-nix-release-pin', 'cancel-in-progress' => false }, 'Serialize Nix release pin updates without cancellation')
 check(sync_nix.dig('env', 'VERSION') == '${{ needs.prepare.outputs.version }}', 'Nix release sync must use the prepared version')
 sync_steps = sync_nix.fetch('steps')
-check(sync_steps.map { |s| s['uses'] }.compact == %w[actions/checkout@v4 cachix/install-nix-action@v31], 'Nix release sync needs checkout and Nix installer')
-check(sync_steps.find { |s| s['uses'] == 'actions/checkout@v4' }.dig('with', 'ref') == 'main', 'Nix release sync must update main')
+check(sync_steps.map { |s| s['uses'] }.compact == %w[actions/checkout@v7 cachix/install-nix-action@v32], 'Nix release sync needs checkout and Nix installer')
+check(sync_steps.find { |s| s['uses'] == 'actions/checkout@v7' }.dig('with', 'ref') == 'main', 'Nix release sync must update main')
 check(sync_steps.any? { |s| !s.key?('if') && s['run'] == 'scripts/update-nix-release.sh "$VERSION"' }, 'Nix release sync must update both published deb hashes')
 sync_commit = sync_steps.find { |s| s.fetch('run', '').include?('git push origin HEAD:main') }
 check(sync_commit && !sync_commit.key?('if'), 'Nix release sync must push the checked pin update to main')
@@ -65,22 +69,13 @@ check(sync_commit && !sync_commit.key?('if'), 'Nix release sync must push the ch
   check(sync_commit['run'].include?(command), "Missing Nix sync check/commit command: #{command}")
 end
 
-sync_cdn = jobs.fetch('sync-cdn-release')
-check(sync_cdn['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'CDN release sync must be tag-push-only')
-check(sync_cdn['needs'].sort == %w[prepare create-release].sort, 'CDN release sync must wait for published Release')
-check(sync_cdn['runs-on'] == 'ubuntu-latest', 'CDN release sync needs ubuntu-latest runner')
-check(sync_cdn['permissions'] == { 'contents' => 'read' }, 'CDN release sync needs only contents read access')
-check(sync_cdn['concurrency'] == { 'group' => 'sync-cdn-release', 'cancel-in-progress' => false }, 'Serialize CDN release index updates')
-check(sync_cdn['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v4' && s.dig('with', 'merge-multiple') }, 'CDN release sync must collect release artifacts')
-check(sync_cdn['steps'].any? { |s| s.fetch('run', '').include?('node scripts/sync-release-cdn.mjs ') }, 'CDN release sync must run sync-release-cdn.mjs')
-
 paths = source.scan(%r{scripts/[\w.-]+\.(?:sh|ps1|mjs)\b}).uniq
 paths.each { |path| check(File.file?(path), "Missing referenced script: #{path}") }
 version = '${{ needs.prepare.outputs.version }}'
 rust = '${{ needs.prepare.outputs.rust-toolchain }}'
 check(File.read('rust-toolchain.toml').include?('channel = "1.98.1"'), 'Unexpected Rust toolchain pin')
 docker = File.read('scripts/Dockerfile.linux-builder')
-check(docker.include?('ARG FLUTTER_VERSION=3.47.5') && docker.include?('COPY rust-toolchain.toml'), 'Linux must use pinned Flutter and workspace Rust')
+check(docker.include?('ARG FLUTTER_VERSION=3.50.4') && docker.include?('COPY rust-toolchain.toml'), 'Linux must use pinned Flutter and workspace Rust')
 
 builds.each do |name|
   job = jobs.fetch(name)
@@ -91,10 +86,10 @@ builds.each do |name|
   sync = steps.find { |s| s.fetch('run', '').include?('node scripts/sync-version.mjs --set "$VERSION"') }
   check(sync && !sync.key?('if') && sync['run'].include?('cargo update --workspace'), "#{name}: sync version and workspace lock for --locked builds")
   flutter = steps.find { |s| s['uses'] == 'subosito/flutter-action@v2' }
-  check(flutter && flutter.dig('with', 'flutter-version') == '3.47.5', "#{name}: wrong Flutter pin")
+  check(flutter && flutter.dig('with', 'flutter-version') == '3.50.4', "#{name}: wrong Flutter pin")
   toolchain = steps.find { |s| s['uses'] == 'dtolnay/rust-toolchain@master' }
   check(toolchain && toolchain.dig('with', 'toolchain') == rust, "#{name}: wrong Rust toolchain")
-  upload = steps.find { |s| s['uses'] == 'actions/upload-artifact@v4' }
+  upload = steps.find { |s| s['uses'] == 'actions/upload-artifact@v7' }
   check(upload && !upload.key?('if') && upload.dig('with', 'if-no-files-found') == 'error', "#{name}: upload required in both modes")
   check(!steps.to_json.match?(/createRelease|gh release/), "#{name}: must never mutate Releases")
 end
@@ -113,7 +108,7 @@ matrix.each do |leg|
   check(leg['platform'] == runner && leg['artifacts'].lines.map(&:strip) == artifacts, "Wrong desktop runner/artifacts: #{leg['os_name']} #{leg['package_arch']}")
 end
 check(desktop.dig('strategy', 'fail-fast') == false, 'Run all desktop legs even if one fails')
-check(desktop['steps'].find { |s| s['uses'] == 'actions/upload-artifact@v4' }.dig('with', 'path') == '${{ matrix.artifacts }}', 'Desktop upload must use declared paths')
+check(desktop['steps'].find { |s| s['uses'] == 'actions/upload-artifact@v7' }.dig('with', 'path') == '${{ matrix.artifacts }}', 'Desktop upload must use declared paths')
 {
   'linux' => %w[build-linux.sh],
   'macos' => %w[build-macos.sh verify-macos-pkg.sh verify-macos-dmg.sh],
@@ -154,9 +149,16 @@ mobile_paths = {
   ios => ["flutter_app/build/ios/ipa/keytao-app-#{version}-ios-arm64-unsigned.ipa"]
 }
 mobile_paths.each do |job, artifacts|
-  actual = job['steps'].find { |s| s['uses'] == 'actions/upload-artifact@v4' }.dig('with', 'path')
+  actual = job['steps'].find { |s| s['uses'] == 'actions/upload-artifact@v7' }.dig('with', 'path')
   check(actual.lines.map(&:strip) == artifacts, 'Wrong mobile artifact names')
 end
+names = (expected.values.flat_map(&:last) + mobile_paths.values.flatten).map { |path| File.basename(path).sub(version, '2.3.4') }
+output, status = Open3.capture2e('node', '--input-type=module', '-e', <<~'JS', *names)
+  import { isSupportedInstallAsset } from './scripts/sync-release-cdn.mjs'
+  const missing = process.argv.slice(1).filter(name => !isSupportedInstallAsset(name, 'flutter', '2.3.4'))
+  if (missing.length) throw new Error(`Not copied to the CDN: ${missing}`)
+JS
+check(status.success?, "Every release asset must have a CDN copy: #{output}")
 %w[build-ios-librime.sh build-flutter-ios.sh].each do |script|
   check(ios['steps'].any? { |s| s.fetch('run', '').include?("scripts/#{script}") }, "Missing iOS entrypoint: #{script}")
 end

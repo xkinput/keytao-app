@@ -15,6 +15,67 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
+internal data class ActivePurchasesQueryResult<T>(
+    val purchases: List<Pair<T, String>>,
+    val inappError: BillingResult?,
+    val subsError: BillingResult?,
+) {
+    val firstError: BillingResult?
+        get() = inappError ?: subsError
+}
+
+internal sealed interface AcknowledgeLookupResult<out T> {
+    data class Found<T>(val purchase: T, val productType: String) : AcknowledgeLookupResult<T>
+    data class RetryableError(val error: BillingResult) : AcknowledgeLookupResult<Nothing>
+    data object NotFound : AcknowledgeLookupResult<Nothing>
+}
+
+internal object PlayBillingQueryMerge {
+    fun <T> combine(
+        inappResponse: BillingResult,
+        inappPurchases: List<T>,
+        subsResponse: BillingResult,
+        subsPurchases: List<T>,
+    ): ActivePurchasesQueryResult<T> {
+        val inappOk = inappResponse.responseCode == BillingClient.BillingResponseCode.OK
+        val subsOk = subsResponse.responseCode == BillingClient.BillingResponseCode.OK
+        val subsUnsupported =
+            subsResponse.responseCode == BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED
+        val combined = buildList {
+            if (inappOk) {
+                for (purchase in inappPurchases) {
+                    add(purchase to BillingClient.ProductType.INAPP)
+                }
+            }
+            if (subsOk) {
+                for (purchase in subsPurchases) {
+                    add(purchase to BillingClient.ProductType.SUBS)
+                }
+            }
+        }
+        return ActivePurchasesQueryResult(
+            purchases = combined,
+            inappError = if (inappOk) null else inappResponse,
+            subsError = if (subsOk || subsUnsupported) null else subsResponse,
+        )
+    }
+
+    fun <T> resolveAcknowledge(
+        query: ActivePurchasesQueryResult<T>,
+        matchesToken: (T) -> Boolean,
+    ): AcknowledgeLookupResult<T> {
+        val found = query.purchases.firstOrNull { (purchase, _) -> matchesToken(purchase) }
+        if (found != null) {
+            return AcknowledgeLookupResult.Found(found.first, found.second)
+        }
+        val error = query.firstError
+        if (error != null) {
+            return AcknowledgeLookupResult.RetryableError(error)
+        }
+        return AcknowledgeLookupResult.NotFound
+    }
+}
+
 internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessenger) {
     private data class LoadedProduct(
         val details: ProductDetails,
@@ -24,11 +85,12 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
 
     private val channel = MethodChannel(messenger, "keytao/billing/google")
     private val products = mutableMapOf<String, LoadedProduct>()
-    private val knownPurchases = mutableMapOf<String, Pair<Purchase, String>>()
+    private val knownPurchases = mutableMapOf<String, Pair<Purchase, String?>>()
     private var pending: Pair<String, MethodChannel.Result>? = null
     private val waiting = mutableListOf<Pair<MethodChannel.Result, () -> Unit>>()
     private var connecting = false
     private var updatesEnabled = false
+    private var disposed = false
     private val client = BillingClient.newBuilder(activity)
         .enablePendingPurchases(
             PendingPurchasesParams.newBuilder()
@@ -37,7 +99,7 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
                 .build(),
         )
         .enableAutoServiceReconnection()
-        .setListener { response, purchases ->
+        .setListener { response, purchases -> activityThread {
             val active = pending
             pending = null
             val purchased = purchases.orEmpty().filter { it.purchaseState == Purchase.PurchaseState.PURCHASED }
@@ -53,16 +115,20 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
                     else -> mapOf("status" to "error")
                 })
             }
-            if (ok(response)) {
+            if (ok(response) && updatesEnabled) {
                 for (purchase in purchased.filter { it != match }) {
                     channel.invokeMethod("transactionUpdated", payload(purchase, productTypeOf(purchase)))
                 }
             }
-        }
+        } }
         .build()
 
     init {
         channel.setMethodCallHandler { call, result ->
+            if (disposed) {
+                result.error("play_billing", "Google Play connection closed", null)
+                return@setMethodCallHandler
+            }
             when (call.method) {
                 "startUpdates" -> {
                     updatesEnabled = true
@@ -85,12 +151,17 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
     private fun failure(result: MethodChannel.Result, response: BillingResult) =
         result.error("play_billing", "Google Play Billing error ${response.responseCode}", null)
 
-    private fun productTypeOf(purchase: Purchase): String {
+    private fun productTypeOf(purchase: Purchase): String? {
         val productId = purchase.products.singleOrNull()
-        return productId?.let { products[it]?.productType } ?: BillingClient.ProductType.INAPP
+        return productId?.let { products[it]?.productType }
+            ?: knownPurchases[purchase.purchaseToken]?.second
     }
 
     private fun connected(result: MethodChannel.Result, action: () -> Unit) {
+        if (disposed) {
+            result.error("play_billing", "Google Play connection closed", null)
+            return
+        }
         if (client.isReady) {
             action()
             return
@@ -112,7 +183,9 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private fun activityThread(action: () -> Unit) {
-        main.post { action() }
+        main.post {
+            if (!disposed) action()
+        }
     }
 
     private fun drain() = waiting.toList().also {
@@ -120,14 +193,16 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
         connecting = false
     }
 
-    private fun payload(purchase: Purchase, productType: String): Map<String, Any?> {
-        knownPurchases[purchase.purchaseToken] = purchase to productType
+    private fun payload(purchase: Purchase, productType: String?): Map<String, Any?> {
+        val resolvedType = productType ?: knownPurchases[purchase.purchaseToken]?.second
+        knownPurchases[purchase.purchaseToken] = purchase to resolvedType
         return mapOf(
             "status" to "purchased",
             "productId" to purchase.products.singleOrNull(),
-            "productType" to productType,
+            "productType" to resolvedType,
             "purchaseToken" to purchase.purchaseToken,
             "orderId" to purchase.orderId,
+            "accountToken" to purchase.accountIdentifiers?.obfuscatedAccountId,
         )
     }
 
@@ -152,22 +227,19 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
         } }
     }
 
-    private fun queryAllActivePurchases(onComplete: (BillingResult, List<Pair<Purchase, String>>) -> Unit) {
+    private fun queryAllActivePurchases(onComplete: (ActivePurchasesQueryResult<Purchase>) -> Unit) {
         val inappParams = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build()
         client.queryPurchasesAsync(inappParams) { inappResponse, inappPurchases -> activityThread {
-            if (!ok(inappResponse)) {
-                onComplete(inappResponse, emptyList())
-                return@activityThread
-            }
             val subsParams = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
             client.queryPurchasesAsync(subsParams) { subsResponse, subsPurchases -> activityThread {
-                if (!ok(subsResponse)) {
-                    onComplete(subsResponse, emptyList())
-                    return@activityThread
-                }
-                val combined = inappPurchases.map { it to BillingClient.ProductType.INAPP } +
-                    subsPurchases.map { it to BillingClient.ProductType.SUBS }
-                onComplete(subsResponse, combined)
+                onComplete(
+                    PlayBillingQueryMerge.combine(
+                        inappResponse = inappResponse,
+                        inappPurchases = inappPurchases,
+                        subsResponse = subsResponse,
+                        subsPurchases = subsPurchases,
+                    ),
+                )
             } }
         } }
     }
@@ -238,7 +310,15 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
                 val id = call.argument<String>("productId")
                 val loaded = products[id]
                 val account = call.argument<String>("obfuscatedAccountId")
-                if (pending != null || id == null || loaded == null || account.isNullOrEmpty() || account.length > 64) {
+                if (disposed ||
+                    activity.isFinishing ||
+                    activity.isDestroyed ||
+                    pending != null ||
+                    id == null ||
+                    loaded == null ||
+                    account.isNullOrEmpty() ||
+                    account.length > 64
+                ) {
                     result.error("play_billing", "Google Play purchase is unavailable", null)
                     return
                 }
@@ -256,52 +336,40 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
                 }
             }
             "restorePurchases" -> {
-                queryAllActivePurchases { response, purchases ->
-                    if (!ok(response)) failure(result, response)
-                    else result.success(
-                        purchases
-                            .filter { (purchase, _) -> purchase.purchaseState == Purchase.PurchaseState.PURCHASED }
-                            .map { (purchase, type) -> payload(purchase, type) },
-                    )
+                queryAllActivePurchases { query ->
+                    val error = query.firstError
+                    if (error != null) {
+                        failure(result, error)
+                    } else {
+                        result.success(
+                            query.purchases
+                                .filter { (purchase, _) -> purchase.purchaseState == Purchase.PurchaseState.PURCHASED }
+                                .map { (purchase, type) -> payload(purchase, type) },
+                        )
+                    }
                 }
             }
             "acknowledgePurchase" -> {
                 val token = call.argument<String>("purchaseToken")
-                val entry = token?.let(knownPurchases::get)
-                if (token == null || entry == null) {
+                if (token == null) {
                     result.error("play_billing", "Unknown Google Play purchase", null)
+                    return
+                }
+                val entry = knownPurchases[token]
+                val knownType = entry?.second
+                if (entry != null && knownType != null) {
+                    finalizePurchase(entry.first, knownType, token, result)
                 } else {
-                    val (purchase, productType) = entry
-                    if (productType == BillingClient.ProductType.INAPP) {
-                        // Consume one-time prepaid packs after backend confirmation so users can buy again when exhausted.
-                        val consumeParams = ConsumeParams.newBuilder().setPurchaseToken(token).build()
-                        client.consumeAsync(consumeParams) { consumeResult, _ -> activityThread {
-                            if (ok(consumeResult) ||
-                                consumeResult.responseCode == BillingClient.BillingResponseCode.ITEM_NOT_OWNED
-                            ) {
-                                knownPurchases.remove(token)
-                                result.success(null)
-                            } else {
-                                failure(result, consumeResult)
+                    queryAllActivePurchases { query ->
+                        when (val lookup = PlayBillingQueryMerge.resolveAcknowledge(query) { it.purchaseToken == token }) {
+                            is AcknowledgeLookupResult.Found -> {
+                                knownPurchases[token] = lookup.purchase to lookup.productType
+                                finalizePurchase(lookup.purchase, lookup.productType, token, result)
                             }
-                        } }
-                    } else if (purchase.isAcknowledged) {
-                        result.success(null)
-                    } else {
-                        // The verification endpoint can acknowledge first.
-                        val query = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
-                        client.queryPurchasesAsync(query) { response, purchases -> activityThread {
-                            if (!ok(response)) {
-                                failure(result, response)
-                            } else if (purchases.any { it.purchaseToken == token && it.isAcknowledged }) {
-                                result.success(null)
-                            } else {
-                                val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(token).build()
-                                client.acknowledgePurchase(params) { acknowledgement -> activityThread {
-                                    if (ok(acknowledgement)) result.success(null) else failure(result, acknowledgement)
-                                } }
-                            }
-                        } }
+                            is AcknowledgeLookupResult.RetryableError -> failure(result, lookup.error)
+                            AcknowledgeLookupResult.NotFound ->
+                                result.error("play_billing", "Unknown Google Play purchase", null)
+                        }
                     }
                 }
             }
@@ -309,17 +377,63 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
         }
     }
 
+    private fun finalizePurchase(
+        purchase: Purchase,
+        productType: String,
+        token: String,
+        result: MethodChannel.Result,
+    ) {
+        if (productType == BillingClient.ProductType.INAPP) {
+            // Consume one-time prepaid packs after backend confirmation so users can buy again when exhausted.
+            val consumeParams = ConsumeParams.newBuilder().setPurchaseToken(token).build()
+            client.consumeAsync(consumeParams) { consumeResult, _ -> activityThread {
+                if (ok(consumeResult) ||
+                    consumeResult.responseCode == BillingClient.BillingResponseCode.ITEM_NOT_OWNED
+                ) {
+                    knownPurchases.remove(token)
+                    result.success(null)
+                } else {
+                    failure(result, consumeResult)
+                }
+            } }
+        } else if (purchase.isAcknowledged) {
+            knownPurchases.remove(token)
+            result.success(null)
+        } else {
+            // The verification endpoint can acknowledge first.
+            val query = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
+            client.queryPurchasesAsync(query) { response, purchases -> activityThread {
+                if (!ok(response)) {
+                    failure(result, response)
+                } else if (purchases.any { it.purchaseToken == token && it.isAcknowledged }) {
+                    knownPurchases.remove(token)
+                    result.success(null)
+                } else {
+                    val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(token).build()
+                    client.acknowledgePurchase(params) { acknowledgement -> activityThread {
+                        if (ok(acknowledgement)) {
+                            knownPurchases.remove(token)
+                            result.success(null)
+                        } else {
+                            failure(result, acknowledgement)
+                        }
+                    } }
+                }
+            } }
+        }
+    }
+
     fun resume() {
-        if (!updatesEnabled || pending != null) return
+        if (disposed || !updatesEnabled || pending != null) return
         val reply = object : MethodChannel.Result {
             override fun success(result: Any?) = Unit
             override fun error(code: String, message: String?, details: Any?) = Unit
             override fun notImplemented() = Unit
         }
         connected(reply) {
-            queryAllActivePurchases { response, purchases ->
-                if (ok(response) && updatesEnabled) {
-                    for ((purchase, type) in purchases.filter { (p, t) ->
+            queryAllActivePurchases { query ->
+                if (!disposed && updatesEnabled) {
+                    for ((purchase, type) in query.purchases.filter { (p, t) ->
                         p.purchaseState == Purchase.PurchaseState.PURCHASED &&
                             (t == BillingClient.ProductType.INAPP || !p.isAcknowledged)
                     }) {
@@ -331,6 +445,8 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
     }
 
     fun dispose() {
+        if (disposed) return
+        disposed = true
         updatesEnabled = false
         channel.setMethodCallHandler(null)
         pending?.second?.error("play_billing", "Google Play purchase interrupted", null)

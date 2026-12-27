@@ -266,7 +266,7 @@ fn real_librime_setup_and_reinitialize_continue_after_grammar_errors() {
         let original = b"schema:\n  schema_id: healthy\n";
         fs::write(&healthy, original).unwrap();
         let root = dir.to_string_lossy().into_owned();
-        super::setup_only(root.clone(), root.clone()).expect("grammar errors must not abort setup");
+        super::rime::setup_only(root.clone(), root.clone()).expect("grammar errors must not abort setup");
         assert!(fs::read(&healthy).unwrap().len() > original.len());
         fs::write(&healthy, original).unwrap();
         super::reinitialize(root.clone(), root.clone())

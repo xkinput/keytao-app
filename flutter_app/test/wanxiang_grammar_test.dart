@@ -1,18 +1,19 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/app/options.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/choice_lines.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 class _GrammarController extends ViewController {
@@ -185,6 +186,7 @@ class _GrammarController extends ViewController {
 Future<void> _pump(WidgetTester tester, _GrammarController controller) async {
   await tester.pumpWidget(
     KeyTaoTheme(
+      key: ValueKey(controller.info.platform),
       platform: controller.info.platform,
       home: FScaffold(
         child: SingleChildScrollView(
@@ -228,7 +230,14 @@ void main() {
         size: BigInt.one,
         parameters: rerankerParameters,
       );
-  Finder rerankerChoice(String id) => find.byKey(ValueKey('schema-reranker-$id'));
+  Finder rerankerChoice(String id) =>
+      find.byKey(ValueKey('schema-reranker-$id'));
+  AppSlider slider(WidgetTester tester, String key) => tester.widget(
+    find.descendant(
+      of: find.byKey(ValueKey('model-parameter-$key')),
+      matching: find.byType(AppSlider),
+    ),
+  );
 
   testWidgets(
     'the iOS reranker has its own shelf and per-scheme choices without Octagram',
@@ -258,9 +267,9 @@ void main() {
         find.byKey(const ValueKey('shelf-model-wanxiang-lts-zh-hans')),
         findsNothing,
       );
-      for (final (id, action, icon, install) in [
-        ('metasequoia-25m', '下载', AppIcons.download, true),
-        ('metasequoia-4m', '卸载', AppIcons.trash, false),
+      for (final (id, action, install) in [
+        ('metasequoia-25m', '下载', true),
+        ('metasequoia-4m', '卸载', false),
       ]) {
         if (id == 'metasequoia-4m') {
           final title = find.byKey(
@@ -269,31 +278,28 @@ void main() {
           await tester.ensureVisible(title);
           await tester.tap(title);
           await tester.pumpAndSettle();
-          await tester.tap(find.byKey(ValueKey('model-variant-$id')));
-          await tester.pumpAndSettle();
+          await tapMenuLine(tester, '水杉·4M');
         }
         final card = find.byKey(ValueKey('shelf-model-$id'));
-        final button = find.descendant(of: card, matching: find.byIcon(icon));
-        expect(find.descendant(of: card, matching: find.text(action)), findsNothing);
+        final button = find.descendant(
+          of: card,
+          matching: find.widgetWithText(AppButton, action),
+        );
         await tester.ensureVisible(button);
         await tester.tap(button);
+        await tester.pumpAndSettle();
+        if (!install) {
+          expect(c.actions, hasLength(1));
+          await answer(tester, action);
+        }
         expect(c.actions.last, 'model:$id:$install');
       }
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('addon-wanxiang')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('schema-model-settings-wanxiang')),
-      );
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, 'wanxiang');
+      await tapMenuLine(tester, '语法模型');
       final option = rerankerChoice('metasequoia-4m');
       expect(
-        tester.widget<FItem>(rerankerChoice('metasequoia-25m')).enabled,
-        false,
+        tester.widget<RadioLine>(rerankerChoice('metasequoia-25m')).onPress,
+        isNull,
       );
       const largeModel = 'metasequoia-25m';
       final download = find.byKey(const ValueKey('model-download-$largeModel'));
@@ -306,19 +312,21 @@ void main() {
       await tester.tap(download);
       await tester.pump();
       expect(c.actions.last, 'model:$largeModel:true');
-      expect(tester.widget<ActionButton>(download).loading, true);
+      expect(tester.widget<AppButton>(download).busy, true);
       c.modelDownload!.complete(
         GrammarModelsOverviewDto(
           available: false,
           models: [reranker('4M'), reranker('25M')],
           packageModels: const {},
-          rerankerSchemas: const {'wanxiang': ['wanxiang']},
+          rerankerSchemas: const {
+            'wanxiang': ['wanxiang'],
+          },
         ),
       );
       await tester.pumpAndSettle();
       expect(download, findsNothing);
       expect(largeParameters, findsOneWidget);
-      expect(tester.widget<FItem>(option).semanticsChecked, true);
+      expect(tester.widget<RadioLine>(option).selected, true);
       final off = rerankerChoice('off');
       await tester.ensureVisible(off);
       await tester.tap(off);
@@ -328,7 +336,10 @@ void main() {
       final parameters = find.byKey(
         const ValueKey('model-parameters-metasequoia-4m'),
       );
-      expect(tester.getRect(option).contains(tester.getCenter(parameters)), true);
+      expect(
+        tester.getRect(option).contains(tester.getCenter(parameters)),
+        true,
+      );
       final range = find.byKey(const ValueKey('model-parameter-max_sentences'));
       Future<void> openParameters() async {
         await tester.ensureVisible(parameters);
@@ -337,12 +348,13 @@ void main() {
       }
 
       await openParameters();
-      expect(tester.widget<SliderSetting>(range).value, 9);
+      expect(slider(tester, 'max_sentences').value, 9);
       expect(find.textContaining('仅在方案使用脚本翻译器时生效'), findsNWidgets(2));
-      final slider = find.descendant(of: range, matching: find.byType(FSlider));
-      await tester.tap(slider);
+      await tester.tap(
+        find.descendant(of: range, matching: find.byType(Slider)),
+      );
       await tester.pumpAndSettle();
-      final changed = tester.widget<SliderSetting>(range).value.toInt();
+      final changed = slider(tester, 'max_sentences').value.toInt();
       expect(changed, inInclusiveRange(2, 8));
       await tester.tap(find.text('保存'));
       await tester.pumpAndSettle();
@@ -351,10 +363,10 @@ void main() {
       expect(c.rerankerModelForSchema('wanxiang', 'wanxiang'), isNull);
 
       await openParameters();
-      expect(tester.widget<SliderSetting>(range).value, changed);
+      expect(slider(tester, 'max_sentences').value, changed);
       await tester.tap(find.text('恢复默认'));
       await tester.pumpAndSettle();
-      expect(tester.widget<SliderSetting>(range).value, 9);
+      expect(slider(tester, 'max_sentences').value, 9);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(c.parameters[target], {'max_sentences': changed});
@@ -409,17 +421,8 @@ void main() {
     addTearDown(c.dispose);
     c.parameters[('wanxiang', 'wanxiang', large)] = {'max_sentences': 3};
     await _pump(tester, c);
-    final more = find.descendant(
-      of: find.byKey(const ValueKey('addon-wanxiang')),
-      matching: find.byIcon(AppIcons.dots),
-    );
-    await tester.ensureVisible(more);
-    await tester.tap(more);
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const ValueKey('schema-model-settings-wanxiang')),
-    );
-    await tester.pumpAndSettle();
+    await openSchemeMenu(tester, 'wanxiang');
+    await tapMenuLine(tester, '语法模型');
 
     final gramOption = find.byKey(
       const ValueKey('grammar-model-option-wanxiang-$gram'),
@@ -427,11 +430,11 @@ void main() {
     void expectSelection(String? id) {
       for (final choice in [small, large, 'off']) {
         expect(
-          tester.widget<FItem>(rerankerChoice(choice)).semanticsChecked,
+          tester.widget<RadioLine>(rerankerChoice(choice)).selected,
           choice == (id ?? 'off'),
         );
       }
-      expect(tester.widget<FItem>(gramOption).semanticsChecked, true);
+      expect(tester.widget<RadioLine>(gramOption).selected, true);
     }
 
     expectSelection(large);
@@ -440,14 +443,7 @@ void main() {
     await tester.tap(parameters);
     await tester.pumpAndSettle();
     expect(find.text('水杉 25M参数'), findsOneWidget);
-    expect(
-      tester
-          .widget<SliderSetting>(
-            find.byKey(const ValueKey('model-parameter-max_sentences')),
-          )
-          .value,
-      3,
-    );
+    expect(slider(tester, 'max_sentences').value, 3);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     for (final (pressed, model, enabled) in [
@@ -491,7 +487,7 @@ void main() {
       );
       final action = find.descendant(
         of: row,
-        matching: find.widgetWithText(ActionButton, installed ? '卸载' : '下载'),
+        matching: find.widgetWithText(AppButton, installed ? '卸载' : '下载'),
       );
       expect(size, findsOneWidget);
       expect(action, findsOneWidget);
@@ -506,75 +502,72 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.ensureVisible(action);
       await tester.tap(action);
-      expect(c.actions.last, 'grammar:${!installed}');
       await tester.pumpAndSettle();
+      if (installed) await answer(tester, '卸载');
+      expect(c.actions.last, 'grammar:${!installed}');
     }
   });
 
-  testWidgets(
-    'models section shows Wanxiang on every platform with Octagram',
-    (tester) async {
-      for (final platform in BridgePlatform.values) {
-        final c = _GrammarController(platform);
-        addTearDown(c.dispose);
-        await _pump(tester, c);
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('addon-models')),
-            matching: find.byKey(rowKey),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('addon-wanxiang')),
-            matching: find.byKey(rowKey),
-          ),
-          findsNothing,
-        );
-        c.wanxiangGrammar = WanxiangGrammarStatusDto(
-          available: false,
-          installed: false,
-          version: '',
-          size: BigInt.zero,
-          enabledPackages: const [],
-        );
-        await _pump(tester, c);
-        expect(find.byKey(rowKey), findsNothing);
-      }
-      // The default variants remain visible without Wanxiang Pinyin installed.
-      final c = _GrammarController(BridgePlatform.macOs)..wanxiang = null;
+  testWidgets('models section shows Wanxiang on every platform with Octagram', (
+    tester,
+  ) async {
+    for (final platform in BridgePlatform.values) {
+      final c = _GrammarController(platform);
       addTearDown(c.dispose);
       await _pump(tester, c);
-      expect(find.byKey(rowKey), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('grammar-model-wanxiang-lts-zh-hant')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const ValueKey('grammar-model-zh-hans-t-essay-bgw')),
+        find.descendant(
+          of: find.byKey(const ValueKey('addon-models')),
+          matching: find.byKey(rowKey),
+        ),
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('grammar-model-zh-hant-t-essay-bgw')),
+        find.descendant(
+          of: schemeCard('wanxiang'),
+          matching: find.byKey(rowKey),
+        ),
         findsNothing,
       );
-      final title = find.byKey(
-        const ValueKey('model-variant-title-wanxiang-lts-zh-hans'),
+      c.wanxiangGrammar = WanxiangGrammarStatusDto(
+        available: false,
+        installed: false,
+        version: '',
+        size: BigInt.zero,
+        enabledPackages: const [],
       );
-      await tester.ensureVisible(title);
-      await tester.tap(title);
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('model-variant-wanxiang-lts-zh-hant')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('grammar-model-wanxiang-lts-zh-hant')),
-        findsOneWidget,
-      );
-    },
-  );
+      await _pump(tester, c);
+      expect(find.byKey(rowKey), findsNothing);
+    }
+    // The default variants remain visible without Wanxiang Pinyin installed.
+    final c = _GrammarController(BridgePlatform.macOs)..wanxiang = null;
+    addTearDown(c.dispose);
+    await _pump(tester, c);
+    expect(find.byKey(rowKey), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('grammar-model-wanxiang-lts-zh-hant')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('grammar-model-zh-hans-t-essay-bgw')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('grammar-model-zh-hant-t-essay-bgw')),
+      findsNothing,
+    );
+    final title = find.byKey(
+      const ValueKey('model-variant-title-wanxiang-lts-zh-hans'),
+    );
+    await tester.ensureVisible(title);
+    await tester.tap(title);
+    await tester.pumpAndSettle();
+    await tapMenuLine(tester, '万象·繁体');
+    expect(
+      find.byKey(const ValueKey('grammar-model-wanxiang-lts-zh-hant')),
+      findsOneWidget,
+    );
+  });
 
   testWidgets('grammar row downloads, deletes and only cancels the download', (
     tester,
@@ -603,6 +596,9 @@ void main() {
     await _pump(tester, c);
     expect(action('1.0 KB'), findsOneWidget);
     await tester.tap(action('卸载'));
+    await tester.pumpAndSettle();
+    expect(c.actions, ['grammar:true']);
+    await answer(tester, '卸载');
     expect(c.actions.last, 'grammar:false');
 
     final idleHeight = tester.getSize(row).height;
@@ -618,18 +614,19 @@ void main() {
         message: '40%',
       );
       await _pump(tester, c);
-      final button = tester.widget<ActionButton>(
-        find.descendant(of: row, matching: find.byType(ActionButton)),
+      final downloading = stage == 'wanxiang-grammar-download';
+      final bar = find.descendant(of: row, matching: find.byType(AppProgress));
+      expect(bar, downloading ? findsOneWidget : findsNothing);
+      if (downloading) expect(tester.widget<AppProgress>(bar).value, .4);
+      final button = tester.widget<AppButton>(
+        find.descendant(of: row, matching: find.byType(AppButton)),
       );
-      expect(
-        button.label,
-        stage == 'wanxiang-grammar-download' ? '取消 40%' : '部署中… 40%',
-      );
-      expect(button.onPress != null, stage == 'wanxiang-grammar-download');
-      expect(button.loading, stage == 'wanxiang-grammar-deploy');
-      // Inline button progress never increases card height.
+      expect(button.label, downloading ? '取消' : '部署中… 40%');
+      expect(button.busy, !downloading);
+      expect(button.onPress != null, downloading);
+      // The progress never increases the card height.
       expect(tester.getSize(row).height, idleHeight);
-      if (button.onPress != null) await tester.tap(find.byWidget(button));
+      if (downloading) await tester.tap(find.byWidget(button));
     }
     expect(c.actions.last, 'cancel');
     await tester.pumpWidget(const SizedBox.shrink());
@@ -696,8 +693,6 @@ void main() {
       }
 
       await pumpSchemes();
-      final moreButtons = find.byIcon(AppIcons.dots);
-      expect(moreButtons, findsNWidgets(2));
 
       c.schemaModels[('keytao', 'keytao-yjl')] =
           AppController.wanxiangHansModelId;
@@ -774,20 +769,10 @@ void main() {
           ),
         ],
       );
-      await tester.tap(moreButtons.first);
-      await tester.pumpAndSettle();
-      final cloudItem = find.byKey(
-        const ValueKey('schema-model-settings-keytao'),
-      );
-      expect(cloudItem, findsOneWidget);
-      expect(
-        find.descendant(of: cloudItem, matching: find.text('语法模型')),
-        findsOneWidget,
-      );
-      await tester.tap(cloudItem);
-      await tester.pumpAndSettle();
-      expect(find.text('键道6语句流'), findsOneWidget);
-      expect(tester.widget<AppDialog>(find.byType(AppDialog)).title, '语法模型');
+      await openSchemeMenu(tester, 'keytao');
+      await tapMenuLine(tester, '语法模型');
+      expect(find.text('键道6语句流　keytao-yjl'), findsOneWidget);
+      expect(tester.widget<DialogPane>(find.byType(DialogPane)).title, '语法模型');
       expect(
         find.byKey(const ValueKey('model-parameters-zh-hans-t-essay-bgw')),
         findsNothing,
@@ -800,36 +785,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(c.actions, ['model:zh-hans-t-essay-bgw:true']);
       final reranker = rerankerChoice('metasequoia-4m');
+      await tester.ensureVisible(reranker);
       await tester.tap(reranker);
       await tester.pumpAndSettle();
       expect(c.actions.last, 'rerank:keytao:keytao-yjl:metasequoia-4m:true');
-      await tester.tap(
-        find.byKey(const ValueKey('grammar-model-option-keytao-off')),
-      );
+      final off = find.byKey(const ValueKey('grammar-model-option-keytao-off'));
+      await tester.ensureVisible(off);
+      await tester.tap(off);
       await tester.pumpAndSettle();
       expect(c.actions.last, 'schema-model:keytao:keytao-yjl:off');
       await tester.tap(find.byKey(const ValueKey('model-schema-selector')));
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('edit-model-schema-keytao-dz')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const ValueKey('edit-model-schema-easy_en')),
-        findsNothing,
-      );
-      await tester.tap(find.byKey(const ValueKey('edit-model-schema-keytao')));
-      await tester.pumpAndSettle();
-      expect(tester.widget<FItem>(reranker).semanticsChecked, false);
+      expect(menuLine('键道6语句流　keytao-yjl'), findsOneWidget);
+      expect(find.textContaining('keytao-dz'), findsNothing);
+      expect(find.textContaining('easy_en'), findsNothing);
+      await tapMenuLine(tester, '键道6　keytao');
+      expect(tester.widget<RadioLine>(reranker).selected, false);
       await tester.tap(
         find.byKey(const ValueKey('model-parameters-metasequoia-4m')),
       );
       await tester.pumpAndSettle();
       for (final key in ['max_sentences', 'sentence_cutoff_percent']) {
-        final slider = tester.widget<SliderSetting>(
-          find.byKey(ValueKey('model-parameter-$key')),
-        );
-        expect(slider.onChanged, isNull);
+        expect(slider(tester, key).onChanged, isNull);
       }
       expect(find.textContaining('当前方案未使用脚本翻译器，此项不可调'), findsNWidgets(2));
       expect(find.text('保存'), findsNothing);
@@ -846,20 +823,16 @@ void main() {
         find.byKey(const ValueKey('model-parameters-wanxiang-lts-zh-hans')),
       );
       await tester.pumpAndSettle();
-      expect(find.text('输入方案 · 键道6'), findsOneWidget);
+      expect(find.textContaining('输入方案 · 键道6\n'), findsOneWidget);
       for (final (key, supported) in [
         ('max_homophones', false),
         ('max_homographs', true),
       ]) {
-        final slider = tester.widget<SliderSetting>(
-          find.byKey(ValueKey('model-parameter-$key')),
-        );
-        expect(slider.onChanged != null, supported);
+        expect(slider(tester, key).onChanged != null, supported);
       }
       await tester.tap(
-        find.descendant(
-          of: find.widgetWithText(SwitchSetting, '上文联想'),
-          matching: find.byType(FSwitch),
+        find.byWidgetPredicate(
+          (widget) => widget is AppSwitch && widget.label == '上文联想',
         ),
       );
       await tester.pumpAndSettle();
@@ -880,14 +853,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Single-schema packages still identify the schema being edited.
-      await tester.tap(moreButtons.last);
-      await tester.pumpAndSettle();
-      final localItem = find.byKey(
-        const ValueKey('schema-model-settings-local-demo'),
-      );
-      expect(localItem, findsOneWidget);
-      await tester.tap(localItem);
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, 'local-demo');
+      await tapMenuLine(tester, '语法模型');
       expect(find.byKey(const ValueKey('model-schema-selector')), findsNothing);
       expect(find.text('local-demo'), findsOneWidget);
       await tester.tap(
@@ -908,12 +875,9 @@ void main() {
       // In Libjd mode, the switch is hidden.
       c.inputEngine = 'libjd_engine';
       await pumpSchemes();
-      await tester.tap(moreButtons.first);
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('schema-model-settings-keytao')),
-        findsNothing,
-      );
+      await openSchemeMenu(tester, 'keytao');
+      expect(menuLine('仓库地址'), findsOneWidget);
+      expect(menuLine('语法模型'), findsNothing);
     },
   );
 
@@ -983,21 +947,21 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    Future<void> selectSchema(String id) async {
+    Future<void> selectSchema(String label) async {
       await press('model-schema-selector');
-      await press('edit-model-schema-$id');
+      await tapMenuLine(tester, label);
     }
 
     bool checked(String id) => tester
-        .widget<FItem>(lookup('grammar-model-option-$key-$id'))
-        .semanticsChecked!;
+        .widget<RadioLine>(lookup('grammar-model-option-$key-$id'))
+        .selected;
     await _pump(tester, c);
     await tester.pumpAndSettle();
     await press('model-shelf-settings');
-    await press('model-shelf-package-$key');
+    await tapMenuLine(tester, '双方案');
     expect(
       find.text(
-        '默认开启 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
+        '默认引用 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
       ),
       findsOneWidget,
     );
@@ -1014,22 +978,82 @@ void main() {
     await press('grammar-model-option-$key-off');
     expect(c.schemaModels[(key, 'a')], '@off');
     expect(checked('off'), true);
-    await selectSchema('b');
+    await selectSchema('副方案　b');
     expect(find.text('默认关闭 · 此输入方案未引用语法模型'), findsOneWidget);
     expect(find.text('随包但此方案未引用的模型（2）'), findsOneWidget);
     expect(checked('default'), true);
     await press('grammar-model-option-$key-$shared');
     expect(checked(shared), true);
-    await selectSchema('c');
+    await selectSchema('缺文件方案　c');
     expect(find.text('缺少模型文件 · missing/word.gram'), findsOneWidget);
     expect(checked('default'), true);
-    await selectSchema('a');
+    await selectSchema('主方案　a');
     expect(checked('off'), true);
     await press('grammar-model-option-$key-default');
     expect(checked('default'), true);
     expect(checked('off'), false);
     expect(c.actions.last, 'schema-model:$key:a:@default');
     expect(c.schemaModels, {(key, 'b'): shared});
+  });
+
+  testWidgets('a scheme without a model file can go back to its default', (
+    tester,
+  ) async {
+    const key = 'local-plain';
+    const shared = AppController.wanxiangHansModelId;
+    final c = _GrammarController(BridgePlatform.macOs)
+      ..installedPackages = const [
+        InstalledPackageDto(
+          schemeKey: key,
+          displayName: '无模型方案',
+          source: 'local',
+          active: false,
+          hasPackageZip: true,
+        ),
+      ]
+      ..grammarModels = GrammarModelsOverviewDto(
+        available: true,
+        packageModels: const {},
+        models: [
+          GrammarModelItemDto(
+            id: shared,
+            name: '万象',
+            shortName: '万象',
+            description: '',
+            repoUrl: '',
+            installed: true,
+            version: 'LTS',
+            size: BigInt.one,
+          ),
+        ],
+      );
+    addTearDown(c.dispose);
+    c.importedSchemas[key] = const [
+      PackageSchemaDto(
+        id: 'a',
+        name: '主方案',
+        selected: true,
+        bundledModelFiles: {},
+      ),
+    ];
+    await _pump(tester, c);
+    await tester.pumpAndSettle();
+    await showAllSchemes(tester);
+    await openSchemeMenu(tester, key);
+    await tapMenuLine(tester, '语法模型');
+    Finder option(String id) =>
+        find.byKey(ValueKey('grammar-model-option-$key-$id'));
+    bool checked(String id) => tester.widget<RadioLine>(option(id)).selected;
+    expect(option('default'), findsOneWidget);
+    expect(checked('default'), isTrue);
+    expect(checked('off'), isFalse);
+    for (final id in [shared, 'default']) {
+      await tester.ensureVisible(option(id));
+      await tester.tap(option(id));
+      await tester.pumpAndSettle();
+      expect(checked(id), isTrue);
+    }
+    expect(c.actions.last, 'schema-model:$key:a:@default');
   });
 
   testWidgets(
@@ -1069,21 +1093,9 @@ void main() {
       await _pump(tester, c);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('addon-models')), findsNothing);
-      final all = find.byKey(const ValueKey('scheme-tag-all'));
-      await tester.ensureVisible(all);
-      await tester.tap(all);
-      await tester.pumpAndSettle();
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('shelf-scheme-$key')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('schema-model-settings-$key')),
-      );
-      await tester.pumpAndSettle();
+      await showAllSchemes(tester);
+      await openSchemeMenu(tester, key);
+      await tapMenuLine(tester, '语法模型');
       expect(
         find.textContaining('默认引用 · dict/model.gram · ${formatLogBytes(size)}'),
         findsOneWidget,
@@ -1091,8 +1103,7 @@ void main() {
       expect(find.textContaining('当前平台未加载语法模型插件'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('model-schema-selector')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('edit-model-schema-missing')));
-      await tester.pumpAndSettle();
+      await tapMenuLine(tester, 'missing/model　missing');
       expect(
         find.textContaining('缺少模型文件 · missing/model.gram'),
         findsOneWidget,
@@ -1118,7 +1129,7 @@ void main() {
       expect(rerankerChoice('metasequoia-4m'), findsNothing);
       expect(rerankerChoice('metasequoia-25m'), findsNothing);
       expect(
-        find.descendant(of: find.byType(AppDialog), matching: find.text('下载')),
+        find.descendant(of: find.byType(DialogPane), matching: find.text('下载')),
         findsNothing,
       );
       expect(c.actions, isEmpty);
@@ -1163,29 +1174,20 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    for (final (card, key) in [
-      ('addon-wanxiang', 'wanxiang'),
-      ('addon-rime-mint', 'rime_mint'),
-      ('addon-rime-frost', 'rime_frost'),
-      ('addon-rime-lssp', 'triple_pinyin_lssp'),
+    for (final key in [
+      'wanxiang',
+      'rime_mint',
+      'rime_frost',
+      'triple_pinyin_lssp',
     ]) {
-      final more = find.descendant(
-        of: find.byKey(ValueKey(card)),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      final menu = find.byKey(ValueKey('schema-model-settings-$key'));
-      expect(menu, findsOneWidget, reason: key);
-      await tester.tap(menu);
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, key);
+      await tapMenuLine(tester, '语法模型');
       final prefix = 'grammar-model-option-$key';
       final off = find.byKey(ValueKey('$prefix-off'));
       final option = find.byKey(ValueKey('$prefix-$model'));
       final enabled = key == 'rime_mint';
-      expect(tester.widget<FItem>(option).semanticsChecked, enabled);
-      expect(tester.widget<FItem>(off).semanticsChecked, !enabled);
+      expect(tester.widget<RadioLine>(option).selected, enabled);
+      expect(tester.widget<RadioLine>(off).selected, !enabled);
       await tester.tap(enabled ? off : option);
       await tester.pumpAndSettle();
       expect(
@@ -1197,9 +1199,7 @@ void main() {
     }
   });
 
-  testWidgets('model shelf aligns cards and reports live catalogue size', (
-    tester,
-  ) async {
+  testWidgets('model shelf reports the live catalogue size', (tester) async {
     final c = _GrammarController(BridgePlatform.macOs)
       ..grammarModels = GrammarModelsOverviewDto(
         available: true,
@@ -1218,7 +1218,8 @@ void main() {
             id: AppController.rerankerModelId,
             name: 'Reranker',
             shortName: 'Reranker',
-            description: 'This model uses context to rank complete suggestions. '
+            description:
+                'This model uses context to rank complete suggestions. '
                 'It preserves the order of exact dictionary matches and can run '
                 'alongside sentence composition.',
             repoUrl: '',
@@ -1235,7 +1236,6 @@ void main() {
     final reranker = find.byKey(
       const ValueKey('grammar-model-${AppController.rerankerModelId}'),
     );
-    expect(tester.getSize(model).height, tester.getSize(reranker).height);
     expect(
       find.descendant(
         of: model,
@@ -1245,13 +1245,15 @@ void main() {
     );
     final download = find.descendant(
       of: model,
-      matching: find.widgetWithText(ActionButton, AppStrings.download),
+      matching: find.widgetWithText(AppButton, AppStrings.download),
     );
-    final uninstall = find.descendant(
-      of: reranker,
-      matching: find.widgetWithText(ActionButton, AppStrings.uninstall),
+    expect(
+      find.descendant(
+        of: reranker,
+        matching: find.widgetWithText(AppButton, AppStrings.uninstall),
+      ),
+      findsOneWidget,
     );
-    expect(tester.getRect(download).bottom, tester.getRect(uninstall).bottom);
     await tester.ensureVisible(download);
     await tester.tap(download);
     await tester.pumpAndSettle();
@@ -1259,7 +1261,7 @@ void main() {
   });
 
   testWidgets(
-    'downloading a cloud scheme keeps card height unchanged and puts cancel on button',
+    'downloading a cloud scheme keeps card height unchanged and can be cancelled',
     (tester) async {
       final c = _GrammarController(BridgePlatform.macOs);
       addTearDown(c.dispose);
@@ -1273,19 +1275,11 @@ void main() {
           KeyTaoTheme(
             platform: c.info.platform,
             home: FScaffold(
-              child: HairlineGridSection(
-                columnCount: 2,
-                children: [
-                  HairlineGridCell(
-                    child: SchemePackageRow(controller: c, schemeKey: 'keydo'),
-                  ),
-                  HairlineGridCell(
-                    child: SchemePackageRow(
-                      controller: c,
-                      schemeKey: 'snow_jiandao',
-                    ),
-                  ),
-                ],
+              child: Center(
+                child: SizedBox(
+                  width: 300,
+                  child: SchemePackageRow(controller: c, schemeKey: 'keydo'),
+                ),
               ),
             ),
           ),
@@ -1309,12 +1303,15 @@ void main() {
       await pumpCard();
 
       expect(tester.getSize(card).height, closeTo(idleHeight, 1.0));
-      final cancelBtn = find.descendant(
-        of: card,
-        matching: find.widgetWithText(ActionButton, '取消 35%'),
+      expect(
+        tester
+            .widget<AppProgress>(
+              find.descendant(of: card, matching: find.byType(AppProgress)),
+            )
+            .value,
+        .35,
       );
-      expect(cancelBtn, findsOneWidget);
-      await tester.tap(cancelBtn);
+      await tester.tap(schemeButton('keydo', '取消'));
       await tester.pumpAndSettle();
       expect(c.actions.last, 'cancel-scheme-download');
     },

@@ -125,7 +125,8 @@ pub fn claim_lua_action(control_root: &Path) -> Option<LuaActionRequest> {
 
 /// Persist a claimed Lua action at `control_root/.keytao-pending-action.json` so
 /// the Flutter app can pick it up on launch, focus, or resume even without URL args.
-pub fn stage_pending_app_action(control_root: &Path, request: &LuaActionRequest) {
+#[cfg(test)]
+pub(crate) fn stage_pending_app_action(control_root: &Path, request: &LuaActionRequest) {
     let path = control_root.join(PENDING_APP_ACTION_FILE);
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return;

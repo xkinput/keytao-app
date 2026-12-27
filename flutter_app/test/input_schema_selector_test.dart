@@ -1,13 +1,17 @@
-import 'package:flutter/material.dart';
+import 'dart:ui' show SemanticsRole;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 const _schemas = [
@@ -18,10 +22,15 @@ const _schemas = [
 ];
 
 class _SchemaController extends ViewController {
-  _SchemaController() : super(BridgePlatform.macOs) {
+  _SchemaController([super.platform = BridgePlatform.macOs]) {
     appUpdate = null;
     schemas = _schemas;
     currentSchemaId = 'keytao_single';
+  }
+
+  void update(VoidCallback change) {
+    change();
+    notifyListeners();
   }
 
   final selections = <String>[];
@@ -64,6 +73,12 @@ class _SchemaCore extends FakeCore {
   }
 }
 
+/// The lines of the open menu.
+Iterable<String> _lines(WidgetTester tester) => tester
+    .widgetList<Pressable>(find.byType(Pressable))
+    .where((line) => line.role == SemanticsRole.menuItemRadio)
+    .map((line) => line.label);
+
 void main() {
   testWidgets(
     'header uses current schema and lists only ordered schema names',
@@ -92,22 +107,8 @@ void main() {
       );
       await tester.tap(selector);
       await tester.pumpAndSettle();
-      expect(
-        tester
-            .widgetList<Text>(
-              find.descendant(
-                of: find.byType(FItem),
-                matching: find.byType(Text),
-              ),
-            )
-            .map((text) => text.data),
-        _schemas.map((schema) => schema.name),
-      );
-      final chosen = find.descendant(
-        of: find.byType(FItem),
-        matching: find.text('键道6·并击'),
-      );
-      await tester.tap(chosen);
+      expect(_lines(tester), _schemas.map((schema) => schema.name));
+      await tester.tap(menuLine('键道6·并击'));
       await tester.pumpAndSettle();
       expect(c.selections, ['keytao_chord']);
       expect(
@@ -189,37 +190,66 @@ void main() {
       await tester.tap(selector);
       await tester.pumpAndSettle();
 
-      expect(
-        tester
-            .widgetList<Text>(
-              find.descendant(
-                of: find.byType(FItem),
-                matching: find.byType(Text),
-              ),
-            )
-            .map((text) => text.data),
-        ['🌟🐈', '键道6', '键道6单字', 'Easy English'],
-      );
+      expect(_lines(tester), ['🌟🐈', '键道6', '键道6单字', 'Easy English']);
 
-      await tester.tap(
-        find.descendant(of: find.byType(FItem), matching: find.text('键道6单字')),
-      );
+      await tester.tap(menuLine('键道6单字'));
       await tester.pumpAndSettle();
       expect(c.packageSelections, ['keytao:keytao_dz']);
       await tester.tap(selector);
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.descendant(
-          of: find.byType(FItem),
-          matching: find.text('Easy English'),
-        ),
-      );
+      await tester.tap(menuLine('Easy English'));
       await tester.pumpAndSettle();
       expect(c.packageSelections.last, 'easy_en:easy_en');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('the open sheet of a phone follows the current schema and jobs', (
+    tester,
+  ) async {
+    final c = _SchemaController(BridgePlatform.ios);
+    addTearDown(c.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: c.info.platform,
+        home: ListenableBuilder(
+          listenable: c,
+          builder: (_, _) => FScaffold(child: InputPage(controller: c)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('current-schema-selector')));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsOneWidget);
+    expect(menuLineChecked(tester, '键道6·单字'), isTrue);
+
+    // Changed from the keyboard.
+    c.update(() => c.currentSchemaId = 'keytao_chord');
+    await tester.pumpAndSettle();
+    expect(menuLineChecked(tester, '键道6·单字'), isFalse);
+    expect(menuLineChecked(tester, '键道6·并击'), isTrue);
+
+    // A deployment starts by itself.
+    c.update(() => c.busy = true);
+    await settle(tester);
+    expect(menuLineEnabled(tester, '万象拼音'), isFalse);
+    await tester.tap(menuLine('万象拼音'));
+    await settle(tester);
+    expect(find.byType(DialogPane), findsOneWidget);
+    expect(c.selections, isEmpty);
+
+    c.update(() => c.busy = false);
+    await settle(tester);
+    await tester.tap(menuLine('万象拼音'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsNothing);
+    expect(c.selections, ['wanxiang']);
+  });
 
   test(
     'schema refresh follows IME changes and selection does not deploy',

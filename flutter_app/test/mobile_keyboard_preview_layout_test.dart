@@ -1,8 +1,12 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -201,4 +205,78 @@ void main() {
     },
     variant: platform,
   );
+
+  testWidgets('the default look keeps its own bubble, arrow and selection', (
+    tester,
+  ) async {
+    final themes =
+        jsonDecode(
+              utf8.decode(
+                gzip.decode(
+                  File('test/fixtures/themes.json.gz').readAsBytesSync(),
+                ),
+              ),
+            )['themes']
+            as List;
+    final look = themes.firstWhere(
+      (theme) => theme['id'] == 'keytao.standard',
+    )['light'];
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.android,
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 390,
+            child: MobileKeyboardPreview(
+              theme: look as Map<String, dynamic>,
+              schemeName: '键道6',
+              showCandidates: true,
+              candidates: const [(text: '这', comment: 'zhè')],
+              pressedKey: 'g',
+              shifted: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final bubble = tester.widget<Container>(
+      find.byKey(const ValueKey('keyboard-preview-bubble')),
+    );
+    expect((bubble.decoration! as BoxDecoration).gradient, isNotNull);
+    expect((bubble.child! as Text).data, 'G');
+    expect(find.text('换行'), findsNothing);
+    expect(find.byIcon(AppIcons.cornerDownLeft), findsOneWidget);
+
+    // A solid color beside the gradient would dim it, because both are translucent.
+    final decorations = tester
+        .widgetList<Container>(find.byType(Container))
+        .map((container) => container.decoration)
+        .whereType<BoxDecoration>()
+        .where((decoration) => decoration.gradient != null);
+    expect(decorations.length, greaterThan(30));
+    for (final decoration in decorations) {
+      expect(decoration.color?.a ?? 1, 1);
+    }
+    // Only the theme editor outlines a key.
+    final pressed = tester.widget<Container>(
+      find.byKey(const ValueKey('keyboard-preview-key-g')),
+    );
+    expect((pressed.foregroundDecoration! as BoxDecoration).border, isNull);
+  }, variant: platform);
+
+  test('a gradient can fill a box without a size', () {
+    final gradient = themePreviewGradient({
+      'backgroundGradient': [
+        for (final red in [0, 128, 255])
+          {'red': red, 'green': 0, 'blue': 0, 'alpha': 255},
+      ],
+      'backgroundGradientAngle': 135,
+    })!;
+    for (final size in const [Size.zero, Size(0, 40), Size(40, 0)]) {
+      expect(() => gradient.createShader(Offset.zero & size), returnsNormally);
+    }
+  });
 }

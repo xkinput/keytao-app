@@ -341,9 +341,6 @@ class KeytaoImeEngine(context: Context) {
     }
 
     @Synchronized
-    fun rawInput(): String? = KeytaoNativeBridge.rawInput(session)
-
-    @Synchronized
     fun candidateWordTarget(index: Int): CandidateWordTarget? {
         if (!nativeReady || session == 0L || index < 0) return null
         return runCatching {

@@ -282,50 +282,6 @@ public struct KeyTaoKeySpec: Codable, Equatable {
         self.stack = stack
         self.stackItemHeight = stackItemHeight
     }
-
-    public func displayLabel(asciiMode: Bool, shiftState: KeyTaoShiftState) -> String {
-        let base = asciiMode ? (asciiLabel ?? label) : label
-        guard shiftState != .off, base.count == 1, base.range(of: "[a-z]", options: .regularExpression) != nil else {
-            return base
-        }
-        return base.uppercased()
-    }
-
-    public func primaryCommand(asciiMode: Bool, shiftState: KeyTaoShiftState) -> KeyTaoKeyCommand {
-        if asciiMode, let asciiAction {
-            return asciiAction
-        }
-        if let action {
-            return action
-        }
-
-        let baseValue = asciiMode ? (asciiValue ?? value ?? label) : (rimeValue ?? value ?? label)
-        let value = shiftedValue(baseValue, shiftState: shiftState)
-        if !asciiMode, let rimeValue {
-            return KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: rimeValue, fallbackValue: self.value ?? label)
-        }
-        return KeyTaoKeyCommand.input(value)
-    }
-
-    public func longPressCommand(asciiMode: Bool) -> KeyTaoKeyCommand? {
-        if asciiMode, let asciiLongPress {
-            return asciiLongPress
-        }
-        if let longPress {
-            return longPress
-        }
-        if let hint, hint.count == 1 {
-            return .input(hint)
-        }
-        return nil
-    }
-
-    private func shiftedValue(_ value: String, shiftState: KeyTaoShiftState) -> String {
-        guard shiftState != .off, value.count == 1, value.range(of: "[a-z]", options: .regularExpression) != nil else {
-            return value
-        }
-        return value.uppercased()
-    }
 }
 
 public enum KeyTaoEnterKeyBehavior {
@@ -1424,6 +1380,16 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     )
 }
 
+func withOptionalCString<Result>(
+    _ value: String?,
+    _ body: (UnsafePointer<CChar>?) -> Result
+) -> Result {
+    if let value {
+        return value.withCString { body($0) }
+    }
+    return body(nil)
+}
+
 enum KeyTaoIOSKeyboardConfigResolver {
     static func resolveJson(userKeyboardPath: String?) -> String? {
         let ptr: UnsafeMutablePointer<CChar>? = withOptionalCString(userKeyboardPath) { userPtr in
@@ -1435,16 +1401,6 @@ enum KeyTaoIOSKeyboardConfigResolver {
         defer { keytao_free_string(ptr) }
         let json = String(cString: ptr)
         return json.isEmpty ? nil : json
-    }
-
-    private static func withOptionalCString<Result>(
-        _ value: String?,
-        _ body: (UnsafePointer<CChar>?) -> Result
-    ) -> Result {
-        if let value {
-            return value.withCString { body($0) }
-        }
-        return body(nil)
     }
 }
 

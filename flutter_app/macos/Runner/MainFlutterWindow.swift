@@ -364,13 +364,9 @@ class MainFlutterWindow: NSWindow {
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = false
     panel.resolvesAliases = true
-    if #available(macOS 11.0, *) {
-      let sevenZip = UTType(filenameExtension: "7z")
-        ?? UTType(importedAs: "org.7-zip.7-zip-archive", conformingTo: .archive)
-      panel.allowedContentTypes = [.zip, sevenZip]
-    } else {
-      panel.allowedFileTypes = ["zip", "7z"]
-    }
+    let sevenZip = UTType(filenameExtension: "7z")
+      ?? UTType(importedAs: "org.7-zip.7-zip-archive", conformingTo: .archive)
+    panel.allowedContentTypes = [.zip, sevenZip]
     panel.beginSheetModal(for: self) { response in
       guard response == .OK, let url = panel.url else {
         result(nil)

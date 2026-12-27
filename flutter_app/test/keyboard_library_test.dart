@@ -1,320 +1,32 @@
-import 'dart:convert';
+import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:forui/forui.dart';
+import 'package:forui/forui.dart' show FScaffold;
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/keyboard_editor_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
-import 'package:keytao/src/ui/shell.dart';
-import 'package:keytao/src/ui/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
+import 'keyboard_fixture.dart';
 import 'view_fixture.dart';
+
+const _phone = Size(420, 860);
 
 Widget _testApp(Widget child) => KeyTaoTheme(
   platform: BridgePlatform.android,
   home: FScaffold(child: child),
 );
 
-String _sampleLayoutJson({
-  required String id,
-  required String name,
-  bool hasMnemonics = false,
-  bool withRowSpan = false,
-}) => jsonEncode({
-  'id': id,
-  'name': name,
-  'hasMnemonics': hasMnemonics,
-  'numberRow': withRowSpan ? 'embedded' : 'auto',
-  'keyGroups': {
-    'row1': {
-      'light': {'background': '#F5DEB3', 'foreground': '#263442'},
-      'dark': {'background': '#4A3F2B', 'foreground': '#F5E9D3'},
-    },
-  },
-  'height': 266,
-  'candidateBarHeight': 52,
-  'horizontalGap': 4,
-  'verticalGap': 5,
-  'outerInset': 5,
-  'maxKeyHeight': 54,
-  'rows': withRowSpan
-      ? [
-          [
-            {'label': '1', 'value': '1'},
-            {'label': '2', 'value': '2'},
-          ],
-          [
-            {
-              'label': '，',
-              'rowSpan': 2,
-              'stack': [
-                {'label': '，'},
-                {'label': '。'},
-              ],
-            },
-            {
-              'label': 'b',
-              'group': 'row1',
-              'slots': {
-                'topLeft': 'Q',
-                'topCenter': 'ˉ',
-                'bottomCenter': 'a,an,ang 一',
-              },
-            },
-          ],
-          [
-            {
-              'label': 'd',
-              'slots': {'topLeft': 'A', 'bottomCenter': 'ia,ian,iang'},
-            },
-          ],
-        ]
-      : [
-          [
-            {
-              'label': 'q',
-              'value': 'q',
-              'hint': '1',
-              if (hasMnemonics)
-                'mnemonic': {
-                  'top': 'zh',
-                  'bottomLines': ['iu ua'],
-                  'tone': 'outer',
-                },
-            },
-            {'label': 'w', 'value': 'w', 'hint': '2'},
-          ],
-          [
-            {
-              'label': '数',
-              'hint': '符',
-              'action': {'type': 'keyboardMode', 'value': 'numbers'},
-            },
-            {
-              'label': '空格',
-              'weight': 3.5,
-              'action': {'type': 'space'},
-            },
-          ],
-        ],
-  'numberRows': [
-    [
-      {'label': '1', 'value': '1'},
-      {'label': '2', 'value': '2'},
-      {
-        'label': '返回',
-        'action': {'type': 'keyboardMode', 'value': 'back'},
-      },
-    ],
-  ],
-  'symbolRows': [
-    [
-      {'label': '，', 'value': '，'},
-      {'label': '。', 'value': '。'},
-    ],
-  ],
-});
-
-class _KeyboardTestController extends ViewController {
-  _KeyboardTestController([super.platform = BridgePlatform.android]);
-
-  final List<String> appliedIds = [];
-  final List<(String id, String layoutJson)> savedDocuments = [];
-  final List<List<Map<String, dynamic>>> savedToolbarButtons = [];
-  final Map<String, String> documents = {};
-
-  @override
-  Future<bool> saveMobileToolbarButtons(
-    List<Map<String, dynamic>> buttons,
-  ) async {
-    final copy = [
-      for (final b in buttons)
-        jsonDecode(jsonEncode(b)) as Map<String, dynamic>,
-    ];
-    mobileToolbarButtons = copy;
-    savedToolbarButtons.add(copy);
-    notifyListeners();
-    return true;
-  }
-
-  @override
-  Future<bool> applyKeyboardProfile(String id) async {
-    appliedIds.add(id);
-    keyboards = [
-      for (final kb in keyboards)
-        KeyboardSummaryDto(
-          id: kb.id,
-          name: kb.name,
-          description: kb.description,
-          builtIn: kb.builtIn,
-          current: kb.id == id,
-          hasMnemonics: kb.hasMnemonics,
-          recommendedSchemas: kb.recommendedSchemas,
-          previewLayoutJson: kb.previewLayoutJson,
-        ),
-    ];
-    recommendedKeyboards = keyboards
-        .where((kb) => recommendedKeyboards.any((rec) => rec.id == kb.id))
-        .toList();
-    pendingRecommendedKeyboards = [];
-    notifyListeners();
-    return true;
-  }
-
-  @override
-  Future<KeyboardDocumentDto> getKeyboardDocument(String id) async {
-    final kb = keyboards.firstWhere((k) => k.id == id);
-    return KeyboardDocumentDto(
-      id: kb.id,
-      name: kb.name,
-      description: kb.description,
-      builtIn: kb.builtIn,
-      current: kb.current,
-      hasMnemonics: kb.hasMnemonics,
-      recommendedSchemas: kb.recommendedSchemas,
-      layoutJson: documents[id] ?? kb.previewLayoutJson,
-    );
-  }
-
-  @override
-  Future<KeyboardSummaryDto> saveKeyboardDocument(
-    String id,
-    String layoutJson, {
-    bool apply = true,
-  }) async {
-    savedDocuments.add((id, layoutJson));
-    final decoded = jsonDecode(layoutJson) as Map<String, dynamic>;
-    final nextId = id.startsWith('keytao.') ? 'my.${id.substring(7)}' : id;
-    final nextName = id.startsWith('keytao.')
-        ? '${decoded['name']}（自定义）'
-        : '${decoded['name']}';
-    documents[nextId] = layoutJson;
-    final summary = KeyboardSummaryDto(
-      id: nextId,
-      name: nextName,
-      description: decoded['description'] as String?,
-      builtIn: false,
-      current: apply,
-      hasMnemonics: decoded['hasMnemonics'] == true,
-      recommendedSchemas: const [],
-      previewLayoutJson: layoutJson,
-    );
-    keyboards = [
-      for (final kb in keyboards)
-        if (kb.id != nextId)
-          KeyboardSummaryDto(
-            id: kb.id,
-            name: kb.name,
-            description: kb.description,
-            builtIn: kb.builtIn,
-            current: apply ? false : kb.current,
-            hasMnemonics: kb.hasMnemonics,
-            recommendedSchemas: kb.recommendedSchemas,
-            previewLayoutJson: kb.previewLayoutJson,
-          ),
-      summary,
-    ];
-    notifyListeners();
-    return summary;
-  }
-}
-
-List<KeyboardSummaryDto> _sixKeyboards({String currentId = 'keytao.qwerty26'}) =>
-    [
-      KeyboardSummaryDto(
-        id: 'keytao.qwerty26',
-        name: '标准 26 键',
-        description: '默认',
-        builtIn: true,
-        current: currentId == 'keytao.qwerty26',
-        hasMnemonics: false,
-        recommendedSchemas: const ['rime_mint'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.qwerty26',
-          name: '标准 26 键',
-        ),
-      ),
-      KeyboardSummaryDto(
-        id: 'keytao.keytao30',
-        name: '键道6 分号键盘',
-        description: '30键',
-        builtIn: true,
-        current: currentId == 'keytao.keytao30',
-        hasMnemonics: true,
-        recommendedSchemas: const ['keytao'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.keytao30',
-          name: '键道6 分号键盘',
-          hasMnemonics: true,
-        ),
-      ),
-      KeyboardSummaryDto(
-        id: 'keytao.keytao26',
-        name: '键道6 键盘',
-        description: '26键助记',
-        builtIn: true,
-        current: currentId == 'keytao.keytao26',
-        hasMnemonics: true,
-        recommendedSchemas: const ['keytao'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.keytao26',
-          name: '键道6 键盘',
-          hasMnemonics: true,
-        ),
-      ),
-      KeyboardSummaryDto(
-        id: 'keytao.keydo30',
-        name: '键道·我流',
-        description: '我流',
-        builtIn: true,
-        current: currentId == 'keytao.keydo30',
-        hasMnemonics: true,
-        recommendedSchemas: const ['keydo'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.keydo30',
-          name: '键道·我流',
-          hasMnemonics: true,
-        ),
-      ),
-      KeyboardSummaryDto(
-        id: 'keytao.lssp_3x5',
-        name: '李氏三拼 3×5',
-        description: '3x5',
-        builtIn: true,
-        current: currentId == 'keytao.lssp_3x5',
-        hasMnemonics: false,
-        recommendedSchemas: const ['triple_pinyin_lssp'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.lssp_3x5',
-          name: '李氏三拼 3×5',
-          withRowSpan: true,
-        ),
-      ),
-      KeyboardSummaryDto(
-        id: 'keytao.lssp_4x4',
-        name: '李氏三拼 4×4',
-        description: '4x4',
-        builtIn: true,
-        current: currentId == 'keytao.lssp_4x4',
-        hasMnemonics: false,
-        recommendedSchemas: const ['triple_pinyin_lssp'],
-        previewLayoutJson: _sampleLayoutJson(
-          id: 'keytao.lssp_4x4',
-          name: '李氏三拼 4×4',
-          withRowSpan: true,
-        ),
-      ),
-    ];
-
 class _RecommendationCore extends FakeCore {
-  final library = _sixKeyboards(currentId: 'keytao.keytao26');
+  final library = sixKeyboards(currentId: 'keytao.keytao26');
 
   @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
@@ -323,9 +35,8 @@ class _RecommendationCore extends FakeCore {
   @override
   Future<KeyboardSummaryDto?> crateApiCoreGetRecommendedKeyboardForSchema({
     required String schemaId,
-  }) async => library
-      .where((k) => k.recommendedSchemas.contains(schemaId))
-      .firstOrNull;
+  }) async =>
+      library.where((k) => k.recommendedSchemas.contains(schemaId)).firstOrNull;
 
   @override
   Future<void> crateApiCoreSelectSchema({required String schemaId}) async {
@@ -333,56 +44,68 @@ class _RecommendationCore extends FakeCore {
   }
 }
 
-void main() {
-  testWidgets(
-    'a symbol strip scrolls without typing and taps the visible item',
-    (tester) async {
-      final controller = ViewController(BridgePlatform.android);
-      addTearDown(controller.dispose);
-      final theme = controller.resolveCandidatePanelPreview(
-        colorScheme: UiColorSchemeDto.light,
-        accentColor: '#3B73D9',
-        fontSize: 20,
-        systemDark: false,
-      );
-      final typed = <String>[];
-      await tester.pumpWidget(
-        _testApp(
-          MobileKeyboardPreview(
-            schemeName: 'Demo',
-            theme: theme,
-            fullHeight: true,
-            showToolbar: false,
-            layoutOverride: {
-              'rows': [
-                [
-                  {
-                    'label': 'strip',
-                    'stackItemHeight': 40,
-                    'stack': [
-                      for (var i = 0; i < 8; i++)
-                        {'label': 's$i', 'value': '$i'},
-                    ],
-                  },
-                  {'label': 'a'},
-                ],
-              ],
-            },
-            onStackItemTap: (item) => typed.add(item['value'] as String),
-          ),
-        ),
-      );
-      await tester.tap(find.text('s0'));
-      await tester.drag(
-        find.byKey(const ValueKey('keyboard-preview-key-strip')),
-        const Offset(0, -550),
-      );
-      await tester.pumpAndSettle();
-      expect(typed, ['0']);
-      await tester.tap(find.text('s7').hitTestable());
-      expect(typed, ['0', '7']);
-    },
+/// Answers the clipboard. Returns what was copied.
+List<String> _clipboard(WidgetTester tester, {String? text}) {
+  final copied = <String>[];
+  final messenger = tester.binding.defaultBinaryMessenger
+    ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return call.method == 'Clipboard.getData' && text != null
+          ? {'text': text}
+          : null;
+    });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
   );
+  return copied;
+}
+
+void main() {
+  testWidgets('a symbol strip scrolls to its last item', (tester) async {
+    final controller = ViewController(BridgePlatform.android);
+    addTearDown(controller.dispose);
+    final theme = controller.resolveCandidatePanelPreview(
+      colorScheme: UiColorSchemeDto.light,
+      accentColor: '#3B73D9',
+      fontSize: 20,
+      systemDark: false,
+    );
+    await tester.pumpWidget(
+      _testApp(
+        MobileKeyboardPreview(
+          schemeName: 'Demo',
+          theme: theme,
+          fullHeight: true,
+          showToolbar: false,
+          layoutOverride: {
+            'rows': [
+              [
+                {
+                  'label': 'strip',
+                  'stackItemHeight': 40,
+                  'stack': [
+                    for (var i = 0; i < 8; i++) {'label': 's$i', 'value': '$i'},
+                  ],
+                },
+                {'label': 'a'},
+              ],
+            ],
+          },
+          onKeyTap: (_, _) {},
+        ),
+      ),
+    );
+    expect(find.text('s0').hitTestable(), findsOneWidget);
+    expect(find.text('s7').hitTestable(), findsNothing);
+    await tester.drag(
+      find.byKey(const ValueKey('keyboard-preview-key-strip')),
+      const Offset(0, -550),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('s7').hitTestable(), findsOneWidget);
+  });
   test(
     'switch keeps either recommended layout and only offers keydo for keydo',
     () async {
@@ -407,574 +130,459 @@ void main() {
       ]);
       expect(c.pendingRecommendedKeyboards, isEmpty);
       expect(await c.selectSchema('keydo'), isTrue);
-      expect(c.pendingRecommendedKeyboards.map((k) => k.id), ['keytao.keydo30']);
-    },
-  );
-
-  testWidgets(
-    'skin page manages keyboards and input settings use the selected layout',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(420, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      c.recommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
-
-      await tester.pumpWidget(
-        _testApp(
-          SizedBox(
-            height: 1350,
-            child: SingleChildScrollView(
-              child: ListenableBuilder(
-                listenable: c,
-                builder: (_, _) => SkinPage(controller: c),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Compact cards show names, recommendation tag on recommended card, and 更多键盘 button.
-      expect(
-        find.byKey(const ValueKey('keyboard-library-more-button')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('keyboard-profile-grid')),
-        findsOneWidget,
-      );
-      for (final kb in c.keyboards) {
-        expect(find.byKey(ValueKey('keyboard-card-${kb.id}')), findsOneWidget);
-        expect(find.text(kb.name), findsAtLeastNWidgets(1));
-      }
-      for (final kb in c.recommendedKeyboards) {
-        expect(
-          find.descendant(
-            of: find.byKey(ValueKey('keyboard-card-${kb.id}')),
-            matching: find.text('推荐'),
-          ),
-          findsOneWidget,
-        );
-      }
-
-      // Active keyboard is qwerty26 (no mnemonics) -> mnemonic switch hidden.
-      expect(find.text('开启键盘助记'), findsNothing);
-
-      // Tap recommended compact card directly to switch.
-      final targetCard = find.byKey(
-        const ValueKey('keyboard-card-keytao.keytao30'),
-      );
-      await tester.ensureVisible(targetCard);
-      await tester.pumpAndSettle();
-      await tester.tap(targetCard);
-      await tester.pumpAndSettle();
-      expect(c.appliedIds, ['keytao.keytao30']);
-
-      await tester.pumpWidget(_testApp(InputSettingsPage(controller: c)));
-      await tester.pumpAndSettle();
-      expect(find.text('开启键盘助记'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    '更多键盘 opens detail page with key tap editing, instant live preview, and save',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(430, 960));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      c.recommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
-      final keyboard = c.keyboards.firstWhere((item) => item.current);
-      final layout = jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
-      (layout['rows'][1] as List).add({
-        'label': '⇧',
-        'action': {'type': 'shift'},
-      });
-      final asciiRows = [
-        [
-          {'label': 'p', 'value': 'p'},
-          {'label': 'En', 'action': {'type': 'mode', 'value': 'toggle'}},
-        ],
-      ];
-      c.documents[keyboard.id] = jsonEncode({...layout, 'asciiRows': asciiRows});
-
-      await tester.pumpWidget(
-        _testApp(
-          SizedBox(
-            height: 920,
-            child: SingleChildScrollView(
-              child: ListenableBuilder(
-                listenable: c,
-                builder: (_, _) => SkinPage(controller: c),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Open keyboard detail page via 更多键盘.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('keyboard-library-more-button')),
-      );
-      await tester.tap(
-        find.byKey(const ValueKey('keyboard-library-more-button')),
-      );
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('keyboard-detail-page')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('keyboard-detail-live-preview')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('keyboard-key-inspector')),
-        findsOneWidget,
-      );
-
-      // A function key's icon is edited independently of its input action.
-      await tester.tap(find.byKey(const ValueKey('keyboard-editable-key-1-2')));
-      await tester.pumpAndSettle();
-      final iconSelect = find.byKey(const ValueKey('key-icon-select'));
-      await tester.ensureVisible(iconSelect);
-      await tester.tap(iconSelect);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('实心').last);
-      await tester.pumpAndSettle();
-      await Scrollable.ensureVisible(
-        tester.element(find.byKey(const ValueKey('keyboard-editable-key-0-1'))),
-        alignment: 0.5,
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('keyboard-editable-key-0-1')));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('第 1 行 · 第 2 键'), findsOneWidget);
-
-      // Edit key label -> live preview updates immediately!
-      await tester.enterText(find.byKey(const ValueKey('key-label-input')), 'W!');
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('keyboard-detail-live-preview')),
-          matching: find.text('W!'),
-        ),
-        findsOneWidget,
-      );
-
-      // 效果测试 mode has been removed, and toolbar settings are global (not bound to keyboards).
-      expect(find.byKey(const ValueKey('mode-test-keyboard')), findsNothing);
-      expect(find.byKey(const ValueKey('mode-toolbar-settings')), findsNothing);
-
-      // Save edited built-in keyboard -> forks and persists via controller.
-      await tester.tap(find.text('保存为自定义'));
-      await tester.pumpAndSettle();
-      expect(c.savedDocuments.length, 1);
-      expect(c.savedDocuments.first.$1, 'keytao.qwerty26');
-      final savedJson =
-          jsonDecode(c.savedDocuments.first.$2) as Map<String, dynamic>;
-      expect(savedJson['rows'][1][2]['icon'], 'filled');
-      expect(savedJson['asciiRows'], asciiRows);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'global mobile toolbar editor lives in settings and saves independently of keyboards',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(430, 960));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-
-      await tester.pumpWidget(_testApp(InputSettingsPage(controller: c)));
-      await tester.pumpAndSettle();
-
-      final openToolbarBtn = find.byKey(
-        const ValueKey('mobile-toolbar-editor-button'),
-      );
-      await tester.ensureVisible(openToolbarBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(openToolbarBtn);
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('mobile-toolbar-editor-page')),
-        findsOneWidget,
-      );
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('toolbar-preset-undo')),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('toolbar-preset-undo')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('toolbar-item-ai')), findsOneWidget);
-      expect(find.byKey(const ValueKey('toolbar-item-undo')), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('mobile-toolbar-live-preview')),
-          matching: find.text('撤销'),
-        ),
-        findsOneWidget,
-      );
-
-      await tester.tap(find.byKey(const ValueKey('toolbar-save-button')));
-      await tester.pumpAndSettle();
-      expect(c.savedToolbarButtons.length, 1);
-      expect(
-        c.savedToolbarButtons.first.map((b) => b['id']),
-        containsAll(['ai', 'undo']),
-      );
-      expect(c.savedDocuments, isEmpty);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'English letters layer can clear label, value, longPress, and alternates to empty without reverting',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(960, 860));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      final keyboard = c.keyboards.firstWhere((item) => item.current);
-      final layout =
-          jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
-      layout['asciiRows'] = [
-        [
-          {
-            'label': 'q',
-            'value': 'q',
-            'longPress': {'type': 'input', 'value': '1'},
-            'alternates': [
-              {'label': '1', 'value': '1'},
-              {
-                'label': '123',
-                'action': {'type': 'keyboardMode', 'value': 'numbers'},
-              },
-            ],
-          },
-          {'label': 'w', 'value': 'w'},
-        ],
-      ];
-      c.documents[keyboard.id] = jsonEncode(layout);
-
-      await tester.pumpWidget(
-        _testApp(
-          KeyboardDetailPage(
-            controller: c,
-            previewTheme: c.resolveCandidatePanelPreview(
-              colorScheme: UiColorSchemeDto.light,
-              accentColor: '#2563EB',
-              fontSize: 16,
-              systemDark: false,
-            ),
-            schemeName: '键道6',
-            initialKeyboardId: keyboard.id,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Switch to English mode (edits asciiRows directly).
-      await tester.tap(find.text('中文'));
-      await tester.pumpAndSettle();
-      expect(find.text('英文'), findsOneWidget);
-
-      // Clear label and value to empty strings.
-      await tester.enterText(find.byKey(const ValueKey('key-label-input')), '');
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byKey(const ValueKey('key-value-input')), '');
-      await tester.pumpAndSettle();
-
-      // Switch to 长按与候选 tab, delete the only alternate, and clear longPress to 无.
-      await tester.tap(find.byKey(const ValueKey('inspector-tab-longPress')));
-      await tester.pumpAndSettle();
-      // Delete the alternate bubble item (first trash icon inside the longPress tab).
-      final inspector = find.byKey(const ValueKey('keyboard-key-inspector'));
-      Future<void> tapVisible(Finder finder) async {
-        await tester.ensureVisible(finder);
-        await tester.pumpAndSettle();
-        await tester.tap(finder);
-        await tester.pumpAndSettle();
-      }
-
-      Finder alternateLabel(int index) => find.descendant(
-        of: find.byKey(ValueKey('alt-label-$index')),
-        matching: find.byType(EditableText),
-      );
-
-      expect(tester.widget<EditableText>(alternateLabel(0)).controller.text, '1');
-      expect(find.text('切换键盘层 (keyboardMode)'), findsOneWidget);
-      await tapVisible(find.byKey(const ValueKey('alt-down-0')));
-      expect(tester.widget<EditableText>(alternateLabel(0)).controller.text, '123');
-      expect(tester.widget<EditableText>(alternateLabel(1)).controller.text, '1');
-      await tapVisible(find.byKey(const ValueKey('alt-up-1')));
-      expect(tester.widget<EditableText>(alternateLabel(0)).controller.text, '1');
-      await tapVisible(find.byKey(const ValueKey('alt-delete-1')));
-      final trashIcons = find.descendant(
-        of: inspector,
-        matching: find.byIcon(AppIcons.trash),
-      );
-      await tester.ensureVisible(trashIcons.last);
-      await tester.pumpAndSettle();
-      await tester.tap(trashIcons.last);
-      await tester.pumpAndSettle();
-      await tapVisible(find.text('添加候选'));
-      expect(tester.widget<EditableText>(alternateLabel(0)).controller.text, '★');
-      await tapVisible(find.byKey(const ValueKey('alt-delete-0')));
-
-      // Change longPress command type dropdown to '无 / 跟随默认'.
-      final longPressSelect = find.descendant(
-        of: inspector,
-        matching: find.text('常规输入 (input)'),
-      );
-      await tester.ensureVisible(longPressSelect);
-      await tester.pumpAndSettle();
-      await tester.tap(longPressSelect);
-      await tester.pumpAndSettle();
-      final noneItem = find.text('无 / 跟随默认').last;
-      await tester.ensureVisible(noneItem);
-      await tester.pumpAndSettle();
-      await tester.tap(noneItem, warnIfMissed: false);
-      await tester.pumpAndSettle();
-
-      // Save and inspect saved asciiRows JSON.
-      await tester.tap(find.text('保存为自定义'));
-      await tester.pumpAndSettle();
-      expect(c.savedDocuments.length, 1);
-      final saved =
-          jsonDecode(c.savedDocuments.first.$2) as Map<String, dynamic>;
-      final qKey = saved['asciiRows'][0][0] as Map<String, dynamic>;
-      expect(qKey['label'], '');
-      expect(qKey['value'], '');
-      expect(qKey.containsKey('longPress'), isFalse);
-      expect(qKey.containsKey('asciiLongPress'), isFalse);
-      expect(qKey.containsKey('alternates'), isFalse);
-      expect(qKey.containsKey('asciiAlternates'), isFalse);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'Long press alternate actions save in display order',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(960, 860));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      final keyboard = c.keyboards.firstWhere((item) => item.current);
-      final layout =
-          jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
-      layout['rows'] = [
-        [
-          {
-            'label': 'q',
-            'value': 'q',
-            'longPress': {'type': 'input', 'value': '1'},
-            'alternates': [
-              {'label': '1', 'value': '1'},
-              {
-                'label': '123',
-                'action': {'type': 'keyboardMode', 'value': 'numbers'},
-              },
-            ],
-          },
-          {'label': 'w', 'value': 'w'},
-        ],
-      ];
-      c.documents[keyboard.id] = jsonEncode(layout);
-
-      await tester.pumpWidget(
-        _testApp(
-          KeyboardDetailPage(
-            controller: c,
-            previewTheme: c.resolveCandidatePanelPreview(
-              colorScheme: UiColorSchemeDto.light,
-              accentColor: '#2563EB',
-              fontSize: 16,
-              systemDark: false,
-            ),
-            schemeName: '键道6',
-            initialKeyboardId: keyboard.id,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      Future<void> tapVisible(Finder finder) async {
-        await tester.ensureVisible(finder);
-        await tester.pumpAndSettle();
-        await tester.tap(finder);
-        await tester.pumpAndSettle();
-      }
-
-      await tapVisible(find.byKey(const ValueKey('inspector-tab-longPress')));
-      final label = find.byKey(const ValueKey('alt-label-0'));
-      await tester.ensureVisible(label);
-      await tester.enterText(label, 'Custom');
-      await tester.pumpAndSettle();
-      final inputTypes = find.text('常规输入 (input)');
-      await tapVisible(inputTypes.last);
-      await tapVisible(find.text('打开功能面板 (panel)').last);
-      expect(find.text('功能面板'), findsOneWidget);
-      await tapVisible(find.text('打开功能面板 (panel)').last);
-      await tapVisible(find.text('高级编辑命令 (edit)').last);
-      expect(find.text('编辑动作'), findsOneWidget);
-      await tapVisible(find.text('高级编辑命令 (edit)').last);
-      await tapVisible(find.byWidgetPredicate(
-        (widget) => widget is FSelectItem<String> && widget.value == 'keyboardMode',
-      ));
-      await tapVisible(find.text('numbers').first);
-      await tapVisible(find.text('返回上一层 (back)').last);
-      await tapVisible(find.byKey(const ValueKey('alt-down-0')));
-      await tapVisible(find.text('添加候选'));
-      await tapVisible(find.byKey(const ValueKey('alt-delete-2')));
-      await tapVisible(find.byKey(const ValueKey('layer-chip-numbers')));
-      await tapVisible(find.text('中文'));
-      await tapVisible(find.byKey(const ValueKey('inspector-tab-longPress')));
-      expect(find.text('长按候选气泡 (asciiAlternates)'), findsOneWidget);
-      final asciiCount = find.byTooltip('删除候选').evaluate().length;
-      await tapVisible(find.text('添加候选'));
-      await tapVisible(find.byKey(ValueKey('alt-delete-$asciiCount')));
-      await tapVisible(find.text('添加候选'));
-      await tapVisible(find.text('保存为自定义'));
-      final saved = jsonDecode(c.savedDocuments.single.$2) as Map<String, dynamic>;
-      expect(saved['rows'][0][0]['alternates'], [
-        {'label': '123', 'action': {'type': 'keyboardMode', 'value': 'numbers'}},
-        {'label': 'Custom', 'action': {'type': 'keyboardMode', 'value': 'back'}},
+      expect(c.pendingRecommendedKeyboards.map((k) => k.id), [
+        'keytao.keydo30',
       ]);
-      expect(saved['numberRows'][0][0]['asciiAlternates'].last, {
-        'label': '★',
-        'action': {'type': 'input', 'value': '★'},
-      });
     },
   );
 
-  testWidgets(
-    'mobile shell prompts to switch to recommended keyboard with live preview',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(420, 860));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+  testWidgets('a press on a card switches the keyboard', (tester) async {
+    final c = KeyboardController();
+    c.recommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
+    await openSections(tester, c, _phone);
 
-      final c = _KeyboardTestController();
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      c.pendingRecommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
-
-      await tester.pumpWidget(_testApp(AppShell(controller: c)));
-      await tester.pumpAndSettle();
-
+    expect(byKey('keyboard-library-more-button'), findsOneWidget);
+    for (final keyboard in c.keyboards) {
+      final card = byKey('keyboard-card-${keyboard.id}');
       expect(
-        find.byKey(const ValueKey('recommended-keyboard-dialog')),
+        find.descendant(of: card, matching: find.text(keyboard.name)),
         findsOneWidget,
       );
-      expect(find.text('切换推荐键盘'), findsOneWidget);
       expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('recommended-keyboard-dialog')),
-          matching: find.byType(MobileKeyboardPreview),
-        ),
-        findsOneWidget,
+        find.descendant(of: card, matching: find.text('推荐')),
+        c.recommendedKeyboards.any((k) => k.id == keyboard.id)
+            ? findsOneWidget
+            : findsNothing,
       );
+    }
+    // The switch exists only for a keyboard with mnemonics.
+    expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsNothing);
+    await press(tester, byKey('keyboard-card-keytao.keytao30'));
+    expect(c.applied, ['keytao.keytao30']);
+    expect(find.text('已切换为 键道6 分号键盘'), findsOneWidget);
+    expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsOneWidget);
+    // The keyboard in use has nothing to switch.
+    await press(tester, byKey('keyboard-card-keytao.keytao30'));
+    expect(c.applied, hasLength(1));
+    await tester.pump(const Duration(seconds: 5));
+  });
 
-      await tester.tap(
-        find.descendant(
-          of: find.byKey(const ValueKey('recommended-keyboard-dialog')),
-          matching: find.text('键道6 键盘'),
-        ),
+  testWidgets('a phone has the switches, the toolbar and the reset', (
+    tester,
+  ) async {
+    final c = KeyboardController();
+    await openSections(tester, c, _phone);
+    for (final (field, value) in const [
+      ('keyHintVisible', false),
+      ('numberRowEnabled', true),
+      ('keyPreviewEnabled', false),
+      ('hapticsEnabled', false),
+    ]) {
+      c.settings.clear();
+      await press(tester, byKey('mobile-toggle-$field'));
+      expect(c.settings, [
+        {field: value},
+      ]);
+    }
+    expect(byKey('mobile-toolbar-editor-button'), findsNothing);
+
+    c.settings.clear();
+    await press(tester, byKey('mobile-keyboard-reset'));
+    await pressText(tester, '取消');
+    expect(c.settings, isEmpty);
+    await press(tester, byKey('mobile-keyboard-reset'));
+    await pressText(tester, '恢复默认');
+    expect(c.settings, [<String, Object>{}]);
+  });
+
+  testWidgets('a computer has only the keyboards', (tester) async {
+    await openSections(
+      tester,
+      KeyboardController(BridgePlatform.macOs),
+      const Size(1200, 860),
+    );
+    expect(byKey('keyboard-profile-grid'), findsOneWidget);
+    expect(find.text('键盘开关'), findsNothing);
+    expect(byKey('mobile-toolbar-editor-button'), findsNothing);
+    expect(byKey('mobile-keyboard-reset'), findsNothing);
+  });
+
+  testWidgets('sounds are switched, chosen, heard and deleted', (tester) async {
+    final c = KeyboardController()
+      ..mobileKeySounds = MobileKeySoundSettingsDto(
+        enabled: true,
+        volume: 60,
+        profile: 'mechanical_blue',
+        customSpace: 'wood.wav',
+        library_: [
+          KeySoundLibraryItemDto(
+            filename: 'wood.wav',
+            name: 'Wood',
+            sizeBytes: BigInt.from(2048),
+          ),
+        ],
+        soundsDir: '',
+        message: '',
       );
+    await openSections(tester, c, _phone);
+    Future<void> expectCall(Finder target, List<String> calls) async {
+      c.sounds.clear();
+      await press(tester, target);
+      expect(c.sounds, calls);
+    }
+
+    await expectCall(byKey('mobile-sound-enabled'), [
+      'false 60 mechanical_blue false',
+    ]);
+    await expectCall(byKey('mobile-sound-preview-space'), [
+      'play slot:space space',
+    ]);
+    // A drag saves once, when it ends.
+    c.sounds.clear();
+    final volume = byKey('mobile-sound-volume');
+    await tester.ensureVisible(volume);
+    await tester.pumpAndSettle();
+    final box = tester.getRect(volume);
+    final drag = await tester.startGesture(
+      Offset(box.left + box.width * .6, box.bottom - 20),
+    );
+    await drag.moveBy(const Offset(60, 0));
+    await drag.moveBy(const Offset(400, 0));
+    await tester.pump();
+    expect(c.sounds, isEmpty);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(c.sounds, ['true 100 mechanical_blue true']);
+
+    await press(tester, byKey('mobile-sound-pick-standard'));
+    await expectCall(find.text('麻将石子音').hitTestable(), [
+      'standard=builtin:mahjong_thock:standard',
+    ]);
+    c.sounds.clear();
+    await press(tester, byKey('mobile-sound-delete-wood.wav'));
+    await pressText(tester, '取消');
+    expect(c.sounds, isEmpty);
+    await press(tester, byKey('mobile-sound-delete-wood.wav'));
+    await pressText(tester, '删除');
+    expect(c.sounds, ['delete wood.wav']);
+  });
+
+  group('library', () {
+    Future<KeyboardController> open(WidgetTester tester) async {
+      final c = KeyboardController();
+      c.keyboards = [
+        ...c.keyboards,
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.own',
+          name: '自用键盘',
+          builtIn: false,
+          current: false,
+        ),
+      ];
+      await openSections(tester, c, _phone);
+      await press(tester, byKey('keyboard-library-more-button'));
+      expect(byKey('keyboard-library-page'), findsOneWidget);
+      return c;
+    }
+
+    Future<void> choose(WidgetTester tester, String id, String entry) async {
+      await press(tester, byKey('keyboard-more-$id'));
+      await pressText(tester, entry);
+    }
+
+    testWidgets('uses, copies, renames and deletes a keyboard', (tester) async {
+      final c = await open(tester);
+      await press(tester, byKey('keyboard-use-keytao.keydo30'));
+      expect(c.applied, ['keytao.keydo30']);
+      expect(byKey('keyboard-use-keytao.keydo30'), findsNothing);
+      c.failure = '存储不可用';
+      await press(tester, byKey('keyboard-use-keytao.qwerty26'));
+      c.failure = null;
+      expect(find.widgetWithText(NoticeBanner, '存储不可用'), findsOneWidget);
+
+      // A built-in keyboard keeps its name and stays.
+      await press(tester, byKey('keyboard-more-keytao.qwerty26'));
+      expect(find.text('重命名'), findsNothing);
+      expect(find.text('删除'), findsNothing);
+      await pressText(tester, '复制副本');
+      expect(c.keyboards.last.name, '标准 26 键（副本）');
+
+      await choose(tester, 'my.own', '重命名');
+      await tester.enterText(find.byType(EditableText), '  ');
+      await pressText(tester, '确定');
+      expect(find.text('请填写键盘名称'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText), ' 新名字 ');
+      await pressText(tester, '确定');
+      expect(c.keyboards.singleWhere((k) => k.id == 'my.own').name, '新名字');
+
+      await choose(tester, 'my.own', '删除');
+      expect(find.text('确定删除「新名字」吗？此操作无法撤销。'), findsOneWidget);
+      await pressText(tester, '取消');
+      expect(byKey('keyboard-library-card-my.own'), findsOneWidget);
+      await choose(tester, 'my.own', '删除');
+      await pressText(tester, '删除');
+      expect(byKey('keyboard-library-card-my.own'), findsNothing);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    // Semantics are on here, as with a screen reader.
+    testWidgets('the pages below the editor can change', (tester) async {
+      final c = await open(tester);
+      await press(tester, byKey('keyboard-edit-keytao.qwerty26'));
+      await press(tester, byKey('keyboard-editable-key-0-0'));
+      await tester.enterText(byKey('key-label-input'), 'Q!');
       await tester.pumpAndSettle();
-      await tester.tap(find.text('切换为 键道6 键盘'));
+      // One more card in the library.
+      await press(tester, byKey('keyboard-save'));
+      expect(c.saved, hasLength(1));
+      await tester.sendKeyEvent(LogicalKeyboardKey.shiftLeft);
       await tester.pumpAndSettle();
-      expect(c.appliedIds, ['keytao.keytao26']);
-      expect(c.pendingRecommendedKeyboards, isEmpty);
       expect(tester.takeException(), isNull);
-    },
-  );
 
-  testWidgets(
-    'desktop skin page exposes mobile keyboard library, editor, and preview switcher',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await press(tester, button('返回'));
+      expect(find.text('标准 26 键（自定义）'), findsOneWidget);
+      await press(tester, button('返回'));
+      expect(byKey('keyboard-library-page'), findsNothing);
+      expect(find.text('标准 26 键（自定义）'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
 
-      final c = _KeyboardTestController(BridgePlatform.macOs);
-      c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
-      c.recommendedKeyboards = [c.keyboards[1]];
+    testWidgets('a share string that is too long becomes a file', (
+      tester,
+    ) async {
+      final copied = _clipboard(tester);
+      final c = await open(tester);
+      await choose(tester, 'my.own', '复制分享串');
+      expect(copied, ['keytao-keyboard:my.own']);
+      c.exportNeedsFile = true;
+      await choose(tester, 'my.own', '复制分享串');
+      await pressText(tester, '取消');
+      expect(c.shared, isEmpty);
+      await choose(tester, 'my.own', '复制分享串');
+      await pressText(tester, '导出文件');
+      expect(copied, hasLength(1));
+      expect(c.shared, ['my.own.json']);
+      await choose(tester, 'my.own', '导出文件');
+      expect(c.shared, hasLength(2));
+      await tester.pump(const Duration(seconds: 5));
+    });
 
-      await tester.pumpWidget(
-        KeyTaoTheme(
-          platform: BridgePlatform.macOs,
-          home: FScaffold(
-            child: ListenableBuilder(
-              listenable: c,
-              builder: (_, _) => SkinPage(controller: c),
-            ),
+    // The button turns as long as a question is open, so nothing settles.
+    Future<void> tapText(WidgetTester tester, String text) async {
+      await tester.tap(find.text(text).hitTestable().last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    Future<void> paste(WidgetTester tester) async {
+      await press(tester, byKey('keyboard-import-button'));
+      await tapText(tester, '粘贴导入');
+    }
+
+    testWidgets('import reports an empty clipboard and a bad text', (
+      tester,
+    ) async {
+      final c = await open(tester);
+      _clipboard(tester);
+      await paste(tester);
+      expect(find.text('剪贴板为空'), findsOneWidget);
+      _clipboard(tester, text: 'x');
+      c.failure = '不是键盘分享串';
+      await paste(tester);
+      expect(find.text('不是键盘分享串'), findsOneWidget);
+      expect(find.text('剪贴板为空'), findsNothing);
+      expect(c.imports, isEmpty);
+      c.failure = null;
+      await paste(tester);
+      expect(find.text('不是键盘分享串'), findsNothing);
+      expect(find.text('已导入 标准 26 键'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('import asks about a clash with an own keyboard only', (
+      tester,
+    ) async {
+      _clipboard(tester, text: 'x');
+      final c = await open(tester);
+      final own = c.keyboards.last;
+      c.importPreview = KeyboardCalls.importOf(own, conflict: true);
+      await paste(tester);
+      expect(find.text('同名键盘配置已存在'), findsOneWidget);
+      await tapText(tester, '取消');
+      expect(c.imports, isEmpty);
+      await paste(tester);
+      await tapText(tester, '覆盖');
+      expect(c.imports.single.overwrite, isTrue);
+      expect(find.text('已覆盖 自用键盘'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+
+      c.importWarnings = ['未知的指令 foo'];
+      await paste(tester);
+      await tapText(tester, '另存为副本');
+      expect(c.imports.last.overwrite, isFalse);
+      expect(find.text('已另存为副本 自用键盘（副本）'), findsOneWidget);
+      expect(find.text('未知的指令 foo'), findsOneWidget);
+
+      c.importWarnings = const [];
+      c.importPreview = KeyboardCalls.importOf(
+        c.keyboards.first,
+        builtInConflict: true,
+      );
+      await paste(tester);
+      expect(find.text('同名键盘配置已存在'), findsNothing);
+      expect(c.imports, hasLength(3));
+      expect(c.imports.last.overwrite, isFalse);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('one action at a time', (tester) async {
+      final c = await open(tester);
+      final gate = Completer<void>();
+      c.gate = gate.future;
+      await tester.tap(byKey('keyboard-use-keytao.keytao30'));
+      await tester.pump();
+      expect(
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao26')).onPress,
+        isNull,
+      );
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao26')).onPress,
+        isNotNull,
+      );
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('importing progress hides during conflict question and returns', (
+      tester,
+    ) async {
+      _clipboard(tester, text: 'x');
+      final c = await open(tester);
+      final own = c.keyboards.last;
+      c.importPreview = KeyboardCalls.importOf(own, conflict: true);
+      await paste(tester);
+      expect(find.text('同名键盘配置已存在'), findsOneWidget);
+      expect(find.text('正在导入'), findsNothing);
+
+      final gate = Completer<void>();
+      c.gate = gate.future;
+      await tapText(tester, '覆盖');
+      expect(find.text('正在导入'), findsOneWidget);
+      // Applying or editing stays off while the import writes keyboard state.
+      expect(
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao30')).onPress,
+        isNull,
+      );
+      gate.complete();
+      c.gate = null;
+      await tester.pumpAndSettle();
+      expect(find.text('正在导入'), findsNothing);
+      expect(find.text('已覆盖 自用键盘'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('an open card menu stays with its card across grid reorders', (
+      tester,
+    ) async {
+      final c = KeyboardController(BridgePlatform.macOs);
+      c.keyboards = [
+        ...c.keyboards,
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.own',
+          name: '自用键盘',
+          builtIn: false,
+          current: false,
+        ),
+      ];
+      await openSections(tester, c, const Size(1200, 860));
+      await press(tester, byKey('keyboard-library-more-button'));
+      await press(tester, byKey('keyboard-more-my.own'));
+      expect(entry('重命名'), findsOneWidget);
+      // Reverse the list so my.own moves from row 2 col 0 to row 0 col 0.
+      c.keyboards = c.keyboards.reversed.toList();
+      c.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(entry('重命名'), findsOneWidget);
+    });
+  });
+
+  testWidgets('the shell offers the recommended keyboards with a preview', (
+    tester,
+  ) async {
+    final c = KeyboardController();
+    c.pendingRecommendedKeyboards = [c.keyboards[1], c.keyboards[2]];
+    await openApp(tester, c, _phone, page: AppPage.input);
+
+    final dialog = byKey('recommended-keyboard-dialog');
+    expect(dialog, findsOneWidget);
+    expect(find.text('切换推荐键盘'), findsOneWidget);
+    expect(
+      find.descendant(of: dialog, matching: find.byType(MobileKeyboardPreview)),
+      findsOneWidget,
+    );
+    await press(
+      tester,
+      find.descendant(of: dialog, matching: find.text('键道6 键盘')).last,
+    );
+    await pressText(tester, '切换为 键道6 键盘');
+    expect(c.applied, ['keytao.keytao26']);
+    expect(c.pendingRecommendedKeyboards, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  // Of the skin page. It is here because the page shows the library too.
+  testWidgets('the skin page on a computer switches its preview', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.reset);
+    final c = KeyboardController(BridgePlatform.macOs);
+    addTearDown(c.dispose);
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.macOs,
+        home: FScaffold(
+          child: ListenableBuilder(
+            listenable: c,
+            builder: (_, _) => SkinPage(controller: c),
           ),
         ),
-      );
-      await tester.pumpAndSettle();
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      // Desktop skin page shows preview mode switcher & mobile keyboard library.
-      expect(
-        find.byKey(const ValueKey('desktop-skin-preview-mode')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('mobile-keyboard-library')),
-        findsOneWidget,
-      );
-      expect(find.byType(MobileKeyboardPreview), findsNothing);
+    // A wide window has room for both previews.
+    expect(find.byType(SkinCandidates), findsOneWidget);
+    expect(find.byType(MobileKeyboardPreview), findsOneWidget);
 
-      // Switch to mobile keyboard preview mode on PC.
-      await tester.tap(find.text('移动端键盘'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MobileKeyboardPreview), findsWidgets);
+    // A smaller one switches between them.
+    tester.view.physicalSize = const Size(700, 900);
+    await tester.pumpAndSettle();
+    expect(find.byType(SkinCandidates), findsNWidgets(2));
+    expect(find.byType(MobileKeyboardPreview), findsNothing);
+    await tester.tap(find.text('移动端键盘').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.byType(SkinCandidates), findsNothing);
+    expect(find.byType(MobileKeyboardPreview), findsNWidgets(2));
+    await tester.tap(find.text('双端预览').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.byType(SkinCandidates), findsOneWidget);
+    expect(find.byType(MobileKeyboardPreview), findsOneWidget);
 
-      // Switch to dual preview mode (desktop + mobile together).
-      await tester.tap(find.text('双端预览'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MobileKeyboardPreview), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('candidate-preview-stage')),
-        findsOneWidget,
-      );
-
-      // Open visual keyboard editor from PC.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('keyboard-library-more-button')),
-      );
-      await tester.tap(
-        find.byKey(const ValueKey('keyboard-library-more-button')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('keyboard-detail-page')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('keyboard-key-inspector')),
-        findsOneWidget,
-      );
-      // Verify desktop two-pane studio workbench: phone-proportioned preview on left, inspector beside it on right!
-      final previewRect = tester.getRect(
-        find.byType(MobileKeyboardPreview).first,
-      );
-      final inspectorRect = tester.getRect(
-        find.byKey(const ValueKey('keyboard-key-inspector')),
-      );
-      expect(previewRect.width, lessThanOrEqualTo(400));
-      expect(previewRect.height, lessThanOrEqualTo(370));
-      expect(inspectorRect.left, greaterThan(previewRect.right));
-      expect(tester.takeException(), isNull);
-    },
-  );
+    tester.view.physicalSize = const Size(1280, 900);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('键盘').hitTestable());
+    await tester.pumpAndSettle();
+    expect(byKey('mobile-keyboard-library'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

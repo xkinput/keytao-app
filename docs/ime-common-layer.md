@@ -6,7 +6,7 @@
 
 ## 当前结论
 
-现在直接操作 librime 的代码在 `crates/keytao-core/src/lib.rs`：
+现在直接操作 librime 的代码在 `crates/keytao-core/src/rime/`：
 
 - `deploy()` 负责 `setup()`、`initialize()`、`full_deploy_and_wait()`。
 - `setup()` 每个进程只执行一次；librime 的首次日志目录不会随 finalize 或目录切换重置。每次 maintenance 前必须确保该实际目录存在，失败返回 Rust 错误，避免 librime 1.10 的日志清理任务抛 C++ 文件系统异常越过 C ABI。
@@ -73,7 +73,7 @@ Easy English（`easy_en`）是独立的 Rime 方案。安装器从上游提取�
 
 从中文方案临时切换英文时，默认使用已就绪的英文词库，词库不可用时使用 ASCII 直接输入。用户显式选择的 ASCII 优先于默认行为。直接从方案库启用 Easy English 则会切换活动方案，两种入口可分别用于中英混输和持续英文输入。
 
-可选的 `wanxiang` 使用同一平台用户目录和部署入口。App 通过 HTTPS 下载 [amzxyz/rime-wanxiang](https://github.com/amzxyz/rime-wanxiang) 最新 release 的 `rime-wanxiang-base.zip` 并校验归档内容，只安装万象主词库、全拼拼写规则和基于 Rime 内建组件的基础方案，不包含 Lua 扩展或独立语法模型。词表放在 `wanxiang-dicts/`，避免覆盖其他方案的 `dicts/`。安装清单记录版本和文件 hash；部署失败回滚源文件与方案列表，卸载保留个人修改、custom 和学习词库。Windows、macOS、Linux、Android、iOS 共用 Rust 安装器，平台保留各自部署流程。附加方案页面显示已安装版本；检查上游版本后可手动更新，检查失败不影响页面和已有方案。
+可选的 `wanxiang` 使用同一平台用户目录和部署入口。App 从 KeyTao 的 CDN 下载 [amzxyz/rime-wanxiang](https://github.com/amzxyz/rime-wanxiang) 最新 release 的 `rime-wanxiang-base.zip`，校验 SHA-256 和归档内容，只安装万象主词库、全拼拼写规则和基于 Rime 内建组件的基础方案，不包含 Lua 扩展或独立语法模型。词表放在 `wanxiang-dicts/`，避免覆盖其他方案的 `dicts/`。安装清单记录版本和文件 hash；部署失败回滚源文件与方案列表，卸载保留个人修改、custom 和学习词库。Windows、macOS、Linux、Android、iOS 共用 Rust 安装器，平台保留各自部署流程。附加方案页面显示已安装版本；检查 CDN 上的版本后可手动更新，检查失败不影响页面和已有方案。
 
 桌面“英文模式”与移动端一样可选择 ASCII 或 English 词库。桌面偏好保存到 `keytao-ime.json` 的 `englishMode` 字段，修改后使用现有 reload stamp 通知输入法。`ImeRuntimeSession::set_english_mode()` 在词库模式切换 schema，并保存/恢复中文方案和选项；`ImeState::is_english_mode()` 用于中英指示，原始 `ascii_mode` 仍只表示透传，英文候选方案保持它为 false。移动端已有的 schema 切换继续使用原始 ASCII API。
 
@@ -250,7 +250,7 @@ JSON 状态路径的三项进程级设置默认值是为软键盘候选条准备
 
 ### JNI 侧对应关系
 
-Kotlin 用到的入口与 C 侧一一对应，命名去掉 `keytao_` 前缀改为 `native` 驼峰：`nativeProcessKey` / `nativeProcessEnter` / `nativeSelectCandidate` / `nativeDeleteCandidate` / `nativeChangePage` / `nativeCommitComposition` / `nativeClearComposition` / `nativeReset` / `nativeSetInputPolicy` / `nativeInputPolicyComposing` / `nativeInputPolicyLearning` / `nativeTextToKeysym` / `nativeShouldBypassKey` / `nativeUtf16OffsetFromChars` / `nativeReloadStampPath(userDir)` / `nativeReloadStampSignature(userDir)` / `nativeAllCandidates(session, limit)`。
+Kotlin 用到的入口与 C 侧一一对应，命名去掉 `keytao_` 前缀改为 `native` 驼峰：`nativeProcessKey` / `nativeProcessEnter` / `nativeSelectCandidate` / `nativeDeleteCandidate` / `nativeChangePage` / `nativeCommitComposition` / `nativeClearComposition` / `nativeReset` / `nativeSetEditorPolicy` / `nativeTextToKeysym` / `nativeShouldBypassKey` / `nativeUtf16OffsetFromChars` / `nativeReloadStampPath(userDir)` / `nativeReloadStampSignature(userDir)` / `nativeAllCandidates(session, limit)`。
 
 ## 统一状态模型
 
@@ -432,9 +432,9 @@ Windows 的时序约束值得单列：`Deactivate` 返回后 TSF 立即释放 cl
 通用层提供 `InputContextPolicy { composing: bool, learning: bool }`：
 
 - `Default` 是两者皆 true；`InputContextPolicy::sensitive()` 是两者皆 false。
-- `set_input_policy(policy)`（FFI `keytao_session_set_input_policy_json`，JNI `nativeSetInputPolicy`）。从 `composing = true` 切到 false 时，core 会先 `clear_composition()` 并把要应用的状态返回给平台清 UI。
+- `set_input_policy(policy)`（FFI `keytao_session_set_input_policy_json`，JNI `nativeSetEditorPolicy`）。从 `composing = true` 切到 false 时，core 会先 `clear_composition()` 并把要应用的状态返回给平台清 UI。
 - `composing == false` 时按键**完全不进 librime**，直接返回 `accepted = false` 加一份只读快照（保留 `ascii_mode` / `schema_name` 供模式提示），因此不产生 preedit/候选，也不可能发生用户词学习。
-- 只读查询：Rust `input_policy()`，JNI `nativeInputPolicyComposing` / `nativeInputPolicyLearning`。
+- 只读查询：Rust `input_policy()`。
 - 策略存在 session 内部，跨 Engine 重建（reload）存活。
 
 **已知限制**：librime 的标准用户词学习由 schema 的 translator 配置控制。仅设置 `learning = false` 可以关闭自有剪贴板记忆、建议和输入历史。若同时保留组字，平台需要另外禁用 librime 学习，例如 Windows 使用独立的公开方案快照运行会话，并在构建副本中禁用标准用户词典。
@@ -478,11 +478,11 @@ Android 在剪贴板回调内打开授权流，后台复制/解码；宿主 MIME
 | Linux | `$XDG_DATA_HOME/keytao`，通常是 `~/.local/share/keytao` |
 | Windows | `%APPDATA%/keytao` |
 
-移动端不写死绝对路径，用应用私有目录下的 `keytao/`：
+移动端不写死绝对路径：
 
 | 平台 | 用户目录 |
 | --- | --- |
-| Android | IME 仅使用 `getExternalFilesDir(null)/keytao`，只缓存成功解析的路径；启动时暂不可用则显示准备中，在输入视图显示期间每秒重试、每次显示最多 30 次。App 与 `:ime` 同 UID 共享且无需存储权限；仅 App 调用保留不缓存的 `filesDir/keytao` 兼容回退 |
+| Android | 共享存储中的 `Environment.getExternalStorageDirectory()/keytao`（通常是 `/sdcard/keytao`），App、`:ime` 与 `:rime_deployer` 各自解析同一路径；需要文件访问权限，没有私有目录或回退。只缓存成功解析的路径；启动时暂不可用则显示准备中，在输入视图显示期间每秒重试、每次显示最多 30 次 |
 | iOS | App Group 容器下的 KeyTao 用户目录，主 App 与键盘扩展共享 |
 
 用户目录下的固定成员：`rime-data/`（部署产物）、`keytao-ime.reload`（reload stamp）、`theme.yaml`、`keyboard.yaml`，以及各平台的 IME 设置 JSON。
@@ -660,7 +660,7 @@ FFI 的 JSON 状态路径现在持一个带签名缓存的 `ThemeResolver`，按
 | Linux daemon | `$XDG_STATE_HOME/keytao/log/keytao-ime.log`（默认 `~/.local/state/keytao/log`） | 目录 0700，按天滚动保留 3 天；旧版本的 `/tmp/keytao-ime.log*` 在启动时删除；App 的 `read_debug_logs` 先读状态目录再兼容 `/tmp` |
 | macOS | `~/Library/keytao/log/keytao-<tag>.log`（`macos-ime` / `desktop-app`），另保留 librime 日志 | 目录 0700、文件 0600；结构化日志每进程 2 MB × 3 |
 | Windows | `%APPDATA%\keytao\log\keytao-windows-ime.log` / `keytao-desktop-app.log` | 每进程 2 MB × 3；`KEYTAO_WINDOWS_IME_DIAGNOSTICS=1` 将 info 提升为 verbose，关闭仍优先；按键诊断保留 65536 次计数上限，失败与按键耗时在 info 可见 |
-| Android | `<getExternalFilesDir(null)>/keytao/log/keytao-<tag>.log`（`android-ime` / `android-app` / `android-deploy`） | IME 等待外部目录就绪后才初始化原生日志，期间事件排队；仅 App 调用保留不缓存的 `filesDir/keytao` 兼容回退。每进程 2 MB × 3；主动分享时导出 ZIP 到公共 `Download/KeyTao`，API 29+ 用 MediaStore、旧版获存储权限后写入并扫描，仅插入失败回退 FileProvider；每次分享清理本应用超过 7 天的 ZIP 并显示保存路径 |
+| Android | `/sdcard/keytao/log/keytao-<tag>.log`（`android-ime` / `android-app` / `android-deploy`） | IME 等待共享存储就绪后才初始化原生日志，期间事件排队。每进程 2 MB × 3；主动分享时导出 ZIP 到公共 `Download/KeyTao`，API 29+ 用 MediaStore、旧版获存储权限后写入并扫描，仅插入失败回退 FileProvider；每次分享清理本应用超过 7 天的 ZIP 并显示保存路径 |
 | iOS | App Group 容器 `keytao/log/keytao-ios-ime.log` | 容器 App 与键盘扩展共享目录；每进程 2 MB × 3；App 通过系统分享面板导出 |
 
 日志页移除“复制最近 200 行”，分享默认导出文件；保留清空、刷新、开关与级别，桌面保留打开目录/复制路径，iOS 保持系统分享面板。

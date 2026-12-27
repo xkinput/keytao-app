@@ -1,6 +1,5 @@
 import 'dart:ui' show PlatformDispatcher;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
@@ -8,8 +7,9 @@ import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/shell.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
 
@@ -131,15 +131,22 @@ void unifiedGateCases(BridgePlatform platform) {
             find.byType(AppShell),
             showShell ? findsOneWidget : findsNothing,
           );
-          final desktopNavigation = !c.isMobile && width >= 720;
+          // The width decides, on every platform: a sidebar or a bottom bar.
+          final sidebar = width >= 840;
           expect(
             find.byKey(const ValueKey('desktop-navigation')),
-            showShell && desktopNavigation ? findsOneWidget : findsNothing,
+            showShell && sidebar ? findsOneWidget : findsNothing,
           );
-          expect(
-            find.byType(FBottomNavigationBar),
-            showShell && !desktopNavigation ? findsOneWidget : findsNothing,
-          );
+          if (showShell) {
+            final navigation = tester.getRect(
+              find.byKey(const ValueKey('nav-ime')),
+            );
+            if (sidebar) {
+              expect(navigation.right, lessThanOrEqualTo(200));
+            } else {
+              expect(navigation.bottom, greaterThan(700));
+            }
+          }
           expect(
             find.byType(PlatformMenuBar),
             platform == BridgePlatform.macOs ? findsOneWidget : findsNothing,
@@ -178,19 +185,22 @@ void unifiedGateCases(BridgePlatform platform) {
             if (platform == BridgePlatform.windows) {
               expect(find.text(AppStrings.windowsIme), findsOneWidget);
               expect(
-                find.text(AppStrings.windowsPackage(true)),
+                find.bySemanticsLabel(AppStrings.windowsPackage(true)),
                 findsOneWidget,
               );
-              expect(find.text(AppStrings.embedded), findsOneWidget);
+              expect(find.text('候选设置'), findsOneWidget);
             }
             if (platform == BridgePlatform.linux) {
               expect(find.text(AppStrings.linuxIme), findsOneWidget);
-              expect(find.text(AppStrings.kdeProcesses(1)), findsOneWidget);
-              expect(find.text(AppStrings.embedded), findsOneWidget);
+              expect(
+                find.bySemanticsLabel(AppStrings.kdeProcesses(1)),
+                findsOneWidget,
+              );
+              expect(find.text('候选设置'), findsOneWidget);
             }
             if (platform == BridgePlatform.ios) {
               expect(find.text(AppStrings.iosOnboarding), findsOneWidget);
-              expect(find.text('候选与键盘'), findsOneWidget);
+              expect(find.text('输入与候选'), findsOneWidget);
               expect(find.text(AppStrings.candidateFontSize), findsNothing);
               expect(find.text(AppStrings.openStoragePermission), findsNothing);
               expect(find.text(AppStrings.chooseKeytao), findsNothing);
@@ -209,7 +219,8 @@ void unifiedGateCases(BridgePlatform platform) {
               expect(scroll.position.pixels, greaterThan(0));
             }
             final nextTab = find.byKey(ValueKey('nav-${expectedPages[1].id}'));
-            if (c.isMobile && nextTab.hitTestable().evaluate().isEmpty) {
+            // The bar left with the scrolling.
+            if (nextTab.hitTestable().evaluate().isEmpty) {
               await tester.drag(input, const Offset(0, 80));
               await tester.pumpAndSettle();
             }
@@ -235,7 +246,18 @@ void unifiedGateCases(BridgePlatform platform) {
                   ),
                 );
               }
-              expect(find.text(AppStrings.appUpdate), findsOneWidget);
+              // Every page has the notice. The input page was scrolled above.
+              expect(
+                find.descendant(
+                  of: find.byKey(PageStorageKey(page.id)),
+                  matching: find.text(
+                    AppStrings.appUpdate,
+                    skipOffstage: page != AppPage.input,
+                  ),
+                  skipOffstage: page != AppPage.input,
+                ),
+                findsOneWidget,
+              );
               expect(tester.takeException(), isNull);
             }
             expect(scroll.position.pixels, offset);
@@ -296,11 +318,9 @@ void unifiedGateCases(BridgePlatform platform) {
                 await tester.sendKeyUpEvent(modifier);
               }
             }
-            final legacyScheme = AppPage.fromId('scheme');
-            expect(legacyScheme, AppPage.scheme);
             c.selectPage(AppPage.skin);
             await tester.pumpAndSettle();
-            c.selectPage(legacyScheme!);
+            c.selectPage(AppPage.scheme);
             await tester.pumpAndSettle();
             const legacyTarget = AppPage.input;
             expect(c.activePage, legacyTarget);
@@ -316,8 +336,11 @@ void unifiedGateCases(BridgePlatform platform) {
           tester.platformDispatcher.platformBrightnessTestValue =
               Brightness.dark;
           await tester.pumpAndSettle();
-          final colors = FTheme.of(tester.element(find.byType(FScaffold)))
-              .colors;
+          final colors = FTheme.of(
+            tester.element(
+              find.byType(showShell ? AppShell : OnboardingPage),
+            ),
+          ).colors;
           expect(colors.brightness, Brightness.dark);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox.shrink());

@@ -118,7 +118,6 @@ fn every_request_variant_round_trips() {
             is_appcontainer: false,
         },
         Request::CreateSession,
-        Request::DropSession,
         Request::ProcessKeys {
             keys: vec![
                 (0xffe1, 0),
@@ -148,7 +147,7 @@ fn every_request_variant_round_trips() {
         },
         Request::SetContextAsciiMode { enabled: None },
     ];
-    assert_eq!(requests.len(), 18);
+    assert_eq!(requests.len(), 17);
     for (seq, message) in requests.into_iter().enumerate() {
         assert_round_trip(&Envelope {
             seq: seq as u64,

@@ -1412,25 +1412,25 @@ fn selection_and_paging_go_through_librime() {
 
     let capabilities = runtime.capabilities();
     assert!(
-        capabilities.supports_candidate_selection(),
+        capabilities.candidate_selection,
         "the linked librime cannot select candidates: {capabilities:?}"
     );
     assert!(
-        capabilities.supports_native_paging(),
+        capabilities.native_paging,
         "the linked librime cannot turn pages: {capabilities:?}"
     );
     assert!(
-        capabilities.supports_candidate_highlight(),
+        capabilities.candidate_highlight,
         "the linked librime cannot move the highlight: {capabilities:?}"
     );
     assert!(
-        capabilities.supports_candidate_deletion(),
+        capabilities.candidate_deletion,
         "the linked librime cannot classify candidate deletion: {capabilities:?}"
     );
 
     let session = runtime.create_session().expect("create a session");
-    assert!(session.supports_candidate_selection());
-    assert!(session.supports_native_paging());
+    assert!(session.capabilities().candidate_selection);
+    assert!(session.capabilities().native_paging);
 
     let first = type_code(&session);
     assert_eq!(first.preedit, smoke_fixture::CODE);

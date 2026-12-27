@@ -85,7 +85,8 @@ pub struct DeployRecord {
     pub success: bool,
 }
 
-pub fn record_result(core: &Core, root: &Path, success: bool) -> Result<(), CoreError> {
+#[cfg(test)]
+pub(crate) fn record_result(core: &Core, root: &Path, success: bool) -> Result<(), CoreError> {
     persist_result(core, root, success).map(|_| ())
 }
 

@@ -1,11 +1,9 @@
-import 'dart:io';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -34,73 +32,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('the active skin background anchors to the current card corner', (
-    tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    final root = Directory('../docs/themes/recipes').absolute.path;
-    for (final (platform, width, id) in [
-      (BridgePlatform.macOs, 960.0, 'ink-mist'),
-      (BridgePlatform.android, 390.0, 'tidal-blue'),
-    ]) {
-      final controller = ViewController(platform, userRoot: root)
-        ..appUpdate = null;
-      addTearDown(controller.dispose);
-      final skin = await controller.getThemeEditor();
-      final light = skin['resolvedLight'];
-      light['panel']['backgroundImage'] = 'ink-mist';
-      light['mobile']['keyboard']['backgroundImage'] = 'tidal-blue';
-      tester.view.physicalSize = Size(width, 1000);
-      Future<void> show(UiColorSchemeDto scheme) async {
-        await tester.pumpWidget(
-          KeyTaoTheme(
-            platform: platform,
-            skin: skin,
-            scheme: scheme,
-            home: FScaffold(child: InputPage(controller: controller)),
-          ),
-        );
-        await tester.pumpAndSettle();
-      }
-
-      final card = find.byKey(const ValueKey('workbench-current-card'));
-      final background = find.descendant(
-        of: card,
-        matching: find.byWidgetPredicate(
-          (w) => w is Image && w.image is FileImage,
-        ),
-      );
-      await show(UiColorSchemeDto.light);
-      final layer = tester.widget<Image>(background);
-      expect(
-        (layer.image as FileImage).file.uri.pathSegments.reversed.take(2),
-        ['$id.png', 'theme-backgrounds'],
-      );
-      expect(layer.excludeFromSemantics, isTrue);
-      final bounds = tester.getRect(card);
-      expect(tester.getRect(background), bounds);
-      expect(
-        find.byKey(const ValueKey('input-deploy-button')).hitTestable(),
-        findsOneWidget,
-      );
-      if (width >= 720) {
-        final trial = finderRect(tester, 'workbench-trial-card');
-        expect(bounds.top, trial.top);
-        expect(bounds.bottom, trial.bottom);
-        expect(
-          bounds.bottom - finderRect(tester, 'current-scheme-actions').bottom,
-          closeTo(16, .01),
-        );
-      }
-
-      await show(UiColorSchemeDto.dark);
-      expect(background, findsNothing);
-      expect(tester.takeException(), isNull);
-    }
-  });
-
   for (final platform in [
     BridgePlatform.macOs,
     BridgePlatform.windows,
@@ -116,7 +47,7 @@ void main() {
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
-        for (final width in [390.0, 960.0]) {
+        for (final width in [390.0, 840.0, 960.0]) {
           tester.view.physicalSize = Size(width, 1200);
           await tester.pumpWidget(
             KeyTaoTheme(
@@ -125,19 +56,27 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          final current = finderRect(tester, 'current-schema-selector');
-          final actions = finderRect(tester, 'current-scheme-actions');
+          final actions = finderRect(tester, 'input-deploy-button');
           final trial = finderRect(tester, 'workbench-trial-input');
           final schemeCard = finderRect(tester, 'workbench-current-card');
           final trialCard = finderRect(tester, 'workbench-trial-card');
-          if (width < 720) {
-            expect(trial.top, greaterThan(current.bottom));
-            expect(trialCard.top, greaterThan(schemeCard.bottom));
+          final stage = finderRect(tester, 'candidate-preview-stage');
+          expect(trialCard.top, greaterThan(schemeCard.bottom));
+          expect(schemeCard.width, trialCard.width);
+          expect(schemeCard.bottom - actions.bottom, closeTo(17, 2.01));
+          // The actions are at the end of the line below the name.
+          if (width > 600) {
+            expect(actions.right, closeTo(schemeCard.right - 17, 2.01));
+            expect(schemeCard.height, lessThan(160));
+          }
+          // The keyboard of a tablet needs the whole width.
+          if (width < 840 || c.isMobile) {
+            expect(stage.top, greaterThan(trial.bottom));
+            expect(stage.width, trialCard.width);
           } else {
-            expect(trial.left, greaterThan(current.right));
-            expect(schemeCard.top, trialCard.top);
-            expect(schemeCard.bottom, trialCard.bottom);
-            expect(schemeCard.bottom - actions.bottom, closeTo(16, .01));
+            expect(stage.left, greaterThan(trial.right));
+            expect(stage.top, trial.top);
+            expect(stage.bottom, closeTo(trial.bottom, 2.01));
           }
           final shelf = find.byType(SchemeLibrarySections);
           expect(shelf, findsOneWidget);

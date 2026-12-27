@@ -4,20 +4,20 @@ publish_to: 'none'
 version: 3.0.4+3000004
 
 environment:
-  sdk: ^3.13.4
+  sdk: ^3.14.0
 
 dependencies:
-  code_assets: ^1.2.1
-  crypto: ^3.0.7
+  code_assets: ^2.2.0
+  crypto: ^3.0.8
+  cupertino_ui: ^1.1.8
   file_selector: ^1.1.0
   flutter:
     sdk: flutter
-  flutter_localizations:
-    sdk: flutter
   flutter_rust_bridge: 2.13.0
   flutter_rust_bridge_hooks: 2.13.0
-  forui: 0.27.2
-  hooks: ^2.0.2
+  forui: 0.28.1
+  hooks: ^2.2.0
+  material_ui: ^1.14.0
 
 dev_dependencies:
   flutter_test:

@@ -1,18 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/quick_add.dart';
+import 'package:keytao/src/ui/features/library/submission.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;
+import 'words_fixture.dart';
 
 class _BatchLuaCore extends FakeCore {
   static const packages = [
@@ -29,8 +32,21 @@ class _BatchLuaCore extends FakeCore {
   final drafts = <(int, String, Object?)>[];
   bool automaticDrafts = false;
   bool failDraft = false;
+  Object? prepareDeployFailure;
   Completer<void>? saveGate;
   LuaActionDto? pendingLuaAction;
+
+  @override
+  Future<void> crateApiCorePrepareQuickAddDeploy({
+    required String packageKey,
+    required List<UserWordDto> words,
+  }) async {
+    if (prepareDeployFailure case final failure?) throw failure;
+    await super.crateApiCorePrepareQuickAddDeploy(
+      packageKey: packageKey,
+      words: words,
+    );
+  }
 
   @override
   Future<UserWordComparisonDto> crateApiCoreLookupUserWord({
@@ -215,7 +231,7 @@ void main() {
     },
   );
 
-  testWidgets('iOS presents a centered add-word dialog at phone width', (tester) async {
+  testWidgets('iOS adds a word inside the App', (tester) async {
     controller.dispose();
     controller = AppController(info: const BridgeInfo(
       platform: BridgePlatform.ios, appVersion: 'test', userRoot: '/isolated/keytao',
@@ -225,10 +241,35 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await openQuickAdd(tester);
-    expect(find.byType(FDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(core.addedSingles, isEmpty);
+  });
+
+  testWidgets('submission sheet keeps its actions above the keyboard', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.reset);
+    late BuildContext context;
+    await tester.pumpWidget(KeyTaoTheme(
+      platform: BridgePlatform.android,
+      home: Builder(builder: (value) {
+        context = value;
+        return const SizedBox();
+      }),
+    ));
+    final result = reviewDictionaryDraft(context, {
+      'items': [{'word': '合成词', 'code': 'hcce'}],
+      'conflicts': const [],
+      'warnings': const [],
+    });
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('确认提交')).bottom, lessThan(844 - 300));
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
   });
 
   testWidgets('standalone form stays open after deploy failure and retries without writing twice', (tester) async {
@@ -307,10 +348,10 @@ void main() {
 
       expect(find.text('快捷添加自造词'), findsOneWidget);
       expect(find.text('提交到加词平台'), findsNothing);
-      expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isFalse);
+      expect(checkbox(tester).value, isFalse);
       expect(find.text('添加并部署'), findsOneWidget);
 
-      await tester.tap(find.text('批量添加（Rime 格式）'));
+      await tester.tap(find.text('批量添加（Rime 格式）').last);
       await tester.pumpAndSettle();
 
       const rimeText =
@@ -348,9 +389,8 @@ void main() {
     tester,
   ) async {
     await openQuickAdd(tester);
-    final checkbox = tester.widget<FCheckbox>(find.byType(FCheckbox));
-    expect(checkbox.enabled, isFalse);
-    expect(checkbox.value, isFalse);
+    expect(checkbox(tester).enabled, isFalse);
+    expect(checkbox(tester).value, isFalse);
     expect(find.textContaining('登录或注册'), findsOneWidget);
     await saveQuickAdd(tester);
     expect(core.addedSingles.single, ('keytao', '合成词', 'hcce'));
@@ -363,7 +403,7 @@ void main() {
     controller.accountUser = const AccountUserDto(id: 7, name: 'tester');
     core.automaticDrafts = true;
     await openQuickAdd(tester);
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isTrue);
+    expect(checkbox(tester).value, isTrue);
     await tester.tap(find.text('自动提交到 KeyTao 加词网站'));
     await saveQuickAdd(tester);
     expect(core.addedSingles, hasLength(1));
@@ -413,11 +453,11 @@ void main() {
     core.automaticDrafts = true;
     controller.accountUser = const AccountUserDto(id: 7);
     await openQuickAdd(tester);
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isTrue);
+    expect(checkbox(tester).value, isTrue);
     controller.accountUser = const AccountUserDto(id: 8);
     controller.showToast('account changed');
     await tester.pumpAndSettle();
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isFalse);
+    expect(checkbox(tester).value, isFalse);
     await saveQuickAdd(tester);
     expect(core.drafts, isEmpty);
     expect(core.addedSingles, hasLength(1));
@@ -431,7 +471,7 @@ void main() {
         core.deployFailure = 'dictionary read error';
         await openQuickAdd(tester);
         if (batch) {
-          await tester.tap(find.text('批量添加（Rime 格式）'));
+          await tester.tap(find.text('批量添加（Rime 格式）').last);
           await tester.pumpAndSettle();
           await tester.enterText(
             find.byType(EditableText).first,
@@ -445,7 +485,7 @@ void main() {
         expect(find.textContaining('dictionary read error'), findsOneWidget);
         expect(find.text('重试部署'), findsOneWidget);
         expect(
-          tester.widget<FCheckbox>(find.byType(FCheckbox)).enabled,
+          checkbox(tester).enabled,
           isFalse,
         );
         expect(core.drafts, isEmpty);
@@ -489,8 +529,54 @@ void main() {
     await openQuickAdd(tester, schema: 'rime_ice');
 
     expect(find.text('快捷添加自造词'), findsOneWidget);
-    expect(find.byType(FCheckbox), findsNothing);
+    expect(find.byType(AppCheckbox), findsNothing);
     expect(find.text('自动提交到 KeyTao 加词网站'), findsNothing);
     expect(find.text('添加并部署'), findsOneWidget);
   });
+
+  testWidgets(
+    'quick add during a running deployment explains the word was not added yet',
+    (tester) async {
+      await openQuickAdd(tester);
+      await tester.enterText(find.byType(EditableText).at(0), '并发词');
+      await tester.enterText(find.byType(EditableText).at(1), 'bfc');
+      controller.busy = true;
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+
+      expect(core.addedSingles, isEmpty);
+      expect(find.textContaining('词条尚未添加'), findsOneWidget);
+      expect(find.text('添加并部署'), findsOneWidget);
+
+      controller.busy = false;
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+      expect(core.addedSingles, [('keytao', '并发词', 'bfc')]);
+      expect(core.calls.where((c) => c == 'deployActivePackage'), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'prepareQuickAddDeploy failure tells user the word was saved and retries deploy',
+    (tester) async {
+      core.prepareDeployFailure = StateError('runtime locked');
+      await openQuickAdd(tester);
+      await tester.enterText(find.byType(EditableText).at(0), '保留词');
+      await tester.enterText(find.byType(EditableText).at(1), 'blc');
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+
+      expect(core.addedSingles, [('keytao', '保留词', 'blc')]);
+      expect(find.textContaining('词条已保存到本地'), findsOneWidget);
+      expect(find.textContaining('runtime locked'), findsOneWidget);
+      expect(find.text('重试部署'), findsOneWidget);
+
+      core.prepareDeployFailure = null;
+      await tester.tap(find.text('重试部署'));
+      await tester.pumpAndSettle();
+      expect(core.addedSingles, [('keytao', '保留词', 'blc')]);
+      expect(core.calls.where((c) => c == 'deployActivePackage'), hasLength(1));
+      expect(find.text('快捷添加自造词'), findsNothing);
+    },
+  );
 }

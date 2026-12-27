@@ -151,9 +151,8 @@ mnemonic:
 - **布局与系统**：`oneHanded`、`floating`、`keyboardPicker`、`nextInputMethod`、`openPage`、`panel`、`setting`、`keyboardProfile`
 - **Rime 交互**：`rimeMenu`、`rimeSchema`、`rimeOption`、`nextPage`、`previousPage`
 
-### 2.6 移除「输入 `=` 替换第一行为数字键」
+### 2.6 常驻数字行
 
-- 移除 Android 与 iOS 中 `shouldUseInlineNumberRow()`（输入编码包含 `=` 时把第一行字母临时替换为数字行）的行为。
 - 保留用户可配置的「常驻数字行」（`numberRowEnabled`）：
   - 当键盘声明 `numberRow: embedded`（自带顶部数字行）或 `hidden` 时不再重复插入。
   - 当 `numberRow: auto` 且开关打开时，插入独立 10 键数字行（`1..0`，提示 `!@#$%^&*()`），不再按第一行列数截断。

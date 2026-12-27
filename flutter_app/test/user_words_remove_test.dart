@@ -1,12 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:material_ui/material_ui.dart';
 
 const _stock = UserWordDto(id: 0, word: '测试词', code: 'csci');
 const _marker = UserWordDto(id: 0, word: '测试词', code: 'csci', remove: true);

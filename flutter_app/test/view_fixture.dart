@@ -149,33 +149,12 @@ class ViewController extends AppController {
       keyboardLayoutJson: keyboardLayoutJson,
       message: '',
     );
-    const github = PlatformReleaseDto(
-      version: '2026.09.28',
-      downloadUrls: DownloadUrlsDto(
-        macos: 'offline',
-        android: 'offline',
-        windows: 'offline',
-        linux: 'offline',
-        ios: 'offline',
-      ),
-    );
-    const gitee = PlatformReleaseDto(
-      version: '2026.09.26',
-      downloadUrls: DownloadUrlsDto(
-        macos: 'offline',
-        android: 'offline',
-        windows: 'offline',
-        linux: 'offline',
-        ios: 'offline',
-      ),
-    );
     latestRelease = const ReleaseInfoDto(
       version: '2026.09.28',
       name: '键道6 2026.09.28',
       publishedAt: '',
       body: '更新词库\n修复候选词排序\n改善英文方案兼容性',
-      github: github,
-      gitee: gitee,
+      downloadUrl: 'offline',
     );
     appUpdate = const AppUpdateDto(
       hasUpdate: true,

@@ -2,21 +2,23 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/candidate_panel_preview.dart';
-import 'package:keytao/src/ui/color_picker.dart';
 import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/settings.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/color_popover.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/theme_editor.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'skin_fixture.dart' show byLabel, sliderOf;
 import 'view_fixture.dart';
 
 class _PreviewController extends ViewController {
@@ -113,10 +115,16 @@ class _PreviewController extends ViewController {
 }
 
 final _panel = find.byKey(const ValueKey('candidate-panel-preview'));
+final _colorText = find.descendant(
+  of: find.byKey(const ValueKey('theme-color-popup')),
+  matching: find.byType(EditableText),
+);
 final _candidates = find.byKey(const ValueKey('candidate-preview-candidates'));
 final _firstText = find.byKey(const ValueKey('candidate-preview-text-0'));
+
+/// In the candidate box, which comes before the keyboard.
 Finder _pcText(String text) => find.descendant(
-  of: find.byType(CandidatePanelPreview),
+  of: find.byType(CandidatePanelPreview).first,
   matching: find.text(text),
 );
 
@@ -127,37 +135,32 @@ void _narrowScreen(WidgetTester tester) {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
-Future<void> _pumpSettings(
+Future<void> _pumpSkin(
   WidgetTester tester,
   ViewController controller, {
-  bool appearance = false,
+  Size size = const Size(1440, 900),
 }) async {
-  _narrowScreen(tester);
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.reset);
   addTearDown(controller.dispose);
-  await tester.pumpWidget(_settingsWidget(controller, appearance: appearance));
+  await tester.pumpWidget(
+    KeyTaoTheme(
+      platform: controller.info.platform,
+      home: FScaffold(child: SkinPage(controller: controller)),
+    ),
+  );
   await tester.pumpAndSettle();
 }
 
-Widget _settingsWidget(ViewController controller, {required bool appearance}) =>
-    KeyTaoTheme(
-      platform: controller.info.platform,
-      home: FScaffold(
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: ListenableBuilder(
-              listenable: controller,
-              builder: (_, _) => appearance
-                  ? SettingsCard.skin(controller: controller)
-                  : SettingsCard(
-                      controller: controller,
-                      hero: const SizedBox.shrink(),
-                    ),
-            ),
-          ),
-        ),
-      ),
-    );
+Future<void> _press(WidgetTester tester, Finder finder) async {
+  // Scrolling to what is in view would move it below the pinned previews.
+  if (finder.hitTestable().evaluate().isEmpty) {
+    await tester.ensureVisible(finder.first);
+    await tester.pumpAndSettle();
+  }
+  await tester.tap(finder.hitTestable().first);
+}
 
 Color? _panelColor(WidgetTester tester) =>
     (tester.widget<Container>(_panel).decoration as BoxDecoration).color;
@@ -260,58 +263,43 @@ void main() {
     (tester) async {
       _narrowScreen(tester);
       final previews = <String>[];
-      String? saved;
-      var outsidePresses = 0;
-      var cancels = 0;
+      String? saved = 'none';
       await tester.pumpWidget(
         KeyTaoTheme(
           platform: BridgePlatform.macOs,
           home: FScaffold(
-            child: Column(
-              children: [
-                FButton(
-                  onPress: () => outsidePresses++,
-                  child: const Text('其他控件'),
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: Builder(
+                builder: (context) => AppButton(
+                  '选色',
+                  onPress: () async => saved = await pickThemeColor(
+                    context,
+                    title: '颜色',
+                    value: '#10203080',
+                    onPreview: previews.add,
+                  ),
                 ),
-                ThemeColorPicker(
-                  initial: '#10203080',
-                  title: '颜色',
-                  onPreview: previews.add,
-                  onApply: (value) => saved = value,
-                  onCancel: () => cancels++,
-                  builder: (open) =>
-                      FButton(onPress: open, child: const Text('选色')),
-                ),
-              ],
+              ),
             ),
           ),
         ),
       );
       await tester.tap(find.text('选色'));
       await tester.pumpAndSettle();
-      final hex = find.descendant(
-        of: find.byKey(const ValueKey('theme-color-popup')),
-        matching: find.byType(EditableText),
-      );
       for (final (input, expected) in [
         ('#abc', '#AABBCC80'),
         ('#22446633', '#22446633'),
         ('#abcdef', '#ABCDEF33'),
         ('transparent', '#ABCDEF00'),
       ]) {
-        await tester.enterText(hex, input);
+        await tester.enterText(_colorText, input);
         await tester.pump();
         expect(previews.last, expected);
       }
-      final slider = find
-          .descendant(
-            of: find.byKey(const ValueKey('theme-color-popup')),
-            matching: find.byType(FSlider),
-          )
-          .last;
-      await tester.ensureVisible(slider);
-      final bounds = tester.getRect(slider);
-      await tester.tapAt(bounds.center);
+      final opacity = find.bySemanticsLabel('不透明度').last;
+      await tester.ensureVisible(opacity);
+      await tester.tapAt(tester.getRect(opacity).center);
       await tester.pumpAndSettle();
       expect(previews.last, startsWith('#ABCDEF'));
       expect(parseAccentColor(previews.last).a, closeTo(0.5, 0.03));
@@ -320,12 +308,12 @@ void main() {
       expect(saved, previews.last);
       await tester.tap(find.text('选色'));
       await tester.pumpAndSettle();
-      expect(hex, findsOneWidget);
-      await tester.tap(find.text('其他控件'));
+      expect(_colorText, findsOneWidget);
+      // Next to it.
+      await tester.tapAt(const Offset(390, 850));
       await tester.pumpAndSettle();
-      expect(outsidePresses, 1);
-      expect(cancels, 1);
-      expect(hex, findsNothing);
+      expect(saved, isNull);
+      expect(_colorText, findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -400,15 +388,14 @@ void main() {
       Map<String, dynamic> preview({
         UiColorSchemeDto? scheme,
         bool dark = false,
-      }) =>
-          controller.cachedCandidatePanelPreview(
-            colorScheme: scheme ?? settings.colorScheme,
-            accentColor: settings.accentColor,
-            cornerRadius: settings.cornerRadius,
-            backgroundColor: settings.backgroundColor,
-            fontSize: settings.fontSize,
-            systemDark: dark,
-          );
+      }) => controller.cachedCandidatePanelPreview(
+        colorScheme: scheme ?? settings.colorScheme,
+        accentColor: settings.accentColor,
+        cornerRadius: settings.cornerRadius,
+        backgroundColor: settings.backgroundColor,
+        fontSize: settings.fontSize,
+        systemDark: dark,
+      );
 
       final light = preview();
       final dark = preview(dark: true);
@@ -510,23 +497,8 @@ void main() {
   ) async {
     _narrowScreen(tester);
     final controller = ViewController(BridgePlatform.android)
-      ..uiSettings = null
       ..candidatePageSize = 3;
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      KeyTaoTheme(
-        platform: BridgePlatform.android,
-        home: FScaffold(
-          child: SingleChildScrollView(
-            child: SettingsCard(
-              controller: controller,
-              hero: const SizedBox.shrink(),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     for (final key in 'qwertyuiopasdfghjkl⇧zxcvbnm⌫'.split('')) {
       expect(find.byKey(ValueKey('keyboard-preview-key-$key')), findsOneWidget);
     }
@@ -545,7 +517,10 @@ void main() {
     final third = find.byKey(const ValueKey('keyboard-preview-key-z'));
     expect(viewport, findsNothing);
     final bounds = tester.getRect(keyboard);
-    expect(tester.getSize(keyboard).height, 318); // The fixture configures 266 dp plus a 52 dp bar.
+    expect(
+      tester.getSize(keyboard).height,
+      318,
+    ); // The fixture configures 266 dp plus a 52 dp bar.
     expect(tester.getRect(first).bottom, lessThan(bounds.bottom));
     expect(tester.getRect(second).bottom, lessThan(bounds.bottom));
     expect(tester.getRect(third).bottom, lessThan(bounds.bottom));
@@ -565,21 +540,23 @@ void main() {
     );
     expect(find.bySemanticsLabel('KeyTao 键盘预览，键道6，静态展示'), findsOneWidget);
     tester.view.physicalSize = const Size(360, 667);
-    await tester.pumpWidget(KeyTaoTheme(
-      platform: BridgePlatform.android,
-      home: FScaffold(
-        child: CandidatePanelPreview(
-          theme: controller.resolveCandidatePanelPreview(
-            colorScheme: UiColorSchemeDto.light,
-            accentColor: '#3B73D9',
-            fontSize: 20,
-            systemDark: false,
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.android,
+        home: FScaffold(
+          child: CandidatePanelPreview(
+            theme: controller.resolveCandidatePanelPreview(
+              colorScheme: UiColorSchemeDto.light,
+              accentColor: '#3B73D9',
+              fontSize: 20,
+              systemDark: false,
+            ),
+            showPreedit: false,
+            keyboard: true,
           ),
-          showPreedit: false,
-          keyboard: true,
         ),
       ),
-    ));
+    );
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('mobile-candidate-bar-preview')),
@@ -663,7 +640,7 @@ void main() {
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     final controller = _PreviewController(BridgePlatform.android)
       ..updateSettings(colorScheme: UiColorSchemeDto.auto);
-    await _pumpSettings(tester, controller);
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     final keyboard = find.byKey(const ValueKey('mobile-keyboard-preview'));
     Color? background() =>
         (tester.widget<Container>(keyboard).decoration as BoxDecoration).color;
@@ -690,7 +667,7 @@ void main() {
         ]
       }''',
     );
-    await _pumpSettings(tester, controller);
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     final wide = find.byKey(const ValueKey('keyboard-preview-key-宽'));
     final narrow = find.byKey(const ValueKey('keyboard-preview-key-窄'));
     void expectLayout() {
@@ -749,7 +726,7 @@ void main() {
           (text: '第五词', comment: 'fifth'),
         ]
         ..updateSettings(orientation: orientation);
-      await _pumpSettings(tester, controller, appearance: true);
+      await _pumpSkin(tester, controller);
       expect(_pcText('方案首选'), findsOneWidget);
       expect(_pcText('~real'), findsOneWidget);
       expect(_pcText('词典注释'), findsOneWidget);
@@ -796,7 +773,7 @@ void main() {
       expect(_pcText('‹'), findsNothing);
       expect(_pcText('›'), findsNothing);
       expect(_pcText('支'), findsNothing);
-      final stage = find.byKey(const ValueKey('candidate-preview-stage'));
+      final stage = find.byType(SkinCandidates);
       expect(tester.getCenter(_panel), tester.getCenter(stage));
       tester.view.physicalSize = const Size(1000, 860);
       await tester.pumpAndSettle();
@@ -810,7 +787,7 @@ void main() {
     ) async {
       final controller = _PreviewController()
         ..updateSettings(orientation: orientation);
-      await _pumpSettings(tester, controller, appearance: true);
+      await _pumpSkin(tester, controller);
       final fullWidth = tester.getSize(_panel).width;
       for (final count in <int?>[
         null,
@@ -848,31 +825,81 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
   }
 
+  testWidgets(
+    'editor preview uses prototype sample without synthetic 注释 on empty comments',
+    (tester) async {
+      final controller = _PreviewController();
+      final theme = controller.resolveCandidatePanelPreview(
+        colorScheme: UiColorSchemeDto.light,
+        accentColor: '#3B73D9',
+        fontSize: 17,
+        systemDark: false,
+      );
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: CandidatePanelPreview(
+              theme: theme,
+              editorPreview: true,
+              showPreedit: true,
+              candidateCount: 3,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('只能'), findsOneWidget);
+      expect(find.text('~a'), findsOneWidget);
+      expect(find.text('支持'), findsOneWidget);
+      expect(find.text('~i'), findsOneWidget);
+      expect(find.text('这'), findsOneWidget);
+      expect(find.text('注释'), findsNothing);
+    },
+  );
+
   for (final width in [400.0, 1440.0]) {
     testWidgets(
       'macOS skin preview follows color selection and Auto at width $width',
       (tester) async {
-        tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+        tester.platformDispatcher.platformBrightnessTestValue =
+            Brightness.light;
         addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
         final controller = _PreviewController();
-        await _pumpSettings(tester, controller, appearance: true);
-        tester.view.physicalSize = Size(width, 900);
-        await tester.pumpAndSettle();
-
-        String effectiveScheme() => tester
-            .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview))
-            .theme['ui']['effectiveColorScheme'] as String;
-        Future<void> select(UiColorSchemeDto scheme) async {
-          final option = find.descendant(
-            of: find.byType(BigTextRadioGroup<UiColorSchemeDto>),
-            matching: find.byKey(ValueKey(scheme)),
-          );
-          await tester.ensureVisible(option);
-          await tester.tap(option);
+        await _pumpSkin(tester, controller, size: Size(width, 900));
+        if (width == 400) {
+          // The other choices show light and dark at the same time.
+          await tester.tap(byLabel('预览内容'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('双端预览').last);
           await tester.pumpAndSettle();
         }
 
-        expect(find.byType(CandidatePanelPreview), findsOneWidget);
+        final candidates = find.descendant(
+          of: find.byType(SkinCandidates),
+          matching: find.byType(CandidatePanelPreview),
+        );
+        String effectiveScheme() =>
+            tester
+                    .widget<CandidatePanelPreview>(candidates)
+                    .theme['ui']['effectiveColorScheme']
+                as String;
+        Future<void> select(UiColorSchemeDto scheme) async {
+          await _press(
+            tester,
+            find.descendant(
+              of: find.byKey(const ValueKey('skin-appearance')),
+              matching: find.text(switch (scheme) {
+                UiColorSchemeDto.auto => '自动',
+                UiColorSchemeDto.light => '浅色',
+                UiColorSchemeDto.dark => '深色',
+              }),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        expect(candidates, findsOneWidget);
         expect(effectiveScheme(), 'light');
         final light = _panelColor(tester);
         tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
@@ -892,7 +919,8 @@ void main() {
         controller.saveGate = null;
         expect(controller.uiSettings!.colorScheme, UiColorSchemeDto.light);
 
-        tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+        tester.platformDispatcher.platformBrightnessTestValue =
+            Brightness.light;
         await tester.pumpAndSettle();
         expect(_panelColor(tester), light);
         await select(UiColorSchemeDto.dark);
@@ -923,33 +951,26 @@ void main() {
           fontSize: 24,
           orientation: PanelOrientationDto.vertical,
         );
-      await _pumpSettings(tester, controller, appearance: true);
+      await _pumpSkin(tester, controller);
       expect(tester.widget<Flex>(_candidates).direction, Axis.vertical);
       expect(tester.widget<Text>(_firstText).style!.fontSize, 24);
       final originalHeight = tester.getSize(_panel).height;
 
-      final fontRow = find.widgetWithText(
-        SliderSetting,
-        AppStrings.candidateFontSize,
-      );
-      await tester.ensureVisible(fontRow);
+      await _press(tester, find.text('候选框'));
       await tester.pumpAndSettle();
       final slider = find.descendant(
-        of: fontRow,
-        matching: find.byType(FSlider),
+        of: sliderOf(AppStrings.candidateFontSize),
+        matching: find.byType(Slider),
       );
-      final thumb = find.descendant(
-        of: slider,
-        matching: find.byWidgetPredicate(
-          (widget) =>
-              widget is GestureDetector &&
-              widget.onHorizontalDragUpdate != null,
-        ),
-      );
-      await tester.ensureVisible(thumb);
-      await tester.pumpAndSettle();
       final rect = tester.getRect(slider);
-      final gesture = await tester.startGesture(tester.getCenter(thumb));
+      final thumb = Offset(
+        rect.left +
+            rect.width *
+                (24 - candidateFontMin) /
+                (candidateFontMax - candidateFontMin),
+        rect.center.dy,
+      );
+      final gesture = await tester.startGesture(thumb);
       // The first move starts the drag; the next move changes its value.
       await gesture.moveBy(const Offset(-24, 0));
       await tester.pump();
@@ -973,9 +994,7 @@ void main() {
       );
 
       controller.saveGate = Completer<bool>();
-      final horizontal = find.text('横排');
-      await tester.ensureVisible(horizontal);
-      await tester.tap(horizontal);
+      await _press(tester, find.text('横排'));
       await tester.pump();
       expect(tester.widget<Flex>(_candidates).direction, Axis.horizontal);
       expect(controller.uiSettings!.orientation, PanelOrientationDto.vertical);
@@ -990,7 +1009,10 @@ void main() {
         tester.widget<Text>(_firstText).style!.fontSize,
         controller.savedFonts.single,
       );
-      expect(tester.getSize(_panel).width, lessThanOrEqualTo(368));
+      expect(
+        tester.getSize(_panel).width,
+        lessThanOrEqualTo(tester.getSize(find.byType(SkinCandidates)).width),
+      );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -1000,134 +1022,28 @@ void main() {
   testWidgets('accent selection updates the preview before saving finishes', (
     tester,
   ) async {
-    final semantics = tester.ensureSemantics();
-    try {
-      final controller = _PreviewController()..saveGate = Completer<bool>();
-      await _pumpSettings(tester, controller, appearance: true);
-      final green = find.bySemanticsLabel(AppStrings.useColor('#0F9F8F'));
-      await tester.ensureVisible(green);
-      await tester.tap(green);
-      await tester.pump();
-      expect(
-        tester
-            .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview))
-            .theme['ui']['accentColor'],
-        {'red': 15, 'green': 159, 'blue': 143, 'alpha': 255},
-      );
-      expect(controller.uiSettings!.accentColor, '#3B73D9');
-      controller.saveGate!.complete(true);
-      await tester.pumpAndSettle();
-      expect(controller.uiSettings!.accentColor, '#0F9F8F');
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-    } finally {
-      semantics.dispose();
+    final controller = _PreviewController()..saveGate = Completer<bool>();
+    await _pumpSkin(tester, controller);
+    final green = themeAccents.entries.firstWhere((e) => e.key == '#0F9F8F');
+    await _press(tester, byLabel('${green.value} ${green.key}'));
+    await tester.pump();
+    for (final preview in tester.widgetList<CandidatePanelPreview>(
+      find.byType(CandidatePanelPreview),
+    )) {
+      expect(preview.theme['ui']['accentColor'], {
+        'red': 15,
+        'green': 159,
+        'blue': 143,
+        'alpha': 255,
+      });
     }
+    expect(controller.uiSettings!.accentColor, '#3B73D9');
+    controller.saveGate!.complete(true);
+    await tester.pumpAndSettle();
+    expect(controller.uiSettings!.accentColor, '#0F9F8F');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
-
-  testWidgets(
-    'editing target controls preview colors independently of appearance',
-    (tester) async {
-      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
-      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
-      final controller = _PreviewController();
-      addTearDown(controller.dispose);
-      await tester.pumpWidget(
-        KeyTaoTheme(
-          platform: controller.info.platform,
-          home: FScaffold(child: ThemeEditorSection(controller: controller)),
-        ),
-      );
-      await tester.pumpAndSettle();
-      final light = _panelColor(tester);
-      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
-      await tester.pumpAndSettle();
-      expect(_panelColor(tester), light);
-      final editTarget = find.descendant(
-        of: find.bySemanticsLabel('编辑目标'),
-        matching: find.byWidgetPredicate((widget) => widget is FSelect<String>),
-      );
-      await tester.tap(editTarget);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('深色').last);
-      await tester.pumpAndSettle();
-      final dark = _panelColor(tester);
-      expect(dark, isNot(light));
-      controller.updateSettings(colorScheme: UiColorSchemeDto.light);
-      await tester.pumpAndSettle();
-      expect(_panelColor(tester), dark);
-      await tester.tap(editTarget);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('浅色').last);
-      await tester.pumpAndSettle();
-      expect(_panelColor(tester), light);
-
-      final radius = find.descendant(
-        of: find.byKey(
-          const ValueKey(('theme-control', 'common.cornerRadius')),
-        ),
-        matching: find.byType(FSlider),
-      );
-      await tester.ensureVisible(radius);
-      final bounds = tester.getRect(radius);
-      final drag = await tester.startGesture(
-        Offset(bounds.left + bounds.width * 16 / 28, bounds.center.dy),
-      );
-      await drag.moveBy(const Offset(20, 0));
-      await drag.moveTo(Offset(bounds.right - 1, bounds.center.dy));
-      await tester.pump(const Duration(milliseconds: 80));
-      Map<String, dynamic> preview() => tester
-          .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview))
-          .theme;
-      expect(preview()['panel']['cornerRadius'], 28);
-      expect(controller.uiSettings!.cornerRadius, isNull);
-      controller.saveGate = Completer<bool>();
-      await drag.up();
-      await tester.pump();
-      expect(preview()['panel']['cornerRadius'], 28);
-      expect(controller.uiSettings!.cornerRadius, isNull);
-      controller.saveGate!.complete(true);
-      await tester.pumpAndSettle();
-      controller.saveGate = null;
-      expect(controller.uiSettings!.cornerRadius, 28);
-      expect(tester.takeException(), isNull, reason: 'Slider commit');
-
-      final backgroundColor = find.byWidgetPredicate(
-        (widget) => widget is Semantics && widget.properties.label == '选择应用背景色',
-      );
-      await tester.ensureVisible(backgroundColor);
-      await tester.tap(backgroundColor);
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.descendant(
-          of: find.byKey(const ValueKey('theme-color-popup')),
-          matching: find.byType(EditableText),
-        ),
-        '#102030',
-      );
-      await tester.pump(const Duration(milliseconds: 80));
-      expect(_panelColor(tester), isNot(light));
-      expect(controller.uiSettings!.backgroundColor, isEmpty);
-      await tester.tap(find.text(AppStrings.cancel));
-      await tester.pumpAndSettle();
-      expect(_panelColor(tester), light);
-      expect(tester.takeException(), isNull, reason: 'Color cancel');
-
-      controller.saveGate = Completer<bool>();
-      final resetRadius = find.bySemanticsLabel('圆角：恢复默认');
-      await tester.ensureVisible(resetRadius);
-      await tester.tap(resetRadius);
-      await tester.pump();
-      expect(preview()['panel']['cornerRadius'], 16);
-      expect(controller.uiSettings!.cornerRadius, 28);
-      controller.saveGate!.complete(true);
-      await tester.pumpAndSettle();
-      expect(controller.uiSettings!.cornerRadius, isNull);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
-  );
 
   for (final entry in {
     BridgePlatform.macOs: TargetPlatform.macOS,
@@ -1137,31 +1053,32 @@ void main() {
       tester,
     ) async {
       final controller = _PreviewController(entry.key);
-      await _pumpSettings(tester, controller, appearance: true);
+      await _pumpSkin(
+        tester,
+        controller,
+        size: controller.isMobile
+            ? const Size(400, 860)
+            : const Size(1440, 900),
+      );
       final panel = entry.key == BridgePlatform.android
           ? find.byKey(const ValueKey('mobile-keyboard-preview'))
           : _panel;
+      final shown = find.byType(CandidatePanelPreview).first;
       BoxDecoration decoration(Finder finder) =>
           tester.widget<Container>(finder).decoration! as BoxDecoration;
       final originalColor = decoration(panel).color;
-      final radiusReset = find.bySemanticsLabel('圆角：恢复默认');
-      expect(radiusReset, findsNothing);
-      final radius = tester.widget<SliderSetting>(
-        find.widgetWithText(SliderSetting, '圆角'),
-      );
-      final previewElement = tester.element(find.byType(CandidatePanelPreview));
-      radius.onPreview!(24);
+      final radiusReset = byLabel('圆角：恢复默认');
+      bool canReset() => tester.widget<Pressable>(radiusReset).onPress != null;
+      expect(canReset(), isFalse);
+      AppSlider radius() => tester.widget<AppSlider>(sliderOf('圆角'));
+      final previewElement = tester.element(shown);
+      radius().onChanged!(24);
       await tester.pump(const Duration(milliseconds: 80));
-      expect(
-        tester.element(find.byType(CandidatePanelPreview)),
-        same(previewElement),
-      );
+      expect(tester.element(shown), same(previewElement));
       if (!controller.isMobile) {
         expect(decoration(panel).borderRadius, BorderRadius.circular(24));
       }
-      final preview = tester.widget<CandidatePanelPreview>(
-        find.byType(CandidatePanelPreview),
-      );
+      final preview = tester.widget<CandidatePanelPreview>(shown);
       expect(preview.theme['candidate']['cornerRadius'], 16.5);
       if (controller.isMobile) {
         expect(
@@ -1170,13 +1087,13 @@ void main() {
           BorderRadius.circular(15),
         );
       }
-      radius.onPreview!(0);
+      radius().onChanged!(0);
       await tester.pump(const Duration(milliseconds: 80));
       if (!controller.isMobile) {
         expect(decoration(panel).borderRadius, BorderRadius.zero);
       }
       controller.saveGate = Completer<bool>();
-      radius.onChanged!(0);
+      radius().onChangeEnd!(0);
       await tester.pump();
       expect(controller.uiSettings!.cornerRadius, isNull);
       controller.saveGate!.complete(true);
@@ -1189,16 +1106,9 @@ void main() {
         matching: find.byIcon(AppIcons.colorPicker),
       );
       Future<void> editBackground() async {
-        await tester.ensureVisible(custom);
-        await tester.tap(custom);
+        await _press(tester, custom);
         await tester.pumpAndSettle();
-        await tester.enterText(
-          find.descendant(
-            of: find.byKey(const ValueKey('theme-color-popup')),
-            matching: find.byType(EditableText),
-          ),
-          '#102030',
-        );
+        await tester.enterText(_colorText, '#102030');
         await tester.pump(const Duration(milliseconds: 80));
       }
 
@@ -1208,7 +1118,7 @@ void main() {
       expect(controller.uiSettings!.backgroundColor, isEmpty);
       if (controller.isMobile) {
         final resolved = tester
-            .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview))
+            .widget<CandidatePanelPreview>(shown)
             .theme['mobile']['keyboard']['key']['background'];
         expect(
           decoration(find.byKey(const ValueKey('keyboard-preview-key-q')))
@@ -1242,16 +1152,14 @@ void main() {
         of: picker,
         matching: find.byIcon(AppIcons.arrowBackUp),
       );
-      await tester.ensureVisible(reset);
-      await tester.tap(reset);
+      await _press(tester, reset);
       await tester.pumpAndSettle();
       expect(controller.uiSettings!.backgroundColor, isEmpty);
       expect(decoration(panel).color, originalColor);
-      await tester.ensureVisible(radiusReset);
-      await tester.tap(radiusReset);
+      await _press(tester, radiusReset);
       await tester.pumpAndSettle();
       expect(controller.uiSettings!.cornerRadius, isNull);
-      expect(radiusReset, findsNothing);
+      expect(canReset(), isFalse);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(entry.value));

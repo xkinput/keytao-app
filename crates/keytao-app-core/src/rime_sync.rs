@@ -1,5 +1,5 @@
 use crate::{Core, CoreError, ime_host::ImeHost, scheme_files::write_file_atomic};
-use keytao_core::{RuntimeDirs, runtime_log::AppOperation};
+use keytao_core::{RuntimeDirs, runtime_log::AppOperation, yaml_inline_comment};
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::{
@@ -286,19 +286,6 @@ pub fn validate_user_sync_dir(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Rime sync directory is not writable: {error}"))
 }
 
-fn inline_comment(line: &str) -> &str {
-    line.match_indices('#')
-        .find(|(offset, _)| {
-            line[..*offset]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-                && serde_yaml::from_str::<Value>(&line[..*offset]).is_ok()
-        })
-        .map(|(offset, _)| &line[offset..])
-        .unwrap_or_default()
-}
-
 // Patch librime's usual block mapping; unusual YAML falls back to a semantic rewrite.
 fn update_document(text: &str, mapping: &Mapping, keys: &[&str]) -> Result<String, String> {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -326,15 +313,15 @@ fn update_document(text: &str, mapping: &Mapping, keys: &[&str]) -> Result<Strin
         if let Some(value) = mapping.get(Value::String(key.into())) {
             let scalar = serde_json::to_string(value.as_str().unwrap())
                 .map_err(|error| error.to_string())?;
-            let comment = inline_comment(line);
+            let comment = yaml_inline_comment(line);
             let suffix = if comment.is_empty() {
                 String::new()
             } else {
                 format!(" {comment}")
             };
             lines.push(format!("{key}: {scalar}{suffix}"));
-        } else if !inline_comment(line).is_empty() {
-            lines.push(inline_comment(line).to_owned());
+        } else if !yaml_inline_comment(line).is_empty() {
+            lines.push(yaml_inline_comment(line).to_owned());
         }
     }
     for (index, key) in keys.iter().enumerate() {

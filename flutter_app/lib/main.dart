@@ -1,19 +1,20 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'src/app/app.dart';
 import 'src/app/bootstrap.dart';
 import 'src/app/controller.dart';
 import 'src/rust/api/core.dart' as core;
-import 'src/rust/api/types.dart' show BridgeInfo;
+import 'src/rust/api/types.dart' show BridgeInfo, UiColorSchemeDto;
 import 'src/rust/frb_generated.dart';
-import 'src/ui/dictionary_editor.dart';
+import 'src/ui/components/components.dart' show AppButton;
+import 'src/ui/features/library/dictionary_page.dart';
+import 'src/ui/features/library/quick_add.dart';
+import 'src/ui/features/library/word_window.dart';
 import 'src/ui/theme.dart';
-import 'src/ui/user_words.dart';
-import 'src/ui/widgets.dart';
 
 export 'src/app/bootstrap.dart' show hostPlatform;
 
@@ -47,10 +48,11 @@ Future<void> quickAddMain() async {
   AppController? activeController;
   void show(Widget body) {
     final home = Scaffold(resizeToAvoidBottomInset: false, body: body);
-    runApp(switch (activeController) {
-      final c? => ActiveSkinTheme(controller: c, home: home),
-      null => KeyTaoTheme(platform: platform, home: home),
-    });
+    runApp(KeyTaoTheme(
+      platform: platform,
+      scheme: activeController?.uiSettings?.colorScheme ?? UiColorSchemeDto.auto,
+      home: home,
+    ));
   }
   show(const Center(child: SizedBox(width: 180, child: FProgress())));
   try {
@@ -128,7 +130,7 @@ Future<void> quickAddMain() async {
               spacing: 16,
               children: [
                 FAlert(title: const Text('无法打开词条窗口'), subtitle: SelectableText(errorText(error))),
-                ActionButton('关闭', onPress: () =>
+                AppButton('关闭', onPress: () =>
                     quickAddChannel.invokeMethod<void>('close', false)),
               ],
             ),

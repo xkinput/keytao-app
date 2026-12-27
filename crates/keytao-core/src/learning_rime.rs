@@ -82,7 +82,7 @@ pub struct LearningVerifiedCode {
     target_os = "ios"
 ))]
 pub(crate) fn on_before_finalize_rime() {
-    crate::desktop::drop_learning_session_for_finalize();
+    crate::rime::drop_learning_session_for_finalize();
 }
 
 pub fn inspect_runtime(control_root: &Path) -> Result<LearningRuntimeInfo, String> {
@@ -125,7 +125,7 @@ pub fn verify_codes(
     requests: &[(String, Vec<String>)],
     phrase_concats: &[(String, Vec<String>)],
 ) -> Result<(String, String, HashMap<String, Vec<LearningVerifiedCode>>), String> {
-    crate::desktop::learning_verify_codes(control_root, schema_id, requests, phrase_concats)
+    crate::rime::learning_verify_codes(control_root, schema_id, requests, phrase_concats)
 }
 
 #[cfg(not(any(
@@ -157,7 +157,7 @@ pub fn process_key(
     keycode: u32,
     mask: u32,
 ) -> Result<LearningRimeState, String> {
-    crate::desktop::learning_process_key(control_root, schema_id, keycode, mask)
+    crate::rime::learning_process_key(control_root, schema_id, keycode, mask)
 }
 
 #[cfg(not(any(
@@ -187,7 +187,7 @@ pub fn reset_session(
     control_root: &Path,
     schema_id: Option<&str>,
 ) -> Result<LearningRimeState, String> {
-    crate::desktop::learning_reset_session(control_root, schema_id)
+    crate::rime::learning_reset_session(control_root, schema_id)
 }
 
 #[cfg(not(any(
@@ -212,7 +212,7 @@ pub fn reset_session(
     target_os = "ios"
 ))]
 pub fn close_session() {
-    crate::desktop::learning_close_session();
+    crate::rime::learning_close_session();
 }
 
 #[cfg(not(any(

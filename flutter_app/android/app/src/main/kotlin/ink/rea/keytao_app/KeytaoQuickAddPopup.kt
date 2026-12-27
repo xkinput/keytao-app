@@ -163,12 +163,6 @@ class KeytaoQuickAddPopup(
         submit()
     }
 
-    fun setBusy(value: Boolean, status: String? = null) {
-        busy = value
-        if (status != null) errorText = status
-        renderState()
-    }
-
     fun showError(message: String) {
         busy = false
         errorText = message

@@ -211,6 +211,8 @@ Future<UserWordMutationDto> updateUserWord({
   required int id,
   required String expectedWord,
   required String expectedCode,
+  String? expectedWeight,
+  required bool expectedRemove,
   required String word,
   required String code,
   String? weight,
@@ -219,6 +221,8 @@ Future<UserWordMutationDto> updateUserWord({
   id: id,
   expectedWord: expectedWord,
   expectedCode: expectedCode,
+  expectedWeight: expectedWeight,
+  expectedRemove: expectedRemove,
   word: word,
   code: code,
   weight: weight,
@@ -243,11 +247,15 @@ Future<void> deleteUserWord({
   required int id,
   required String expectedWord,
   required String expectedCode,
+  String? expectedWeight,
+  required bool expectedRemove,
 }) => RustLib.instance.api.crateApiCoreDeleteUserWord(
   schemeKey: schemeKey,
   id: id,
   expectedWord: expectedWord,
   expectedCode: expectedCode,
+  expectedWeight: expectedWeight,
+  expectedRemove: expectedRemove,
 );
 
 Future<List<UserWordComparisonDto>> compareUserWords({
@@ -290,13 +298,10 @@ Future<void> setUserWordRemoved({
 Future<UserWordsReportDto> takeUserWordsReport({required String schemeKey}) =>
     RustLib.instance.api.crateApiCoreTakeUserWordsReport(schemeKey: schemeKey);
 
-Future<void> downloadSchemePackage({
-  required String schemeKey,
-  required String source,
-}) => RustLib.instance.api.crateApiCoreDownloadSchemePackage(
-  schemeKey: schemeKey,
-  source: source,
-);
+Future<void> downloadSchemePackage({required String schemeKey}) => RustLib
+    .instance
+    .api
+    .crateApiCoreDownloadSchemePackage(schemeKey: schemeKey);
 
 Future<List<SchemeUpdateDto>> checkSchemeUpdates({String? schemeKey}) =>
     RustLib.instance.api.crateApiCoreCheckSchemeUpdates(schemeKey: schemeKey);
@@ -608,7 +613,7 @@ Future<void> cancelSchemeDownload() =>
 Future<void> removeDownloadedArchive({required String path}) =>
     RustLib.instance.api.crateApiCoreRemoveDownloadedArchive(path: path);
 
-/// Installs a selected GitHub/Gitee or scheme release URL without deploying.
+/// Installs the published archive of a built-in scheme without deploying.
 Future<InstallResultDto> installSchemeFromUrl({
   required String url,
   required String schemeKey,
@@ -1135,7 +1140,6 @@ Future<AddonStatusDto> rimeFrostStatus() =>
 Future<AddonStatusDto> rimeLsspStatus() =>
     RustLib.instance.api.crateApiCoreRimeLsspStatus();
 
-/// A failed upstream check leaves the locally installed status available.
 Future<AddonStatusDto> checkAddonUpdate({required String id}) =>
     RustLib.instance.api.crateApiCoreCheckAddonUpdate(id: id);
 

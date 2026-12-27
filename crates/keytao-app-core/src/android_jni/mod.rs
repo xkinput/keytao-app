@@ -2,7 +2,7 @@
 //! The host owns the cdylib; this module owns the IME runtime and JNI boundary.
 
 use jni::{
-    objects::{JByteArray, JObject, JString},
+    objects::{JObject, JString},
     sys::{jboolean, jint, jlong, jstring},
     JNIEnv,
 };
@@ -732,86 +732,6 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDefault
 ) -> jstring {
     android_jni_guard("nativeDefaultKeyboardYaml", std::ptr::null_mut(), || {
         jni_string(&mut env, keytao_theme::default_keyboard_yaml())
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativePrepareProtectedFileInstall(
-    mut env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    relative: JString<'_>,
-    existing: JByteArray<'_>,
-) -> jstring {
-    android_jni_guard(
-        "nativePrepareProtectedFileInstall",
-        std::ptr::null_mut(),
-        || {
-            let Some(relative) = optional_jni_raw_text(&mut env, relative) else {
-                return std::ptr::null_mut();
-            };
-            let existing = if existing.is_null() {
-                None
-            } else {
-                let Ok(bytes) = env.convert_byte_array(&existing) else {
-                    return std::ptr::null_mut();
-                };
-                Some(bytes)
-            };
-            let decision =
-                crate::install::prepare_protected_file_install(&relative, existing.as_deref());
-            let Ok(json) = serde_json::to_string(&decision) else {
-                return std::ptr::null_mut();
-            };
-            jni_string(&mut env, &json)
-        },
-    )
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMergeDefaultCustom(
-    mut env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    existing: JString<'_>,
-    package_content: JString<'_>,
-) -> jstring {
-    android_jni_guard("nativeMergeDefaultCustom", std::ptr::null_mut(), || {
-        let has_existing = !existing.is_null();
-        let existing = optional_jni_raw_text(&mut env, existing);
-        if has_existing && existing.is_none() {
-            return std::ptr::null_mut();
-        }
-        let Some(package) = optional_jni_raw_text(&mut env, package_content) else {
-            return std::ptr::null_mut();
-        };
-        let (merged, schemas) = crate::install::merge_default_custom(existing.as_deref(), &package);
-        let json = serde_json::json!({"mergedContent": merged, "userSchemas": schemas});
-        jni_string(&mut env, &json.to_string())
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativePrepareRimeLuaInstall(
-    mut env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    _local_content: JString<'_>,
-    package_content: JString<'_>,
-    _package_lua_filenames_json: JString<'_>,
-) -> jstring {
-    android_jni_guard("nativePrepareRimeLuaInstall", std::ptr::null_mut(), || {
-        let has_package = !package_content.is_null();
-        let package_content = optional_jni_raw_text(&mut env, package_content);
-        if has_package && package_content.is_none() {
-            return std::ptr::null_mut();
-        }
-        // finish_android_install applies add-ons and removes absent entry points at the real root.
-        let json = serde_json::json!({
-            "mergedContent": package_content,
-            "renames": [],
-        });
-        jni_string(&mut env, &json.to_string())
     })
 }
 
@@ -1585,20 +1505,6 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDeleteC
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeRawInput(
-    mut env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    session: jlong,
-) -> jstring {
-    android_jni_guard("nativeRawInput", std::ptr::null_mut(), || {
-        android_session(session)
-            .and_then(|session| session.raw_input())
-            .map_or(std::ptr::null_mut(), |code| jni_string(&mut env, &code))
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCandidateWordTarget(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,
@@ -1968,49 +1874,6 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetEdit
             return std::ptr::null_mut();
         };
         jni_string(&mut env, &android_state_json(state, true))
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInputPolicyComposing(
-    _env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    session: jlong,
-) -> jboolean {
-    android_jni_guard("nativeInputPolicyComposing", 0, || {
-        match android_session(session) {
-            Some(session) if session.input_policy().composing => 1,
-            _ => 0,
-        }
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInputPolicyLearning(
-    _env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    session: jlong,
-) -> jboolean {
-    android_jni_guard("nativeInputPolicyLearning", 0, || {
-        match android_session(session) {
-            Some(session) if session.input_policy().learning => 1,
-            _ => 0,
-        }
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeGetAsciiMode(
-    _env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-    session: jlong,
-) -> jboolean {
-    android_jni_guard("nativeGetAsciiMode", 0, || match android_session(session) {
-        Some(session) if session.is_ascii_mode() => 1,
-        _ => 0,
     })
 }
 

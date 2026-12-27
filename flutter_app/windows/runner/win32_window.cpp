@@ -194,9 +194,6 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
-      if (quit_on_close_) {
-        PostQuitMessage(0);
-      }
       return 0;
 
     case WM_DPICHANGED: {
@@ -269,10 +266,6 @@ RECT Win32Window::GetClientArea() {
 
 HWND Win32Window::GetHandle() {
   return window_handle_;
-}
-
-void Win32Window::SetQuitOnClose(bool quit_on_close) {
-  quit_on_close_ = quit_on_close;
 }
 
 bool Win32Window::OnCreate() {

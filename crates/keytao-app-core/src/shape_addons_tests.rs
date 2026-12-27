@@ -13,8 +13,7 @@ fn package(kind: Package, version: &str) -> RemotePackage {
     RemotePackage {
         version: version.into(),
         source: format!("{}/commit/{COMMIT}", kind.source()),
-        download_url: "https://example.invalid/fixture.zip".into(),
-        download_bytes: None,
+        file: Default::default(),
     }
 }
 
@@ -249,83 +248,41 @@ fn stage(kind: Package, mut receipt: InstallReceipt, version: &str) -> InstallRe
 }
 
 #[test]
-fn version_lookup_parses_only_the_expected_release_or_commit() {
-    let snow =
-        crate::rime_snow::package_from_location("/rimeinn/rime-snow-pinyin/releases/tag/v0.3.14")
-            .unwrap();
-    assert_eq!(snow.version, "v0.3.14");
-    assert!(snow.download_url.ends_with("/v0.3.14/snow-pinyin.zip"));
-    for url in [
-        "https://evil.invalid/rimeinn/rime-snow-pinyin/releases/tag/v1",
-        "/other/releases/tag/v1",
-        "/rimeinn/rime-snow-pinyin/releases/tag/v1?x=y",
-    ] {
-        assert!(crate::rime_snow::package_from_location(url).is_err());
-    }
-    let atom = format!(
-        "<feed><entry><id>tag:github.com,2008:Grit::Commit/{COMMIT}</id><updated>2026-11-18T00:00:00Z</updated></entry></feed>"
-    );
-    let lssp = crate::rime_lssp::package_from_atom(&atom).unwrap();
-    assert_eq!(lssp.version, "0123456789ab (2026-11-18)");
-    assert!(
-        lssp.download_url
-            .ends_with("/arsenali/rime-triple-pinyin-lssp/zip/refs/heads/main")
-    );
-    assert!(crate::rime_lssp::package_from_atom("<feed/>").is_err());
-}
-
-#[test]
-fn packages_are_isolated_and_uninstall_preserves_customizations_and_learning() {
+fn staged_packages_namespace_shared_sources_and_skip_unrelated_files() {
     let _serial = wanxiang::TEST_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for kind in [Package::Snow, Package::Lssp] {
         let root = tempfile::tempdir().unwrap();
-        let preserved = [
-            "stroke.dict.yaml",
-            "wanxiang-dicts/zi.dict.yaml",
-            "lua/limited.lua",
-        ];
-        for name in preserved {
-            let path = root.path().join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "another package").unwrap();
-        }
-        stage(kind, InstallReceipt::new(root.path()).unwrap(), "first")
-            .finish()
-            .unwrap();
-        let addon = kind.addon();
-        assert!(addon.status_at(root.path()).installed);
-        let custom = format!("{}.custom.yaml", addon.id);
-        let learned = format!("{}.userdb", addon.id);
-        fs::write(root.path().join(&custom), "private settings").unwrap();
-        fs::create_dir(root.path().join(&learned)).unwrap();
+        let receipt = stage(kind, InstallReceipt::new(root.path()).unwrap(), "first");
+        let files = receipt.work.join("files");
         for omitted in [
             "default.custom.yaml",
-            "grammar.custom.yaml",
             "squirrel.yaml",
             "triple_pinyin_lsspaeo.schema.yaml",
             "lua/unrelated.lua",
         ] {
-            assert!(!root.path().join(omitted).exists(), "{omitted}");
+            assert!(!files.join(omitted).exists(), "{omitted}");
         }
         if matches!(kind, Package::Snow) {
-            assert!(root.path().join("snow_sipin.schema.yaml").is_file());
-            assert!(root.path().join("snow_sanpin.fixed.txt").is_file());
-            assert!(root.path().join("snow_pinyin.user.dict.yaml").is_file());
-            let schema = fs::read_to_string(root.path().join("snow_jiandao.schema.yaml")).unwrap();
+            assert!(files.join("snow_sipin.schema.yaml").is_file());
+            assert!(files.join("snow_sanpin.fixed.txt").is_file());
+            assert!(files.join("snow_pinyin.user.dict.yaml").is_file());
+            let schema = fs::read_to_string(files.join("snow_jiandao.schema.yaml")).unwrap();
             assert!(
                 schema.contains("dictionary: radical_pinyin")
                     && schema.contains("prism: radical_pinyin")
             );
             assert!(
-                fs::read_to_string(root.path().join("radical_pinyin.schema.yaml"))
+                fs::read_to_string(files.join("radical_pinyin.schema.yaml"))
                     .unwrap()
                     .contains("https://github.com/mirtlecn/rime_radical_pinyin")
             );
         } else {
-            let schema =
-                fs::read_to_string(root.path().join("triple_pinyin_lssp.schema.yaml")).unwrap();
+            for shared in ["stroke.dict.yaml", "lua/limited.lua"] {
+                assert!(!files.join(shared).exists(), "{shared}");
+            }
+            let schema = fs::read_to_string(files.join("triple_pinyin_lssp.schema.yaml")).unwrap();
             assert!(schema.contains("lua_processor@*lssp.limited"));
             assert!(schema.contains("dictionary: lssp_stroke"));
             assert!(
@@ -337,86 +294,20 @@ fn packages_are_isolated_and_uninstall_preserves_customizations_and_learning() {
                     && schema.contains("__patch: {__append: [two]}")
             );
             assert!(
-                fs::read_to_string(root.path().join("lssp_stroke.dict.yaml"))
+                fs::read_to_string(files.join("lssp_stroke.dict.yaml"))
                     .unwrap()
                     .contains("name: lssp_stroke")
             );
-            assert!(
-                !fs::read_to_string(root.path().join("triple_pinyin.dict.yaml"))
-                    .unwrap()
-                    .contains("zianyin")
-            );
-            let dictionary =
-                fs::read_to_string(root.path().join("triple_pinyin.dict.yaml")).unwrap();
+            let dictionary = fs::read_to_string(files.join("triple_pinyin.dict.yaml")).unwrap();
+            assert!(!dictionary.contains("zianyin"));
             assert!(dictionary.contains("vocabulary: essay\n"));
             assert!(!dictionary.contains("essay-zh-hans"));
             assert!(
-                fs::read_to_string(root.path().join("lua/lssp/aux_code_stroke.lua"))
+                fs::read_to_string(files.join("lua/lssp/aux_code_stroke.lua"))
                     .unwrap()
                     .contains("/lssp_stroke.dict.yaml")
             );
         }
-        addon.uninstall(root.path()).unwrap().finish().unwrap();
-        assert!(!addon.status_at(root.path()).installed);
-        assert_eq!(
-            fs::read_to_string(root.path().join(custom)).unwrap(),
-            "private settings"
-        );
-        assert!(root.path().join(learned).is_dir());
-        for name in preserved {
-            assert_eq!(
-                fs::read_to_string(root.path().join(name)).unwrap(),
-                "another package"
-            );
-        }
-    }
-}
-
-#[test]
-fn updates_registration_and_uninstall_roll_back_and_reject_unowned_conflicts() {
-    let _serial = wanxiang::TEST_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for kind in [Package::Snow, Package::Lssp] {
-        let root = tempfile::tempdir().unwrap();
-        let addon = kind.addon();
-        stage(kind, InstallReceipt::new(root.path()).unwrap(), "first")
-            .finish()
-            .unwrap();
-        let manifest = fs::read(root.path().join(addon.manifest)).unwrap();
-        {
-            let mut receipt = stage(kind, InstallReceipt::new(root.path()).unwrap(), "second");
-            write_schema_list_transaction(&mut receipt, addon.id, true, root.path()).unwrap();
-            assert_eq!(addon.status_at(root.path()).version, "second");
-        }
-        assert_eq!(
-            fs::read(root.path().join(addon.manifest)).unwrap(),
-            manifest
-        );
-        {
-            let _receipt = addon.uninstall(root.path()).unwrap();
-            assert!(!addon.status_at(root.path()).installed);
-        }
-        assert!(addon.status_at(root.path()).installed);
-        let notice = format!("{}-NOTICE.txt", addon.id);
-        fs::write(root.path().join(&notice), "private modification").unwrap();
-        let mut receipt = InstallReceipt::new(root.path()).unwrap();
-        let archive = fixture(kind, &receipt.work);
-        let package = package(kind, "second");
-        let files = kind
-            .extract(&archive, &receipt.work.join("files"), &package)
-            .unwrap();
-        assert!(
-            addon
-                .commit_files(&mut receipt, files, &package, "a".repeat(64))
-                .unwrap_err()
-                .contains("冲突")
-        );
-        drop(receipt);
-        assert_eq!(
-            fs::read_to_string(root.path().join(notice)).unwrap(),
-            "private modification"
-        );
     }
 }
 
@@ -454,7 +345,16 @@ fn legacy_snow_fixture(root: &Path) -> crate::scheme_host::tests::AddonHost {
         "patch:\n  schema_list:\n    - schema: keytao\n",
     )
     .unwrap();
-    let mut receipt = stage(Package::Snow, InstallReceipt::new(root).unwrap(), "v1");
+    let mut receipt = InstallReceipt::new(root).unwrap();
+    let archive = fixture(Package::Snow, &receipt.work);
+    let package = package(Package::Snow, "v1");
+    let mut files = Package::Snow
+        .extract(&archive, &receipt.work.join("files"), &package)
+        .unwrap();
+    files.retain(|file| file.path != "grammar.custom.yaml");
+    SNOW.commit_files(&mut receipt, files.clone(), &package, "a".repeat(64))
+        .unwrap();
+    receipt.install_flat(&files);
     write_schema_list_transaction(
         &mut receipt,
         SNOW.id,
@@ -653,16 +553,17 @@ fn prepare_official_package(kind: Package) {
     kind.addon()
         .commit_files(
             &mut receipt,
-            files,
+            files.clone(),
             &package,
             wanxiang::fingerprint(&archive).unwrap().0,
         )
         .unwrap();
+    receipt.install_flat(&files);
     write_schema_list_transaction(&mut receipt, kind.addon().id, true, &shared).unwrap();
     receipt.finish().unwrap();
     let root = root.keep();
     println!("{}_smoke_root={}", kind.addon().id, root.display());
-    assert!(kind.addon().status_at(&root).installed);
+    assert!(kind.addon().required.iter().all(|name| root.join(name).is_file()));
 }
 
 #[test]

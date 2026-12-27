@@ -272,7 +272,6 @@ def generate_macos():
     svg = directory / "keytao-menu-icon.svg"
     write_svg(svg, 28, 20, f'  <path fill="#000000" fill-rule="evenodd" d="{svg_path(shape)}"/>')
     write_pdf(directory / "keytao-menu-icon.pdf", shape)
-    render_svg(svg, directory / "keytao-menu-icon.png", 56, 40, 28)
 
 
 def _render_mask_svg(path_d, size, stroke_width=0.0, fill=True):

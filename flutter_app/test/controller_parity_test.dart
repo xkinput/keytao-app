@@ -13,6 +13,7 @@ import 'package:keytao/src/rust/api/core.dart'
         AddonStatusDto,
         BatchAddUserWordsDto,
         DesktopEnglishSwitchKeyDto,
+        DesktopSwitcherHotkeyDto,
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
@@ -49,14 +50,7 @@ const release = ReleaseInfoDto(
   name: 'Release',
   publishedAt: '',
   body: 'Release notes',
-  github: PlatformReleaseDto(
-    version: 'gh',
-    downloadUrls: DownloadUrlsDto(android: 'offline-gh', macos: 'offline-gh'),
-  ),
-  gitee: PlatformReleaseDto(
-    version: 'ge',
-    downloadUrls: DownloadUrlsDto(android: 'offline-ge', macos: 'offline-ge'),
-  ),
+  downloadUrl: 'offline-keytao',
 );
 const extracted = <String, Object>{
   'mergedSchemas': ['custom'],
@@ -127,6 +121,7 @@ class FakeCore implements RustLibApi {
   String? addonPublicWarning;
   String? installFailure;
   final logFailures = <String>{};
+  Completer<void>? logGate;
   Completer<void>? deployGate;
   final deployStarted = Completer<void>();
   String? deployFailure;
@@ -398,6 +393,9 @@ class FakeCore implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiCoreGetMobileToolbarButtons() async => '[]';
+
+  @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
       const [];
 
@@ -424,6 +422,27 @@ class FakeCore implements RustLibApi {
     return DesktopEnglishSwitchKeyDto(
       key: desktopSwitchKey,
       schemaKeys: desktopSchemaSwitchKeys,
+    );
+  }
+
+  String desktopSwitcherHotkey = 'schema';
+  List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+
+  @override
+  Future<DesktopSwitcherHotkeyDto>
+  crateApiCoreGetDesktopSwitcherHotkey() async => DesktopSwitcherHotkeyDto(
+    key: desktopSwitcherHotkey,
+    schemaKeys: desktopSchemaSwitcherHotkeys,
+  );
+
+  @override
+  Future<DesktopSwitcherHotkeyDto> crateApiCoreSetDesktopSwitcherHotkey({
+    required String key,
+  }) async {
+    desktopSwitcherHotkey = key;
+    return DesktopSwitcherHotkeyDto(
+      key: desktopSwitcherHotkey,
+      schemaKeys: desktopSchemaSwitcherHotkeys,
     );
   }
 
@@ -684,6 +703,7 @@ class FakeCore implements RustLibApi {
   Future<DebugLogFileDto> crateApiCoreReadRuntimeLog({int? maxLines}) async {
     calls.add('runtime');
     expect(maxLines, isNull);
+    await logGate?.future;
     if (logFailures.contains('runtime')) throw StateError('runtime');
     return const DebugLogFileDto(lines: ['runtime'], truncated: true);
   }
@@ -988,36 +1008,6 @@ void main() {
     expect(controller.local?.deployed, isTrue);
   });
 
-  test('source switching keeps fetched releases and never refetches', () async {
-    for (final mobile in [true, false]) {
-      controller.dispose();
-      controller = create(mobile: mobile)..latestRelease = release;
-      core.calls.clear();
-      core.delayReleases = true;
-      var notifiedSource = controller.source;
-      controller.addListener(() => notifiedSource = controller.source);
-      for (final source in ['github', 'gitee']) {
-        controller.selectSource(source);
-        await settle();
-        expect(notifiedSource, source);
-        expect(core.calls, isEmpty);
-        expect(controller.latestRelease, same(release));
-        expect(controller.releaseLoading, isFalse);
-        expect(
-          controller.downloadUrl,
-          source == 'github' ? 'offline-gh' : 'offline-ge',
-        );
-        expect(controller.canInstall, isTrue);
-        expect(controller.changelogBody, 'Release notes');
-      }
-      controller.busy = true;
-      controller.selectSource('github');
-      expect(controller.downloadUrl, 'offline-gh');
-      expect(controller.latestRelease, same(release));
-      expect(core.calls, isEmpty);
-    }
-  });
-
   test('a failed automatic deployment keeps the build and stops retrying', () async {
     controller.dispose();
     controller = create(mobile: false);
@@ -1316,7 +1306,6 @@ void main() {
       expect(controller.appUpdate, isNull);
       expect(controller.error, isNull);
       expect(controller.releaseLoading, isTrue);
-      controller.selectSource('github');
       controller.selectScheme('xmjd');
       core.latestRequests[0].complete(release);
       core.schemeRequests['xmjd']!.complete(
@@ -1453,6 +1442,26 @@ void main() {
     expect(controller.rimeAddons['rime_ice']!.latestVersion, '2');
     expect(controller.addonHasUpdate, isFalse);
     expect(controller.rimeAddons['rime_ice']!.hasUpdate, isFalse);
+  });
+
+  test('a manual update check says why it failed and works again', () async {
+    await controller.refreshState();
+    await settle();
+    core.addonUpdateFails = true;
+    controller.takePendingToast();
+    await controller.refreshSchemeUpdates();
+    await settle();
+    expect(controller.takePendingToast(), isNull, reason: 'in the background');
+    const failed = '检查更新失败：offline add-on update';
+    await controller.checkSchemePackageUpdate('easy_en');
+    expect(controller.takePendingToast(), failed);
+    await controller.refreshSchemeLibrary();
+    expect(controller.takePendingToast(), failed);
+    core.addonUpdateFails = false;
+    await controller.refreshSchemeLibrary();
+    expect(controller.takePendingToast(), isNull);
+    await controller.checkSchemePackageUpdate('easy_en');
+    expect(controller.takePendingToast(), contains('发现新版本 2'));
   });
 
   test('add-on update checks run once per installed scheme per session', () async {
@@ -1935,6 +1944,35 @@ void main() {
       await running;
     },
   );
+
+  test('a folder that cannot be opened is told after the logs are read', () async {
+    controller.dispose();
+    controller = AppController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.macOs,
+        appVersion: 'test',
+        userRoot: '/isolated/keytao',
+      ),
+      runDesktopOpen: (_, _) async => ProcessResult(0, 1, '', '没有这个目录'),
+    );
+    for (final failure in [null, 'runtime']) {
+      await controller.refreshLogs();
+      expect(controller.debugError, isNull);
+      core
+        ..logGate = Completer()
+        ..logFailures.addAll([?failure]);
+      final reading = controller.refreshLogs();
+      expect(await controller.openLogDirectory(), isFalse);
+      expect(controller.logsLoading, isTrue);
+      core.logGate!.complete();
+      await reading;
+      expect(controller.debugError, contains('没有这个目录'));
+      if (failure != null) expect(controller.debugError, contains(failure));
+      core
+        ..logGate = null
+        ..logFailures.clear();
+    }
+  });
 
   test('AndroidHost forwards native progress through a cancellable broadcast stream', () async {
     const host = AndroidHost();

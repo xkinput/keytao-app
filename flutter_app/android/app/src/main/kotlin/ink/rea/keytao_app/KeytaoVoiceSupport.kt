@@ -23,9 +23,7 @@ internal data class VoiceEngineInfo(
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "label" to label,
-        "packageName" to packageName,
         "component" to component,
-        "hasSettings" to !settingsActivity.isNullOrBlank(),
     )
 }
 
@@ -38,7 +36,6 @@ internal data class VoiceInputStatus(
     val selectionInvalid: Boolean,
     val preferredEngineComponent: String?,
     val selectedEngineName: String?,
-    val selectedEnginePackage: String?,
     val selectedEngineComponent: String?,
     val hasModelSettings: Boolean,
     val permissionGranted: Boolean,
@@ -58,8 +55,6 @@ internal data class VoiceInputStatus(
         "selectionInvalid" to selectionInvalid,
         "preferredEngineComponent" to preferredEngineComponent,
         "selectedEngineName" to selectedEngineName,
-        "selectedEnginePackage" to selectedEnginePackage,
-        "selectedEngineComponent" to selectedEngineComponent,
         "hasModelSettings" to hasModelSettings,
         "permissionGranted" to permissionGranted,
         "permissionPermanentlyDenied" to permissionPermanentlyDenied,
@@ -212,7 +207,6 @@ internal object KeytaoVoiceSupport {
             selectionInvalid = selectionInvalid,
             preferredEngineComponent = preferredComponent,
             selectedEngineName = selectedEngine?.label,
-            selectedEnginePackage = selectedEngine?.packageName,
             selectedEngineComponent = selectedEngine?.component ?: normalizedConfigured,
             hasModelSettings = selectedEngine?.settingsActivity != null,
             permissionGranted = permissionGranted,

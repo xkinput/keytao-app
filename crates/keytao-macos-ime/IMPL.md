@@ -240,7 +240,7 @@ marked text 按 IMK 惯例分三段标注：
 三个入口共用 `endComposition(commit:client:)`：
 
 - `commitComposition(_:)`（IMK 要求立即结束组字）：没有 composition 时只隐藏面板返回；否则 `keytao_session_commit_composition_json()` 提交、应用状态、隐藏面板。若 librime 仍留着 composition，再补一次 `clear_composition` 与空 `setMarkedText`，保证"该会话已结束"在两侧一致。
-- `deactivateServer(_:)`（失焦、切换输入源、切换文本框）：按 `sender` 取 client 后走同一条**提交**路径，再重置 `lastModifierFlags` / `shiftPressedWithoutKey`。改动前这里只 reset librime、不碰 client，客户端会残留带下划线的预编辑。
+- `deactivateServer(_:)`（失焦、切换输入源、切换文本框）：按 `sender` 取 client 后走同一条**提交**路径，再重置 `lastModifierFlags` / `modifierTap`。改动前这里只 reset librime、不碰 client，客户端会残留带下划线的预编辑。
 - `cancelComposition()`：走**丢弃**路径（`keytao_session_clear_composition_json()`）并清 client 的 marked text。不调用 `super`，因为 KeyTao 未实现 `originalString`，默认实现会把空串写回客户端。
 
 失焦处置矩阵按通用层约定：需要提交 → `commit_composition()`；需要丢弃 → `clear_composition()`。不再伪造 `XK_Return` / `XK_Escape`。
@@ -374,7 +374,7 @@ macOS renderer 要保留系统适配能力：当字体或颜色缺失时使用�
 | 候选 UI | 自有 AppKit `NSPanel`，可完整主题化 | 自绘 SHM/X11 overlay 可完整主题化；IBus/Kimpanel 系统候选服务只能表达有限结构 |
 | 光标定位 | IMK client rect + 前台窗口转换 + 鼠标 fallback | 协议提供 text rectangle / spot location / compositor popup surface，能力按后端不同 |
 | 重载 | 后台队列上的 `DispatchSource` 监听用户目录 + `activateServer` 兜底，走 `keytao_reload_if_stamp_changed()`；按键路径无文件 I/O | daemon watcher 轮询 reload stamp，session 按 generation 懒刷新 |
-| 日志 | 当前主要 `NSLog` 到系统日志 | `/tmp/keytao-ime.log` 滚动日志，App 可读取 |
+| 日志 | `keytao_log_*` 写入 `~/Library/keytao/log`，另有少量 `NSLog` | `$XDG_STATE_HOME/keytao/log/keytao-ime.log` 滚动日志，App 可读取 |
 | 模式提示 | AppKit HUD，Rime 中英模式切换后显示 | input-method-v2 有自绘 hint；KDE 目前只记日志；IBus 系统通道未统一 hint |
 
 因此统一主题时，macOS 和 Linux 不能共享“渲染实现”，但应共享“输入模型、主题语义和 fallback 规则”。Mac 端负责把主题语义映射到 AppKit；Linux 自绘通道负责映射到像素 buffer；系统候选服务只能尽量映射文字、label、highlight/page 信息。

@@ -1,8 +1,8 @@
 use crate::key_policy::{self, XK_F4};
 use crate::{
     Candidate, DEFAULT_SELECT_KEYS, ImeState, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_SHIFT,
-    RIME_RELEASE_MASK, RuntimeDirs, SchemaInfo, SchemaShortcut, SchemaSwitchSetting,
-    package_build_ready, rime_modifier_mask, runtime_dirs::read_regular_file,
+    RuntimeDirs, SchemaInfo, SchemaShortcut, SchemaSwitchSetting,
+    package_build_ready, runtime_dirs::read_regular_file,
 };
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
@@ -27,13 +27,6 @@ pub fn default_hotkeys() -> Vec<SchemaShortcut> {
         .iter()
         .filter_map(|spec| SchemaShortcut::parse_switcher(spec))
         .collect()
-}
-
-pub fn is_hotkey(key: u32, mask: u32) -> bool {
-    matches!(
-        (key, rime_modifier_mask(mask)),
-        (XK_F4 | OPEN_PACKAGE_MENU, 0) | (0x60, RIME_MOD_CONTROL)
-    )
 }
 
 /// User-configurable override for the desktop package/schema switcher menu hotkey.
@@ -375,13 +368,6 @@ pub fn default_package_name(key: &str) -> &str {
         "triple_pinyin_lssp" => "李氏三拼",
         _ => key,
     }
-}
-
-pub fn package_display_name(root: &Path, key: &str) -> String {
-    let normalized = key.strip_prefix("builtin/").unwrap_or(key);
-    installed_packages(root)
-        .remove(normalized)
-        .unwrap_or_else(|| default_package_name(normalized).into())
 }
 
 pub fn has_deployed_builtin(root: &Path, shared: &Path) -> bool {
@@ -906,7 +892,7 @@ fn configured_page_size(root: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use key_policy::{XK_ESCAPE, XK_PAGE_DOWN, XK_PAGE_UP, XK_RETURN};
+    use key_policy::{RIME_RELEASE_MASK, XK_ESCAPE, XK_PAGE_DOWN, XK_PAGE_UP, XK_RETURN};
 
     #[test]
     fn current_schema_and_folded_switches_precede_other_schemas() {
@@ -1093,9 +1079,6 @@ mod tests {
 
     #[test]
     fn disabled_does_not_load_or_intercept_the_package_menu() {
-        assert!(is_hotkey(XK_F4, 0));
-        assert!(is_hotkey(0x60, RIME_MOD_CONTROL));
-        assert!(!is_hotkey(XK_F4, RIME_RELEASE_MASK));
         assert!(
             Menu::open(
                 false,

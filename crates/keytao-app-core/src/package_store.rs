@@ -16,10 +16,6 @@ use std::{
 pub(crate) enum Staging {
     Metadata,
     ImportArchive,
-    #[cfg(test)]
-    Pending,
-    #[cfg(test)]
-    ActiveManifest,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -276,10 +272,6 @@ impl<'a> PackageStore<'a> {
         let prefix = match staging {
             Staging::Metadata => ".meta-",
             Staging::ImportArchive => ".import-",
-            #[cfg(test)]
-            Staging::Pending => ".pending-",
-            #[cfg(test)]
-            Staging::ActiveManifest => ".active-",
         };
         let stage = self.stage().map_err(std::io::Error::other)?;
         let file = tempfile::Builder::new()
@@ -1180,27 +1172,8 @@ pub(crate) fn sync_package_directories(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppEnv, CoreEvent, EventSink, Platform};
-    use std::{collections::BTreeMap, io::Cursor, sync::Arc};
-
-    struct NullSink;
-    impl EventSink for NullSink {
-        fn emit(&self, _: CoreEvent) {}
-    }
-
-    fn core(path: &Path) -> Arc<Core> {
-        Core::new(
-            AppEnv {
-                data_dir: path.into(),
-                cache_dir: path.join("cache"),
-                resource_dir: path.join("resources"),
-                app_version: "test".into(),
-                platform: Platform::Android,
-            },
-            Arc::new(NullSink),
-        )
-        .unwrap()
-    }
+    use crate::tests::open_android_core as core;
+    use std::{collections::BTreeMap, io::Cursor};
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -1352,7 +1325,7 @@ mod tests {
             fs::read_dir(store.root().join(".staging")).unwrap().count(),
             0
         );
-        for kind in [Staging::Metadata, Staging::Pending, Staging::ActiveManifest] {
+        for kind in [Staging::Metadata, Staging::ImportArchive] {
             let staged = store.staging_file(kind).unwrap();
             let parent = staged.path().parent().unwrap();
             assert_eq!(parent.parent().unwrap(), store.root().join(".staging"));
