@@ -33,7 +33,7 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
   bool _needsDeploy = false;
   String? _status;
   late final _drafts = DictionaryDrafts(c);
-  ChainEditor? _shortcutEditor;
+  Widget? _shortcutEditor;
   Completer<ChainEdit?>? _shortcutDecision;
   bool _shortcutSaved = false;
 
@@ -313,6 +313,34 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
     if (completions.length == 1 && !ask) {
       return Future.value(completions.single);
     }
+    final list = completions.isEmpty ? codes : completions;
+    if (widget.shortcut) {
+      final chosen = Completer<String?>();
+      void pick([String? code]) {
+        if (!chosen.isCompleted) chosen.complete(code);
+      }
+
+      setState(() {
+        _shortcutEditor = EditGuard(
+          dirty: false,
+          onLeave: pick,
+          child: EditorPane(
+            window: c.quickAddWindow,
+            title: '选择「$word」的词库编码',
+            actions: [AppButton(AppStrings.cancel, onPress: pick)],
+            child: SettingGroup(
+              children: [
+                for (final code in list)
+                  SettingTile.action(label: code, onPress: () => pick(code)),
+              ],
+            ),
+          ),
+        );
+      });
+      return chosen.future.whenComplete(() {
+        if (mounted) setState(() => _shortcutEditor = null);
+      });
+    }
     return showAppDialog<String>(
       context,
       builder: (context) => DialogPane(
@@ -322,7 +350,7 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
         ],
         child: SettingGroup(
           children: [
-            for (final code in completions.isEmpty ? codes : completions)
+            for (final code in list)
               SettingTile.action(
                 label: code,
                 onPress: () => Navigator.pop(context, code),

@@ -9,7 +9,7 @@ import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart'
-    show AppSwitch, DialogPane, EmptyState, NoticeBanner;
+    show AppSwitch, DialogPane, EmptyState, GlassSurface, NoticeBanner;
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -543,6 +543,15 @@ void main() {
         final next = tester.getRect(find.bySemanticsLabel('下一页'));
         expect(prev.bottom, lessThanOrEqualTo(844 - inset));
         expect(next.bottom, lessThanOrEqualTo(844 - inset));
+        final glass = find.ancestor(
+          of: find.text('1–40 / 100'),
+          matching: find.byType(GlassSurface),
+        );
+        expect(glass, findsOneWidget);
+        final filter = tester.widget<BackdropFilter>(
+          find.descendant(of: glass, matching: find.byType(BackdropFilter)),
+        );
+        expect(filter.enabled, isTrue);
       },
     );
   }

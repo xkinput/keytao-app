@@ -328,18 +328,28 @@ class _ChainEditorState extends State<ChainEditor> {
     onChanged: (_) => setState(() {}),
   );
 
-  Widget _rename(int index) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    spacing: AppSpace.s8,
-    children: [
-      _word('修改词语 · 第 ${index + 1} 位'),
-      AppButton(
-        '改码 · ${_recodeWord == widget.focusWord ? _newCode : widget.code}',
-        icon: AppIcons.pencil,
-        onPress: _saving ? null : () => _input(recodeWord: widget.focusWord),
-      ),
-    ],
-  );
+  Widget _rename(int index) {
+    final field = _word('修改词语 · 第 ${index + 1} 位');
+    final recode = AppButton(
+      '改码 · ${_recodeWord == widget.focusWord ? _newCode : widget.code}',
+      icon: AppIcons.pencil,
+      onPress: _saving ? null : () => _input(recodeWord: widget.focusWord),
+    );
+    return WidthClass.of(context) == WidthClass.compact || largeText(context)
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s8,
+            children: [field, recode],
+          )
+        : Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(child: field),
+              recode,
+            ],
+          );
+  }
 
   List<Widget> _insertion(int index) {
     String position(List<String> words, int slot) {
@@ -350,35 +360,53 @@ class _ChainEditorState extends State<ChainEditor> {
       return '第 ${slot + 1} 位 · 在「${words[slot - 1]}」之后';
     }
 
+    final targetField = AppTextField(
+      key: const ValueKey('insertion-code'),
+      label: '目标编码',
+      controller: _target,
+      autocorrect: false,
+      keyboardType: TextInputType.visiblePassword,
+      enabled: !_saving,
+      error: _targetError,
+      onChanged: _changeTargetCode,
+    );
+    final Widget? positionField = switch (_targetWords) {
+      final words? => AppSelect<int>(
+        label: '插入位置',
+        showLabel: true,
+        options: {
+          for (var slot = 0; slot <= words.length; slot++)
+            slot: position(words, slot),
+        },
+        value: _insertPosition,
+        onChanged: _saving
+            ? null
+            : (slot) => setState(() => _insertPosition = slot),
+      ),
+      null =>
+        _targetError == null ? const AppProgress(label: '正在读取编码') : null,
+    };
+    final pair =
+        WidthClass.of(context) == WidthClass.compact || largeText(context)
+        ? [targetField, ?positionField]
+        : [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: AppSpace.s16,
+              children: [
+                Expanded(child: targetField),
+                if (positionField != null) Expanded(child: positionField),
+              ],
+            ),
+          ];
     return [
       if (index < 0 && _targetCode == widget.code)
-        Text('「${widget.focusWord}」没有固定词条，可在此编码下插入新词。', style: AppType.body),
-      AppTextField(
-        key: const ValueKey('insertion-code'),
-        label: '目标编码',
-        controller: _target,
-        autocorrect: false,
-        keyboardType: TextInputType.visiblePassword,
-        enabled: !_saving,
-        error: _targetError,
-        onChanged: _changeTargetCode,
-      ),
-      if (_targetWords case final words?)
-        AppSelect<int>(
-          label: '插入位置',
-          showLabel: true,
-          options: {
-            for (var slot = 0; slot <= words.length; slot++)
-              slot: position(words, slot),
-          },
-          value: _insertPosition,
-          onChanged: _saving
-              ? null
-              : (slot) => setState(() => _insertPosition = slot),
-        )
-      else if (_targetError == null)
-        const AppProgress(label: '正在读取编码'),
+        Text(
+          '「${widget.focusWord}」没有固定词条，可在此编码下插入新词。',
+          style: AppType.body.copyWith(color: AppPalette.of(context).muted),
+        ),
       _word('要插入的词语', autofocus: true),
+      ...pair,
     ];
   }
 
@@ -439,6 +467,7 @@ class _ChainEditorState extends State<ChainEditor> {
               index,
               words[index],
               selected: index == selected,
+              sorted: !inserting && !_saving && words.length > 1,
             ),
           ),
       ],
@@ -450,13 +479,14 @@ class _ChainEditorState extends State<ChainEditor> {
     int index,
     String word, {
     required bool selected,
+    required bool sorted,
   }) {
     final palette = AppPalette.of(context);
     return Row(
       spacing: AppSpace.s8,
       children: [
         SizedBox(
-          width: MediaQuery.textScalerOf(context).scale(24),
+          width: MediaQuery.textScalerOf(context).scale(sorted ? 24 : 12),
           child: Text(
             '${index + 1}',
             textAlign: TextAlign.center,
