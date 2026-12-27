@@ -76,9 +76,11 @@ class _Core extends ShotCore {
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
-      invocation.memberName == #crateApiCoreGetAccountStats
-      ? stats()
-      : super.noSuchMethod(invocation);
+      switch (invocation.memberName) {
+        #crateApiCoreGetAccountStats => stats(),
+        #crateApiCoreCompleteOnboarding => Future<void>.value(),
+        _ => super.noSuchMethod(invocation),
+      };
 }
 
 /// Signs in only on demand and keeps what the shot sets.
@@ -107,27 +109,55 @@ class _Account extends ShotController {
       jsonEncode({
         'status': 'ACTIVE',
         'planName': 'Pro',
-        'daysRemaining': 21,
+        'expiresAt': '2027-01-18',
         'plans': const [],
         'channels': const {},
         'usage': {
           'bonus': {'predict': 0, 'transform': 0},
           'remaining': {
-            'dailyPredict': 212,
-            'dailyTransform': 31,
-            'monthlyPredict': 4380,
-            'monthlyTransform': 402,
+            'dailyPredict': 932,
+            'dailyTransform': 68,
+            'monthlyPredict': 19158,
+            'monthlyTransform': 986,
           },
           'limits': {
-            'dailyPredict': 300,
-            'dailyTransform': 50,
-            'monthlyPredict': 6000,
-            'monthlyTransform': 600,
+            'dailyPredict': 1200,
+            'dailyTransform': 80,
+            'monthlyPredict': 25000,
+            'monthlyTransform': 1200,
           },
         },
       }),
     );
   }
+}
+
+/// Knows the releases of the prototype.
+class _Setup extends ShotController {
+  _Setup(super.platform) {
+    const version = '2026.12.20';
+    latestRelease = ReleaseInfoDto(
+      version: version,
+      name: version,
+      publishedAt: version,
+      body: '- 新增 128 个词条\n- 修正 6 处编码\n- 调整重码顺序',
+      gitee: PlatformReleaseDto(
+        version: version,
+        downloadUrls: DownloadUrlsDto(
+          macos: 'https://dl.keytao.rea.ink/keytao-mac.zip',
+        ),
+      ),
+    );
+  }
+
+  @override
+  String? latestSchemeVersionFor(String key) => const {
+    'keytao': '2026.12.20',
+    'xmjd': '2026.11.08',
+    'txjx': '2026.10.30',
+    'keydo': '2026.09.14',
+    'snow_jiandao': '2026.08.02',
+  }[key];
 }
 
 /// Shows [page] in place of the App, which keeps a controller of its own.
@@ -150,7 +180,7 @@ Future<void> _onboarding(Shots s) async {
     String name, [
     void Function(ShotController c)? change,
   ]) async {
-    final c = ShotController(platform)
+    final c = _Setup(platform)
       ..operationLogs.clear()
       ..deploySteps.clear();
     change?.call(c);
@@ -175,6 +205,10 @@ Future<void> _onboarding(Shots s) async {
       (c) => android(c, chosen: false),
     );
     await open(BridgePlatform.android, 'android-storage', android);
+    await open(BridgePlatform.android, 'android-ready', (c) {
+      android(c);
+      c.storage = {...c.storage!, 'granted': true, 'writable': true};
+    });
     await open(BridgePlatform.android, 'android-error', (c) {
       android(c);
       c
@@ -207,6 +241,8 @@ Future<void> _onboarding(Shots s) async {
   const mac = BridgePlatform.macOs;
   await open(mac, 'component', missing);
   await open(mac, 'install', (c) => missing(c, scheme: true));
+  await s.tap(find.text('更新内容'));
+  await s.shoot('onboarding-changelog');
   await open(mac, 'install-xmjd', (c) {
     missing(c, scheme: true);
     c.scheme = 'xmjd';
@@ -260,7 +296,7 @@ Future<void> _onboarding(Shots s) async {
 Future<void> _account(Shots s) async {
   final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
   Future<void> open(_Account c, {String? name}) async {
-    await s.open(c, page: AppPage.library);
+    await s.open(c, page: AppPage.settings);
     unawaited(
       showAccountDialog(
         s.tester.element(find.byType(AppShell)),
@@ -279,13 +315,16 @@ Future<void> _account(Shots s) async {
   var c = _Account(platform);
   await open(c);
   await s.shoot('account-login');
+  await s.tap(find.text('或使用账号密码直接登录'));
+  await s.shoot('account-form');
+  await s.tap(find.text('收起账号密码直接登录'));
   await s.tap(find.byKey(const ValueKey('login-browser-button')));
   await s.shoot('account-waiting');
   await close();
   c = _Account(platform);
   await open(c, name: 'jianyou');
   c
-    ..accountError = '用户名或密码错误。'
+    ..accountError = '请输入用户名和密码。'
     ..rebuild();
   await s.shoot('account-password');
   c

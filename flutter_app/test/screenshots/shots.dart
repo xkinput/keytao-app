@@ -449,7 +449,9 @@ class Shots {
 
   /// Writes `<device>-<name>-<light|dark>.png`, or for the comparison
   /// `<area>/<state>.<width>.<light|dark>.png` and its measurements.
-  Future<void> shoot(String name) async {
+  ///
+  /// What goes by itself is shown by [last], just before the picture.
+  Future<void> shoot(String name, {Finder? last}) async {
     if (parity != null) {
       final state = _state(name);
       if (state == null) return settle();
@@ -466,6 +468,7 @@ class Shots {
       final focus = FocusManager.instance.primaryFocus;
       focus?.unfocus();
       await settle();
+      await _press(last);
       expect(tester.takeException(), isNull, reason: '$device $name');
       final boundary = tester.renderObject<RenderRepaintBoundary>(
         find.byKey(_capture),
@@ -486,11 +489,20 @@ class Shots {
       return;
     }
     await settle();
+    await _press(last);
     expect(tester.takeException(), isNull, reason: '$device $name');
     await _write(
       tester.renderObject(find.byKey(_capture)),
       '$shotsDirectory/$device-$name-${brightness.name}',
     );
+  }
+
+  Future<void> _press(Finder? last) async {
+    if (last == null) return;
+    await tester.tap(last);
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
   }
 
   Future<void> _write(RenderRepaintBoundary boundary, String path) =>

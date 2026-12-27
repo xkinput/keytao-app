@@ -44,8 +44,17 @@ const _sentence = [
   ('时', 'ek'),
   ('，', ''),
   ('桌前', 'flqm'),
-  ('只', 'fk'),
+  ('只', 'fko'),
   ('剩下', 'erxs'),
+  ('屏幕', 'pgmj'),
+  ('的', 'd'),
+  ('光', 'gx'),
+  ('和', 'h'),
+  ('键盘', 'jmpf'),
+  ('轻微', 'qgww'),
+  ('的', 'd'),
+  ('回声', 'hberi'),
+  ('。', ''),
 ];
 
 class _Core extends ShotCore {
@@ -272,7 +281,7 @@ class _Core extends ShotCore {
                 for (final (i, (text, comment)) in const [
                   ('也', ''),
                   ('夜色', '~se'),
-                  ('业', '~aiaa'),
+                  ('也', '~aiaa'),
                 ].indexed)
                   {'label': '${i + 1}', 'text': text, 'comment': comment},
             ],
@@ -599,6 +608,17 @@ Future<void> _learning(Shots s) async {
   await s.tester.pump(const Duration(seconds: 4));
   await s.tap(find.text('自定义'));
   await s.shoot('library-learning-custom');
+  await open();
+  await s.tap(key('y'));
+  await s.shoot('library-learning-wrong', last: key('q'));
+  await open();
+  final letters = [for (final (_, code) in _sentence) ...code.split('')];
+  final last = letters.removeLast();
+  for (final letter in letters) {
+    await s.tester.tap(key(letter));
+    await s.tester.pump();
+  }
+  await s.shoot('library-learning-done', last: key(last));
   _core.codes = false;
   await open();
   await s.shoot('library-learning-no-codes');
