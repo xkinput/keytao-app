@@ -85,7 +85,8 @@ class _PinnedColumnsState extends State<PinnedColumns> {
 }
 
 /// Slots: two for each column, first what is pinned, then the body.
-class _PinnedColumns extends SlottedMultiChildRenderObjectWidget<int, RenderBox> {
+class _PinnedColumns
+    extends SlottedMultiChildRenderObjectWidget<int, RenderBox> {
   const _PinnedColumns({
     super.key,
     required this.flex,
@@ -141,9 +142,9 @@ class _RenderPinnedColumns extends RenderSliver
     }
   }
 
-  int _slotOf(RenderBox child) => Iterable<int>.generate(
-    _count * 2,
-  ).firstWhere((slot) => childForSlot(slot) == child);
+  int _slotOf(RenderBox child) =>
+      Iterable<int>.generate(_count * 2)
+          .firstWhere((slot) => childForSlot(slot) == child);
 
   @override
   void performLayout() {
@@ -156,10 +157,8 @@ class _RenderPinnedColumns extends RenderSliver
       _left[column] = left;
       left += own + gutter;
       for (final slot in [column * 2, column * 2 + 1]) {
-        childForSlot(slot)?.layout(
-          BoxConstraints.tightFor(width: own),
-          parentUsesSize: true,
-        );
+        childForSlot(slot)
+            ?.layout(BoxConstraints.tightFor(width: own), parentUsesSize: true);
       }
       final body = childForSlot(column * 2 + 1);
       height = math.max(
@@ -229,7 +228,8 @@ class _RenderPinnedColumns extends RenderSliver
   void paint(PaintingContext context, Offset offset) {
     if (!geometry!.visible) return;
     Offset at(RenderBox child) =>
-        offset + Offset(childCrossAxisPosition(child), childMainAxisPosition(child));
+        offset +
+        Offset(childCrossAxisPosition(child), childMainAxisPosition(child));
     for (var column = 0; column < _count; column++) {
       final body = childForSlot(column * 2 + 1);
       if (body == null) continue;
@@ -289,7 +289,8 @@ class _RenderPinnedColumns extends RenderSliver
         }
         // Behind the preview and above it nothing can be pressed.
         if (slot.isEven &&
-            mainAxisPosition < childMainAxisPosition(child) + child.size.height) {
+            mainAxisPosition <
+                childMainAxisPosition(child) + child.size.height) {
           break;
         }
       }

@@ -1,0 +1,197 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../app/options.dart';
+import '../../../rust/api/types.dart';
+import '../../components/components.dart';
+import '../../widgets.dart' show SchemaLogo;
+import 'candidate_panel_preview.dart';
+import 'skin_values.dart';
+import 'system_font_picker.dart';
+
+/// The name on the space bar of the previews.
+String previewSchemeName(AppController c) =>
+    c.currentSchemaName ??
+    c.installedPackageFor(c.activeSchemeKey)?.displayName ??
+    schemeDisplayName(c.activeSchemeKey);
+
+/// The resolved input theme with the values that are not saved yet.
+Map<String, dynamic> skinTheme(
+  BuildContext context,
+  SkinValues values, [
+  UiColorSchemeDto? scheme,
+]) => values.controller.cachedCandidatePanelPreview(
+  colorScheme: scheme ?? values.colorScheme,
+  accentColor: values.accent,
+  cornerRadius: values.radius,
+  backgroundColor: values.background,
+  fontSize: values.fontSize,
+  systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
+);
+
+/// The keyboard of a phone in the current theme, for a `PreviewStage`.
+class SkinKeyboard extends StatelessWidget {
+  const SkinKeyboard({super.key, required this.values, this.scheme});
+  final SkinValues values;
+
+  /// Replaces the saved choice of light and dark.
+  final UiColorSchemeDto? scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = values.controller;
+    // A desktop has no keyboard settings of its own.
+    final keyboard = c.isMobile
+        ? null
+        : c.keyboards.where((keyboard) => keyboard.current).firstOrNull ??
+              c.keyboards.firstOrNull;
+    return CandidatePanelPreview(
+      userRoot: c.info.userRoot,
+      fontCatalog: SystemFontCatalog.forController(c),
+      theme: skinTheme(context, values, scheme),
+      orientation: PanelOrientationDto.horizontal,
+      showPreedit: false,
+      candidateCount: c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
+      candidates: c.candidatePreviewCandidates,
+      keyboard: true,
+      showKeyboardCandidates: true,
+      editorPreview: true,
+      keyboardSettings: c.androidSettings,
+      keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+      keyboardMnemonicHintsOverride: c.isMobile
+          ? null
+          : keyboard?.hasMnemonics == true,
+      spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
+      keyboardSchemeName: previewSchemeName(c),
+      keyboardLogo: SchemaLogo(controller: c, size: 28),
+    );
+  }
+}
+
+/// The candidate box of a desktop in the current theme.
+class SkinCandidates extends StatelessWidget {
+  const SkinCandidates({super.key, required this.values, this.scheme});
+  final SkinValues values;
+  final UiColorSchemeDto? scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = values.controller, settings = c.uiSettings;
+    if (settings?.hideCandidatePanel ?? false) {
+      return Text(
+        '候选框已隐藏',
+        style: AppType.body.copyWith(color: AppPalette.of(context).muted),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.all(AppSpace.s8),
+      child: CandidatePanelPreview(
+        userRoot: c.info.userRoot,
+        fontCatalog: SystemFontCatalog.forController(c),
+        theme: skinTheme(context, values, scheme),
+        orientation: values.orientation,
+        maxPanelWidth: values.maxWidth ?? candidatePanelMaxWidthDefault,
+        showPreedit: !(settings?.effectiveEmbeddedComposition ?? false),
+        preedit: c.candidatePreviewPreedit,
+        candidateCount: c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
+        candidates: c.candidatePreviewCandidates,
+      ),
+    );
+  }
+}
+
+/// What the one preview of a narrow desktop window shows.
+enum _See {
+  candidates('桌面候选框'),
+  keyboard('移动端键盘'),
+  both('双端预览');
+
+  const _See(this.label);
+  final String label;
+}
+
+/// The preview of a desktop window without room for two.
+class SkinSwitchedStage extends StatefulWidget {
+  const SkinSwitchedStage({
+    super.key,
+    required this.values,
+    required this.loading,
+  });
+  final SkinValues values;
+  final bool loading;
+
+  @override
+  State<SkinSwitchedStage> createState() => _SkinSwitchedStageState();
+}
+
+class _SkinSwitchedStageState extends State<SkinSwitchedStage> {
+  var _see = _See.candidates;
+
+  @override
+  Widget build(BuildContext context) {
+    final options = {for (final see in _See.values) see: see.label};
+    void pick(_See see) => setState(() => _see = see);
+    return PreviewStage.keyboard(
+      label: '实时预览',
+      loading: widget.loading,
+      controls: [
+        // Three names do not fit next to the label of a small window.
+        if (WidthClass.of(context) == WidthClass.compact)
+          AppSelect(
+            label: '预览内容',
+            options: options,
+            value: _see,
+            onChanged: pick,
+          )
+        else
+          Segmented(
+            label: '预览内容',
+            options: options,
+            value: _see,
+            onChanged: pick,
+          ),
+      ],
+      child: widget.loading ? null : _content(),
+    );
+  }
+
+  Widget _content() {
+    final values = widget.values;
+    const pair = [UiColorSchemeDto.light, UiColorSchemeDto.dark];
+    Widget board([UiColorSchemeDto? scheme]) =>
+        SkinKeyboard(values: values, scheme: scheme);
+    final hidden = values.controller.uiSettings?.hideCandidatePanel ?? false;
+    final (axis, children) = switch (_see) {
+      _See.candidates when hidden => (
+        Axis.vertical,
+        [SkinCandidates(values: values)],
+      ),
+      _See.candidates => (
+        values.orientation == PanelOrientationDto.vertical
+            ? Axis.horizontal
+            : Axis.vertical,
+        [
+          for (final scheme in pair)
+            SkinCandidates(values: values, scheme: scheme),
+        ],
+      ),
+      _See.keyboard => (
+        Axis.horizontal,
+        [for (final scheme in pair) board(scheme)],
+      ),
+      _See.both => (Axis.horizontal, [SkinCandidates(values: values), board()]),
+    };
+    return Center(
+      // The stage asks for its own width at least and gives 480 at most.
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Flex(
+          direction: axis,
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s24,
+          children: children,
+        ),
+      ),
+    );
+  }
+}

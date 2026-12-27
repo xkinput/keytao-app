@@ -1,11 +1,14 @@
-import 'package:forui/forui.dart';
+import 'dart:math' as math;
+
+import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
-import 'candidate_panel_preview.dart';
 import '../../app_icons.dart';
-import '../../theme.dart';
+import '../../components/components.dart';
+import 'candidate_panel_preview.dart';
+import 'color_popover.dart';
 
 Color parseAccentColor(String hex) {
   if (hex == 'transparent') return Colors.transparent;
@@ -20,7 +23,8 @@ Color parseAccentColor(String hex) {
       : Color(0xFF000000 | value);
 }
 
-String _hex(Color color) {
+/// `#RRGGBB`, with the opacity at the end when there is one.
+String themeColorHex(Color color) {
   final value = color.toARGB32();
   final rgb = (value & 0xFFFFFF).toRadixString(16).padLeft(6, '0');
   final alpha = value >> 24;
@@ -29,111 +33,111 @@ String _hex(Color color) {
 }
 
 String themeColorWithOpacity(String value, double opacity) =>
-    _hex(parseAccentColor(value).withValues(alpha: opacity));
+    themeColorHex(parseAccentColor(value).withValues(alpha: opacity));
 
+/// A colour of the input theme as a dot. An empty [value] is no colour: a line
+/// goes through the dot then.
 class ThemeColorSwatch extends StatelessWidget {
   const ThemeColorSwatch({
     super.key,
     required this.value,
-    this.size = 22,
-    this.child,
+    this.size = 24,
+    this.selected = false,
+    this.icon,
   });
 
   final String value;
   final double size;
-  final Widget? child;
+
+  /// A ring around it.
+  final bool selected;
+  final IconData? icon;
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    clipBehavior: Clip.antiAlias,
-    decoration: BoxDecoration(
-      border: Border.all(color: AppPalette.of(context).hairline),
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: Stack(
-      fit: StackFit.expand,
-      children: [
-        Column(
-          children: [
-            for (var row = 0; row < 4; row++)
-              Expanded(
-                child: Row(
-                  children: [
-                    for (var column = 0; column < 4; column++)
-                      Expanded(
-                        child: ColoredBox(
-                          color: (row + column).isEven
-                              ? Colors.white
-                              : const Color(0xFFBDBDBD),
-                        ),
-                      ),
-                  ],
-                ),
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final color = value.isEmpty ? null : parseAccentColor(value);
+    return CustomPaint(
+      size: Size.square(size),
+      painter: _SwatchPainter(
+        color: color,
+        line: palette.controlBorder,
+        ring: selected ? palette.accentUi : null,
+      ),
+      child: SizedBox.square(
+        dimension: size,
+        child: icon == null || color == null
+            ? null
+            : Icon(
+                icon,
+                size: AppIconSize.small,
+                // White wherever it has a contrast of 3.
+                color: color.computeLuminance() > .3
+                    ? const Color(0xFF000000)
+                    : const Color(0xFFFFFFFF),
               ),
-          ],
-        ),
-        ColoredBox(color: parseAccentColor(value)),
-        if (child case final overlay?) Center(child: overlay),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 }
 
-class ThemeColorPicker extends StatelessWidget {
-  const ThemeColorPicker({
-    super.key,
-    required this.initial,
-    required this.title,
-    required this.builder,
-    required this.onApply,
-    this.onPreview,
-    this.onCancel,
-  });
-
-  final String initial;
-  final String title;
-  final Widget Function(VoidCallback open) builder;
-  final ValueChanged<String> onApply;
-  final ValueChanged<String>? onPreview;
-  final VoidCallback? onCancel;
+class _SwatchPainter extends CustomPainter {
+  _SwatchPainter({required this.color, required this.line, this.ring});
+  final Color? color;
+  final Color line;
+  final Color? ring;
 
   @override
-  Widget build(BuildContext context) => FPopover(
-    style: const FPopoverStyleDelta.delta(barrierFilter: null),
-    constraints: const FPortalConstraints(maxWidth: 300),
-    childAnchor: Alignment.bottomRight,
-    popoverAnchor: Alignment.topRight,
-    spacing: const FPortalSpacing.spacing(6),
-    autofocus: true,
-    semanticsLabel: title,
-    onTapHide: onCancel,
-    builder: (_, controller, _) => builder(() {
-      if (controller.status.isForwardOrCompleted) {
-        controller.hide(animated: false);
-        onCancel?.call();
-      } else {
-        controller.show();
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero), radius = size.width / 2;
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..color = line;
+    canvas
+      ..save()
+      ..clipPath(Path()..addOval(Offset.zero & size));
+    if (color case final color?) {
+      if (color.a < 1) {
+        // What shows through a translucent colour.
+        const cell = 4.0;
+        canvas.drawColor(const Color(0xFFFFFFFF), BlendMode.srcOver);
+        for (var y = 0; y * cell < size.height; y++) {
+          for (var x = y % 2; x * cell < size.width; x += 2) {
+            canvas.drawRect(
+              Rect.fromLTWH(x * cell, y * cell, cell, cell),
+              Paint()..color = const Color(0xFFBDBDBD),
+            );
+          }
+        }
       }
-    }),
-    popoverBuilder: (_, controller) => _ColorPopover(
-      key: const ValueKey('theme-color-popup'),
-      initial: initial,
-      title: title,
-      onPreview: onPreview,
-      onCancel: () {
-        controller.hide(animated: false);
-        onCancel?.call();
-      },
-      onApply: (value) {
-        controller.hide(animated: false);
-        onApply(value);
-      },
-    ),
-  );
+      canvas.drawColor(color, BlendMode.srcOver);
+    } else {
+      canvas.drawLine(
+        size.bottomLeft(Offset.zero),
+        size.topRight(Offset.zero),
+        stroke..strokeWidth = 2,
+      );
+    }
+    canvas
+      ..restore()
+      ..drawCircle(center, radius - .5, stroke..strokeWidth = 1);
+    if (ring case final ring?) {
+      canvas.drawCircle(
+        center,
+        radius + 2,
+        stroke
+          ..strokeWidth = 2
+          ..color = ring,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SwatchPainter old) =>
+      old.color != color || old.line != line || old.ring != ring;
 }
 
+/// 主题色 of the input theme: ten colours and one of your own.
 class AccentPicker extends StatelessWidget {
   const AccentPicker({
     super.key,
@@ -146,9 +150,11 @@ class AccentPicker extends StatelessWidget {
   final ValueChanged<String>? onPreview;
   final bool background;
   final Future<void> Function(String)? onChanged;
+
   String get _selected => background
       ? controller.uiSettings!.backgroundColor
       : controller.uiSettings!.accentColor;
+  String get _name => background ? '背景色' : AppStrings.accentColor;
   String get _chooseLabel =>
       background ? '选择背景色' : AppStrings.chooseAccentColor;
 
@@ -164,165 +170,177 @@ class AccentPicker extends StatelessWidget {
     if (!saved) onPreview?.call(_selected);
   }
 
+  /// The background that the theme brings, while none is chosen.
+  String _themeBackground(BuildContext context) {
+    final settings = controller.uiSettings!;
+    final theme = controller.cachedCandidatePanelPreview(
+      colorScheme: settings.colorScheme,
+      accentColor: settings.accentColor,
+      cornerRadius: settings.cornerRadius,
+      backgroundColor: settings.backgroundColor,
+      systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
+      fontSize: settings.fontSize,
+    );
+    final keyboard = theme['mobile']?['keyboard']?['background'];
+    final color =
+        (controller.isMobile ? keyboard : null) ??
+        theme['panel']['background'] as Map<String, dynamic>;
+    return themeColorHex(
+      Color.fromARGB(
+        255,
+        color['red'] as int,
+        color['green'] as int,
+        color['blue'] as int,
+      ),
+    );
+  }
+
+  Future<void> _choose(BuildContext context, String value) async {
+    final picked = await pickThemeColor(
+      context,
+      title: _name,
+      value: value,
+      // The setting has no opacity.
+      alpha: false,
+      onPreview: onPreview,
+    );
+    if (picked == null) {
+      onPreview?.call(_selected);
+    } else {
+      await _save(picked);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final raw = _selected.toUpperCase();
-    final selected = raw.length == 9 && raw.endsWith('FF')
+    final chosen = raw.length == 9 && raw.endsWith('FF')
         ? raw.substring(0, 7)
         : raw;
-    var resolvedColor = '#3B73D9';
-    if (background) {
-      final settings = controller.uiSettings!;
-      final theme = controller.cachedCandidatePanelPreview(
-        colorScheme: settings.colorScheme,
-        accentColor: settings.accentColor,
-        cornerRadius: settings.cornerRadius,
-        backgroundColor: settings.backgroundColor,
-        systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
-        fontSize: settings.fontSize,
-      );
-      final mobileColor = theme['mobile']?['keyboard']?['background'];
-      final color =
-          (controller.isMobile ? mobileColor : null) ??
-          theme['panel']['background'] as Map<String, dynamic>;
-      resolvedColor = _hex(
-        Color.fromARGB(
-          255,
-          color['red'] as int,
-          color['green'] as int,
-          color['blue'] as int,
-        ),
-      );
-    }
-    final touch = context.platformVariant.touch;
-    final size = touch ? 44.0 : 28.0;
     final presets = background ? themeBackgrounds : themeAccents;
-    final current = background && selected.isEmpty ? resolvedColor : selected;
     final canSave = controller.canSaveTheme;
-    Widget swatch(String hex, {bool custom = false}) {
-      final isSelected =
-          current.isNotEmpty &&
-          (custom ? !presets.containsKey(current) : current == hex);
-      final label = custom
-          ? _chooseLabel
-          : background
-          ? '使用背景色 $hex'
-          : AppStrings.useColor(hex);
-      final swatchColor = parseAccentColor(hex);
-      Widget trigger(VoidCallback? onPress) => FTooltip(
-        tipBuilder: (_, _) => Text(label),
-        child: Semantics(
-          selected: isSelected,
-          label: label,
-          child: FTappable(
-            focusedOutlineStyle: FFocusedOutlineStyleDelta.delta(
-              borderRadius: BorderRadius.circular(8),
-            ),
-            onPress: onPress,
-            child: SizedBox(
-              width: size,
-              height: size,
-              child: Center(
-                child: AnimatedContainer(
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 150),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(4),
-                    boxShadow: isSelected
-                        ? [
-                            BoxShadow(
-                              color: swatchColor.withValues(alpha: .65),
-                              blurRadius: 6,
-                              offset: const Offset(0, 2),
-                            ),
-                          ]
-                        : const [],
-                  ),
-                  child: ThemeColorSwatch(
-                    value: hex,
-                    size: touch ? 26 : 24,
-                    child: custom || isSelected
-                        ? Icon(
-                            custom
-                                ? AppIcons.colorPicker
-                                : AppIcons.check,
-                            size: 14,
-                            color: swatchColor.computeLuminance() > .179
-                                ? Colors.black
-                                : Colors.white,
-                          )
-                        : null,
-                  ),
-                ),
+    final own = chosen.isEmpty ? _themeBackground(context) : chosen;
+    final touch = AppDensity.of(context).isTouch;
+    final size = touch ? 44.0 : 32.0;
+    Widget swatch({
+      required String label,
+      required String value,
+      required bool selected,
+      required IconData? icon,
+      required VoidCallback? onPress,
+      bool radio = true,
+    }) => FTooltip(
+      tipBuilder: (_, _) => Text(label),
+      child: Pressable(
+        label: label,
+        button: !radio,
+        checked: radio ? selected : null,
+        exclusive: radio ? true : null,
+        selected: !radio && selected,
+        radius: AppRadius.full,
+        onPress: canSave ? onPress : null,
+        builder: (context, state) => SizedBox.square(
+          dimension: size,
+          child: Center(
+            child: Opacity(
+              opacity: state == PressState.disabled ? .4 : 1,
+              child: ThemeColorSwatch(
+                value: value,
+                size: touch ? 28 : 24,
+                selected: selected,
+                icon: icon,
               ),
             ),
           ),
         ),
-      );
-      if (!canSave) return trigger(null);
-      if (!custom) return trigger(() => _save(hex));
-      return ThemeColorPicker(
-        initial: hex,
-        title: _chooseLabel,
-        builder: trigger,
-        onApply: _save,
-        onPreview: onPreview,
-        onCancel: () => onPreview?.call(_selected),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: touch ? 8 : 0,
+      ),
+    );
+    final swatches = Wrap(
       children: [
-        ConstrainedBox(
-          constraints: BoxConstraints(minHeight: touch ? 0 : 24),
-          child: Row(
-            spacing: 4,
-            children: [
-              Text(
-                background ? '背景色' : AppStrings.accentColor,
-                style: context.theme.typography.body.sm.copyWith(
-                  color: context.theme.colors.foreground,
-                  fontWeight: FontWeight.w400,
-                ),
-              ),
-              if (background)
-                FTooltip(
-                  tipBuilder: (_, _) => const Text('恢复默认'),
-                  child: FButton.icon(
-                    variant: FButtonVariant.ghost,
-                    size: touch ? FButtonSizeVariant.md : FButtonSizeVariant.xs,
-                    semanticsLabel: '恢复默认',
-                    onPress: canSave && selected.isNotEmpty
-                        ? () => _save('')
-                        : null,
-                    child: Icon(
-                      AppIcons.arrowBackUp,
-                      size: touch ? 16 : 14,
-                    ),
-                  ),
-                ),
-            ],
+        for (final MapEntry(key: hex, value: name) in presets.entries)
+          swatch(
+            label: '$name $hex',
+            value: hex,
+            selected: chosen == hex,
+            icon: chosen == hex ? AppIcons.check : null,
+            onPress: () => _save(hex),
           ),
-        ),
-        Wrap(
-          spacing: 4,
-          runSpacing: 4,
-          children: [
-            for (final hex in presets.keys) swatch(hex),
-            swatch(
-              background || current.isEmpty ? resolvedColor : current,
-              custom: true,
-            ),
-          ],
+        Builder(
+          builder: (context) => swatch(
+            label: _chooseLabel,
+            value: own,
+            selected: chosen.isNotEmpty && !presets.containsKey(chosen),
+            icon: AppIcons.colorPicker,
+            radio: false,
+            onPress: () => _choose(context, own),
+          ),
         ),
       ],
+    );
+    // The dots are smaller than what takes the tap: they line up with the name.
+    final inset = (size - (touch ? 28 : 24)) / 2;
+    final label = Padding(
+      padding: EdgeInsets.only(left: inset),
+      child: Text(_name, style: AppDensity.of(context).labelStyle),
+    );
+    final reset = !background
+        ? null
+        : AppIconButton(
+            AppIcons.arrowBackUp,
+            label: '$_name：恢复默认',
+            onPress: canSave && chosen.isNotEmpty ? () => _save('') : null,
+          );
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: _name,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          AppSpace.s16 - inset,
+          AppSpace.s4,
+          AppSpace.s8,
+          AppSpace.s4,
+        ),
+        child: LayoutBuilder(
+          builder: (context, box) {
+            // All dots next to the name when they fit on one line.
+            if (box.maxWidth >= size * (presets.length + 2) + 120) {
+              return Row(
+                children: [
+                  Expanded(child: label),
+                  swatches,
+                  // The dots of both rows end at the same place.
+                  reset ?? SizedBox(width: AppDensity.of(context).control),
+                ],
+              );
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: math.max(
+                    AppDensity.of(context).control,
+                    MediaQuery.textScalerOf(context).scale(24),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(child: label),
+                      ?reset,
+                    ],
+                  ),
+                ),
+                swatches,
+              ],
+            );
+          },
+        ),
+      ),
     );
   }
 }
 
+/// 背景色 of the input theme, with a way back to that of the theme.
 class BackgroundPicker extends AccentPicker {
   const BackgroundPicker({
     super.key,
@@ -330,218 +348,4 @@ class BackgroundPicker extends AccentPicker {
     super.onPreview,
     super.onChanged,
   }) : super(background: true);
-}
-
-class _ColorPopover extends StatefulWidget {
-  const _ColorPopover({
-    super.key,
-    required this.initial,
-    required this.title,
-    required this.onApply,
-    required this.onCancel,
-    this.onPreview,
-  });
-  final String initial;
-  final String title;
-  final ValueChanged<String> onApply;
-  final VoidCallback onCancel;
-  final ValueChanged<String>? onPreview;
-  @override
-  State<_ColorPopover> createState() => _ColorPopoverState();
-}
-
-class _ColorPopoverState extends State<_ColorPopover> {
-  late HSVColor _color = HSVColor.fromColor(parseAccentColor(widget.initial));
-  late final _text = TextEditingController(text: _hex(_color.toColor()));
-  bool _valid = true;
-  void _update(HSVColor color) => setState(() {
-    _color = color;
-    _text.text = _hex(color.toColor());
-    _valid = true;
-    widget.onPreview?.call(_text.text);
-  });
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    padding: const EdgeInsets.all(12),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          spacing: 8,
-          children: [
-            ThemeColorSwatch(value: _hex(_color.toColor()), size: 18),
-            Expanded(
-              child: Text(
-                widget.title,
-                style: context.theme.typography.body.sm,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            const height = 100.0;
-            void pick(Offset position) => _update(
-              _color
-                  .withSaturation(
-                    (position.dx / constraints.maxWidth).clamp(0, 1),
-                  )
-                  .withValue((1 - position.dy / height).clamp(0, 1)),
-            );
-            return Semantics(
-              label: widget.title,
-              child: GestureDetector(
-                onPanDown: (details) => pick(details.localPosition),
-                onPanUpdate: (details) => pick(details.localPosition),
-                child: SizedBox(
-                  height: height,
-                  width: double.infinity,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: Stack(
-                      children: [
-                        Positioned.fill(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                colors: [
-                                  Colors.white,
-                                  HSVColor.fromAHSV(
-                                    1,
-                                    _color.hue,
-                                    1,
-                                    1,
-                                  ).toColor(),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const Positioned.fill(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [Colors.transparent, Colors.black],
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          left: (_color.saturation * constraints.maxWidth - 6)
-                              .clamp(0, constraints.maxWidth - 12),
-                          top: ((1 - _color.value) * height - 6).clamp(
-                            0,
-                            height - 12,
-                          ),
-                          child: Container(
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white, width: 2),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        ),
-        const SizedBox(height: 8),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Text('色相', style: context.theme.typography.body.sm),
-        ),
-        FSlider(
-          control: FSliderControl.liftedContinuous(
-            value: FSliderValue(max: _color.hue / 360),
-            onChange: (value) => _update(_color.withHue(value.max * 360)),
-          ),
-          tooltipBuilder: (_, value) => Text('${(value * 360).round()}°'),
-          semanticValueFormatterCallback: (value) =>
-              '${(value * 360).round()}°',
-        ),
-        const SizedBox(height: 6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text('不透明度', style: context.theme.typography.body.sm),
-            Text('${(_color.alpha * 100).round()}%'),
-          ],
-        ),
-        FSlider(
-          control: FSliderControl.liftedContinuous(
-            value: FSliderValue(max: _color.alpha),
-            onChange: (value) => _update(_color.withAlpha(value.max)),
-          ),
-          tooltipBuilder: (_, value) => Text('${(value * 100).round()}%'),
-          semanticValueFormatterCallback: (value) =>
-              '不透明度 ${(value * 100).round()}%',
-        ),
-        const SizedBox(height: 8),
-        FTextField(
-          label: const Text('HEX'),
-          size: FTextFieldSizeVariant.sm,
-          control: FTextFieldControl.managed(
-            controller: _text,
-            onChange: (value) => setState(() {
-              _valid = RegExp(
-                r'^(transparent|#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8}))$',
-              ).hasMatch(value.text);
-              if (_valid) {
-                if (value.text == 'transparent') {
-                  _color = _color.withAlpha(0);
-                } else {
-                  final next = HSVColor.fromColor(parseAccentColor(value.text));
-                  _color = value.text.length == 9
-                      ? next
-                      : next.withAlpha(_color.alpha);
-                }
-                widget.onPreview?.call(_hex(_color.toColor()));
-              }
-            }),
-          ),
-          maxLength: 11,
-          onSubmit: (_) {
-            if (_valid) widget.onApply(_hex(_color.toColor()));
-          },
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          spacing: 8,
-          children: [
-            FButton(
-              variant: FButtonVariant.outline,
-              size: FButtonSizeVariant.sm,
-              mainAxisSize: MainAxisSize.min,
-              onPress: widget.onCancel,
-              child: const Text(AppStrings.cancel),
-            ),
-            FButton(
-              size: FButtonSizeVariant.sm,
-              mainAxisSize: MainAxisSize.min,
-              onPress: _valid
-                  ? () => widget.onApply(_hex(_color.toColor()))
-                  : null,
-              child: const Text(AppStrings.apply),
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
 }
