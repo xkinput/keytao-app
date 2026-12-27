@@ -3,7 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
-import 'package:keytao/src/ui/color_picker.dart';
+import 'package:keytao/src/ui/components/components.dart' show Pressable;
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/settings.dart';
@@ -68,8 +69,8 @@ void main() {
     final controller = ViewController(BridgePlatform.macOs);
     addTearDown(controller.dispose);
     for (final layout in [
-      (width: 356.0, rows: [11]),
-      (width: 300.0, rows: [9, 2]),
+      (width: 500.0, rows: [11]),
+      (width: 300.0, rows: [8, 3]),
       (width: 180.0, rows: [5, 5, 1]),
     ]) {
       await _pump(
@@ -79,14 +80,26 @@ void main() {
           child: AccentPicker(controller: controller),
         ),
       );
-      final rowCounts = <double, int>{};
-      for (final element in _tappables.evaluate()) {
-        final y = tester
-            .getTopLeft(find.byElementPredicate((e) => e == element))
-            .dy;
-        rowCounts.update(y, (count) => count + 1, ifAbsent: () => 1);
+      final rows = <double, List<double>>{};
+      for (final element
+          in find
+              .ancestor(
+                of: find.byType(ThemeColorSwatch),
+                matching: find.byType(Pressable),
+              )
+              .evaluate()) {
+        final box = tester.getRect(
+          find.byElementPredicate((e) => e == element),
+        );
+        expect(box.size, const Size.square(32));
+        (rows[box.top] ??= []).add(box.left);
       }
-      expect(rowCounts.values, layout.rows);
+      expect(rows.values.map((row) => row.length), layout.rows);
+      for (final row in rows.values) {
+        for (var i = 1; i < row.length; i++) {
+          expect(row[i] - row[i - 1], 32);
+        }
+      }
       expect(tester.takeException(), isNull);
     }
     await _finish(tester);

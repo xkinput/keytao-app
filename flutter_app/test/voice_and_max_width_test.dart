@@ -5,12 +5,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart' show Pressable;
 import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'skin_fixture.dart' show byLabel;
 import 'view_fixture.dart';
 
 class _SettingsFeatureController extends ViewController {
@@ -94,28 +96,30 @@ void main() {
     (tester) async {
       final controller = _SettingsFeatureController(BridgePlatform.macOs);
       await _pumpInputPage(tester, controller);
+      await tester.tap(find.text('候选框').hitTestable());
+      await tester.pumpAndSettle();
 
       final sliderFinder = find.byKey(
         const ValueKey('pc-candidate-panel-max-width'),
       );
       expect(sliderFinder, findsOneWidget);
       expect(find.text(AppStrings.candidatePanelMaxWidth), findsOneWidget);
-      expect(find.descendant(of: sliderFinder, matching: find.text('640px')), findsOneWidget);
+      expect(find.descendant(of: sliderFinder, matching: find.text('640 px')), findsOneWidget);
+      final reset = byLabel('候选条最大宽度：恢复默认');
+      bool canReset() => tester.widget<Pressable>(reset).onPress != null;
+      expect(canReset(), isFalse);
 
       await controller.saveCandidatePanelMaxWidth(560);
       await tester.pumpAndSettle();
-      expect(find.text('560px'), findsOneWidget);
+      expect(find.text('560 px'), findsOneWidget);
 
-      final reset = find.bySemanticsLabel('候选条最大宽度：恢复默认');
-      expect(reset, findsOneWidget);
-      await tester.ensureVisible(reset);
-      await tester.pump();
+      expect(canReset(), isTrue);
       await tester.tap(reset);
       await tester.pumpAndSettle();
 
       expect(controller.savedMaxWidths, [560.0, null]);
       expect(controller.uiSettings!.candidatePanelMaxWidth, isNull);
-      expect(find.descendant(of: sliderFinder, matching: find.text('640px')), findsOneWidget);
+      expect(find.descendant(of: sliderFinder, matching: find.text('640 px')), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),

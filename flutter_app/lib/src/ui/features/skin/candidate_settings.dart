@@ -58,8 +58,8 @@ class CandidateSettings extends StatelessWidget {
           )
         else ...[
           ResetSlider(
+            key: const ValueKey('pc-candidate-panel-max-width'),
             slider: AppSlider(
-              key: const ValueKey('pc-candidate-panel-max-width'),
               label: AppStrings.candidatePanelMaxWidth,
               value: width ?? candidatePanelMaxWidthDefault,
               min: candidatePanelMaxWidthMin,

@@ -238,14 +238,17 @@ class _SkinPageState extends State<SkinPage> {
     final c = _controller;
     return SettingGroup(
       children: [
-        SettingTile(
-          key: const ValueKey('skin-theme-path'),
-          label: '主题文件',
-          description: c.uiSettings!.themePath,
-          control: AppIconButton(
-            AppIcons.folderOpen,
-            label: AppStrings.openTheme,
-            onPress: c.canOpenTheme ? c.openTheme : null,
+        // The path can be selected and copied.
+        SelectionArea(
+          child: SettingTile(
+            key: const ValueKey('skin-theme-path'),
+            label: '主题文件',
+            description: c.uiSettings!.themePath,
+            control: AppIconButton(
+              AppIcons.folderOpen,
+              label: AppStrings.openTheme,
+              onPress: c.canOpenTheme ? c.openTheme : null,
+            ),
           ),
         ),
       ],
