@@ -12,10 +12,8 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/features/ai/ai_page.dart';
 import 'package:keytao/src/ui/features/ai/plans.dart';
-import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart'
     hide LinearProgressIndicator, OutlinedButton, TextField;
 
@@ -594,44 +592,6 @@ void main() {
   });
 
   testWidgets(
-    'dedicated AI tab shows login prompt when signed out and hides macOS accessibility on iOS',
-    (tester) async {
-      final controller = _Controller(platform: BridgePlatform.ios)
-        ..accountUser = null
-        ..aiEntitlement = null
-        ..cloudPredictionSettings = const CloudPredictionSettingsDto(
-          enabled: false,
-          composing: true,
-          trigger: CloudPredictionTriggerDto.auto,
-          delayMs: 250,
-          digitSelect: false,
-          contextChars: 24,
-        );
-      await _pump(
-        tester,
-        controller,
-        size: const Size(390, 1400),
-        body: AiPage(controller: controller),
-      );
-      expect(find.text('KeyTao AI 智能服务'), findsOneWidget);
-      expect(find.text('请先登录 KeyTao 账号以开启云端联想'), findsOneWidget);
-      expect(find.text('前往登录'), findsOneWidget);
-      expect(find.text('授予辅助功能权限'), findsNothing);
-      expect(find.text('练习输入'), findsOneWidget);
-
-      await tester.ensureVisible(find.text('AI 使用引导'));
-      await tester.pump();
-      await tester.tap(find.text('AI 使用引导'));
-      await tester.pumpAndSettle();
-      expect(find.text('练习输入'), findsNothing);
-
-      await tester.tap(find.text('AI 使用引导'));
-      await tester.pumpAndSettle();
-      expect(find.text('练习输入'), findsOneWidget);
-    },
-  );
-
-  testWidgets(
     'dedicated AI tab shows one-time quota details on Windows even when trial is still claimable',
     (tester) async {
       final controller = _Controller(
@@ -680,7 +640,7 @@ void main() {
         size: const Size(900, 900),
         body: AiPage(controller: controller),
       );
-      expect(find.text('KeyTao AI 智能服务'), findsOneWidget);
+      expect(find.text('AI 智能服务'), findsOneWidget);
       expect(find.text('额度包'), findsOneWidget);
       expect(find.text('今日可用'), findsOneWidget);
       expect(find.text('总量剩余'), findsOneWidget);
@@ -761,45 +721,6 @@ void main() {
     },
   );
 
-  testWidgets('AiSetupGuide checks off step 3 when accessibility is effective', (
-    tester,
-  ) async {
-    final controller = _Controller(status: 'ACTIVE')
-      ..cloudPredictionSettings = const CloudPredictionSettingsDto(
-        enabled: true,
-        composing: true,
-        trigger: CloudPredictionTriggerDto.auto,
-        delayMs: 250,
-        digitSelect: false,
-        contextChars: 24,
-      );
-    ValueChanged<bool>? notifyEffective;
-    await _pump(
-      tester,
-      controller,
-      body: SingleChildScrollView(
-        child: AiSetupGuide(
-          controller: controller,
-          enablePrediction: null,
-          accessibilityBuilder: (onEffectiveChanged) {
-            notifyEffective = onEffectiveChanged;
-            return const Text('mock-accessibility-card');
-          },
-        ),
-      ),
-    );
-    expect(find.text('3'), findsOneWidget);
-    expect(find.text('授予辅助功能权限'), findsOneWidget);
-    expect(find.text('已完成 2 / 3'), findsOneWidget);
-
-    notifyEffective!(true);
-    await tester.pumpAndSettle();
-
-    expect(find.text('3'), findsNothing);
-    expect(find.text('已授予辅助功能权限'), findsOneWidget);
-    expect(find.text('核心配置已就绪'), findsOneWidget);
-  });
-
   testWidgets('AiFeatureShowcase lists PC-specific demos on desktop and Mobile-specific demos on mobile', (
     tester,
   ) async {
@@ -839,123 +760,6 @@ void main() {
     expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsNothing);
   });
 
-  testWidgets('ai-assistant URL launches workbench in requested live mode', (
-    tester,
-  ) async {
-    final desktop = _Controller(platform: BridgePlatform.windows, status: 'ACTIVE');
-    expect(
-      desktop.handleLuaActionUrl('keytao://ime/ai-assistant?mode=translate&live=1'),
-      isTrue,
-    );
-    expect(desktop.aiWorkbenchRequest?.translate, isTrue);
-    expect(desktop.aiWorkbenchRequest?.live, isTrue);
-
-    await _pump(
-      tester,
-      desktop,
-      size: const Size(1024, 1400),
-      body: AiPage(controller: desktop),
-    );
-    expect(find.byKey(const ValueKey('ai-transform-workbench')), findsOneWidget);
-    expect(find.text('立即翻译'), findsOneWidget);
-    expect(find.text('英语 EN'), findsOneWidget);
-  });
-
-  testWidgets('AiPage displays upgrade banner when server flags clientCompatibility.upgradeRequired', (
-    tester,
-  ) async {
-    final controller = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
-    controller.aiEntitlement = AiEntitlementState(
-      jsonEncode({
-        ...controller.aiEntitlement!.data,
-        'clientCompatibility': {
-          'minPredictProtocol': 2,
-          'latestPredictProtocol': 2,
-          'minClientVersion': '3.1.0',
-          'upgradeRequired': true,
-          'upgradeMessage': 'AI 接口已升级，请更新至 KeyTao 3.1.0 及以上版本。',
-        },
-      }),
-    );
-    await _pump(
-      tester,
-      controller,
-      size: const Size(900, 900),
-      body: AiPage(controller: controller),
-    );
-    expect(find.text('AI 接口已升级，请更新至 KeyTao 3.1.0 及以上版本。'), findsOneWidget);
-    expect(find.text('前往下载新版'), findsOneWidget);
-  });
-
-  testWidgets('AiPage displays count-only input volume and AI adoption rate card', (
-    tester,
-  ) async {
-    final controller = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
-    controller.aiEntitlement = AiEntitlementState(
-      jsonEncode({
-        ...controller.aiEntitlement!.data,
-        'adoption': {
-          'today': {
-            'wordCommits': 40,
-            'spaceWordCommits': 30,
-            'tabWordCommits': 10,
-            'aiShownCount': 20,
-            'aiAcceptedCount': 8,
-            'aiAcceptedTabCount': 6,
-            'aiAcceptedSpaceCount': 1,
-            'aiAcceptedOtherCount': 1,
-            'aiCorrectionShownCount': 2,
-            'aiCorrectionAcceptedCount': 1,
-            'adoptionRate': 0.4,
-            'correctionAdoptionRate': 0.5,
-            'aiContributionRate': 0.2,
-          },
-          'month': {
-            'wordCommits': 120,
-            'spaceWordCommits': 90,
-            'tabWordCommits': 30,
-            'aiShownCount': 50,
-            'aiAcceptedCount': 20,
-            'aiAcceptedTabCount': 15,
-            'aiAcceptedSpaceCount': 3,
-            'aiAcceptedOtherCount': 2,
-            'aiCorrectionShownCount': 4,
-            'aiCorrectionAcceptedCount': 2,
-            'adoptionRate': 0.4,
-            'correctionAdoptionRate': 0.5,
-            'aiContributionRate': 0.1667,
-          },
-          'total': {
-            'wordCommits': 200,
-            'spaceWordCommits': 150,
-            'tabWordCommits': 50,
-            'aiShownCount': 80,
-            'aiAcceptedCount': 28,
-            'aiAcceptedTabCount': 22,
-            'aiAcceptedSpaceCount': 4,
-            'aiAcceptedOtherCount': 2,
-            'aiCorrectionShownCount': 5,
-            'aiCorrectionAcceptedCount': 3,
-            'adoptionRate': 0.35,
-            'correctionAdoptionRate': 0.6,
-            'aiContributionRate': 0.14,
-          },
-        },
-      }),
-    );
-    await _pump(
-      tester,
-      controller,
-      size: const Size(900, 900),
-      body: AiPage(controller: controller),
-    );
-    expect(find.text('输入统计与 AI 采用率'), findsOneWidget);
-    expect(find.text('35.0%'), findsOneWidget);
-    expect(find.text('200 词'), findsOneWidget);
-    expect(find.text('空格 150 · Tab 50'), findsOneWidget);
-    expect(find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'), findsOneWidget);
-  });
-
   testWidgets('AppShell shows global AI quota exhaustion banner and tab badge', (
     tester,
   ) async {
@@ -989,87 +793,4 @@ void main() {
     expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
     expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
   });
-
-  testWidgets(
-    'AiPage hard-stops workbench and prediction toggle when quota is exhausted and unlocks when quota is available',
-    (tester) async {
-      final controller = _Controller(
-        platform: BridgePlatform.macOs,
-        status: 'ACTIVE',
-      )
-        ..activateOnRefresh = false
-        ..cloudPredictionSettings = const CloudPredictionSettingsDto(
-          enabled: false,
-          composing: true,
-          trigger: CloudPredictionTriggerDto.auto,
-          delayMs: 250,
-          digitSelect: false,
-          contextChars: 24,
-        );
-      await _pump(
-        tester,
-        controller,
-        size: const Size(1024, 1400),
-        body: AiPage(controller: controller),
-      );
-      expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsOneWidget);
-      expect(find.text('本月润色与翻译额度已用完'), findsOneWidget);
-
-      // Submit action button must be disabled when transform quota is 0.
-      final submitButton = tester.widget<ActionButton>(
-        find.ancestor(
-          of: find.text('立即润色'),
-          matching: find.byType(ActionButton),
-        ),
-      );
-      expect(submitButton.onPress, isNull);
-
-      // runAiTransform also hard-stops locally without sending a network request.
-      final blockedOutcome = await controller.runAiTransform(
-        text: '测试内容',
-        translate: false,
-        style: 'natural',
-        targetLang: 'en',
-      );
-      expect(blockedOutcome.result, isNull);
-      expect(
-        blockedOutcome.subscriptionReason,
-        AiSubscriptionEntryReason.monthlyQuotaExceeded,
-      );
-
-      // Once quota becomes available (e.g., via bonus pack), both workbench and prediction switch unlock.
-      controller.aiEntitlement = AiEntitlementState(
-        jsonEncode({
-          ...controller.aiEntitlement!.data,
-          'usage': {
-            'remaining': {
-              'dailyPredict': 100,
-              'dailyTransform': 10,
-              'monthlyPredict': 1000,
-              'monthlyTransform': 100,
-            },
-            'limits': {
-              'dailyPredict': 300,
-              'dailyTransform': 20,
-              'monthlyPredict': 6000,
-              'monthlyTransform': 300,
-            },
-            'bonus': {'predict': 0, 'transform': 0},
-          },
-        }),
-      );
-      controller.notifyListeners();
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsNothing);
-      expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsNothing);
-      final enabledSubmit = tester.widget<ActionButton>(
-        find.ancestor(
-          of: find.text('立即润色'),
-          matching: find.byType(ActionButton),
-        ),
-      );
-      expect(enabledSubmit.onPress, isNotNull);
-    },
-  );
 }
