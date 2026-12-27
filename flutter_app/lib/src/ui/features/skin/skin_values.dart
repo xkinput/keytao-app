@@ -112,7 +112,7 @@ class SkinValues extends ChangeNotifier {
     final saved = await switch (value) {
       SkinValue.accent =>
         next == null || (next is String && next.isEmpty)
-            ? c.saveUi(resetAccentColor: true)
+            ? c.resetAccentColor()
             : c.saveUi(accentColor: next as String),
       SkinValue.background => c.saveUi(backgroundColor: next! as String),
       SkinValue.radius => c.saveUi(

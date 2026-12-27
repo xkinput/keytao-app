@@ -167,7 +167,7 @@ class AccentPicker extends StatelessWidget {
     final saved = await (background
         ? controller.saveUi(backgroundColor: value)
         : value.isEmpty
-        ? controller.saveUi(resetAccentColor: true)
+        ? controller.resetAccentColor()
         : controller.saveUi(accentColor: value));
     if (!saved) onPreview?.call(_selected);
   }
