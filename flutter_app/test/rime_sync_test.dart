@@ -6,7 +6,9 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/components/components.dart'
+    show AppButton, AppIconButton;
+import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/library_page.dart';
 import 'package:keytao/src/ui/settings.dart' show AccountCard;
 import 'package:keytao/src/ui/theme.dart';
@@ -183,7 +185,7 @@ void main() {
           );
           expect(
             find.descendant(
-              of: find.byKey(const ValueKey('current-scheme-actions')),
+              of: find.byKey(const ValueKey('workbench-current-card')),
               matching: button,
             ),
             findsOneWidget,
@@ -231,24 +233,21 @@ void main() {
     expect(core.saves, isEmpty);
     expect(controller.rimeSyncing, isTrue);
     expect(find.byType(AppDialog), findsNothing);
-    expect(tester.widget<ActionButton>(sync).onPress, isNull);
-    expect(tester.widget<FButton>(settings).onPress, isNull);
+    expect(tester.widget<AppButton>(sync).busy, isTrue);
+    expect(tester.widget<AppIconButton>(settings).onPress, isNull);
     core.sync!.complete();
     await tester.pumpAndSettle();
     expect(controller.rimeSyncing, isFalse);
     expect(controller.rimeSyncSettings, _initial);
-    expect(tester.widget<ActionButton>(sync).onPress, isNotNull);
-    expect(tester.widget<FButton>(settings).onPress, isNotNull);
+    expect(tester.widget<AppButton>(sync).onPress, isNotNull);
+    expect(tester.widget<AppIconButton>(settings).onPress, isNotNull);
     core.sync = Completer<void>();
     await tester.tap(sync);
     await tester.pump();
     core.sync!.completeError(StateError('IME is not running'));
     await tester.pumpAndSettle();
     expect(core.syncCalls, 2);
-    expect(
-      find.widgetWithText(ErrorMessage, 'IME is not running'),
-      findsOneWidget,
-    );
+    expect(find.text('IME is not running'), findsOneWidget);
     expect(find.byType(AppDialog), findsNothing);
     await tester.tap(settings);
     await tester.pumpAndSettle();
