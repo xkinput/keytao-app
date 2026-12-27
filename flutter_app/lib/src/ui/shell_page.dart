@@ -57,11 +57,7 @@ class ShellPage extends StatelessWidget {
                 ),
             ],
       banner: PageNotices.any(controller, quota: quota, updates: updates)
-          ? PageNotices(
-              controller: controller,
-              quota: quota,
-              updates: updates,
-            )
+          ? PageNotices(controller: controller, quota: quota, updates: updates)
           : null,
       sticky: sticky,
       form: form,

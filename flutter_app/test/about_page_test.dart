@@ -423,27 +423,28 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('on a phone only the failure notice lies above 关于', (tester) async {
+  testWidgets('on a phone only the failure notice lies above 关于', (
+    tester,
+  ) async {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final controller =
-        ViewController(BridgePlatform.android)
-          ..appUpdate = const AppUpdateDto(
-            currentVersion: '1',
-            latestVersion: '2',
-            hasUpdate: true,
-            releaseUrl: 'https://example.invalid/2',
-            installMode: 'link',
-          )
-          ..schemeUpdates = const [
-            SchemeUpdateDto(
-              schemeKey: 'keytao',
-              installedVersion: '1',
-              latestVersion: '2',
-              hasUpdate: true,
-            ),
-          ]
-          ..error = '无法打开链接';
+    final controller = ViewController(BridgePlatform.android)
+      ..appUpdate = const AppUpdateDto(
+        currentVersion: '1',
+        latestVersion: '2',
+        hasUpdate: true,
+        releaseUrl: 'https://example.invalid/2',
+        installMode: 'link',
+      )
+      ..schemeUpdates = const [
+        SchemeUpdateDto(
+          schemeKey: 'keytao',
+          installedVersion: '1',
+          latestVersion: '2',
+          hasUpdate: true,
+        ),
+      ]
+      ..error = '无法打开链接';
     addTearDown(controller.dispose);
     for (final (width, pushed) in const [(390.0, true), (1200.0, false)]) {
       tester.view.physicalSize = Size(width, 900);
@@ -463,6 +464,57 @@ void main() {
       expect(find.byType(SchemeUpdateBanner), banners, reason: '$width');
       expect(find.text('无法打开链接'), findsOneWidget, reason: '$width');
     }
+  });
+
+  testWidgets('one update waits for the other', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 900);
+    addTearDown(tester.view.reset);
+    final controller = ViewController(BridgePlatform.macOs)
+      ..appUpdate = const AppUpdateDto(
+        currentVersion: '1',
+        latestVersion: '2',
+        hasUpdate: true,
+        releaseUrl: 'https://example.invalid/2',
+        installMode: 'package',
+      )
+      ..appUpdateActionError = '连接超时'
+      ..schemeUpdates = const [
+        SchemeUpdateDto(
+          schemeKey: 'keytao',
+          installedVersion: '1',
+          latestVersion: '2',
+          hasUpdate: true,
+        ),
+      ];
+    addTearDown(controller.dispose);
+    Future<List<bool>> on(Type banner) async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: AboutPage(controller: controller),
+        ),
+      );
+      return tester
+          .widgetList<AppButton>(
+            find.descendant(
+              of: find.byType(banner),
+              matching: find.byType(AppButton),
+            ),
+          )
+          .map((button) => button.onPress != null)
+          .toList();
+    }
+
+    expect(await on(AppUpdateBanner), [true, true]);
+    expect(await on(SchemeUpdateBanner), [true]);
+    controller.installingSchemeKey = 'keytao';
+    expect(await on(AppUpdateBanner), [false, false]);
+    controller
+      ..installingSchemeKey = null
+      ..appUpdateBusy = true;
+    expect(await on(SchemeUpdateBanner), [false]);
   });
 
   testWidgets('a phone shows every button of a failed update in full', (

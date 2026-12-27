@@ -188,13 +188,15 @@ class AppUpdateView {
     );
   }
 
-  /// The main action first. In a [dialog] it is the primary one.
+  /// The main action first. In a [dialog] it is the primary one. A banner
+  /// waits for the scheme that is updating.
   List<Widget> actions({bool dialog = false}) {
     if (controller.appUpdateBusy) return const [];
     final action = controller.appUpdateAction;
     final restart = action == AppUpdateAction.restart;
-    final run = controller.canRunAppUpdate;
-    final download = controller.canDownloadAppUpdate;
+    final ready = dialog || controller.installingSchemeKey == null;
+    final run = ready && controller.canRunAppUpdate;
+    final download = ready && controller.canDownloadAppUpdate;
     final (label, icon) = switch (action) {
       AppUpdateAction.download => (
         AppStrings.downloadAppUpdatePackage(_locale),
@@ -249,10 +251,14 @@ class AppUpdateView {
           AppStrings.copyAppUpdateError(_locale),
           icon: dialog ? null : AppIcons.copy,
           rank: dialog ? ButtonRank.secondary : ButtonRank.ghost,
-          onPress: () async {
-            await Clipboard.setData(ClipboardData(text: error));
-            controller.showToast(AppStrings.appUpdateErrorCopied(_locale));
-          },
+          onPress: !ready
+              ? null
+              : () async {
+                  await Clipboard.setData(ClipboardData(text: error));
+                  controller.showToast(
+                    AppStrings.appUpdateErrorCopied(_locale),
+                  );
+                },
         ),
       ],
     ];
@@ -330,7 +336,9 @@ class SchemeUpdateBanner extends StatelessWidget {
         if (deploying == null && !installing)
           AppButton(
             AppStrings.update,
-            onPress: c.busy ? null : () => c.updateSchemePackage(key),
+            onPress: c.busy || c.appUpdateBusy
+                ? null
+                : () => c.updateSchemePackage(key),
           )
         else if (installing && !converting && c.canCancelDownload)
           AppButton(

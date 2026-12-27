@@ -1561,7 +1561,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a long menu stays out of the bars of the system', (tester) async {
+  testWidgets('a long menu stays out of the bars of the system', (
+    tester,
+  ) async {
     window(tester, const Size(390, 844));
     tester.view
       ..padding = const FakeViewPadding(top: 59, bottom: 34)
