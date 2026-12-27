@@ -31,9 +31,7 @@ class AiUnverifiedPaymentBanner extends StatelessWidget {
             AppButton(
               '恢复购买',
               busy: flight.action == AiBillingAction.restore,
-              onPress: busy || flight.restoreInFlight
-                  ? null
-                  : () => unawaited(runAiStoreRestore(controller)),
+              onPress: busy ? null : () => unawaited(runAiStoreRestore(controller)),
             ),
           ],
         );

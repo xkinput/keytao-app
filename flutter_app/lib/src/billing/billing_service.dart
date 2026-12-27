@@ -1,10 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart'
-    show VoidCallback, immutable, visibleForTesting;
+import 'package:flutter/foundation.dart' show immutable, visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../app/controller.dart' show AppController, errorText;
+import 'order_book.dart';
+
+export 'order_book.dart' show StoreOrderBook, StoreOrderEntry, StoreOrderState;
 
 Duration _storeRestoreTimeout = const Duration(seconds: 45);
 Duration get storeBillingRestoreTimeout => _storeRestoreTimeout;
@@ -35,21 +37,12 @@ enum BillingChannel {
   };
 }
 
-/// Paid store order whose server verification has not yet succeeded.
 @immutable
 class UnverifiedStoreOrder {
-  const UnverifiedStoreOrder({
-    required this.orderId,
-    required this.productId,
-    required this.enteredSeq,
-  });
-
-  final String orderId;
-  final String productId;
-  final int enteredSeq;
+  const UnverifiedStoreOrder({required this.orderId, required this.productId});
+  final String orderId, productId;
 }
 
-/// Exhaustive outcome of a [StoreBillingService.purchase] call.
 enum StorePurchaseStatus {
   verified,
   paidUnverified,
@@ -77,7 +70,6 @@ class StorePurchaseResult {
       status == StorePurchaseStatus.error && (code == 7 || code == '7');
 }
 
-/// Truthful summary of a [StoreBillingService.restorePurchasesDetailed] run.
 @immutable
 class StoreRestoreReport {
   const StoreRestoreReport({
@@ -87,11 +79,11 @@ class StoreRestoreReport {
     this.lastError,
   });
 
-  final int restored;
-  final int failed;
-  final int foreign;
+  final int restored, failed, foreign;
   final String? lastError;
 }
+
+typedef StoreRestoreNotice = ({Object accountId, StoreRestoreReport report});
 
 abstract class BillingService {
   BillingService(this.controller);
@@ -99,6 +91,13 @@ abstract class BillingService {
   bool get isStoreChannel;
   Future<Map<String, String>> loadProducts(List<String> ids);
   Future<int> restorePurchases();
+  List<UnverifiedStoreOrder> openOrdersFor(Object? accountId) => const [];
+  void markOpenOrder(
+    Object accountId, {
+    required String orderId,
+    required String productId,
+  }) {}
+  void clearOpenOrder(Object accountId, String orderId) {}
   void listenForUpdates() {}
   void dispose() {}
 }
@@ -120,10 +119,6 @@ class DirectBillingService extends BillingService {
   Future<int> restorePurchases() async => 0;
 }
 
-enum _OrderOwnership { mine, foreign, unknown }
-
-enum _CompleteOutcome { verified, foreign }
-
 typedef _StoreOwner = ({
   Object accountId,
   String token,
@@ -140,30 +135,75 @@ abstract class StoreBillingService extends BillingService {
   );
   final MethodChannel channel;
   final String accountKey, accountArgument, productKey;
-  final _verifying = <(Object, String), Future<_CompleteOutcome>>{};
-  final _verifiedOrders = <(Object, String)>{};
-  final _activeRestoreCancels = <VoidCallback>{};
-  int _restoreSeq = 0;
-  bool _disposed = false;
-  bool _listening = false;
+  final _books = <Object, StoreOrderBook>{};
+  final _speakers = <Object, Object>{};
+  final _refreshes = <Object, Future<void>>{};
+  final _restoreNotices = StreamController<StoreRestoreNotice>.broadcast();
+  final _timers = <Timer>{};
+  bool _disposed = false, _listening = false;
   Object? _updatesAccountId;
   String? _updatesAccountToken;
 
   @override
   bool get isStoreChannel => true;
+  Stream<StoreRestoreNotice> get restoreNotices => _restoreNotices.stream;
+
+  StoreOrderBook _bookFor(Object accountId) => _books.putIfAbsent(
+    accountId,
+    () => StoreOrderBook(
+      canVerify: () => !_disposed && controller.accountUser?.id == accountId,
+      verify: (entry) => _verifyOrder(accountId, entry),
+      finish: (entry) => finalizeInStore(entry.payload!),
+      onVerified: (_) {
+        if (!_disposed && controller.accountUser?.id == accountId) {
+          _refreshes[accountId] = controller.refreshAiEntitlement();
+        }
+      },
+      onChanged: () {
+        if (!_disposed) controller.notifyStoreOrdersChanged();
+      },
+      formatError: errorText,
+    ),
+  );
+
+  @override
+  List<UnverifiedStoreOrder> openOrdersFor(Object? accountId) {
+    final book = accountId == null ? null : _books[accountId];
+    if (book == null) return const [];
+    return List.unmodifiable([
+      for (final e in book.openOrders)
+        UnverifiedStoreOrder(orderId: e.id, productId: e.productId),
+    ]);
+  }
+
+  @override
+  void markOpenOrder(
+    Object accountId, {
+    required String orderId,
+    required String productId,
+  }) {
+    if (orderId.isNotEmpty) _bookFor(accountId).add(orderId, productId: productId);
+  }
+
+  @override
+  void clearOpenOrder(Object accountId, String orderId) {
+    if (orderId.isNotEmpty) _books[accountId]?.remove(orderId);
+  }
 
   _StoreOwner? _ownerFromLoaded(Object accountId) {
     if (controller.accountUser?.id != accountId) return null;
     final entitlement = controller.aiEntitlementFor(accountId);
-    final raw =
-        (entitlement?.data['storeAccountTokens'] as Map?)?[accountKey];
+    final raw = (entitlement?.data['storeAccountTokens'] as Map?)?[accountKey];
     if (raw is! String || raw.isEmpty) return null;
-    final planSlugs = <String, String>{
-      for (final p in entitlement!.plans)
-        if (p[productKey] is String && p['slug'] is String)
-          p[productKey] as String: p['slug'] as String,
-    };
-    return (accountId: accountId, token: raw, planSlugs: planSlugs);
+    return (
+      accountId: accountId,
+      token: raw,
+      planSlugs: {
+        for (final p in entitlement!.plans)
+          if (p[productKey] is String && p['slug'] is String)
+            p[productKey] as String: p['slug'] as String,
+      },
+    );
   }
 
   Future<_StoreOwner?> _resolveOwner() async {
@@ -175,30 +215,55 @@ abstract class StoreBillingService extends BillingService {
     return _ownerFromLoaded(accountId);
   }
 
-  String? _orderIdOf(Map<String, dynamic> purchase) {
-    final raw = purchase['transactionId'] ?? purchase['purchaseToken'];
-    return raw is String && raw.isNotEmpty ? raw : null;
+  bool _isForeignToken(Map<String, dynamic> purchase, _StoreOwner owner) {
+    final token = purchase['accountToken'];
+    return token is String &&
+        token.isNotEmpty &&
+        token.toLowerCase() != owner.token.toLowerCase();
   }
 
-  _OrderOwnership _ownershipOf(
-    Map<String, dynamic> purchase,
-    _StoreOwner owner,
-  ) {
-    final orderToken = purchase['accountToken'];
-    if (orderToken is! String || orderToken.isEmpty) {
-      return _OrderOwnership.unknown;
+  StoreOrderEntry? _addOrder(
+    Map<String, dynamic> purchase, {
+    required _StoreOwner owner,
+    String fallbackProductId = '',
+  }) {
+    final id = purchase['transactionId'] ?? purchase['purchaseToken'];
+    if (id is! String || id.isEmpty) return null;
+    final productId = purchase['productId'] as String? ?? fallbackProductId;
+    return _bookFor(owner.accountId).add(
+      id,
+      productId: productId,
+      planSlug: owner.planSlugs[productId] ?? '',
+      payload: purchase,
+      foreign: _isForeignToken(purchase, owner),
+    );
+  }
+
+  Future<OrderVerifyResult> _verifyOrder(
+    Object accountId,
+    StoreOrderEntry entry,
+  ) async {
+    final purchase = entry.payload!;
+    final plan = _ownerFromLoaded(accountId)?.planSlugs[entry.productId] ??
+        entry.planSlug;
+    try {
+      await verifyOnServer(purchase, plan);
+      return OrderVerifyResult.verified;
+    } catch (error) {
+      final token = purchase['accountToken'];
+      if ((token is! String || token.isEmpty) &&
+          error.toString().contains('交易与当前账号不匹配')) {
+        return OrderVerifyResult.foreign;
+      }
+      rethrow;
     }
-    return orderToken.toLowerCase() == owner.token.toLowerCase()
-        ? _OrderOwnership.mine
-        : _OrderOwnership.foreign;
   }
 
   void _onControllerChanged() {
     final accountId = controller.accountUser?.id;
     final owner = accountId == null ? null : _ownerFromLoaded(accountId);
     if (owner == null) {
-      _updatesAccountId = null;
-      _updatesAccountToken = null;
+      _updatesAccountId = _updatesAccountToken = null;
       return;
     }
     if (_updatesAccountId == owner.accountId &&
@@ -218,17 +283,20 @@ abstract class StoreBillingService extends BillingService {
         if (call.method != 'transactionUpdated') return;
         final owner = await _resolveOwner();
         if (owner == null) {
-          _updatesAccountId = null;
-          _updatesAccountToken = null;
+          _updatesAccountId = _updatesAccountToken = null;
           return;
         }
-        try {
-          await _complete(
-            Map<String, dynamic>.from(call.arguments as Map),
-            owner: owner,
-          );
-        } catch (_) {
-          // Unfinished orders of the signed-in account stay marked for Restore Purchases.
+        final entry = _addOrder(
+          Map<String, dynamic>.from(call.arguments as Map),
+          owner: owner,
+        );
+        if (entry == null || !entry.isOpen) return;
+        await _bookFor(owner.accountId).runOrder(
+          entry.id,
+          stepTimeout: storeBillingRestoreTimeout,
+        );
+        if (!_disposed && controller.accountUser?.id == owner.accountId) {
+          await _refreshes.remove(owner.accountId);
         }
       });
       controller.addListener(_onControllerChanged);
@@ -241,8 +309,7 @@ abstract class StoreBillingService extends BillingService {
       await channel.invokeMethod<void>('startUpdates');
     } catch (_) {
       if (_updatesAccountId == accountId && _updatesAccountToken == token) {
-        _updatesAccountId = null;
-        _updatesAccountToken = null;
+        _updatesAccountId = _updatesAccountToken = null;
       }
     }
   }
@@ -250,16 +317,19 @@ abstract class StoreBillingService extends BillingService {
   @override
   void dispose() {
     _disposed = true;
-    for (final cancel in List.of(_activeRestoreCancels)) {
-      cancel();
+    for (final timer in List.of(_timers)) {
+      timer.cancel();
     }
-    _activeRestoreCancels.clear();
+    _timers.clear();
+    for (final book in _books.values) {
+      book.dispose();
+    }
+    if (!_restoreNotices.isClosed) unawaited(_restoreNotices.close());
     if (_listening) {
       _listening = false;
       channel.setMethodCallHandler(null);
       controller.removeListener(_onControllerChanged);
-      _updatesAccountId = null;
-      _updatesAccountToken = null;
+      _updatesAccountId = _updatesAccountToken = null;
     }
   }
 
@@ -290,21 +360,12 @@ abstract class StoreBillingService extends BillingService {
         'purchase',
         {'productId': product, accountArgument: owner.token},
       );
-    } on PlatformException catch (error) {
-      if (error.code == 'storekit_unverified') {
-        return const StorePurchaseResult(
-          StorePurchaseStatus.error,
-          message: 'App Store 本地验签未通过，暂无法确认该笔交易，请稍后重试或点击「恢复购买」。',
-        );
-      }
-      return StorePurchaseResult(
-        StorePurchaseStatus.error,
-        message: errorText(error),
-      );
     } catch (error) {
       return StorePurchaseResult(
         StorePurchaseStatus.error,
-        message: errorText(error),
+        message: error is PlatformException && error.code == 'storekit_unverified'
+            ? 'App Store 本地验签未通过，暂无法确认该笔交易，请稍后重试或点击「恢复购买」。'
+            : errorText(error),
       );
     }
     if (purchase == null) {
@@ -317,10 +378,7 @@ abstract class StoreBillingService extends BillingService {
       'purchased' => _completePurchase(purchase, owner: owner, product: product),
       'pending' => const StorePurchaseResult(StorePurchaseStatus.pending),
       'cancelled' => const StorePurchaseResult(StorePurchaseStatus.cancelled),
-      _ => StorePurchaseResult(
-        StorePurchaseStatus.error,
-        code: purchase['code'],
-      ),
+      _ => StorePurchaseResult(StorePurchaseStatus.error, code: purchase['code']),
     };
   }
 
@@ -329,326 +387,144 @@ abstract class StoreBillingService extends BillingService {
     required _StoreOwner owner,
     required String product,
   }) async {
-    final ownership = _ownershipOf(purchase, owner);
-    if (ownership == _OrderOwnership.foreign) {
+    if (_isForeignToken(purchase, owner)) {
       return const StorePurchaseResult(StorePurchaseStatus.foreignAccount);
     }
-    final orderId = _orderIdOf(purchase);
-    if (orderId == null) {
+    final entry = _addOrder(purchase, owner: owner, fallbackProductId: product);
+    if (entry == null) {
       return const StorePurchaseResult(
         StorePurchaseStatus.error,
         message: '应用商店订单缺少交易编号。',
       );
     }
-    controller.markUnverifiedStoreOrder(
-      owner.accountId,
-      orderId: orderId,
-      productId: purchase['productId'] as String? ?? product,
-    );
     if (controller.accountUser?.id != owner.accountId) {
       return const StorePurchaseResult(
         StorePurchaseStatus.paidUnverified,
         accountSwitched: true,
       );
     }
-    try {
-      return switch (await _complete(
-        purchase,
-        owner: owner,
-        fallbackProductId: product,
-      )) {
-        _CompleteOutcome.verified => const StorePurchaseResult(
-          StorePurchaseStatus.verified,
-        ),
-        _CompleteOutcome.foreign => const StorePurchaseResult(
-          StorePurchaseStatus.foreignAccount,
-        ),
-      };
-    } catch (error) {
-      return StorePurchaseResult(
-        StorePurchaseStatus.paidUnverified,
-        message: errorText(error),
-      );
+    final state = await _bookFor(owner.accountId).runOrder(
+      entry.id,
+      stepTimeout: storeBillingRestoreTimeout,
+    );
+    if (!_disposed && controller.accountUser?.id == owner.accountId) {
+      await _refreshes.remove(owner.accountId);
     }
+    return switch (state) {
+      StoreOrderState.finished => const StorePurchaseResult(
+        StorePurchaseStatus.verified,
+      ),
+      StoreOrderState.foreign => const StorePurchaseResult(
+        StorePurchaseStatus.foreignAccount,
+      ),
+      StoreOrderState.seen || StoreOrderState.verified => StorePurchaseResult(
+        StorePurchaseStatus.paidUnverified,
+        message: entry.lastError,
+      ),
+    };
   }
 
   @override
   Future<int> restorePurchases() async =>
       (await restorePurchasesDetailed()).restored;
 
-  /// Restores all unfinished purchases for the signed-in account, continuing
-  /// past foreign orders or per-order verification failures, and reconciles
-  /// orders entered before this restore began.
-  ///
-  /// Bounds waiting on the store call by [timeout] (defaulting to
-  /// [storeBillingRestoreTimeout]); a late store response is still processed
-  /// for its initiating owner so no paid order is dropped.
-  Future<StoreRestoreReport> restorePurchasesDetailed({
-    Duration? timeout,
-    void Function(StoreRestoreReport report)? onLateReport,
-  }) async {
+  Future<StoreRestoreReport> restorePurchasesDetailed({Duration? timeout}) async {
     final account = controller.accountUser?.id;
     if (account == null) throw StateError('请先登录。');
     final owner = await _resolveOwner();
     if (owner == null) {
-      if (controller.accountUser?.id != account) {
+      throw StateError(
+        controller.accountUser?.id != account
+            ? '账号已切换，请重试。'
+            : '无法核对当前账号状态，请稍后重试。',
+      );
+    }
+
+    final book = _bookFor(owner.accountId);
+    final speaker = Object();
+    _speakers[owner.accountId] = speaker;
+    final finishedBefore = book.finishedIds;
+    final openBefore = book.openIds;
+    final limit = timeout ?? storeBillingRestoreTimeout;
+
+    Future<StoreRestoreReport> finishFrom(List<Map> rawPurchases) async {
+      if (_disposed) {
+        return const StoreRestoreReport(restored: 0, failed: 0, foreign: 0);
+      }
+      final returnedIds = <String>{};
+      for (final raw in rawPurchases) {
+        final entry = _addOrder(Map<String, dynamic>.from(raw), owner: owner);
+        if (entry != null) returnedIds.add(entry.id);
+      }
+      if (controller.accountUser?.id != owner.accountId) {
         throw StateError('账号已切换，请重试。');
       }
-      throw StateError('无法核对当前账号状态，请稍后重试。');
+      await book.runAllOpen(stepTimeout: limit);
+      if (_disposed) {
+        return const StoreRestoreReport(restored: 0, failed: 0, foreign: 0);
+      }
+      final isSpeaker = identical(_speakers[owner.accountId], speaker);
+      if (controller.accountUser?.id == owner.accountId) {
+        if (isSpeaker) book.dropMissing(openBefore, returnedIds);
+        await _refreshes.remove(owner.accountId);
+      }
+      final open = book.openOrders;
+      final report = StoreRestoreReport(
+        restored: book.finishedIds.difference(finishedBefore).length,
+        failed: open.length,
+        foreign: returnedIds
+            .where((id) => book[id]?.state == StoreOrderState.foreign)
+            .length,
+        lastError: open.isEmpty ? null : open.last.lastError,
+      );
+      if (isSpeaker &&
+          !_disposed &&
+          controller.accountUser?.id == owner.accountId &&
+          !_restoreNotices.isClosed) {
+        _restoreNotices.add((accountId: owner.accountId, report: report));
+      }
+      return report;
     }
-    final runId = ++_restoreSeq;
-    final startedSeq = controller.unverifiedOrderSeq;
-    final limit = timeout ?? storeBillingRestoreTimeout;
-    final storeCall = Future<List<Map>?>.sync(
-      () => channel.invokeListMethod<Map>('restorePurchases'),
-    );
 
-    final completer = Completer<List<Map>?>();
+    final wait = Completer<List<Map>?>();
     var timedOut = false;
     late final Timer timer;
-    late final VoidCallback cancelWait;
-    cancelWait = () {
-      timer.cancel();
-      _activeRestoreCancels.remove(cancelWait);
-      if (!completer.isCompleted) {
-        completer.completeError(StateError('应用商店连接已关闭。'));
-      }
-    };
     timer = Timer(limit, () {
       timedOut = true;
-      _activeRestoreCancels.remove(cancelWait);
-      if (!completer.isCompleted) {
-        completer.completeError(
-          StoreRestoreTimeoutException(
-            '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
-            limit,
-          ),
+      _timers.remove(timer);
+      if (!wait.isCompleted) {
+        wait.completeError(
+          StoreRestoreTimeoutException('应用商店响应较慢，可切换其他操作或稍后重试恢复购买。', limit),
         );
       }
     });
-    _activeRestoreCancels.add(cancelWait);
+    _timers.add(timer);
 
     unawaited(
-      storeCall.then(
+      Future<List<Map>?>.sync(
+        () => channel.invokeListMethod<Map>('restorePurchases'),
+      ).then(
         (raw) {
           timer.cancel();
-          _activeRestoreCancels.remove(cancelWait);
+          _timers.remove(timer);
           if (!timedOut) {
-            if (!completer.isCompleted) completer.complete(raw);
-            return;
+            if (!wait.isCompleted) wait.complete(raw);
+          } else {
+            unawaited(finishFrom(raw ?? const []).then<void>((_) {}, onError: (_) {}));
           }
-          unawaited(
-            _processLateRestore(
-              raw ?? const [],
-              owner: owner,
-              startedSeq: startedSeq,
-              runId: runId,
-              onLateReport: onLateReport,
-            ),
-          );
         },
         onError: (Object error, StackTrace stackTrace) {
           timer.cancel();
-          _activeRestoreCancels.remove(cancelWait);
-          if (!timedOut && !completer.isCompleted) {
-            completer.completeError(error, stackTrace);
-          }
+          _timers.remove(timer);
+          if (!timedOut && !wait.isCompleted) wait.completeError(error, stackTrace);
         },
       ),
     );
-
-    final rawPurchases = await completer.future ?? const [];
-    return _processRestorePurchases(
-      rawPurchases,
-      owner: owner,
-      startedSeq: startedSeq,
-    );
+    return finishFrom(await wait.future ?? const []);
   }
 
-  Future<StoreRestoreReport> _processRestorePurchases(
-    List<Map> rawPurchases, {
-    required _StoreOwner owner,
-    required int startedSeq,
-  }) async {
-    final purchases = [
-      for (final raw in rawPurchases) Map<String, dynamic>.from(raw),
-    ];
-    final returnedIds = <String>{
-      for (final p in purchases) ?_orderIdOf(p),
-    };
-
-    var restored = 0;
-    var failed = 0;
-    var foreign = 0;
-    String? lastError;
-
-    for (final purchase in purchases) {
-      if (controller.accountUser?.id != owner.accountId) {
-        throw StateError('账号已切换，请重试。');
-      }
-      try {
-        switch (await _complete(purchase, owner: owner)) {
-          case _CompleteOutcome.verified:
-            restored++;
-          case _CompleteOutcome.foreign:
-            foreign++;
-        }
-      } catch (error) {
-        failed++;
-        lastError = error.toString();
-      }
-    }
-
-    if (controller.accountUser?.id == owner.accountId) {
-      controller.reconcileUnverifiedStoreOrders(
-        owner.accountId,
-        restoreStartedSeq: startedSeq,
-        returnedOrderIds: returnedIds,
-      );
-    }
-
-    return StoreRestoreReport(
-      restored: restored,
-      failed: failed,
-      foreign: foreign,
-      lastError: lastError,
-    );
-  }
-
-  Future<void> _processLateRestore(
-    List<Map> rawPurchases, {
-    required _StoreOwner owner,
-    required int startedSeq,
-    required int runId,
-    void Function(StoreRestoreReport report)? onLateReport,
-  }) async {
-    if (_disposed) return;
-    final purchases = [
-      for (final raw in rawPurchases) Map<String, dynamic>.from(raw),
-    ];
-    final returnedIds = <String>{
-      for (final p in purchases) ?_orderIdOf(p),
-    };
-
-    var restored = 0;
-    var failed = 0;
-    var foreign = 0;
-    var alreadyVerified = 0;
-    var switched = false;
-    String? lastError;
-
-    for (final purchase in purchases) {
-      if (_disposed) return;
-      final ownership = _ownershipOf(purchase, owner);
-      if (ownership == _OrderOwnership.foreign) {
-        foreign++;
-        continue;
-      }
-      final orderId = _orderIdOf(purchase);
-      if (orderId == null) continue;
-      if (_verifiedOrders.contains((owner.accountId, orderId))) {
-        alreadyVerified++;
-        continue;
-      }
-      if (ownership == _OrderOwnership.mine) {
-        controller.markUnverifiedStoreOrder(
-          owner.accountId,
-          orderId: orderId,
-          productId: purchase['productId'] as String? ?? '',
-        );
-      }
-      if (controller.accountUser?.id != owner.accountId) {
-        switched = true;
-        continue;
-      }
-      try {
-        switch (await _complete(purchase, owner: owner)) {
-          case _CompleteOutcome.verified:
-            restored++;
-          case _CompleteOutcome.foreign:
-            foreign++;
-        }
-      } catch (error) {
-        failed++;
-        lastError = error.toString();
-      }
-    }
-
-    if (_disposed) return;
-    if (!switched && controller.accountUser?.id == owner.accountId) {
-      controller.reconcileUnverifiedStoreOrders(
-        owner.accountId,
-        restoreStartedSeq: startedSeq,
-        returnedOrderIds: returnedIds,
-      );
-      if (restored > 0 ||
-          failed > 0 ||
-          foreign > 0 ||
-          (alreadyVerified == 0 && runId == _restoreSeq)) {
-        onLateReport?.call(
-          StoreRestoreReport(
-            restored: restored,
-            failed: failed,
-            foreign: foreign,
-            lastError: lastError,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<_CompleteOutcome> _complete(
-    Map<String, dynamic> purchase, {
-    required _StoreOwner owner,
-    String fallbackProductId = '',
-  }) async {
-    final ownership = _ownershipOf(purchase, owner);
-    if (ownership == _OrderOwnership.foreign) {
-      return _CompleteOutcome.foreign;
-    }
-    final key = _orderIdOf(purchase);
-    if (key == null) throw StateError('应用商店订单缺少交易编号。');
-
-    final verifyKey = (owner.accountId, key);
-    final existing = _verifying[verifyKey];
-    if (existing != null) return existing;
-
-    final productId = purchase['productId'] as String? ?? fallbackProductId;
-    final planSlug = owner.planSlugs[productId] ?? '';
-
-    controller.markUnverifiedStoreOrder(
-      owner.accountId,
-      orderId: key,
-      productId: productId,
-    );
-
-    final operation = () async {
-      try {
-        await verifyAndFinalize(purchase, planSlug);
-        _verifiedOrders.add(verifyKey);
-        controller.clearUnverifiedStoreOrder(owner.accountId, key);
-        if (controller.accountUser?.id == owner.accountId) {
-          await controller.refreshAiEntitlement();
-        }
-        return _CompleteOutcome.verified;
-      } catch (error) {
-        if (ownership == _OrderOwnership.unknown &&
-            error.toString().contains('交易与当前账号不匹配')) {
-          controller.clearUnverifiedStoreOrder(owner.accountId, key);
-          return _CompleteOutcome.foreign;
-        }
-        rethrow;
-      }
-    }();
-    _verifying[verifyKey] = operation;
-    try {
-      return await operation;
-    } finally {
-      _verifying.remove(verifyKey);
-    }
-  }
-
-  Future<void> verifyAndFinalize(Map<String, dynamic> purchase, String plan);
+  Future<void> verifyOnServer(Map<String, dynamic> purchase, String plan);
+  Future<void> finalizeInStore(Map<String, dynamic> purchase);
 }
 
 class AppleStoreKitBillingService extends StoreBillingService {
@@ -662,18 +538,14 @@ class AppleStoreKitBillingService extends StoreBillingService {
       );
 
   @override
-  Future<void> verifyAndFinalize(
-    Map<String, dynamic> purchase,
-    String plan,
-  ) async {
-    await controller.verifyApplePurchase(
-      purchase['signedTransaction'] as String,
-      plan,
-    );
-    await channel.invokeMethod<void>('finishTransaction', {
-      'transactionId': purchase['transactionId'],
-    });
-  }
+  Future<void> verifyOnServer(Map<String, dynamic> purchase, String plan) =>
+      controller.verifyApplePurchase(purchase['signedTransaction'] as String, plan);
+
+  @override
+  Future<void> finalizeInStore(Map<String, dynamic> purchase) =>
+      channel.invokeMethod<void>('finishTransaction', {
+        'transactionId': purchase['transactionId'],
+      });
 }
 
 class GooglePlayBillingService extends StoreBillingService {
@@ -687,17 +559,16 @@ class GooglePlayBillingService extends StoreBillingService {
       );
 
   @override
-  Future<void> verifyAndFinalize(
-    Map<String, dynamic> purchase,
-    String plan,
-  ) async {
-    await controller.verifyGooglePurchase(
-      purchase['purchaseToken'] as String,
-      purchase['productId'] as String,
-      plan,
-    );
-    await channel.invokeMethod<void>('acknowledgePurchase', {
-      'purchaseToken': purchase['purchaseToken'],
-    });
-  }
+  Future<void> verifyOnServer(Map<String, dynamic> purchase, String plan) =>
+      controller.verifyGooglePurchase(
+        purchase['purchaseToken'] as String,
+        purchase['productId'] as String,
+        plan,
+      );
+
+  @override
+  Future<void> finalizeInStore(Map<String, dynamic> purchase) =>
+      channel.invokeMethod<void>('acknowledgePurchase', {
+        'purchaseToken': purchase['purchaseToken'],
+      });
 }

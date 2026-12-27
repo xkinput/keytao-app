@@ -5009,6 +5009,7 @@ class AppController extends ChangeNotifier {
     _dismissedAiQuotaNotice = null;
     _aiRefreshGeneration++;
     _cancelAiRefresh();
+    _claimAiTrialCancel?.call();
     if (value != null) unawaited(refreshAiEntitlement());
     _dictionaryPullCooldown?.cancel();
     _schemeSyncDebounce?.cancel();
@@ -5182,24 +5183,18 @@ class AppController extends ChangeNotifier {
   DateTime? _lastAiResumeRefreshAt;
   bool _claimingAiTrial = false;
   Future<void>? _claimAiTrialFlight;
-  int _unverifiedOrderSeq = 0;
-  final Map<Object, Map<String, UnverifiedStoreOrder>> _unverifiedStoreOrders =
-      {};
+  VoidCallback? _claimAiTrialCancel;
 
   bool get pendingWebBillingSync => _pendingWebBillingSync;
   bool get claimingAiTrial => _claimingAiTrial;
-  int get unverifiedOrderSeq => _unverifiedOrderSeq;
 
   List<UnverifiedStoreOrder> unverifiedStoreOrdersFor(Object? accountId) =>
-      accountId == null
-          ? const <UnverifiedStoreOrder>[]
-          : List.unmodifiable(
-              _unverifiedStoreOrders[accountId]?.values ??
-                  const <UnverifiedStoreOrder>[],
-            );
+      billingService.openOrdersFor(accountId);
 
   bool get hasUnverifiedStoreOrders =>
       unverifiedStoreOrdersFor(accountUser?.id).isNotEmpty;
+
+  void notifyStoreOrdersChanged() => _changed();
 
   void markUnverifiedStoreOrder(
     Object? accountId, {
@@ -5207,40 +5202,16 @@ class AppController extends ChangeNotifier {
     required String productId,
   }) {
     if (accountId == null || orderId.isEmpty) return;
-    final orders = _unverifiedStoreOrders.putIfAbsent(accountId, () => {});
-    if (orders.containsKey(orderId)) return;
-    orders[orderId] = UnverifiedStoreOrder(
+    billingService.markOpenOrder(
+      accountId,
       orderId: orderId,
       productId: productId,
-      enteredSeq: ++_unverifiedOrderSeq,
     );
-    _changed();
   }
 
   void clearUnverifiedStoreOrder(Object? accountId, String orderId) {
     if (accountId == null || orderId.isEmpty) return;
-    final orders = _unverifiedStoreOrders[accountId];
-    if (orders == null || orders.remove(orderId) == null) return;
-    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
-    _changed();
-  }
-
-  void reconcileUnverifiedStoreOrders(
-    Object? accountId, {
-    required int restoreStartedSeq,
-    required Set<String> returnedOrderIds,
-  }) {
-    if (accountId == null) return;
-    final orders = _unverifiedStoreOrders[accountId];
-    if (orders == null || orders.isEmpty) return;
-    final before = orders.length;
-    orders.removeWhere(
-      (id, order) =>
-          order.enteredSeq <= restoreStartedSeq &&
-          !returnedOrderIds.contains(id),
-    );
-    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
-    if (orders.length != before) _changed();
+    billingService.clearOpenOrder(accountId, orderId);
   }
 
   void markPendingWebBillingSync() {
@@ -5390,21 +5361,40 @@ class AppController extends ChangeNotifier {
 
   Future<void> claimAiTrial() {
     if (_claimAiTrialFlight case final active?) return active;
+    final accountId = accountUser?.id;
+    final limit = aiEntitlementFetchTimeout;
+    final done = Completer<void>();
     late final Future<void> flight;
-    flight = () async {
-      _claimingAiTrial = true;
-      _changed();
-      try {
-        await Future<void>.value();
-        await core.claimAiTrial();
-        await refreshAiEntitlement();
-      } finally {
-        _claimingAiTrial = false;
-        if (identical(_claimAiTrialFlight, flight)) _claimAiTrialFlight = null;
-        _changed();
+    late final Timer timer;
+
+    void settle([Object? error, StackTrace? stack]) {
+      if (done.isCompleted) return;
+      timer.cancel();
+      _claimingAiTrial = false;
+      if (identical(_claimAiTrialFlight, flight)) {
+        _claimAiTrialFlight = null;
+        _claimAiTrialCancel = null;
       }
-    }();
-    return _claimAiTrialFlight = flight;
+      _changed();
+      error != null ? done.completeError(error, stack) : done.complete();
+    }
+
+    _claimingAiTrial = true;
+    flight = done.future;
+    _claimAiTrialFlight = flight;
+    _claimAiTrialCancel = settle;
+    timer = Timer(limit, () => settle(TimeoutException('开启免费试用超时，请稍后重试。', limit)));
+    _changed();
+
+    unawaited(
+      Future<void>.microtask(() async {
+        await core.claimAiTrial();
+        if (!_disposed && accountUser?.id == accountId) {
+          await refreshAiEntitlement();
+        }
+      }).then((_) => settle(), onError: settle),
+    );
+    return flight;
   }
 
   Future<void> redeemAiCode(String code) async {
@@ -8336,6 +8326,7 @@ class AppController extends ChangeNotifier {
     billingService.dispose();
     _disposed = true;
     _cancelAiRefresh();
+    _claimAiTrialCancel?.call();
     _reduceMotion.dispose();
     _dictionarySyncDebounce?.cancel();
     _dictionaryPullTimer?.cancel();

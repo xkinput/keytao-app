@@ -647,10 +647,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
               AppButton(
                 '恢复购买',
                 busy: _busyAction == AiBillingAction.restore,
-                onPress:
-                    _busy || _flight.restoreInFlight || signedOut
-                        ? null
-                        : _restore,
+                onPress: _busy || signedOut ? null : _restore,
               ),
               AppButton(
                 c.billingChannel == BillingChannel.appStore
