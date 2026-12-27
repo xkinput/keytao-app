@@ -148,12 +148,13 @@ class RenderMasonry extends RenderBox
         limits.add(high += heights[to] + _gap);
       }
     }
-    for (final limit in limits.toList()..sort()) {
+    for (final sum in limits.toList()..sort()) {
+      final limit = sum + precisionErrorTolerance;
       final places = <(int, double)>[];
       final bottoms = List<double>.filled(_columns, 0);
       var column = 0, top = 0.0;
       for (final height in heights) {
-        if (top > 0 && top + height > limit + precisionErrorTolerance) {
+        if (top > 0 && top + height > limit) {
           column++;
           top = 0;
         }
