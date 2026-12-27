@@ -86,9 +86,9 @@ class ThemeDraft extends ChangeNotifier {
 
   int changesIn(ThemeCategory category) => {
     for (final field in category.fields)
-      for (final path in field.paths)
-        for (final target in targets)
-          if (_edits.containsKey((target, path))) (target, path),
+      for (final target in targets)
+        if (field.paths.any((path) => _edits.containsKey((target, path))))
+          (target, field),
   }.length;
 
   /// Both appearances, or the only one that the theme has.
@@ -132,8 +132,9 @@ class ThemeDraft extends ChangeNotifier {
       (value(path) as num?)?.toDouble() ?? fallback;
 
   /// Whether 恢复默认 would change something.
-  bool overrides(Iterable<String> paths) =>
-      paths.any((path) => _view!.own(path) != null);
+  bool overrides(Iterable<String> paths) => builtIn
+      ? paths.any((path) => _edits.containsKey((_target, path)))
+      : paths.any((path) => _view!.own(path) != null);
 
   /// What the preview marks: the part that a field changes.
   String? get marked => _live?.keys.first ?? _hovered ?? _active;

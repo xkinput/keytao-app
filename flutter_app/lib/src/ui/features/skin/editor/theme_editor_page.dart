@@ -35,7 +35,6 @@ Future<bool> leaveThemeDraft(BuildContext context, ThemeDraft draft) async {
   if (!context.mounted) return false;
   final save = await showAppDialog<bool>(
     context,
-    alert: true,
     builder: (context) => ListenableBuilder(
       listenable: draft,
       builder: (context, _) => DialogPane(
@@ -170,6 +169,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     await showAppDialog<void>(
       context,
       large: true,
+      fullPage: true,
       builder: (context) => DialogPane(
         title: '主题库',
         actions: [
@@ -236,21 +236,36 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             onDismiss: failed ? null : draft.clearError,
           );
     final fields = [
-      AppSearchField(key: _top, label: '搜索设置', controller: _search),
-      if (loaded) ..._fields() else const Skeleton(lines: 6),
+      AppTextField(
+        key: _top,
+        label: '搜索设置',
+        hideLabel: true,
+        placeholder: '搜索设置',
+        icon: AppIcons.search,
+        controller: _search,
+        textInputAction: TextInputAction.search,
+      ),
+      if (loaded)
+        _stack(_fields(), AppSpace.s24)
+      else
+        const Skeleton(lines: 6),
     ];
     return PageScaffold(
       title: '编辑主题',
       onBack: () => Navigator.maybePop(context),
       actions: empty ? const [] : _actions(context),
-      banner: empty || wide
+      banner: empty
+          ? null
+          : wide
           ? notice
           : _stack([?notice, _bar(draft)], AppSpace.s16),
       form: empty,
+      gap: AppSpace.s16,
       sticky: empty || wide ? null : _stage([_categorySelect()]),
       sliver: empty || !wide
           ? null
           : PinnedColumns(
+              glass: false,
               columns: [
                 (
                   flex: 5,
@@ -261,14 +276,16 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
                   ], AppSpace.s16),
                   body: null,
                 ),
-                (flex: 7, pinned: null, body: _stack(fields, AppSpace.s24)),
+                (flex: 7, pinned: null, body: _stack(fields, AppSpace.s16)),
               ],
             ),
       children: [
         if (!draft.storageReady)
           StorageMissing(controller: draft.controller)
+        else if (failed)
+          ?notice
         else if (!empty && !wide)
-          _stack(fields, AppSpace.s24),
+          _stack(fields, AppSpace.s16),
       ],
     );
   }
@@ -494,10 +511,14 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     ];
     if (groups.isNotEmpty) return groups;
     return [
-      EmptyState(
-        icon: AppIcons.search,
-        title: '没有匹配的设置',
-        actions: [AppButton('清除搜索', onPress: _search.clear)],
+      AppCard(
+        children: [
+          EmptyState(
+            icon: AppIcons.search,
+            title: '没有匹配的设置',
+            actions: [AppButton('清除搜索', onPress: _search.clear)],
+          ),
+        ],
       ),
     ];
   }

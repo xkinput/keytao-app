@@ -46,7 +46,7 @@ class FieldBlock extends StatelessWidget {
           ConstrainedBox(
             constraints: BoxConstraints(minHeight: density.control),
             child: Row(
-              spacing: AppSpace.s4,
+              spacing: AppSpace.s8,
               children: [
                 Expanded(
                   child: Column(
@@ -242,7 +242,6 @@ class _Picture extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: AppType.caption.copyWith(
               color: chosen ? palette.ink : palette.muted,
-              fontWeight: chosen ? FontWeight.w600 : null,
             ),
           ),
         ],
@@ -310,9 +309,10 @@ class GradientBlock extends StatelessWidget {
           : Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
               children: [
                 Row(
-                  spacing: AppSpace.s4,
+                  spacing: AppSpace.s8,
                   children: [
                     for (final (index, stop) in stops.indexed)
                       _stop(index, stop, on: on),

@@ -36,7 +36,6 @@ class ThemeFieldGrid extends StatelessWidget {
     FieldKind.image ||
     FieldKind.gradient ||
     FieldKind.padding ||
-    FieldKind.weight ||
     FieldKind.tempo => _Span.wide,
     _ => field.options.length == 3 ? _Span.wide : _Span.row,
   };
@@ -167,7 +166,9 @@ class _FieldFrame extends StatelessWidget {
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   border: Border.all(color: palette.accentUi, width: 2),
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                  borderRadius: BorderRadius.circular(
+                    AppDensity.of(context).controlRadius,
+                  ),
                 ),
               ),
             ),

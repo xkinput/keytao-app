@@ -267,15 +267,15 @@ void main() {
     await tester.tap(find.text('测试字体'));
     await tester.pumpAndSettle();
     expect(controller.writes, isEmpty);
-    AppFilterChip weight(String label) => tester.widget(
+    final weight = tester.widget<AppSelect<String>>(
       find.byWidgetPredicate(
-        (widget) => widget is AppFilterChip && widget.label == label,
+        (widget) => widget is AppSelect<String> && widget.label == '字重',
       ),
     );
-    expect(weight('粗').onChanged, isNull);
-    expect(weight('粗').selected, isFalse);
-    expect(weight('中等').onChanged, isNotNull);
-    expect(weight('中等').selected, isTrue);
+    expect(weight.options.keys, ['regular', 'medium']);
+    expect(weight.options, isNot(contains('bold')));
+    expect(weight.value, 'medium');
+    expect(weight.onChanged, isNotNull);
     final preview = find.byType(CandidatePanelPreview);
     final hint = find.byWidgetPredicate(
       (widget) => widget is Semantics && widget.properties.label == '模式提示预览',

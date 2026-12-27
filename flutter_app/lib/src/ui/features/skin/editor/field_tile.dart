@@ -39,30 +39,58 @@ class ThemeFieldTile extends StatelessWidget {
       ),
     ),
     FieldKind.font => _row(_FontButton(draft: draft, field: field)),
-    FieldKind.weight => FieldBlock(
-      draft: draft,
-      field: field,
-      child: _weights(),
-    ),
+    FieldKind.weight => _row(_weights()),
     FieldKind.image => ImageBlock(draft: draft, field: field),
     FieldKind.gradient => GradientBlock(draft: draft, field: field),
     FieldKind.padding => PaddingBlock(draft: draft, field: field),
     FieldKind.tempo => _tempo(),
   };
 
-  Widget _row(Widget control) => SettingTile(
-    label: field.label,
-    description: _supported ? null : unsupportedText,
-    enabled: _supported,
-    control: Row(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.end,
-      spacing: AppSpace.s4,
-      children: [
-        FieldReset(draft: draft, field: field),
-        Flexible(child: control),
-      ],
-    ),
+  Widget _row(Widget control) => Builder(
+    builder: (context) {
+      final palette = AppPalette.of(context), density = AppDensity.of(context);
+      final hasReset =
+          draft.supports(field.at) && draft.overrides(field.paths);
+      return ConstrainedBox(
+        constraints: BoxConstraints(minHeight: density.row),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
+          child: LayoutBuilder(
+            builder: (context, box) => Row(
+              spacing: AppSpace.s8,
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        field.label,
+                        style: density.labelStyle.copyWith(
+                          color: _supported ? palette.ink : palette.unselected,
+                        ),
+                      ),
+                      if (!_supported) const UnsupportedNote(),
+                    ],
+                  ),
+                ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth * .7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: AppSpace.s8,
+                    children: [
+                      if (hasReset) FieldReset(draft: draft, field: field),
+                      Flexible(child: control),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 
   Widget _number(BuildContext context) {
@@ -91,6 +119,7 @@ class ThemeFieldTile extends StatelessWidget {
       onChanged: _on ? (value) => draft.show(edit(value)) : null,
       onChangeEnd: (value) => draft.set(edit(value)),
     );
+    final hasReset = draft.supports(field.at) && draft.overrides(field.paths);
     return Padding(
       padding: const EdgeInsets.symmetric(
         horizontal: AppSpace.s16,
@@ -108,7 +137,7 @@ class ThemeFieldTile extends StatelessWidget {
               spacing: AppSpace.s4,
               children: [
                 Expanded(child: slider),
-                FieldReset(draft: draft, field: field),
+                if (hasReset) FieldReset(draft: draft, field: field),
               ],
             )
           else
@@ -163,7 +192,9 @@ class ThemeFieldTile extends StatelessWidget {
     );
     return LayoutBuilder(
       builder: (context, box) {
-        final reset = AppDensity.of(context).control + AppSpace.s4;
+        final reset = draft.overrides(field.paths)
+            ? AppDensity.of(context).control + AppSpace.s4
+            : 0.0;
         return SettingTile.hasRoom(
               context,
               box.maxWidth,
@@ -187,20 +218,16 @@ class ThemeFieldTile extends StatelessWidget {
       draft.controller,
     ).supportedWeights(draft.look['font']['effectiveFamily'] as String? ?? '');
     final chosen = draft.value(field.path) as String?;
-    return Wrap(
-      spacing: AppSpace.s8,
-      runSpacing: AppSpace.s8,
-      children: [
-        for (final MapEntry(key: weight, value: name)
-            in themeFontWeights.entries)
-          AppFilterChip(
-            label: name,
-            selected: chosen == weight && (has?.contains(weight) ?? true),
-            onChanged: _on && (has?.contains(weight) ?? true)
-                ? (_) => draft.set({field.path: weight})
-                : null,
-          ),
-      ],
+    final options = {
+      for (final MapEntry(key: weight, value: name) in themeFontWeights.entries)
+        if (has == null || has.contains(weight) || weight == chosen)
+          weight: name,
+    };
+    return AppSelect<String>(
+      label: field.label,
+      options: options,
+      value: chosen ?? 'regular',
+      onChanged: _on ? (value) => draft.set({field.path: value}) : null,
     );
   }
 
@@ -266,13 +293,22 @@ Future<void> editThemeColor(
   required String title,
   required String value,
   required Map<String, Object?> Function(String hex) edit,
+  VoidCallback? onReset,
 }) async {
+  var didReset = false;
   final hex = await pickThemeColor(
     context,
     title: title,
     value: value,
     onPreview: (hex) => draft.show(edit(hex)),
+    onReset: onReset == null
+        ? null
+        : () {
+            didReset = true;
+            onReset();
+          },
   );
+  if (didReset) return;
   hex == null ? draft.cancel() : draft.set(edit(hex));
 }
 
@@ -285,6 +321,7 @@ class _ColorCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context), density = AppDensity.of(context);
     final supported = draft.supports(field.at);
+    final hasReset = supported && draft.overrides(field.paths);
     final value = draft.color(field.path);
     final text = value.isEmpty
         ? '默认'
@@ -292,60 +329,74 @@ class _ColorCell extends StatelessWidget {
         ? value.substring(0, 7)
         : value;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
+      padding: EdgeInsets.only(
+        left: AppSpace.s8,
+        right: hasReset && density.isTouch ? AppSpace.s4 : AppSpace.s8,
+      ),
       child: Row(
         children: [
           Expanded(
-            child: Pressable(
-              label: '${field.label}，${supported ? text : unsupportedText}',
-              onPress: draft.enabled && supported
-                  ? () => editThemeColor(
-                      context,
-                      draft,
-                      title: field.label,
-                      value: value,
-                      edit: (hex) => {field.path: hex},
-                    )
-                  : null,
-              builder: (context, state) => Container(
-                constraints: BoxConstraints(minHeight: density.row),
-                padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
-                decoration: BoxDecoration(
-                  color: state == PressState.hovered ? palette.hover : null,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                ),
-                child: Row(
-                  spacing: AppSpace.s8,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            field.label,
-                            style: density.labelStyle.copyWith(
-                              color: state == PressState.disabled
-                                  ? palette.unselected
-                                  : palette.ink,
+            child: Builder(
+              builder: (buttonContext) => Pressable(
+                label: '${field.label}，${supported ? text : unsupportedText}',
+                onPress: draft.enabled && supported
+                    ? () => editThemeColor(
+                        buttonContext,
+                        draft,
+                        title: field.label,
+                        value: value,
+                        edit: (hex) => {field.path: hex},
+                        onReset: hasReset
+                            ? () => draft.set({
+                                for (final path in field.paths) path: null,
+                              })
+                            : null,
+                      )
+                    : null,
+                builder: (context, state) => Container(
+                  constraints: BoxConstraints(minHeight: density.row),
+                  padding: EdgeInsets.only(
+                    left: AppSpace.s8,
+                    right: hasReset && density.isTouch ? 0 : AppSpace.s8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: state == PressState.hovered ? palette.hover : null,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                  child: Row(
+                    spacing: AppSpace.s8,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              field.label,
+                              style: density.labelStyle.copyWith(
+                                color: state == PressState.disabled
+                                    ? palette.unselected
+                                    : palette.ink,
+                              ),
                             ),
-                          ),
-                          if (!supported) const UnsupportedNote(),
-                        ],
+                            if (!supported) const UnsupportedNote(),
+                          ],
+                        ),
                       ),
-                    ),
-                    if (supported && WidthClass.of(context) >= WidthClass.large)
-                      Text(
-                        text,
-                        style: AppType.caption
-                            .merge(AppType.tabular)
-                            .copyWith(color: palette.muted),
+                      if (supported &&
+                          WidthClass.of(context) >= WidthClass.large)
+                        Text(
+                          text,
+                          style: AppType.caption
+                              .merge(AppType.tabular)
+                              .copyWith(color: palette.muted),
+                        ),
+                      Opacity(
+                        opacity: supported ? 1 : .4,
+                        child: ThemeColorSwatch(value: value),
                       ),
-                    Opacity(
-                      opacity: supported ? 1 : .4,
-                      child: ThemeColorSwatch(value: value),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),

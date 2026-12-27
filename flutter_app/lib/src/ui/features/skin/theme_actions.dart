@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import 'theme_thumbnail.dart';
 
 /// Asks for a new name and saves it.
 Future<void> renameTheme(
@@ -50,24 +52,45 @@ Future<void> shareTheme(
 }
 
 /// What to do with an imported theme whose name exists. Null means cancel.
-Future<bool?> askThemeOverwrite(BuildContext context, String name) =>
-    showAppDialog<bool>(
-      context,
-      alert: true,
-      builder: (context) => DialogPane(
-        title: '同名主题已存在',
-        actions: [
-          AppButton('取消', onPress: () => Navigator.pop(context)),
-          AppButton('覆盖', onPress: () => Navigator.pop(context, true)),
-          AppButton(
-            '另存为副本',
-            rank: ButtonRank.primary,
-            onPress: () => Navigator.pop(context, false),
-          ),
-        ],
-        child: Text(name),
+Future<bool?> askThemeOverwrite(
+  BuildContext context,
+  String name, {
+  AppController? controller,
+  ThemeSummaryDto? existing,
+}) => showAppDialog<bool>(
+  context,
+  builder: (context) => DialogPane(
+    title: '同名主题已存在',
+    actions: [
+      AppButton('取消', onPress: () => Navigator.pop(context)),
+      AppButton('覆盖', onPress: () => Navigator.pop(context, true)),
+      AppButton(
+        '另存为副本',
+        rank: ButtonRank.primary,
+        onPress: () => Navigator.pop(context, false),
       ),
-    );
+    ],
+    child: existing == null || controller == null
+        ? Text(name)
+        : Row(
+            spacing: AppSpace.s16,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                child: SizedBox(
+                  width: 160,
+                  height: 104,
+                  child: ThemeThumbnail(
+                    controller: controller,
+                    theme: existing,
+                  ),
+                ),
+              ),
+              Expanded(child: Text(name, style: AppType.strong)),
+            ],
+          ),
+  ),
+);
 
 class _NameDialog extends StatefulWidget {
   const _NameDialog({required this.name});

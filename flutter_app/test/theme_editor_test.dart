@@ -11,6 +11,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/editor/field_tile.dart';
 import 'package:keytao/src/ui/features/skin/editor/theme_editor_page.dart';
 import 'package:keytao/src/ui/features/skin/editor/theme_view.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
@@ -1111,7 +1112,7 @@ void main() {
       setUp: (app) => app.core.unsupported = 'pc.candidate.separatorVisible',
     );
     await _open(tester, '候选');
-    final tile = find.widgetWithText(SettingTile, '显示候选分隔线');
+    final tile = find.widgetWithText(ThemeFieldTile, '显示候选分隔线');
     await tester.ensureVisible(tile);
     expect(
       find.descendant(of: tile, matching: find.text('本平台不支持')),

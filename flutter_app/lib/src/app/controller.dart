@@ -7779,6 +7779,17 @@ class AppController extends ChangeNotifier {
     });
   }
 
+  Future<bool> resetAccentColor() => _saveAppearance(() async {
+    for (final target in const ['light', 'dark']) {
+      await core.updateThemeEditor(
+        target: target,
+        path: 'common.accentColor',
+        valueJson: null,
+      );
+    }
+    uiSettings = await core.getImeUiSettings();
+  });
+
   Future<bool> _saveAppearance(Future<void> Function() save) async {
     if (_disposed || !canSaveTheme) return false;
     try {

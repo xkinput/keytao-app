@@ -17,8 +17,11 @@ typedef PinnedColumn = ({int flex, Widget? pinned, Widget? body});
 /// page, also next to a longer column. Slivers cannot do that: a pinned header
 /// leaves with its own group.
 class PinnedColumns extends StatefulWidget {
-  const PinnedColumns({super.key, required this.columns});
+  const PinnedColumns({super.key, required this.columns, this.glass = true});
   final List<PinnedColumn> columns;
+
+  /// Whether pinned previews use the glass stage treatment.
+  final bool glass;
 
   @override
   State<PinnedColumns> createState() => _PinnedColumnsState();
@@ -64,14 +67,16 @@ class _PinnedColumnsState extends State<PinnedColumns> {
       for (final column in widget.columns) ...[
         column.pinned == null
             ? null
-            : ListenableBuilder(
+            : widget.glass
+            ? ListenableBuilder(
                 listenable: position,
                 builder: (context, child) => StickySlot(
                   scrolled: pinned && position.pixels > 4,
                   child: child!,
                 ),
                 child: column.pinned,
-              ),
+              )
+            : column.pinned,
         column.body,
       ],
     ];
@@ -165,9 +170,10 @@ class _RenderPinnedColumns extends RenderSliver
     final width = constraints.crossAxisExtent, gutter = _widget.gutter;
     final parts = _widget.flex.fold(0, (sum, part) => sum + part);
     var left = 0.0, height = 0.0;
+    final available = width - gutter * (_count - 1);
     for (var column = 0; column < _count; column++) {
-      // On the grid of the page: a share spans its own gaps too.
-      final own = (width + gutter) * _widget.flex[column] / parts - gutter;
+      // Matches CSS grid-template-columns: <flex>fr with gap: gutter.
+      final own = available * _widget.flex[column] / parts;
       _left[column] = left;
       left += own + gutter;
       for (final slot in [column * 2, column * 2 + 1]) {

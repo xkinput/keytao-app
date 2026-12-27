@@ -95,9 +95,11 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
           children: [
             AccentPicker(
               controller: c,
-              onPreview: (hex) =>
-                  preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
-              onChanged: (hex) => _values.save(SkinValue.accent, hex),
+              onPreview: (hex) => hex.isEmpty
+                  ? _values.revert(SkinValue.accent)
+                  : preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
+              onChanged: (hex) =>
+                  _values.save(SkinValue.accent, hex.isEmpty ? null : hex),
             ),
             BackgroundPicker(
               controller: c,
