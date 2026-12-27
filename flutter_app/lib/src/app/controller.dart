@@ -8019,7 +8019,8 @@ class AppController extends ChangeNotifier {
           systemLogs = await core.readDebugLogs();
         }),
       ]);
-      final messages = errors.whereType<String>().toList();
+      // The folder can be opened while this runs, and that can fail too.
+      final messages = [?debugError, ...errors.whereType<String>()];
       debugError = messages.isEmpty ? null : messages.join('；');
     } finally {
       logsLoading = false;
