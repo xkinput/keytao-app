@@ -187,7 +187,8 @@ class _ColorPaneState extends State<_ColorPane> {
     if (text == 'transparent') {
       _color = _color.withAlpha(0);
     } else {
-      _color = HSVColor.fromColor(parseAccentColor(text));
+      final next = HSVColor.fromColor(parseAccentColor(text));
+      _color = text.length == 9 ? next : next.withAlpha(_color.alpha);
     }
     widget.onPreview?.call(_hex);
   }
