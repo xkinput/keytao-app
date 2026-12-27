@@ -16,7 +16,19 @@ import 'view_fixture.dart';
 
 class _Controller extends ViewController {
   _Controller(super.platform);
-  int lines = 1;
+  int lines = 1, retries = 0;
+
+  @override
+  Future<void> retryStartup() async {
+    retries++;
+    startupError = null;
+    notifyListeners();
+  }
+
+  void fail(String message) {
+    startupError = message;
+    notifyListeners();
+  }
 
   void grow([int by = 3]) {
     lines += by;
@@ -370,6 +382,59 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  for (final (platform, size) in [
+    (BridgePlatform.android, const Size(390, 800)),
+    (BridgePlatform.macOs, const Size(1000, 800)),
+  ]) {
+    testWidgets('a failed start shows on every page of ${platform.name}', (
+      tester,
+    ) async {
+      final controller = await _mount(tester, platform: platform, size: size);
+      const message = 'bridge unavailable';
+      final error = find.text(message).hitTestable();
+
+      controller.selectPage(AppPage.library);
+      await tester.pumpAndSettle();
+      controller.fail(message);
+      await tester.pumpAndSettle();
+      expect(error, findsOneWidget);
+      await tester.tap(find.text('重试启动').hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.retries, 1);
+      expect(error, findsNothing);
+      expect(find.byKey(const PageStorageKey('library')), findsOneWidget);
+
+      // What was typed above the main pages is still there.
+      final text = TextEditingController();
+      addTearDown(text.dispose);
+      await _open(tester, controller, (_) => _Editor(text));
+      await tester.enterText(find.byType(EditableText), '新内容');
+      final field = tester.state(find.byType(EditableText));
+      controller.fail(message * 80);
+      await tester.pumpAndSettle();
+      controller.fail(message);
+      await tester.pumpAndSettle();
+      expect(error, findsOneWidget);
+      expect(find.text('放弃修改？'), findsNothing);
+      expect(find.text('新内容').hitTestable(), findsOneWidget);
+      expect(tester.state(find.byType(EditableText)), same(field));
+      await tester.tap(find.text('重试启动').hitTestable());
+      await tester.pumpAndSettle();
+      expect(error, findsNothing);
+      expect(tester.state(find.byType(EditableText)), same(field));
+      expect(controller.retries, 2);
+
+      // 输入 says it itself.
+      text.clear();
+      await tester.binding.handlePopRoute();
+      controller.selectPage(AppPage.input);
+      controller.fail(message);
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   group('unsaved work', () {
     Future<void> answer(WidgetTester tester, String label) async {

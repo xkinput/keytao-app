@@ -285,6 +285,7 @@ class ShellFrame extends StatelessWidget {
     final compact = WidthClass.of(context) == WidthClass.compact;
     final media = MediaQuery.of(context);
     final safe = media.viewPadding.bottom;
+    final main = this.collapse != null;
     final collapse = compact ? this.collapse : null;
     return AppSystemBars(
       child: IconTheme(
@@ -309,7 +310,12 @@ class ShellFrame extends StatelessWidget {
                                 safe + (collapse == null ? 0 : _bar + _barGap),
                           ),
                         ),
-                        child: child,
+                        child: _StartupFailure(
+                          controller,
+                          hidden:
+                              main && controller.activePage == AppPage.input,
+                          child: child,
+                        ),
                       ),
                       if (collapse != null && media.viewInsets.bottom == 0)
                         _bottom(collapse, safe),
@@ -378,6 +384,67 @@ class ShellFrame extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Says above any page that the App did not start: the other pages know
+/// nothing about it, and the main ones are gone then.
+class _StartupFailure extends StatelessWidget {
+  const _StartupFailure(
+    this.controller, {
+    required this.hidden,
+    required this.child,
+  });
+  final AppController controller;
+
+  /// 输入 shows it among its other states.
+  final bool hidden;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final error = hidden ? null : controller.startupError;
+    final margin = WidthClass.of(context).margin;
+    return Column(
+      children: [
+        if (error != null)
+          SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(margin, AppSpace.s16, margin, 0),
+              child: NoticeBanner(
+                tone: Tone.error,
+                title: '启动失败',
+                actions: [
+                  AppButton(
+                    '重试启动',
+                    icon: AppIcons.refresh,
+                    onPress: controller.retryStartup,
+                  ),
+                ],
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 160),
+                  child: SingleChildScrollView(
+                    primary: false,
+                    child: SelectionArea(
+                      child: Text(error, style: AppType.body),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        // The key keeps the page while the banner comes and goes.
+        Expanded(
+          key: const ValueKey('shell-content'),
+          child: MediaQuery.removePadding(
+            context: context,
+            removeTop: error != null,
+            child: child,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 enum _NavigationLook { bar, rail, sidebar }

@@ -19,6 +19,7 @@ import 'library_page.dart';
 import 'login.dart';
 import 'shell_cover.dart';
 import 'shell_frame.dart';
+import 'shell_page.dart';
 import 'skin_page.dart';
 
 export 'shell_frame.dart' show PageIcon;
@@ -222,7 +223,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         AppPage.ai: AiPage(controller: c),
         AppPage.settings: InputSettingsPage(controller: c),
         if (!c.isMobile) AppPage.about: AboutPage(controller: c),
-      },
+      } else if (c.activePage != AppPage.input)
+        // Its heading only, the frame tells what is wrong.
+        c.activePage: ShellPage(controller: c, page: c.activePage),
     };
     return ShellFrame(
       controller: c,
