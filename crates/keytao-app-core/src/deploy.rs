@@ -128,8 +128,14 @@ pub fn record_android_result(
     record_result(core, root, true)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub(crate) const ANDROID_DEPLOY_PLAN_FILE: &str = ".keytao-android-deploy-plan.json";
+/// Returned by standalone Android deployment when the App's deployment plan
+/// appears while waiting for `.keytao-deploy-plan.lock`.
+/// Must stay identical to `KeytaoRimeDeployService.busyDeployError` in
+/// `flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoRimeDeployService.kt`.
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_DEPLOY_BUSY_ERROR: &str = "应用正在部署，请稍后重试";
 #[cfg(target_os = "android")]
 pub(crate) const ANDROID_DEPLOY_PROGRESS_FILE: &str = ".keytao-android-deploy-progress.jsonl";
 
@@ -195,7 +201,7 @@ async fn deploy_isolated_android_once<F: std::future::Future<Output = String>>(
     crate::package_migration::ensure_before_write(core, root)
         .await
         .map_err(|error| DeployAttemptFailure::from(error.to_string()))?;
-    let _plan_lock = isolated_plan_lock(root)?;
+    let _plan_lock = wait_isolated_plan_lock(root, Duration::from_secs(600)).await?;
     let shared = deploy_shared_data_dir(core, root);
     let (targets, _staged_inputs) =
         crate::runtime_materialize::prepare_deploy_targets(core, root, &shared, mode.target())
@@ -1519,18 +1525,56 @@ async fn finish_isolated_deploy(
     ))
 }
 
-pub(crate) fn isolated_plan_lock(root: &Path) -> Result<std::fs::File, String> {
-    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let lock = crate::packages::safe_path(root, ".keytao-deploy-plan.lock")?;
+enum PlanLockError {
+    Busy(String),
+    Other(String),
+}
+
+fn try_isolated_plan_lock(root: &Path) -> Result<std::fs::File, PlanLockError> {
+    std::fs::create_dir_all(root).map_err(|error| PlanLockError::Other(error.to_string()))?;
+    let lock = crate::packages::safe_path(root, ".keytao-deploy-plan.lock")
+        .map_err(PlanLockError::Other)?;
     let lock = std::fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
         .open(lock)
-        .map_err(|error| error.to_string())?;
-    keytao_core::lock_file(&lock, false)
-        .map_err(|error| format!("Cannot acquire the package deployment plan lock: {error}"))?;
-    Ok(lock)
+        .map_err(|error| PlanLockError::Other(error.to_string()))?;
+    match keytao_core::lock_file(&lock, false) {
+        Ok(()) => Ok(lock),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(PlanLockError::Busy(
+            format!("Cannot acquire the package deployment plan lock: {error}"),
+        )),
+        Err(error) => Err(PlanLockError::Other(format!(
+            "Cannot acquire the package deployment plan lock: {error}"
+        ))),
+    }
+}
+
+pub(crate) fn isolated_plan_lock(root: &Path) -> Result<std::fs::File, String> {
+    try_isolated_plan_lock(root).map_err(|error| match error {
+        PlanLockError::Busy(message) | PlanLockError::Other(message) => message,
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+async fn wait_isolated_plan_lock(
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::fs::File, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match try_isolated_plan_lock(root) {
+            Ok(lock) => return Ok(lock),
+            Err(PlanLockError::Busy(error)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(PlanLockError::Other(error)) => return Err(error),
+        }
+    }
 }
 
 /// Standalone Android deployment entry point used when the IME triggers
@@ -1564,21 +1608,24 @@ fn deploy_active_package_standalone_with(
         fn emit(&self, _event: CoreEvent) {}
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let plan = crate::packages::safe_path(root, ANDROID_DEPLOY_PLAN_FILE)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let plan_lock = loop {
-        match isolated_plan_lock(root) {
+        if plan.try_exists().map_err(|error| error.to_string())? {
+            return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
+        }
+        match try_isolated_plan_lock(root) {
             Ok(lock) => break lock,
-            Err(error)
-                if error.contains("WouldBlock")
-                    || error.contains("would block")
-                    || error.contains("Resource temporarily unavailable") =>
-            {
+            Err(PlanLockError::Busy(error)) => {
+                if plan.try_exists().map_err(|err| err.to_string())? {
+                    return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
+                }
                 if std::time::Instant::now() >= deadline {
                     return Err(error);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(error) => return Err(error),
+            Err(PlanLockError::Other(error)) => return Err(error),
         }
     };
     let shared = root.join("rime-data");
@@ -2228,6 +2275,153 @@ mod tests {
         .unwrap();
         assert!(saw_staged_word);
         assert!(keytao_core::ReloadStamp::path(&root).is_file());
+    }
+
+    fn setup_standalone_android_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        let data_dir = dir.join("data");
+        let root = dir.join("root");
+        let shared = root.join("rime-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+        std::fs::write(
+            shared.join("keytao.schema.yaml"),
+            "schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("keytao.extended.dict.yaml"),
+            "---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n",
+        )
+        .unwrap();
+        let marker = root.join(RuntimeDirs::MIGRATION_MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "version": RuntimeDirs::MIGRATION_VERSION,
+                "runtime_package": "builtin/keytao",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (data_dir, root)
+    }
+
+    #[test]
+    fn standalone_android_deploy_waits_seven_seconds_without_plan_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let held = isolated_plan_lock(&root).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            drop(held);
+        });
+
+        let result = deploy_active_package_standalone_with(
+            &data_dir,
+            &root,
+            |_root, _shared, targets, on_progress| {
+                on_progress(DeployProgress {
+                    package_key: targets[0].package_key.clone(),
+                    package_name: targets[0].package_name.clone(),
+                    index: 1,
+                    total: 1,
+                    step: DeployStep::Done,
+                    error: None,
+                    legacy_message: None,
+                    queued_package_keys: Vec::new(),
+                });
+                Ok(())
+            },
+        );
+        releaser.join().unwrap();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn standalone_android_deploy_returns_busy_promptly_when_plan_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let held = isolated_plan_lock(&root).unwrap();
+        let plan_path = root.join(ANDROID_DEPLOY_PLAN_FILE);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::fs::write(&plan_path, b"[]").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(held);
+        });
+
+        let started = std::time::Instant::now();
+        let result = deploy_active_package_standalone_with(&data_dir, &root, |_, _, _, _| {
+            panic!("standalone deploy must not run when App plan appears");
+        });
+        let elapsed = started.elapsed();
+        writer.join().unwrap();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "expected busy return in < 1s, took {elapsed:?}: {result:?}"
+        );
+        assert_eq!(result, Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn app_deploy_waits_asynchronously_for_plan_lock_held_by_standalone_deploy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let data_clone = data_dir.clone();
+        let root_clone = root.clone();
+        let ime = std::thread::spawn(move || {
+            deploy_active_package_standalone_with(
+                &data_clone,
+                &root_clone,
+                |_root, _shared, targets, on_progress| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    on_progress(DeployProgress {
+                        package_key: targets[0].package_key.clone(),
+                        package_name: targets[0].package_name.clone(),
+                        index: 1,
+                        total: 1,
+                        step: DeployStep::Done,
+                        error: None,
+                        legacy_message: None,
+                        queued_package_keys: Vec::new(),
+                    });
+                    Ok(())
+                },
+            )
+        });
+        entered_rx.recv().unwrap();
+
+        // While IME holds the plan lock, non-blocking isolated_plan_lock fails immediately.
+        assert!(isolated_plan_lock(&root).is_err());
+
+        // App's async wait blocks without failing and succeeds as soon as IME finishes.
+        let waiter = tokio::spawn({
+            let root = root.clone();
+            async move { wait_isolated_plan_lock(&root, std::time::Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(!waiter.is_finished());
+        release_tx.send(()).unwrap();
+        ime.join().unwrap().unwrap();
+        let acquired = waiter.await.unwrap().unwrap();
+        drop(acquired);
+
+        // Non-WouldBlock errors fail immediately without waiting for timeout.
+        let bad_root = dir.path().join("not-a-dir");
+        std::fs::write(&bad_root, b"file").unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            wait_isolated_plan_lock(&bad_root, std::time::Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
 
