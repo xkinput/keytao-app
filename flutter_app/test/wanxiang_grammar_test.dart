@@ -185,6 +185,7 @@ class _GrammarController extends ViewController {
 Future<void> _pump(WidgetTester tester, _GrammarController controller) async {
   await tester.pumpWidget(
     KeyTaoTheme(
+      key: ValueKey(controller.info.platform),
       platform: controller.info.platform,
       home: FScaffold(
         child: SingleChildScrollView(
