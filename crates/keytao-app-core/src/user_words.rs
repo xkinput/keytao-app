@@ -810,14 +810,18 @@ pub fn reconcile_user_words(
         .map(Dictionary::entries)
         .unwrap_or_default();
     let mut matches = StockMatches::scan(&package, &dictionaries, &entries)?;
-    let initial_bytes = initial_bytes?;
+    let mut initial_bytes = initial_bytes?;
     let mut dictionary = dictionary?;
     let mut removed = if remove {
         removable_reconcile_entries(&entries, &matches)
     } else {
         Vec::new()
     };
-    if !removed.is_empty() {
+    const MAX_RECONCILE_RETRIES: usize = 4;
+    for attempt in 0..MAX_RECONCILE_RETRIES {
+        if removed.is_empty() {
+            break;
+        }
         let lock = lock_user_words(lock_dir_for(&path))?;
         let fresh_bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -826,13 +830,7 @@ pub fn reconcile_user_words(
             }
             Err(error) => return Err(CoreError::Io(error)),
         };
-        if fresh_bytes != initial_bytes {
-            dictionary = Dictionary::parse(&fresh_bytes)?;
-            let fresh_entries = dictionary.entries();
-            matches = StockMatches::scan(&package, &dictionaries, &fresh_entries)?;
-            removed = removable_reconcile_entries(&fresh_entries, &matches);
-        }
-        if !removed.is_empty() {
+        if fresh_bytes == initial_bytes {
             let ids: HashSet<usize> = removed.iter().map(|entry| entry.id as usize).collect();
             dictionary.lines = dictionary
                 .lines
@@ -841,6 +839,33 @@ pub fn reconcile_user_words(
                 .filter_map(|(id, line)| (!ids.contains(&id)).then_some(line))
                 .collect();
             dictionary.write(&path, &lock)?;
+            break;
+        }
+        if attempt + 1 < MAX_RECONCILE_RETRIES {
+            // Release UserWordsLock before re-scanning stock dictionaries so the lock is never
+            // held across a full stock scan.
+            drop(lock);
+            initial_bytes = fresh_bytes;
+            dictionary = Dictionary::parse(&initial_bytes)?;
+            let fresh_entries = dictionary.entries();
+            matches = StockMatches::scan(&package, &dictionaries, &fresh_entries)?;
+            removed = removable_reconcile_entries(&fresh_entries, &matches);
+        } else {
+            // Final attempt: compare against the already-scanned matches without re-scanning
+            // stock tables under the lock.
+            dictionary = Dictionary::parse(&fresh_bytes)?;
+            let fresh_entries = dictionary.entries();
+            removed = removable_reconcile_entries(&fresh_entries, &matches);
+            if !removed.is_empty() {
+                let ids: HashSet<usize> = removed.iter().map(|entry| entry.id as usize).collect();
+                dictionary.lines = dictionary
+                    .lines
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(id, line)| (!ids.contains(&id)).then_some(line))
+                    .collect();
+                dictionary.write(&path, &lock)?;
+            }
         }
     }
     let conflicts = dictionary
@@ -4789,5 +4814,43 @@ mod tests {
             !runtime_dir.exists(),
             "waiting writer must never recreate a half runtime directory"
         );
+    }
+
+    #[test]
+    fn reconcile_user_words_scans_124k_stock_dictionary_before_locking() {
+        let (dir, core) = fixture();
+        let mut table = "---\nname: keytao.phrase\ncolumns: [text, code, weight]\n...\n".to_owned();
+        for row in 0..124_000 {
+            table.push_str(&format!("词条{row:06}\tcode{row:06}\t100\n"));
+        }
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables: [keytao.user, keytao.phrase]\n...\n",
+                ),
+                ("keytao.phrase.dict.yaml", &table),
+            ],
+        );
+        let root = dir.path();
+        fs::write(
+            root.join("keytao.user.dict.yaml"),
+            "---\nname: keytao.user\n...\n词条000001\tcode000001\n自造词\tzzc\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let report = reconcile_user_words(&core, "keytao", root, true).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "reconcile_user_words on 124,000-row stock dictionary took {} ms",
+            elapsed.as_millis()
+        );
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.removed[0].word, "词条000001");
+        let remaining = list_user_words(&core, "keytao", root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].word, "自造词");
     }
 }
