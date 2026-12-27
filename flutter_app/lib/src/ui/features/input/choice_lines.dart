@@ -164,7 +164,7 @@ class _Line extends StatelessWidget {
             child: Row(
               spacing: AppSpace.s12,
               children: [
-                Opacity(opacity: off && !checked ? .5 : 1, child: mark),
+                mark,
                 Expanded(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -178,9 +178,16 @@ class _Line extends StatelessWidget {
                         ),
                       ),
                       if (description case final text?)
-                        Text(
-                          text,
-                          style: AppType.caption.copyWith(color: palette.muted),
+                        Padding(
+                          padding: EdgeInsets.only(
+                            bottom: radio ? AppSpace.s4 : 0,
+                          ),
+                          child: Text(
+                            text,
+                            style: AppType.caption.copyWith(
+                              color: palette.muted,
+                            ),
+                          ),
                         ),
                     ],
                   ),

@@ -22,10 +22,15 @@ const _schemas = [
 ];
 
 class _SchemaController extends ViewController {
-  _SchemaController() : super(BridgePlatform.macOs) {
+  _SchemaController([super.platform = BridgePlatform.macOs]) {
     appUpdate = null;
     schemas = _schemas;
     currentSchemaId = 'keytao_single';
+  }
+
+  void update(VoidCallback change) {
+    change();
+    notifyListeners();
   }
 
   final selections = <String>[];
@@ -199,6 +204,52 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('the open sheet of a phone follows the current schema and jobs', (
+    tester,
+  ) async {
+    final c = _SchemaController(BridgePlatform.ios);
+    addTearDown(c.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: c.info.platform,
+        home: ListenableBuilder(
+          listenable: c,
+          builder: (_, _) => FScaffold(child: InputPage(controller: c)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('current-schema-selector')));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsOneWidget);
+    expect(menuLineChecked(tester, '键道6·单字'), isTrue);
+
+    // Changed from the keyboard.
+    c.update(() => c.currentSchemaId = 'keytao_chord');
+    await tester.pumpAndSettle();
+    expect(menuLineChecked(tester, '键道6·单字'), isFalse);
+    expect(menuLineChecked(tester, '键道6·并击'), isTrue);
+
+    // A deployment starts by itself.
+    c.update(() => c.busy = true);
+    await settle(tester);
+    expect(menuLineEnabled(tester, '万象拼音'), isFalse);
+    await tester.tap(menuLine('万象拼音'));
+    await settle(tester);
+    expect(find.byType(DialogPane), findsOneWidget);
+    expect(c.selections, isEmpty);
+
+    c.update(() => c.busy = false);
+    await settle(tester);
+    await tester.tap(menuLine('万象拼音'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsNothing);
+    expect(c.selections, ['wanxiang']);
+  });
 
   test(
     'schema refresh follows IME changes and selection does not deploy',

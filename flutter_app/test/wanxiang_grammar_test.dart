@@ -961,7 +961,7 @@ void main() {
     await tapMenuLine(tester, '双方案');
     expect(
       find.text(
-        '默认开启 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
+        '默认引用 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
       ),
       findsOneWidget,
     );
@@ -994,6 +994,66 @@ void main() {
     expect(checked('off'), false);
     expect(c.actions.last, 'schema-model:$key:a:@default');
     expect(c.schemaModels, {(key, 'b'): shared});
+  });
+
+  testWidgets('a scheme without a model file can go back to its default', (
+    tester,
+  ) async {
+    const key = 'local-plain';
+    const shared = AppController.wanxiangHansModelId;
+    final c = _GrammarController(BridgePlatform.macOs)
+      ..installedPackages = const [
+        InstalledPackageDto(
+          schemeKey: key,
+          displayName: '无模型方案',
+          source: 'local',
+          active: false,
+          hasPackageZip: true,
+        ),
+      ]
+      ..grammarModels = GrammarModelsOverviewDto(
+        available: true,
+        packageModels: const {},
+        models: [
+          GrammarModelItemDto(
+            id: shared,
+            name: '万象',
+            shortName: '万象',
+            description: '',
+            repoUrl: '',
+            installed: true,
+            version: 'LTS',
+            size: BigInt.one,
+          ),
+        ],
+      );
+    addTearDown(c.dispose);
+    c.importedSchemas[key] = const [
+      PackageSchemaDto(
+        id: 'a',
+        name: '主方案',
+        selected: true,
+        bundledModelFiles: {},
+      ),
+    ];
+    await _pump(tester, c);
+    await tester.pumpAndSettle();
+    await showAllSchemes(tester);
+    await openSchemeMenu(tester, key);
+    await tapMenuLine(tester, '语法模型');
+    Finder option(String id) =>
+        find.byKey(ValueKey('grammar-model-option-$key-$id'));
+    bool checked(String id) => tester.widget<RadioLine>(option(id)).selected;
+    expect(option('default'), findsOneWidget);
+    expect(checked('default'), isTrue);
+    expect(checked('off'), isFalse);
+    for (final id in [shared, 'default']) {
+      await tester.ensureVisible(option(id));
+      await tester.tap(option(id));
+      await tester.pumpAndSettle();
+      expect(checked(id), isTrue);
+    }
+    expect(c.actions.last, 'schema-model:$key:a:@default');
   });
 
   testWidgets(

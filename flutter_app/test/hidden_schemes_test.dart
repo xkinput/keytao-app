@@ -404,7 +404,7 @@ void main() {
     expect(find.textContaining('隐藏方案'), findsNothing);
     await closeMenu(tester);
     await openSchemeMenu(tester, 'easy_en');
-    expect(menuLineEnabled(tester, '隐藏方案 · 已部署的方案不能隐藏'), isFalse);
+    expect(menuLineEnabled(tester, '隐藏方案'), isFalse);
     await closeMenu(tester);
     for (final key in ['txjx', 'keydo', 'local-rime-wubi86']) {
       await openSchemeMenu(tester, key);

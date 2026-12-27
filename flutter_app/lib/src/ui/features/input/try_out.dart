@@ -54,7 +54,14 @@ class _TryOutState extends State<TryOut> {
           ? [
               PageColumns(flex: const [5, 7], children: [field, stage]),
             ]
-          : [field, ?stage],
+          : [
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s16,
+                children: [field, ?stage],
+              ),
+            ],
     );
   }
 
@@ -80,35 +87,43 @@ class _TryOutState extends State<TryOut> {
         child: loading ? null : _panel(context, settings, keyboard: true),
       );
     }
+    final palette = AppPalette.of(context);
+    final controls = settings == null
+        ? const <Widget>[]
+        : [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(right: AppSpace.s8),
+                child: Text(
+                  [
+                    orientations[settings.orientation]!,
+                    c.candidatePageSize == null
+                        ? '跟随方案'
+                        : '${c.candidatePageSize} 个',
+                    '${settings.fontSize.round()} 号',
+                  ].join(' · '),
+                  textAlign: TextAlign.end,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppType.caption
+                      .merge(AppType.tabular)
+                      .copyWith(color: palette.muted),
+                ),
+              ),
+            ),
+          ];
     if (loading) {
-      return const PreviewStage.candidate(key: key, loading: true, child: null);
+      return PreviewStage.candidate(
+        key: key,
+        loading: true,
+        controls: controls,
+        child: null,
+      );
     }
     final panel = _panel(context, settings!, keyboard: false);
-    final palette = AppPalette.of(context).onGlass;
     return PreviewStage.candidate(
       key: key,
-      controls: [
-        Expanded(
-          child: Padding(
-            padding: const EdgeInsets.only(right: AppSpace.s8),
-            child: Text(
-              [
-                orientations[settings.orientation]!,
-                c.candidatePageSize == null
-                    ? '跟随方案'
-                    : '${c.candidatePageSize} 个',
-                '${settings.fontSize.round()} 号',
-              ].join(' · '),
-              textAlign: TextAlign.end,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppType.caption
-                  .merge(AppType.tabular)
-                  .copyWith(color: palette.muted),
-            ),
-          ),
-        ),
-      ],
+      controls: controls,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,

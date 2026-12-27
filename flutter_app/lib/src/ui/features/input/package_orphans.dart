@@ -8,8 +8,8 @@ import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../theme.dart' show appFontFallback;
 import 'choice_lines.dart';
-import 'status_line.dart';
 
 class PackageOrphanDirectory {
   PackageOrphanDirectory(this.path);
@@ -301,14 +301,34 @@ class _PackageOrphansState extends State<_PackageOrphans> {
           ),
   );
 
+  TextStyle _mono(BuildContext context) => AppType.caption
+      .merge(AppType.tabular)
+      .copyWith(
+        height: 20 / 12,
+        fontFamily: 'Menlo',
+        fontFamilyFallback: [
+          'Consolas',
+          'monospace',
+          ...appFontFallback(context),
+        ],
+      );
+
+  static const _monoStrut = StrutStyle(
+    fontSize: 12,
+    height: 20 / 12,
+    leadingDistribution: TextLeadingDistribution.even,
+    forceStrutHeight: true,
+  );
+
   Widget _migrationBackup(PackageOrphanFileDto file) {
     final c = widget.controller;
     final path = _backupPath(file);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: AppSpace.s8,
       children: [
-        SelectionArea(child: Text(path, style: AppType.caption)),
+        SelectionArea(
+          child: Text(file.path, style: _mono(context), strutStyle: _monoStrut),
+        ),
         ActionBar(
           children: [
             if (c.isMobile)
@@ -360,7 +380,7 @@ class _PackageOrphansState extends State<_PackageOrphans> {
       yield Padding(
         padding: indent,
         child: Row(
-          spacing: AppSpace.s4,
+          spacing: AppSpace.s8,
           children: [
             AppIconButton(
               expanded ? AppIcons.chevronDown : AppIcons.chevronRight,
@@ -402,7 +422,7 @@ class _PackageOrphansState extends State<_PackageOrphans> {
         // Below the text of its folder.
         padding:
             indent +
-            EdgeInsets.only(left: AppDensity.of(context).control + AppSpace.s4),
+            EdgeInsets.only(left: AppDensity.of(context).control + AppSpace.s8),
         child: GroupCheckbox(
           label: file.path.split('/').last,
           semanticsLabel: '选择 ${file.path}',
@@ -423,6 +443,14 @@ class _PackageOrphansState extends State<_PackageOrphans> {
     }
   }
 
+  /// `[21:38:02] [DEPLOY] …`, as the controller writes it.
+  static ({String? time, String message}) _splitLog(String line) {
+    final match = RegExp(r'^\[(\d{2}:\d{2}):\d{2}\] (.+)$').firstMatch(line);
+    return match == null
+        ? (time: null, message: line)
+        : (time: match[1], message: match[2]!);
+  }
+
   Widget? _recentOperations() {
     final logs = widget.controller.operationLogs.reversed
         .where(
@@ -434,16 +462,36 @@ class _PackageOrphansState extends State<_PackageOrphans> {
         .take(8)
         .toList();
     if (logs.isEmpty) return null;
+    final palette = AppPalette.of(context);
+    final lineStyle = _mono(context);
     return _Titled('部署与迁移记录', [
-      for (final line in logs)
-        if (parseOperationLog(line) case (:final time, :final message))
-          StatusLine(
-            [?time, message].join('  '),
-            style: AppType.caption.merge(AppType.tabular),
-            tone: operationLogKind(line) == LogLineKind.error
-                ? Tone.error
-                : Tone.neutral,
-          ),
+      SelectionArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final line in logs)
+              if (_splitLog(line) case (:final time, :final message))
+                Text.rich(
+                  TextSpan(
+                    style: lineStyle.copyWith(
+                      color: operationLogKind(line) == LogLineKind.error
+                          ? palette.error
+                          : palette.ink,
+                    ),
+                    children: [
+                      if (time case final time?)
+                        TextSpan(
+                          text: time,
+                          style: TextStyle(color: palette.muted),
+                        ),
+                      TextSpan(text: time == null ? message : ' $message'),
+                    ],
+                  ),
+                  strutStyle: _monoStrut,
+                ),
+          ],
+        ),
+      ),
     ]);
   }
 }
@@ -456,7 +504,6 @@ class _Titled extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s8,
     children: [
       Semantics(header: true, child: Text(title, style: AppType.strong)),
       ...children,

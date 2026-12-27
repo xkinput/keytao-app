@@ -1,3 +1,4 @@
+import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -6,7 +7,6 @@ import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
 import '../../widgets.dart' show SchemaLogo;
 import 'scheme_view.dart';
-import 'status_line.dart';
 
 /// A package of the library: a card with a pointer, a line of the list on
 /// touch.
@@ -24,6 +24,7 @@ class SchemeCard extends StatelessWidget {
     return _PackageMenu(
       key: ValueKey('scheme-package-${view.schemeKey}'),
       controller: controller,
+      schemeKey: view.schemeKey,
       name: view.name,
       groups: view.menu,
       read: () => this.view(context).menu,
@@ -69,12 +70,23 @@ class _SchemeBox extends StatelessWidget {
         ],
       ),
       for (final error in view.errors)
-        StatusLine.error(error, style: AppType.caption),
+        Semantics(
+          liveRegion: true,
+          child: SelectionArea(
+            child: Text(
+              error,
+              style: AppType.caption.copyWith(
+                color: AppPalette.of(context).error,
+              ),
+            ),
+          ),
+        ),
       ConstrainedBox(
         constraints: BoxConstraints(minHeight: AppDensity.of(context).control),
         child: view.job == null
             ? Wrap(
                 alignment: WrapAlignment.spaceBetween,
+                runAlignment: WrapAlignment.center,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 spacing: AppSpace.s8,
                 runSpacing: AppSpace.s8,
@@ -85,7 +97,7 @@ class _SchemeBox extends StatelessWidget {
                 ],
               )
             : Row(
-                spacing: AppSpace.s12,
+                spacing: AppSpace.s8,
                 children: [
                   Expanded(child: _job(view.job!)),
                   ..._buttons(view),
@@ -99,7 +111,7 @@ class _SchemeBox extends StatelessWidget {
 /// Room in a line for a tile, a name of six characters and its [buttons].
 bool lineHasRoom(BuildContext context, BoxConstraints box, {int buttons = 1}) =>
     box.maxWidth >=
-    52 + 48 * buttons + MediaQuery.textScalerOf(context).scale(165);
+    52 + 48 * buttons + MediaQuery.textScalerOf(context).scale(160);
 
 class _SchemeLine extends StatelessWidget {
   const _SchemeLine({required this.controller, required this.view, this.more});
@@ -117,15 +129,21 @@ class _SchemeLine extends StatelessWidget {
         AppSpace.s12,
       ),
       child: LayoutBuilder(
-        builder: (context, box) =>
-            _content(context, wide: lineHasRoom(context, box)),
+        builder: (context, box) => _content(
+          context,
+          wide: lineHasRoom(
+            context,
+            box,
+            buttons: view.actions.length > 1 ? view.actions.length : 1,
+          ),
+        ),
       ),
     );
     if (!_isCurrent(controller, view)) return line;
     final palette = AppPalette.of(context);
     return DecoratedBox(
       decoration: AppDecoration(gradient: palette.softFill),
-      child: PaletteScope(palette: palette.onTint, child: line),
+      child: PaletteScope(palette: palette.onGlass, child: line),
     );
   }
 
@@ -139,35 +157,50 @@ class _SchemeLine extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s8,
+      spacing: AppSpace.s4,
       children: [
         Row(
           children: [
             _Tile(controller: controller, view: view),
             const SizedBox(width: AppSpace.s12),
             Expanded(
-              child: _Title(
-                view: view,
-                below: [
-                  if (view.job case final job?)
-                    _job(job)
-                  else if (badges.isNotEmpty || caption != null)
-                    Wrap(
-                      spacing: AppSpace.s4,
-                      runSpacing: AppSpace.s2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        for (final badge in badges) _Badge(badge),
-                        if (caption != null) _Caption(caption),
-                      ],
-                    ),
-                ],
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  heightFactor: 1,
+                  child: _Title(
+                    view: view,
+                    below: [
+                      if (view.job case final job?)
+                        _job(job)
+                      else if (badges.isNotEmpty || caption != null)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 20),
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            heightFactor: 1,
+                            child: Wrap(
+                              spacing: AppSpace.s4,
+                              runSpacing: AppSpace.s2,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                for (final badge in badges) _Badge(badge),
+                                if (caption != null) _Caption(caption),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
+            const SizedBox(width: AppSpace.s12),
             if (wide)
               for (final button in end) ...[
-                const SizedBox(width: AppSpace.s4),
                 button,
+                const SizedBox(width: AppSpace.s4),
               ],
             more ?? SizedBox(width: AppDensity.of(context).control),
           ],
@@ -183,7 +216,17 @@ class _SchemeLine extends StatelessWidget {
         for (final error in view.errors)
           Padding(
             padding: const EdgeInsets.only(right: AppSpace.s12),
-            child: StatusLine.error(error, style: AppType.caption),
+            child: Semantics(
+              liveRegion: true,
+              child: SelectionArea(
+                child: Text(
+                  error,
+                  style: AppType.caption.copyWith(
+                    color: AppPalette.of(context).error,
+                  ),
+                ),
+              ),
+            ),
           ),
       ],
     );
@@ -213,6 +256,13 @@ List<Widget> _buttons(SchemeView view, {bool short = false}) => [
       ),
 ];
 
+const _schemeMarks = {
+  'keytao': '键道',
+  'xmjd': '星猫',
+  'xmjd-feiding': '星猫',
+  'txjx': '天行',
+};
+
 class _Tile extends StatelessWidget {
   const _Tile({required this.controller, required this.view});
   final AppController controller;
@@ -220,8 +270,11 @@ class _Tile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (controller.effectiveSchemeLogoPath(view.schemeKey) == null) {
-      return IconTile.text(view.name.characters.first);
+    if (view.schemeKey == 'keytao' ||
+        controller.effectiveSchemeLogoPath(view.schemeKey) == null) {
+      return IconTile.text(
+        _schemeMarks[view.schemeKey] ?? view.name.characters.first,
+      );
     }
     return SizedBox.square(
       dimension: 40,
@@ -265,7 +318,7 @@ class _Title extends StatelessWidget {
           Flexible(
             child: Text(
               view.name,
-              maxLines: 2,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppType.title,
             ),
@@ -343,6 +396,8 @@ class _Caption extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
     style: AppType.caption
         .merge(AppType.tabular)
         .copyWith(color: AppPalette.of(context).muted),
@@ -364,7 +419,7 @@ class _Badges extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Wrap(
-    spacing: AppSpace.s4,
+    spacing: AppSpace.s8,
     runSpacing: AppSpace.s4,
     children: [for (final badge in badges) _Badge(badge)],
   );
@@ -376,12 +431,14 @@ class _PackageMenu extends StatefulWidget {
   const _PackageMenu({
     super.key,
     required this.controller,
+    required this.schemeKey,
     required this.name,
     required this.groups,
     required this.read,
     required this.builder,
   });
   final AppController controller;
+  final String schemeKey;
   final String name;
   final List<List<MenuEntry>> groups;
   final List<List<MenuEntry>> Function() read;
@@ -466,7 +523,24 @@ class _PackageMenuState extends State<_PackageMenu> {
   Widget _line(BuildContext sheet, MenuEntry entry) {
     final onPress = entry.onPress;
     if (onPress == null) {
-      return SettingTile(label: entry.label, icon: entry.icon, enabled: false);
+      final tile = SettingTile(
+        label: entry.label,
+        icon: entry.icon,
+        enabled: false,
+      );
+      if (entry.label == '隐藏方案' &&
+          widget.controller.isSchemeDeployed(widget.schemeKey)) {
+        const reason = '已部署的方案不能隐藏';
+        return Semantics(
+          label: '${entry.label}，$reason',
+          excludeSemantics: true,
+          child: FTooltip(
+            tipBuilder: (_, _) => const ExcludeSemantics(child: Text(reason)),
+            child: tile,
+          ),
+        );
+      }
+      return tile;
     }
     final line = SettingTile.action(
       label: entry.label,

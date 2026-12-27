@@ -217,7 +217,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           NoticeBanner(
             tone: Tone.error,
             title: '内置方案列表加载失败',
-            description: errorText(bundled.error!),
+            description: switch (errorText(bundled.error!)) {
+              '' => null,
+              final text => text,
+            },
             actions: [
               AppButton(
                 '重试加载内置方案',
@@ -287,8 +290,13 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           for (var i = 0; i < 3; i++) const AppCard(children: [Skeleton()]),
         ]);
 
-  Widget _masonry(List<Widget> cards) =>
-      Masonry(minColumnWidth: 280, maxColumns: 3, children: cards);
+  Widget _masonry(List<Widget> cards) => Masonry(
+    minColumnWidth: 280,
+    maxColumns: 3,
+    gap: AppSpace.s16,
+    shortestFirst: true,
+    children: cards,
+  );
 
   ({List<Widget> cards, List<SchemeLibraryTag> tagOrder, Set<String> shown})
   _cards(List<BundledSchemeChoice> choices) {
@@ -337,10 +345,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           : c.schemeUsageCount(key),
     );
     final tags = {for (final key in ordered) key: _tagOf(c, key)};
-    final tagOrder = [
-      for (final tag in c.schemeLibraryTagOrder)
-        if (tag != SchemeLibraryTag.mine || tags.containsValue(tag)) tag,
-    ];
+    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
     final shown = {
       for (final tag in tagOrder)
         if (c.schemeLibraryTags.contains(tag))
@@ -435,7 +440,7 @@ SchemeLibraryTag? _tagOf(AppController c, String key) {
   if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
     return SchemeLibraryTag.jiandao;
   }
-  if (key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
+  if (key == 'easy_en' || key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
     return SchemeLibraryTag.pinyin;
   }
   final installed = c.installedPackageFor(key);

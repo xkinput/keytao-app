@@ -850,7 +850,10 @@ void main() {
     expect(controller.exchanged.single.$1, 'valid_code');
     expect(controller.exchanged.single.$2.length, 43);
     expect(controller.accountUser?.name, 'pkce_user');
-    expect(find.text('我的'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('我的')),
+      findsOneWidget,
+    );
   });
 }
 

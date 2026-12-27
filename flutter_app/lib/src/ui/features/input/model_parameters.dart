@@ -79,7 +79,7 @@ class _ModelParametersState extends State<_ModelParameters> {
   bool _supported(String key) => _reader(key)?.$1 != false;
 
   String _help(String key, String text) => switch (_reader(key)) {
-    (false, final reader) => '$text 当前方案未使用$reader，此项不可调。',
+    (false, final reader) => '当前方案未使用$reader，此项不可调。',
     (null, final reader) => '$text 仅在方案使用$reader时生效。',
     _ => text,
   };
@@ -121,7 +121,7 @@ class _ModelParametersState extends State<_ModelParameters> {
             AppButton(
               '恢复默认',
               rank: ButtonRank.ghost,
-              onPress: editable && _draft.keys.any(_supported)
+              onPress: editable
                   ? () => setState(() {
                       _draft.removeWhere((key, _) => _supported(key));
                       _failure = null;
@@ -228,11 +228,28 @@ class _ModelParametersState extends State<_ModelParameters> {
               Expanded(
                 child: Text(p.label, style: AppDensity.of(context).labelStyle),
               ),
-              AppSwitch(
-                label: p.label,
-                value: value == 1,
-                onChanged: enabled ? (on) => change(on ? 1 : 0) : null,
-              ),
+              if (!AppDensity.of(context).isTouch)
+                SizedBox(
+                  width: 40,
+                  height: 24,
+                  child: OverflowBox(
+                    minWidth: 40,
+                    maxWidth: 40,
+                    minHeight: 32,
+                    maxHeight: 32,
+                    child: AppSwitch(
+                      label: p.label,
+                      value: value == 1,
+                      onChanged: enabled ? (on) => change(on ? 1 : 0) : null,
+                    ),
+                  ),
+                )
+              else
+                AppSwitch(
+                  label: p.label,
+                  value: value == 1,
+                  onChanged: enabled ? (on) => change(on ? 1 : 0) : null,
+                ),
             ],
           )
         else

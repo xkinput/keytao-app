@@ -56,70 +56,77 @@ class _AddScheme extends StatelessWidget {
       key: const ValueKey('scheme-add-menu'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s24,
+      spacing: AppSpace.s16,
       children: [
-        SettingGroup(
-          title: '自行导入',
-          children: [
-            SettingTile.action(
-              key: const ValueKey('add-local-scheme'),
-              label: '导入本地方案',
-              icon: AppIcons.folderOpen,
-              onPress: next((page) => showLocalImport(page, c)),
-            ),
-            SettingTile.action(
-              key: const ValueKey('add-custom-scheme'),
-              label: '从 Git 添加',
-              icon: AppIcons.gitBranch,
-              onPress: next((page) => showGitSchemeDialog(page, c)),
-            ),
-          ],
-        ),
+        _group('自行导入', [
+          SettingTile.action(
+            key: const ValueKey('add-local-scheme'),
+            label: '导入本地方案',
+            icon: AppIcons.folderOpen,
+            onPress: next((page) => showLocalImport(page, c)),
+          ),
+          SettingTile.action(
+            key: const ValueKey('add-custom-scheme'),
+            label: '从 Git 添加',
+            icon: AppIcons.gitBranch,
+            onPress: next((page) => showGitSchemeDialog(page, c)),
+          ),
+        ]),
         if (hidden.isNotEmpty)
-          SettingGroup(
-            title: '已隐藏方案',
-            children: [
-              for (final key in hidden)
-                SettingTile.action(
-                  key: ValueKey('add-hidden-scheme-$key'),
-                  label: c.packageDisplayName(key),
-                  icon: AppIcons.eye,
-                  endIcon: AppIcons.plus,
-                  onPress: c.busy ? null : () => c.setSchemeHidden(key, false),
-                ),
-            ],
-          ),
+          _group('已隐藏方案', [
+            for (final key in hidden)
+              SettingTile.action(
+                key: ValueKey('add-hidden-scheme-$key'),
+                label: c.packageDisplayName(key),
+                icon: AppIcons.eye,
+                endIcon: AppIcons.plus,
+                onPress: c.busy ? null : () => c.setSchemeHidden(key, false),
+              ),
+          ]),
         if (remembered.isNotEmpty)
-          SettingGroup(
-            title: '已保存的 Git 来源',
-            children: [
-              for (final package in remembered)
-                SettingTile.action(
-                  key: ValueKey(
-                    'add-remembered-git-scheme-${package.schemeKey}',
-                  ),
-                  label: package.displayName ?? package.schemeKey,
-                  description: package.git?.repoUrl,
-                  icon: AppIcons.gitBranch,
-                  onPress: next(
-                    (page) => showGitSchemeDialog(page, c, existing: package),
-                  ),
+          _group('已保存的 Git 来源', [
+            for (final package in remembered)
+              SettingTile.action(
+                key: ValueKey(
+                  'add-remembered-git-scheme-${package.schemeKey}',
                 ),
-            ],
+                label: package.displayName ?? package.schemeKey,
+                description: package.git?.repoUrl,
+                icon: AppIcons.gitBranch,
+                onPress: next(
+                  (page) => showGitSchemeDialog(page, c, existing: package),
+                ),
+              ),
+          ]),
+        _group('方案维护', [
+          SettingTile.action(
+            label: '清理残留文件',
+            icon: AppIcons.trash,
+            onPress: next((page) => showPackageOrphans(page, c)),
           ),
-        SettingGroup(
-          title: '方案维护',
-          children: [
-            SettingTile.action(
-              label: '清理残留文件',
-              icon: AppIcons.trash,
-              onPress: next((page) => showPackageOrphans(page, c)),
-            ),
-          ],
-        ),
+        ]),
       ],
     );
   }
+
+  Widget _group(String title, List<Widget> children) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: AppSpace.s8,
+    children: [
+      ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 32),
+        child: Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: Semantics(
+            header: true,
+            child: Text(title, style: AppType.strong),
+          ),
+        ),
+      ),
+      SettingGroup(children: children),
+    ],
+  );
 }
 
 /// 添加本地方案. With [schemeKey] the import replaces that scheme.
@@ -190,7 +197,7 @@ void showLocalImport(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
+        spacing: AppSpace.s16,
         children: [
           if (schemeKey != null)
             Text('导入后会替换现有的「${c.packageDisplayName(schemeKey)}」。'),
