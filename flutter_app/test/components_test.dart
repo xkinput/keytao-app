@@ -3816,5 +3816,37 @@ void main() {
         expect(bar.top - label.bottom, closeTo(AppSpace.s4, .5));
       },
     );
+
+    testWidgets(
+      'SettingTile switch row gives a long description room up to 268 px without touching the switch',
+      (tester) async {
+        window(tester, const Size(390, 844));
+        const desc = '收起键盘下方的系统底部留白，适合已隐藏导航条或辅助栏时使用。';
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          SizedBox(
+            width: 358,
+            child: SettingGroup(
+              children: [
+                SettingTile(
+                  label: '零底栏模式',
+                  description: desc,
+                  control: AppSwitch(
+                    label: '零底栏模式',
+                    value: false,
+                    onChanged: (_) {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        final textBox = tester.getRect(find.text(desc));
+        final toggleBox = tester.getRect(find.byType(AppSwitch));
+        expect(textBox.width, greaterThanOrEqualTo(264));
+        expect(textBox.right, lessThanOrEqualTo(toggleBox.left - 4));
+      },
+    );
   });
 }
