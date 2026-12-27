@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -18,6 +20,25 @@ import '../scheme_menu.dart' hide settle;
 import 'shots.dart';
 
 const _moran = 'local-git-moran';
+const _bundledErrorDir = '/bundled-schemes-error';
+
+class _FailingBundledFile implements File {
+  @override
+  Future<bool> exists() => Future.error('');
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FailingBundledIo extends IOOverrides {
+  _FailingBundledIo(this._previous);
+  final IOOverrides? _previous;
+
+  @override
+  File createFile(String path) => path.startsWith('$_bundledErrorDir/')
+      ? _FailingBundledFile()
+      : _previous?.createFile(path) ?? super.createFile(path);
+}
 
 /// Without a network.
 class _Core extends ShotCore {
@@ -221,6 +242,17 @@ class _Controller extends ShotController {
   String? starting;
   @override
   String? get startupStatus => starting;
+
+  bool bundledSchemesError = false;
+  @override
+  BridgeInfo get info => bundledSchemesError
+      ? BridgeInfo(
+          platform: super.info.platform,
+          appVersion: super.info.appVersion,
+          userRoot: super.info.userRoot,
+          bundledSchemeDirectory: _bundledErrorDir,
+        )
+      : super.info;
 
   @override
   List<InstalledPackageDto> get rememberedGitSchemes => const [
@@ -558,50 +590,49 @@ void main() => shots((s) async {
           DeployStepState.neutral,
           packageKey: 'xmjd',
         ),
-        DeployStep(
-          '天行键 等待部署',
-          DeployStepState.neutral,
-          packageKey: 'txjx',
-        ),
+        DeployStep('天行键 等待部署', DeployStepState.neutral, packageKey: 'txjx'),
       ]);
   });
   await s.shootFull('input-deploying');
-  await page((c) {
-    c.busy = true;
-    c.operation = OperationKind.install;
-    c.installingSchemeKey = 'txjx';
-    c.installProgress = const InstallProgressDto(
-      stage: 'downloading',
-      percent: 42,
-      message: '正在下载方案',
-    );
-    c.local = const LocalSchemaDto(
-      installed: true,
-      deployed: false,
-      version: '2026.09.26',
-      schemas: ['keytao'],
-    );
-    c.deploySteps
-      ..clear()
-      ..add(
-        const DeployStep(
-          '小鹤双拼',
-          DeployStepState.failed,
-          packageKey: 'local-flypy',
-          error: '缺少词典 flypy.extended',
-        ),
+  await IOOverrides.runWithIOOverrides(() async {
+    await page((c) {
+      c.busy = true;
+      c.operation = OperationKind.install;
+      c.installingSchemeKey = 'txjx';
+      c.installProgress = const InstallProgressDto(
+        stage: 'downloading',
+        percent: 42,
+        message: '正在下载方案',
       );
-    c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
-    c.rimeSyncError = '同步失败：同步路径不可写';
-    c.schemaSwitchError = '读取方案开关失败';
-    const word = UserWordDto(id: 1, word: '测试词', code: 'csci');
-    c.userWordsReportScheme = 'keytao';
-    c.userWordsReport = const UserWordsReportDto(
-      removed: [word, word, word],
-      conflicts: [ShotController.conflict],
-    );
-  });
-  await s.shootFull('input-states');
+      c.local = const LocalSchemaDto(
+        installed: true,
+        deployed: false,
+        version: '2026.09.26',
+        schemas: ['keytao'],
+      );
+      c.deploySteps
+        ..clear()
+        ..add(
+          const DeployStep(
+            '小鹤双拼',
+            DeployStepState.failed,
+            packageKey: 'local-flypy',
+            error: '缺少词典 flypy.extended',
+          ),
+        );
+      c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
+      c.rimeSyncError = '同步失败：同步路径不可写';
+      c.schemaSwitchError = '读取方案开关失败';
+      const word = UserWordDto(id: 1, word: '测试词', code: 'csci');
+      c.userWordsReportScheme = 'keytao';
+      c.userWordsReport = const UserWordsReportDto(
+        removed: [word, word, word],
+        conflicts: [ShotController.conflict],
+      );
+      c.bundledSchemesError = true;
+    });
+    await s.shootFull('input-states');
+  }, _FailingBundledIo(IOOverrides.current));
   final failure = _Controller(s.platform)..error = '导出方案失败：存储空间不足';
   await s.open(
     failure,
@@ -727,7 +758,10 @@ void main() => shots((s) async {
   final sliderBox = s.tester.getRect(firstSlider);
   // min 2, max 9: 3 is 1/7 across the track.
   await s.tester.tapAt(
-    Offset(sliderBox.left + 10 + (sliderBox.width - 20) / 7, sliderBox.center.dy),
+    Offset(
+      sliderBox.left + 10 + (sliderBox.width - 20) / 7,
+      sliderBox.center.dy,
+    ),
   );
   await s.settle();
   await s.tap(find.widgetWithText(AppButton, '保存').last);
