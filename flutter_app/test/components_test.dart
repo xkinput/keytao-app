@@ -981,6 +981,84 @@ void main() {
     }
   });
 
+  testWidgets('a sheet that may not be left comes back from a drag', (
+    tester,
+  ) async {
+    window(tester, const Size(390, 844));
+    var free = true, stays = 0;
+    late StateSetter change;
+    await show(
+      tester,
+      platform: BridgePlatform.android,
+      Builder(
+        builder: (context) => AppButton(
+          '打开',
+          onPress: () => showAppDialog<void>(
+            context,
+            builder: (context) => StatefulBuilder(
+              builder: (context, setState) {
+                change = setState;
+                return PopScope(
+                  canPop: free,
+                  onPopInvokedWithResult: (left, _) => left ? null : stays++,
+                  child: DialogPane(
+                    title: '表单',
+                    child: SizedBox(height: 400, child: Text('正文 $free')),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    final title = find.text('表单');
+    Future<void> open() async {
+      await tester.tap(find.text('打开'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> dragAll() async {
+      final top = tester.getTopLeft(title);
+      final body = tester.getCenter(find.textContaining('正文'));
+      // The handle, the title and the content.
+      for (final from in [Offset(195, top.dy - 16), top, body]) {
+        await tester.flingFrom(from, const Offset(0, 420), 2000);
+        await tester.pumpAndSettle();
+        await tester.timedDragFrom(
+          from,
+          const Offset(0, 600),
+          const Duration(seconds: 1),
+        );
+        await tester.pumpAndSettle();
+      }
+    }
+
+    await open();
+    // It may become so while it is open.
+    change(() => free = false);
+    await tester.pumpAndSettle();
+    final place = tester.getRect(title);
+    await dragAll();
+    expect(title, findsOneWidget);
+    expect(tester.getRect(title), place);
+    // Every way out asks the page.
+    expect(stays, 6);
+    stays = 0;
+    await tester.tapAt(const Offset(195, 40));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(stays, 2);
+    expect(title, findsOneWidget);
+
+    change(() => free = true);
+    await tester.pumpAndSettle();
+    await tester.fling(title, const Offset(0, 420), 2000);
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a dialog opened from a menu keeps the focus', (tester) async {
     bool? answer;
     await show(
