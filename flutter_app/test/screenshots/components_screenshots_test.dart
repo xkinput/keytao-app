@@ -42,6 +42,8 @@ void main() => shots((s) async {
   (await open()).toast();
   await s.shoot('demo-toast');
   await open();
+  s.scroll.jumpTo(s.phone ? 1700 : 700);
+  await s.settle();
   await s.tap(find.text('6 个'));
   await s.shoot('demo-select');
   (await open()).changes();

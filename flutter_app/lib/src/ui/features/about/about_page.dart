@@ -255,6 +255,40 @@ class _Airy extends StatelessWidget {
   );
 }
 
+/// Text in lines of about the same length.
+class _Balanced extends StatelessWidget {
+  const _Balanced(this.text, {required this.style});
+  final String text;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: DefaultTextStyle.of(context).style.merge(style),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      );
+      int lines(double width) =>
+          (painter..layout(maxWidth: width)).computeLineMetrics().length;
+      var low = 0.0, high = box.maxWidth;
+      final least = lines(high);
+      while (high - low > .5) {
+        final middle = (low + high) / 2;
+        lines(middle) > least ? low = middle : high = middle;
+      }
+      painter.dispose();
+      return SizedBox(
+        width: high.ceilToDouble(),
+        child: Text(text, style: style),
+      );
+    },
+  );
+}
+
 class _Hero extends StatelessWidget {
   const _Hero(this.controller);
   final AppController controller;
@@ -290,7 +324,7 @@ class _Hero extends StatelessWidget {
               'v${controller.info.appVersion}',
               style: muted.merge(AppType.tabular),
             ),
-            Text('KeyTao 是支持 librime 与 libjd 的跨平台输入法', style: muted),
+            _Balanced('KeyTao 是支持 librime 与 libjd 的跨平台输入法', style: muted),
           ],
         );
       },

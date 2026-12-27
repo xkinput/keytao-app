@@ -295,6 +295,7 @@ class _Heading extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: AppType.display,
+                          strutStyle: AppType.displayStrut,
                         ),
                       ),
                       if (choices.isNotEmpty)

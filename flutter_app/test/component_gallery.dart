@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/shell_frame.dart' show AccountAiDot;
 import 'package:keytao/src/ui/theme.dart';
 
 /// Every component once, in the order of the prototype's demo page, with
@@ -72,7 +73,16 @@ class ComponentGalleryState extends State<ComponentGallery> {
               title: '2026.09.26',
               children: [
                 for (final label in const ['新增 128 个词条', '修正 6 处编码', '调整重码顺序'])
-                  SettingTile(icon: AppIcons.check, label: label),
+                  SettingTile(
+                    leading: Builder(
+                      builder: (context) => Icon(
+                        AppIcons.check,
+                        size: 16,
+                        color: AppPalette.of(context).muted,
+                      ),
+                    ),
+                    label: label,
+                  ),
               ],
             ),
           ],
@@ -212,7 +222,6 @@ class ComponentGalleryState extends State<ComponentGallery> {
   @override
   Widget build(BuildContext context) {
     final phone = WidthClass.of(context) == WidthClass.compact;
-    final muted = AppPalette.of(context).muted;
     final page = PageScaffold(
       title: '组件演示',
       actions: [
@@ -224,7 +233,12 @@ class ComponentGalleryState extends State<ComponentGallery> {
             iconColor: AppPalette.of(context).star,
             onPress: () {},
           ),
-          AppIconButton(AppIcons.user, label: '账号', onPress: () {}),
+          AppIconButton(
+            AppIcons.user,
+            label: '账号',
+            badge: widget.signedIn ? null : const AccountAiDot(),
+            onPress: () {},
+          ),
         ] else
           AppButton(
             'GitHub Star',
@@ -233,11 +247,15 @@ class ComponentGalleryState extends State<ComponentGallery> {
             onPress: () {},
           ),
       ],
-      banner: NoticeBanner(
-        title: '同步完成',
-        description: '云端与本机配置一致',
-        actions: [AppButton('查看', onPress: () {})],
-        onDismiss: () {},
+      // The prototype has it as a section here, 32 above the next one.
+      banner: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: NoticeBanner(
+          title: '同步完成',
+          description: '云端与本机配置一致',
+          actions: [AppButton('查看', onPress: () {})],
+          onDismiss: () {},
+        ),
       ),
       sticky: phone
           ? PreviewStage.keyboard(
@@ -273,12 +291,18 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('键道6', style: AppType.display),
-                    Text(
-                      'v2026.09.26',
-                      style: AppType.body
-                          .merge(AppType.tabular)
-                          .copyWith(color: muted),
+                    const Text(
+                      '键道6',
+                      style: AppType.display,
+                      strutStyle: AppType.displayStrut,
+                    ),
+                    Builder(
+                      builder: (context) => Text(
+                        'v2026.09.26',
+                        style: AppType.body
+                            .merge(AppType.tabular)
+                            .copyWith(color: AppPalette.of(context).muted),
+                      ),
                     ),
                   ],
                 ),
@@ -418,7 +442,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 const AppCard(
                   title: '状态',
                   children: [
-                    ActionBar(
+                    _CardBar(
                       children: [
                         StatusBadge('本地'),
                         StatusBadge(
@@ -445,7 +469,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 AppCard(
                   title: '按钮',
                   children: [
-                    ActionBar(
+                    _CardBar(
                       children: [
                         AppButton(
                           '主要',
@@ -569,6 +593,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
     children: [
       Builder(
         builder: (context) => Container(
+          key: const ValueKey('nav'),
           width: WidthClass.of(context) >= WidthClass.expanded ? 200 : 72,
           decoration: BoxDecoration(
             color: AppPalette.of(context).surfaceFill,
@@ -580,6 +605,18 @@ class ComponentGalleryState extends State<ComponentGallery> {
       ),
       Expanded(child: page),
     ],
+  );
+}
+
+/// Buttons in the body of a card: 4 lower, as the actions of a card are.
+class _CardBar extends StatelessWidget {
+  const _CardBar({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: AppSpace.s4),
+    child: ActionBar(children: children),
   );
 }
 

@@ -32,17 +32,15 @@ class AppPalette {
       controlSurface = _onCard(look, look.control),
       ink = look.ink,
       muted = _on == _On.surface ? look.muted : look.glassMuted,
+      mutedControl = _on == _On.glass ? look.glassMuted : look.muted,
       mutedSecondary = look.mutedSecondary,
       unselected = look.disabled,
-      controlBorder = _on == _On.tint ? look.glassMuted : look.controlBorder,
+      controlBorder = look.controlBorder,
       accentUi = look.accentUi,
       accentText = look.accentText,
       accentSoft = _onCard(look, look.soft.$1),
       onAccentSoft = look.onAccentSoft,
-      // The blue of a light hero card needs a darker red.
-      error = _on == _On.tint && brightness == Brightness.light
-          ? Color.lerp(look.errorText, const Color(0xFF000000), .14)!
-          : look.errorText,
+      error = look.errorText,
       errorSoft = _onCard(look, look.error),
       errorSoftHover = _onCard(look, look.errorHover),
       success = look.successText,
@@ -58,17 +56,13 @@ class AppPalette {
       fieldFill = glass ? look.field : _onCard(look, look.field),
       stageFill = glass ? look.stage : _over(look.ground, look.stage),
       infoFill = glass ? look.info : _over(look.ground, look.info),
-      thumbFill = !glass
-          ? _onCard(look, look.thumb)
-          // The dark thumb is a light tint: weaker where the ground is bright.
-          : _on == _On.surface || look.thumb.a == 1
-          ? look.thumb
-          : look.thumb.withValues(alpha: .16),
+      thumbFill = glass ? look.thumb : _onCard(look, look.thumb),
       control = look.control,
       controlHover = look.controlHover,
       controlPress = look.controlPress,
       hover = look.hover,
       track = look.track,
+      trackSolid = _onCard(look, look.track),
       tint = look.tint,
       line = look.hairline,
       highlight = look.highlight,
@@ -122,6 +116,10 @@ class AppPalette {
   /// Text. [unselected] is for disabled text only.
   final Color ink, muted, mutedSecondary, unselected;
 
+  /// Muted text and icons of controls. A tinted card makes only its own text
+  /// a step stronger.
+  final Color mutedControl;
+
   /// Outline of fields, unselected chips and the switch that is off: 3:1.
   final Color controlBorder;
 
@@ -165,6 +163,9 @@ class AppPalette {
 
   /// Tints of whatever they stand on, translucent in both modes.
   final Color control, controlHover, controlPress, hover, track, tint, line;
+
+  /// The track of a slider.
+  final Color trackSolid;
 
   /// Inner top light, outer edge of floating glass, dot grid of a stage.
   final Color highlight, edge, dots;
@@ -335,7 +336,7 @@ const _Look _light = (
   warn: Color(0x26E08A12),
   warnUi: Color(0xFFB96509),
   warnText: Color(0xFF8A4B06),
-  star: Color(0xFFA34B08),
+  star: Color(0xFFB45309),
   ambient: [
     (
       size: Size(0.9, 0.58),

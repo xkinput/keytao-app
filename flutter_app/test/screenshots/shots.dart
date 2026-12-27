@@ -345,8 +345,10 @@ class Shots {
   }
 
   Future<void> tap(Finder finder) async {
-    await tester.ensureVisible(finder);
-    await settle();
+    if (finder.hitTestable().evaluate().isEmpty) {
+      await tester.ensureVisible(finder);
+      await settle();
+    }
     await tester.tap(finder);
     await settle();
   }

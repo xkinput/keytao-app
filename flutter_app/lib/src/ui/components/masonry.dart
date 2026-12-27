@@ -1,11 +1,13 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
-import '../theme/tokens.dart';
+import '../theme/breakpoints.dart';
 
-/// Cards of different heights in as many columns as fit.
+/// Cards of different heights in as many columns as fit. They read down the
+/// first column, then down the next one.
 class Masonry extends StatelessWidget {
   const Masonry({
     super.key,
@@ -18,22 +20,23 @@ class Masonry extends StatelessWidget {
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      const gap = AppSpace.s16;
-      return MasonryLayout(
+  Widget build(BuildContext context) {
+    final gap = WidthClass.of(context).gutter;
+    return LayoutBuilder(
+      builder: (context, constraints) => MasonryLayout(
         columns: ((constraints.maxWidth + gap) / (minColumnWidth + gap))
             .floor()
             .clamp(1, maxColumns),
         gap: gap,
         children: children,
-      );
-    },
-  );
+      ),
+    );
+  }
 }
 
-/// Cells in columns: the next cell goes to the shortest one. With no [gap] a
-/// [border] can part the cells.
+/// Cells in columns. With a [gap] they keep their order and the columns are as
+/// even as that allows. With none the next cell goes to the shortest column,
+/// and a [border] can part them.
 class MasonryLayout extends MultiChildRenderObjectWidget {
   const MasonryLayout({
     super.key,
@@ -130,30 +133,59 @@ class RenderMasonry extends RenderBox
       ? (constraints.maxWidth - _gap * (_columns - 1)) / _columns
       : constraints.constrainWidth(computeMaxIntrinsicWidth(double.infinity));
 
-  List<double> _stack(
-    double Function(RenderBox child, int column, double top) place,
-  ) {
+  /// Where cells with these [heights] go, and where each column ends.
+  (List<(int column, double top)>, List<double> bottoms) _stack(
+    List<double> heights,
+  ) => _gap > 0 ? _balanced(heights) : _shortestFirst(heights);
+
+  (List<(int, double)>, List<double>) _balanced(List<double> heights) {
+    // Every run of cells is a height that a column can have. The lowest one
+    // with which all cells find a place wins.
+    final limits = <double>{};
+    for (var from = 0; from < heights.length; from++) {
+      var high = -_gap;
+      for (var to = from; to < heights.length; to++) {
+        limits.add(high += heights[to] + _gap);
+      }
+    }
+    for (final limit in limits.toList()..sort()) {
+      final places = <(int, double)>[];
+      final bottoms = List<double>.filled(_columns, 0);
+      var column = 0, top = 0.0;
+      for (final height in heights) {
+        if (top > 0 && top + height > limit + precisionErrorTolerance) {
+          column++;
+          top = 0;
+        }
+        if (column == _columns || height > limit) break;
+        places.add((column, top));
+        bottoms[column] = top + height;
+        top += height + _gap;
+      }
+      if (places.length == heights.length) return (places, bottoms);
+    }
+    return (const [], List<double>.filled(_columns, 0));
+  }
+
+  (List<(int, double)>, List<double>) _shortestFirst(List<double> heights) {
+    final places = <(int, double)>[];
     final bottoms = List<double>.filled(_columns, 0);
-    for (final child in _cells) {
+    for (final height in heights) {
       // ponytail: Align near-equal slot ends and fill the band from the left.
       final limit = bottoms.reduce(math.min) + _slotTolerance;
       final band = [
         for (var column = 0; column < _columns; column++)
           if (bottoms[column] <= limit) column,
       ];
-      final column = band.first;
-      var top = bottoms[column];
-      // Lines must meet; cards with a gap keep that gap instead.
-      if (_gap == 0) {
-        top = band.map((column) => bottoms[column]).reduce(math.max);
-        for (final column in band) {
-          bottoms[column] = top;
-        }
+      // Lines must meet.
+      final top = band.map((column) => bottoms[column]).reduce(math.max);
+      for (final column in band) {
+        bottoms[column] = top;
       }
-      bottoms[column] = top + place(child, column, top) + _gap;
+      places.add((band.first, top));
+      bottoms[band.first] = top + height;
     }
-    if (_gap > 0) return [for (final bottom in bottoms) bottom - _gap];
-    if (_columns == 1) return bottoms;
+    if (_columns == 1) return (places, bottoms);
     final columnsByBottom = List<int>.generate(_columns, (column) => column)
       ..sort((a, b) => bottoms[b].compareTo(bottoms[a]));
     var previousBottom = bottoms[columnsByBottom.first];
@@ -164,7 +196,7 @@ class RenderMasonry extends RenderBox
       bottoms[column] = groupMax;
       previousBottom = bottom;
     }
-    return bottoms;
+    return (places, bottoms);
   }
 
   double _fillTargetHeight(
@@ -188,10 +220,18 @@ class RenderMasonry extends RenderBox
   void performLayout() {
     _columnWidth = _widthFor(constraints);
     final childConstraints = BoxConstraints.tightFor(width: _columnWidth);
+    final cells = _cells.toList();
+    for (final child in cells) {
+      child.layout(childConstraints, parentUsesSize: true);
+    }
+    final (places, bottoms) = _stack([
+      for (final cell in cells) cell.size.height,
+    ]);
+    _bottoms = bottoms;
     final placed =
         <({RenderBox child, int column, double top, double height})>[];
-    _bottoms = _stack((child, column, top) {
-      child.layout(childConstraints, parentUsesSize: true);
+    for (final (index, (column, top)) in places.indexed) {
+      final child = cells[index];
       (child.parentData! as _MasonryParentData)
         ..column = column
         ..offset = Offset(column * (_columnWidth + _gap), top);
@@ -201,8 +241,7 @@ class RenderMasonry extends RenderBox
         top: top,
         height: child.size.height,
       ));
-      return child.size.height;
-    });
+    }
     for (final entry in placed) {
       if (!(entry.child.parentData! as _MasonryParentData).fillRow) continue;
       final targetHeight = _fillTargetHeight(placed, entry.top, entry.height);
@@ -229,13 +268,15 @@ class RenderMasonry extends RenderBox
   Size computeDryLayout(BoxConstraints constraints) {
     final width = _widthFor(constraints);
     final childConstraints = BoxConstraints.tightFor(width: width);
-    final placed =
-        <({RenderBox child, int column, double top, double height})>[];
-    final bottoms = _stack((child, column, top) {
-      final height = child.getDryLayout(childConstraints).height;
-      placed.add((child: child, column: column, top: top, height: height));
-      return height;
-    });
+    final cells = _cells.toList();
+    final heights = [
+      for (final cell in cells) cell.getDryLayout(childConstraints).height,
+    ];
+    final (places, bottoms) = _stack(heights);
+    final placed = [
+      for (final (index, (column, top)) in places.indexed)
+        (child: cells[index], column: column, top: top, height: heights[index]),
+    ];
     for (final entry in placed) {
       if (!(entry.child.parentData! as _MasonryParentData).fillRow) continue;
       final targetHeight = _fillTargetHeight(placed, entry.top, entry.height);
@@ -269,8 +310,9 @@ class RenderMasonry extends RenderBox
   @override
   double computeMaxIntrinsicHeight(double width) {
     final columnWidth = _widthFor(BoxConstraints.tightForFinite(width: width));
-    return _stack((child, _, _) => child.getMaxIntrinsicHeight(columnWidth))
-        .reduce(math.max);
+    return _stack([
+      for (final cell in _cells) cell.getMaxIntrinsicHeight(columnWidth),
+    ]).$2.reduce(math.max);
   }
 
   @override
