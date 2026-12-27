@@ -313,21 +313,24 @@ class _LogViewState extends State<_LogView> {
                 container: true,
                 label: widget.title,
                 child: SelectionArea(
-                  child: ListView.builder(
-                    primary: false,
-                    padding: const EdgeInsets.all(AppSpace.s12),
-                    itemCount: lines.length + (widget.note == null ? 0 : 1),
-                    itemBuilder: (context, index) => switch (widget.note) {
-                      final note? when index == 0 => _line(
-                        context,
-                        note,
-                        palette.muted,
-                      ),
-                      final note => _line(
-                        context,
-                        lines[index - (note == null ? 0 : 1)],
-                      ),
-                    },
+                  child: CopyEdit(
+                    edit: CopyEdit.stripTrailingNewline,
+                    child: ListView.builder(
+                      primary: false,
+                      padding: const EdgeInsets.all(AppSpace.s12),
+                      itemCount: lines.length + (widget.note == null ? 0 : 1),
+                      itemBuilder: (context, index) => switch (widget.note) {
+                        final note? when index == 0 => _line(
+                          context,
+                          note,
+                          palette.muted,
+                        ),
+                        final note => _line(
+                          context,
+                          lines[index - (note == null ? 0 : 1)],
+                        ),
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -361,33 +364,36 @@ class _LogViewState extends State<_LogView> {
     final palette = AppPalette.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: AppSpace.s2),
-      child: Text(
-        line,
-        // Latin and Chinese on one line would be higher than the others.
-        strutStyle: StrutStyle(
-          fontSize: AppType.caption.fontSize,
-          height: AppType.caption.height,
-          leadingDistribution: TextLeadingDistribution.even,
-          forceStrutHeight: true,
-        ),
-        style: AppType.caption.copyWith(
-          fontFamily: 'Menlo',
-          fontFamilyFallback: [
-            'Consolas',
-            'monospace',
-            ...appFontFallback(context),
-          ],
-          color:
-              color ??
-              switch (operationLogKind(line)) {
-                LogLineKind.error => palette.error,
-                LogLineKind.warning => palette.warningText,
-                LogLineKind.deploy => palette.success,
-                LogLineKind.merged => palette.accentText,
-                LogLineKind.normal when line.contains('VERBOSE') =>
-                  palette.muted,
-                LogLineKind.normal => palette.ink,
-              },
+      child: CopyEdit(
+        edit: (text) => '$text\n',
+        child: Text(
+          line,
+          // Latin and Chinese on one line would be higher than the others.
+          strutStyle: StrutStyle(
+            fontSize: AppType.caption.fontSize,
+            height: AppType.caption.height,
+            leadingDistribution: TextLeadingDistribution.even,
+            forceStrutHeight: true,
+          ),
+          style: AppType.caption.copyWith(
+            fontFamily: 'Menlo',
+            fontFamilyFallback: [
+              'Consolas',
+              'monospace',
+              ...appFontFallback(context),
+            ],
+            color:
+                color ??
+                switch (operationLogKind(line)) {
+                  LogLineKind.error => palette.error,
+                  LogLineKind.warning => palette.warningText,
+                  LogLineKind.deploy => palette.success,
+                  LogLineKind.merged => palette.accentText,
+                  LogLineKind.normal when line.contains('VERBOSE') =>
+                    palette.muted,
+                  LogLineKind.normal => palette.ink,
+                },
+          ),
         ),
       ),
     );

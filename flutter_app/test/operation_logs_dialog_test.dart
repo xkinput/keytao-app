@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/about/logs_page.dart';
 import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -398,8 +399,6 @@ void main() {
         for (final size in const [Size(320, 640), Size(720, 520)]) {
           final logs = List.generate(9, _longErrorLine);
           final c = _makeController(logs);
-          // Its button does not fit beside the version at 320 px.
-          if (size.width == 320) c.latestRelease = null;
           addTearDown(c.dispose);
           await _openLogsDialog(tester, c, size);
           final list = find.descendant(
@@ -420,4 +419,63 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'LogsPage preserves line breaks when copying several lines',
+    (tester) async {
+      final logs = [
+        '[09:40:01] [INSTALL] first line',
+        '[09:40:02] [INSTALL] second line',
+        '[09:40:03] [DEPLOY] third line',
+      ];
+      final c = _makeController(logs);
+      addTearDown(c.dispose);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(900, 680);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          glass: false,
+          home: AmbientGround(
+            child: LogsPage(controller: c, source: LogSource.operation),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      Future<void> shortcut(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+      }
+
+      await tester.tap(find.text(logs[1]), kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      await shortcut(LogicalKeyboardKey.keyA);
+      await shortcut(LogicalKeyboardKey.keyC);
+      expect(copied, logs.join('\n'));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }

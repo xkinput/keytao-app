@@ -274,26 +274,47 @@ class _LicencesPageState extends State<LicencesPage> {
               ),
           ],
         );
-        return PageScaffold(
-          title: '全部开源许可',
-          onBack: () => Navigator.pop(context),
-          form: !columns,
-          sliver: columns && chosen != null
-              ? PinnedColumns(
-                  columns: [
-                    (flex: 4, pinned: null, body: list),
-                    (flex: 8, pinned: _PackageCard(chosen), body: null),
-                  ],
-                )
-              : null,
-          children: [
-            if (snapshot.error case final error?)
-              _failed(error)
-            else if (!snapshot.hasData)
-              const AppCard(children: [Skeleton(lines: 6)])
-            else if (!columns || chosen == null)
-              list,
-          ],
+        return LayoutBuilder(
+          builder: (context, box) {
+            final width = WidthClass.of(context);
+            final gap = width.gutter;
+            final content = math.min(
+              AppWidth.page,
+              math.max(0.0, box.maxWidth - 2 * width.margin),
+            );
+            // Match the 12-column CSS grid (`PageColumns`): col-4 / col-8 span
+            // their own internal gaps so col-4 is 296 px and col-8 is 616 px
+            // at 1200 px instead of 304 / 608.
+            final flex4 = math.max(
+              1,
+              (((content + gap) * 4 / 12 - gap) * 100).round(),
+            );
+            final flex8 = math.max(
+              1,
+              (((content + gap) * 8 / 12 - gap) * 100).round(),
+            );
+            return PageScaffold(
+              title: '全部开源许可',
+              onBack: () => Navigator.pop(context),
+              form: !columns,
+              sliver: columns && chosen != null
+                  ? PinnedColumns(
+                      columns: [
+                        (flex: flex4, pinned: null, body: list),
+                        (flex: flex8, pinned: _PackageCard(chosen), body: null),
+                      ],
+                    )
+                  : null,
+              children: [
+                if (snapshot.error case final error?)
+                  _failed(error)
+                else if (!snapshot.hasData)
+                  const AppCard(children: [Skeleton(lines: 6)])
+                else if (!columns || chosen == null)
+                  list,
+              ],
+            );
+          },
         );
       },
     );

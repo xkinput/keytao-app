@@ -3880,5 +3880,74 @@ void main() {
         expect(textBox.right, lessThanOrEqualTo(toggleBox.left - 4));
       },
     );
+
+    testWidgets(
+      'PageScaffold banner-to-stage gap respects gap 16 and PreviewStage.candidate centres waiting block by default',
+      (tester) async {
+        window(tester, const Size(390, 844));
+        await show(
+          tester,
+          platform: BridgePlatform.ios,
+          PageScaffold(
+            title: '编辑',
+            gap: AppSpace.s16,
+            banner: const SizedBox(key: ValueKey('top-bar'), height: 44),
+            sticky: const PreviewStage.keyboard(
+              key: ValueKey('stage'),
+              child: SizedBox(width: 200, height: 100),
+            ),
+            children: const [SizedBox(key: ValueKey('body'), height: 100)],
+          ),
+        );
+        final bar = tester.getRect(find.byKey(const ValueKey('top-bar')));
+        final stage = tester.getRect(find.byKey(const ValueKey('stage')));
+        final body = tester.getRect(find.byKey(const ValueKey('body')));
+        expect(stage.top - bar.bottom, closeTo(AppSpace.s16, .5));
+        expect(body.top - stage.bottom, closeTo(AppSpace.s16, .5));
+
+        window(tester, const Size(1200, 800));
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          const SizedBox(
+            width: 500,
+            child: PreviewStage.candidate(
+              key: ValueKey('centered-wait'),
+              loading: true,
+              child: null,
+            ),
+          ),
+        );
+        final stageBox = tester.getRect(
+          find.byKey(const ValueKey('centered-wait')),
+        );
+        final blocks = tester.widgetList<Container>(
+          find.descendant(
+            of: find.byKey(const ValueKey('centered-wait')),
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is Container &&
+                  w.constraints?.maxWidth == 48 &&
+                  w.constraints?.maxHeight == 32,
+            ),
+          ),
+        );
+        expect(blocks.length, 6);
+        final topBlock = tester.getRect(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('centered-wait')),
+                matching: find.byWidgetPredicate(
+                  (w) =>
+                      w is Container &&
+                      w.constraints?.maxWidth == 48 &&
+                      w.constraints?.maxHeight == 32,
+                ),
+              )
+              .first,
+        );
+        expect(topBlock.center.dx, closeTo(stageBox.center.dx, .5));
+      },
+    );
   });
 }

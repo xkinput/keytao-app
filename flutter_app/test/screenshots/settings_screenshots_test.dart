@@ -54,6 +54,47 @@ class _Phone extends ShotController {
     candidatePageSize = 6;
     iosKeyboardEnabled = false;
     if (isAndroid) voiceInput = {..._voice};
+    if (isIos && androidSettings != null) {
+      final s = androidSettings!;
+      androidSettings = AndroidImeInputSettingsDto(
+        hapticsEnabled: s.hapticsEnabled,
+        hapticIntensity: s.hapticIntensity,
+        enterKeyBehavior: s.enterKeyBehavior,
+        keyPreviewEnabled: s.keyPreviewEnabled,
+        longPressDelayMs: s.longPressDelayMs,
+        keyboardHeightScale: s.keyboardHeightScale,
+        deleteSpeed: s.deleteSpeed,
+        englishMode: s.englishMode,
+        backspaceGestureMode: s.backspaceGestureMode,
+        keyboardHeightDp: s.keyboardHeightDp,
+        candidateBarHeightDp: s.candidateBarHeightDp,
+        swipeThresholdDp: s.swipeThresholdDp,
+        keySoundEnabled: s.keySoundEnabled,
+        keySoundVolume: s.keySoundVolume,
+        keyHintVisible: s.keyHintVisible,
+        mnemonicHintsEnabled: s.mnemonicHintsEnabled,
+        flickKeysEnabled: s.flickKeysEnabled,
+        numberRowEnabled: s.numberRowEnabled,
+        candidateFontScale: s.candidateFontScale,
+        doubleSpacePeriodEnabled: s.doubleSpacePeriodEnabled,
+        symbolAutoReturn: s.symbolAutoReturn,
+        phrases: s.phrases,
+        clipboardHistoryEnabled: s.clipboardHistoryEnabled,
+        clipboardHistoryLimit: s.clipboardHistoryLimit,
+        clipboardSuggestionEnabled: s.clipboardSuggestionEnabled,
+        clipboardSuggestionTimeoutSec: s.clipboardSuggestionTimeoutSec,
+        clipboardReturnAfterPaste: s.clipboardReturnAfterPaste,
+        clipboardHideSensitive: s.clipboardHideSensitive,
+        floatingPortraitEnabled: s.floatingPortraitEnabled,
+        floatingPortraitScale: s.floatingPortraitScale,
+        floatingLandscapeEnabled: s.floatingLandscapeEnabled,
+        floatingLandscapeScale: s.floatingLandscapeScale,
+        configPath: 'App Group/group.ink.rea.keytao/keytao/keyboard.yaml',
+        keyboardLayoutJson: s.keyboardLayoutJson,
+        reloadStampPath: s.reloadStampPath,
+        message: s.message,
+      );
+    }
   }
 
   @override

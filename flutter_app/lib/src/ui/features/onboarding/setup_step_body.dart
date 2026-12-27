@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -340,7 +339,7 @@ class _PlainCopyText extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = Text(display, semanticsLabel: plain);
     if (SelectionContainer.maybeOf(context) == null) return text;
-    return _CopyEdit(
+    return CopyEdit(
       edit: (text) => text.replaceAll(_invisibleBreaks, ''),
       child: text,
     );
@@ -405,44 +404,6 @@ class _KeyboardProbeState extends State<_KeyboardProbe> {
       ),
     ],
   );
-}
-
-/// Changes the text copied from [child].
-class _CopyEdit extends StatefulWidget {
-  const _CopyEdit({required this.edit, required this.child});
-  final String Function(String text) edit;
-  final Widget child;
-
-  @override
-  State<_CopyEdit> createState() => _CopyEditState();
-}
-
-class _CopyEditState extends State<_CopyEdit> {
-  late final _delegate = _CopyEditDelegate((text) => widget.edit(text));
-
-  @override
-  void dispose() {
-    _delegate.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      SelectionContainer(delegate: _delegate, child: widget.child);
-}
-
-class _CopyEditDelegate extends MultiSelectableSelectionContainerDelegate {
-  _CopyEditDelegate(this.edit);
-  final String Function(String text) edit;
-
-  @override
-  void ensureChildUpdated(Selectable selectable) {}
-
-  @override
-  SelectedContent? getSelectedContent() {
-    final text = super.getSelectedContent()?.plainText ?? '';
-    return text.isEmpty ? null : SelectedContent(plainText: edit(text));
-  }
 }
 
 class _OperationLogsDialog extends StatefulWidget {
@@ -520,7 +481,7 @@ class _OperationLogsDialogState extends State<_OperationLogsDialog> {
   Widget _line(AppPalette palette, int index, String text) => Padding(
     key: ValueKey(index),
     padding: EdgeInsets.only(top: index == 0 ? 0 : AppSpace.s8),
-    child: _CopyEdit(
+    child: CopyEdit(
       edit: (text) => '$text\n',
       child: Text(
         text,
@@ -571,8 +532,8 @@ class _OperationLogsDialogState extends State<_OperationLogsDialog> {
         builder: (context, constraints) => SizedBox(
           height: _height(context, constraints.maxWidth, max),
           child: SelectionArea(
-            child: _CopyEdit(
-              edit: (text) => text.substring(0, text.length - 1),
+            child: CopyEdit(
+              edit: CopyEdit.stripTrailingNewline,
               child: CustomScrollView(
                 controller: _scroll,
                 anchor: 1,

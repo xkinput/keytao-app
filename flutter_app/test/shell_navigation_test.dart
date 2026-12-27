@@ -530,12 +530,15 @@ void main() {
       // The last box of the page, without the space below it.
       final end = tester
           .getRect(
-            find.descendant(
-              of: find.byKey(PageStorageKey(page.id)),
-              matching: find.byWidgetPredicate(
-                (widget) => widget is Column && widget.spacing == AppSpace.s32,
-              ),
-            ),
+            find
+                .descendant(
+                  of: find.descendant(
+                    of: find.byKey(PageStorageKey(page.id)),
+                    matching: find.byKey(const ValueKey('page-content')),
+                  ),
+                  matching: find.byType(Column),
+                )
+                .first,
           )
           .bottom;
       expect(end, lessThan(bar.top), reason: page.id);

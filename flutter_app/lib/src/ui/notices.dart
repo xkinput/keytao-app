@@ -59,10 +59,8 @@ class PageNotices extends StatelessWidget {
           SchemeUpdateBanner(controller: controller, update: update),
       ],
       if (_error(controller) case final error?)
-        NoticeBanner(
-          tone: Tone.error,
-          title: '操作失败',
-          child: SelectionArea(child: Text(error)),
+        SelectionArea(
+          child: NoticeBanner(tone: Tone.error, title: error),
         ),
     ],
   );
