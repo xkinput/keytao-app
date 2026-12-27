@@ -49,14 +49,7 @@ const release = ReleaseInfoDto(
   name: 'Release',
   publishedAt: '',
   body: 'Release notes',
-  github: PlatformReleaseDto(
-    version: 'gh',
-    downloadUrls: DownloadUrlsDto(android: 'offline-gh', macos: 'offline-gh'),
-  ),
-  gitee: PlatformReleaseDto(
-    version: 'ge',
-    downloadUrls: DownloadUrlsDto(android: 'offline-ge', macos: 'offline-ge'),
-  ),
+  downloadUrl: 'offline-keytao',
 );
 const extracted = <String, Object>{
   'mergedSchemas': ['custom'],
@@ -988,36 +981,6 @@ void main() {
     expect(controller.local?.deployed, isTrue);
   });
 
-  test('source switching keeps fetched releases and never refetches', () async {
-    for (final mobile in [true, false]) {
-      controller.dispose();
-      controller = create(mobile: mobile)..latestRelease = release;
-      core.calls.clear();
-      core.delayReleases = true;
-      var notifiedSource = controller.source;
-      controller.addListener(() => notifiedSource = controller.source);
-      for (final source in ['github', 'gitee']) {
-        controller.selectSource(source);
-        await settle();
-        expect(notifiedSource, source);
-        expect(core.calls, isEmpty);
-        expect(controller.latestRelease, same(release));
-        expect(controller.releaseLoading, isFalse);
-        expect(
-          controller.downloadUrl,
-          source == 'github' ? 'offline-gh' : 'offline-ge',
-        );
-        expect(controller.canInstall, isTrue);
-        expect(controller.changelogBody, 'Release notes');
-      }
-      controller.busy = true;
-      controller.selectSource('github');
-      expect(controller.downloadUrl, 'offline-gh');
-      expect(controller.latestRelease, same(release));
-      expect(core.calls, isEmpty);
-    }
-  });
-
   test('a failed automatic deployment keeps the build and stops retrying', () async {
     controller.dispose();
     controller = create(mobile: false);
@@ -1316,7 +1279,6 @@ void main() {
       expect(controller.appUpdate, isNull);
       expect(controller.error, isNull);
       expect(controller.releaseLoading, isTrue);
-      controller.selectSource('github');
       controller.selectScheme('xmjd');
       core.latestRequests[0].complete(release);
       core.schemeRequests['xmjd']!.complete(
@@ -1453,6 +1415,26 @@ void main() {
     expect(controller.rimeAddons['rime_ice']!.latestVersion, '2');
     expect(controller.addonHasUpdate, isFalse);
     expect(controller.rimeAddons['rime_ice']!.hasUpdate, isFalse);
+  });
+
+  test('a manual update check says why it failed and works again', () async {
+    await controller.refreshState();
+    await settle();
+    core.addonUpdateFails = true;
+    controller.takePendingToast();
+    await controller.refreshSchemeUpdates();
+    await settle();
+    expect(controller.takePendingToast(), isNull, reason: 'in the background');
+    const failed = '检查更新失败：offline add-on update';
+    await controller.checkSchemePackageUpdate('easy_en');
+    expect(controller.takePendingToast(), failed);
+    await controller.refreshSchemeLibrary();
+    expect(controller.takePendingToast(), failed);
+    core.addonUpdateFails = false;
+    await controller.refreshSchemeLibrary();
+    expect(controller.takePendingToast(), isNull);
+    await controller.checkSchemePackageUpdate('easy_en');
+    expect(controller.takePendingToast(), contains('发现新版本 2'));
   });
 
   test('add-on update checks run once per installed scheme per session', () async {

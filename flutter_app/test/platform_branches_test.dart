@@ -499,76 +499,30 @@ void main() {
     expect(await c.openInputMethodSettings(), isTrue);
     expect(await c.open('https://example.com/keytao'), isTrue);
     expect(iosCalls, ['keyboardStatus', 'openSettings', 'openUrl']);
-    const urls = DownloadUrlsDto(windows: 'win', linux: 'linux', ios: 'ios');
     c.latestRelease = const ReleaseInfoDto(
       version: '1',
       name: '',
       publishedAt: '',
       body: '',
-      gitee: PlatformReleaseDto(version: '1', downloadUrls: urls),
+      downloadUrl: 'package',
     );
-    expect(c.downloadUrl, 'ios');
+    expect(c.downloadUrl, 'package');
     expect(await c.install(), isTrue);
-    expect(core.calls, contains('install:ios'));
+    expect(core.calls, contains('install:package'));
     expect(await c.deploy(), isTrue);
     expect(c.local, deployedLocal);
     expect(c.setupReady, isTrue);
     expect(await c.finishOnboarding(), isTrue);
     expect(core.onboardingWrites, 1);
     expect(androidCalls, isEmpty);
-    for (final platform in [BridgePlatform.windows, BridgePlatform.linux]) {
-      final other = AppController(
-        info: BridgeInfo(
-          platform: platform,
-          appVersion: 'test',
-          userRoot: '/isolated',
-        ),
-      )..latestRelease = c.latestRelease;
-      expect(
-        other.downloadUrl,
-        platform == BridgePlatform.windows ? 'win' : 'linux',
-      );
-      other.dispose();
-    }
-    const universal =
-        'https://github.com/xkinput/KeyTao/releases/download/v1.3.35/keytao-v1.3.35.zip';
     c.latestRelease = const ReleaseInfoDto(
       version: 'v1.3.35',
       name: 'KeyTao v1.3.35',
       publishedAt: '',
       body: '',
-      gitee: PlatformReleaseDto(
-        version: 'v1.3.35',
-        downloadUrl: universal,
-        downloadUrls: DownloadUrlsDto(),
-      ),
+      downloadUrl: 'https://dl.keytao.rea.ink/schemes/keytao-v1.3.35.zip',
     );
-    expect(c.downloadUrl, universal);
     expect(c.selectedSchemeAsset, 'keytao-v1.3.35.zip');
-
-    // Legacy multi-platform packages still resolve to the current platform's asset
-    // even if a fallback downloadUrl was populated alongside downloadUrls.
-    c.latestRelease = const ReleaseInfoDto(
-      version: 'v1.3.34',
-      name: 'KeyTao v1.3.34',
-      publishedAt: '',
-      body: '',
-      gitee: PlatformReleaseDto(
-        version: 'v1.3.34',
-        downloadUrl:
-            'https://gitee.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-linux-v1.3.34.zip',
-        downloadUrls: DownloadUrlsDto(
-          linux:
-              'https://gitee.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-linux-v1.3.34.zip',
-          ios:
-              'https://gitee.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-ios-v1.3.34.zip',
-        ),
-      ),
-    );
-    expect(
-      c.downloadUrl,
-      'https://gitee.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-ios-v1.3.34.zip',
-    );
   });
 
   for (final platform in [BridgePlatform.ios, BridgePlatform.android]) {

@@ -7,8 +7,7 @@ import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 
-/// The scheme that the first launch installs, where it comes from and its
-/// version.
+/// The scheme that the first launch installs and its version.
 class SetupSchemePicker extends StatelessWidget {
   const SetupSchemePicker({super.key, required this.controller});
   final AppController controller;
@@ -17,7 +16,6 @@ class SetupSchemePicker extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final editable = !c.busyOutsideDeployment;
-    final sources = c.sourceVersions;
     // Empty until the release is known.
     final file = c.selectedSchemeAsset;
     return Column(
@@ -47,7 +45,7 @@ class SetupSchemePicker extends StatelessWidget {
                       detail: family == c.schemeFamily
                           ? c.releaseVersion ?? (file.isEmpty ? '—' : file)
                           : family == 'keytao'
-                          ? sources[c.source] ?? c.latestRelease?.version ?? '—'
+                          ? c.latestRelease?.version ?? '—'
                           : schemeAssets[family]!,
                       selected: family == c.schemeFamily,
                       onPress: editable
@@ -68,19 +66,6 @@ class SetupSchemePicker extends StatelessWidget {
                 options: xmjdVariantSchemes,
                 value: c.scheme,
                 onChanged: editable ? c.selectScheme : null,
-              ),
-            // Gitee is the usual source: it alone leaves nothing to choose.
-            if (c.scheme == 'keytao' &&
-                (sources.length > 1 || sources.containsKey('github')))
-              SegmentedTile<String>(
-                label: '下载来源',
-                options: {
-                  for (final MapEntry(key: id, value: version)
-                      in sources.entries)
-                    id: '${downloadSources[id]} $version',
-                },
-                value: c.source,
-                onChanged: c.selectSource,
               ),
             _version(context, file),
           ],
@@ -105,7 +90,7 @@ class SetupSchemePicker extends StatelessWidget {
         children: [
           Flexible(
             child: Text(
-              c.releaseVersion ?? c.latestRelease?.version ?? '—',
+              c.releaseVersion ?? '—',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppType.body

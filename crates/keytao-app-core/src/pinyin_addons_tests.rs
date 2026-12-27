@@ -40,8 +40,7 @@ fn package(kind: Package, version: &str) -> RemotePackage {
             Package::Mint => format!("{}/commit/{COMMIT}", kind.source()),
             Package::Frost => kind.source().into(),
         },
-        download_url: "https://example.invalid/fixture.zip".into(),
-        download_bytes: None,
+        file: Default::default(),
     }
 }
 
@@ -177,52 +176,6 @@ fn stage(kind: Package, receipt: &InstallReceipt, version: &str) -> Vec<Installe
         .unwrap();
     assert!(files.iter().all(|file| kind.installable(&file.path)));
     files
-}
-
-#[test]
-fn atom_and_release_redirect_versions_do_not_use_the_api() {
-    let sha = "0123456789abcdef0123456789abcdef01234567";
-    let atom = format!(
-        "<feed><entry><id>tag:github.com,2008:Grit::Commit/{sha}</id><updated>2026-11-14T10:00:00Z</updated></entry><entry><id>invalid</id></entry></feed>"
-    );
-    let mint = crate::rime_mint::package_from_atom(&atom).unwrap();
-    assert_eq!(mint.version, "0123456789ab (2026-11-14)");
-    assert_eq!(
-        mint.download_url,
-        "https://codeload.github.com/Mintimate/oh-my-rime/zip/refs/heads/main"
-    );
-    assert!(mint.source.ends_with(sha));
-    for feed in [
-        "<feed/>",
-        "<feed><entry><id>bad</id></entry></feed>",
-        "<feed><entry><id>tag:github.com,2008:Grit::Commit/short</id><updated>2026-11-14</updated></entry></feed>",
-    ] {
-        assert!(crate::rime_mint::package_from_atom(feed).is_err());
-    }
-    for location in [
-        "/gaboolic/rime-frost/releases/tag/1.0.4",
-        "https://github.com/gaboolic/rime-frost/releases/tag/1.0.4",
-    ] {
-        let frost = crate::rime_frost::package_from_location(location).unwrap();
-        assert_eq!(frost.version, "1.0.4");
-        assert!(
-            frost
-                .download_url
-                .ends_with("/1.0.4/rime-frost-schemas.zip")
-        );
-    }
-    for location in [
-        "https://evil.invalid/gaboolic/rime-frost/releases/tag/1.0.4",
-        "/other/releases/tag/1.0.4",
-        "/gaboolic/rime-frost/releases/tag/../bad",
-        "/gaboolic/rime-frost/releases/tag/1.0.4?x=y",
-        "/gaboolic/rime-frost/releases/tag/1.0.4%2fextra",
-    ] {
-        assert!(
-            crate::rime_frost::package_from_location(location).is_err(),
-            "{location}"
-        );
-    }
 }
 
 #[test]

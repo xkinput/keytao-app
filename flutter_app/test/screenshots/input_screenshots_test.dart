@@ -21,7 +21,7 @@ const _moran = 'local-git-moran';
 class _Core extends ShotCore {
   @override
   Future<ReleaseInfoDto> crateApiCoreFetchLatestRelease() async =>
-      throw '无法连接到下载服务';
+      throw '无法连接下载服务器，请检查网络后重试';
 
   @override
   Future<RimeSyncSettingsDto> crateApiCoreGetRimeSyncSettings() async => _sync;
@@ -47,7 +47,6 @@ class _Controller extends ShotController {
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
-        source: 'gitee',
         version: '2026.09.26',
         active: true,
         hasPackageZip: true,
@@ -104,7 +103,7 @@ class _Controller extends ShotController {
       name: '2026.09.26',
       publishedAt: '',
       body: _news,
-      gitee: latestRelease!.gitee,
+      downloadUrl: latestRelease!.downloadUrl,
     );
     addon = const AddonStatusDto(
       installed: false,

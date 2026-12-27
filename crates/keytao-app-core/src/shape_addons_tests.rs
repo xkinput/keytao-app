@@ -13,8 +13,7 @@ fn package(kind: Package, version: &str) -> RemotePackage {
     RemotePackage {
         version: version.into(),
         source: format!("{}/commit/{COMMIT}", kind.source()),
-        download_url: "https://example.invalid/fixture.zip".into(),
-        download_bytes: None,
+        file: Default::default(),
     }
 }
 
@@ -246,32 +245,6 @@ fn stage(kind: Package, mut receipt: InstallReceipt, version: &str) -> InstallRe
         )
         .unwrap();
     receipt
-}
-
-#[test]
-fn version_lookup_parses_only_the_expected_release_or_commit() {
-    let snow =
-        crate::rime_snow::package_from_location("/rimeinn/rime-snow-pinyin/releases/tag/v0.3.14")
-            .unwrap();
-    assert_eq!(snow.version, "v0.3.14");
-    assert!(snow.download_url.ends_with("/v0.3.14/snow-pinyin.zip"));
-    for url in [
-        "https://evil.invalid/rimeinn/rime-snow-pinyin/releases/tag/v1",
-        "/other/releases/tag/v1",
-        "/rimeinn/rime-snow-pinyin/releases/tag/v1?x=y",
-    ] {
-        assert!(crate::rime_snow::package_from_location(url).is_err());
-    }
-    let atom = format!(
-        "<feed><entry><id>tag:github.com,2008:Grit::Commit/{COMMIT}</id><updated>2026-11-18T00:00:00Z</updated></entry></feed>"
-    );
-    let lssp = crate::rime_lssp::package_from_atom(&atom).unwrap();
-    assert_eq!(lssp.version, "0123456789ab (2026-11-18)");
-    assert!(
-        lssp.download_url
-            .ends_with("/arsenali/rime-triple-pinyin-lssp/zip/refs/heads/main")
-    );
-    assert!(crate::rime_lssp::package_from_atom("<feed/>").is_err());
 }
 
 #[test]

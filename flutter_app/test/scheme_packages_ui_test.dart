@@ -1771,6 +1771,7 @@ void main() {
           name: '',
           publishedAt: '',
           body: '',
+          downloadUrl: '',
         ),
       );
       await settle(tester);

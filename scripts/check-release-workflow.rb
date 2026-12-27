@@ -18,7 +18,7 @@ check(input && input['default'] == '' && input['required'] == false, 'Dispatch d
 check(workflow['permissions'] == { 'contents' => 'read' }, 'Builds must have read-only repository access')
 check(!source.match?(/tauri|pnpm|macos-15-intel/i), 'No legacy Tauri build legs')
 builds = %w[build-desktop build-android build-ios]
-check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release sync-cdn-release]).sort, 'Unexpected job set')
+check(jobs.keys.sort == (builds + %w[prepare build-nix create-release sync-nix-release]).sort, 'Unexpected job set')
 nix = jobs.fetch('build-nix')
 check(nix['if'] == "github.event_name == 'workflow_dispatch'", 'Nix must run only during dispatch pre-runs')
 check(nix['runs-on'] == 'ubuntu-latest' && !nix.key?('needs'), 'Nix must independently repackage the published release')
@@ -32,15 +32,19 @@ release = jobs.fetch('create-release')
 check(release['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'Release must be tag-push-only')
 check(release['needs'].sort == (builds + ['prepare']).sort, 'Release must wait for every build')
 check(release['permissions'] == { 'contents' => 'write' }, 'Release needs contents write access')
-check(release['concurrency'] == { 'group' => 'publish-release-${{ github.ref }}', 'cancel-in-progress' => false }, 'Serialize publication of each tag')
+check(release['concurrency'] == { 'group' => 'sync-keytao-public-cdn', 'cancel-in-progress' => false }, 'Serialize publication with every writer of the CDN index')
+sync_cdn = YAML.safe_load(File.read('.github/workflows/sync-cdn.yml'))
+check(sync_cdn['concurrency'] == release['concurrency'], 'The CDN sync must share the concurrency group of the release')
 check(release['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v8' && s.dig('with', 'merge-multiple') }, 'Release must collect all artifacts')
 release_steps = release.fetch('steps')
 create_index = release_steps.index { |s| s['id'] == 'create' }
 upload_index = release_steps.index { |s| s['run'] == 'gh release upload "$GITHUB_REF_NAME" dist/release-upload/* --clobber' }
 notes_index = release_steps.index { |s| s.fetch('run', '').include?('node scripts/release-download-table.mjs ') }
+cdn_index = release_steps.index { |s| s['run'] == 'node scripts/sync-release-cdn.mjs --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --assets-dir dist/release-upload --sync-index' }
 publish_index = release_steps.index { |s| s['run'] == 'gh release edit "$GITHUB_REF_NAME" --draft=false' }
-check(create_index && upload_index && notes_index && publish_index && create_index < upload_index && upload_index < notes_index && notes_index < publish_index, 'Release must create a draft, upload all assets, add the download table, then publish')
-check([create_index, upload_index, notes_index, publish_index].all? { |i| !release_steps[i].key?('if') && !release_steps[i]['continue-on-error'] }, 'Release steps must run in order and stop on failure')
+order = [create_index, upload_index, notes_index, cdn_index, publish_index]
+check(order.all? && order == order.sort, 'Release must create a draft, upload all assets, add the download table, copy the assets to the CDN, then publish')
+check(order.all? { |i| !release_steps[i].key?('if') && !release_steps[i]['continue-on-error'] }, 'Release steps must run in order and stop on failure')
 check(release_steps[notes_index]['run'].start_with?("set -euo pipefail\n"), 'A failed notes fetch must not overwrite the handwritten notes')
 
 sync_nix = jobs.fetch('sync-nix-release')
@@ -64,15 +68,6 @@ check(sync_commit && !sync_commit.key?('if'), 'Nix release sync must push the ch
 ].each do |command|
   check(sync_commit['run'].include?(command), "Missing Nix sync check/commit command: #{command}")
 end
-
-sync_cdn = jobs.fetch('sync-cdn-release')
-check(sync_cdn['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", 'CDN release sync must be tag-push-only')
-check(sync_cdn['needs'].sort == %w[prepare create-release].sort, 'CDN release sync must wait for published Release')
-check(sync_cdn['runs-on'] == 'ubuntu-latest', 'CDN release sync needs ubuntu-latest runner')
-check(sync_cdn['permissions'] == { 'contents' => 'read' }, 'CDN release sync needs only contents read access')
-check(sync_cdn['concurrency'] == { 'group' => 'sync-cdn-release', 'cancel-in-progress' => false }, 'Serialize CDN release index updates')
-check(sync_cdn['steps'].any? { |s| s['uses'] == 'actions/download-artifact@v8' && s.dig('with', 'merge-multiple') }, 'CDN release sync must collect release artifacts')
-check(sync_cdn['steps'].any? { |s| s.fetch('run', '').include?('node scripts/sync-release-cdn.mjs ') }, 'CDN release sync must run sync-release-cdn.mjs')
 
 paths = source.scan(%r{scripts/[\w.-]+\.(?:sh|ps1|mjs)\b}).uniq
 paths.each { |path| check(File.file?(path), "Missing referenced script: #{path}") }
@@ -157,6 +152,13 @@ mobile_paths.each do |job, artifacts|
   actual = job['steps'].find { |s| s['uses'] == 'actions/upload-artifact@v7' }.dig('with', 'path')
   check(actual.lines.map(&:strip) == artifacts, 'Wrong mobile artifact names')
 end
+names = (expected.values.flat_map(&:last) + mobile_paths.values.flatten).map { |path| File.basename(path).sub(version, '2.3.4') }
+output, status = Open3.capture2e('node', '--input-type=module', '-e', <<~'JS', *names)
+  import { isSupportedInstallAsset } from './scripts/sync-release-cdn.mjs'
+  const missing = process.argv.slice(1).filter(name => !isSupportedInstallAsset(name, 'flutter', '2.3.4'))
+  if (missing.length) throw new Error(`Not copied to the CDN: ${missing}`)
+JS
+check(status.success?, "Every release asset must have a CDN copy: #{output}")
 %w[build-ios-librime.sh build-flutter-ios.sh].each do |script|
   check(ios['steps'].any? { |s| s.fetch('run', '').include?("scripts/#{script}") }, "Missing iOS entrypoint: #{script}")
 end

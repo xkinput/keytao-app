@@ -226,7 +226,6 @@ pub struct OnboardingDto {
 
 pub struct SchemeReleaseDto {
     pub scheme: String,
-    pub source_type: Option<String>,
     pub label: String,
     pub version: String,
     pub name: String,
@@ -325,30 +324,12 @@ pub struct DeployResultDto {
 }
 
 #[derive(serde::Deserialize)]
-pub struct DownloadUrlsDto {
-    pub macos: Option<String>,
-    pub windows: Option<String>,
-    pub linux: Option<String>,
-    pub android: Option<String>,
-    pub ios: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-pub struct PlatformReleaseDto {
-    pub version: String,
-    #[serde(default)]
-    pub download_url: Option<String>,
-    pub download_urls: DownloadUrlsDto,
-}
-
-#[derive(serde::Deserialize)]
 pub struct ReleaseInfoDto {
     pub version: String,
     pub name: String,
     pub published_at: String,
     pub body: String,
-    pub github: Option<PlatformReleaseDto>,
-    pub gitee: Option<PlatformReleaseDto>,
+    pub download_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -1,23 +1,12 @@
-//! Built-in Snow Jiandao package preparation and release discovery.
+//! Built-in Snow Jiandao package preparation.
 
 use crate::{
     Core, CoreError,
     generic_rime::{self, DEFAULT_MAX_EXPANDED_BYTES},
-    wanxiang::RemotePackage,
 };
 use std::fs;
 
 pub const SCHEMA_ID: &str = "snow_jiandao";
-pub(crate) const REPO: &str = "rimeinn/rime-snow-pinyin";
-
-#[cfg(test)]
-pub(crate) fn package_from_location(location: &str) -> Result<RemotePackage, String> {
-    crate::rime_frost::release_package_from_location(location, REPO, "snow-pinyin.zip")
-}
-
-pub(crate) async fn latest_package() -> Result<RemotePackage, String> {
-    crate::rime_frost::latest_release(REPO, "snow-pinyin.zip").await
-}
 
 pub(crate) fn default_custom() -> (String, Vec<u8>) {
     (

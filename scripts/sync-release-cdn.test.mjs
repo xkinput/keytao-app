@@ -217,3 +217,35 @@ test("prunes superseded older alphas and excess historical releases from R2 afte
   assert.ok(storage.objects.has("releases/app/v2.3.0/keytao-app-2.3.0-macos-arm64.dmg"))
   assert.ok(storage.objects.has("releases/app/v2.5.0-alpha.3/keytao-app-2.5.0-alpha.3-macos-arm64.dmg"))
 })
+
+test("a draft release gets its CDN entry from the tag, so an alpha is never stable", async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-draft-rel-test-"))
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(tempDir, "keytao-app-3.1.0-alpha.1-macos-arm64.dmg"), "alpha")
+  const storage = createMemoryStorage()
+  const draft = {
+    tag_name: "v3.1.0-alpha.1",
+    name: "Draft",
+    draft: true,
+    prerelease: false,
+    published_at: null,
+    html_url: "https://github.com/xkinput/keytao-app/releases/tag/untagged-0123456789abcdef",
+    assets: [],
+  }
+  const index = await syncAppReleaseCdn({
+    storage,
+    repo: "xkinput/keytao-app",
+    tag: draft.tag_name,
+    assetsDir: tempDir,
+    fetchImpl: async () => new Response(JSON.stringify([draft]), { status: 200 }),
+  })
+  const [entry] = index.releases
+  assert.equal(entry.prerelease, true)
+  assert.equal(entry.name, "KeyTao (Flutter) v3.1.0-alpha.1")
+  assert.equal(
+    entry.releaseUrl,
+    "https://github.com/xkinput/keytao-app/releases/tag/v3.1.0-alpha.1"
+  )
+  assert.ok(Date.parse(entry.publishedAt))
+  assert.deepEqual(index.latest.flutter, { stable: null, alpha: "v3.1.0-alpha.1" })
+})

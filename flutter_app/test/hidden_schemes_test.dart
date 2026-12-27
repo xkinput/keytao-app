@@ -280,6 +280,25 @@ void main() {
     },
   );
 
+  test('a stored source stays for older Apps and no source is added', () async {
+    for (final stored in [
+      {'download_source': 'github'},
+      <String, Object>{},
+    ]) {
+      api.settings = {...stored};
+      controller.dispose();
+      controller = createController();
+      await controller.loadSchemeSyncState();
+      await controller.setSchemeHidden('txjx', true);
+      expect(api.settings['hidden_schemes'], ['txjx']);
+      expect(api.settings['download_source'], stored['download_source']);
+      expect(
+        api.settings.containsKey('download_source'),
+        stored.containsKey('download_source'),
+      );
+    }
+  });
+
   test(
     'all deployed packages and xmjd variants are protected from hiding',
     () async {

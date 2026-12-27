@@ -111,7 +111,7 @@ Finder segment(String label) => find.text(label).last;
 
 /// Turns the filter of the library off.
 Future<void> showAllSchemes(WidgetTester tester) async {
-  await tester.ensureVisible(find.byKey(const ValueKey('scheme-source')));
+  await tester.ensureVisible(find.byKey(const ValueKey('scheme-update-button')));
   await settle(tester);
   await tester.tap(segment('全部'));
   await settle(tester);
