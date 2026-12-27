@@ -887,7 +887,7 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
     })
 }
 
-pub(crate) const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
 const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const QUICK_ADD_IME_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
