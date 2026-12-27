@@ -1,0 +1,633 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../app/options.dart';
+import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/types.dart';
+import '../../components/components.dart';
+import 'library_widgets.dart';
+import 'submission.dart';
+import 'word_window.dart';
+
+/// Adds or changes a word. False: the word was changed elsewhere meanwhile.
+Future<bool?> showWordEditor(
+  BuildContext context,
+  AppController controller, {
+  required String schemeKey,
+  UserWordDto? entry,
+  required Future<UserWordComparisonDto> Function(String word, String code)
+  lookup,
+}) => showAppDialog<bool>(
+  context,
+  dismissible: false,
+  builder: (_) => WordEditor(
+    controller: controller,
+    schemeKey: schemeKey,
+    entry: entry,
+    lookup: lookup,
+    onChanged: () => controller.markUserWordsChanged(schemeKey),
+  ),
+);
+
+({int valid, int invalid}) _previewRimeDictText(String text) {
+  final lines = const LineSplitter().convert(
+    text.replaceFirst(RegExp(r'^\uFEFF'), ''),
+  );
+  var index = 0;
+  var firstNonBlank = 0;
+  while (firstNonBlank < lines.length &&
+      (lines[firstNonBlank].trim().isEmpty ||
+          lines[firstNonBlank].trimLeft().startsWith('#'))) {
+    firstNonBlank++;
+  }
+  if (firstNonBlank < lines.length && lines[firstNonBlank].trim() == '---') {
+    final end = lines.indexWhere(
+      (line) => line.trim() == '...',
+      firstNonBlank + 1,
+    );
+    if (end == -1) return (valid: 0, invalid: 1);
+    index = end + 1;
+  }
+  var valid = 0;
+  var invalid = 0;
+  for (; index < lines.length; index++) {
+    final trimmed = lines[index].trim();
+    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
+    final raw = lines[index].replaceAll('\r', '');
+    String word;
+    String code;
+    if (raw.contains('\t')) {
+      final parts = raw.split('\t');
+      if (parts.length < 2) {
+        invalid++;
+        continue;
+      }
+      word = parts[0].trim();
+      code = parts[1].trim();
+    } else {
+      final parts = trimmed.split(RegExp(r'\s+'));
+      if (parts.length < 2 || parts.length > 3) {
+        invalid++;
+        continue;
+      }
+      word = parts[0];
+      code = parts[1];
+    }
+    if (word.isEmpty ||
+        code.isEmpty ||
+        RegExp(r'[\t\r\n]').hasMatch(word) ||
+        RegExp(r'\s').hasMatch(code)) {
+      invalid++;
+    } else {
+      valid++;
+    }
+  }
+  return (valid: valid, invalid: invalid);
+}
+
+class WordEditor extends StatefulWidget {
+  const WordEditor({
+    super.key,
+    required this.controller,
+    required this.schemeKey,
+    required this.lookup,
+    required this.onChanged,
+    this.entry,
+    this.quickAdd = false,
+    this.standalone = false,
+    this.sourcePackage,
+    this.schemaId,
+    this.initialWord,
+    this.initialCode,
+  });
+  final AppController controller;
+  final String schemeKey;
+  final Future<UserWordComparisonDto> Function(String word, String code) lookup;
+  final VoidCallback onChanged;
+  final UserWordDto? entry;
+  final bool quickAdd;
+  final bool standalone;
+  final String? sourcePackage;
+  String get packageKey =>
+      sourcePackage ?? controller.userDictionaryPackage(schemeKey);
+  final String? schemaId;
+  final String? initialWord;
+  final String? initialCode;
+
+  @override
+  State<WordEditor> createState() => _WordEditorState();
+}
+
+typedef _SavedWords = ({
+  List<UserWordDto> entries,
+  String summary,
+  AccountUserDto? account,
+  bool explicitConsent,
+});
+
+class _WordEditorState extends State<WordEditor> {
+  late final _word = TextEditingController(
+    text: widget.entry?.word ?? widget.initialWord,
+  );
+  late final _code = TextEditingController(
+    text: widget.entry?.code ?? widget.initialCode,
+  );
+  final _batch = TextEditingController();
+  bool _batchMode = false;
+  AccountUserDto? _draftAccount;
+  bool _draftByDefault = false;
+  bool? _draftChoice;
+  Timer? _debounce;
+  int _request = 0;
+  bool _submitted = false;
+  bool _saving = false;
+  _SavedWords? _pendingDeployment;
+  bool _runtimeWordsPrepared = false;
+  bool _finished = false;
+  String? _completionMessage;
+  String? _error;
+  String? _hint;
+
+  bool get _offerDraft =>
+      widget.entry == null &&
+      widget.controller.canContributeDictionary(
+        widget.packageKey,
+        widget.schemaId ?? widget.schemeKey,
+      );
+
+  String? get _wordError => _word.text.trim().isEmpty
+      ? '请输入词语'
+      : RegExp(r'[\t\r\n]').hasMatch(_word.text)
+      ? '词语不能包含制表符或换行'
+      : null;
+  String? get _codeError => _code.text.isEmpty
+      ? '请输入编码'
+      : RegExp(r'\s').hasMatch(_code.text)
+      ? '编码不能包含空白字符'
+      : null;
+  String? get _batchError {
+    if (_batch.text.trim().isEmpty) return '请输入 Rime dict 格式词条';
+    final summary = _previewRimeDictText(_batch.text);
+    if (summary.valid == 0) return '未识别到有效词条，请使用“词语<Tab>编码”格式';
+    return null;
+  }
+
+  /// Whether closing would lose something. What is saved and only waits for its
+  /// deployment is not lost.
+  bool get _dirty =>
+      _pendingDeployment == null &&
+      !_finished &&
+      (_word.text != (widget.entry?.word ?? widget.initialWord ?? '') ||
+          _code.text != (widget.entry?.code ?? widget.initialCode ?? '') ||
+          _batch.text.trim().isNotEmpty);
+
+  @override
+  void initState() {
+    super.initState();
+    _word.addListener(_lookup);
+    _code.addListener(_lookup);
+    _batch.addListener(_batchChanged);
+    if (_offerDraft) {
+      final account = _draftAccount = widget.controller.accountUser;
+      widget.controller.addListener(_draftAccountChanged);
+      if (account != null) unawaited(_loadDraftPreference(account));
+    }
+    _lookup();
+  }
+
+  void _draftAccountChanged() {
+    final account = widget.controller.accountUser;
+    if (_draftAccount?.id == account?.id) return;
+    setState(() {
+      _draftAccount = account;
+      _draftByDefault = false;
+      // An open form may still contain the previous account's words.
+      _draftChoice = false;
+    });
+  }
+
+  Future<void> _loadDraftPreference(AccountUserDto account) async {
+    try {
+      final enabled = await core.contributionEnabled();
+      if (mounted && _draftAccount?.id == account.id && enabled) {
+        setState(() => _draftByDefault = true);
+      }
+    } catch (_) {
+      // Local entry stays available when the preference cannot be read.
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_draftAccountChanged);
+    _debounce?.cancel();
+    _word.dispose();
+    _code.dispose();
+    _batch.dispose();
+    super.dispose();
+  }
+
+  void _batchChanged() {
+    if (mounted) setState(() => _error = null);
+  }
+
+  void _lookup() {
+    _debounce?.cancel();
+    if (_batchMode) return;
+    final request = ++_request;
+    setState(() {
+      _hint = null;
+      _error = null;
+    });
+    if ((_word.text.isEmpty && _code.text.isEmpty) ||
+        RegExp(r'[\t\r\n]').hasMatch(_word.text) ||
+        RegExp(r'\s').hasMatch(_code.text)) {
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 180), () async {
+      try {
+        final comparison = await widget.lookup(_word.text, _code.text);
+        if (!mounted || request != _request) return;
+        setState(() {
+          _hint = switch (comparison.status) {
+            'identical' => '已在方案中',
+            'code_taken' => '该编码已有：${comparison.words.join('、')}',
+            'word_has_code' => '官方编码：${comparison.codes.join('、')}',
+            _ => null,
+          };
+        });
+      } catch (failure) {
+        if (mounted && request == _request) {
+          setState(() => _error = errorText(failure));
+        }
+      }
+    });
+  }
+
+  Future<void> _submit() async {
+    if (_saving || _finished) return;
+    _debounce?.cancel();
+    _request++;
+    setState(() {
+      _submitted = true;
+      _error = null;
+    });
+    if (_batchMode) {
+      if (_batchError != null) return;
+    } else {
+      if (_wordError != null || _codeError != null) return;
+    }
+    final draftAccount = (_draftChoice ?? _draftByDefault)
+        ? _draftAccount
+        : null;
+    final explicitConsent = _draftChoice == true;
+    setState(() => _saving = true);
+    try {
+      if (widget.standalone) {
+        await quickAddChannel.invokeMethod<void>('setBusy', true);
+      }
+      if (_pendingDeployment case final pending?) {
+        await _deploySaved(pending);
+        return;
+      }
+      final addedEntries = <UserWordDto>[];
+      final String summaryToast;
+      if (_batchMode) {
+        core.BatchAddUserWordsDto? batchResult;
+        final saved = await widget.controller.run(() async {
+          batchResult = await core.addUserWordsBatch(
+            schemeKey: widget.schemeKey,
+            text: _batch.text,
+          );
+          if (batchResult!.addedCount > BigInt.zero) {
+            widget.onChanged();
+          }
+        });
+        if (!saved || batchResult == null) {
+          throw StateError(widget.controller.error ?? '批量添加失败');
+        }
+        final result = batchResult!;
+        if (result.addedCount == BigInt.zero) {
+          if (mounted) {
+            if (result.duplicateCount > BigInt.zero) {
+              setState(() => _error = '全部词条已存在（跳过 ${result.duplicateCount} 条）');
+            } else if (result.invalidLines.isNotEmpty) {
+              setState(() => _error = '格式无效：${result.invalidLines.first}');
+            } else {
+              setState(() => _error = '未识别到有效词条');
+            }
+          }
+          return;
+        }
+        addedEntries.addAll(result.addedEntries);
+        final parts = <String>['已添加 ${result.addedCount} 条自造词'];
+        if (result.duplicateCount > BigInt.zero) {
+          parts.add('跳过重复 ${result.duplicateCount} 条');
+        }
+        if (result.invalidLines.isNotEmpty) {
+          parts.add('忽略无效 ${result.invalidLines.length} 行');
+        }
+        summaryToast = parts.join('，');
+      } else {
+        final entry = widget.entry;
+        if (entry?.word == _word.text && entry?.code == _code.text) {
+          if (mounted) await _close();
+          return;
+        }
+        UserWordMutationDto? result;
+        final saved = await widget.controller.run(() async {
+          result = entry == null
+              ? await core.addUserWord(
+                  schemeKey: widget.schemeKey,
+                  word: _word.text,
+                  code: _code.text,
+                )
+              : await core.updateUserWord(
+                  schemeKey: widget.schemeKey,
+                  id: entry.id,
+                  expectedWord: entry.word,
+                  expectedCode: entry.code,
+                  word: _word.text,
+                  code: _code.text,
+                  weight: entry.weight,
+                );
+          if (!result!.alreadyExists) widget.onChanged();
+        });
+        if (!saved) {
+          throw StateError(widget.controller.error ?? '保存失败');
+        }
+        if (result!.alreadyExists) {
+          if (mounted) setState(() => _error = '已存在');
+          return;
+        }
+        addedEntries.add(
+          UserWordDto(id: 0, word: _word.text, code: _code.text),
+        );
+        summaryToast = '已添加「${_word.text}」';
+      }
+
+      if (!mounted) return;
+      final saved = (
+        entries: addedEntries,
+        summary: summaryToast,
+        account: draftAccount,
+        explicitConsent: explicitConsent,
+      );
+      if (widget.quickAdd) {
+        setState(() => _pendingDeployment = saved);
+        await _deploySaved(saved);
+      } else {
+        await _finishSave(saved);
+      }
+    } catch (failure) {
+      if (!mounted) return;
+      final message = errorText(failure);
+      if (message.contains('Stale user word')) {
+        await _close(false);
+      } else {
+        setState(() => _error = message);
+      }
+    } finally {
+      if (mounted && widget.standalone && !_finished) {
+        await quickAddChannel.invokeMethod<void>('setBusy', false);
+      }
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _deploySaved(_SavedWords saved) async {
+    final controller = widget.controller;
+    if (controller.busy) {
+      setState(() => _error = '词条已保存到本地，请在当前操作完成后重试部署。');
+      return;
+    }
+    if (!_runtimeWordsPrepared) {
+      await core.prepareQuickAddDeploy(
+        packageKey: widget.packageKey,
+        words: saved.entries,
+      );
+      _runtimeWordsPrepared = true;
+    }
+    final deployed = await controller.deployActivePackage(
+      schemeKey: widget.schemeKey,
+      dictionaryPackage: widget.packageKey,
+      dictionarySchema: widget.schemaId,
+    );
+    if (!mounted) return;
+    if (!deployed) {
+      final reason =
+          controller.deploySteps.reversed
+              .where((step) => step.state == DeployStepState.failed)
+              .firstOrNull
+              ?.message ??
+          controller.error ??
+          AppStrings.deployFailed;
+      setState(() => _error = '词条已保存到本地，部署失败：$reason');
+      return;
+    }
+    await _finishSave(saved);
+  }
+
+  Future<void> _close([bool? saved]) async {
+    if (widget.standalone) {
+      await quickAddChannel.invokeMethod<void>('setBusy', false);
+      await quickAddChannel.invokeMethod<void>('close', saved ?? false);
+    } else if (mounted) {
+      Navigator.pop(context, saved);
+    }
+  }
+
+  Future<void> _finishSave(_SavedWords saved) async {
+    _finished = true;
+    if (widget.quickAdd || _batchMode) {
+      widget.controller.showToast(
+        widget.quickAdd ? '${saved.summary}，已部署到目标方案' : saved.summary,
+      );
+    }
+    final account = saved.account;
+    if (account != null && widget.controller.accountUser?.id == account.id) {
+      final draft = draftAddedWords(
+        widget.controller,
+        account,
+        widget.packageKey,
+        widget.schemaId ?? widget.schemeKey,
+        saved.entries,
+        explicitConsent: saved.explicitConsent,
+      );
+      if (widget.standalone) {
+        await draft;
+        if (!mounted) return;
+        await quickAddChannel.invokeMethod<void>('setBusy', false);
+        if (mounted) {
+          setState(
+            () => _completionMessage =
+                widget.controller.takePendingToast() ?? saved.summary,
+          );
+        }
+        return;
+      }
+      unawaited(draft);
+    }
+    if (mounted) await _close(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_completionMessage case final message?) {
+      return EditorPane(
+        window: true,
+        title: _title,
+        actions: [
+          AppButton(
+            '完成',
+            rank: ButtonRank.primary,
+            onPress: () => _close(true),
+          ),
+        ],
+        child: Text(message),
+      );
+    }
+    final canEdit = !_saving && _pendingDeployment == null;
+    final pane = EditorPane(
+      window: widget.standalone,
+      title: _title,
+      actions: [
+        AppButton(
+          AppStrings.cancel,
+          onPress: _saving
+              ? null
+              : widget.standalone
+              ? _close
+              : () => EditGuard.close(context),
+        ),
+        AppButton(
+          _pendingDeployment != null
+              ? (_saving ? '正在部署…' : '重试部署')
+              : widget.quickAdd
+              ? '添加并部署'
+              : '保存',
+          rank: ButtonRank.primary,
+          busy: _saving,
+          onPress: _submit,
+        ),
+      ],
+      child: _fields(context, canEdit),
+    );
+    return widget.standalone
+        ? pane
+        : EditGuard(dirty: _dirty, locked: _saving, child: pane);
+  }
+
+  String get _title => widget.quickAdd
+      ? '快捷添加自造词'
+      : widget.entry == null
+      ? '添加自造词'
+      : '编辑自造词';
+
+  Widget _fields(BuildContext context, bool canEdit) {
+    final muted = AppPalette.of(context).muted;
+    final schema = widget.schemaId;
+    final preview = _batchMode ? _previewRimeDictText(_batch.text) : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s16,
+      children: [
+        if (widget.quickAdd)
+          Text(
+            '目标方案：${widget.controller.packageDisplayName(widget.schemeKey)}'
+            '${schema != null && schema.isNotEmpty ? '（$schema）' : ''}',
+            style: AppType.body.copyWith(color: muted),
+          ),
+        if (widget.entry == null)
+          Segmented<bool>(
+            label: '添加方式',
+            full: true,
+            options: const {false: '单个添加', true: '批量添加（Rime 格式）'},
+            value: _batchMode,
+            onChanged: canEdit
+                ? (batch) => setState(() {
+                    _batchMode = batch;
+                    _submitted = false;
+                    _error = null;
+                    if (batch) _hint = null;
+                  })
+                : null,
+          ),
+        if (_batchMode)
+          AppTextField(
+            key: const ValueKey('batch'),
+            label: 'Rime 词库文本',
+            placeholder: '每行一条，支持 Rime dict 格式（Tab 分隔）：\n词语\t编码\t权重(可选)\n自动跳过 --- ... 头部和 # 注释行',
+            controller: _batch,
+            autofocus: true,
+            enabled: canEdit,
+            lines: 5,
+            error: _submitted ? _batchError : null,
+            note: preview == null || _batch.text.trim().isEmpty
+                ? null
+                : '已识别 ${preview.valid} 条词条'
+                      '${preview.invalid > 0 ? '，${preview.invalid} 行格式无效将被忽略' : ''}',
+          )
+        else ...[
+          _wordAndCode(canEdit),
+          if (_hint case final hint?)
+            Text(hint, style: AppType.caption.copyWith(color: muted)),
+        ],
+        if (_offerDraft)
+          AppCheckbox(
+            label: '自动提交到 KeyTao 加词网站',
+            description: _draftAccount == null
+                ? '登录或注册后可创建公共草稿。当前可以直接保存到本地。'
+                : '勾选后将本次新增词条加入公共草稿，确认后送审。',
+            value: _draftChoice ?? _draftByDefault,
+            onChanged: _draftAccount != null && canEdit
+                ? (value) => setState(() => _draftChoice = value)
+                : null,
+          ),
+        if (_error case final error?)
+          NoticeBanner(tone: Tone.error, title: error),
+      ],
+    );
+  }
+
+  Widget _wordAndCode(bool canEdit) {
+    final word = AppTextField(
+      key: const ValueKey('word'),
+      label: '词语',
+      controller: _word,
+      autofocus: true,
+      enabled: canEdit,
+      textInputAction: TextInputAction.done,
+      onSubmitted: (_) => _submit(),
+      error: _submitted ? _wordError : null,
+    );
+    final code = AppTextField(
+      key: const ValueKey('code'),
+      label: '编码',
+      controller: _code,
+      enabled: canEdit,
+      textInputAction: TextInputAction.done,
+      onSubmitted: (_) => _submit(),
+      error: _submitted ? _codeError : null,
+    );
+    return LayoutBuilder(
+      builder: (context, box) => box.maxWidth < 400
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s16,
+              children: [word, code],
+            )
+          : Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: AppSpace.s12,
+              children: [
+                Expanded(child: word),
+                Expanded(child: code),
+              ],
+            ),
+    );
+  }
+}

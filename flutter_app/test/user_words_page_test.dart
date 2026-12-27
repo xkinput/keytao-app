@@ -1,0 +1,348 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/features/library/user_word_row.dart';
+import 'package:keytao/src/ui/shell_frame.dart';
+import 'package:keytao/src/ui/theme.dart';
+import 'package:keytao/src/ui/user_words.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'words_fixture.dart';
+
+class _WordsCore implements RustLibApi {
+  _WordsCore(this.words);
+  List<UserWordDto> words;
+  final deleted = <String>[];
+  final updated = <String>[];
+  final confirmed = <Object?>[];
+  final submitted = <String>[];
+  Completer<void>? saveGate;
+  Object? deleteFailure;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    final named = invocation.namedArguments;
+    switch (invocation.memberName) {
+      case #crateApiCoreListUserWords:
+        return Future.value(List.of(words));
+      case #crateApiCoreCompareUserWords:
+        return Future.value([
+          for (final word in words)
+            UserWordComparisonDto(
+              entry: word,
+              status: 'none',
+              words: const [],
+              codes: const [],
+            ),
+        ]);
+      case #crateApiCoreLookupUserWord:
+        return Future.value(
+          UserWordComparisonDto(
+            entry: words.first,
+            status: 'none',
+            words: const [],
+            codes: const [],
+          ),
+        );
+      case #crateApiCoreDeleteUserWord:
+        if (deleteFailure case final failure?)
+          return Future<void>.error(failure);
+        deleted.add(named[#expectedWord] as String);
+        words = [
+          for (final word in words)
+            if (word.word != named[#expectedWord]) word,
+        ];
+        return Future<void>.value();
+      case #crateApiCoreUpdateUserWord:
+        updated.add(named[#word] as String);
+        return (saveGate?.future ?? Future<void>.value()).then(
+          (_) => const UserWordMutationDto(alreadyExists: false),
+        );
+      case #crateApiCoreReleaseUserWordsStockCache:
+        return Future<void>.value();
+      case #crateApiCoreAccountPendingWords:
+        return Future.value('[]');
+      case #crateApiCoreAccountPrepareSubmission:
+        final request =
+            jsonDecode(named[#entriesJson] as String) as Map<String, dynamic>;
+        return Future.value(
+          jsonEncode({
+            'account_id': 1,
+            'items': request['entries'],
+            'already_pending': [],
+            'already_published': [],
+            'conflicts': [],
+            'warnings': [
+              {'message': '请核对编码'},
+            ],
+          }),
+        );
+      case #crateApiCoreAccountSubmitWords:
+        final preview =
+            jsonDecode(named[#previewJson] as String) as Map<String, dynamic>;
+        submitted.add(jsonEncode(preview['items']));
+        return Future.value(
+          jsonEncode({'status': 'Submitted', 'items': preview['items']}),
+        );
+      default:
+        throw StateError('Unexpected bridge call: ${invocation.memberName}');
+    }
+  }
+}
+
+class _Controller extends AppController {
+  _Controller(this.core, BridgePlatform platform)
+    : super(
+        info: BridgeInfo(
+          platform: platform,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+      );
+  final _WordsCore core;
+
+  @override
+  void scheduleUserDictionaryPull() {}
+
+  @override
+  void scheduleUserDictionarySync() {}
+
+  @override
+  Future<void> reloadAccountSession({bool checkSchemeProfile = true}) async {}
+
+  @override
+  Future<bool> syncUserDictionary({
+    UserDictionarySyncDto? confirmedDeletions,
+    bool automatic = false,
+    bool blockUi = true,
+  }) async {
+    core.confirmed.add(confirmedDeletions);
+    if (confirmedDeletions != null) pendingDictionarySync = null;
+    return true;
+  }
+}
+
+List<UserWordDto> _words(int count) => [
+  for (var i = 0; i < count; i++) UserWordDto(id: i, word: '词$i', code: 'c$i'),
+];
+
+void main() {
+  late _WordsCore core;
+  late _Controller controller;
+
+  void start(List<UserWordDto> words, {BridgePlatform? platform}) {
+    core = _WordsCore(words);
+    RustLib.initMock(api: core);
+    controller = _Controller(core, platform ?? BridgePlatform.linux)
+      ..accountUser = const AccountUserDto(id: 1)
+      ..installedPackages = const [
+        InstalledPackageDto(
+          schemeKey: 'keytao',
+          active: true,
+          hasPackageZip: true,
+          source: 'official',
+        ),
+      ];
+  }
+
+  tearDown(() {
+    controller.dispose();
+    RustLib.dispose();
+  });
+
+  /// The page above the main ones, as the App opens it.
+  Future<void> openInShell(WidgetTester tester) async {
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: controller.info.platform,
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => openUserWords(context, controller),
+            child: const Text('打开'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(find.text('自造词'), findsOneWidget);
+  }
+
+  for (final size in const [
+    Size(320, 700),
+    Size(390, 844),
+    Size(700, 800),
+    Size(1000, 800),
+    Size(1440, 900),
+  ]) {
+    testWidgets('20000 words are built lazily at ${size.width.toInt()}', (
+      tester,
+    ) async {
+      start(_words(20000));
+      useWideWindow(tester, size);
+      await openInShell(tester);
+      final rows = find.byType(UserWordRow, skipOffstage: false);
+      expect(rows.evaluate().length, inInclusiveRange(5, 60));
+
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -9000));
+      await tester.pumpAndSettle();
+      expect(find.text('词0'), findsNothing);
+      expect(rows.evaluate().length, inInclusiveRange(5, 60));
+      // Beside the list or in a bar below it: submitting stays in reach.
+      expect(find.text('检测并提交（500）').hitTestable(), findsOneWidget);
+    });
+  }
+
+  testWidgets('leaving through the navigation writes a pending deletion', (
+    tester,
+  ) async {
+    start(_words(3));
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.bySemanticsLabel('删除 词1'));
+    await tester.pump();
+    expect(core.deleted, isEmpty);
+
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    expect(find.text('自造词'), findsNothing);
+    expect(core.deleted, ['词1']);
+    expect(controller.busy, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a deletion that fails after leaving is reported', (
+    tester,
+  ) async {
+    start(_words(3));
+    core.deleteFailure = StateError('磁盘已满');
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.bySemanticsLabel('删除 词1'));
+    await tester.pump();
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    expect(controller.error, contains('磁盘已满'));
+    expect(controller.operationLogs.join('\n'), contains('磁盘已满'));
+  });
+
+  testWidgets('a changed form outlives its page and can still be saved', (
+    tester,
+  ) async {
+    start(_words(3));
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.bySemanticsLabel(RegExp('^词1，')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText).at(1), '改过的词');
+    core.saveGate = Completer<void>();
+
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    expect(find.text('编辑自造词'), findsOneWidget);
+    expect(find.text('改过的词'), findsOneWidget);
+
+    await tester.tap(find.text('保存'));
+    await tester.pump();
+    // While it is written neither Escape nor the back button closes it.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.binding.handlePopRoute();
+    await pumpAWhile(tester);
+    expect(find.text('编辑自造词'), findsOneWidget);
+    expect(find.text('放弃未保存的修改？'), findsNothing);
+
+    core.saveGate!.complete();
+    await tester.pumpAndSettle();
+    expect(core.updated, ['改过的词']);
+    expect(find.text('编辑自造词'), findsNothing);
+    controller.onPause();
+  });
+
+  for (final (name, leave) in [
+    ('取消', (WidgetTester tester) => tester.tap(find.text('取消'))),
+    (
+      'Escape',
+      (WidgetTester tester) async =>
+          tester.sendKeyEvent(LogicalKeyboardKey.escape),
+    ),
+    (
+      'the back button',
+      (WidgetTester tester) => tester.binding.handlePopRoute(),
+    ),
+  ]) {
+    testWidgets('$name asks before it drops a changed form', (tester) async {
+      start(_words(3), platform: BridgePlatform.android);
+      useWideWindow(tester, const Size(390, 844));
+      await openInShell(tester);
+      await tester.tap(find.bySemanticsLabel(RegExp('^词1，')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText).at(1), '改过的词');
+      await tester.pump();
+
+      await leave(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('放弃未保存的修改？'), findsOneWidget);
+      await tester.tap(find.text('取消').last);
+      await tester.pumpAndSettle();
+      expect(find.text('改过的词'), findsOneWidget);
+
+      await leave(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('放弃'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑自造词'), findsNothing);
+      expect(core.updated, isEmpty);
+    });
+  }
+
+  testWidgets('deletions confirmed after the page closed are still synced', (
+    tester,
+  ) async {
+    start(_words(3));
+    useWideWindow(tester);
+    await openInShell(tester);
+    final pending = controller.pendingDictionarySync = UserDictionarySyncDto(
+      fileName: 'words',
+      count: BigInt.one,
+      message: '',
+      pending: true,
+      localDeletions: const [UserDictionaryDeletionDto(word: '词1', code: 'c1')],
+      serverDeletions: const [],
+    );
+    controller.showToast('sync');
+    await tester.pumpAndSettle();
+    expect(find.text('确认同步删除'), findsOneWidget);
+    core.confirmed.clear();
+
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除并同步'));
+    await tester.pumpAndSettle();
+    expect(core.confirmed, [pending]);
+  });
+
+  testWidgets('a submission confirmed after the page closed is still sent', (
+    tester,
+  ) async {
+    start(_words(1));
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.text('检测并提交（1）'));
+    await tester.pumpAndSettle();
+    expect(find.text('警告 1'), findsOneWidget);
+    expect(core.submitted, isEmpty);
+
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(core.submitted, hasLength(1));
+    expect(controller.takePendingToast(), '已提交审核 1 条');
+  });
+}

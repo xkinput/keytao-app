@@ -1,0 +1,36 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// A window with the 加词平台 card beside the list.
+void useWideWindow(WidgetTester tester, [Size size = const Size(1200, 900)]) {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.reset);
+}
+
+/// Chooses [name] in the select with [label]. Pumps for a fixed time: a page
+/// with running work never settles.
+Future<void> pick(WidgetTester tester, String label, String name) async {
+  await tester.tap(
+    find.byWidgetPredicate((w) => w is AppSelect && w.label == label),
+  );
+  await pumpAWhile(tester);
+  await tester.tap(find.text(name).last);
+  await pumpAWhile(tester);
+}
+
+/// Lets half a second pass, also on a page with running work, which never
+/// settles.
+Future<void> pumpAWhile(WidgetTester tester) async {
+  for (var frame = 0; frame < 10; frame++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+AppCheckbox checkbox(WidgetTester tester) =>
+    tester.widget<AppCheckbox>(find.byType(AppCheckbox));
+
+extension CheckboxState on AppCheckbox {
+  bool get enabled => onChanged != null;
+}

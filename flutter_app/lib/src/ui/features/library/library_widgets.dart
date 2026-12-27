@@ -1,0 +1,263 @@
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:material_ui/material_ui.dart';
+
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import '../../theme.dart' show appFontFallback;
+
+/// [style] for the keys of an input code.
+TextStyle codeStyle(BuildContext context, [TextStyle style = AppType.body]) =>
+    style.copyWith(
+      fontFamily: 'Menlo',
+      fontFamilyFallback: [
+        'Consolas',
+        'monospace',
+        ...appFontFallback(context),
+      ],
+    );
+
+/// Keeps a form open until its changes are saved or given up: the back button
+/// of a phone, Escape and [close] ask first.
+class EditGuard extends StatelessWidget {
+  const EditGuard({
+    super.key,
+    required this.dirty,
+    this.locked = false,
+    required this.child,
+  });
+  final bool dirty;
+
+  /// While something is being written.
+  final bool locked;
+  final Widget child;
+
+  static void close(BuildContext context) => Navigator.maybePop(context);
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !dirty && !locked,
+    onPopInvokedWithResult: (popped, _) async {
+      if (popped || locked) return;
+      final route = ModalRoute.of(context);
+      final leave = await confirm(
+        context,
+        title: '放弃未保存的修改？',
+        ok: '放弃',
+        danger: true,
+      );
+      if (leave && context.mounted && route?.isCurrent == true) {
+        Navigator.pop(context);
+      }
+    },
+    child: CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () => close(context),
+      },
+      child: child,
+    ),
+  );
+}
+
+/// A form in a dialog of the App, or alone in a small window of its own.
+class EditorPane extends StatelessWidget {
+  const EditorPane({
+    super.key,
+    this.window = false,
+    required this.title,
+    this.actions = const [],
+    required this.child,
+  });
+  final bool window;
+  final String title;
+  final List<Widget> actions;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!window) {
+      return DialogPane(title: title, actions: actions, child: child);
+    }
+    final palette = AppPalette.of(context);
+    return SafeArea(
+      child: DefaultTextStyle.merge(
+        style: AppType.body.copyWith(color: palette.ink),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpace.s16,
+                AppSpace.s16,
+                AppSpace.s16,
+                AppSpace.s8,
+              ),
+              child: Semantics(
+                header: true,
+                child: Text(title, style: AppType.title),
+              ),
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(
+                  AppSpace.s16,
+                  AppSpace.s4,
+                  AppSpace.s16,
+                  AppSpace.s24,
+                ),
+                child: child,
+              ),
+            ),
+            if (actions.isNotEmpty)
+              ToastDock(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpace.s16,
+                    vertical: AppSpace.s12,
+                  ),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: palette.line)),
+                  ),
+                  child: ActionBar(
+                    alignment: WrapAlignment.end,
+                    children: actions,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The box of an [AppCheckbox] without its text, for a line that already has
+/// one.
+class TickBox extends StatelessWidget {
+  const TickBox({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+  final String label;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  /// The box itself; the area to press is larger.
+  static const box = 20.0;
+  static double sizeOf(BuildContext context) =>
+      AppDensity.of(context).isTouch ? 44 : 32;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Pressable(
+      label: label,
+      button: false,
+      bounce: false,
+      checked: value,
+      radius: AppRadius.xs,
+      onPress: onChanged == null ? null : () => onChanged!(!value),
+      builder: (context, state) => SizedBox.square(
+        dimension: sizeOf(context),
+        child: Center(
+          child: Opacity(
+            opacity: state == PressState.disabled ? .4 : 1,
+            child: Container(
+              width: box,
+              height: box,
+              alignment: Alignment.center,
+              padding: EdgeInsets.zero,
+              decoration: AppDecoration(
+                gradient: value ? AppPalette.accentFill : null,
+                color: state == PressState.hovered ? palette.hover : null,
+                border: value ? null : palette.controlBorder,
+                radius: AppRadius.xs,
+              ),
+              child: value
+                  ? const Icon(
+                      AppIcons.check,
+                      size: AppIconSize.small,
+                      color: AppPalette.onAccent,
+                    )
+                  : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The surface of an [AppCard] around lines that are built while they scroll.
+class SliverCard extends StatelessWidget {
+  const SliverCard({super.key, required this.sliver});
+  final Widget sliver;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return DecoratedSliver(
+      decoration: AppDecoration(
+        color: palette.surfaceFill,
+        border: palette.line,
+        highlight: palette.highlight,
+        radius: AppRadius.lg,
+      ),
+      sliver: SliverPadding(
+        padding: const EdgeInsets.all(AppDecoration.borderWidth),
+        sliver: sliver,
+      ),
+    );
+  }
+}
+
+/// One line of a [SliverCard]: parted from the one before, cut round at the
+/// ends of the card.
+class SliverCardLine extends StatelessWidget {
+  const SliverCardLine({
+    super.key,
+    required this.first,
+    required this.last,
+    required this.child,
+  });
+  final bool first, last;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
+    final line = Container(
+      decoration: BoxDecoration(
+        border: first
+            ? null
+            : Border(top: BorderSide(color: AppPalette.of(context).line)),
+      ),
+      child: child,
+    );
+    if (!first && !last) return line;
+    return ClipRRect(
+      borderRadius: BorderRadius.vertical(
+        top: first ? round : Radius.zero,
+        bottom: last ? round : Radius.zero,
+      ),
+      child: line,
+    );
+  }
+}
+
+/// The names of the columns above a list.
+class ColumnName extends StatelessWidget {
+  const ColumnName(this.name, {super.key, this.align});
+  final String name;
+  final TextAlign? align;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    name,
+    textAlign: align,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: AppType.label.copyWith(color: AppPalette.of(context).muted),
+  );
+}

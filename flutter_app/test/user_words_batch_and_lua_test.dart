@@ -3,16 +3,17 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/user_words.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;
+import 'words_fixture.dart';
 
 class _BatchLuaCore extends FakeCore {
   static const packages = [
@@ -215,7 +216,7 @@ void main() {
     },
   );
 
-  testWidgets('iOS presents a centered add-word dialog at phone width', (tester) async {
+  testWidgets('iOS adds a word inside the App', (tester) async {
     controller.dispose();
     controller = AppController(info: const BridgeInfo(
       platform: BridgePlatform.ios, appVersion: 'test', userRoot: '/isolated/keytao',
@@ -225,7 +226,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await openQuickAdd(tester);
-    expect(find.byType(FDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(core.addedSingles, isEmpty);
@@ -332,10 +333,10 @@ void main() {
 
       expect(find.text('快捷添加自造词'), findsOneWidget);
       expect(find.text('提交到加词平台'), findsNothing);
-      expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isFalse);
+      expect(checkbox(tester).value, isFalse);
       expect(find.text('添加并部署'), findsOneWidget);
 
-      await tester.tap(find.text('批量添加（Rime 格式）'));
+      await tester.tap(find.text('批量添加（Rime 格式）').last);
       await tester.pumpAndSettle();
 
       const rimeText =
@@ -373,9 +374,8 @@ void main() {
     tester,
   ) async {
     await openQuickAdd(tester);
-    final checkbox = tester.widget<FCheckbox>(find.byType(FCheckbox));
-    expect(checkbox.enabled, isFalse);
-    expect(checkbox.value, isFalse);
+    expect(checkbox(tester).enabled, isFalse);
+    expect(checkbox(tester).value, isFalse);
     expect(find.textContaining('登录或注册'), findsOneWidget);
     await saveQuickAdd(tester);
     expect(core.addedSingles.single, ('keytao', '合成词', 'hcce'));
@@ -388,7 +388,7 @@ void main() {
     controller.accountUser = const AccountUserDto(id: 7, name: 'tester');
     core.automaticDrafts = true;
     await openQuickAdd(tester);
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isTrue);
+    expect(checkbox(tester).value, isTrue);
     await tester.tap(find.text('自动提交到 KeyTao 加词网站'));
     await saveQuickAdd(tester);
     expect(core.addedSingles, hasLength(1));
@@ -438,11 +438,11 @@ void main() {
     core.automaticDrafts = true;
     controller.accountUser = const AccountUserDto(id: 7);
     await openQuickAdd(tester);
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isTrue);
+    expect(checkbox(tester).value, isTrue);
     controller.accountUser = const AccountUserDto(id: 8);
     controller.showToast('account changed');
     await tester.pumpAndSettle();
-    expect(tester.widget<FCheckbox>(find.byType(FCheckbox)).value, isFalse);
+    expect(checkbox(tester).value, isFalse);
     await saveQuickAdd(tester);
     expect(core.drafts, isEmpty);
     expect(core.addedSingles, hasLength(1));
@@ -456,7 +456,7 @@ void main() {
         core.deployFailure = 'dictionary read error';
         await openQuickAdd(tester);
         if (batch) {
-          await tester.tap(find.text('批量添加（Rime 格式）'));
+          await tester.tap(find.text('批量添加（Rime 格式）').last);
           await tester.pumpAndSettle();
           await tester.enterText(
             find.byType(EditableText).first,
@@ -470,7 +470,7 @@ void main() {
         expect(find.textContaining('dictionary read error'), findsOneWidget);
         expect(find.text('重试部署'), findsOneWidget);
         expect(
-          tester.widget<FCheckbox>(find.byType(FCheckbox)).enabled,
+          checkbox(tester).enabled,
           isFalse,
         );
         expect(core.drafts, isEmpty);
@@ -514,7 +514,7 @@ void main() {
     await openQuickAdd(tester, schema: 'rime_ice');
 
     expect(find.text('快捷添加自造词'), findsOneWidget);
-    expect(find.byType(FCheckbox), findsNothing);
+    expect(find.byType(AppCheckbox), findsNothing);
     expect(find.text('自动提交到 KeyTao 加词网站'), findsNothing);
     expect(find.text('添加并部署'), findsOneWidget);
   });
