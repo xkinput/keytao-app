@@ -311,27 +311,12 @@ class _DictionaryEditorState extends _DictionaryLogic {
                     : SizedBox(width: 200, child: select),
             ],
           );
-    // An AppSearchField with Enter, and off while a change is written.
-    final search = AppTextField(
+    final search = AppSearchField(
       label: '搜索词语或编码',
-      hideLabel: true,
-      placeholder: '搜索词语或编码',
-      icon: AppIcons.search,
       controller: _search,
       enabled: _ready,
-      textInputAction: TextInputAction.search,
       onChanged: (_) => _searchChanged(),
       onSubmitted: (_) => _searchNow(),
-      trailing: _search.text.isEmpty || !_ready
-          ? null
-          : AppIconButton(
-              AppIcons.x,
-              label: '清除搜索',
-              onPress: () {
-                _search.clear();
-                _searchChanged();
-              },
-            ),
     );
     final filters = [
       AppSelect<String>(

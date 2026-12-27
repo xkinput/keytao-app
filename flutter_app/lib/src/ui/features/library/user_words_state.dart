@@ -46,9 +46,6 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   int _request = 0;
   int _loadedRevision = -1;
 
-  /// The text of the search that the page shows or waits for.
-  String _searched = '';
-
   @override
   void initState() {
     super.initState();
@@ -304,8 +301,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     _stockDebounce?.cancel();
     final request = ++_stockRequest;
     final scheme = _scheme;
-    _searched = _search.text;
-    final query = _searched.trim();
+    final query = _search.text.trim();
     setState(() {
       _stockWords = [];
       _searchingStock =

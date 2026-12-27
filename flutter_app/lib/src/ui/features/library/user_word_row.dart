@@ -165,8 +165,7 @@ class UserWordRow extends StatelessWidget {
                 alignment: AlignmentDirectional.centerEnd,
                 // As high as the line, not as the list.
                 height: _height(context, columns),
-                // The tooltip of a button takes a long press on its own node.
-                child: MergeSemantics(child: action),
+                child: action,
               ),
             ],
           ),

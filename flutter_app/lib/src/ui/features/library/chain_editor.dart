@@ -7,7 +7,6 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'code_field.dart';
 import 'library_widgets.dart';
 import 'sortable_lines.dart';
 
@@ -346,10 +345,12 @@ class _ChainEditorState extends State<ChainEditor> {
     return [
       if (index < 0 && _targetCode == widget.code)
         Text('「${widget.focusWord}」没有固定词条，可在此编码下插入新词。', style: AppType.body),
-      CodeField(
+      AppTextField(
         key: const ValueKey('insertion-code'),
         label: '目标编码',
         controller: _target,
+        autocorrect: false,
+        keyboardType: TextInputType.visiblePassword,
         enabled: !_saving,
         error: _targetError,
         onChanged: _changeTargetCode,
@@ -564,25 +565,17 @@ class _WordInputState extends State<_WordInput> {
             widget.about,
             style: AppType.body.copyWith(color: AppPalette.of(context).muted),
           ),
-          if (widget.code)
-            CodeField(
-              label: widget.label,
-              controller: _text,
-              autofocus: true,
-              error: error,
-              onChanged: (_) => setState(() {}),
-              onSubmitted: (_) => _submit(),
-            )
-          else
-            AppTextField(
-              label: widget.label,
-              controller: _text,
-              autofocus: true,
-              textInputAction: TextInputAction.done,
-              error: error,
-              onChanged: (_) => setState(() {}),
-              onSubmitted: (_) => _submit(),
-            ),
+          AppTextField(
+            label: widget.label,
+            controller: _text,
+            autofocus: true,
+            autocorrect: !widget.code,
+            keyboardType: widget.code ? TextInputType.visiblePassword : null,
+            textInputAction: TextInputAction.done,
+            error: error,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _submit(),
+          ),
         ],
       ),
     );

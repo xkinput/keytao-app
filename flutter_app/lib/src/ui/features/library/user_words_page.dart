@@ -217,10 +217,7 @@ class _UserWordsPageState extends _UserWordsLogic {
     final search = AppSearchField(
       label: '搜索词语或编码',
       controller: _search,
-      // Called for a moved caret too.
-      onChanged: (_) {
-        if (_search.text != _searched) _searchChanged();
-      },
+      onChanged: (_) => _searchChanged(),
     );
     final conflicts = AppFilterChip(
       label: '仅看冲突',
