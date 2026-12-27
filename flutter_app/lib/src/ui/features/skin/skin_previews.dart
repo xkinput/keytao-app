@@ -48,11 +48,9 @@ class SkinKeyboard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = values.controller;
-    // A desktop has no keyboard settings of its own.
-    final keyboard = c.isMobile
-        ? null
-        : c.keyboards.where((keyboard) => keyboard.current).firstOrNull ??
-              c.keyboards.firstOrNull;
+    final keyboard =
+        c.keyboards.where((keyboard) => keyboard.current).firstOrNull ??
+        c.keyboards.firstOrNull;
     return CandidatePanelPreview(
       userRoot: c.info.userRoot,
       fontCatalog: SystemFontCatalog.forController(c),
@@ -208,7 +206,8 @@ class _SkinSwitchedStageState extends State<SkinSwitchedStage> {
         child: Flex(
           direction: axis,
           mainAxisSize: MainAxisSize.min,
-          spacing: AppSpace.s24,
+          // SkinCandidates carries 8 px padding on each side (8 + 8 + 8 = 24).
+          spacing: _see == _See.candidates ? AppSpace.s8 : AppSpace.s16,
           children: children,
         ),
       ),
