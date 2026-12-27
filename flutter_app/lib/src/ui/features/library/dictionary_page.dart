@@ -176,12 +176,12 @@ class _DictionaryEditorState extends _DictionaryLogic {
 
   Widget _browser(BuildContext context) {
     final deploy = _needsDeploy ? '重试部署' : '重新部署词库';
-    final compact = WidthClass.of(context) == WidthClass.compact;
+    final width = MediaQuery.sizeOf(context).width;
+    final large = largeText(context);
+    final compact =
+        WidthClass.of(context) == WidthClass.compact || large && width < 1000;
     // A phone has room for the words of one action.
-    final room =
-        compact &&
-        MediaQuery.sizeOf(context).width >= 360 &&
-        MediaQuery.textScalerOf(context).scale(1) <= 1.2;
+    final room = compact && width >= 360 && !large;
     final rank = _needsDeploy ? ButtonRank.primary : null;
     return PageWithBar(
       bar: _pager(),
@@ -268,32 +268,40 @@ class _DictionaryEditorState extends _DictionaryLogic {
       for (final p in c.isolatedPackages) p.packageKey,
       for (final p in c.installedPackages) p.schemeKey,
     };
-    final scope = Row(
-      spacing: AppSpace.s12,
-      children: [
-        for (final select in [
-          AppSelect<String>(
-            label: '方案包',
-            showLabel: true,
-            options: {for (final p in packages) p: c.packageDisplayName(p)},
-            value: _package,
-            onChanged: _saving ? null : _selectPackage,
-          ),
-          AppSelect<String>(
-            label: '输入方案',
-            showLabel: true,
-            options: {
-              for (final s in _schemas) s.id: s.name.isEmpty ? s.id : s.name,
-            },
-            value: _schema,
-            onChanged: _ready ? _selectSchema : null,
-          ),
-        ])
-          compact
-              ? Expanded(child: select)
-              : SizedBox(width: 200, child: select),
-      ],
-    );
+    final selects = [
+      AppSelect<String>(
+        label: '方案包',
+        showLabel: true,
+        options: {for (final p in packages) p: c.packageDisplayName(p)},
+        value: _package,
+        onChanged: _saving ? null : _selectPackage,
+      ),
+      AppSelect<String>(
+        label: '输入方案',
+        showLabel: true,
+        options: {
+          for (final s in _schemas) s.id: s.name.isEmpty ? s.id : s.name,
+        },
+        value: _schema,
+        onChanged: _ready ? _selectSchema : null,
+      ),
+    ];
+    // Names that differ at their end only are never cut in large text.
+    final scope = compact && largeText(context)
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s12,
+            children: selects,
+          )
+        : Row(
+            spacing: AppSpace.s12,
+            children: [
+              for (final select in selects)
+                compact
+                    ? Expanded(child: select)
+                    : SizedBox(width: 200, child: select),
+            ],
+          );
     // The field itself does not report Enter.
     final search = Focus(
       canRequestFocus: false,

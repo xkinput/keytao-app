@@ -9,7 +9,7 @@ import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart' show AppSwitch;
-import 'package:keytao/src/ui/dictionary_editor.dart';
+import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -189,6 +189,7 @@ void main() {
       await open(tester);
       expect(find.text('共 100 条'), findsOneWidget);
       expect(find.text('1–40 / 100').hitTestable(), findsOneWidget);
+      expect(cutTexts(tester), isEmpty);
 
       await tester.tap(find.bySemanticsLabel('下一页'));
       await tester.pumpAndSettle();

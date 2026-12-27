@@ -10,7 +10,8 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/features/library/user_word_row.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'words_fixture.dart';
@@ -24,6 +25,9 @@ class _WordsCore implements RustLibApi {
   final submitted = <String>[];
   Completer<void>? saveGate;
   Object? deleteFailure;
+
+  /// The platform wants another look at the first submission.
+  bool asksAgain = false;
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -88,6 +92,9 @@ class _WordsCore implements RustLibApi {
         final preview =
             jsonDecode(named[#previewJson] as String) as Map<String, dynamic>;
         submitted.add(jsonEncode(preview['items']));
+        if (submitted.length == 1 && asksAgain) {
+          return Future.value(jsonEncode({'confirmation': preview}));
+        }
         return Future.value(
           jsonEncode({'status': 'Submitted', 'items': preview['items']}),
         );
@@ -228,8 +235,10 @@ void main() {
           await openInShell(tester);
           await tap(find.bySemanticsLabel('选择 词0'));
           expect(find.text('检测并提交（1）').hitTestable(), findsOneWidget);
+          expect(cutTexts(tester), isEmpty);
           await tap(find.text('检测并提交（1）'));
           expect(find.text('警告 1'), findsOneWidget);
+          expect(cutTexts(tester), isEmpty);
           await tap(find.text('取消'));
           expect(core.submitted, isEmpty);
 
@@ -242,8 +251,10 @@ void main() {
             const Offset(0, 2000),
           );
           await tester.pumpAndSettle();
+          expect(cutTexts(tester), isEmpty);
           await tap(find.bySemanticsLabel('添加').first);
-          await tap(find.textContaining('批量添加').last);
+          expect(cutTexts(tester), isEmpty);
+          await tap(find.textContaining('批量').last);
           expect(find.text('Rime 词库文本'), findsOneWidget);
           await tap(find.text('取消'));
 
@@ -404,5 +415,42 @@ void main() {
     await tester.pumpAndSettle();
     expect(core.submitted, hasLength(1));
     expect(controller.takePendingToast(), '已提交审核 1 条');
+  });
+
+  testWidgets('a submission with another question is shown again', (
+    tester,
+  ) async {
+    start(_words(1));
+    core.asksAgain = true;
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.text('检测并提交（1）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(core.submitted, hasLength(1));
+    expect(find.text('警告 1'), findsOneWidget);
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(core.submitted, hasLength(2));
+    expect(controller.takePendingToast(), '已提交审核 1 条');
+  });
+
+  testWidgets('another question after the page closed is reported', (
+    tester,
+  ) async {
+    start(_words(1));
+    core.asksAgain = true;
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.text('检测并提交（1）'));
+    await tester.pumpAndSettle();
+    goToPage(controller, AppPage.input);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(core.submitted, hasLength(1));
+    expect(controller.takePendingToast(), '提交内容已变化，请重新提交');
+    expect(tester.takeException(), isNull);
   });
 }

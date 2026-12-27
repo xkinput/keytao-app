@@ -157,12 +157,20 @@ class _UserWordsPageState extends _UserWordsLogic {
         onBack: () => Navigator.maybePop(context),
         actions: [
           if (view.keytao && !side) _more(context, view),
-          AppButton(
-            '添加',
-            icon: AppIcons.plus,
-            rank: ButtonRank.primary,
-            onPress: view.editingBlocked ? null : _edit,
-          ),
+          if (MediaQuery.sizeOf(context).width < 360 && largeText(context))
+            AppIconButton(
+              AppIcons.plus,
+              label: '添加',
+              rank: ButtonRank.primary,
+              onPress: view.editingBlocked ? null : _edit,
+            )
+          else
+            AppButton(
+              '添加',
+              icon: AppIcons.plus,
+              rank: ButtonRank.primary,
+              onPress: view.editingBlocked ? null : _edit,
+            ),
         ],
         sliver: side
             ? SliverCrossAxisGroup(
@@ -181,17 +189,13 @@ class _UserWordsPageState extends _UserWordsLogic {
               )
             : list,
       );
+      final stacked =
+          _selected.isNotEmpty &&
+          MediaQuery.sizeOf(context).width <
+              MediaQuery.textScalerOf(context).scale(360);
       return PageWithBar(
-        bar: submit && !side
-            ? Row(
-                spacing: AppSpace.s8,
-                children: [
-                  if (_selected.isNotEmpty)
-                    Expanded(child: _draftButton(view, block: true)),
-                  Expanded(child: _submitButton(view, block: true)),
-                ],
-              )
-            : null,
+        bar: submit && !side ? _bar(view, stacked: stacked) : null,
+        lines: stacked ? 2 : 1,
         child: page,
       );
     },
@@ -369,6 +373,25 @@ class _UserWordsPageState extends _UserWordsLogic {
               onPress: view.blocked ? null : () => _delete(entry),
             ),
     );
+  }
+
+  Widget _bar(_View view, {required bool stacked}) {
+    final submit = _submitButton(view, block: true);
+    if (_selected.isEmpty) return submit;
+    final draft = _draftButton(view, block: true);
+    return stacked
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s8,
+            children: [submit, draft],
+          )
+        : Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(child: draft),
+              Expanded(child: submit),
+            ],
+          );
   }
 
   Widget _submitButton(_View view, {bool block = false}) {

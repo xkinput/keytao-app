@@ -204,7 +204,7 @@ class DictionaryRow extends StatelessWidget {
                                   if (row.weight.isNotEmpty) '权重 ${row.weight}',
                                 ].join(' · '),
                                 textAlign: TextAlign.end,
-                                maxLines: 1,
+                                maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: AppType.caption.copyWith(
                                   color: palette.muted,

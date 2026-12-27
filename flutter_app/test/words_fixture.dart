@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:material_ui/material_ui.dart';
@@ -26,6 +27,31 @@ Future<void> pumpAWhile(WidgetTester tester) async {
   for (var frame = 0; frame < 10; frame++) {
     await tester.pump(const Duration(milliseconds: 50));
   }
+}
+
+/// The Chinese texts in view that end in an ellipsis, without the sidebar of
+/// the App. Latin letters are far wider in the font of the tests than in the
+/// App.
+List<String> cutTexts(WidgetTester tester) {
+  final sidebar = find
+      .descendant(
+        of: find.byWidgetPredicate(
+          (widget) => '${widget.runtimeType}' == '_SideNavigation',
+        ),
+        matching: find.byType(RichText),
+      )
+      .evaluate()
+      .map((element) => element.renderObject)
+      .toSet();
+  return [
+    for (final text in tester.renderObjectList<RenderParagraph>(
+      find.byType(RichText).hitTestable(),
+    ))
+      if (text.didExceedMaxLines &&
+          !sidebar.contains(text) &&
+          !text.text.toPlainText().contains(RegExp('[a-z]')))
+        text.text.toPlainText(),
+  ];
 }
 
 AppCheckbox checkbox(WidgetTester tester) =>

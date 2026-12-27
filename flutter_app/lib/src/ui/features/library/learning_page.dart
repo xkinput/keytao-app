@@ -49,8 +49,7 @@ class _LearningPageState extends _LearningLogic {
     final palette = AppPalette.of(context);
     final touch = AppDensity.of(context).isTouch;
     final inHeader =
-        WidthClass.of(context) != WidthClass.compact &&
-        MediaQuery.textScalerOf(context).scale(1) <= 1.2;
+        WidthClass.of(context) != WidthClass.compact && !largeText(context);
     final schemaLabel = _activeSchemaName.isNotEmpty
         ? _activeSchemaName
         : widget.controller.currentSchemaName ??

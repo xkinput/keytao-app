@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -90,19 +91,31 @@ class AccountCard extends StatelessWidget {
 
   Widget _account(BuildContext context, AccountUserDto user) {
     final name = c.accountName ?? '';
-    return SettingTile(
-      leading: name.isEmpty
-          ? const IconTile.icon(AppIcons.user)
-          : IconTile.text(name.characters.first.toUpperCase()),
-      label: name.isEmpty ? '未设置' : name,
-      description: user.nickname == null ? '账号' : '昵称',
-      control: ActionBar(
-        alignment: WrapAlignment.end,
-        children: [
-          if (AccountBadges.hasAny(user)) AccountBadges(user: user),
-          AppButton('我的', onPress: () => showAccountDialog(context, c)),
-        ],
-      ),
+    return LayoutBuilder(
+      builder: (context, box) {
+        final scale = MediaQuery.textScalerOf(context);
+        // Beside the picture and four characters of the name.
+        final room = box.maxWidth - 92 - scale.scale(4 * 16);
+        return SettingTile(
+          leading: name.isEmpty
+              ? const IconTile.icon(AppIcons.user)
+              : IconTile.text(name.characters.first.toUpperCase()),
+          label: name.isEmpty ? '未设置' : name,
+          description: user.nickname == null ? '账号' : '昵称',
+          control: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: math.max(scale.scale(64), room),
+            ),
+            child: ActionBar(
+              alignment: WrapAlignment.end,
+              children: [
+                if (AccountBadges.hasAny(user)) AccountBadges(user: user),
+                AppButton('我的', onPress: () => showAccountDialog(context, c)),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -133,13 +146,15 @@ class AccountCard extends StatelessWidget {
       ),
     ];
     return SettingTile.stacked(
-      // Side by side as long as large text leaves room for it.
-      below: MediaQuery.textScalerOf(context).scale(1) > 1.2
-          ? Column(spacing: AppSpace.s8, children: buttons)
-          : Row(
-              spacing: AppSpace.s8,
-              children: [for (final b in buttons) Expanded(child: b)],
-            ),
+      below: LayoutBuilder(
+        builder: (context, box) =>
+            box.maxWidth < MediaQuery.textScalerOf(context).scale(290)
+            ? Column(spacing: AppSpace.s8, children: buttons)
+            : Row(
+                spacing: AppSpace.s8,
+                children: [for (final b in buttons) Expanded(child: b)],
+              ),
+      ),
     );
   }
 

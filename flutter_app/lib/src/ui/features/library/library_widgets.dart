@@ -18,6 +18,10 @@ TextStyle codeStyle(BuildContext context, [TextStyle style = AppType.body]) =>
       ],
     );
 
+/// Text so large that parts side by side go below each other.
+bool largeText(BuildContext context) =>
+    MediaQuery.textScalerOf(context).scale(1) > 1.2;
+
 /// Keeps a form open until its changes are saved or given up: the back button
 /// of a phone, Escape and [close] ask first.
 class EditGuard extends StatelessWidget {
@@ -277,8 +281,16 @@ class ColumnName extends StatelessWidget {
 /// A page with a floating bar at its lower edge that stays in reach while a
 /// long list scrolls.
 class PageWithBar extends StatelessWidget {
-  const PageWithBar({super.key, required this.bar, required this.child});
+  const PageWithBar({
+    super.key,
+    required this.bar,
+    this.lines = 1,
+    required this.child,
+  });
   final Widget? bar;
+
+  /// How many buttons [bar] has below each other.
+  final int lines;
   final Widget child;
 
   @override
@@ -287,7 +299,10 @@ class PageWithBar extends StatelessWidget {
     // The keyboard needs the room.
     final bar = media.viewInsets.bottom > 0 ? null : this.bar;
     final safe = media.padding.bottom;
-    final height = AppDensity.of(context).control + 4 + 2 * AppSpace.s8;
+    final height =
+        (AppDensity.of(context).control + AppSpace.s8) * lines +
+        4 +
+        AppSpace.s8;
     final margin = WidthClass.of(context).margin;
     return LayoutBuilder(
       builder: (context, box) {

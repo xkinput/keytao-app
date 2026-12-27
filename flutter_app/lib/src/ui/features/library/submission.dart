@@ -7,6 +7,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import 'library_widgets.dart';
 
 typedef WordKey = (String word, String code, bool remove);
 
@@ -50,10 +51,10 @@ Future<bool> confirmSubmission(
                 SettingGroup(
                   children: [
                     for (final item in items)
-                      SettingTile(
-                        label: '${item['word']}',
-                        value:
-                            '${item['code']}'
+                      _word(
+                        context,
+                        '${item['word']}',
+                        '${item['code']}'
                             '${weights.containsKey(item['word']) ? ' → 权重 ${weights[item['word']]}' : ''}',
                       ),
                   ],
@@ -74,6 +75,12 @@ Future<bool> confirmSubmission(
       ) ??
       false;
 }
+
+/// [code] at the end of the line, or below [word] in large text.
+Widget _word(BuildContext context, String word, String code) =>
+    largeText(context)
+    ? SettingTile(label: word, description: code)
+    : SettingTile(label: word, value: code);
 
 Widget _detail(Map<String, dynamic> detail) {
   final current = detail['currentPhrase'] as Map<String, dynamic>?;
@@ -106,9 +113,10 @@ Future<bool?> confirmSyncDeletions(
         title: '$title ${entries.length} 条',
         children: [
           for (final entry in entries)
-            SettingTile(
-              label: entry.word,
-              value: '${entry.code}${entry.remove ? ' · 已移除' : ''}',
+            _word(
+              context,
+              entry.word,
+              '${entry.code}${entry.remove ? ' · 已移除' : ''}',
             ),
         ],
       );
