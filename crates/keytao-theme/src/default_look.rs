@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 
 use crate::source::{parse_theme_source_json, ThemeSource, THEME_SOURCE_VERSION};
-use crate::{mobile_theme::relative_luminance, parse_color, RgbaColor};
+use crate::{mobile_theme::relative_luminance, parse_color, EffectiveColorScheme, RgbaColor, UiTheme};
 
 pub const DEFAULT_THEME_ID: &str = "keytao.standard";
 pub const DEFAULT_ACCENT: &str = "#3B73D9";
@@ -389,18 +389,38 @@ pub(crate) fn source() -> ThemeSource {
         .expect("built-in theme source is valid")
 }
 
+const VARIANTS: [&str; 2] = ["light", "dark"];
+
+fn recipe_for(source: &Value) -> Value {
+    let controls = VARIANTS.map(|variant| Controls::of(source, variant));
+    parse_theme_source_json(&source_value(controls).to_string()).expect("recipe is valid").value
+}
+
+/// The bubble has no control of its own, so it tells this recipe from another theme that
+/// happens to share a color or a radius.
+fn is_recipe(source: &Value, recipe: &Value, variant: &str) -> bool {
+    let bubble = |value: &Value| value[variant]["mobile"]["keyboard"]["bubble"].clone();
+    bubble(source) == bubble(recipe)
+}
+
+/// Whether the shown accent is the one that this recipe brings. A picked one also stands
+/// outside the appearances.
+pub(crate) fn brings_accent(source: &Value, ui: &UiTheme) -> bool {
+    let own = |color: Option<RgbaColor>| color == parse_color(DEFAULT_ACCENT);
+    let dark = ui.effective_color_scheme == EffectiveColorScheme::Dark;
+    own(ui.accent_color)
+        && !own(source["common"]["accentColor"].as_str().and_then(parse_color))
+        && is_recipe(source, &recipe_for(source), VARIANTS[usize::from(dark)])
+}
+
 /// Recolor what still has the colors of this recipe after an accent, ground or radius edit.
 /// Fields that the user or another theme set are left alone.
 pub(crate) fn follow_controls(before: &Value, after: &mut Value) {
-    let controls = |value: &Value| ["light", "dark"].map(|variant| Controls::of(value, variant));
-    let (old, new) = (controls(before), controls(after));
-    if old == new {
+    let changed = |variant: &&str| Controls::of(before, variant) != Controls::of(after, variant);
+    if !VARIANTS.iter().any(changed) {
         return;
     }
-    let recipe = |controls| {
-        parse_theme_source_json(&source_value(controls).to_string()).expect("recipe is valid").value
-    };
-    let (old, new) = (recipe(old), recipe(new));
+    let (old, new) = (recipe_for(before), recipe_for(after));
     fn follow(before: &Value, after: &mut Value, old: &Value, new: &Value) {
         for (key, old) in old.as_object().into_iter().flatten() {
             let (Some(before), new) = (before.get(key), &new[key]) else {
@@ -413,11 +433,12 @@ pub(crate) fn follow_controls(before: &Value, after: &mut Value) {
             }
         }
     }
-    // The bubble has no control of its own, so it tells this recipe from another theme that
-    // happens to share a color or a radius.
-    let bubble = |value: &Value, variant: &str| value[variant]["mobile"]["keyboard"]["bubble"].clone();
-    for variant in ["light", "dark"] {
-        if bubble(before, variant) == bubble(&old, variant) {
+    for variant in VARIANTS {
+        if is_recipe(before, &old, variant) {
+            let picked = after[variant]["common"]["accentColor"].clone();
+            if !picked.is_null() && picked != before[variant]["common"]["accentColor"] {
+                after["common"]["accentColor"] = picked;
+            }
             follow(&before[variant], &mut after[variant], &old[variant], &new[variant]);
         }
     }

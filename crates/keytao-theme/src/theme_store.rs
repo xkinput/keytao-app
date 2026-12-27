@@ -869,6 +869,16 @@ pub(crate) fn drawn_theme_source(
     read_current_theme_source(theme_path)
 }
 
+/// Whether nobody picked the shown accent: the system themes take it from the device, and the
+/// default look brings its own. A synced profile must not carry it to another theme.
+pub fn accent_comes_with_theme(theme_path: &Path, ui: &crate::UiTheme) -> bool {
+    let id = read_base(theme_path).map(|base| base["themeId"].clone()).unwrap_or_default();
+    id == SYSTEM_THEME_ID
+        || id == SYSTEM_DEFAULT_THEME_ID
+        || drawn_theme_source(Some(theme_path))
+            .is_ok_and(|source| source.is_some_and(|source| crate::default_look::brings_accent(&source.value, ui)))
+}
+
 /// Read the active v3 source without performing a migration or any writes.
 pub fn read_current_theme_source(theme_path: &Path) -> Result<Option<ThemeSource>, String> {
     let Some(path) = current_theme_source_path(theme_path)? else {
