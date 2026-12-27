@@ -213,6 +213,7 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
     key: const ValueKey('mobile-toolbar-live-preview'),
     label: '实时预览',
     child: PhoneFrame(
+      deviceHeight: true,
       child: MobileKeyboardPreview(
         userRoot: _controller.info.userRoot,
         theme:

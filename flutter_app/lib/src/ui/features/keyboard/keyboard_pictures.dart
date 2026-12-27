@@ -99,16 +99,19 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
   );
 }
 
-/// Draws a keyboard at phone width using the layout's own height, whatever
-/// this window is.
+/// Draws a keyboard at phone width. With [deviceHeight], Android and iOS keep
+/// this device's screen height so live previews match the docked keyboard;
+/// thumbnails, dialogs and desktop keep the layout's own height.
 class PhoneFrame extends StatelessWidget {
   const PhoneFrame({
     super.key,
     required this.child,
     this.radius = AppRadius.md,
+    this.deviceHeight = false,
   });
   final Widget child;
   final double radius;
+  final bool deviceHeight;
 
   // Height 0 keeps MobileKeyboardPreview on the layout's own height (e.g.
   // 238 dp for 4-row boards, 300 dp for 5-row layouts) rather than clamping
@@ -116,20 +119,31 @@ class PhoneFrame extends StatelessWidget {
   static const _phone = Size(390, 0);
 
   @override
-  Widget build(BuildContext context) => Center(
-    widthFactor: 1,
-    heightFactor: 1,
-    child: SizedBox(
-      width: _phone.width,
-      child: MediaQuery(
-        data: MediaQuery.of(context).copyWith(size: _phone),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(radius),
-          child: child,
+  Widget build(BuildContext context) {
+    final mobile =
+        deviceHeight &&
+        switch (Theme.of(context).platform) {
+          TargetPlatform.android || TargetPlatform.iOS => true,
+          _ => false,
+        };
+    final size = mobile
+        ? Size(_phone.width, MediaQuery.sizeOf(context).height)
+        : _phone;
+    return Center(
+      widthFactor: 1,
+      heightFactor: 1,
+      child: SizedBox(
+        width: _phone.width,
+        child: MediaQuery(
+          data: MediaQuery.of(context).copyWith(size: size),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(radius),
+            child: child,
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// A small picture of [keyboard] that fills the box it gets.
