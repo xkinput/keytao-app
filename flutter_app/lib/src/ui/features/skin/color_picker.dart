@@ -57,84 +57,65 @@ class ThemeColorSwatch extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final color = value.isEmpty ? null : parseAccentColor(value);
-    return CustomPaint(
-      size: Size.square(size),
-      painter: _SwatchPainter(
-        color: color,
-        line: palette.controlBorder,
-        ring: selected ? palette.accentUi : null,
-      ),
-      child: SizedBox.square(
-        dimension: size,
-        child: icon == null || color == null
-            ? null
-            : Icon(
-                icon,
-                size: AppIconSize.small,
-                // Matches KT.color.foreground (4.5:1 against white).
-                color: 1.05 / (color.computeLuminance() + 0.05) >= 4.5
-                    ? const Color(0xFFFFFFFF)
-                    : const Color(0xFF000000),
+    const clear = Color(0x00000000);
+    final line = palette.controlBorder;
+    final dot = Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: color == null
+          ? BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [clear, clear, line, line, clear, clear],
+                stops: const [0, .46, .46, .54, .54, 1],
               ),
-      ),
+              border: Border.all(color: line),
+            )
+          : AppDecoration(
+              color: color,
+              border: line,
+              radius: AppRadius.full,
+            ),
+      child: icon == null || color == null
+          ? null
+          : Icon(
+              icon,
+              size: AppIconSize.small,
+              // Matches KT.color.foreground (4.5:1 against white).
+              color: 1.05 / (color.computeLuminance() + 0.05) >= 4.5
+                  ? const Color(0xFFFFFFFF)
+                  : const Color(0xFF000000),
+            ),
+    );
+    if (!selected) return dot;
+    return CustomPaint(
+      foregroundPainter: _RingPainter(palette.accentUi),
+      child: dot,
     );
   }
 }
 
-class _SwatchPainter extends CustomPainter {
-  _SwatchPainter({required this.color, required this.line, this.ring});
-  final Color? color;
-  final Color line;
-  final Color? ring;
+class _RingPainter extends CustomPainter {
+  _RingPainter(this.ring);
+  final Color ring;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero), radius = size.width / 2;
-    final stroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..color = line;
-    canvas
-      ..save()
-      ..clipPath(Path()..addOval(Offset.zero & size));
-    if (color case final color?) {
-      if (color.a > 0 && color.a < 1) {
-        // What shows through a translucent colour.
-        const cell = 4.0;
-        canvas.drawColor(const Color(0xFFFFFFFF), BlendMode.srcOver);
-        for (var y = 0; y * cell < size.height; y++) {
-          for (var x = y % 2; x * cell < size.width; x += 2) {
-            canvas.drawRect(
-              Rect.fromLTWH(x * cell, y * cell, cell, cell),
-              Paint()..color = const Color(0xFFBDBDBD),
-            );
-          }
-        }
-      }
-      if (color.a > 0) canvas.drawColor(color, BlendMode.srcOver);
-    } else {
-      canvas.drawLine(
-        size.bottomLeft(Offset.zero),
-        size.topRight(Offset.zero),
-        stroke..strokeWidth = 2,
-      );
-    }
-    canvas
-      ..restore()
-      ..drawCircle(center, radius - .5, stroke..strokeWidth = 1);
-    if (ring case final ring?) {
-      canvas.drawCircle(
-        center,
-        radius + 2,
-        stroke
-          ..strokeWidth = 2
-          ..color = ring,
-      );
-    }
+    canvas.drawCircle(
+      size.center(Offset.zero),
+      size.width / 2 + 2,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = ring,
+    );
   }
 
   @override
-  bool shouldRepaint(_SwatchPainter old) =>
-      old.color != color || old.line != line || old.ring != ring;
+  bool shouldRepaint(_RingPainter old) => old.ring != ring;
 }
 
 /// 主题色 of the input theme: ten colours and one of your own.
@@ -183,10 +164,7 @@ class AccentPicker extends StatelessWidget {
       systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
       fontSize: settings.fontSize,
     );
-    final keyboard = theme['mobile']?['keyboard']?['background'];
-    final color =
-        (controller.isMobile ? keyboard : null) ??
-        theme['panel']['background'] as Map<String, dynamic>;
+    final color = theme['panel']['background'] as Map<String, dynamic>;
     return themeColorHex(
       Color.fromARGB(
         255,

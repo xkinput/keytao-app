@@ -158,7 +158,7 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   /// what the title, the field and the button of the dialog leave.
   double _height(BuildContext context) {
     final media = MediaQuery.of(context);
-    final taken = AppDensity.of(context).isTouch ? 172 : 256;
+    final taken = AppDensity.of(context).isTouch ? 172 : 223;
     return math.max(
       160,
       media.size.height -
@@ -179,7 +179,6 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
       ringInside: true,
       onPress: () => Navigator.pop(context, family),
       builder: (context, state) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s4),
         decoration: AppDecoration(
           color: state == PressState.hovered || state == PressState.pressed
               ? palette.control

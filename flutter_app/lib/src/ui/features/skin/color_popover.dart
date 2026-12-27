@@ -400,9 +400,35 @@ class _ColorFieldState extends State<_ColorField> {
                   behavior: HitTestBehavior.opaque,
                   onPointerDown: (event) => pick(event.localPosition),
                   onPointerMove: (event) => pick(event.localPosition),
-                  child: CustomPaint(
-                    size: Size(box.maxWidth, _height),
-                    painter: _FieldPainter(color),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      CustomPaint(
+                        size: Size(box.maxWidth, _height),
+                        painter: _FieldPainter(color),
+                      ),
+                      Positioned(
+                        left: color.saturation * box.maxWidth - 10,
+                        top: (1 - color.value) * _height - 10,
+                        child: IgnorePointer(
+                          child: Container(
+                            width: 20,
+                            height: 20,
+                            decoration: AppDecoration(
+                              color: color.withAlpha(1).toColor(),
+                              border: _white,
+                              shadows: [
+                                BoxShadow(
+                                  color: _black.withValues(alpha: .5),
+                                  spreadRadius: 1,
+                                ),
+                              ],
+                              radius: AppRadius.full,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               );
@@ -415,23 +441,6 @@ class _ColorFieldState extends State<_ColorField> {
 }
 
 const _white = Color(0xFFFFFFFF), _black = Color(0xFF000000);
-
-/// The mark on the saturation/brightness field: matches `.s-sv > i`.
-void _paintFieldMark(Canvas canvas, Offset center, Color fill) {
-  final look = BoxDecoration(
-    shape: BoxShape.circle,
-    color: fill,
-    border: Border.all(color: _white, width: 2),
-    boxShadow: [BoxShadow(color: _black.withValues(alpha: .5), spreadRadius: 1)],
-  );
-  look.createBoxPainter()
-    ..paint(
-      canvas,
-      center - const Offset(10, 10),
-      const ImageConfiguration(size: Size.square(20)),
-    )
-    ..dispose();
-}
 
 class _FieldPainter extends CustomPainter {
   _FieldPainter(this.color);
@@ -456,11 +465,6 @@ class _FieldPainter extends CustomPainter {
     ]) {
       canvas.drawRRect(shape, Paint()..shader = gradient.createShader(rect));
     }
-    _paintFieldMark(
-      canvas,
-      Offset(color.saturation * size.width, (1 - color.value) * size.height),
-      color.withAlpha(1).toColor(),
-    );
   }
 
   @override

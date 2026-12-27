@@ -88,6 +88,7 @@ class _SkinPageState extends State<SkinPage> {
     final tabs = SkinTab.of(c);
     final chosen = _tab(c).value;
     final tab = tabs.contains(chosen) ? chosen : SkinTab.theme;
+    final loading = c.startupStatus != null;
     final pane = [
       Segmented<SkinTab>(
         key: const ValueKey('skin-tabs'),
@@ -101,7 +102,9 @@ class _SkinPageState extends State<SkinPage> {
         SkinTab.theme => ThemeLibrarySection(
           controller: c,
           quickSwitch: true,
-          onEdit: () => showThemeEditorDialog(context, controller: c),
+          onEdit: loading
+              ? null
+              : () => showThemeEditorDialog(context, controller: c),
         ),
         SkinTab.candidate => CandidateSettings(values: _values),
         SkinTab.keyboard => KeyboardSection(controller: c),
@@ -109,13 +112,13 @@ class _SkinPageState extends State<SkinPage> {
       },
     ];
     final style = [
-      if (c.uiSettings != null && storage) SkinStyleGroup(values: _values),
+      if (!loading && c.uiSettings != null && storage)
+        SkinStyleGroup(values: _values),
       if (!c.isMobile && c.uiSettings?.themePath != null) _themeFile(),
       _appGroup(),
     ];
 
     final wide = WidthClass.of(context) >= WidthClass.expanded;
-    final loading = c.startupStatus != null;
     if (!wide) {
       return ShellPage(
         controller: c,
@@ -262,7 +265,7 @@ class _SkinPageState extends State<SkinPage> {
         NoticeBanner(
           tone: busy ? Tone.accent : Tone.error,
           title: busy ? AppStrings.checking : '主题设置读取失败',
-          description: busy ? null : c.error,
+          description: busy ? null : (c.imeUiError ?? c.error),
           actions: [
             AppButton(
               AppStrings.recheck,

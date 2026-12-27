@@ -476,10 +476,17 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
             icon: AppIcons.pencil,
             onPress: _ready ? onEdit : null,
           ),
-        AppMenuButton(
-          label: '主题库操作',
-          groups: _ready ? _menu() : const [],
-        ),
+        if (!_ready)
+          const AppIconButton(
+            AppIcons.dots,
+            label: '主题库操作',
+            onPress: null,
+          )
+        else
+          AppMenuButton(
+            label: '主题库操作',
+            groups: _menu(),
+          ),
       ],
     );
   }
@@ -518,7 +525,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         if (!_ready)
           StorageMissing(controller: _controller)
         else if (!_loaded && _error == null)
-          _cards(8, (_, _) => const ThemeCardSkeleton())
+          _cards(8, (_, _) => const ThemeCardSkeleton(), height: 112)
         else if (_loaded)
           ..._library(),
       ],
@@ -568,11 +575,21 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     ];
   }
 
-  Widget _cards(int count, IndexedWidgetBuilder card, {int current = -1}) =>
+  Widget _cards(
+    int count,
+    IndexedWidgetBuilder card, {
+    int current = -1,
+    double? height,
+  }) =>
       widget.quickSwitch &&
           AppDensity.of(context).isTouch &&
           WidthClass.of(context) == WidthClass.compact
-      ? ThemeStrip(count: count, current: current, card: card)
+      ? ThemeStrip(
+          count: count,
+          current: current,
+          height: height,
+          card: card,
+        )
       : ThemeGrid(
           count: count,
           current: current,

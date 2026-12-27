@@ -81,10 +81,12 @@ class ThemeStrip extends StatefulWidget {
     required this.count,
     required this.card,
     this.current = -1,
+    this.height,
   });
   final int count;
   final IndexedWidgetBuilder card;
   final int current;
+  final double? height;
 
   static const _width = 152.0;
 
@@ -109,24 +111,26 @@ class _ThemeStripState extends State<ThemeStrip> {
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height:
-        _rows * ThemeCard.heightOf(context, ThemeStrip._width) +
-        (_rows - 1) * AppSpace.s12,
-    child: GridView.builder(
-      controller: _scroll,
-      scrollDirection: Axis.horizontal,
-      padding: EdgeInsets.zero,
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: _rows,
-        mainAxisExtent: ThemeStrip._width,
-        crossAxisSpacing: AppSpace.s12,
-        mainAxisSpacing: AppSpace.s12,
+  Widget build(BuildContext context) {
+    final cardHeight =
+        widget.height ?? ThemeCard.heightOf(context, ThemeStrip._width);
+    return SizedBox(
+      height: _rows * cardHeight + (_rows - 1) * AppSpace.s12,
+      child: GridView.builder(
+        controller: _scroll,
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.zero,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: _rows,
+          mainAxisExtent: ThemeStrip._width,
+          crossAxisSpacing: AppSpace.s12,
+          mainAxisSpacing: AppSpace.s12,
+        ),
+        itemCount: widget.count,
+        itemBuilder: widget.card,
       ),
-      itemCount: widget.count,
-      itemBuilder: widget.card,
-    ),
-  );
+    );
+  }
 }
 
 /// One theme: its picture, its name and a menu. The size does not depend on
@@ -194,14 +198,14 @@ class ThemeCard extends StatelessWidget {
               highlight: palette.highlight,
               radius: AppRadius.md,
             ),
-            foregroundDecoration: BoxDecoration(
-              borderRadius: const BorderRadius.all(corner),
-              border: outlined
-                  ? Border.all(color: palette.accentUi, width: 2)
-                  : state == PressState.hovered || state == PressState.pressed
-                  ? Border.all(color: palette.controlBorder)
-                  : null,
-            ),
+            foregroundDecoration:
+                !outlined &&
+                    (state == PressState.hovered || state == PressState.pressed)
+                ? BoxDecoration(
+                    borderRadius: const BorderRadius.all(corner),
+                    border: Border.all(color: palette.controlBorder),
+                  )
+                : null,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -281,6 +285,17 @@ class ThemeCard extends StatelessWidget {
             ],
           ),
         ),
+        if (outlined)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: const BorderRadius.all(corner),
+                  border: Border.all(color: palette.accentUi, width: 2),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }

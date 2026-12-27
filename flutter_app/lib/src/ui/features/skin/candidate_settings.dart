@@ -78,8 +78,8 @@ class CandidateSettings extends StatelessWidget {
                 ? () => values.save(SkinValue.maxWidth, null)
                 : null,
           ),
-          SettingTile.stacked(
-            below: AppSlider(
+          ResetSlider(
+            slider: AppSlider(
               label: AppStrings.candidateFontSize,
               value: values.fontSize,
               min: candidateFontMin,
@@ -89,6 +89,9 @@ class CandidateSettings extends StatelessWidget {
                   : null,
               onChangeEnd: (value) => values.save(SkinValue.fontSize, value),
             ),
+            onReset: enabled && values.fontSize != 17
+                ? () => values.save(SkinValue.fontSize, 17.0)
+                : null,
           ),
         ],
         if (c.showsEmbeddedComposition)
