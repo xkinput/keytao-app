@@ -1,0 +1,103 @@
+version: 3
+meta:
+  id: keytao.macos
+  name: macOS
+  appearance: both
+common:
+  accentColor: "#007AFF"
+  cornerRadius: 15
+  font: {weight: medium}
+pc:
+  font: {size: 17, labelSize: 10, commentSize: 12, preeditSize: 13}
+  # 2.25 on every side in macOS; the code line above the candidates needs 4.5 to clear the round corner.
+  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 4.5, paddingY: 2.25, gap: 2, preeditGap: 0}
+  candidate:
+    commentPosition: inline
+    cornerRadius: 12.75
+    paddingX: 8
+    paddingY: 0
+    inlineGap: 5
+    minHeight: 25.5
+    borderWidth: 0
+    selectedBorderColor: transparent
+    selectedBackground: "#1E6BFC"
+    selectedForeground: "#FFFFFF"
+    selectedLabelColor: "#FFFFFF"
+    selectedCommentColor: "#FFFFFF"
+    labelSuffix: ""
+    verticalFullWidth: true
+  navigation: {buttonSize: 25.5, cornerRadius: 12.75}
+  modeHint: {textOutlineColor: transparent, background: "#1E6BFC", foreground: "#FFFFFF", borderColor: transparent, borderWidth: 0, cornerRadius: 12, width: 32, height: 23, fontSize: 14}
+mobile:
+  keyboard:
+    key:
+      cornerRadius: 8
+      borderWidth: 0
+      borderColor: transparent
+      shadowColor: transparent
+      shadowOffsetY: 0
+      fontScale: 1.2
+      fontWeight: regular
+    keyTypes:
+      function: {fontScale: 1.13}
+      shift: {fontScale: 1.13}
+      enter: {background: "#0072EE", foreground: "#FFFFFF", hintForeground: "#FFFFFF", pressedBackground: "#0064D1", pressedForeground: "#FFFFFF"}
+    toolbar:
+      activeBackground: transparent
+      activeBorderColor: transparent
+      buttonBackground: transparent
+      buttonBorderColor: transparent
+      buttonCornerRadius: 24
+      selectedBackground: "#1E6BFC"
+      selectedForeground: "#FFFFFF"
+      pressedBackground: "#1E6BFC"
+  candidateBar:
+    cornerRadius: 24
+    paddingX: 11
+    inlineGap: 5
+    commentFontSize: 12
+    itemBackground: transparent
+    borderWidth: 0
+    selectedBorderWidth: 0
+light:
+  common: {backgroundColor: "#F9F9F9"}
+  pc:
+    panel: {background: "#F9F9F9", borderColor: "#B1B1B1"}
+    candidate: {foreground: "#262626", labelColor: "#696969", commentColor: "#696969", hoverBackground: "#EAEAEA", pressedBackground: "#EAEAEA", pressedForeground: "#262626"}
+    navigation: {foreground: "#858585", hoverBackground: "#EAEAEA"}
+  mobile:
+    keyboard:
+      background: "#EEEEEE"
+      key: {background: "#FFFFFF", foreground: "#000000", hintForeground: "#666666", pressedBackground: "#E6E6E6", pressedForeground: "#000000"}
+      keyTypes:
+        function: {background: "#FFFFFF", foreground: "#000000"}
+        space: {foreground: "#666666"}
+      keyClasses:
+        accent: {background: "#FFFFFF", foreground: "#000000"}
+      keyStates:
+        selected: {background: "#E6E6E6", foreground: "#000000", hintForeground: "#666666", pressedBackground: "#E6E6E6", pressedForeground: "#000000"}
+        shiftOn: {background: "#E6E6E6", foreground: "#000000", borderColor: transparent}
+      toolbar: {foreground: "#262626"}
+      floating: {borderColor: "#B1B1B1"}
+    candidateBar: {foreground: "#262626", preeditForeground: "#262626", labelColor: "#696969", commentColor: "#696969"}
+dark:
+  common: {backgroundColor: "#303030"}
+  pc:
+    panel: {background: "#303030", borderColor: "#050505"}
+    candidate: {foreground: "#DFDFDF", labelColor: "#AAAAAA", commentColor: "#AAAAAA", hoverBackground: "#3A3A3A", pressedBackground: "#3A3A3A", pressedForeground: "#DFDFDF"}
+    navigation: {foreground: "#868686", hoverBackground: "#3A3A3A"}
+  mobile:
+    keyboard:
+      background: "#303030"
+      key: {background: "#515151", foreground: "#FFFFFF", hintForeground: "#D6D6D6", pressedBackground: "#5D5D5D", pressedForeground: "#FFFFFF"}
+      keyTypes:
+        function: {background: "#515151", foreground: "#FFFFFF"}
+        space: {foreground: "#C8C8C8"}
+      keyClasses:
+        accent: {background: "#515151", foreground: "#FFFFFF"}
+      keyStates:
+        selected: {background: "#5D5D5D", foreground: "#FFFFFF", hintForeground: "#D6D6D6", pressedBackground: "#5D5D5D", pressedForeground: "#FFFFFF"}
+        shiftOn: {background: "#5D5D5D", foreground: "#FFFFFF", borderColor: transparent}
+      toolbar: {foreground: "#DFDFDF"}
+      floating: {borderColor: "#050505"}
+    candidateBar: {foreground: "#DFDFDF", preeditForeground: "#DFDFDF", labelColor: "#AAAAAA", commentColor: "#AAAAAA"}

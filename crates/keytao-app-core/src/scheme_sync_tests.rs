@@ -134,6 +134,25 @@ async fn scheme_library_preferences_survive_restart_and_cloud_restore() {
 }
 
 #[test]
+fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
+    let ui = |id: &str| {
+        json!({"ime_ui": {
+            "theme_id": id, "color_scheme": "dark", "accent_color": "#007AFF",
+            "corner_radius": 15.0, "background_color": "#F9F9F9",
+            "orientation": "horizontal", "font_size": 17.0, "embedded_composition": true,
+        }})
+    };
+    assert_eq!(
+        sanitize_profile_settings(&ui("keytao.system")),
+        json!({"ime_ui": {
+            "theme_id": "keytao.system", "color_scheme": "dark", "embedded_composition": true,
+        }})
+    );
+    assert_eq!(sanitize_profile_settings(&ui("keytao.macos")), ui("keytao.macos"));
+    assert_eq!(sanitize_profile_settings(&json!({})), json!({}));
+}
+
+#[test]
 fn clipboard_sync_preserves_explicit_values_and_clamps_limits() {
     let settings = json!({"android": {
         "clipboard_history_enabled": false,
