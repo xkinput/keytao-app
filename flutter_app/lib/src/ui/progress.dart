@@ -7,6 +7,12 @@ import '../rust/api/types.dart';
 import 'app_icons.dart';
 import 'widgets.dart';
 
+/// Whether [DeploySteps] shows work that still runs.
+bool showsActiveDeploySteps(AppController controller) =>
+    controller.deploySteps.isNotEmpty &&
+    (controller.isDeploying ||
+        (controller.busy && controller.hasPackageDeployProgress));
+
 class InstallProgressView extends StatelessWidget {
   const InstallProgressView({
     super.key,
