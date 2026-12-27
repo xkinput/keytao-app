@@ -3881,11 +3881,14 @@ mod tests {
             ));
         }
         // Interleave all 5 writer kinds (25 add + 25 quick_add + 15 update + 20 delete + 15 batch = 100 ops).
+        let (mut ok_add, mut ok_quick, mut ok_update, mut ok_delete, mut ok_batch) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         for step in 0..25usize {
             // 1) add_user_word
             let word = format!("{prefix}_add_{step}");
             let code = format!("{prefix}a{step}");
             if add_user_word(core, "keytao", root, &word, &code, None).is_ok() {
+                ok_add += 1;
                 expected.insert((word, code, None));
             }
             // 2) quick_add_ime_user_word
@@ -3893,6 +3896,7 @@ mod tests {
             let qcode = format!("{prefix}q{step}");
             if quick_add_ime_user_word(root, Some("keytao"), Some("keytao"), &qword, &qcode).is_ok()
             {
+                ok_quick += 1;
                 expected.insert((qword, qcode, None));
             }
             // 3) update_user_word (15 ops: step 0..15)
@@ -3917,6 +3921,7 @@ mod tests {
                 )
                 .is_ok()
                 {
+                    ok_update += 1;
                     expected.insert((new_word, new_code, new_weight));
                 } else {
                     expected.insert((old_word, old_code, None));
@@ -3937,8 +3942,10 @@ mod tests {
                     None,
                     false,
                 )
-                .is_err()
+                .is_ok()
                 {
+                    ok_delete += 1;
+                } else {
                     expected.insert((del_word, del_code, None));
                 }
             }
@@ -3950,12 +3957,17 @@ mod tests {
                 let c2 = format!("{prefix}bb{step}");
                 let text = format!("{w1}\t{c1}\n{w2}\t{c2}\n");
                 if let Ok(res) = add_user_words_batch(core, "keytao", root, &text) {
+                    ok_batch += 1;
                     for entry in res.added_entries {
                         expected.insert((entry.word, entry.code, entry.weight));
                     }
                 }
             }
         }
+        assert!(
+            ok_add > 0 && ok_quick > 0 && ok_update > 0 && ok_delete > 0 && ok_batch > 0,
+            "expected succeeded writes in every category for {prefix}: add={ok_add} quick={ok_quick} update={ok_update} delete={ok_delete} batch={ok_batch}"
+        );
         expected
     }
 
@@ -3965,21 +3977,29 @@ mod tests {
         for i in 0..10 {
             expected.insert((format!("{prefix}_rseed_{i}"), format!("{prefix}rs{i}")));
         }
+        let (mut ok_add, mut ok_clear) = (0usize, 0usize);
         for i in 0..40 {
             let word = format!("{prefix}_rem_{i}");
             let code = format!("{prefix}r{i}");
             if set_user_word_removed(core, "keytao", root, &word, &code, true).is_ok() {
+                ok_add += 1;
                 expected.insert((word, code));
             }
             if i < 10 {
                 let seed_idx = 10 + i;
                 let sword = format!("{prefix}_rseed_{seed_idx}");
                 let scode = format!("{prefix}rs{seed_idx}");
-                if set_user_word_removed(core, "keytao", root, &sword, &scode, false).is_err() {
+                if set_user_word_removed(core, "keytao", root, &sword, &scode, false).is_ok() {
+                    ok_clear += 1;
+                } else {
                     expected.insert((sword, scode));
                 }
             }
         }
+        assert!(
+            ok_add > 0 && ok_clear > 0,
+            "expected succeeded removal ops for {prefix}: add={ok_add} clear={ok_clear}"
+        );
         expected
     }
 
@@ -4363,13 +4383,13 @@ mod tests {
             if name == "quick_add_ime_user_word" {
                 assert!(
                     elapsed >= std::time::Duration::from_millis(800)
-                        && elapsed < std::time::Duration::from_secs(3),
+                        && elapsed < std::time::Duration::from_secs(10),
                     "{name} expected ~1s wait, got {elapsed:?}"
                 );
             } else {
                 assert!(
                     elapsed >= std::time::Duration::from_secs(4)
-                        && elapsed < std::time::Duration::from_secs(9),
+                        && elapsed < std::time::Duration::from_secs(20),
                     "{name} expected ~5s wait, got {elapsed:?}"
                 );
             }

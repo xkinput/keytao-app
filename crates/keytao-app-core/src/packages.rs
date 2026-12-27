@@ -691,6 +691,7 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
         if name_str == "build" || name_str == "previous-build"
             || name_str.starts_with(".keytao-build-")
             || name_str == ".keytao-materialize.lock"
+            || name_str == crate::user_words::USER_WORDS_LOCK_FILE
             || name_str == keytao_core::RuntimeDirs::UNINSTALL_PENDING
             || name_str == crate::rime_sync::INSTALLATION_LOCK
             || (name_str == keytao_core::RuntimeDirs::MANIFEST_FILE && !keep_manifest)
@@ -2193,5 +2194,18 @@ end
             ]
         );
         assert_eq!(fetched, crate::scheme::BUILTIN_SCHEMES);
+    }
+
+    #[test]
+    fn strip_ephemeral_runtime_artifacts_removes_user_words_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime-backup");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join(crate::user_words::USER_WORDS_LOCK_FILE), b"").unwrap();
+        fs::write(runtime.join(".keytao-materialize.lock"), b"").unwrap();
+        strip_ephemeral_runtime_artifacts(&runtime, false);
+        assert!(!runtime.join(crate::user_words::USER_WORDS_LOCK_FILE).exists());
+        assert!(!runtime.join(".keytao-materialize.lock").exists());
+        assert!(!dir_has_any_file(&runtime));
     }
 }
