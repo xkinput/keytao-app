@@ -53,7 +53,7 @@ class ThemeFieldTile extends StatelessWidget {
     control: Row(
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.end,
-      spacing: AppSpace.s4,
+      spacing: AppSpace.s8,
       children: [
         FieldReset(draft: draft, field: field),
         Flexible(child: control),

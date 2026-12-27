@@ -86,9 +86,9 @@ class ThemeDraft extends ChangeNotifier {
 
   int changesIn(ThemeCategory category) => {
     for (final field in category.fields)
-      for (final path in field.paths)
-        for (final target in targets)
-          if (_edits.containsKey((target, path))) (target, path),
+      for (final target in targets)
+        if (field.paths.any((path) => _edits.containsKey((target, path))))
+          (target, field),
   }.length;
 
   /// Both appearances, or the only one that the theme has.
