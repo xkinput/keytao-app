@@ -31,9 +31,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   /// Wait duration per step before advancing to the next step.
   static const _stepDuration = Duration(milliseconds: 1500);
 
-  /// Finite fill animation within each step, leaving 400 ms of quiet rest
-  /// before the step timer fires so tests using `pumpAndSettle` settle.
-  static const _fillDuration = Duration(milliseconds: 1100);
+  /// Step progress bar fill duration, matching `ai-fill 1.5s linear`.
+  static const _fillDuration = Duration(milliseconds: 1500);
 
   late final AnimationController _fillAnim = AnimationController(
     vsync: this,
@@ -195,7 +194,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
       visibleRect = visibleRect.intersect(scrollRect);
     }
     if (visibleRect.isEmpty) return false;
-    return visibleRect.width > 0 && visibleRect.height > 0;
+    final requiredHeight = math.min(size.height, 200.0) - 0.5;
+    return visibleRect.width > 0 && visibleRect.height >= requiredHeight;
   }
 
   void _stopPlayback() {
@@ -546,7 +546,7 @@ class _FeatureRadioButtonState extends State<_FeatureRadioButton>
                 : hovered
                 ? palette.edge
                 : palette.line,
-            highlight: palette.highlight,
+            highlight: selected ? null : palette.highlight,
             radius: AppRadius.md,
           ),
           child: Row(

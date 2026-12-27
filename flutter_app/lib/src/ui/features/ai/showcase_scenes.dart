@@ -302,12 +302,33 @@ class ShowcaseThemeTokens {
         modeHint == null) {
       return false;
     }
-    if (_map(keyTypes['character']) == null ||
-        _map(keyTypes['function']) == null ||
-        _map(keyClasses['accent']) == null ||
-        _map(keyStates['selected']) == null ||
-        _map(keyStates['shiftOn']) == null) {
-      return false;
+    for (final role in const [
+      'character',
+      'function',
+      'space',
+      'enter',
+      'backspace',
+      'shift',
+    ]) {
+      final style = _map(keyTypes[role]);
+      if (style == null || !_validKeyStyleOverrides(style)) return false;
+    }
+    for (final name in const ['accent']) {
+      final style = _map(keyClasses[name]);
+      if (style == null || !_validKeyStyleOverrides(style)) return false;
+    }
+    for (final name in const ['selected', 'shiftOn']) {
+      final style = _map(keyStates[name]);
+      if (style == null || !_validKeyStyleOverrides(style)) return false;
+    }
+    for (final container in [keyboard['keyRows'], keyboard['keyIds']]) {
+      if (container == null) continue;
+      final map = _map(container);
+      if (map == null) return false;
+      for (final entry in map.values) {
+        final style = _map(entry);
+        if (style == null || !_validKeyStyleOverrides(style)) return false;
+      }
     }
     const requiredColors = [
       'background',
@@ -321,30 +342,128 @@ class ShowcaseThemeTokens {
     for (final name in requiredColors) {
       if (_rgba(baseKey[name]) == null) return false;
     }
-    const requiredNumbers = [
-      'fontScale',
-      'borderWidth',
-      'cornerRadius',
-      'shadowOffsetY',
+    if (!_validPositiveNum(baseKey['fontScale']) ||
+        !_validPositiveNum(baseKey['hintFontScale']) ||
+        !_validNonNegNum(baseKey['borderWidth']) ||
+        !_validNonNegNum(baseKey['cornerRadius']) ||
+        !_validFiniteNum(baseKey['shadowOffsetY']) ||
+        !_validKeyStyleOverrides(baseKey)) {
+      return false;
+    }
+    if (_rgba(keyboard['background']) == null ||
+        !_validGradientField(keyboard['backgroundGradient'])) {
+      return false;
+    }
+    if (keyboard['backgroundOpacity'] != null) {
+      final op = keyboard['backgroundOpacity'];
+      if (op is! num || !op.isFinite || op < 0 || op > 1) return false;
+    }
+    for (final name in const [
+      'background',
+      'foreground',
+      'buttonBackground',
+      'activeBackground',
+      'buttonBorderColor',
+      'activeBorderColor',
+      'selectedBackground',
+      'selectedForeground',
+      'pressedBackground',
+    ]) {
+      if (_rgba(toolbar[name]) == null) return false;
+    }
+    if (!_validNonNegNum(toolbar['buttonBorderWidth']) ||
+        !_validNonNegNum(toolbar['buttonCornerRadius'])) {
+      return false;
+    }
+    for (final name in const [
+      'background',
+      'foreground',
+      'labelColor',
+      'commentColor',
+      'itemBackground',
+      'selectedBackground',
+      'selectedForeground',
+      'selectedLabelColor',
+      'selectedCommentColor',
+      'borderColor',
+      'selectedBorderColor',
+      'expandedBackground',
+    ]) {
+      if (_rgba(candidateBar[name]) == null) return false;
+    }
+    if (!_validPositiveNum(candidateBar['fontScale']) ||
+        !_validNonNegNum(candidateBar['cornerRadius']) ||
+        !_validNonNegNum(candidateBar['paddingX']) ||
+        !_validNonNegNum(candidateBar['inlineGap']) ||
+        !_validNonNegNum(candidateBar['borderWidth']) ||
+        !_validNonNegNum(candidateBar['selectedBorderWidth']) ||
+        candidateBar['showComment'] is! bool) {
+      return false;
+    }
+    if (candidateBar['selectedIndicatorColor'] != null &&
+        _rgba(candidateBar['selectedIndicatorColor']) == null) {
+      return false;
+    }
+    return true;
+  }
+
+  static bool _validFiniteNum(Object? value) => value is num && value.isFinite;
+
+  static bool _validNonNegNum(Object? value) =>
+      value is num && value.isFinite && value >= 0;
+
+  static bool _validPositiveNum(Object? value) =>
+      value is num && value.isFinite && value > 0;
+
+  static bool _validGradientField(Object? value) {
+    if (value == null) return true;
+    if (value is! List) return false;
+    if (value.isEmpty) return true;
+    for (final stop in value) {
+      if (_rgba(stop) == null) return false;
+    }
+    return true;
+  }
+
+  static bool _validKeyStyleOverrides(Map<String, dynamic> style) {
+    const colorKeys = [
+      'background',
+      'foreground',
+      'hintForeground',
+      'swipeHintForeground',
+      'pressedBackground',
+      'pressedForeground',
+      'borderColor',
+      'shadowColor',
+      'pressedShadowColor',
+      'highlightColor',
     ];
-    for (final name in requiredNumbers) {
-      if (baseKey[name] is! num || !(baseKey[name] as num).isFinite) {
+    for (final key in colorKeys) {
+      if (style.containsKey(key) && _rgba(style[key]) == null) return false;
+    }
+    for (final key in const ['fontScale', 'hintFontScale']) {
+      if (style.containsKey(key) && !_validPositiveNum(style[key])) {
         return false;
       }
     }
-    if (_rgba(keyboard['background']) == null ||
-        _rgba(toolbar['background']) == null ||
-        _rgba(toolbar['foreground']) == null ||
-        _rgba(toolbar['buttonBackground']) == null ||
-        _rgba(toolbar['activeBackground']) == null ||
-        _rgba(toolbar['buttonBorderColor']) == null ||
-        _rgba(toolbar['activeBorderColor']) == null) {
-      return false;
+    for (final key in const [
+      'borderWidth',
+      'cornerRadius',
+      'shadowBlur',
+      'highlightBlur',
+    ]) {
+      if (style.containsKey(key) && !_validNonNegNum(style[key])) return false;
     }
-    if (toolbar['buttonBorderWidth'] is! num ||
-        toolbar['buttonCornerRadius'] is! num ||
-        candidateBar['fontScale'] is! num ||
-        candidateBar['showComment'] is! bool) {
+    for (final key in const [
+      'shadowOffsetX',
+      'shadowOffsetY',
+      'highlightOffsetX',
+      'highlightOffsetY',
+    ]) {
+      if (style.containsKey(key) && !_validFiniteNum(style[key])) return false;
+    }
+    if (style.containsKey('backgroundGradient') &&
+        !_validGradientField(style['backgroundGradient'])) {
       return false;
     }
     return true;
@@ -506,7 +625,6 @@ class ShowcaseDemoScene extends StatelessWidget {
 
   List<Widget> _desktopPreeditCorrection(BuildContext context) {
     final fixed = step == 3;
-    final palette = AppPalette.of(context);
     return [
       _floatSlot(
         40,
@@ -526,13 +644,7 @@ class ShowcaseDemoScene extends StatelessWidget {
           const TextSpan(text: '打开 '),
           fixed
               ? _goodSpan(context, 'Document')
-              : TextSpan(
-                  text: 'Documetn',
-                  style: TextStyle(
-                    decoration: TextDecoration.underline,
-                    decorationColor: palette.ink,
-                  ),
-                ),
+              : _underlineSpan(context, 'Documetn'),
           _caretSpan(context),
         ],
         tag: fixed ? 'Tab 修正' : '预编辑中',
@@ -571,7 +683,7 @@ class ShowcaseDemoScene extends StatelessWidget {
                 _formalResult,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: _inputTextStyle(context, size: 15, height: 22 / 15),
+                style: _inputTextStyle(context, size: 15, height: 24 / 15),
               ),
             ),
             action: _actionPill(context, '替换原文'),
@@ -612,7 +724,7 @@ class ShowcaseDemoScene extends StatelessWidget {
               _formalResult,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: _inputTextStyle(context, size: 15, height: 22 / 15),
+              style: _inputTextStyle(context, size: 15, height: 24 / 15),
             ),
           ),
           action: _actionPill(context, '复制结果'),
@@ -628,7 +740,7 @@ class ShowcaseDemoScene extends StatelessWidget {
               _formalResult,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: _inputTextStyle(context, size: 15, height: 22 / 15),
+              style: _inputTextStyle(context, size: 15, height: 24 / 15),
             ),
           ),
           action: _actionPill(context, '已复制'),
@@ -641,15 +753,21 @@ class ShowcaseDemoScene extends StatelessWidget {
 
   Widget _mobileFrame(BuildContext context, List<Widget> children) {
     final palette = AppPalette.of(context);
-    return Container(
-      width: 390,
-      height: 386,
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: palette.controlSurface,
-        borderRadius: BorderRadius.circular(16),
+    // PreviewStage.keyboard passes a tight minWidth equal to the stage width
+    // (e.g. 636 at 700 wide). Center(widthFactor: 1) keeps the phone mockup at
+    // its true 390 x 386 ratio instead of stretching horizontally.
+    return Center(
+      widthFactor: 1,
+      child: Container(
+        width: 390,
+        height: 386,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: palette.controlSurface,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Stack(children: children),
       ),
-      child: Stack(children: children),
     );
   }
 
@@ -683,6 +801,8 @@ class ShowcaseDemoScene extends StatelessWidget {
           _themeSurface(
             context,
             height: 38,
+            expandWidth: true,
+            alignment: Alignment.centerLeft,
             padding: const EdgeInsets.symmetric(horizontal: 5),
             child: Row(
               spacing: 4,
@@ -696,8 +816,8 @@ class ShowcaseDemoScene extends StatelessWidget {
                     '译→EN ▾',
                     style: _inputTextStyle(
                       context,
-                      size: 14,
-                      height: 20 / 14,
+                      size: 17,
+                      height: 24 / 17,
                       weight: FontWeight.w500,
                       color: tokens.candComment,
                     ),
@@ -714,7 +834,7 @@ class ShowcaseDemoScene extends StatelessWidget {
                       style: _inputTextStyle(
                         context,
                         size: 14,
-                        height: 20 / 14,
+                        height: 24 / 14,
                       ),
                     ),
                   ),
@@ -756,10 +876,13 @@ class ShowcaseDemoScene extends StatelessWidget {
           child: _phoneSheet(
             context,
             step == 1
-                ? _waitLine(
-                    context,
-                    '正在按「正式」风格润色…',
-                    textColor: tokens.sheetFg,
+                ? Align(
+                    alignment: Alignment.topLeft,
+                    child: _waitLine(
+                      context,
+                      '正在按「正式」风格润色…',
+                      textColor: tokens.sheetFg,
+                    ),
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -807,6 +930,8 @@ class ShowcaseDemoScene extends StatelessWidget {
           _themeSurface(
             context,
             height: 38,
+            expandWidth: true,
+            alignment: Alignment.centerLeft,
             padding: const EdgeInsets.symmetric(horizontal: 5),
             child: Row(
               spacing: 4,
@@ -820,11 +945,12 @@ class ShowcaseDemoScene extends StatelessWidget {
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
-                      child: _chips(context, const [
-                        '哪玩',
-                        '露营',
-                        '看电影',
-                      ], selectedIndex: 1),
+                      child: _chips(
+                        context,
+                        const ['哪玩', '露营', '看电影'],
+                        selectedIndex: 1,
+                        phone: true,
+                      ),
                     ),
                   ),
               ],
@@ -844,7 +970,9 @@ class ShowcaseDemoScene extends StatelessWidget {
           phone: true,
           spans: [
             const TextSpan(text: '我今天去'),
-            done ? _goodSpan(context, '吃饭') : _wrongSpan(context, '吃反'),
+            done
+                ? _goodSpan(context, '吃饭')
+                : _wrongSpan(context, '吃反', phone: true),
             _caretSpan(context),
           ],
           tag: done ? '已修复' : null,
@@ -856,6 +984,8 @@ class ShowcaseDemoScene extends StatelessWidget {
           _themeSurface(
             context,
             height: 38,
+            expandWidth: true,
+            alignment: Alignment.centerLeft,
             padding: const EdgeInsets.symmetric(horizontal: 5),
             child: Row(
               spacing: 4,
@@ -864,7 +994,7 @@ class ShowcaseDemoScene extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: _sparkle(busy: step == 1),
                 ),
-                if (step == 2) _fixChip(context, '吃反', '吃饭'),
+                if (step == 2) _fixChip(context, '吃反', '吃饭', phone: true),
               ],
             ),
           ),
@@ -1055,7 +1185,15 @@ class ShowcaseDemoScene extends StatelessWidget {
             : null,
         gradient: tokens.sheetImage == null ? tokens.sheetGradient : null,
       ),
-      child: content.withThemeBackground(tokens.sheetImage),
+      child: tokens.sheetImage == null
+          ? content
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                Positioned.fill(child: tokens.sheetImage!),
+                content,
+              ],
+            ),
     );
   }
 
@@ -1088,11 +1226,7 @@ class ShowcaseDemoScene extends StatelessWidget {
         spacing: 12,
         children: [
           Expanded(
-            child: Text.rich(
-              TextSpan(style: baseStyle, children: spans),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            child: Text.rich(TextSpan(style: baseStyle, children: spans)),
           ),
           if (tag != null)
             Container(
@@ -1133,21 +1267,78 @@ class ShowcaseDemoScene extends StatelessWidget {
     ),
   );
 
-  TextSpan _wrongSpan(BuildContext context, String text) => TextSpan(
-    text: text,
-    style: TextStyle(
-      fontWeight: FontWeight.w400,
-      decoration: TextDecoration.underline,
-      decorationStyle: TextDecorationStyle.wavy,
-      decorationColor: AppPalette.of(context).error,
-    ),
-  );
-
-  TextSpan _markSpan(BuildContext context, String text) {
+  InlineSpan _wrongSpan(
+    BuildContext context,
+    String text, {
+    bool phone = false,
+  }) {
     final palette = AppPalette.of(context);
-    return TextSpan(
-      text: text,
-      style: TextStyle(backgroundColor: palette.accentSoft, color: palette.ink),
+    final size = phone ? 17.0 : 16.0;
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.baseline,
+      baseline: TextBaseline.alphabetic,
+      child: CustomPaint(
+        foregroundPainter: _OffsetUnderlinePainter(
+          color: palette.error,
+          wavy: true,
+        ),
+        child: Text(
+          text,
+          style: DefaultTextStyle.of(context).style.copyWith(
+            fontSize: size,
+            height: 24 / size,
+            fontWeight: FontWeight.w400,
+            color: palette.ink,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
+    );
+  }
+
+  InlineSpan _underlineSpan(BuildContext context, String text) {
+    final palette = AppPalette.of(context);
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.baseline,
+      baseline: TextBaseline.alphabetic,
+      child: CustomPaint(
+        foregroundPainter: _OffsetUnderlinePainter(
+          color: palette.ink,
+          wavy: false,
+        ),
+        child: Text(
+          text,
+          style: DefaultTextStyle.of(context).style.copyWith(
+            fontSize: 16,
+            height: 24 / 16,
+            fontWeight: FontWeight.w400,
+            color: palette.ink,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
+    );
+  }
+
+  InlineSpan _markSpan(BuildContext context, String text) {
+    final palette = AppPalette.of(context);
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: Container(
+        height: 21,
+        alignment: Alignment.center,
+        color: palette.accentSoft,
+        child: Text(
+          text,
+          style: DefaultTextStyle.of(context).style.copyWith(
+            fontSize: 16,
+            height: 21 / 16,
+            fontWeight: FontWeight.w400,
+            color: palette.ink,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
     );
   }
 
@@ -1162,31 +1353,68 @@ class ShowcaseDemoScene extends StatelessWidget {
     BuildContext context, {
     double? height,
     double? minHeight,
+    bool expandWidth = false,
+    AlignmentGeometry alignment = Alignment.center,
     required EdgeInsets padding,
     required Widget child,
   }) {
+    final bw = tokens.panelBorderWidth;
     final radius = BorderRadius.circular(tokens.panelRadius);
-    final inner = child.withThemeBackground(
-      tokens.panelBackdrop,
-      padding: padding,
-    );
+    final innerPadding = padding + EdgeInsets.all(bw);
+    final backdrop = tokens.panelBackdrop;
+    final paddedChild = Padding(padding: innerPadding, child: child);
+
+    Widget inner;
+    if (height != null) {
+      final aligned = Align(
+        alignment: alignment,
+        widthFactor: expandWidth ? null : 1,
+        child: paddedChild,
+      );
+      inner = SizedBox(
+        height: height,
+        child: backdrop == null
+            ? aligned
+            : Stack(
+                alignment: alignment,
+                fit: expandWidth ? StackFit.expand : StackFit.passthrough,
+                children: [
+                  Positioned.fill(child: backdrop),
+                  aligned,
+                ],
+              ),
+      );
+    } else {
+      final sized = ConstrainedBox(
+        constraints: BoxConstraints(minHeight: minHeight ?? 0),
+        child: Align(
+          alignment: alignment,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: paddedChild,
+        ),
+      );
+      inner = backdrop == null
+          ? sized
+          : Stack(
+              alignment: alignment,
+              children: [
+                Positioned.fill(child: backdrop),
+                sized,
+              ],
+            );
+    }
+
     return Container(
-      height: height,
-      constraints: minHeight == null
-          ? null
-          : BoxConstraints(minHeight: minHeight),
       decoration: BoxDecoration(
-        color: tokens.panelBackdrop == null ? tokens.panelColor : null,
+        color: backdrop == null ? tokens.panelColor : null,
         borderRadius: radius,
         boxShadow: tokens.panelShadow,
       ),
-      foregroundDecoration: tokens.panelBorderWidth > 0
+      foregroundDecoration: bw > 0
           ? BoxDecoration(
               borderRadius: radius,
-              border: Border.all(
-                color: tokens.panelBorderColor,
-                width: tokens.panelBorderWidth,
-              ),
+              border: Border.all(color: tokens.panelBorderColor, width: bw),
             )
           : null,
       child: ClipRRect(borderRadius: radius, child: inner),
@@ -1229,7 +1457,7 @@ class ShowcaseDemoScene extends StatelessWidget {
     );
   }
 
-  Widget _sparkle({required bool busy}) => _FiniteSparkle(
+  Widget _sparkle({required bool busy}) => _SparklePulse(
     key: busy ? const ValueKey('ai-sparkle-loading') : null,
     color: tokens.candLabel,
     animate: busy && animate,
@@ -1239,33 +1467,43 @@ class ShowcaseDemoScene extends StatelessWidget {
     BuildContext context,
     List<String> items, {
     int selectedIndex = 0,
-  }) => Row(
-    mainAxisSize: MainAxisSize.min,
-    spacing: 6,
-    children: [
-      for (var i = 0; i < items.length; i++)
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-          decoration: BoxDecoration(
-            color: i == selectedIndex ? tokens.candSelBg : null,
-            borderRadius: BorderRadius.circular(tokens.candRadius),
-          ),
-          child: Text(
-            items[i],
-            style: _inputTextStyle(
-              context,
-              size: 15,
-              height: 20 / 15,
-              weight: FontWeight.w500,
-              color: i == selectedIndex ? tokens.candSelFg : tokens.candFg,
+    bool phone = false,
+  }) {
+    final size = phone ? 17.0 : 16.0;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        for (var i = 0; i < items.length; i++)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+            decoration: BoxDecoration(
+              color: i == selectedIndex ? tokens.candSelBg : null,
+              borderRadius: BorderRadius.circular(tokens.candRadius),
+            ),
+            child: Text(
+              items[i],
+              style: _inputTextStyle(
+                context,
+                size: size,
+                height: 24 / size,
+                weight: FontWeight.w500,
+                color: i == selectedIndex ? tokens.candSelFg : tokens.candFg,
+              ),
             ),
           ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
 
-  Widget _fixChip(BuildContext context, String wrong, String fixed) {
+  Widget _fixChip(
+    BuildContext context,
+    String wrong,
+    String fixed, {
+    bool phone = false,
+  }) {
     final palette = AppPalette.of(context);
+    final size = phone ? 17.0 : 16.0;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
       decoration: BoxDecoration(
@@ -1280,8 +1518,8 @@ class ShowcaseDemoScene extends StatelessWidget {
             wrong,
             style: _inputTextStyle(
               context,
-              size: 15,
-              height: 20 / 15,
+              size: size,
+              height: 24 / size,
               color: tokens.candSelFg,
             ).copyWith(
               decoration: TextDecoration.lineThrough,
@@ -1293,8 +1531,8 @@ class ShowcaseDemoScene extends StatelessWidget {
             '→',
             style: _inputTextStyle(
               context,
-              size: 15,
-              height: 20 / 15,
+              size: size,
+              height: 24 / size,
               weight: FontWeight.w500,
               color: tokens.candSelFg,
             ),
@@ -1303,8 +1541,8 @@ class ShowcaseDemoScene extends StatelessWidget {
             fixed,
             style: _inputTextStyle(
               context,
-              size: 15,
-              height: 20 / 15,
+              size: size,
+              height: 24 / size,
               weight: FontWeight.w500,
               color: tokens.candSelFg,
             ),
@@ -1346,7 +1584,7 @@ class ShowcaseDemoScene extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       spacing: 6,
       children: [
-        _FiniteSpinner(size: 16, color: color, animate: animate),
+        _LoadingSpinner(size: 16, color: color, animate: animate),
         Flexible(
           child: Text(
             text,
@@ -1355,7 +1593,7 @@ class ShowcaseDemoScene extends StatelessWidget {
             style: _inputTextStyle(
               context,
               size: 14,
-              height: 20 / 14,
+              height: 24 / 14,
               color: color,
             ),
           ),
@@ -1372,10 +1610,12 @@ class ShowcaseDemoScene extends StatelessWidget {
   }) => _themeSurface(
     context,
     height: 76,
+    expandWidth: true,
+    alignment: Alignment.topLeft,
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      mainAxisAlignment: MainAxisAlignment.start,
       children: [
         Text(
           header,
@@ -1390,7 +1630,11 @@ class ShowcaseDemoScene extends StatelessWidget {
         ),
         SizedBox(
           height: 32,
-          child: Row(spacing: 12, children: [body, ?action]),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            spacing: 12,
+            children: [body, ?action],
+          ),
         ),
       ],
     ),
@@ -1463,20 +1707,62 @@ class ShowcaseDemoScene extends StatelessWidget {
   }
 }
 
-/// Finite single-pulse sparkle icon; still when paused or inactive.
-class _FiniteSparkle extends StatefulWidget {
-  const _FiniteSparkle({super.key, required this.color, required this.animate});
+/// Draws an underline (straight or wavy) 4 px below the baseline, matching
+/// CSS `text-underline-offset: 4px`.
+class _OffsetUnderlinePainter extends CustomPainter {
+  const _OffsetUnderlinePainter({required this.color, required this.wavy});
+
+  final Color color;
+  final bool wavy;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+    final y = size.height - 1.5;
+    if (!wavy) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
+      return;
+    }
+    const halfPeriod = 2.5;
+    const amplitude = 1.0;
+    final path = Path()..moveTo(0, y);
+    var x = 0.0;
+    var up = true;
+    while (x < size.width) {
+      final next = math.min(x + halfPeriod, size.width);
+      final mid = (x + next) / 2;
+      path.quadraticBezierTo(mid, up ? y - amplitude : y + amplitude, next, y);
+      x = next;
+      up = !up;
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_OffsetUnderlinePainter old) =>
+      color != old.color || wavy != old.wavy;
+}
+
+/// Pulsing sparkle icon (`kt-pulse 1s ease-in-out infinite`); still when
+/// paused, covered, off screen, backgrounded, or under reduced motion.
+class _SparklePulse extends StatefulWidget {
+  const _SparklePulse({super.key, required this.color, required this.animate});
 
   final Color color;
   final bool animate;
 
   @override
-  State<_FiniteSparkle> createState() => _FiniteSparkleState();
+  State<_SparklePulse> createState() => _SparklePulseState();
 }
 
-class _FiniteSparkleState extends State<_FiniteSparkle>
+class _SparklePulseState extends State<_SparklePulse>
     with SingleTickerProviderStateMixin {
-  static const _duration = Duration(milliseconds: 800);
+  static const _duration = Duration(milliseconds: 1000);
   AnimationController? _controller;
 
   @override
@@ -1486,18 +1772,21 @@ class _FiniteSparkleState extends State<_FiniteSparkle>
   }
 
   @override
-  void didUpdateWidget(_FiniteSparkle old) {
+  void didUpdateWidget(_SparklePulse old) {
     super.didUpdateWidget(old);
     if (old.animate != widget.animate) _sync();
   }
 
   void _sync() {
     if (widget.animate) {
-      (_controller ??= AnimationController(vsync: this, duration: _duration))
-          .forward(from: 0);
+      final c = _controller ??= AnimationController(
+        vsync: this,
+        duration: _duration,
+      );
+      if (!c.isAnimating) c.repeat();
     } else {
       _controller?.stop();
-      _controller?.value = 1;
+      _controller?.value = 0;
     }
   }
 
@@ -1525,9 +1814,10 @@ class _FiniteSparkleState extends State<_FiniteSparkle>
   }
 }
 
-/// Finite one-turn loader icon; still when paused or inactive.
-class _FiniteSpinner extends StatefulWidget {
-  const _FiniteSpinner({
+/// Spinning loader icon (`kt-spin 1s linear infinite`); still when paused,
+/// covered, off screen, backgrounded, or under reduced motion.
+class _LoadingSpinner extends StatefulWidget {
+  const _LoadingSpinner({
     required this.size,
     required this.color,
     required this.animate,
@@ -1538,12 +1828,12 @@ class _FiniteSpinner extends StatefulWidget {
   final bool animate;
 
   @override
-  State<_FiniteSpinner> createState() => _FiniteSpinnerState();
+  State<_LoadingSpinner> createState() => _LoadingSpinnerState();
 }
 
-class _FiniteSpinnerState extends State<_FiniteSpinner>
+class _LoadingSpinnerState extends State<_LoadingSpinner>
     with SingleTickerProviderStateMixin {
-  static const _duration = Duration(milliseconds: 800);
+  static const _duration = Duration(milliseconds: 1000);
   AnimationController? _controller;
 
   @override
@@ -1553,15 +1843,18 @@ class _FiniteSpinnerState extends State<_FiniteSpinner>
   }
 
   @override
-  void didUpdateWidget(_FiniteSpinner old) {
+  void didUpdateWidget(_LoadingSpinner old) {
     super.didUpdateWidget(old);
     if (old.animate != widget.animate) _sync();
   }
 
   void _sync() {
     if (widget.animate) {
-      (_controller ??= AnimationController(vsync: this, duration: _duration))
-          .forward(from: 0);
+      final c = _controller ??= AnimationController(
+        vsync: this,
+        duration: _duration,
+      );
+      if (!c.isAnimating) c.repeat();
     } else {
       _controller?.stop();
       _controller?.value = 0;
