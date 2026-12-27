@@ -502,17 +502,21 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
 
   Widget _empty(_Group group) {
     final own = group == _Group.own, current = _current;
-    return EmptyState(
-      icon: AppIcons.palette,
-      title: own ? '还没有自己的主题' : '暂无${group.label}主题',
-      description: own ? '复制、编辑或导入的主题会出现在这里' : '移出的主题可以从右上角菜单恢复。',
-      actions: [
-        if (own && current != null)
-          AppButton(
-            '复制当前主题',
-            icon: AppIcons.copy,
-            onPress: _canSave ? () => _duplicate(current) : null,
-          ),
+    return AppCard(
+      children: [
+        EmptyState(
+          icon: AppIcons.palette,
+          title: own ? '还没有自己的主题' : '暂无${group.label}主题',
+          description: own ? '复制、编辑或导入的主题会出现在这里' : '移出的主题可以从右上角菜单恢复。',
+          actions: [
+            if (own && current != null)
+              AppButton(
+                '复制当前主题',
+                icon: AppIcons.copy,
+                onPress: _canSave ? () => _duplicate(current) : null,
+              ),
+          ],
+        ),
       ],
     );
   }

@@ -11,14 +11,18 @@ class StorageMissing extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => EmptyState(
-    icon: AppIcons.folderOpen,
-    title: '需要文件访问权限',
-    actions: [
-      AppButton(
-        AppStrings.grantStorage,
-        rank: ButtonRank.primary,
-        onPress: controller.openStoragePermissionSettings,
+  Widget build(BuildContext context) => AppCard(
+    children: [
+      EmptyState(
+        icon: AppIcons.lock,
+        title: '需要文件访问权限',
+        actions: [
+          AppButton(
+            AppStrings.grantStorage,
+            rank: ButtonRank.primary,
+            onPress: controller.openStoragePermissionSettings,
+          ),
+        ],
       ),
     ],
   );

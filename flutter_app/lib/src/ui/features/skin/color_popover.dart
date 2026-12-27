@@ -11,6 +11,10 @@ import '../../components/controls.dart' show focusRing;
 import '../../components/surface.dart' show FloatingSurface;
 import 'color_picker.dart';
 
+bool _asSheet(BuildContext context) =>
+    AppDensity.of(context).isTouch &&
+    WidthClass.of(context) == WidthClass.compact;
+
 /// Opens the colour picker next to the widget of [context], or as a sheet on a
 /// phone. The page stays clear: it shows every colour through [onPreview].
 ///
@@ -36,8 +40,7 @@ Future<String?> pickThemeColor(
     ),
   );
   const clear = Color(0x00000000);
-  if (AppDensity.of(context).isTouch &&
-      WidthClass.of(context) == WidthClass.compact) {
+  if (_asSheet(context)) {
     return showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -193,6 +196,15 @@ class _ColorPaneState extends State<_ColorPane> {
   @override
   Widget build(BuildContext context) {
     final opaque = _color.withAlpha(1).toColor();
+    final sheet = _asSheet(context);
+    final buttons = [
+      AppButton(AppStrings.cancel, onPress: () => Navigator.pop(context)),
+      AppButton(
+        AppStrings.apply,
+        rank: ButtonRank.primary,
+        onPress: _valid ? _apply : null,
+      ),
+    ];
     return Semantics(
       scopesRoute: true,
       namesRoute: true,
@@ -238,27 +250,22 @@ class _ColorPaneState extends State<_ColorPane> {
                   ? '请输入 #RGB、#RRGGBB 或 #RRGGBBAA'
                   : '请输入 #RGB 或 #RRGGBB',
               trailing: Padding(
-                padding: const EdgeInsets.all(AppSpace.s4),
+                padding: const EdgeInsets.only(right: AppSpace.s12),
                 child: ThemeColorSwatch(value: _hex),
               ),
               onChanged: _typed,
               onSubmitted: (_) => _apply(),
             ),
             const SizedBox(height: AppSpace.s4),
-            ActionBar(
-              alignment: WrapAlignment.end,
-              children: [
-                AppButton(
-                  AppStrings.cancel,
-                  onPress: () => Navigator.pop(context),
-                ),
-                AppButton(
-                  AppStrings.apply,
-                  rank: ButtonRank.primary,
-                  onPress: _valid ? _apply : null,
-                ),
-              ],
-            ),
+            if (sheet)
+              Row(
+                spacing: AppSpace.s8,
+                children: [
+                  for (final button in buttons) Expanded(child: button),
+                ],
+              )
+            else
+              ActionBar(alignment: WrapAlignment.end, children: buttons),
           ],
         ),
       ),

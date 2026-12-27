@@ -108,7 +108,10 @@ class _SkinPageState extends State<SkinPage> {
                       ? () => showThemeEditorDialog(context, controller: c)
                       : null,
                 )
-              : StorageMissing(controller: c),
+              : PageSection(
+                  title: '输入主题',
+                  children: [StorageMissing(controller: c)],
+                ),
         SkinTab.candidate => CandidateSettings(values: _values),
         SkinTab.keyboard => KeyboardSection(controller: c),
         SkinTab.feedback => FeedbackSection(controller: c),
@@ -121,15 +124,12 @@ class _SkinPageState extends State<SkinPage> {
     ];
 
     final wide = WidthClass.of(context) >= WidthClass.expanded;
-    final failed = c.startupError != null;
-    final loading = !failed && c.startupStatus != null;
+    final loading = c.startupStatus != null;
     if (!wide) {
       return ShellPage(
         controller: c,
         page: AppPage.skin,
-        sticky: failed
-            ? null
-            : c.isMobile
+        sticky: c.isMobile
             ? _phoneStage(loading)
             : SkinSwitchedStage(values: _values, loading: loading),
         children: [
@@ -144,9 +144,7 @@ class _SkinPageState extends State<SkinPage> {
         columns: [
           (
             flex: 7,
-            pinned: failed
-                ? null
-                : c.isMobile
+            pinned: c.isMobile
                 ? _phoneStage(loading)
                 : PreviewStage.candidate(
                     label: '桌面候选框',
@@ -159,7 +157,7 @@ class _SkinPageState extends State<SkinPage> {
           ),
           (
             flex: 5,
-            pinned: failed || c.isMobile ? null : _keyboardStage(loading),
+            pinned: c.isMobile ? null : _keyboardStage(loading),
             body: _stack(style),
           ),
         ],

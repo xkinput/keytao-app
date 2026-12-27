@@ -115,6 +115,13 @@ Future<void> _page(_Skin skin) async {
     await s.shoot('skin-candidates');
     await s.shootFull('skin-candidates-full');
   }
+  if (!s.phone && !skin.wide) {
+    // One preview for both.
+    await skin.text('移动端键盘');
+    await s.shoot('skin-see-keyboard');
+    await skin.text('双端预览');
+    await s.shoot('skin-see-both');
+  }
   await skin.open(tab: SkinTab.keyboard);
   await s.shoot('skin-keyboard');
   await s.shootFull('skin-keyboard-full');
@@ -134,7 +141,7 @@ Future<void> _dialogs(_Skin skin) async {
   await skin.press('主题库操作');
   await s.shoot('skin-files');
   await skin.open();
-  await skin.press('自定义主题色');
+  await skin.press(AppStrings.chooseAccentColor);
   await s.shoot('skin-colour');
   await skin.open();
   await skin.tap(find.text('字体'));
@@ -180,23 +187,19 @@ void _own(SkinController app) {
 Future<void> _states(_Skin skin) async {
   final s = skin.s;
   await skin.open();
-  await skin.press('图片，7');
+  await skin.tap(find.textContaining(RegExp(r'^图片 \d')));
   await s.shoot('skin-builtin');
-  await skin.press('我的，0');
+  await skin.text('我的 0');
   await s.shoot('skin-empty');
   await skin.open(setUp: (app) => app.core.failing = 'apply');
-  await skin.tap(find.bySemanticsLabel(RegExp('^应用主题')).at(1));
+  await skin.press('应用主题 青瓷');
   await s.shoot('skin-error');
   await skin.open(
     setUp: (app) =>
         app.core.library = Completer<List<ThemeSummaryDto>>().future,
   );
   await s.shoot('skin-load');
-  await skin.open(
-    setUp: (app) => app
-      ..uiSettings = null
-      ..startupError = '目录无法读取',
-  );
+  await skin.open(setUp: (app) => app.uiSettings = null);
   await s.shoot('skin-fail');
   if (s.phone) {
     await skin.open(
