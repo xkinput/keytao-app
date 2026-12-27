@@ -1106,17 +1106,10 @@ void main() {
         platform: width < 600 ? BridgePlatform.ios : BridgePlatform.windows,
         size: Size(width, 900),
       );
-      Rect options() => tester.getRect(
-        find.byWidgetPredicate(
-          (widget) => widget is Segmented && widget.label == '背景材质',
-        ),
-      );
       await _tap(tester, find.text('PC'));
       await _open(tester, '背景与材质');
-      final before = options();
       await _tap(tester, find.text('磨砂玻璃'));
       expect(byLabel('背景材质：恢复默认'), findsOneWidget);
-      expect(options().size, before.size);
       expect(cutSegments(tester), isEmpty);
       expect(smallestSegments(tester), greaterThan(.9));
 

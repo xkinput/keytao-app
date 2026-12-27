@@ -45,9 +45,9 @@ class FittedSegments<T extends Object> extends StatelessWidget {
   /// Around all of them.
   static const _ends = AppSpace.s4 * 2;
 
-  /// Whether [names] keep their size at the end of a [SettingTile] that is
-  /// [width] wide, with [beside] for a button in front of them. Elsewhere they
-  /// belong below the label.
+  /// Whether [names] have room at the end of a [SettingTile] that is [width]
+  /// wide, with [beside] for a button in front of them. Elsewhere they belong
+  /// below the label. A tenth smaller than usual still counts as room.
   static bool fitTile(
     BuildContext context,
     double width,
@@ -56,7 +56,7 @@ class FittedSegments<T extends Object> extends StatelessWidget {
   }) =>
       // The tile gives its control 70 % of the line.
       (width - AppSpace.s16 * 2) * .7 >=
-      _parts(context, names).reduce((a, b) => a + b) + _ends + beside;
+      (_parts(context, names).reduce((a, b) => a + b) + _ends + beside) * .9;
 
   Widget _segments({required bool full}) => Segmented<T>(
     label: label,
