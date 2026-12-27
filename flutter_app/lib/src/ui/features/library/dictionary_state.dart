@@ -1,5 +1,7 @@
 part of 'dictionary_page.dart';
 
+const _noDictionary = '该方案没有可浏览的词典';
+
 /// The number of words on one page.
 const _pageSize = 40;
 
@@ -105,7 +107,7 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
           schemas.where((s) => s.id == preferred).firstOrNull ??
           schemas.where((s) => s.selected).firstOrNull ??
           schemas.firstOrNull;
-      if (selected == null) throw StateError('该方案没有可浏览的词典');
+      if (selected == null) throw StateError(_noDictionary);
       if (requested != null && selected.id != requested) {
         throw StateError('输入方案已切换，请重新选择词库');
       }

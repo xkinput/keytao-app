@@ -215,7 +215,17 @@ class _DictionaryEditorState extends _DictionaryLogic {
         sliver: SliverMainAxisGroup(
           slivers: [
             SliverToBoxAdapter(child: _tools(context)),
-            if (_page != null || _loading) _results(),
+            if (_error == _noDictionary)
+              const SliverCard(
+                sliver: SliverToBoxAdapter(
+                  child: EmptyState(
+                    icon: AppIcons.search,
+                    title: _noDictionary,
+                  ),
+                ),
+              )
+            else if (_page != null || _loading)
+              _results(),
           ],
         ),
       ),
@@ -358,7 +368,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
               ...filters,
             ],
           ),
-        if (_error case final error?)
+        if (_error case final error? when error != _noDictionary)
           NoticeBanner(
             tone: Tone.error,
             title: error,
