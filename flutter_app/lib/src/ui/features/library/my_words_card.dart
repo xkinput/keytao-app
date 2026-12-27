@@ -12,25 +12,22 @@ class MyWordsCard extends StatelessWidget {
   const MyWordsCard({
     super.key,
     required this.controller,
-    required this.schemes,
+    required this.count,
     required this.words,
     required this.onOpen,
     required this.onEdit,
   });
   final AppController controller;
-  final Set<String> schemes;
 
-  /// Schemes with unknown words are missing.
-  final Map<String, List<UserWordDto>> words;
+  /// Of the scheme in use. Null while unknown.
+  final int? count;
+
+  /// The first [shown] of them.
+  final List<UserWordDto> words;
   final ValueChanged<String>? onOpen;
   final ValueChanged<UserWordDto>? onEdit;
 
-  static const _columns = 3;
-
-  String? _count(String scheme) => switch (words[scheme]) {
-    final words? => '${words.length} 条',
-    null => null,
-  };
+  static const shown = 9;
 
   @override
   Widget build(BuildContext context) {
@@ -60,9 +57,11 @@ class MyWordsCard extends StatelessWidget {
     final c = controller;
     final active = c.activeSchemeKey;
     final open = onOpen, edit = onEdit;
-    final shown = WidthClass.of(context) == WidthClass.compact
-        ? const <UserWordDto>[]
-        : (words[active] ?? const []).take(_columns * _columns).toList();
+    final others = [
+      for (final package in c.installedPackages)
+        if (package.schemeKey != active) package.schemeKey,
+    ];
+    final compact = WidthClass.of(context) == WidthClass.compact;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -87,13 +86,11 @@ class MyWordsCard extends StatelessWidget {
                     children: [
                       Text(
                         c.packageDisplayName(active),
-                        style: WidthClass.of(context) == WidthClass.compact
-                            ? AppType.pagePhone
-                            : AppType.page,
+                        style: compact ? AppType.pagePhone : AppType.page,
                       ),
-                      if (_count(active) case final count?)
+                      if (count case final count?)
                         Text(
-                          count,
+                          '$count 条',
                           style: AppType.body
                               .merge(AppType.tabular)
                               .copyWith(color: palette.muted),
@@ -108,28 +105,40 @@ class MyWordsCard extends StatelessWidget {
                   ),
                 ],
               ),
-              if (shown.isNotEmpty)
-                Column(
-                  spacing: AppSpace.s8,
-                  children: [
-                    for (var row = 0; row < shown.length; row += _columns)
-                      Row(
-                        spacing: AppSpace.s8,
-                        children: [
-                          for (var i = row; i < row + _columns; i++)
-                            Expanded(
-                              child: i < shown.length
-                                  ? _WordTile(
-                                      shown[i],
-                                      onPress: edit == null
-                                          ? null
-                                          : () => edit(shown[i]),
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
-                        ],
-                      ),
-                  ],
+              if (!compact && words.isNotEmpty)
+                LayoutBuilder(
+                  builder: (context, box) {
+                    // A line has three words of four characters, or two.
+                    final word =
+                        MediaQuery.textScalerOf(context).scale(4 * 16) +
+                        2 * AppSpace.s12;
+                    final columns = box.maxWidth >= 3 * word + 2 * AppSpace.s8
+                        ? 3
+                        : 2;
+                    final tiles = words.take(columns == 3 ? shown : 8).toList();
+                    return Column(
+                      spacing: AppSpace.s8,
+                      children: [
+                        for (var row = 0; row < tiles.length; row += columns)
+                          Row(
+                            spacing: AppSpace.s8,
+                            children: [
+                              for (var i = row; i < row + columns; i++)
+                                Expanded(
+                                  child: i < tiles.length
+                                      ? _WordTile(
+                                          tiles[i],
+                                          onPress: edit == null
+                                              ? null
+                                              : () => edit(tiles[i]),
+                                        )
+                                      : const SizedBox.shrink(),
+                                ),
+                            ],
+                          ),
+                      ],
+                    );
+                  },
                 ),
             ],
           ),
@@ -140,8 +149,7 @@ class MyWordsCard extends StatelessWidget {
           ),
           child: Column(
             children: [
-              for (final (index, scheme)
-                  in schemes.where((scheme) => scheme != active).indexed) ...[
+              for (final (index, scheme) in others.indexed) ...[
                 Container(
                   height: 1,
                   margin: EdgeInsets.symmetric(
@@ -151,7 +159,6 @@ class MyWordsCard extends StatelessWidget {
                 ),
                 SettingTile.action(
                   label: c.packageDisplayName(scheme),
-                  value: _count(scheme),
                   onPress: open == null ? null : () => open(scheme),
                 ),
               ],

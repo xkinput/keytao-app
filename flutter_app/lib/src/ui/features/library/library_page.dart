@@ -31,23 +31,21 @@ class LibraryPage extends StatefulWidget {
 }
 
 class _LibraryPageState extends State<LibraryPage> {
-  /// The user words of each scheme, without those that hide a word of it. A
-  /// scheme is missing while nobody knows its words.
-  Map<String, List<UserWordDto>> _words = const {};
+  /// The words of a scheme, without those that hide a word of it. Null while
+  /// nobody knows them.
+  ({String scheme, int count, List<UserWordDto> first})? _words;
   (int, String)? _loaded;
+  bool _inFront = false;
 
   AppController get c => widget.controller;
   bool get _ready =>
       !c.busyOutsideDeployment &&
       (c.installedPackages.isNotEmpty || c.local?.installed == true);
-  Set<String> get _schemes => {
-    c.activeSchemeKey,
-    for (final package in c.installedPackages) package.schemeKey,
-  };
 
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _inFront = ModalRoute.isCurrentOf(context) ?? true;
     unawaited(_load());
   }
 
@@ -58,23 +56,28 @@ class _LibraryPageState extends State<LibraryPage> {
     unawaited(_load());
   }
 
+  /// The bridge writes an empty user dictionary where there is none. So only
+  /// the scheme in use is read, and only when the user looks at this page.
   Future<void> _load() async {
-    final key = (c.userWordsRevision, _schemes.join('\n'));
-    if (!_ready || key == _loaded) return;
+    final scheme = c.activeSchemeKey;
+    final key = (c.userWordsRevision, scheme);
+    if (!_inFront || c.activePage != AppPage.library || !_ready) return;
+    if (key == _loaded) return;
     _loaded = key;
-    final words = <String, List<UserWordDto>>{};
-    for (final scheme in _schemes) {
-      try {
-        words[scheme] = [
-          for (final word in await core.listUserWords(schemeKey: scheme))
-            if (!word.remove) word,
-        ];
-      } catch (_) {
-        // The page of the words tells what is wrong. Here no number is shown.
-      }
-      if (!mounted || key != _loaded) return;
+    ({String scheme, int count, List<UserWordDto> first})? words;
+    try {
+      final all = (await core.listUserWords(schemeKey: scheme))
+          .where((word) => !word.remove)
+          .toList();
+      words = (
+        scheme: scheme,
+        count: all.length,
+        first: all.take(MyWordsCard.shown).toList(),
+      );
+    } catch (_) {
+      // The page of the words tells what is wrong. Here no number is shown.
     }
-    setState(() => _words = words);
+    if (mounted && key == _loaded) setState(() => _words = words);
   }
 
   Future<void> _edit(UserWordDto word) async {
@@ -96,10 +99,12 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   Widget build(BuildContext context) {
     final wide = WidthClass.of(context) >= WidthClass.expanded;
+    // Not those of the scheme that was in use before.
+    final known = _words?.scheme == c.activeSchemeKey ? _words : null;
     final words = MyWordsCard(
       controller: c,
-      schemes: _schemes,
-      words: _words,
+      count: known?.count,
+      words: known?.first ?? const [],
       onOpen: _ready
           ? (scheme) => openUserWords(context, c, schemeKey: scheme)
           : null,

@@ -24,6 +24,8 @@ class _WordsCore extends FakeCore {
     'xmjd': const [UserWordDto(id: 0, word: '星猫', code: 'xm')],
   };
   bool fails = false;
+  final read = <String>[];
+  Completer<void>? gate;
 
   @override
   Future<void> crateApiCoreReleaseUserWordsStockCache() async {}
@@ -34,9 +36,12 @@ class _WordsCore extends FakeCore {
   @override
   Future<List<UserWordDto>> crateApiCoreListUserWords({
     required String schemeKey,
-  }) async => fails
-      ? throw StateError('Cannot read the words')
-      : words[schemeKey] ?? const [];
+  }) async {
+    read.add(schemeKey);
+    await gate?.future;
+    if (fails) throw StateError('Cannot read the words');
+    return words[schemeKey] ?? const [];
+  }
 
   @override
   Future<UserWordComparisonDto> crateApiCoreLookupUserWord({
@@ -53,22 +58,19 @@ class _WordsCore extends FakeCore {
 
 class _Controller extends ViewController {
   _Controller(super.platform) {
-    installedPackages = const [
-      InstalledPackageDto(
-        schemeKey: 'keytao',
-        active: true,
-        hasPackageZip: true,
-        source: 'official',
-      ),
-      InstalledPackageDto(
-        schemeKey: 'xmjd',
-        active: false,
-        hasPackageZip: true,
-        source: 'official',
-      ),
-    ];
+    activate('keytao');
     appUpdate = null;
   }
+
+  void activate(String scheme) => installedPackages = [
+    for (final key in const ['keytao', 'xmjd'])
+      InstalledPackageDto(
+        schemeKey: key,
+        active: key == scheme,
+        hasPackageZip: true,
+        source: 'official',
+      ),
+  ];
 
   void signIn() {
     accountUser = const AccountUserDto(
@@ -198,6 +200,8 @@ void main() {
         expect(find.bySemanticsLabel('编辑 词0，c0'), words);
         expect(find.bySemanticsLabel('编辑 词8，c8'), words);
         expect(find.text('词9'), findsNothing);
+        // Only a name may be too long for its line.
+        expect(cutTexts(tester), everyElement(c.accountName));
 
         await press(tester, find.bySemanticsLabel(RegExp('^Rime 词库，')));
         expect(find.text('方案包'), findsOneWidget);
@@ -213,6 +217,7 @@ void main() {
         expect(find.text('本机方案不受影响。'), findsOneWidget);
         await press(tester, find.text('取消'));
         expect(c.deleted, isEmpty);
+        expect(cutTexts(tester), everyElement(c.accountName));
 
         final phrases = find.text('常用短语');
         final sync = find.byKey(const ValueKey('rime-sync-button'));
@@ -232,11 +237,52 @@ void main() {
 
   testWidgets('words of another scheme open from its line', (tester) async {
     await open(tester);
-    await press(
-      tester,
-      find.bySemanticsLabel('${c.packageDisplayName('xmjd')}，1 条'),
-    );
+    await press(tester, find.text(c.packageDisplayName('xmjd')));
     expect(c.userWordsPageScheme, 'xmjd');
+    await close(tester);
+  });
+
+  testWidgets('only the scheme in use is read, once the page is looked at', (
+    tester,
+  ) async {
+    // Reading writes an empty user dictionary where a scheme has none.
+    await open(tester, before: () => c.activePage = AppPage.input);
+    expect(core.read, isEmpty);
+    c.selectPage(AppPage.library);
+    await tester.pumpAndSettle();
+    expect(core.read, ['keytao']);
+    expect(find.text('11 条'), findsOneWidget);
+
+    await press(tester, find.text('查看自造词'));
+    core.read.clear();
+    c.markUserWordsChanged('keytao', autoDeploy: false);
+    await tester.pumpAndSettle();
+    core.words['keytao'] = const [];
+    c.markUserWordsChanged('keytao', autoDeploy: false);
+    await tester.pumpAndSettle();
+    final byWordsPage = core.read.length;
+    await back(tester);
+    expect(core.read, hasLength(byWordsPage + 1));
+    expect(core.read.toSet(), {'keytao'});
+    expect(find.text('0 条'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('a new scheme in use never shows the words of the last one', (
+    tester,
+  ) async {
+    await open(tester);
+    expect(find.bySemanticsLabel('编辑 词0，c0'), findsOneWidget);
+    core.gate = Completer();
+    c
+      ..activate('xmjd')
+      ..rebuild();
+    await tester.pumpAndSettle();
+    expect(find.textContaining(' 条'), findsNothing);
+    expect(find.bySemanticsLabel('编辑 词0，c0'), findsNothing);
+    core.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('编辑 星猫，xm'), findsOneWidget);
     await close(tester);
   });
 
