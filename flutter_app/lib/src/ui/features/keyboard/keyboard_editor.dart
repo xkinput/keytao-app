@@ -90,32 +90,29 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   /// Also runs after the page is gone.
   void _update(VoidCallback change) => mounted ? setState(change) : change();
 
-  Future<void> _load(String id, {KeyboardDraft? resume}) async {
-    setState(() {
+  /// After a save, [sent] is the layout that was saved.
+  Future<void> _load(String id, {String? sent}) async {
+    _update(() {
       _id = id;
       _failed = false;
       problem = null;
-      if (resume == null) _doc = _draft = null;
+      if (sent == null) _doc = _draft = null;
     });
     try {
       final doc = await controller.getKeyboardDocument(id);
-      final draft = KeyboardDraft(
-        doc.id,
-        doc.layoutJson,
-        english: resume?.english ?? false,
-      );
-      if (resume != null) draft.resume(resume);
-      if (!mounted) return;
-      setState(() {
+      _update(() {
         _id = doc.id;
         _doc = doc;
-        _draft = draft;
-        if (resume == null) _open = null;
+        if (sent == null) {
+          _draft = KeyboardDraft(doc.id, doc.layoutJson);
+          _open = null;
+        } else {
+          _draft!.rebase(doc.id, doc.layoutJson, sent: sent);
+        }
         _sync();
       });
     } catch (failure) {
-      if (!mounted) return;
-      setState(() {
+      _update(() {
         problem = errorText(failure);
         _failed = _draft == null;
       });
@@ -145,19 +142,21 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       problem = null;
     });
     try {
+      final id = draft.id, sent = jsonEncode(draft.layout);
       final saved = await controller.saveKeyboardDocument(
-        draft.id,
-        jsonEncode(draft.layout),
+        id,
+        sent,
         apply: true,
       );
-      _work.dirty = draft.dirty = false;
-      if (mounted) await _load(saved.id, resume: draft);
+      draft.dirty = jsonEncode(draft.layout) != sent;
+      _sync();
+      await _load(saved.id, sent: sent);
       controller.showToast(
-        saved.id == draft.id
+        saved.id == id
             ? '已保存「${saved.name}」'
             : '已保存为自定义键盘「${saved.name}」${saved.current ? '并启用' : ''}',
       );
-      return true;
+      return !draft.dirty;
     } catch (failure) {
       // Without the page the question for it says what went wrong.
       if (!mounted) rethrow;

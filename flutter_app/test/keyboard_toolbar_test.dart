@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
@@ -208,5 +210,30 @@ void main() {
     expect(find.text('「候选工具栏」有未保存的修改。'), findsNothing);
     expect(_ids(c), [..._defaults, 'undo']);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('what changes while it is saved is kept', (tester) async {
+    final c = await _open(tester, size: const Size(700, 2400));
+    await press(tester, byKey('toolbar-add-custom'));
+    final gate = Completer<void>();
+    c.gate = gate.future;
+    await tester.tap(byKey('toolbar-save-button'));
+    await tester.pump();
+    await tester.enterText(byKey('toolbar-label-input-custom_1'), '贴');
+    await tester.pump();
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(_ids(c), [..._defaults, 'custom_1']);
+    expect(find.text('贴'), findsWidgets);
+
+    await _save(tester);
+    expect(c.toolbars, hasLength(2));
+    expect(c.toolbars.last.last['label'], '贴');
+    expect(
+      tester.widget<AppButton>(byKey('toolbar-save-button')).onPress,
+      isNull,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(seconds: 5));
   });
 }

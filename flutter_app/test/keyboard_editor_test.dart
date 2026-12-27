@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -129,6 +130,55 @@ void main() {
     await _type(tester, byKey('key-label-input'), 'V');
     await _save(tester);
     expect(c.saved.last.$1, 'my.qwerty26');
+    await _done(tester);
+  });
+
+  testWidgets('what changes while it is saved is kept', (tester) async {
+    final c = await _open(tester, size: _wide);
+    await _key(tester, 0, 1);
+    await _type(tester, byKey('key-label-input'), 'V');
+    await showHeader(tester);
+    var gate = Completer<void>();
+    c.gate = gate.future;
+    await tester.tap(byKey('keyboard-save'));
+    await tester.pump();
+    await tester.enterText(byKey('key-label-input'), 'VW');
+    await tester.pump();
+    gate.complete();
+    c.gate = null;
+    await tester.pumpAndSettle();
+    expect(c.saved.single.$2['rows'][0][1]['label'], 'V');
+    expect(_text(tester, 'key-label-input'), 'VW');
+    // The keyboard is an own one now, with the name that it got.
+    expect(find.text('标准 26 键（自定义）'), findsOneWidget);
+    expect(find.text('未保存'), findsOneWidget);
+
+    await _save(tester);
+    final (id, layout) = c.saved.last;
+    expect(id, 'my.qwerty26');
+    expect(layout['name'], '标准 26 键（自定义）');
+    expect(layout['rows'][0][1]['label'], 'VW');
+    expect(find.text('未保存'), findsNothing);
+
+    // A question that was open meanwhile still changes this keyboard.
+    await _type(tester, byKey('key-label-input'), 'X');
+    await showHeader(tester);
+    gate = Completer<void>();
+    c.gate = gate.future;
+    await tester.tap(byKey('keyboard-save'));
+    await tester.pump();
+    await tester.ensureVisible(byKey('key-tool-delete'));
+    await tester.pump();
+    await tester.tap(byKey('key-tool-delete'));
+    await tester.pump(const Duration(seconds: 1));
+    gate.complete();
+    c.gate = null;
+    await tester.pumpAndSettle();
+    await pressText(tester, '删键');
+    expect(find.text('未保存'), findsOneWidget);
+    final keys = (c.saved.last.$2['rows'][0] as List).length;
+    await _save(tester);
+    expect(c.saved.last.$2['rows'][0], hasLength(keys - 1));
     await _done(tester);
   });
 

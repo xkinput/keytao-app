@@ -24,7 +24,7 @@ class KeyboardDraft {
     _selectFirst();
   }
 
-  final String id;
+  String id;
   Map<String, dynamic> layout;
   bool dirty = false;
 
@@ -157,10 +157,23 @@ class KeyboardDraft {
     _selected = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
   }
 
-  /// Back to where another draft of the same keyboard was.
-  void resume(KeyboardDraft other) {
-    if (layers.contains(other.layer)) _layer = other.layer;
-    _selected = other.selected;
+  /// Goes on with the document that was saved. What changed since [sent] went
+  /// to the core stays, and still has to be saved.
+  void rebase(String id, String layoutJson, {required String sent}) {
+    final before = jsonDecode(sent) as Map<String, dynamic>, now = layout;
+    this.id = id;
+    layout = jsonDecode(layoutJson) as Map<String, dynamic>;
+    dirty = false;
+    for (final field in {...before.keys, ...now.keys}) {
+      if (jsonEncode(before[field]) == jsonEncode(now[field])) continue;
+      dirty = true;
+      if (now.containsKey(field)) {
+        layout[field] = now[field];
+      } else {
+        layout.remove(field);
+      }
+    }
+    if (!layers.contains(_layer)) _layer = 'letters';
     if (key == null) _selectFirst();
   }
 

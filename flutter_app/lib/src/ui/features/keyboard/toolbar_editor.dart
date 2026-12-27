@@ -95,19 +95,22 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
       _error = null;
     });
     try {
-      final plain = isDefaultToolbar(_buttons);
-      if (!await _controller.saveMobileToolbarButtons(plain ? [] : _buttons)) {
+      final sent = _buttons, plain = isDefaultToolbar(sent);
+      if (!await _controller.saveMobileToolbarButtons(plain ? [] : sent)) {
         update(() => _error = _controller.error ?? '保存候选工具栏失败');
         return false;
       }
-      update(() {
-        _buttons = _saved();
-        _work.dirty = false;
-      });
+      // What changed meanwhile stays, and still has to be saved.
+      if (identical(_buttons, sent)) {
+        update(() {
+          _buttons = _saved();
+          _work.dirty = false;
+        });
+      }
       _controller.showToast(
         plain ? '已恢复默认候选工具栏（对所有键盘生效）' : '已保存候选工具栏（对所有键盘生效）',
       );
-      return true;
+      return !_work.dirty;
     } catch (failure) {
       update(() => _error = errorText(failure));
       return false;
