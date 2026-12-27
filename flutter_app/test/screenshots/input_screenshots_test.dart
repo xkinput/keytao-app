@@ -48,10 +48,10 @@ class _Controller extends ShotController {
     operationLogs
       ..clear()
       ..addAll(const [
-        '2026-10-14 21:06 [MIGRATE] 方案目录已更新，旧文件已备份',
-        '2026-12-18 09:12 [DEPLOY ERROR] 五笔 98 缺少词典 wubi98_ci',
-        '2026-12-26 21:38 [DEPLOY] 正在部署 键道6（1/1）',
-        '2026-12-26 21:38 [DEPLOY] 键道6 部署完成，用时 4.2 秒',
+        '[21:06:12] [MIGRATE] 方案目录已更新，旧文件已备份',
+        '[09:12:40] [DEPLOY ERROR] 五笔 98 缺少词典 wubi98_ci',
+        '[21:38:02] [DEPLOY] 正在部署 键道6（1/1）',
+        '[21:38:06] [DEPLOY] 键道6 部署完成，用时 4.2 秒',
       ]);
     final logo = installedPackages.first.logoPath;
     installedPackages = [

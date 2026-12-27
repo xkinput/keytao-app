@@ -443,12 +443,9 @@ class _PackageOrphansState extends State<_PackageOrphans> {
     }
   }
 
+  /// `[21:38:02] [DEPLOY] …`, as the controller writes it.
   static ({String? time, String message}) _splitLog(String line) {
-    final parsed = parseOperationLog(line);
-    if (parsed.time != null) return parsed;
-    final match = RegExp(
-      r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\d{2}:\d{2}(?::\d{2})?)\s+(.+)$',
-    ).firstMatch(line);
+    final match = RegExp(r'^\[(\d{2}:\d{2}):\d{2}\] (.+)$').firstMatch(line);
     return match == null
         ? (time: null, message: line)
         : (time: match[1], message: match[2]!);
