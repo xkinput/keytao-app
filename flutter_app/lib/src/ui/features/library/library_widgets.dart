@@ -398,13 +398,24 @@ class _RenderSliverBeside extends RenderSliverSingleBoxAdapter {
 /// A sliver with a box footer that sticks to the lower edge of the viewport
 /// while the sliver is taller than the screen, and rests at the bottom of the
 /// sliver once its end is reached.
-class SliverStickyFooter
-    extends SlottedMultiChildRenderObjectWidget<_FooterSlot, RenderObject> {
+class SliverStickyFooter extends StatelessWidget {
   const SliverStickyFooter({
     super.key,
     required this.sliver,
     required this.footer,
   });
+
+  final Widget sliver;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) =>
+      _SliverStickyFooter(sliver: sliver, footer: footer);
+}
+
+class _SliverStickyFooter
+    extends SlottedMultiChildRenderObjectWidget<_FooterSlot, RenderObject> {
+  const _SliverStickyFooter({required this.sliver, required this.footer});
 
   final Widget sliver;
   final Widget? footer;

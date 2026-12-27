@@ -16,7 +16,6 @@ import 'quick_add.dart';
 import 'submission.dart';
 import 'user_word_row.dart';
 import 'word_editor.dart';
-import 'word_window.dart';
 
 part 'user_words_state.dart';
 

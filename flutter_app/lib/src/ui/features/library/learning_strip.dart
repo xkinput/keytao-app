@@ -328,8 +328,9 @@ class _CodeKey extends StatelessWidget {
     final palette = AppPalette.of(context);
     final later = state == _KeyState.later;
     final fontSize = later ? 12.0 : 14.0;
+    final scale = MediaQuery.textScalerOf(context).scale(1);
     return Container(
-      height: 24,
+      height: 24 * scale.clamp(1, 1.6),
       alignment: Alignment.center,
       decoration: AppDecoration(
         color: switch (state) {
