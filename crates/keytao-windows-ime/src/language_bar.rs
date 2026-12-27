@@ -19,9 +19,10 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
                 GetForegroundWindow, GetSystemMetrics, LoadImageW, SetForegroundWindow,
-                TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING,
-                SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, TPMPARAMS, TPM_NONOTIFY,
-                TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW, WS_POPUP,
+                TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
+                MF_STRING, SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, TPMPARAMS,
+                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW,
+                WS_POPUP,
             },
         },
     },
@@ -42,8 +43,23 @@ const CONNECT_E_ADVISELIMIT: HRESULT = HRESULT(0x8004_0201_u32 as i32);
 const CONNECT_E_CANNOTCONNECT: HRESULT = HRESULT(0x8004_0202_u32 as i32);
 const MENU_REDEPLOY: u32 = 1;
 const MENU_OPEN_APP: u32 = 2;
-const MODE_MENU_ITEMS: [(u32, &str); 2] =
-    [(MENU_REDEPLOY, "重新部署"), (MENU_OPEN_APP, "打开 App")];
+const MENU_AI_ASSISTANT: u32 = 3;
+const MENU_AI_LIVE_TRANSLATE: u32 = 4;
+const MENU_AI_LIVE_POLISH: u32 = 5;
+
+enum ContextMenuEntry {
+    Item(u32, &'static str),
+    Separator,
+}
+
+const MODE_MENU_ITEMS: [ContextMenuEntry; 6] = [
+    ContextMenuEntry::Item(MENU_AI_ASSISTANT, "AI 润色与翻译"),
+    ContextMenuEntry::Item(MENU_AI_LIVE_TRANSLATE, "边输边译"),
+    ContextMenuEntry::Item(MENU_AI_LIVE_POLISH, "边输边润色"),
+    ContextMenuEntry::Separator,
+    ContextMenuEntry::Item(MENU_REDEPLOY, "重新部署"),
+    ContextMenuEntry::Item(MENU_OPEN_APP, "打开 App"),
+];
 
 #[derive(Default)]
 struct LanguageBarModel {
@@ -71,6 +87,9 @@ fn dispatch_menu_action(id: u32, launch: impl FnOnce(AppAction) -> Result<()>) -
         0 => Ok(()), // TrackPopupMenuEx returns zero when the menu is dismissed.
         MENU_REDEPLOY => launch(AppAction::Redeploy),
         MENU_OPEN_APP => launch(AppAction::OpenApp),
+        MENU_AI_ASSISTANT => launch(AppAction::AiAssistant),
+        MENU_AI_LIVE_TRANSLATE => launch(AppAction::AiLiveTranslate),
+        MENU_AI_LIVE_POLISH => launch(AppAction::AiLivePolish),
         _ => Err(E_INVALIDARG.into()),
     }
 }
@@ -102,9 +121,16 @@ impl Drop for OwnedMenu {
 
 fn create_context_menu() -> Result<OwnedMenu> {
     let menu = OwnedMenu(unsafe { CreatePopupMenu()? });
-    for (id, label) in MODE_MENU_ITEMS {
-        let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
-        unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
+    for entry in MODE_MENU_ITEMS {
+        match entry {
+            ContextMenuEntry::Item(id, label) => {
+                let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
+            }
+            ContextMenuEntry::Separator => {
+                unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())? };
+            }
+        }
     }
     Ok(menu)
 }

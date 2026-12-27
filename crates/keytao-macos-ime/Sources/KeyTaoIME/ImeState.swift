@@ -26,6 +26,7 @@ struct KeyTaoPanelModel: Decodable {
     var preeditCaretRange: NSRange? = nil
     var isPackageSwitcher: Bool = false
     var isPrediction: Bool = false
+    var isPredictionLoading: Bool = false
     var cloudStart: Int? = nil
     var cloudFocused: Bool = false
     var schemaID: String = ""
@@ -78,6 +79,7 @@ struct KeyTaoImeState: Decodable {
     var modeHint: KeyTaoModeHintModel
     var switchHint: String? = nil
     var prediction = false
+    var predictionLoading = false
     var cloudStart: Int? = nil
     var cloudFocused: Bool = false
 
@@ -127,6 +129,7 @@ struct KeyTaoImeState: Decodable {
         case modeHint
         case switchHint
         case prediction
+        case predictionLoading = "prediction_loading"
         case cloudStart = "cloud_start"
         case cloudFocused = "cloud_focused"
         case selectKeys
@@ -155,6 +158,7 @@ struct KeyTaoImeState: Decodable {
         modeHint = Self.decode(container, .modeHint, empty.modeHint)
         switchHint = Self.decode(container, .switchHint, empty.switchHint)
         prediction = Self.decode(container, .prediction, empty.prediction)
+        predictionLoading = Self.decode(container, .predictionLoading, empty.predictionLoading)
         cloudStart = Self.decode(container, .cloudStart, empty.cloudStart)
         cloudFocused = Self.decode(container, .cloudFocused, empty.cloudFocused)
 

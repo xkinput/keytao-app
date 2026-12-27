@@ -196,7 +196,7 @@ jobs:
             vendor/librime/windows-arm64
             vendor/librime/windows-x64
             vendor/librime/windows-x86
-          key: windows-librime-${{ runner.os }}-${{ runner.arch }}-${{ steps.windows-image.outputs.os }}-${{ steps.windows-image.outputs.version }}-${{ env.LIBRIME_VERSION }}-${{ hashFiles('scripts/build-librime-windows.ps1', 'scripts/build-windows-ime-lm.sh', 'scripts/prepare-ime-lm.sh', 'scripts/fetch-librime-windows.ps1', 'scripts/build-windows-ime.ps1', 'scripts/librime-versions.env', 'rust-toolchain.toml') }}
+          key: windows-librime-${{ runner.os }}-${{ runner.arch }}-${{ steps.windows-image.outputs.os }}-${{ steps.windows-image.outputs.version }}-${{ env.LIBRIME_VERSION }}-${{ hashFiles('scripts/build-librime-windows.ps1', 'scripts/build-windows-ime-lm.sh', 'scripts/prepare-ime-lm.sh', 'scripts/fetch-librime-windows.ps1', 'scripts/fetch-yy-thunks.ps1', 'scripts/build-windows-ime.ps1', 'scripts/librime-versions.env', 'rust-toolchain.toml') }}
 
       - name: Refresh cached Windows data
         if: matrix.os_name == 'windows' && steps.windows-librime.outputs.cache-hit == 'true'
@@ -255,6 +255,7 @@ jobs:
         if: matrix.os_name == 'windows'
         shell: pwsh
         run: |
+          $env:KEYTAO_WIN7_THUNKS_OBJ = & ./scripts/fetch-yy-thunks.ps1 -Arch x64
           $env:RUSTFLAGS = "$env:RUSTFLAGS -C target-feature=+crt-static".Trim()
           cargo build --locked -p keytao-setup-helper --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Setup helper build failed" }
@@ -678,3 +679,42 @@ jobs:
           git add flake.nix
           git commit -m "build(nix): pin KeyTao release $VERSION"
           git push origin HEAD:main
+
+  sync-cdn-release:
+    needs: [prepare, create-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: sync-cdn-release
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync-release-cdn.mjs
+            scripts/lib/r2-storage.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release-upload
+          merge-multiple: true
+
+      - name: Upload release assets and refresh CDN index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+        run: node scripts/sync-release-cdn.mjs --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --assets-dir dist/release-upload --sync-index --skip-if-unconfigured

@@ -49,7 +49,8 @@ def check_layout(root):
     assert not (app / 'addon-schemas').exists(), 'Unexpected bundled add-on schemas'
     entry = desktop(root / 'usr/share/applications/KeyTao.desktop')
     assert dict(entry) == {
-        'Categories': '', 'Comment': 'KeyTao input method app', 'Exec': 'keytao-app',
+        'Categories': '', 'Comment': 'KeyTao input method app', 'Exec': 'keytao-app %u',
+        'MimeType': 'x-scheme-handler/keytao;',
         'StartupWMClass': 'keytao-app', 'Icon': 'keytao-app', 'Name': 'KeyTao',
         'Terminal': 'false', 'Type': 'Application',
     }, dict(entry)

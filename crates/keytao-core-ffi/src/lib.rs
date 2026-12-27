@@ -2315,6 +2315,7 @@ fn state_json(state: ImeState, accepted: bool) -> String {
         "selEnd": state.sel_end,
         "candidates": state.candidates,
         "prediction": state.prediction,
+        "prediction_loading": state.prediction_loading,
         "cloud_start": state.cloud_start,
         "cloud_focused": state.cloud_focused,
         "highlightedCandidateIndex": state.highlighted_candidate_index,
@@ -2486,14 +2487,20 @@ mod tests {
             decode(keytao_session_process_key_json(session, key_policy::XK_SPACE, 0))["accepted"],
             true
         );
-        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut prediction = loop {
+            receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            let snapshot = decode(keytao_session_state_json(session));
+            if snapshot["prediction"] == true {
+                break snapshot;
+            }
+        };
         let request = lock_ignore_poison(&REQUESTS).last().unwrap().clone();
         assert!(request["context"]
             .as_str()
             .is_some_and(|context| !context.is_empty()));
         assert!(request.get("composing").is_none());
-        let prediction = decode(keytao_session_state_json(session));
         assert_eq!(prediction["prediction"], true);
+        assert_eq!(prediction["prediction_loading"], false);
         assert!(prediction["cloud_start"].is_null());
         assert_eq!(prediction["cloud_focused"], true);
         assert!(prediction["candidates"][0]["comment"].is_null());
@@ -2501,6 +2508,7 @@ mod tests {
         assert_eq!(correction["replace"], "甲");
         assert_eq!(correction["deleteChars"], 1);
         assert_eq!(correction["replaceTail"], "甲");
+        let _ = &mut prediction;
         for key in [
             key_policy::XK_TAB,
             key_policy::XK_ESCAPE,
@@ -2523,25 +2531,40 @@ mod tests {
         for ch in smoke_fixture::CODE.chars() {
             decode(keytao_session_process_key_json(session, ch as u32, 0));
         }
-        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let composing = loop {
+            receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            let snapshot = decode(keytao_session_state_json(session));
+            if !snapshot["cloud_start"].is_null() {
+                break snapshot;
+            }
+        };
         let request = lock_ignore_poison(&REQUESTS).last().unwrap().clone();
         assert_eq!(request["composing"]["input"], smoke_fixture::CODE);
         assert!(request["composing"]["candidates"].is_array());
-        let composing = decode(keytao_session_state_json(session));
         assert_eq!(composing["prediction"], false);
+        assert_eq!(composing["prediction_loading"], false);
         let cloud_start = composing["cloud_start"].as_u64().expect("cloud_start serialized") as usize;
         assert!(cloud_start >= 1);
-        assert_eq!(composing["candidates"][cloud_start]["text"], "测试");
-        assert!(composing["candidates"][cloud_start]["comment"].is_null());
+        assert_eq!(composing["candidates"][cloud_start]["text"], "乙");
+        assert_eq!(composing["candidates"][cloud_start]["replace"], "甲");
+        assert_eq!(composing["candidates"][cloud_start + 1]["text"], "测试");
+        assert!(composing["candidates"][cloud_start + 1]["comment"].is_null());
         assert_eq!(composing["cloud_focused"], false);
         let focused = decode(keytao_session_process_key_json(
             session,
-            key_policy::XK_TAB,
+            key_policy::XK_UP,
             0,
         ));
         assert_eq!(focused["cloud_focused"], true);
         assert_eq!(focused["highlightedCandidateIndex"], cloud_start);
         assert_eq!(focused["committed"], "");
+        let tab_committed = decode(keytao_session_process_key_json(
+            session,
+            key_policy::XK_TAB,
+            0,
+        ));
+        assert_eq!(tab_committed["committed"], "乙");
+        assert_eq!(tab_committed["cloud_focused"], false);
 
         unsafe { keytao_set_custom_prediction_provider(None, None, std::ptr::null_mut()) };
         assert!(decode(keytao_session_state_json(session))["cloud_start"].is_null());

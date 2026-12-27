@@ -46,6 +46,7 @@ fn state() -> ImeState {
         schema_id: "xmjd6".into(),
         schema_name: "星猫键道".into(),
         prediction: false,
+        prediction_loading: false,
         cloud_start: None,
         cloud_focused: false,
     }

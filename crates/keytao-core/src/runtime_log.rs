@@ -351,7 +351,15 @@ impl Logger {
         }
         if !matches!(
             cat,
-            "lifecycle" | "input" | "rime" | "render" | "memory" | "ui" | "ipc" | "error"
+            "lifecycle"
+                | "input"
+                | "rime"
+                | "render"
+                | "memory"
+                | "ui"
+                | "ipc"
+                | "error"
+                | "prediction"
         ) || !identifier(ev)
         {
             return;

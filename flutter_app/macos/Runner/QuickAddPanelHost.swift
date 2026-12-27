@@ -6,6 +6,7 @@ final class QuickAddPanelHost: NSObject, NSWindowDelegate {
   private var panel: NSPanel?
   private var engine: FlutterEngine?
   private var channel: FlutterMethodChannel?
+  private var windowChannel: FlutterMethodChannel?
   private var completion: FlutterResult?
   private var waiting: [(request: [String: Any], completion: FlutterResult?)] = []
   private(set) var busy = false
@@ -55,6 +56,17 @@ final class QuickAddPanelHost: NSObject, NSWindowDelegate {
         result(FlutterMethodNotImplemented)
       }
     }
+    let windowChannel = FlutterMethodChannel(
+      name: "ink.rea.keytao/window", binaryMessenger: engine.binaryMessenger)
+    windowChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else { result(nil); return }
+      if call.method == "closeWindow" {
+        result(nil)
+        DispatchQueue.main.async { [weak panel = self.panel] in panel?.performClose(nil) }
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
     let panel = NSPanel(
       contentRect: NSRect(x: 0, y: 0, width: 520, height: 460),
       styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
@@ -71,6 +83,7 @@ final class QuickAddPanelHost: NSObject, NSWindowDelegate {
     panel.delegate = self
     self.engine = engine
     self.channel = channel
+    self.windowChannel = windowChannel
     self.completion = completion
     self.panel = panel
     panel.contentViewController = controller
@@ -90,6 +103,8 @@ final class QuickAddPanelHost: NSObject, NSWindowDelegate {
     saved = false
     channel?.setMethodCallHandler(nil)
     channel = nil
+    windowChannel?.setMethodCallHandler(nil)
+    windowChannel = nil
     panel.delegate = nil
     let closedEngine = engine
     engine = nil

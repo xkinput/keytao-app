@@ -4,7 +4,7 @@ import UIKit
 class SceneDelegate: FlutterSceneDelegate {
   private func unhandled(_ contexts: Set<UIOpenURLContext>) -> Set<UIOpenURLContext> {
     guard let app = UIApplication.shared.delegate as? AppDelegate else { return contexts }
-    return contexts.filter { !app.receiveAiUrl($0.url) }
+    return contexts.filter { !app.receiveAppUrl($0.url) }
   }
 
   override func scene(

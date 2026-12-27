@@ -210,6 +210,7 @@ impl<'a> ApiClient<'a> {
             let mut request = client
                 .request(method.clone(), format!("{}{path}", self.api_base))
                 .bearer_auth(&token)
+                .header("X-KeyTao-Client-Version", env!("CARGO_PKG_VERSION"))
                 .timeout(Duration::from_secs(15));
             if let Some(body) = &body {
                 request = request.json(body);

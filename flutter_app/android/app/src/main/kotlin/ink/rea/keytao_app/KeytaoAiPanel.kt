@@ -50,6 +50,7 @@ internal class KeytaoAiPanel(
     private val onModeChanged: () -> Unit,
     private val openSubscription: (String) -> Unit,
     private val close: () -> Unit,
+    private val onLoadingChanged: (Boolean) -> Unit = {},
 ) : LinearLayout(context) {
     private data class LanguageOption(val code: String, val name: String, val shortLabel: String)
     private data class Palette(
@@ -57,13 +58,19 @@ internal class KeytaoAiPanel(
         val liveBarBg: Int,
         val cardBg: Int,
         val cardBorder: Int,
+        val cardBorderWidthPx: Int,
         val segmentBg: Int,
+        val segmentBorder: Int,
         val foreground: Int,
         val muted: Int,
         val buttonBg: Int,
+        val buttonFg: Int,
         val buttonBorder: Int,
+        val buttonBorderWidthPx: Int,
         val accentBg: Int,
         val accentFg: Int,
+        val accentBorder: Int,
+        val accentSparkle: Int,
         val softAccentBg: Int,
         val softAccentFg: Int,
         val softAccentBorder: Int,
@@ -134,15 +141,22 @@ internal class KeytaoAiPanel(
         handler.postDelayed(refresh, 550)
     }
 
+    private fun setLoading(active: Boolean) {
+        if (loading == active) return
+        loading = active
+        onLoadingChanged(active)
+    }
+
     fun cancel() {
         generation++
-        loading = false
+        setLoading(false)
         handler.removeCallbacks(refresh)
         handler.removeCallbacks(resetCopied)
         request?.cancel(true)
     }
 
     private fun targetOption() = languages.firstOrNull { it.code == target } ?: languages.first()
+    private fun styleName() = styles[style] ?: "自然"
 
     private fun load(force: Boolean = true) {
         val next = capture()
@@ -154,17 +168,17 @@ internal class KeytaoAiPanel(
         copied = false
         subscription = null
         if (next == null) {
-            loading = false
+            setLoading(false)
             status = if (live) {
-                "输入内容自动译为${targetOption().name}…"
+                if (translate) "输入内容自动译为${targetOption().name}…" else "输入内容自动生成${styleName()}润色建议…"
             } else {
                 "先在输入框选中文字，或输入一句话后再使用 AI"
             }
             render()
             return
         }
-        loading = true
-        status = if (translate) "正在译为${targetOption().name}…" else "正在润色…"
+        setLoading(true)
+        status = if (translate) "正在译为${targetOption().name}…" else "正在生成${styleName()}润色建议…"
         render()
         val payload = JSONObject()
             .put("mode", if (translate) "translate" else "polish")
@@ -180,15 +194,22 @@ internal class KeytaoAiPanel(
             }.getOrNull()
             handler.post {
                 if (generation != revision) return@post
-                loading = false
+                setLoading(false)
                 val data = response?.takeIf { it.optBoolean("ok") }?.optJSONObject("data")
-                result = data?.optString("result")?.takeIf { it.isNotBlank() }
+                val rawResult = data?.optString("result")?.trim()?.takeIf { it.isNotBlank() }
+                val unchangedPolish = live && !translate && rawResult != null && rawResult == next.text.trim()
+                result = if (unchangedPolish) null else rawResult
                 detected = data?.optString("detectedLang").orEmpty()
-                status = if (result != null) "" else response?.optString("error")
-                    ?.takeIf { it.isNotBlank() } ?: "处理失败，请重试"
+                status = when {
+                    unchangedPolish -> "当前表达已很通顺，无需修改"
+                    result != null -> ""
+                    else -> response?.optString("error")?.takeIf { it.isNotBlank() } ?: "处理失败，请重试"
+                }
                 val code = response?.optString("code").orEmpty()
                 val guidance = when (code) {
                     "AUTH_REQUIRED" -> "请先登录 KeyTao App" to "前往登录"
+                    "UPGRADE_REQUIRED" -> (response?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: "当前版本过旧，请升级至最新版 KeyTao App") to "前往更新"
                     "TRIAL_AVAILABLE" -> "可免费开启 3 天体验" to "开启 3 天试用"
                     "TRIAL_EXHAUSTED" -> "体验用量已用完" to "继续订阅使用"
                     "TRIAL_EXPIRED" -> "3 天免费体验已结束" to "继续订阅使用"
@@ -231,7 +252,6 @@ internal class KeytaoAiPanel(
 
     private fun setLiveMode(enabled: Boolean) {
         live = enabled
-        if (enabled) translate = true
         onModeChanged()
         if (enabled) {
             load()
@@ -241,51 +261,156 @@ internal class KeytaoAiPanel(
     }
 
     private fun palette(): Palette {
-        val fallbackBase = if (theme.isDark) Color.rgb(28, 30, 38) else Color.rgb(236, 239, 244)
-        val keyboardBase = compositeOver(theme.panelBackground.toArgb(), fallbackBase)
-        val pageColor = theme.keyboard.optJSONObject("pageBackground")?.let { optThemeColor(it) }
-        val pageBase = compositeOver(pageColor ?: keyboardBase, keyboardBase)
-        val barBg = theme.candidateBar.optJSONObject("background")?.let { optThemeColor(it) }
-        val liveBase = compositeOver(barBg ?: keyboardBase, keyboardBase)
-        val cardBase = compositeOver(theme.keyBackground.toArgb(), pageBase)
-        val toolbarBtnBg = theme.toolbar.optJSONObject("buttonBackground")?.let { optThemeColor(it) }
-        val buttonBase = compositeOver(toolbarBtnBg ?: theme.candidateBackground.toArgb(), pageBase)
-        val fg = if (theme.candidateForeground.alpha > 0) theme.candidateForeground.toArgb() else theme.keyForeground.toArgb()
-        val accentBg = when {
-            theme.candidateSelectedBackground.alpha > 0 -> theme.candidateSelectedBackground.toArgb()
-            theme.accentColor.alpha > 0 -> theme.accentColor.toArgb()
-            else -> Color.rgb(37, 99, 235)
-        }
-        val accentFg = if (theme.candidateSelectedForeground.alpha > 0) {
-            theme.candidateSelectedForeground.toArgb()
+        fun toRgba(argb: Int) = KeytaoRgba(Color.red(argb), Color.green(argb), Color.blue(argb), Color.alpha(argb))
+        fun KeytaoRgba.toArgb() = Color.argb(alpha, red, green, blue)
+        fun KeytaoColor.toRgba() = KeytaoRgba(red, green, blue, alpha)
+        fun optColor(json: JSONObject, key: String): KeytaoRgba? =
+            json.optJSONObject(key)?.let(::optThemeColor)?.let(::toRgba)
+
+        val fallbackBase = if (theme.isDark) KeytaoRgba(28, 30, 38) else KeytaoRgba(236, 239, 244)
+        val keyboardBase = KeytaoColorMath.compositeOver(theme.panelBackground.toRgba(), fallbackBase)
+        val pageColor = optColor(theme.keyboard, "pageBackground") ?: keyboardBase
+        val pageBase = KeytaoColorMath.compositeOver(pageColor, keyboardBase)
+        val toolbarBg = optColor(theme.toolbar, "background")?.takeIf { it.alpha > 0 }
+        val barBg = optColor(theme.candidateBar, "background")?.takeIf { it.alpha > 0 }
+        val liveBase = KeytaoColorMath.compositeOver(toolbarBg ?: barBg ?: keyboardBase, keyboardBase)
+        val cardBase = KeytaoColorMath.compositeOver(theme.keyBackground.toRgba(), pageBase)
+
+        val toolbarBtnBg = optColor(theme.toolbar, "buttonBackground")?.takeIf { it.alpha > 0 }
+        val rawButtonBg = toolbarBtnBg
+            ?: theme.candidateBackground.toRgba().takeIf { it.alpha > 0 }
+            ?: theme.keyBackground.toRgba()
+        val buttonBase = KeytaoColorMath.compositeOver(rawButtonBg, pageBase)
+
+        val toolbarFg = optColor(theme.toolbar, "foreground")?.takeIf { it.alpha > 0 }
+        val preferredFg = toolbarFg
+            ?: theme.candidateForeground.toRgba().takeIf { it.alpha > 0 }
+            ?: theme.keyForeground.toRgba()
+        val fgRgba = KeytaoColorMath.readableForeground(
+            preferred = preferredFg,
+            over = cardBase,
+            fallbacks = listOf(theme.candidateForeground.toRgba(), theme.keyForeground.toRgba()),
+            minRatio = 4.5,
+        )
+        val buttonFgRgba = KeytaoColorMath.readableForeground(
+            preferred = preferredFg,
+            over = buttonBase,
+            fallbacks = listOf(theme.candidateForeground.toRgba(), theme.keyForeground.toRgba(), fgRgba),
+            minRatio = 4.5,
+        )
+        val rawMuted = theme.commentColor.toRgba().takeIf { it.alpha > 0 }
+            ?: theme.key.hintForeground.toRgba().takeIf { it.alpha > 0 }
+            ?: fgRgba.copy(alpha = 158)
+        val mutedRgba = KeytaoColorMath.readableForeground(
+            preferred = rawMuted,
+            over = cardBase,
+            fallbacks = listOf(theme.key.hintForeground.toRgba(), fgRgba.copy(alpha = 178), fgRgba),
+            minRatio = 3.0,
+        )
+
+        val toolbarSelectedBg = optColor(theme.toolbar, "selectedBackground")?.takeIf { it.alpha > 0 }
+        val toolbarActiveBg = optColor(theme.toolbar, "activeBackground")?.takeIf { it.alpha > 0 }
+        val toolbarActiveBorder = optColor(theme.toolbar, "activeBorderColor")?.takeIf { it.alpha > 0 }
+        val rawAccentBg = toolbarSelectedBg
+            ?: theme.candidateSelectedBackground.toRgba().takeIf { it.alpha > 0 }
+            ?: theme.accentColor.toRgba().takeIf { it.alpha > 0 }
+            ?: toolbarActiveBg
+            ?: theme.keyPressedBackground.toRgba()
+        val accentBase = KeytaoColorMath.compositeOver(rawAccentBg, pageBase)
+        val preferredAccentFg = optColor(theme.toolbar, "selectedForeground")?.takeIf { it.alpha > 0 }
+            ?: theme.candidateSelectedForeground.toRgba().takeIf { it.alpha > 0 }
+            ?: fgRgba
+        val accentFgRgba = KeytaoColorMath.readableForeground(
+            preferred = preferredAccentFg,
+            over = accentBase,
+            fallbacks = listOf(theme.candidateSelectedForeground.toRgba(), preferredFg, theme.keyForeground.toRgba()),
+            minRatio = 4.5,
+        )
+        val accentBorderRgba = toolbarActiveBorder
+            ?: theme.candidateSelectedBorderColor.toRgba().takeIf { it.alpha > 0 }
+            ?: accentBase
+
+        val rawSoftBg = toolbarActiveBg
+            ?: rawAccentBg.copy(alpha = if (theme.isDark) 96 else 36)
+        val softBase = KeytaoColorMath.compositeOver(rawSoftBg, pageBase)
+        val softCandidates = listOfNotNull(
+            optColor(theme.toolbar, "selectedForeground")?.takeIf { it.alpha > 0 },
+            theme.accentColor.toRgba().takeIf { it.alpha > 0 },
+            toolbarActiveBorder,
+            theme.selectedLabelColor.toRgba().takeIf { it.alpha > 0 },
+            fgRgba,
+        )
+        val softFgRgba = KeytaoColorMath.readableForeground(
+            preferred = softCandidates.firstOrNull() ?: fgRgba,
+            over = softBase,
+            fallbacks = softCandidates.drop(1),
+            minRatio = 4.5,
+        )
+        val softBorder = (toolbarActiveBorder
+            ?: theme.candidateSelectedBorderColor.toRgba().takeIf { it.alpha > 0 })
+            ?.toArgb()
+            ?: withAlpha(softFgRgba.toArgb(), 0.28f)
+
+        val buttonBorder = (optColor(theme.toolbar, "buttonBorderColor")?.takeIf { it.alpha > 0 }
+            ?: theme.candidateBorderColor.toRgba().takeIf { it.alpha > 0 })
+            ?.toArgb()
+            ?: withAlpha(fgRgba.toArgb(), 0.14f)
+        val cardBorder = (theme.panelBorder.toRgba().takeIf { it.alpha > 0 }
+            ?: theme.candidateBorderColor.toRgba().takeIf { it.alpha > 0 })
+            ?.toArgb()
+            ?: withAlpha(fgRgba.toArgb(), 0.14f)
+
+        val segmentTrackRaw = toolbarBtnBg?.copy(alpha = max(96, (toolbarBtnBg.alpha * 0.72f).roundToInt()))
+            ?: fgRgba.copy(alpha = if (theme.isDark) 26 else 18)
+        val segmentTrack = KeytaoColorMath.compositeOver(segmentTrackRaw, pageBase)
+
+        val sparkleCandidates = listOfNotNull(
+            theme.accentColor.toRgba().takeIf { it.alpha >= 120 },
+            toolbarActiveBorder?.takeIf { it.alpha >= 120 },
+            theme.candidateSelectedBorderColor.toRgba().takeIf { it.alpha >= 120 },
+            theme.selectedLabelColor.toRgba().takeIf { it.alpha >= 120 },
+            accentBase,
+        )
+        val sparkleRgba = KeytaoColorMath.readableAccent(
+            candidates = sparkleCandidates,
+            over = cardBase,
+            fallbackForeground = fgRgba,
+            minRatio = 3.0,
+        )
+
+        val hairline = if (theme.candidateBorderColor.alpha > 0) {
+            withAlpha(theme.candidateBorderColor.toArgb(), max(0.22f, theme.candidateBorderColor.alpha / 255f * 0.5f))
         } else {
-            Color.WHITE
+            withAlpha(fgRgba.toArgb(), 0.12f)
         }
-        val toolbarBorder = theme.toolbar.optJSONObject("buttonBorderColor")?.let { optThemeColor(it) }
-        val buttonBorder = if (toolbarBorder != null && Color.alpha(toolbarBorder) > 0) {
-            toolbarBorder
-        } else {
-            withAlpha(fg, 0.14f)
-        }
-        val cardBorder = if (theme.panelBorder.alpha > 0) theme.panelBorder.toArgb() else withAlpha(fg, 0.14f)
-        val buttonRadiusDp = max(8f, theme.toolbar.optDouble("buttonCornerRadius", 8.0).toFloat())
-        val cardRadiusDp = max(12f, theme.keyCornerRadiusDp)
+        val buttonBorderWidthDp = theme.toolbar.optDouble("buttonBorderWidth", 1.0).toFloat()
+        val buttonBorderWidthPx = max(1, dpF(if (buttonBorderWidthDp > 0f) buttonBorderWidthDp else 1f).roundToInt())
+        val cardBorderWidthPx = max(1, dpF(if (theme.key.borderWidth > 0f) theme.key.borderWidth else 1f).roundToInt())
+        val buttonRadiusDp = max(6f, theme.toolbar.optDouble("buttonCornerRadius", 8.0).toFloat())
+        val cardRadiusDp = max(8f, theme.keyCornerRadiusDp)
+
         return Palette(
-            panelBg = pageBase,
-            liveBarBg = liveBase,
-            cardBg = cardBase,
+            panelBg = pageBase.toArgb(),
+            liveBarBg = liveBase.toArgb(),
+            cardBg = cardBase.toArgb(),
             cardBorder = cardBorder,
-            segmentBg = withAlpha(fg, if (theme.isDark) 0.10f else 0.07f),
-            foreground = fg,
-            muted = withAlpha(fg, 0.62f),
-            buttonBg = buttonBase,
+            cardBorderWidthPx = cardBorderWidthPx,
+            segmentBg = segmentTrack.toArgb(),
+            segmentBorder = buttonBorder,
+            foreground = fgRgba.toArgb(),
+            muted = mutedRgba.toArgb(),
+            buttonBg = buttonBase.toArgb(),
+            buttonFg = buttonFgRgba.toArgb(),
             buttonBorder = buttonBorder,
-            accentBg = accentBg,
-            accentFg = accentFg,
-            softAccentBg = withAlpha(accentBg, if (theme.isDark) 0.42f else 0.14f),
-            softAccentFg = if (theme.isDark) fg else accentBg,
-            softAccentBorder = if (theme.isDark) withAlpha(fg, 0.24f) else withAlpha(accentBg, 0.32f),
-            hairline = withAlpha(fg, 0.12f),
+            buttonBorderWidthPx = buttonBorderWidthPx,
+            accentBg = accentBase.toArgb(),
+            accentFg = accentFgRgba.toArgb(),
+            accentBorder = accentBorderRgba.toArgb(),
+            accentSparkle = sparkleRgba.toArgb(),
+            softAccentBg = softBase.toArgb(),
+            softAccentFg = softFgRgba.toArgb(),
+            softAccentBorder = softBorder,
+            hairline = hairline,
             buttonRadiusPx = dpF(buttonRadiusDp),
             cardRadiusPx = dpF(cardRadiusDp),
         )
@@ -314,7 +439,7 @@ internal class KeytaoAiPanel(
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(2), dp(2), dp(2), dp(2))
-                background = roundedRect(colors.segmentBg, colors.buttonRadiusPx + dp(2))
+                background = roundedRect(colors.segmentBg, colors.buttonRadiusPx + dp(2), colors.segmentBorder, colors.buttonBorderWidthPx)
                 addView(
                     segmentButton("润色", !translate, colors) {
                         translate = false
@@ -333,7 +458,7 @@ internal class KeytaoAiPanel(
             addView(segmentWrap, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply { marginStart = dp(8) })
             addView(View(context), LayoutParams(0, 1, 1f))
             addView(
-                tintedPillButton("⚡ 边打边译", colors) { setLiveMode(true) },
+                tintedPillButton(if (translate) "边输边译" else "边输边润色", colors) { setLiveMode(true) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)),
             )
         }
@@ -431,7 +556,7 @@ internal class KeytaoAiPanel(
                 val loadingRow = row()
                 val spinner = ProgressBar(context).apply {
                     isIndeterminate = true
-                    indeterminateTintList = ColorStateList.valueOf(colors.accentBg)
+                    indeterminateTintList = ColorStateList.valueOf(colors.accentSparkle)
                 }
                 val loadingText = TextView(context).apply {
                     text = status
@@ -462,7 +587,10 @@ internal class KeytaoAiPanel(
                     setTextColor(colors.muted)
                 })
                 if (source == null && subscription == null) {
-                    val quickBtn = tintedPillButton("⚡ 开启边打边译（输入即译）", colors) { setLiveMode(true) }
+                    val quickBtn = tintedPillButton(
+                        if (translate) "开启边输边译（输入即译）" else "开启边输边润色（输入即润色）",
+                        colors,
+                    ) { setLiveMode(true) }
                     cardContent.addView(quickBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply {
                         topMargin = dp(10)
                     })
@@ -471,7 +599,7 @@ internal class KeytaoAiPanel(
         }
 
         val cardScroll = ScrollView(context).apply {
-            background = roundedRect(colors.cardBg, colors.cardRadiusPx, colors.cardBorder, dp(1))
+            background = roundedRect(colors.cardBg, colors.cardRadiusPx, colors.cardBorder, colors.cardBorderWidthPx)
             isVerticalScrollBarEnabled = true
             addView(cardContent, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
@@ -528,17 +656,20 @@ internal class KeytaoAiPanel(
         val bar = row().apply {
             setPadding(dp(8), 0, dp(8), 0)
             addView(
-                iconButton("×", "关闭边打边译", dp(26), colors) { close() },
+                iconButton("×", if (translate) "关闭边输边译" else "关闭边输边润色", dp(26), colors) { close() },
                 LayoutParams(dp(26), dp(26)),
             )
             addView(
-                tintedPillButton("译→${targetOption().shortLabel} ▾", colors) { setLiveMode(false) },
+                tintedPillButton(
+                    if (translate) "译→${targetOption().shortLabel} ▾" else "润色·${styleName()} ▾",
+                    colors,
+                ) { setLiveMode(false) },
                 LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(6) },
             )
             if (loading) {
                 val spinner = ProgressBar(context).apply {
                     isIndeterminate = true
-                    indeterminateTintList = ColorStateList.valueOf(colors.accentBg)
+                    indeterminateTintList = ColorStateList.valueOf(colors.accentSparkle)
                 }
                 addView(spinner, LayoutParams(dp(16), dp(16)).apply { marginStart = dp(8) })
             }
@@ -561,7 +692,7 @@ internal class KeytaoAiPanel(
                 result != null -> pillButton("替换上屏", selected = true, compact = true, colors = colors) {
                     apply(true)
                 }
-                else -> pillButton("翻译", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
+                else -> pillButton(if (translate) "翻译" else "润色", selected = false, enabled = !loading && source != null, compact = true, colors = colors) {
                     load()
                 }
             }
@@ -596,7 +727,7 @@ internal class KeytaoAiPanel(
         maxLines = 1
         typeface = Typeface.create(theme.typeface, Typeface.BOLD)
         setTextColor(colors.softAccentFg)
-        background = roundedRect(colors.softAccentBg, colors.buttonRadiusPx, colors.softAccentBorder, dp(1))
+        background = roundedRect(colors.softAccentBg, colors.buttonRadiusPx, colors.softAccentBorder, colors.buttonBorderWidthPx)
         setPadding(dp(10), 0, dp(10), 0)
         setOnClickListener { action() }
         attachButtonAccessibility(this, false)
@@ -615,8 +746,8 @@ internal class KeytaoAiPanel(
         textSize = if (sizePx <= dp(26)) 14f else 17f
         gravity = Gravity.CENTER
         typeface = Typeface.create(theme.typeface, Typeface.BOLD)
-        setTextColor(colors.foreground)
-        background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, dp(1))
+        setTextColor(colors.buttonFg)
+        background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, colors.buttonBorderWidthPx)
         isEnabled = enabled
         alpha = if (enabled) 1f else 0.42f
         setOnClickListener { if (isEnabled) action() }
@@ -636,11 +767,11 @@ internal class KeytaoAiPanel(
         gravity = Gravity.CENTER
         maxLines = 1
         typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
-        setTextColor(if (selected) colors.accentFg else colors.foreground)
+        setTextColor(if (selected) colors.accentFg else colors.buttonFg)
         background = if (selected) {
-            roundedRect(colors.accentBg, colors.buttonRadiusPx)
+            roundedRect(colors.accentBg, colors.buttonRadiusPx, colors.accentBorder, colors.buttonBorderWidthPx)
         } else {
-            roundedRect(colors.buttonBg, colors.buttonRadiusPx, colors.buttonBorder, dp(1))
+            roundedRect(colors.buttonBg, colors.buttonRadiusPx, colors.buttonBorder, colors.buttonBorderWidthPx)
         }
         setPadding(dp(if (compact) 10 else 14), 0, dp(if (compact) 10 else 14), 0)
         isEnabled = enabled
@@ -684,15 +815,6 @@ internal class KeytaoAiPanel(
         Color.green(color),
         Color.blue(color),
     )
-
-    private fun compositeOver(foreground: Int, background: Int): Int {
-        val alpha = Color.alpha(foreground) / 255f
-        val inv = 1f - alpha
-        val r = (Color.red(foreground) * alpha + Color.red(background) * inv).roundToInt()
-        val g = (Color.green(foreground) * alpha + Color.green(background) * inv).roundToInt()
-        val b = (Color.blue(foreground) * alpha + Color.blue(background) * inv).roundToInt()
-        return Color.rgb(r, g, b)
-    }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun dpF(value: Float) = value * resources.displayMetrics.density

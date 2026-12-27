@@ -96,6 +96,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private static weak var predictionOwner: KeyTaoKeyboardViewController?
     private let cloudBar = KeyTaoIOSCloudBar()
     private var cloudBarHeight: NSLayoutConstraint?
+    private var cloudBarVisible = false
     private var keyboardCloudInset: NSLayoutConstraint?
     private var predictionAccess = false
     private var keyboardWidthConstraint: NSLayoutConstraint?
@@ -111,6 +112,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     )
     private var currentTheme: KeyTaoImeTheme = .fallback
     private var aiPanel: KeyTaoIOSAiPanel?
+    private var departingAiPanel: KeyTaoIOSAiPanel?
+    private var aiPanelAnchorInContainer: CGPoint?
     private var aiLiveHeight: CGFloat { aiPanel?.live == true ? 38 : 0 }
     private var currentThemeCacheKey: String?
     private var rimeOptionsReloadStamp: String?
@@ -131,8 +134,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var clipboardSuppression: (text: String, changeCount: Int)?
     private var clipboardMedia: [ClipboardMedia] = []
     private var clipboardLastReadChangeCount: Int?
-    private var clipboardObservedChangeCount: Int?
-    private var clipboardObservedAt: TimeInterval = 0
+    private var clipboardSuggestionTracker = KeyTaoClipboardSuggestionTracker()
+    private var clipboardSuggestionTrackerLoaded = false
     private var clipboardChangeObserver: NSObjectProtocol?
     private var clipboardMediaSuppressionChangeCount: Int?
     private var clipboardMediaCapturePending = false
@@ -611,7 +614,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {
         refreshCloudPredictionAccess()
-        if !event.released, currentState.prediction { dismissCloudPrediction() }
         // Release before a context reset: the ending touch has already left the view's held-key store.
         let result = engine.processKey(event.key, modifiers: event.modifiers)
         if !resettingInputContext, refreshInputDocumentIfNeeded() {
@@ -627,14 +629,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         refreshInputDocumentIfNeeded()
         refreshCloudPredictionAccess()
         defer { releaseMemoryIfNeeded() }
-        if currentState.prediction {
+        if predictionAccess && !hostTraits.bypassesRime && keyboardView?.allowsCloudBar == true {
             let acceptsCorrection = (command.type == KeyTaoCommandType.edit && command.value == "tab")
-                || ([KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput].contains(command.type) && command.value == "1")
+                || (currentState.prediction
+                    && [KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput].contains(command.type)
+                    && command.value == "1")
             if acceptsCorrection, let first = currentState.cloudCandidates.first, first.replace != nil {
                 selectCloudCandidate(first)
                 return
             }
-            dismissCloudPrediction()
         }
         if runtimeReleased && (command.requiresInstalledSchema || command.type == KeyTaoCommandType.rimeMenu) {
             startRuntimeIfNeeded()
@@ -748,6 +751,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         showMessage("请在系统设置中允许 KeyTao 完全访问后使用按键振动")
     }
 
+    func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {
+        loadClipboardSuggestionTrackerIfNeeded()
+        clipboardSuggestionTracker.markDismissedCurrent()
+        clipboardSuggestionTracker.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
+    }
+
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool {
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return false }
@@ -758,6 +767,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded(), view.isEmojiSearching,
               commitPendingComposition() else { return }
+        invalidatePredictionBeforeHostEdit()
         _ = insertHostText(text, intoSearch: false)
     }
 
@@ -1336,6 +1346,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if keyboardView?.deleteEmojiSearchText() == true { return }
+        invalidatePredictionBeforeHostEdit()
         _ = deleteOneBeforeCursorForRestore()
     }
 
@@ -1348,15 +1359,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "begin":
             backspaceGestureRestoreStart = backspaceRestoreStack.count
         case "delete":
+            invalidatePredictionBeforeHostEdit()
             _ = deleteOneBeforeCursorForRestore()
         case "deleteSegment":
+            invalidatePredictionBeforeHostEdit()
             deleteTrailingSegmentBeforeCursorForRestore()
         case "restore":
+            invalidatePredictionBeforeHostEdit()
             _ = restoreOneBackspaceText()
         case "deleteAll":
+            invalidatePredictionBeforeHostEdit()
             deleteAllBeforeCursorForRestore()
             backspaceGestureRestoreStart = 0
         case "restoreAll":
+            invalidatePredictionBeforeHostEdit()
             restoreAllBackspaceText()
             backspaceGestureRestoreStart = 0
         case "restoreGesture":
@@ -1593,6 +1609,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let behavior = keyboardView?.currentConfig().enterKeyBehavior ?? KeyTaoEnterKeyBehavior.system
+        invalidatePredictionBeforeHostEdit()
         if behavior == KeyTaoEnterKeyBehavior.newline {
             commitLineBreak()
         } else {
@@ -2117,6 +2134,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func clearCompositionBeforeEdit() {
+        invalidatePredictionBeforeHostEdit()
         if !currentState.hasComposition {
             return
         }
@@ -2309,7 +2327,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let completions = clipboardMediaCompletions
         clipboardMediaCompletions.removeAll()
         keyboardView?.clearClipboardItems()
-        keyboardView?.update(clipboardSuggestion: nil, copiedAt: 0)
+        keyboardView?.clearClipboardSuggestion(consume: false)
         completions.forEach { $0([]) }
         logClipboardMedia()
     }
@@ -2320,25 +2338,32 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
+    private func loadClipboardSuggestionTrackerIfNeeded() {
+        guard !clipboardSuggestionTrackerLoaded else { return }
+        clipboardSuggestionTrackerLoaded = true
+        clipboardSuggestionTracker.load(from: KeyTaoIOSAppGroup.resolve()?.defaults)
+    }
+
     private func refreshCurrentClipboardText(automatic: Bool = false) {
         if automatic && !clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled) {
+            keyboardView?.clearClipboardSuggestion(consume: false)
             return
         }
         keyboardView?.update(clipboardFullAccess: hasFullAccess)
         loadClipboardHistoryIfNeeded()
         guard clipboardReadAllowed else {
-            keyboardView?.update(clipboardSuggestion: nil, copiedAt: 0)
+            keyboardView?.clearClipboardSuggestion(consume: false)
             return
         }
         let changeCount = UIPasteboard.general.changeCount
-        if rememberCurrentClipboard(expectedChangeCount: changeCount) {
+        if rememberCurrentClipboard(expectedChangeCount: changeCount, suggest: automatic) {
             clipboardLastReadChangeCount = changeCount
         } else {
-            keyboardView?.update(clipboardSuggestion: nil, copiedAt: 0)
+            keyboardView?.clearClipboardSuggestion(consume: false)
         }
     }
 
-    private func rememberCurrentClipboard(expectedChangeCount: Int) -> Bool {
+    private func rememberCurrentClipboard(expectedChangeCount: Int, suggest: Bool = true) -> Bool {
         guard clipboardCaptureAllowed,
               clipboardMediaSuppressionChangeCount != expectedChangeCount else {
             return false
@@ -2356,21 +2381,38 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
             self.clipboardSuppression = nil
         }
-        if clipboardObservedChangeCount != expectedChangeCount {
-            clipboardObservedChangeCount = expectedChangeCount
-            clipboardObservedAt = Date().timeIntervalSince1970
+        loadClipboardSuggestionTrackerIfNeeded()
+        let now = Date().timeIntervalSince1970
+        let defaults = KeyTaoIOSAppGroup.resolve()?.defaults
+        let observedAt: TimeInterval
+        if suggest {
+            let suggestionEnabled = clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled)
+            if let offer = clipboardSuggestionTracker.evaluateOffer(
+                text: text,
+                changeCount: expectedChangeCount,
+                now: now,
+                timeoutSec: clipboardConfig.clipboardSuggestionTimeoutSec,
+                enabled: suggestionEnabled
+            ) {
+                observedAt = offer.copiedAt
+                keyboardView?.update(clipboardSuggestion: offer.text, copiedAt: offer.copiedAt)
+            } else {
+                observedAt = clipboardSuggestionTracker.observedAt
+                if !suggestionEnabled {
+                    keyboardView?.clearClipboardSuggestion(consume: false)
+                }
+            }
+        } else {
+            observedAt = clipboardSuggestionTracker.observe(text: text, changeCount: expectedChangeCount, now: now)
         }
-        keyboardView?.update(
-            clipboardSuggestion: clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled) ? text : nil,
-            copiedAt: clipboardObservedAt
-        )
+        clipboardSuggestionTracker.save(to: defaults)
         if clipboardCaptureAllowed {
             let alreadyRecorded = clipboardLastReadChangeCount == expectedChangeCount &&
                 clipboardHistory.records.contains {
-                    $0.key == text && $0.text == text && $0.timestamp == clipboardObservedAt
+                    $0.key == text && $0.text == text && $0.timestamp == observedAt
                 }
             if !alreadyRecorded {
-                clipboardHistory.upsert(KeyTaoClipboardRecord(key: text, text: text, timestamp: clipboardObservedAt))
+                clipboardHistory.upsert(KeyTaoClipboardRecord(key: text, text: text, timestamp: observedAt))
                 reconcileClipboardMedia()
             }
             if !alreadyRecorded || clipboardHistoryNeedsSave {
@@ -2420,6 +2462,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func commitDirect(_ text: String) {
         guard !text.isEmpty, commitPendingComposition() else { return }
+        invalidatePredictionBeforeHostEdit()
         guard insertHostText(text) else { return }
         if keyboardView?.isEmojiSearching != true {
             lastCommittedText = hostTraits.isSensitive ? nil : text
@@ -2459,38 +2502,88 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool {
+        flushPendingHostInsert()
         let proxy = textDocumentProxy
         guard pendingHostInsert == nil, markedTextOwnership.text.isEmpty,
               proxy.selectedText?.isEmpty != false,
               let original = state.replaceOriginal else { return false }
-        let count = original.count
         if let context = proxy.documentContextBeforeInput {
-            guard context.suffix(count).utf16.elementsEqual(original.utf16) else { return false }
-        } else if count != state.deleteBefore {
+            guard context.hasSuffix(original) else { return false }
+        } else if original.unicodeScalars.count != state.deleteBefore {
             return false
         }
+        // Trim the longest shared grapheme-cluster prefix so UITextDocumentProxy
+        // deletes and inserts only the differing suffix (minimal IPC & flicker).
+        var origIdx = original.startIndex
+        var commIdx = state.committed.startIndex
+        while origIdx < original.endIndex && commIdx < state.committed.endIndex
+                && original[origIdx] == state.committed[commIdx] {
+            origIdx = original.index(after: origIdx)
+            commIdx = state.committed.index(after: commIdx)
+        }
+        let deleteCount = original[origIdx...].count
+        let insertSuffix = String(state.committed[commIdx...])
         backspaceRestoreStack.removeAll()
         withHostTextMutation {
-            for _ in 0..<count { proxy.deleteBackward() }
-            proxy.insertText(state.committed)
+            for _ in 0..<deleteCount { proxy.deleteBackward() }
+            if !insertSuffix.isEmpty {
+                proxy.insertText(insertSuffix)
+            }
         }
         return true
     }
 
+    private func aiPanelCollapsedTransform(for panel: UIView, anchor: CGPoint?) -> CGAffineTransform {
+        let sx: CGFloat = 0.18
+        let sy: CGFloat = 0.12
+        let target = anchor ?? CGPoint(x: panel.bounds.width * 0.35, y: 20)
+        let dx = target.x - panel.center.x
+        let dy = target.y - panel.center.y - 6
+        return CGAffineTransform(translationX: dx, y: dy).scaledBy(x: sx, y: sy)
+    }
+
     private func layoutAiPanel() {
         guard let aiPanel, let keyboardView, let container = keyboardView.superview else { return }
+        let savedTransform = aiPanel.transform
+        aiPanel.transform = .identity
         aiPanel.frame = aiPanel.live
             ? CGRect(x: 0, y: 0, width: container.bounds.width, height: aiLiveHeight)
             : container.bounds
+        aiPanel.transform = savedTransform
     }
 
-    private func closeAiPanel() {
+    private func closeAiPanel(animated: Bool = false) {
+        departingAiPanel?.layer.removeAllAnimations()
+        departingAiPanel?.removeFromSuperview()
+        departingAiPanel = nil
+        keyboardView?.setAiPanelLoading(false)
         guard let aiPanel else { return }
         aiPanel.cancel()
-        aiPanel.removeFromSuperview()
         self.aiPanel = nil
         keyboardView?.accessibilityElementsHidden = false
         updateCloudBar()
+        if animated && !aiPanel.live && !UIAccessibility.isReduceMotionEnabled {
+            departingAiPanel = aiPanel
+            let anchor = aiPanelAnchorInContainer
+            let collapsed = aiPanelCollapsedTransform(for: aiPanel, anchor: anchor)
+            UIView.animate(
+                withDuration: 0.17,
+                delay: 0,
+                options: [.curveEaseIn, .beginFromCurrentState],
+                animations: {
+                    aiPanel.transform = collapsed
+                    aiPanel.alpha = 0
+                },
+                completion: { [weak self] _ in
+                    aiPanel.removeFromSuperview()
+                    if self?.departingAiPanel === aiPanel {
+                        self?.departingAiPanel = nil
+                    }
+                }
+            )
+        } else {
+            aiPanel.removeFromSuperview()
+        }
     }
 
     private func captureAiSource() -> KeyTaoIOSAiSource? {
@@ -2511,7 +2604,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             showMessage("当前输入框不支持 AI")
             return
         }
-        closeAiPanel()
+        let anchor = keyboardView.aiToolbarAnchorCenter().map { keyboardView.convert($0, to: container) }
+        aiPanelAnchorInContainer = anchor
+        closeAiPanel(animated: false)
         let generation = inputContextGeneration
         let document = currentDocumentIdentifier()
         let panel = KeyTaoIOSAiPanel(
@@ -2546,13 +2641,31 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             openSubscription: { [weak self] reason in
                 self?.openContainingApp(page: "ai-subscribe", aiReason: reason)
             },
-            close: { [weak self] in self?.closeAiPanel() }
+            close: { [weak self] in self?.closeAiPanel(animated: true) },
+            onLoadingChanged: { [weak self] loading in
+                self?.keyboardView?.setAiPanelLoading(loading)
+            }
         )
         aiPanel = panel
         keyboardView.accessibilityElementsHidden = true
         container.addSubview(panel)
         updateCloudBar()
         layoutAiPanel()
+        if !UIAccessibility.isReduceMotionEnabled {
+            panel.transform = aiPanelCollapsedTransform(for: panel, anchor: anchor)
+            panel.alpha = 0
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                usingSpringWithDamping: 0.86,
+                initialSpringVelocity: 0.4,
+                options: [.curveEaseOut, .allowUserInteraction],
+                animations: {
+                    panel.transform = .identity
+                    panel.alpha = 1
+                }
+            )
+        }
         panel.open()
     }
 
@@ -2569,7 +2682,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         predictionAccess = allowed
         let file = allowed ? KeyTaoIOSAppGroup.resolve()?.predictionAuthFile : nil
         KeyTaoIOSEngine.configureCloudPrediction(authFile: file)
-        if file == nil, currentState.prediction || currentState.cloudStart != nil {
+        if file == nil, currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil {
             currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
@@ -2582,7 +2695,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
               refreshInputDocumentIfNeeded() else { return }
         let state = engine.state().withoutTransientCommit()
         guard state != currentState,
-              state.prediction || state.cloudStart != nil || currentState.prediction || currentState.cloudStart != nil
+              state.prediction || state.predictionLoading || state.cloudStart != nil
+                || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
         else { return }
         currentState = state
         updateKeyboardState()
@@ -2597,9 +2711,18 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func dismissCloudPrediction() {
-        invalidateCloudPredictionContext()
-        currentState = engine.state().withoutTransientCommit()
+        guard currentState.prediction, !resettingInputContext, engine.nativeReady else { return }
+        currentState = engine.clearComposition().withoutTransientCommit()
         updateKeyboardState()
+    }
+
+    private func invalidatePredictionBeforeHostEdit() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        invalidateCloudPredictionContext()
+        if currentState.prediction, engine.nativeReady {
+            currentState = engine.state().withoutTransientCommit()
+            updateKeyboardState()
+        }
     }
 
     private func invalidateCloudPredictionContext() {
@@ -2608,24 +2731,27 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func updateCloudBar() {
         guard let keyboardView, let keyboardCloudInset else { return }
-        let candidates = keyboardVisible && predictionAccess && inputAvailable
+        let canShowCloud = keyboardVisible && predictionAccess && inputAvailable
             && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
-            ? currentState.cloudCandidates : []
+        let candidates = canShowCloud ? currentState.cloudCandidates : []
         let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
-        let fused = aiPanel == nil && !currentState.prediction && !candidates.isEmpty
+        let fused = aiPanel == nil && !postCommit && !candidates.isEmpty
         let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
         let delta = inset - keyboardCloudInset.constant
         let visible = postCommit || fused
         let animate = delta != 0 && keyboardVisible && !UIAccessibility.isReduceMotionEnabled
+        cloudBarVisible = visible
         keyboardView.replacesToolbarWithCloudBar = postCommit
+        cloudBar.layer.removeAllAnimations()
         if visible {
             cloudBar.update(candidates: candidates, postCommit: postCommit, theme: currentTheme)
             if cloudBar.isHidden { cloudBar.alpha = animate ? 0 : 1 }
             cloudBar.isHidden = false
         } else if !animate {
+            cloudBar.update(candidates: [], postCommit: false, theme: currentTheme)
             cloudBar.isHidden = true
         }
-        cloudBar.isUserInteractionEnabled = visible
+        cloudBar.isUserInteractionEnabled = visible && !candidates.isEmpty
         cloudBarHeight?.constant = postCommit
             ? max(KeyTaoIOSCloudBar.height, keyboardView.currentConfig().candidateBarHeightDp)
             : KeyTaoIOSCloudBar.height
@@ -2641,7 +2767,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.cloudBar.alpha = visible ? 1 : 0
                 self.view.layoutIfNeeded()
             }, completion: { [weak self] _ in
-                guard let self, !self.cloudBar.isUserInteractionEnabled else { return }
+                guard let self, !self.cloudBarVisible else { return }
+                self.cloudBar.update(candidates: [], postCommit: false, theme: self.currentTheme)
                 self.cloudBar.isHidden = true
             })
         } else {

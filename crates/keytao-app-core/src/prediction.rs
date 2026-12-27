@@ -1,7 +1,7 @@
 use crate::{account::API_BASE, state::STATE_FILE};
 use keytao_core::{
-    PredictionCancel, PredictionItem, PredictionProvider, PredictionRequest, rt_log,
-    runtime_log::Level,
+    InputMetricsDelta, PredictionCancel, PredictionItem, PredictionProvider, PredictionRequest,
+    rt_log, runtime_log::Level,
 };
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -16,18 +16,66 @@ use tokio::{
     sync::Notify,
 };
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+const METRICS_TIMEOUT: Duration = Duration::from_secs(4);
+const METRICS_FLUSH_EVENT_THRESHOLD: u64 = 15;
+const METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(20);
+const METRICS_AI_ACCEPT_INTERVAL: Duration = Duration::from_secs(5);
+const METRICS_MAX_BUFFERED_VALUE: u64 = 5_000;
+const DEADLINE_MS: u32 = 4500;
+const PREDICT_PROTOCOL_HEADER: &str = "X-KeyTao-Predict-Protocol";
+const PREDICT_PROTOCOL_VERSION: &str = "2";
+const PREDICT_DEADLINE_HEADER: &str = "X-KeyTao-Predict-Deadline-Ms";
+const CLIENT_VERSION_HEADER: &str = "X-KeyTao-Client-Version";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 thread_local! {
     // Keep reqwest's runtime on the prediction worker, off the key path.
     static PREDICTION_RUNTIME: Option<Runtime> = Builder::new_current_thread().enable_all().build().ok();
 }
 
+struct MetricsState {
+    delta: InputMetricsDelta,
+    last_flush: Instant,
+    flushing: bool,
+}
+
+impl Default for MetricsState {
+    fn default() -> Self {
+        Self {
+            delta: InputMetricsDelta::default(),
+            last_flush: Instant::now() - METRICS_FLUSH_INTERVAL,
+            flushing: false,
+        }
+    }
+}
+
+fn clamp_delta(mut delta: InputMetricsDelta) -> InputMetricsDelta {
+    delta.word_commits = delta.word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.space_word_commits = delta.space_word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.tab_word_commits = delta.tab_word_commits.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_shown_count = delta.ai_shown_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_count = delta.ai_accepted_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_tab_count = delta.ai_accepted_tab_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_space_count = delta.ai_accepted_space_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_accepted_other_count = delta.ai_accepted_other_count.min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_correction_shown_count = delta
+        .ai_correction_shown_count
+        .min(METRICS_MAX_BUFFERED_VALUE);
+    delta.ai_correction_accepted_count = delta
+        .ai_correction_accepted_count
+        .min(METRICS_MAX_BUFFERED_VALUE);
+    delta
+}
+
 pub struct HttpPredictionProvider {
     endpoint: String,
+    metrics_endpoint: String,
     state_file: PathBuf,
     cached_token: Mutex<Option<(SystemTime, Option<String>)>>,
     client: OnceLock<Option<Client>>,
+    metrics: Arc<Mutex<MetricsState>>,
 }
 
 impl HttpPredictionProvider {
@@ -47,9 +95,11 @@ impl HttpPredictionProvider {
     fn new(api_base: &str, state_file: PathBuf) -> Self {
         Self {
             endpoint: format!("{api_base}/api/ai/predict"),
+            metrics_endpoint: format!("{api_base}/api/ai/metrics"),
             state_file,
             cached_token: Mutex::default(),
             client: OnceLock::new(),
+            metrics: Arc::new(Mutex::new(MetricsState::default())),
         }
     }
 
@@ -57,7 +107,12 @@ impl HttpPredictionProvider {
         load_token(&self.state_file, &self.cached_token)
     }
 
-    async fn request(&self, body: RequestBody<'_>, token: &str) -> Vec<PredictionItem> {
+    async fn request(
+        &self,
+        body: RequestBody<'_>,
+        token: &str,
+        cancel: &PredictionCancel,
+    ) -> Vec<PredictionItem> {
         let client = self
             .client
             .get_or_init(|| http_client(&self.endpoint, REQUEST_TIMEOUT));
@@ -66,9 +121,14 @@ impl HttpPredictionProvider {
         };
 
         let started = Instant::now();
+        let mut claim_status: Option<u16> = None;
+        let mut claim_ms: Option<f64> = None;
         let (status, timings, items) = match client
             .post(&self.endpoint)
             .bearer_auth(token)
+            .header(PREDICT_PROTOCOL_HEADER, PREDICT_PROTOCOL_VERSION)
+            .header(PREDICT_DEADLINE_HEADER, DEADLINE_MS.to_string())
+            .header(CLIENT_VERSION_HEADER, CLIENT_VERSION)
             .json(&body)
             .send()
             .await
@@ -78,18 +138,49 @@ impl HttpPredictionProvider {
                 let timings =
                     ["auth", "model", "total"].map(|name| server_timing(response.headers(), name));
                 let items = if status == StatusCode::OK {
-                    response.json::<ResponseBody>().await.map_or_else(
-                        |_| Vec::new(),
-                        |body| {
-                            body.items
-                                .into_iter()
-                                .filter_map(|item| match item {
-                                    ResponseItem::Known(item) => Some(item),
-                                    ResponseItem::Unknown(_) => None,
-                                })
-                                .collect()
-                        },
-                    )
+                    match response.json::<PrepareResponse>().await {
+                        Ok(prepared) if prepared.ready == Some(true) => {
+                            if let Some(claim_token) = prepared
+                                .claim_token
+                                .filter(|value| !value.trim().is_empty())
+                                .filter(|_| !cancel.is_cancelled())
+                            {
+                                let claim_started = Instant::now();
+                                let claim_res = client
+                                    .post(&self.endpoint)
+                                    .timeout(CLAIM_TIMEOUT)
+                                    .bearer_auth(token)
+                                    .header(PREDICT_PROTOCOL_HEADER, PREDICT_PROTOCOL_VERSION)
+                                    .header(CLIENT_VERSION_HEADER, CLIENT_VERSION)
+                                    .json(&ClaimRequest {
+                                        claim_token: &claim_token,
+                                    })
+                                    .send()
+                                    .await;
+                                claim_ms = Some(claim_started.elapsed().as_secs_f64() * 1000.0);
+                                match claim_res {
+                                    Ok(claim_response) => {
+                                        let code = claim_response.status();
+                                        claim_status = Some(code.as_u16());
+                                        if code == StatusCode::OK {
+                                            claim_response.json::<ResponseBody>().await.map_or_else(
+                                                |_| Vec::new(),
+                                                |body| extract_known_items(body.items),
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    }
+                                    Err(_) => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        Ok(prepared) if prepared.ready == Some(false) => Vec::new(),
+                        Ok(legacy) => extract_known_items(legacy.items),
+                        Err(_) => Vec::new(),
+                    }
                 } else {
                     Vec::new()
                 };
@@ -103,6 +194,8 @@ impl HttpPredictionProvider {
             "http",
             dur_ms = started.elapsed().as_secs_f64() * 1000.0,
             status = status,
+            claim_status = claim_status,
+            claim_ms = claim_ms,
             item_count = items.len(),
             auth_ms = timings[0],
             model_ms = timings[1],
@@ -110,6 +203,16 @@ impl HttpPredictionProvider {
         );
         items
     }
+}
+
+fn extract_known_items(items: Vec<ResponseItem>) -> Vec<PredictionItem> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            ResponseItem::Known(item) => Some(item),
+            ResponseItem::Unknown(_) => None,
+        })
+        .collect()
 }
 
 fn load_token(
@@ -158,6 +261,56 @@ fn http_client(endpoint: &str, timeout: Duration) -> Option<Client> {
 }
 
 impl PredictionProvider for HttpPredictionProvider {
+    fn can_predict(&self) -> bool {
+        self.auth_token().is_some()
+    }
+
+    fn record_metrics(&self, delta: InputMetricsDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let batch = {
+            let mut state = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+            state.delta.add_assign(delta);
+            state.delta = clamp_delta(state.delta);
+            let elapsed = state.last_flush.elapsed();
+            let should_flush = !state.flushing
+                && (state.delta.total_events() >= METRICS_FLUSH_EVENT_THRESHOLD
+                    || (state.delta.ai_accepted_count > 0
+                        && elapsed >= METRICS_AI_ACCEPT_INTERVAL)
+                    || elapsed >= METRICS_FLUSH_INTERVAL);
+            if !should_flush {
+                return;
+            }
+            let Some(token) = self.auth_token() else {
+                return;
+            };
+            state.flushing = true;
+            state.last_flush = Instant::now();
+            (std::mem::take(&mut state.delta), token)
+        };
+        let (batch_delta, token) = batch;
+        let endpoint = self.metrics_endpoint.clone();
+        let metrics = Arc::clone(&self.metrics);
+        let spawned = std::thread::Builder::new()
+            .name("keytao-ai-metrics".into())
+            .spawn(move || {
+                let sent = post_metrics_batch(&endpoint, &token, &batch_delta);
+                let mut state = metrics.lock().unwrap_or_else(PoisonError::into_inner);
+                if !sent {
+                    state.delta.add_assign(batch_delta);
+                    state.delta = clamp_delta(state.delta);
+                }
+                state.flushing = false;
+            });
+        if spawned.is_err() {
+            let mut state = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+            state.delta.add_assign(batch_delta);
+            state.delta = clamp_delta(state.delta);
+            state.flushing = false;
+        }
+    }
+
     fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
         self.predict_cancellable(request, &PredictionCancel::new())
     }
@@ -199,7 +352,7 @@ impl PredictionProvider for HttpPredictionProvider {
                             );
                             Vec::new()
                         }
-                        items = self.request(body, &token) => items,
+                        items = self.request(body, &token, cancel) => items,
                     }
                 })
             })
@@ -298,6 +451,9 @@ impl AiTransformError {
             StatusCode::FORBIDDEN => "当前账号没有权限使用 AI 服务。".into(),
             StatusCode::UNPROCESSABLE_ENTITY => "无法处理这段文本，请检查文本和选项。".into(),
             StatusCode::TOO_MANY_REQUESTS => "请求过于频繁，请稍后重试。".into(),
+            StatusCode::UPGRADE_REQUIRED => {
+                "当前客户端版本过旧，请升级至最新版 KeyTao App 后继续使用 AI 功能。".into()
+            }
             status if status.is_server_error() => "AI 服务暂时不可用，请稍后重试。".into(),
             _ => "AI 请求失败，请检查文本后重试。".into(),
         };
@@ -313,6 +469,7 @@ impl AiTransformError {
                 matches!(
                     code.as_str(),
                     "AUTH_REQUIRED"
+                        | "UPGRADE_REQUIRED"
                         | "TRIAL_AVAILABLE"
                         | "TRIAL_EXHAUSTED"
                         | "TRIAL_EXPIRED"
@@ -321,6 +478,9 @@ impl AiTransformError {
                         | "MONTHLY_QUOTA_EXCEEDED"
                 )
             });
+            if status == StatusCode::UPGRADE_REQUIRED && failure.code.is_none() {
+                failure.code = Some("UPGRADE_REQUIRED".into());
+            }
             if failure.code.is_some() || status == StatusCode::BAD_REQUEST {
                 failure.reset_at = body.reset_at;
                 if let Some(message) = body.error.filter(|message| !message.trim().is_empty()) {
@@ -394,6 +554,7 @@ impl HttpAiTransformClient {
                     let response = client
                         .post(&self.endpoint)
                         .bearer_auth(token)
+                        .header(CLIENT_VERSION_HEADER, CLIENT_VERSION)
                         .json(&sanitized)
                         .send()
                         .await
@@ -438,6 +599,12 @@ struct RequestBody<'a> {
     context: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     composing: Option<ComposingBody<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimRequest<'a> {
+    claim_token: &'a str,
 }
 
 #[derive(Serialize)]
@@ -516,6 +683,17 @@ impl<'a> RequestBody<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareResponse {
+    #[serde(default)]
+    ready: Option<bool>,
+    #[serde(default)]
+    claim_token: Option<String>,
+    #[serde(default)]
+    items: Vec<ResponseItem>,
+}
+
+#[derive(Deserialize)]
 struct ResponseBody {
     items: Vec<ResponseItem>,
 }
@@ -548,6 +726,28 @@ fn server_timing(headers: &HeaderMap, name: &str) -> Option<f64> {
                     .filter(|ms| ms.is_finite() && *ms >= 0.0)
             })
         })
+}
+
+fn post_metrics_batch(endpoint: &str, token: &str, delta: &InputMetricsDelta) -> bool {
+    let Some(client) = http_client(endpoint, METRICS_TIMEOUT) else {
+        return false;
+    };
+    let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
+        return false;
+    };
+    runtime.block_on(async {
+        match client
+            .post(endpoint)
+            .bearer_auth(token)
+            .header(CLIENT_VERSION_HEADER, CLIENT_VERSION)
+            .json(delta)
+            .send()
+            .await
+        {
+            Ok(response) => response.status().is_success(),
+            Err(_) => false,
+        }
+    })
 }
 
 #[cfg(test)]

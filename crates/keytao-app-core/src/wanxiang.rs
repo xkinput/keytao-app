@@ -1442,16 +1442,19 @@ pub(crate) fn addon_client(
         follow_redirects,
     };
     cached_client(profile, || {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent("KeyTao-Addon-Installer")
             .connect_timeout(Duration::from_secs(30))
             .timeout(timeout)
-            .https_only(true)
+            .https_only(cfg!(not(test)))
             .redirect(if follow_redirects {
                 Policy::limited(10)
             } else {
                 Policy::none()
-            })
+            });
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
     })
 }
 
@@ -1510,6 +1513,9 @@ fn release_package(version: &str, variant: &str) -> Result<RemotePackage, String
 }
 
 async fn latest_package(variant: &str) -> Result<RemotePackage, String> {
+    if let Some(package) = crate::cdn::wanxiang_package(variant).await {
+        return Ok(package);
+    }
     let response = addon_client(Duration::from_secs(30), false)?
         .get(RELEASE_LATEST)
         .send()
@@ -1556,21 +1562,22 @@ pub(crate) async fn download(
     download_with_limit(package, path, progress, MAX_DOWNLOAD_BYTES).await
 }
 
-pub(crate) async fn download_with_limit(
-    package: &RemotePackage,
+async fn download_from_url_with_limit(
+    client: &reqwest::Client,
+    url: &str,
+    expected_hint: Option<u64>,
     path: &Path,
     progress: &(impl Fn(u8, &str) + Send + Sync),
     max_bytes: u64,
 ) -> Result<(), String> {
-    let client = addon_client(Duration::from_secs(15 * 60), true)?;
     let response = client
-        .get(&package.download_url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("下载附加方案失败：{e}"))?
         .error_for_status()
         .map_err(|e| format!("下载附加方案失败：{e}"))?;
-    let expected = package.download_bytes.or(response.content_length());
+    let expected = expected_hint.or(response.content_length());
     if expected.is_some_and(|size| size == 0 || size > max_bytes) {
         return Err("附加方案下载大小超出限制".into());
     }
@@ -1598,6 +1605,44 @@ pub(crate) async fn download_with_limit(
     }
     output.flush().await.map_err(|e| e.to_string())?;
     verify_download_with_limit(downloaded, expected, max_bytes)
+}
+
+pub(crate) async fn download_with_limit(
+    package: &RemotePackage,
+    path: &Path,
+    progress: &(impl Fn(u8, &str) + Send + Sync),
+    max_bytes: u64,
+) -> Result<(), String> {
+    let client = addon_client(Duration::from_secs(15 * 60), true)?;
+    if let Some(mirror) = crate::cdn::resolve_mirror(&package.download_url).await
+        && mirror.cdn_url != package.download_url
+    {
+        match download_from_url_with_limit(
+            &client,
+            &mirror.cdn_url,
+            package.download_bytes.or(mirror.size),
+            path,
+            progress,
+            max_bytes,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "CDN addon download failed; retrying from upstream");
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
+    download_from_url_with_limit(
+        &client,
+        &package.download_url,
+        package.download_bytes,
+        path,
+        progress,
+        max_bytes,
+    )
+    .await
 }
 
 #[cfg(test)]

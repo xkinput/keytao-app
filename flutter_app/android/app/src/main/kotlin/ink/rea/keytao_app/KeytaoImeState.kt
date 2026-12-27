@@ -80,6 +80,7 @@ data class KeytaoImeState(
     val modifierTapKeys: List<Int> = emptyList(),
     val switchHint: String? = null,
     val prediction: Boolean = false,
+    val predictionLoading: Boolean = false,
     val cloudStart: Int? = null,
     val cloudFocused: Boolean = false,
 ) {
@@ -146,6 +147,7 @@ data class KeytaoImeState(
                     }.orEmpty(),
                     switchHint = root.optionalString("switchHint"),
                     prediction = root.optBoolean("prediction"),
+                    predictionLoading = root.optBoolean("prediction_loading"),
                     cloudStart = root.optInt("cloud_start", -1).takeIf { it >= 0 },
                     cloudFocused = root.optBoolean("cloud_focused"),
                 )

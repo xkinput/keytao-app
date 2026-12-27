@@ -183,16 +183,12 @@ struct App {
 
 impl App {
     fn new(session: ImeSession) -> Self {
-        let renderer = load_font().and_then(PanelRenderer::new);
-        if renderer.is_none() {
-            tracing::warn!("panel renderer unavailable: no font found");
-        }
         Self {
             session,
             control_alt_tap: ControlAltTap::default(),
             deployment: crate::engine::DeploymentHint::default(),
             deployment_text: None,
-            renderer,
+            renderer: None,
             panel_scale: WaylandPanelScale::default(),
             theme_resolver: ThemeResolver::from_default_locations(),
             compositor: None,
@@ -463,6 +459,11 @@ impl App {
     /// `zwp_input_method_v2.commit` prescribes.  Every path that produces a
     /// state goes through here so none of them can forget the preedit.
     fn apply_state_to_input_method(&mut self, state: &ImeState, theme: &ResolvedImeTheme) {
+        let surrounding_mismatch = state.delete_before > 0
+            && state
+                .replace_original
+                .as_deref()
+                .is_some_and(|orig| self.surrounding_text.matches_before_cursor(orig) == Some(false));
         if state
             .committed
             .as_deref()
@@ -479,18 +480,32 @@ impl App {
         if let Some(committed) = &state.committed {
             if !committed.is_empty() {
                 if state.delete_before > 0 {
-                    if let Some(before_bytes) = state
+                    if surrounding_mismatch {
+                        tracing::debug!("Wayland inline correction skipped: surrounding text mismatch");
+                    } else if let Some(original) = state
                         .replace_original
                         .as_deref()
-                        .map(str::len)
-                        .filter(|&len| len > 0)
+                        .filter(|s| !s.is_empty())
                     {
-                        im.delete_surrounding_text(before_bytes as u32, 0);
+                        let (del_suffix, ins_suffix) =
+                            crate::surrounding::minimal_inline_replacement(original, committed);
+                        if !del_suffix.is_empty() {
+                            im.delete_surrounding_text(del_suffix.len() as u32, 0);
+                        }
+                        if !ins_suffix.is_empty() {
+                            tracing::debug!(
+                                "Wayland commit_string (correction): del={}B ins={} chars",
+                                del_suffix.len(),
+                                ins_suffix.chars().count()
+                            );
+                            im.commit_string(ins_suffix.to_owned());
+                        }
                     }
+                } else {
+                    tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
+                    tracing::trace!("Wayland commit_string: {committed:?}");
+                    im.commit_string(committed.clone());
                 }
-                tracing::debug!("Wayland commit_string: {} chars", committed.chars().count());
-                tracing::trace!("Wayland commit_string: {committed:?}");
-                im.commit_string(committed.clone());
             }
         }
         let has_floating_panel =
@@ -539,18 +554,28 @@ impl App {
         self.key_repeat.advance(key);
     }
 
+    fn is_prediction_loading(&self) -> bool {
+        self.panel_visible
+            && self
+                .ime_state
+                .as_ref()
+                .is_some_and(|state| state.prediction_loading)
+    }
+
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let timeout = poll_timeout_ms([
+        let mut timeout = poll_timeout_ms([
             self.mode_hint_until,
             self.deactivate_deadline,
             self.key_repeat.next_deadline(),
         ]);
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            250
-        } else {
-            timeout
+        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
+            timeout = 50;
         }
+        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
+            timeout = 250;
+        }
+        timeout
     }
 
     fn refresh_deployment_hint(
@@ -581,7 +606,11 @@ impl App {
             return;
         }
         let state = self.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() {
+        if state.prediction
+            || state.cloud_start.is_some()
+            || state.prediction_loading
+            || self.panel_visible
+        {
             let theme = self.theme_resolver.current();
             self.show_panel(state, &theme, qh);
         }
@@ -1565,6 +1594,10 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
         return Ok(());
     }
     frontend.connected();
+    app.renderer = load_font().and_then(PanelRenderer::new);
+    if app.renderer.is_none() {
+        tracing::warn!("panel renderer unavailable: no font found");
+    }
 
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();
@@ -1614,6 +1647,11 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
         if app.key_repeat.due() {
             app.fire_key_repeat(&qh);
+        }
+
+        if app.is_prediction_loading() {
+            let theme = app.theme_resolver.current();
+            app.redraw_panel_with_theme(&theme, &qh);
         }
 
         let write_blocked = match queue.flush() {

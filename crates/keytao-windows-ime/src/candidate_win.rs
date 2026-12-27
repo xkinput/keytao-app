@@ -15,7 +15,7 @@ use std::{
     fmt::{self, Debug, Write},
     hash::Hasher,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ use keytao_theme::{
     CandidatePanelModel, ResolvedImeTheme,
 };
 use windows::{
-    core::{w, Result},
+    core::{s, w, HRESULT, Result},
     Win32::{
         Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Dwm::{
@@ -37,15 +37,16 @@ use windows::{
         },
         Graphics::Gdi::{
             ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush,
-            GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA,
-            AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-            HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
+            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+            DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
         },
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         UI::Accessibility::NotifyWinEvent,
         UI::Controls::{MARGINS, WM_MOUSELEAVE},
-        UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        UI::HiDpi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
         UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         UI::Shell::{FrameworkInputPane, IFrameworkInputPane},
         UI::WindowsAndMessaging::{
@@ -69,7 +70,7 @@ use crate::{
     globals::DLL_INSTANCE,
     guard,
     key_event_sink::{handle_panel_click, PanelClick},
-    panel::{candidate_panel_model, PanelRenderer},
+    panel::{candidate_panel_model, AiPanelBadge, PanelRenderer},
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
 
@@ -148,21 +149,85 @@ fn display_topology_signature() -> DisplayTopologySignature {
     }
 }
 
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+type GetDpiForMonitorFn =
+    unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> HRESULT;
+
+struct DynamicDpiApis {
+    get_dpi_for_window: Option<GetDpiForWindowFn>,
+    get_dpi_for_system: Option<GetDpiForSystemFn>,
+    get_dpi_for_monitor: Option<GetDpiForMonitorFn>,
+}
+
+fn dynamic_dpi_apis() -> &'static DynamicDpiApis {
+    static APIS: OnceLock<DynamicDpiApis> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok();
+        let get_dpi_for_window = user32
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForWindow")))
+            .map(|p| std::mem::transmute::<_, GetDpiForWindowFn>(p));
+        let get_dpi_for_system = user32
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForSystem")))
+            .map(|p| std::mem::transmute::<_, GetDpiForSystemFn>(p));
+        let shcore = LoadLibraryW(w!("shcore.dll")).ok();
+        let get_dpi_for_monitor = shcore
+            .and_then(|m| GetProcAddress(m, s!("GetDpiForMonitor")))
+            .map(|p| std::mem::transmute::<_, GetDpiForMonitorFn>(p));
+        DynamicDpiApis {
+            get_dpi_for_window,
+            get_dpi_for_system,
+            get_dpi_for_monitor,
+        }
+    })
+}
+
+fn legacy_system_dpi() -> u32 {
+    unsafe {
+        let hdc = GetDC(HWND::default());
+        if hdc.is_invalid() {
+            return 96;
+        }
+        let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(HWND::default(), hdc);
+        if dpi > 0 {
+            dpi as u32
+        } else {
+            96
+        }
+    }
+}
+
 fn dpi_scale(owner_hwnd: HWND, point: POINT) -> f32 {
+    let apis = dynamic_dpi_apis();
     let dpi = unsafe {
-        if !owner_hwnd.0.is_null() {
-            GetDpiForWindow(owner_hwnd)
+        let window_dpi = if !owner_hwnd.0.is_null() {
+            apis.get_dpi_for_window.map(|f| f(owner_hwnd)).unwrap_or(0)
+        } else {
+            0
+        };
+        if window_dpi > 0 {
+            window_dpi
         } else {
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let mut dpi_x = 0u32;
             let mut dpi_y = 0u32;
             if !monitor.0.is_null()
-                && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && apis
+                    .get_dpi_for_monitor
+                    .is_some_and(|f| f(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok())
                 && dpi_x > 0
             {
                 dpi_x
+            } else if let Some(get_system_dpi) = apis.get_dpi_for_system {
+                let system_dpi = get_system_dpi();
+                if system_dpi > 0 {
+                    system_dpi
+                } else {
+                    legacy_system_dpi()
+                }
             } else {
-                GetDpiForSystem()
+                legacy_system_dpi()
             }
         }
     };
@@ -255,6 +320,7 @@ struct CachedPanel {
     available_width: f32,
     preedit_caret: Option<usize>,
     position: POINT,
+    ai_badge: AiPanelBadge,
 }
 
 fn refresh_pointer(hwnd: HWND) {
@@ -988,7 +1054,7 @@ impl CandidateWindow {
         {
             return false;
         }
-        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 120, None) != 0 }
+        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 50, None) != 0 }
     }
 
     pub(crate) fn disarm_prediction_poll(&mut self) {
@@ -1038,7 +1104,8 @@ impl CandidateWindow {
         let started = (!self.visible && runtime_log::enabled(Level::Info)).then(Instant::now);
         let has_content = deployment_hint.is_some()
             || !ime_state.candidates.is_empty()
-            || !ime_state.preedit.is_empty();
+            || !ime_state.preedit.is_empty()
+            || ime_state.prediction_loading;
         if !has_content {
             self.hide();
             return false;
@@ -1082,8 +1149,13 @@ impl CandidateWindow {
         let available_width = (work.right - work.left) as f32;
         let hovered = click_target(self.hwnd).and_then(|target| target.hovered.get());
         let pressed = click_target(self.hwnd).and_then(|target| target.pressed.get());
+        let ai_badge = if deployment_hint.is_some() {
+            AiPanelBadge::None
+        } else {
+            AiPanelBadge::from_state(ime_state)
+        };
         let mut signature = PanelUploadSignature {
-            model: value_signature(&(&model, available_width, preedit_caret, hovered, pressed)),
+            model: value_signature(&(&model, available_width, preedit_caret, hovered, pressed, ai_badge)),
             position: (0, 0),
             scale: scale.to_bits(),
             theme: theme_signature,
@@ -1097,19 +1169,21 @@ impl CandidateWindow {
             self.visible = false;
         }
         let gap = (4.0 * scale).round() as i32;
-        if let Some(previous) = self.last_upload {
-            if previous.model == signature.model
-                && previous.scale == signature.scale
-                && previous.theme == signature.theme
-            {
-                let (w, h, inset) = self.last_upload_geometry;
-                let position = popup_position_in(work, caret_x, caret_y, w, h, gap, inset);
-                signature.position = (position.x, position.y);
-                if can_skip_panel_upload(self.visible, self.last_upload, signature) {
-                    unsafe {
-                        self.raise_topmost(false);
+        if !ai_badge.is_loading() {
+            if let Some(previous) = self.last_upload {
+                if previous.model == signature.model
+                    && previous.scale == signature.scale
+                    && previous.theme == signature.theme
+                {
+                    let (w, h, inset) = self.last_upload_geometry;
+                    let position = popup_position_in(work, caret_x, caret_y, w, h, gap, inset);
+                    signature.position = (position.x, position.y);
+                    if can_skip_panel_upload(self.visible, self.last_upload, signature) {
+                        unsafe {
+                            self.raise_topmost(false);
+                        }
+                        return self.has_live_window();
                     }
-                    return self.has_live_window();
                 }
             }
         }
@@ -1124,6 +1198,7 @@ impl CandidateWindow {
             preedit_caret,
             hovered,
             pressed,
+            ai_badge,
         );
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
@@ -1161,6 +1236,7 @@ impl CandidateWindow {
             available_width,
             preedit_caret,
             position,
+            ai_badge,
         });
         let was_visible = self.visible;
         unsafe {
@@ -1225,7 +1301,10 @@ impl CandidateWindow {
         }
     }
 
-    fn refresh_pointer(&mut self) {
+    pub(crate) fn refresh_pointer(&mut self) {
+        if !self.visible {
+            return;
+        }
         let (position, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
@@ -1242,6 +1321,7 @@ impl CandidateWindow {
                     cached.preedit_caret,
                     target.hovered.get(),
                     target.pressed.get(),
+                    cached.ai_badge,
                 ),
             )
         };

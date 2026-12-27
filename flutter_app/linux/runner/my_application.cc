@@ -121,9 +121,10 @@ static void window_method_call_handler(FlMethodChannel* channel,
                                       gpointer user_data) {
   FlValue* args = fl_method_call_get_args(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
-  if (g_strcmp0(fl_method_call_get_name(method_call), "setTitle") == 0 &&
+  const gchar* method = fl_method_call_get_name(method_call);
+  GtkWindow* window = GTK_WINDOW(user_data);
+  if (g_strcmp0(method, "setTitle") == 0 &&
       args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
-    GtkWindow* window = GTK_WINDOW(user_data);
     const gchar* title = fl_value_get_string(args);
     gtk_window_set_title(window, title);
     GtkWidget* titlebar = gtk_window_get_titlebar(window);
@@ -131,12 +132,16 @@ static void window_method_call_handler(FlMethodChannel* channel,
       gtk_header_bar_set_title(GTK_HEADER_BAR(titlebar), title);
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  } else if (g_strcmp0(method, "closeWindow") == 0) {
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, close_window, g_object_ref(window),
+                    g_object_unref);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
   }
   g_autoptr(GError) error = nullptr;
   if (!fl_method_call_respond(method_call, response, &error)) {
-    g_warning("Failed to send window title response: %s", error->message);
+    g_warning("Failed to send window method response: %s", error->message);
   }
 }
 

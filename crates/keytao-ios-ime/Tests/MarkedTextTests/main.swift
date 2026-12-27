@@ -148,6 +148,11 @@ final class KeyboardViewStub {
     func showSwitchHint(_ message: String) {}
 }
 
+struct AiPanelStub {
+    func editorChanged() {}
+}
+enum UndoEditKindStub { case insert, delete }
+
 final class MarkedTextHarness {
     let textDocumentProxy: FakeTextDocumentProxy
     var document = UUID()
@@ -157,7 +162,11 @@ final class MarkedTextHarness {
     var inputContextGeneration: UInt64 = 0
     var currentState = KeyTaoImeState.empty
     var keyboardView: KeyboardViewStub? = KeyboardViewStub()
+    var aiPanel: AiPanelStub? = AiPanelStub()
     func updateCloudBar() {}
+    func recordEditForUndo(_ kind: UndoEditKindStub, text: String) {}
+    func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool { false }
+    func invalidateCloudPredictionContext() {}
     var baseKeyboardConfig: ConfigStub?
     var backspaceRestoreStack: [String] = []
     var markedTextOwnership = KeyTaoMarkedTextOwnership()

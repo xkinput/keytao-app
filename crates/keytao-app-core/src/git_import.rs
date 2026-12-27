@@ -598,6 +598,18 @@ async fn resolve_download(
                 }
             }
             GitSchemeMode::Branch => {
+                if api_base == "https://api.github.com"
+                    && let Some(entry) =
+                        crate::cdn::git_branch_entry(&config.repo_url, config.branch.as_deref()).await
+                {
+                    let fallback = entry.fallback_url.unwrap_or_else(|| {
+                        format!("{codeload_base}/{owner}/{repo}/zip/refs/heads/{}", entry.branch)
+                    });
+                    return Ok(ResolvedDownload {
+                        download_url: fallback,
+                        version_hint: Some(entry.version),
+                    });
+                }
                 let mut branch = config.branch.clone();
                 if branch.is_none() {
                     let repo_api = format!("{api_base}/repos/{owner}/{repo}");
@@ -875,6 +887,42 @@ fn locate_scheme_root(root: &Path) -> Result<PathBuf, CoreError> {
     ))
 }
 
+async fn download_git_archive_with_cdn(
+    core: &Core,
+    client: &reqwest::Client,
+    url: &str,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), CoreError> {
+    if let Some(mirror) = crate::cdn::resolve_mirror(url).await
+        && mirror.cdn_url != url
+    {
+        match download_to_temp_with(
+            core,
+            client.get(&mirror.cdn_url),
+            cancel,
+            mirror.size,
+            Some(MAX_EXPANDED_BYTES),
+        )
+        .await
+        {
+            Ok(done) => return Ok(done),
+            Err(error) if error == DOWNLOAD_CANCELLED => return Err(CoreError::Other(error)),
+            Err(error) => {
+                tracing::warn!(%error, "CDN git archive download failed; falling back to upstream");
+            }
+        }
+    }
+    download_to_temp_with(
+        core,
+        client.get(url),
+        cancel,
+        None,
+        Some(MAX_EXPANDED_BYTES),
+    )
+    .await
+    .map_err(CoreError::Other)
+}
+
 pub async fn import_git_scheme(
     core: &Core,
     user_root: &Path,
@@ -900,29 +948,20 @@ pub async fn import_git_scheme(
     };
 
     let client = build_client(core).map_err(CoreError::Other)?;
-    let (downloaded, headers) = download_to_temp_with(
-        core,
-        client.get(&resolved.download_url),
-        &mut cancel,
-        None,
-        Some(MAX_EXPANDED_BYTES),
-    )
-    .await
-    .map_err(CoreError::Other)?;
+    let (downloaded, headers) =
+        download_git_archive_with_cdn(core, &client, &resolved.download_url, &mut cancel).await?;
     let version = resolved.stable_version().map(str::to_owned)
         .or_else(|| ResolvedDownload::archive_version(&headers))
         .or(resolved.version_hint);
 
     let lookup = if recommendation.is_some_and(|entry| entry.pinyin_lookup) {
-        let (archive, _) = download_to_temp_with(
+        let (archive, _) = download_git_archive_with_cdn(
             core,
-            client.get("https://codeload.github.com/rime/rime-pinyin-simp/zip/refs/heads/master"),
+            &client,
+            "https://codeload.github.com/rime/rime-pinyin-simp/zip/refs/heads/master",
             &mut cancel,
-            None,
-            Some(MAX_EXPANDED_BYTES),
         )
-        .await
-        .map_err(CoreError::Other)?;
+        .await?;
         Some(archive)
     } else {
         None

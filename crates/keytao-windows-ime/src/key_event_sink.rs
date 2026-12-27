@@ -30,11 +30,15 @@ use windows::{
             MONITOR_DEFAULTTONEAREST,
         },
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
+        },
         UI::TextServices::*,
         UI::WindowsAndMessaging::{
             GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GA_ROOTOWNER,
-            GUITHREADINFO,
+            GetMessageExtraInfo, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            GA_ROOT, GA_ROOTOWNER, GUITHREADINFO,
         },
     },
 };
@@ -1999,7 +2003,7 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     }
 
     if !update.reposition_only {
-        if has_visible_state(&update.ime_state) {
+        if has_visible_panel_state(&update.ime_state) {
             ensure_layout_sink(shared_state, &update.context);
         } else {
             clear_layout_sink(shared_state);
@@ -2011,7 +2015,7 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     let (has_visible_panel, skip_accessibility) = {
         let st = shared_state.borrow();
         let has_visible_panel =
-            has_visible_state(&update.ime_state) || st.deployment_hint.is_some();
+            has_visible_panel_state(&update.ime_state) || st.deployment_hint.is_some();
         // On background layout retries, avoid repeating MSAA/UIA queries when
         // a real Accessibility/System caret is already displayed; only let a
         // fresh TSF Probe upgrade the position.
@@ -2048,8 +2052,9 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
             st.caret_retry_active = false;
         }
         st.caret_retry_mode_hint = update.show_mode_hint && should_arm_caret_reprobe(caret_source);
-        st.panel_context = (has_visible_state(&update.ime_state) || st.deployment_hint.is_some())
-            .then(|| update.context.clone());
+        st.panel_context =
+            (has_visible_panel_state(&update.ime_state) || st.deployment_hint.is_some())
+                .then(|| update.context.clone());
     }
     if caret_source == Some(CaretSource::Probe) {
         crate::state::stop_caret_reprobe(shared_state);
@@ -2217,7 +2222,7 @@ fn apply_ime_state(
         // commit/inline path, and never run the preedit range-clearing helper.
         if plan.target != CompositionTarget::None
             || committed.is_some()
-            || !has_visible_state(&ime_state_clone)
+            || !has_visible_panel_state(&ime_state_clone)
         {
             finish_panel_anchor(ec, panel_anchor.take(), client_id, &state_arc_for_session);
         }
@@ -2237,62 +2242,86 @@ fn apply_ime_state(
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
                 let committed_len = committed.chars().count();
-                let delete_utf16 = if ime_state_clone.delete_before > 0 {
-                    ime_state_clone
-                        .replace_original
-                        .as_deref()
-                        .map(|text| text.encode_utf16().count())
-                        .unwrap_or(ime_state_clone.delete_before)
-                } else {
-                    0
-                };
+                let mut commit_text_override: Option<&str> = None;
                 let mut replaced_surrounding = false;
-                if delete_utf16 > 0 && composition.is_none() {
-                    append_key_diagnostic!(
-                        "commit path=replace-surrounding delete_utf16={delete_utf16} len={committed_len}"
-                    );
-                    finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
-                    let mut selection = [TF_SELECTION::default()];
-                    let mut fetched = 0u32;
-                    let ok = unsafe {
-                        ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
-                            .is_ok()
-                            && fetched > 0
-                            && selection[0].range.as_ref().is_some_and(|sel_range| {
-                                let Ok(range) = sel_range.Clone() else {
-                                    return false;
-                                };
-                                let _ = range.Collapse(ec, TF_ANCHOR_START);
-                                let requested = -(delete_utf16 as i32);
-                                let mut shifted = 0;
-                                if range
-                                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
-                                    .is_err()
-                                    || shifted != requested
+                if ime_state_clone.delete_before > 0 && composition.is_none() {
+                    let (full_utf16, prefix_utf16, delete_chars, insert_text) =
+                        match ime_state_clone.replace_original.as_deref() {
+                            Some(original) => {
+                                let (prefix_utf16, del_suffix, ins_suffix) =
+                                    minimal_inline_replacement(original, committed);
+                                (
+                                    original.encode_utf16().count(),
+                                    prefix_utf16,
+                                    del_suffix.chars().count(),
+                                    ins_suffix,
+                                )
+                            }
+                            None => (
+                                ime_state_clone.delete_before,
+                                0,
+                                ime_state_clone.delete_before,
+                                committed,
+                            ),
+                        };
+                    if delete_chars == 0 {
+                        if insert_text.is_empty() {
+                            replaced_surrounding = true;
+                        } else {
+                            commit_text_override = Some(insert_text);
+                        }
+                    } else {
+                        append_key_diagnostic!(
+                            "commit path=replace-surrounding full_utf16={full_utf16} delete_chars={delete_chars} len={}",
+                            insert_text.chars().count()
+                        );
+                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
+                        let outcome = try_replace_surrounding_tsf(
+                            ec,
+                            ctx,
+                            full_utf16,
+                            prefix_utf16,
+                            ime_state_clone.replace_original.as_deref(),
+                            insert_text,
+                        );
+                        match outcome {
+                            SurroundingReplaceOutcome::Replaced => {
+                                committed_written_for_session.set(true);
+                                replaced_surrounding = true;
+                            }
+                            SurroundingReplaceOutcome::Mismatch => {
+                                append_key_diagnostic!(
+                                    "commit path=replace-surrounding-mismatch"
+                                );
+                                replaced_surrounding = true;
+                            }
+                            SurroundingReplaceOutcome::Unavailable => {
+                                // Hosts that do not expose surrounding text over TSF
+                                // (Chromium/Electron, Qt/WeChat, Flutter, terminals)
+                                // receive one atomic Win32 SendInput batch of minimal
+                                // Backspaces followed by Unicode UTF-16 events.
+                                if delete_chars <= 24
+                                    && send_atomic_backspace_and_unicode(delete_chars, insert_text)
                                 {
-                                    return false;
+                                    append_key_diagnostic!(
+                                        "commit path=replace-sendinput delete_chars={delete_chars} len={}",
+                                        insert_text.chars().count()
+                                    );
+                                    committed_written_for_session.set(true);
+                                } else {
+                                    append_key_diagnostic!(
+                                        "commit path=replace-sendinput-skipped delete_chars={delete_chars}"
+                                    );
                                 }
-                                let wide = to_wide(&normalize_commit_newlines(committed));
-                                if range.SetText(ec, 0, &wide).is_err() {
-                                    return false;
-                                }
-                                let _ = range.Collapse(ec, TF_ANCHOR_END);
-                                let mut next = [TF_SELECTION::default()];
-                                next[0].range = std::mem::ManuallyDrop::new(Some(range));
-                                next[0].style.ase = TF_AE_END;
-                                next[0].style.fInterimChar = BOOL::from(false);
-                                let _ = ctx.SetSelection(ec, &next);
-                                std::mem::ManuallyDrop::drop(&mut next[0].range);
-                                true
-                            })
-                    };
-                    unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
-                    if ok {
-                        committed_written_for_session.set(true);
-                        replaced_surrounding = true;
+                                // Never fall through and append duplicate text after
+                                // an un-deleted wrong word.
+                                replaced_surrounding = true;
+                            }
+                        }
                     }
                 }
                 if !replaced_surrounding {
+                    let committed = commit_text_override.unwrap_or(committed);
                     if composition.is_some() {
                         append_key_diagnostic!("commit path=composition len={committed_len}");
                     } else {
@@ -2499,9 +2528,9 @@ fn apply_ime_state(
             // and while continuing a non-embedded composition in the same
             // context (no document edit moved the caret).
             let mode_only_update = (mode_changed || ime_state_clone.switch_hint.is_some())
-                && !has_visible_state(&ime_state_clone);
+                && !has_visible_panel_state(&ime_state_clone);
             if committed.is_some()
-                || (!has_visible_state(&ime_state_clone) && !mode_only_update)
+                || (!has_visible_panel_state(&ime_state_clone) && !mode_only_update)
                 || (composition.is_none() && !mode_only_update && !same_panel_context)
             {
                 st.last_caret = None;
@@ -2540,7 +2569,7 @@ fn apply_ime_state(
         }
         Ok(())
     };
-    if has_visible_state(&ime_state) {
+    if has_visible_panel_state(&ime_state) {
         ensure_layout_sink(&state_arc, context);
     }
     state_arc.borrow_mut().pending_ime_apply = Some(PendingImeApply {
@@ -2596,35 +2625,50 @@ fn apply_ime_state(
     } else {
         flush_pending_ime_ui(&state_arc);
         let should_poll_prediction = committed_for_retry.is_some()
+            || ime_state.prediction_loading
             || (!ime_state.preedit.is_empty()
                 && !ime_state.prediction
                 && ime_state.cloud_start.is_none());
-        let mut st = state_arc.borrow_mut();
         if should_poll_prediction {
-            st.prediction_poll_ticks = 20;
+            {
+                let mut st = state_arc.borrow_mut();
+                st.prediction_poll_ticks = PREDICTION_POLL_INITIAL_TICKS;
+                st.prediction_context = Some(context.clone());
+            }
             let weak = std::rc::Rc::downgrade(&state_arc);
-            if let Some(win) = st.candidate_win.as_mut() {
+            let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
                 win.arm_prediction_poll(&weak);
-            }
+            });
         } else if ime_state.prediction || ime_state.cloud_start.is_some() {
-            st.prediction_poll_ticks = 0;
-            if let Some(win) = st.candidate_win.as_mut() {
-                win.disarm_prediction_poll();
+            {
+                let mut st = state_arc.borrow_mut();
+                st.prediction_poll_ticks = 0;
+                st.prediction_context = None;
             }
+            let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
+                win.disarm_prediction_poll();
+            });
         }
     }
     session_result
 }
 
+/// 50ms/tick × 140 = 7.0s — covers adaptive post-commit debounce (650ms–1100ms)
+/// plus cloud prediction round-trip latency before giving up.
+const PREDICTION_POLL_INITIAL_TICKS: u16 = 140;
+/// Floor of 4.0s remaining ticks whenever the backend reports active loading.
+const PREDICTION_POLL_LOADING_MIN_TICKS: u16 = 80;
+
 /// Bounded poll called by `PREDICTION_POLL_TIMER_ID` after a key or commit so
 /// asynchronously arriving cloud predictions from `keytao-windows-ime-server`
 /// appear in the candidate window without spawning threads inside TSF.
 pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
-    let (runtime, context, client_id, prev_sig) = {
+    let (runtime, context, client_id, input_generation, prev_sig) = {
         let Ok(mut st) = shared_state.try_borrow_mut() else {
             return true;
         };
         if st.prediction_poll_ticks == 0 {
+            st.prediction_context = None;
             return false;
         }
         st.prediction_poll_ticks -= 1;
@@ -2637,47 +2681,120 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         }
         let Some(runtime) = st.runtime.clone() else {
             st.prediction_poll_ticks = 0;
+            st.prediction_context = None;
             return false;
         };
         let Some(context) = st
             .panel_context
             .clone()
             .or_else(|| st.composition_context.clone())
+            .or_else(|| st.prediction_context.clone())
+            .or_else(|| st.key_context.clone())
         else {
             st.prediction_poll_ticks = 0;
+            st.prediction_context = None;
             return false;
         };
         let sig = st.ime_state.as_ref().map(|ime| {
             (
                 ime.prediction,
+                ime.prediction_loading,
                 ime.cloud_start,
                 ime.candidates.len(),
                 ime.candidates.first().map(|c| c.text.clone()),
                 ime.candidates.last().map(|c| c.text.clone()),
             )
         });
-        (runtime, context, st.client_id, sig)
+        (runtime, context, st.client_id, st.input_generation, sig)
     };
     let latest = runtime.state();
-    if latest.prediction || latest.cloud_start.is_some() {
+    if shared_state
+        .try_borrow()
+        .is_ok_and(|st| st.input_generation != input_generation)
+    {
+        return false;
+    }
+    let has_cloud_update =
+        latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
+    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.1);
+    if has_cloud_update || was_loading {
         let next_sig = Some((
             latest.prediction,
+            latest.prediction_loading,
             latest.cloud_start,
             latest.candidates.len(),
             latest.candidates.first().map(|c| c.text.clone()),
             latest.candidates.last().map(|c| c.text.clone()),
         ));
         if next_sig != prev_sig {
+            let keep_polling = latest.prediction_loading;
             if let Ok(mut st) = shared_state.try_borrow_mut() {
-                st.prediction_poll_ticks = 0;
+                if keep_polling {
+                    st.prediction_poll_ticks =
+                        st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
+                } else {
+                    st.prediction_poll_ticks = 0;
+                    st.prediction_context = None;
+                }
             }
             let _ = apply_ime_state(&context, client_id, shared_state, latest, false, true, None);
-            return false;
+            if !keep_polling {
+                return false;
+            }
+        } else if latest.prediction_loading {
+            if let Ok(mut st) = shared_state.try_borrow_mut() {
+                st.prediction_poll_ticks =
+                    st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
+            }
+            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                win.refresh_pointer();
+            });
         }
     }
-    shared_state
+    let keep_alive = shared_state
         .try_borrow()
-        .is_ok_and(|st| st.prediction_poll_ticks > 0)
+        .is_ok_and(|st| st.prediction_poll_ticks > 0);
+    if !keep_alive {
+        if let Ok(mut st) = shared_state.try_borrow_mut() {
+            st.prediction_context = None;
+        }
+    }
+    keep_alive
+}
+
+fn dismiss_idle_prediction_loading(shared_state: &SharedState) {
+    let hide_loading_only = {
+        let Ok(mut st) = shared_state.try_borrow_mut() else {
+            return;
+        };
+        if st.prediction_poll_ticks == 0
+            && !st
+                .ime_state
+                .as_ref()
+                .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime))
+        {
+            return;
+        }
+        st.prediction_poll_ticks = 0;
+        st.prediction_context = None;
+        let loading_only = st
+            .ime_state
+            .as_ref()
+            .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime));
+        if loading_only {
+            if let Some(ime) = st.ime_state.as_mut() {
+                ime.prediction_loading = false;
+            }
+            st.panel_context = None;
+        }
+        loading_only
+    };
+    let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+        win.disarm_prediction_poll();
+        if hide_loading_only {
+            win.hide();
+        }
+    });
 }
 
 /// Re-run the caret query for the context the panel is anchored to.
@@ -2713,7 +2830,7 @@ pub(crate) fn reposition_ime_windows(
         return true;
     };
     if client_id == 0
-        || (!has_visible_state(&ime_state)
+        || (!has_visible_panel_state(&ime_state)
             && !show_mode_hint
             && shared_state.borrow().deployment_hint.is_none())
     {
@@ -2832,7 +2949,7 @@ pub(crate) fn flush_layout_reposition(shared_state: &SharedState) {
     let context = {
         let mut st = shared_state.borrow_mut();
         if !std::mem::take(&mut st.layout_reposition_pending)
-            || !st.ime_state.as_ref().is_some_and(has_visible_state)
+            || !st.ime_state.as_ref().is_some_and(has_visible_panel_state)
         {
             return;
         }
@@ -2891,7 +3008,7 @@ fn input_engine_paused(shared_state: &SharedState) -> bool {
             || state.panel_anchor.is_some()
             || state.deferred_context.is_some()
             || state.pending_ime_apply.is_some()
-            || state.ime_state.as_ref().is_some_and(has_visible_state);
+            || state.ime_state.as_ref().is_some_and(has_visible_panel_state);
         (has_input, state.reload_needed_cached())
     };
     if has_input {
@@ -2915,6 +3032,182 @@ fn poll_pending_key_state(shared_state: &SharedState) {
 
 pub(crate) fn has_visible_state(state: &ImeState) -> bool {
     !state.preedit.is_empty() || !state.candidates.is_empty()
+}
+
+pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
+    has_visible_state(state) || state.prediction_loading
+}
+
+const KEYTAO_SYNTHETIC_INPUT_TAG: usize = 0x4B54_4352; // "KTCR"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurroundingReplaceOutcome {
+    Replaced,
+    Mismatch,
+    Unavailable,
+}
+
+/// Trims the longest shared Unicode-scalar prefix between `original` and
+/// `committed`, returning `(prefix_utf16_len, delete_suffix, insert_suffix)`.
+fn minimal_inline_replacement<'a>(original: &'a str, committed: &'a str) -> (usize, &'a str, &'a str) {
+    let mut byte_prefix = 0usize;
+    for (o, c) in original.chars().zip(committed.chars()) {
+        if o != c {
+            break;
+        }
+        byte_prefix += o.len_utf8();
+    }
+    let prefix_utf16 = original[..byte_prefix].encode_utf16().count();
+    (prefix_utf16, &original[byte_prefix..], &committed[byte_prefix..])
+}
+
+fn try_replace_surrounding_tsf(
+    ec: u32,
+    ctx: &ITfContext,
+    full_utf16: usize,
+    prefix_utf16: usize,
+    expected_original: Option<&str>,
+    insert_text: &str,
+) -> SurroundingReplaceOutcome {
+    let mut selection = [TF_SELECTION::default()];
+    let mut fetched = 0u32;
+    let outcome = unsafe {
+        if ctx
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            .is_err()
+            || fetched == 0
+        {
+            SurroundingReplaceOutcome::Unavailable
+        } else if let Some(sel_range) = selection[0].range.as_ref() {
+            // Never overwrite an active user selection.
+            if sel_range.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool()) {
+                SurroundingReplaceOutcome::Mismatch
+            } else if let Ok(range) = sel_range.Clone() {
+                let _ = range.Collapse(ec, TF_ANCHOR_START);
+                let requested = -(full_utf16 as i32);
+                let mut shifted = 0;
+                if range
+                    .ShiftStart(ec, requested, &mut shifted, std::ptr::null())
+                    .is_err()
+                    || shifted != requested
+                {
+                    SurroundingReplaceOutcome::Unavailable
+                } else {
+                    // Verify the text before the caret still matches `expected_original`
+                    // whenever the host allows reading it back.
+                    let mut verified = true;
+                    if let Some(expected) = expected_original {
+                        let expected_wide: Vec<u16> = expected.encode_utf16().collect();
+                        if !expected_wide.is_empty() {
+                            let mut actual = vec![0u16; expected_wide.len()];
+                            let mut actual_len = 0u32;
+                            if range.GetText(ec, 0, &mut actual, &mut actual_len).is_ok()
+                                && actual_len > 0
+                                && actual[..actual_len as usize] != expected_wide[..]
+                            {
+                                verified = false;
+                            }
+                        }
+                    }
+                    if !verified {
+                        SurroundingReplaceOutcome::Mismatch
+                    } else {
+                        if prefix_utf16 > 0 {
+                            let mut adv = 0;
+                            let _ = range.ShiftStart(
+                                ec,
+                                prefix_utf16 as i32,
+                                &mut adv,
+                                std::ptr::null(),
+                            );
+                        }
+                        let wide = to_wide(&normalize_commit_newlines(insert_text));
+                        if range.SetText(ec, 0, &wide).is_err() {
+                            SurroundingReplaceOutcome::Unavailable
+                        } else {
+                            let _ = range.Collapse(ec, TF_ANCHOR_END);
+                            let mut next = [TF_SELECTION::default()];
+                            next[0].range = std::mem::ManuallyDrop::new(Some(range));
+                            next[0].style.ase = TF_AE_END;
+                            next[0].style.fInterimChar = BOOL::from(false);
+                            let _ = ctx.SetSelection(ec, &next);
+                            std::mem::ManuallyDrop::drop(&mut next[0].range);
+                            SurroundingReplaceOutcome::Replaced
+                        }
+                    }
+                }
+            } else {
+                SurroundingReplaceOutcome::Unavailable
+            }
+        } else {
+            SurroundingReplaceOutcome::Unavailable
+        }
+    };
+    unsafe { std::mem::ManuallyDrop::drop(&mut selection[0].range) };
+    outcome
+}
+
+fn send_atomic_backspace_and_unicode(delete_chars: usize, insert_text: &str) -> bool {
+    let normalized = normalize_commit_newlines(insert_text);
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    let mut inputs = Vec::with_capacity((delete_chars + units.len()) * 2);
+    for _ in 0..delete_chars {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+    }
+    for unit in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: KEYTAO_SYNTHETIC_INPUT_TAG,
+                },
+            },
+        });
+    }
+    if inputs.is_empty() {
+        return true;
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
 }
 
 fn has_commit(state: &ImeState) -> bool {
@@ -2979,7 +3272,7 @@ fn should_hold_panel_anchor(
     has_caret: bool,
 ) -> bool {
     target == CompositionTarget::None
-        && has_visible_state(state)
+        && has_visible_panel_state(state)
         && (state.is_package_switcher() || !has_caret)
 }
 
@@ -3360,6 +3653,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(BOOL::from(false));
             };
+            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+                return Ok(BOOL::from(false));
+            }
             if input_engine_paused(&state) {
                 return Ok(BOOL::from(false));
             }
@@ -3400,6 +3696,11 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 )
             };
             if schema_shortcut.is_none() && !chord_key && !should_eat_key(vk, composing, mods) {
+                if !composing
+                    && unsafe { GetMessageExtraInfo().0 as usize } != KEYTAO_SYNTHETIC_INPUT_TAG
+                {
+                    dismiss_idle_prediction_loading(&state);
+                }
                 return Ok(BOOL::from(false));
             }
             if input_is_blocked(&state, pic) {
@@ -3527,6 +3828,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(BOOL::from(false));
             };
+            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+                return Ok(BOOL::from(false));
+            }
             if input_engine_paused(&state) {
                 return Ok(BOOL::from(false));
             }
@@ -3892,7 +4196,7 @@ impl ITfTextLayoutSink_Impl for TextLayoutSink_Impl {
                 let mut st = state.borrow_mut();
                 // A first GetTextExt can return TF_E_NOLAYOUT before a popup
                 // has ever been shown. Its later layout event must recover it.
-                let has_content = st.ime_state.as_ref().is_some_and(has_visible_state)
+                let has_content = st.ime_state.as_ref().is_some_and(has_visible_panel_state)
                     && st
                         .panel_context
                         .as_ref()
@@ -4244,6 +4548,44 @@ mod tests {
             CompositionTarget::None,
             &empty_state(),
             false
+        ));
+    }
+
+    #[test]
+    fn minimal_inline_replacement_trims_shared_prefix() {
+        assert_eq!(
+            super::minimal_inline_replacement("我要去吃反", "我要去吃饭"),
+            (4, "反", "饭")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("我门明天去吃反", "我们明天去吃饭"),
+            (1, "门明天去吃反", "们明天去吃饭")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("hello", "hello!"),
+            (5, "", "!")
+        );
+        assert_eq!(
+            super::minimal_inline_replacement("格试", "格试"),
+            (2, "", "")
+        );
+    }
+
+    #[test]
+    fn prediction_loading_shows_panel_and_anchor_without_marking_composing() {
+        let mut loading = empty_state();
+        loading.prediction_loading = true;
+        assert!(!super::has_visible_state(&loading));
+        assert!(super::has_visible_panel_state(&loading));
+        assert!(should_hold_panel_anchor(
+            CompositionTarget::None,
+            &loading,
+            false
+        ));
+        assert!(!should_hold_panel_anchor(
+            CompositionTarget::None,
+            &loading,
+            true
         ));
     }
 

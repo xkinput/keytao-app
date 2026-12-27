@@ -151,12 +151,19 @@ impl Fixture {
                 composing,
             }
         );
+        // The worker notifies the UI right before calling the provider so frontends show loading.
+        self.arrivals
+            .recv_timeout(TIMEOUT)
+            .expect("prediction loading state callback");
+        assert!(self.session.peek_state().prediction_loading);
+        assert!(!self.session.peek_state().prediction);
         request
     }
 
     fn publish(&self, request: Request, texts: &[&str]) -> ImeState {
         let state = self.publish_state(request, texts);
         assert!(state.prediction);
+        assert!(!state.prediction_loading);
         state
     }
 
@@ -167,6 +174,7 @@ impl Fixture {
             .expect("prediction state callback");
         let state = self.session.peek_state();
         assert!(state.committed.is_none());
+        assert!(!state.prediction_loading);
         state
     }
 
@@ -502,6 +510,9 @@ fn private_commits_and_passed_through_edits_leave_no_prediction_history() {
     fixture.commit_word(1);
     let before_edit = fixture.request("乙");
     assert!(fixture.session.should_bypass_key(XK_BACK_SPACE, 0));
+    // Clearing loading on a bypassed edit notifies the UI to dismiss the spinner.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(!fixture.session.peek_state().prediction_loading);
     before_edit.reply.send(items(&["stale"])).unwrap();
     fixture.commit_word(2);
     let current = fixture.request("丙");
@@ -1071,4 +1082,178 @@ fn composing_prediction_requires_an_enabled_provider_and_learning_context() {
         fixture.requests.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
+}
+
+#[test]
+fn prediction_loading_clears_on_empty_response_context_clear_and_unauthenticated_provider() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    fixture.commit_word(0);
+    let empty_req = fixture.request("甲");
+    assert!(fixture.session.peek_state().prediction_loading);
+    assert!(!fixture.session.peek_state().prediction);
+    empty_req.reply.send(Vec::new()).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let after_empty = fixture.session.peek_state();
+    assert!(!after_empty.prediction_loading);
+    assert!(!after_empty.prediction);
+
+    fixture.commit_word(1);
+    let clear_req = fixture.request("甲乙");
+    assert!(fixture.session.peek_state().prediction_loading);
+    fixture.runtime.clear_prediction_context();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(!fixture.session.peek_state().prediction_loading);
+    let _ = clear_req.reply.send(items(&["late"]));
+    assert!(fixture.arrivals.try_recv().is_err());
+
+    struct DisabledProvider;
+    impl PredictionProvider for DisabledProvider {
+        fn can_predict(&self) -> bool {
+            false
+        }
+        fn predict(&self, _request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+            panic!("predict should never run when can_predict() is false");
+        }
+    }
+    fixture
+        .runtime
+        .set_prediction_provider(Some(Arc::new(DisabledProvider)));
+    fixture.commit_word(2);
+    assert!(matches!(
+        fixture.arrivals.recv_timeout(QUIET),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    assert!(!fixture.session.peek_state().prediction_loading);
+}
+
+#[test]
+fn no_suggestions_policy_keeps_prediction_while_private_blocks_it() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    let no_suggestions = InputContextPolicy {
+        composing: true,
+        learning: false,
+        allow_explicit_word_actions: true,
+    };
+    fixture.session.set_input_policy(no_suggestions);
+    fixture.commit_word(0);
+    let req = fixture.request("甲");
+    assert!(fixture.session.peek_state().prediction_loading);
+    req.reply.send(items(&["预测词"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let state = fixture.session.peek_state();
+    assert!(state.prediction);
+    assert_eq!(state.candidates[0].text, "预测词");
+
+    fixture.session.set_input_policy(InputContextPolicy::private());
+    fixture.commit_word(1);
+    fixture.expect_no_request();
+}
+
+#[test]
+fn input_metrics_track_space_and_tab_commits_and_ai_adoption_without_text() {
+    let fixture = Fixture::new(Some(AUTO), false);
+    let (req_tx, req_rx) = mpsc::channel();
+    let recorded = Arc::new(Mutex::new(keytao_core::InputMetricsDelta::default()));
+
+    struct RecordingProvider {
+        tx: Sender<Request>,
+        recorded: Arc<Mutex<keytao_core::InputMetricsDelta>>,
+    }
+    impl PredictionProvider for RecordingProvider {
+        fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+            let (reply, result) = mpsc::channel();
+            self.tx
+                .send(Request {
+                    query: request.clone(),
+                    called_at: Instant::now(),
+                    reply,
+                })
+                .map_err(|error| error.to_string())?;
+            result
+                .recv_timeout(TIMEOUT)
+                .map_err(|error| error.to_string())
+        }
+
+        fn record_metrics(&self, delta: keytao_core::InputMetricsDelta) {
+            self.recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add_assign(delta);
+        }
+    }
+
+    fixture.runtime.set_prediction_provider(Some(Arc::new(
+        RecordingProvider {
+            tx: req_tx,
+            recorded: Arc::clone(&recorded),
+        },
+    )));
+
+    // 1. Normal commit via Space ("甲")
+    let commit = fixture
+        .session
+        .process_keys_result(&[(b'a'.into(), 0), (b'a'.into(), 0), (XK_SPACE, 0)])
+        .unwrap();
+    assert_eq!(commit.state.committed.as_deref(), Some("甲"));
+
+    // 2. Publish AI suggestions (1 impression)
+    let req = req_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(req.query.context, "甲");
+    // Drain the loading arrival before sending the reply.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    req.reply.send(items(&["继续输入", "下一个词"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+
+    // 3. Accept AI suggestion via Tab
+    let accepted = fixture.key(XK_TAB);
+    assert_eq!(accepted.state.committed.as_deref(), Some("继续输入"));
+    // Drain follow-up request cleanly
+    if let Ok(follow) = req_rx.recv_timeout(Duration::from_millis(500)) {
+        let _ = follow.reply.send(Vec::new());
+    }
+
+    let totals = *recorded.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(totals.word_commits, 2);
+    assert_eq!(totals.space_word_commits, 1);
+    assert_eq!(totals.tab_word_commits, 1);
+    assert_eq!(totals.ai_shown_count, 1);
+    assert_eq!(totals.ai_accepted_count, 1);
+    assert_eq!(totals.ai_accepted_tab_count, 1);
+    assert_eq!(totals.ai_accepted_space_count, 0);
+    assert_eq!(totals.ai_accepted_other_count, 0);
+}
+
+#[test]
+fn unchanged_input_policy_echo_preserves_queued_composing_and_post_commit_predictions() {
+    let fixture = Fixture::new(Some(COMPOSING), false);
+
+    // Wayland text-input-v3 and IBus clients echo an unchanged ContentType event
+    // immediately after every preedit/commit update. Re-applying the identical
+    // InputContextPolicy must not cancel queued composing predictions.
+    fixture.type_code();
+    fixture
+        .session
+        .set_input_policy(InputContextPolicy::default());
+    let composing_req = fixture.composing_request("", &smoke_fixture::WORDS[..5]);
+    assert!(fixture
+        .publish_state(composing_req, &["云联想"])
+        .cloud_start
+        .is_some());
+
+    // Re-applying the identical policy after commit must not cancel queued
+    // post-commit predictions either.
+    fixture.session.clear_composition().unwrap();
+    fixture.commit_word(0);
+    fixture
+        .session
+        .set_input_policy(InputContextPolicy::default());
+    let post_commit_req = fixture.request("甲");
+    fixture.publish(post_commit_req, &["后续词"]);
+    assert!(fixture.session.peek_state().prediction);
+
+    // Actually switching to a restricted policy must still cancel and clear.
+    fixture.session.set_input_policy(InputContextPolicy::private());
+    assert!(!fixture.session.peek_state().prediction);
+    fixture.commit_word(1);
+    fixture.expect_no_request();
 }

@@ -15,6 +15,9 @@ pub(crate) enum ClientProfile {
         timeout: Duration,
         follow_redirects: bool,
     },
+    Cdn {
+        timeout: Duration,
+    },
     CloudStorage,
     AppUpdate(String),
     UpdatePackage,

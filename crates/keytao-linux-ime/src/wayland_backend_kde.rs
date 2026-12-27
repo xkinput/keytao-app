@@ -162,7 +162,6 @@ struct App {
 
 impl App {
     fn new(session: ImeSession, kimpanel: Option<KimpanelHandle>) -> Self {
-        let renderer = load_font().and_then(PanelRenderer::new);
         Self {
             session,
             control_alt_tap: ControlAltTap::default(),
@@ -192,7 +191,7 @@ impl App {
             clear_kimpanel: true,
             globals_seen: Vec::new(),
 
-            renderer,
+            renderer: None,
             panel_scale: WaylandPanelScale::default(),
             compositor: None,
             shm: None,
@@ -252,14 +251,24 @@ impl App {
         self.key_repeat.advance(key);
     }
 
+    fn is_prediction_loading(&self) -> bool {
+        self.panel_visible
+            && self
+                .ime_state
+                .as_ref()
+                .is_some_and(|state| state.prediction_loading)
+    }
+
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let timeout = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
-        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
-            250
-        } else {
-            timeout
+        let mut timeout = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
+        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
+            timeout = 50;
         }
+        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
+            timeout = 250;
+        }
+        timeout
     }
 
     fn refresh_deployment_hint(
@@ -304,8 +313,13 @@ impl App {
             return;
         }
         let state = self.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() {
+        if state.prediction
+            || state.cloud_start.is_some()
+            || state.prediction_loading
+            || self.panel_visible
+        {
             let theme = self.theme_resolver.current();
+            self.update_kimpanel(&state, &theme);
             self.show_panel(state, &theme, qh);
         }
     }
@@ -542,18 +556,31 @@ impl App {
         let Some(ctx) = &self.context else { return };
         if let Some(committed) = &state.committed {
             if state.delete_before > 0 {
-                if let Some(before_bytes) = state
+                if let Some(original) = state
                     .replace_original
                     .as_deref()
-                    .map(str::len)
-                    .filter(|&len| len > 0)
+                    .filter(|s| !s.is_empty())
                 {
-                    ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                    let (del_suffix, ins_suffix) =
+                        crate::surrounding::minimal_inline_replacement(original, committed);
+                    if !del_suffix.is_empty() {
+                        let before_bytes = del_suffix.len();
+                        ctx.delete_surrounding_text(-(before_bytes as i32), before_bytes as u32);
+                    }
+                    if !ins_suffix.is_empty() {
+                        tracing::debug!(
+                            "KDE commit_string (correction): del={}B ins={} chars",
+                            del_suffix.len(),
+                            ins_suffix.chars().count()
+                        );
+                        ctx.commit_string(self.serial, ins_suffix.to_owned());
+                    }
                 }
+            } else {
+                tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
+                tracing::trace!("KDE commit_string: {committed:?}");
+                ctx.commit_string(self.serial, committed.clone());
             }
-            tracing::debug!("KDE commit_string: {} chars", committed.chars().count());
-            tracing::trace!("KDE commit_string: {committed:?}");
-            ctx.commit_string(self.serial, committed.clone());
         }
         let has_floating_panel = self.kimpanel.is_some()
             || (self.renderer.is_some()
@@ -1329,9 +1356,8 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
     let kimpanel_runtime =
         tokio::runtime::Runtime::new().map_err(|e| format!("Kimpanel runtime: {e}"))?;
-    let kimpanel = kimpanel_runtime.block_on(KimpanelHandle::new());
 
-    let mut app = App::new(session, kimpanel);
+    let mut app = App::new(session, None);
     app.panel_scale.bind_initial(&globals, &qh);
     app.compositor = Some(compositor);
     app.shm = Some(shm);
@@ -1346,8 +1372,31 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
     }
 
     tracing::info!("KDE Wayland IME running (input-method-v1)");
+    // Report readiness immediately after Wayland globals are bound so slow cold-boot
+    // fontconfig scans or early-login D-Bus delays cannot trip startup timeout and
+    // make KWin hit its 5-crash permanent shutdown limit.
     frontend.connected();
+
+    app.renderer = load_font().and_then(PanelRenderer::new);
+    app.kimpanel =
+        block_on_optional_with_timeout(&kimpanel_runtime, KIMPANEL_INIT_TIMEOUT, KimpanelHandle::new());
     run_event_loop(&conn, &mut queue, &mut app, &kimpanel_runtime)
+}
+
+const KIMPANEL_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn block_on_optional_with_timeout<T, F>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+    future: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    runtime
+        .block_on(async move { tokio::time::timeout(timeout, future).await })
+        .ok()
+        .flatten()
 }
 
 fn run_event_loop(
@@ -1377,6 +1426,11 @@ fn run_event_loop(
 
         if app.key_repeat.due() {
             app.fire_key_repeat(&qh);
+        }
+
+        if app.is_prediction_loading() {
+            let theme = app.theme_resolver.current();
+            app.redraw_panel_with_theme(&theme, &qh);
         }
 
         if let Some(kimpanel) = &app.kimpanel {
@@ -1482,9 +1536,39 @@ mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type_policy, FALLBACK_REPEAT_DELAY, FALLBACK_REPEAT_RATE};
+    use super::{
+        block_on_optional_with_timeout, content_type_policy, FALLBACK_REPEAT_DELAY,
+        FALLBACK_REPEAT_RATE,
+    };
     use crate::wayland_common::repeat_timings;
     use std::time::Duration;
+
+    #[test]
+    fn kimpanel_startup_timeout_runs_inside_tokio_runtime() {
+        // Calling tokio::time::timeout as an eager argument to Runtime::block_on
+        // evaluates on the caller thread before entering the runtime and panics
+        // with "there is no reactor running".
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        assert_eq!(
+            block_on_optional_with_timeout(&runtime, Duration::from_millis(100), async {
+                Some(42)
+            }),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn kimpanel_startup_timeout_returns_none_when_deadline_elapses() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        assert_eq!(
+            block_on_optional_with_timeout(
+                &runtime,
+                Duration::from_millis(20),
+                std::future::pending::<Option<i32>>(),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn the_v1_fallback_actually_enables_repeating() {

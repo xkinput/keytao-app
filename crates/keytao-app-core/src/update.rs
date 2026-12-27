@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod package;
 #[cfg(windows)]
 mod windows;
@@ -210,6 +212,86 @@ async fn fetch_published_entries(
         .collect())
 }
 
+fn app_update_info_from_entries(
+    current: &str,
+    current_runtime: AppRuntime,
+    target_runtime: AppRuntime,
+    include_prereleases: bool,
+    entries: &[(String, String)],
+) -> AppUpdateInfo {
+    let (latest, tag_name, has_update, release_url) = pick_update_for_runtime(
+        current,
+        current_runtime,
+        target_runtime,
+        include_prereleases,
+        entries,
+    );
+    let channel = if include_prereleases { "alpha" } else { "stable" };
+    if latest.is_empty() {
+        return AppUpdateInfo {
+            current_version: current.to_owned(),
+            latest_version: String::new(),
+            has_update: false,
+            release_url: format!("{RELEASES}"),
+            install_mode: Some("link".into()),
+            tag_name: String::new(),
+            runtime: target_runtime.as_str().to_owned(),
+            channel: channel.to_owned(),
+            current_runtime: current_runtime.as_str().to_owned(),
+            requires_uninstall: false,
+        };
+    }
+    let requires_uninstall =
+        has_update && update_requires_uninstall(current, current_runtime, target_runtime, &latest);
+    AppUpdateInfo {
+        current_version: current.to_owned(),
+        latest_version: latest,
+        has_update,
+        release_url,
+        install_mode: None,
+        tag_name,
+        runtime: target_runtime.as_str().to_owned(),
+        channel: channel.to_owned(),
+        current_runtime: current_runtime.as_str().to_owned(),
+        requires_uninstall,
+    }
+}
+
+async fn check_app_update_from_cdn_at(
+    cdn_base: &str,
+    current: &str,
+    current_runtime: AppRuntime,
+    target_runtime: AppRuntime,
+    include_prereleases: bool,
+) -> Result<Option<AppUpdateInfo>, String> {
+    let index = crate::cdn::fetch_app_release_index_at(cdn_base).await?;
+    let entries: Vec<(String, String)> = index
+        .releases
+        .into_iter()
+        .filter(|rel| !rel.assets.is_empty() && target_runtime.parse_tag(&rel.tag).is_some())
+        .map(|rel| {
+            let release_url = if rel.release_url.trim().is_empty() {
+                format!("{RELEASE_TAG}{}", rel.tag)
+            } else {
+                rel.release_url
+            };
+            (rel.tag, release_url)
+        })
+        .collect();
+    let info = app_update_info_from_entries(
+        current,
+        current_runtime,
+        target_runtime,
+        include_prereleases,
+        &entries,
+    );
+    if info.latest_version.is_empty() {
+        // Target runtime/channel has not been synced to CDN yet; let GitHub verify authoritatively.
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
 async fn check_app_update_at(
     client: &Client,
     releases: &str,
@@ -226,42 +308,13 @@ async fn check_app_update_at(
     } else {
         fetch_published_entries(client, releases, target_runtime).await?
     };
-    let (latest, tag_name, has_update, release_url) = pick_update_for_runtime(
+    Ok(app_update_info_from_entries(
         current,
         current_runtime,
         target_runtime,
         include_prereleases,
         &entries,
-    );
-    let channel = if include_prereleases { "alpha" } else { "stable" };
-    if latest.is_empty() {
-        return Ok(AppUpdateInfo {
-            current_version: current.to_owned(),
-            latest_version: String::new(),
-            has_update: false,
-            release_url: format!("{RELEASES}"),
-            install_mode: Some("link".into()),
-            tag_name: String::new(),
-            runtime: target_runtime.as_str().to_owned(),
-            channel: channel.to_owned(),
-            current_runtime: current_runtime.as_str().to_owned(),
-            requires_uninstall: false,
-        });
-    }
-    let requires_uninstall =
-        has_update && update_requires_uninstall(current, current_runtime, target_runtime, &latest);
-    Ok(AppUpdateInfo {
-        current_version: current.to_owned(),
-        latest_version: latest,
-        has_update,
-        release_url,
-        install_mode: None,
-        tag_name,
-        runtime: target_runtime.as_str().to_owned(),
-        channel: channel.to_owned(),
-        current_runtime: current_runtime.as_str().to_owned(),
-        requires_uninstall,
-    })
+    ))
 }
 
 pub async fn check_app_update(core: &Core) -> Result<AppUpdateInfo, CoreError> {
@@ -270,23 +323,49 @@ pub async fn check_app_update(core: &Core) -> Result<AppUpdateInfo, CoreError> {
     let current_runtime = core.runtime();
     let target_runtime = update_runtime(core);
     let include_prereleases = includes_prereleases(core);
-    let client = cached_client(ClientProfile::AppUpdate(current.clone()), || {
-        Client::builder()
-            .user_agent(format!("keytao-app/{current}"))
-            .timeout(Duration::from_secs(8))
-            .https_only(true)
-            .redirect(Policy::none())
-    })
-    .map_err(CoreError::Other)?;
-    let result = check_app_update_at(
-        &client,
-        RELEASES,
-        current,
-        current_runtime,
-        target_runtime,
-        include_prereleases,
-    )
-    .await;
+    let cdn_result = if let Some(cdn_base) = crate::cdn::configured_cdn_base_url() {
+        match check_app_update_from_cdn_at(
+            &cdn_base,
+            current,
+            current_runtime,
+            target_runtime,
+            include_prereleases,
+        )
+        .await
+        {
+            Ok(Some(info)) => Some(Ok(info)),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[check_app_update] CDN index check failed; falling back to GitHub");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let result = match cdn_result {
+        Some(res) => res,
+        None => {
+            let client = cached_client(ClientProfile::AppUpdate(current.clone()), || {
+                Client::builder()
+                    .user_agent(format!("keytao-app/{current}"))
+                    .timeout(Duration::from_secs(8))
+                    .https_only(true)
+                    .redirect(Policy::none())
+            })
+            .map_err(CoreError::Other)?;
+            check_app_update_at(
+                &client,
+                RELEASES,
+                current,
+                current_runtime,
+                target_runtime,
+                include_prereleases,
+            )
+            .await
+        }
+    };
     match &result {
         Ok(_) => tracing::info!(
             "[check_app_update] runtime={}->{}, prereleases={} done in {}ms",
@@ -603,5 +682,88 @@ mod tests {
             AppRuntime::Exact,
             "6.0.0"
         ));
+    }
+
+    #[tokio::test]
+    async fn cdn_release_index_picks_matching_channel_and_falls_back_when_track_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let index_json = serde_json::json!({
+            "schemaVersion": 1,
+            "releases": [
+                {
+                    "tag": "v2.5.0-alpha.2",
+                    "version": "2.5.0-alpha.2",
+                    "runtime": "flutter",
+                    "prerelease": true,
+                    "releaseUrl": "https://github.com/xkinput/keytao-app/releases/tag/v2.5.0-alpha.2",
+                    "assets": [{ "name": "keytao-app-2.5.0-alpha.2-macos-arm64.dmg", "size": 10, "sha256": "ab".repeat(32), "url": format!("{base}/releases/app/v2.5.0-alpha.2/keytao-app-2.5.0-alpha.2-macos-arm64.dmg") }]
+                },
+                {
+                    "tag": "v2.4.2",
+                    "version": "2.4.2",
+                    "runtime": "flutter",
+                    "prerelease": false,
+                    "releaseUrl": "https://github.com/xkinput/keytao-app/releases/tag/v2.4.2",
+                    "assets": [{ "name": "keytao-app-2.4.2-macos-arm64.dmg", "size": 10, "sha256": "cd".repeat(32), "url": format!("{base}/releases/app/v2.4.2/keytao-app-2.4.2-macos-arm64.dmg") }]
+                }
+            ]
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.contains("/releases/app/index.json"));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                index_json.len(),
+                index_json
+            );
+            stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let stable = super::check_app_update_from_cdn_at(
+            &base,
+            "2.4.0",
+            AppRuntime::Flutter,
+            AppRuntime::Flutter,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(stable.has_update);
+        assert_eq!(stable.latest_version, "2.4.2");
+        assert_eq!(stable.tag_name, "v2.4.2");
+
+        // Cached index answers alpha and missing-track queries without extra network roundtrips
+        let alpha = super::check_app_update_from_cdn_at(
+            &base,
+            "2.4.2",
+            AppRuntime::Flutter,
+            AppRuntime::Flutter,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(alpha.has_update);
+        assert_eq!(alpha.latest_version, "2.5.0-alpha.2");
+
+        let missing_exact = super::check_app_update_from_cdn_at(
+            &base,
+            "6.0.0-alpha.1",
+            AppRuntime::Exact,
+            AppRuntime::Exact,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(missing_exact.is_none());
+
+        server.await.unwrap();
     }
 }

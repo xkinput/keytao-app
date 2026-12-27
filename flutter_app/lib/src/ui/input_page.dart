@@ -1259,10 +1259,11 @@ class LinuxImeCard extends StatelessWidget {
                       : AppStrings.nonKdeSession,
                 ),
               ),
-              _StatusBadge(
-                AppStrings.kdeConfiguration(s.kdeConfigured),
-                ready: s.kdeConfigured,
-              ),
+              if (s.kdeSession)
+                _StatusBadge(
+                  AppStrings.kdeConfiguration(s.kdeConfigured),
+                  ready: s.kdeConfigured,
+                ),
               if (s.managedPid != null && s.managedPid != 0)
                 FBadge(
                   variant: FBadgeVariant.outline,

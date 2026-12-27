@@ -52,4 +52,24 @@ class RunnerTests: XCTestCase {
     ))
   }
 
+  func testSupportedAppUrlsIncludeAuthCallbackAndBillingReturn() {
+    for raw in [
+      "keytao://ime/auth-callback?code=abc&state=xyz",
+      "KEYTAO://IME/auth-callback?code=abc&state=xyz",
+      "keytao://ime/ai-subscribe?reason=quota",
+      "keytao://ime/billing-return",
+      "keytao://ime/login?username=rea",
+      "keytao://ime/ai",
+    ] {
+      XCTAssertTrue(AppDelegate.isSupportedAppUrl(URL(string: raw)!), raw)
+    }
+    for raw in [
+      "https://keytao.rea.ink/auth/app-callback",
+      "keytao://other/auth-callback",
+      "other://ime/auth-callback",
+    ] {
+      XCTAssertFalse(AppDelegate.isSupportedAppUrl(URL(string: raw)!), raw)
+    }
+  }
+
 }

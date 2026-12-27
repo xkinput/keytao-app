@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/ai_page.dart';
 import 'package:keytao/src/ui/ai_subscription_dialog.dart';
@@ -787,5 +788,195 @@ void main() {
     expect(find.text('3'), findsNothing);
     expect(find.text('已授予辅助功能权限'), findsOneWidget);
     expect(find.text('核心配置已就绪'), findsOneWidget);
+  });
+
+  testWidgets('AiFeatureShowcase lists PC-specific demos on desktop and Mobile-specific demos on mobile', (
+    tester,
+  ) async {
+    final desktop = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
+    await _pump(
+      tester,
+      desktop,
+      size: const Size(1024, 1400),
+      body: AiPage(controller: desktop),
+    );
+    expect(find.text('AI 功能介绍与动态演示'), findsOneWidget);
+    expect(find.text('PC 端功能一览'), findsOneWidget);
+    expect(find.text('云端联想与续写'), findsOneWidget);
+    expect(find.text('AI 错字修复（原地纠错）'), findsOneWidget);
+    expect(find.text('输入中预编辑纠错与英文纠偏'), findsOneWidget);
+    expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsOneWidget);
+    expect(find.text('边输边译 / 边输边润色'), findsNothing);
+
+    await tester.ensureVisible(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
+    await tester.tap(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
+    expect(find.text('联想中…'), findsNothing);
+
+    final mobile = _Controller(platform: BridgePlatform.android, status: 'ACTIVE');
+    await _pump(
+      tester,
+      mobile,
+      size: const Size(420, 1800),
+      body: AiPage(controller: mobile),
+    );
+    expect(find.text('移动端功能一览'), findsOneWidget);
+    expect(find.text('边输边译 / 边输边润色'), findsOneWidget);
+    expect(find.text('AI 润色与翻译'), findsOneWidget);
+    expect(find.text('云端智能联想'), findsOneWidget);
+    expect(find.text('AI 错字修复'), findsOneWidget);
+    expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsNothing);
+  });
+
+  testWidgets('ai-assistant URL launches workbench in requested live mode', (
+    tester,
+  ) async {
+    final desktop = _Controller(platform: BridgePlatform.windows, status: 'ACTIVE');
+    expect(
+      desktop.handleLuaActionUrl('keytao://ime/ai-assistant?mode=translate&live=1'),
+      isTrue,
+    );
+    expect(desktop.aiWorkbenchRequest?.translate, isTrue);
+    expect(desktop.aiWorkbenchRequest?.live, isTrue);
+
+    await _pump(
+      tester,
+      desktop,
+      size: const Size(1024, 1400),
+      body: AiPage(controller: desktop),
+    );
+    expect(find.byKey(const ValueKey('ai-transform-workbench')), findsOneWidget);
+    expect(find.text('立即翻译'), findsOneWidget);
+    expect(find.text('英语 EN'), findsOneWidget);
+  });
+
+  testWidgets('AiPage displays upgrade banner when server flags clientCompatibility.upgradeRequired', (
+    tester,
+  ) async {
+    final controller = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
+    controller.aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        ...controller.aiEntitlement!.data,
+        'clientCompatibility': {
+          'minPredictProtocol': 2,
+          'latestPredictProtocol': 2,
+          'minClientVersion': '3.1.0',
+          'upgradeRequired': true,
+          'upgradeMessage': 'AI 接口已升级，请更新至 KeyTao 3.1.0 及以上版本。',
+        },
+      }),
+    );
+    await _pump(
+      tester,
+      controller,
+      size: const Size(900, 900),
+      body: AiPage(controller: controller),
+    );
+    expect(find.text('AI 接口已升级，请更新至 KeyTao 3.1.0 及以上版本。'), findsOneWidget);
+    expect(find.text('前往下载新版'), findsOneWidget);
+  });
+
+  testWidgets('AiPage displays count-only input volume and AI adoption rate card', (
+    tester,
+  ) async {
+    final controller = _Controller(platform: BridgePlatform.macOs, status: 'ACTIVE');
+    controller.aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        ...controller.aiEntitlement!.data,
+        'adoption': {
+          'today': {
+            'wordCommits': 40,
+            'spaceWordCommits': 30,
+            'tabWordCommits': 10,
+            'aiShownCount': 20,
+            'aiAcceptedCount': 8,
+            'aiAcceptedTabCount': 6,
+            'aiAcceptedSpaceCount': 1,
+            'aiAcceptedOtherCount': 1,
+            'aiCorrectionShownCount': 2,
+            'aiCorrectionAcceptedCount': 1,
+            'adoptionRate': 0.4,
+            'correctionAdoptionRate': 0.5,
+            'aiContributionRate': 0.2,
+          },
+          'month': {
+            'wordCommits': 120,
+            'spaceWordCommits': 90,
+            'tabWordCommits': 30,
+            'aiShownCount': 50,
+            'aiAcceptedCount': 20,
+            'aiAcceptedTabCount': 15,
+            'aiAcceptedSpaceCount': 3,
+            'aiAcceptedOtherCount': 2,
+            'aiCorrectionShownCount': 4,
+            'aiCorrectionAcceptedCount': 2,
+            'adoptionRate': 0.4,
+            'correctionAdoptionRate': 0.5,
+            'aiContributionRate': 0.1667,
+          },
+          'total': {
+            'wordCommits': 200,
+            'spaceWordCommits': 150,
+            'tabWordCommits': 50,
+            'aiShownCount': 80,
+            'aiAcceptedCount': 28,
+            'aiAcceptedTabCount': 22,
+            'aiAcceptedSpaceCount': 4,
+            'aiAcceptedOtherCount': 2,
+            'aiCorrectionShownCount': 5,
+            'aiCorrectionAcceptedCount': 3,
+            'adoptionRate': 0.35,
+            'correctionAdoptionRate': 0.6,
+            'aiContributionRate': 0.14,
+          },
+        },
+      }),
+    );
+    await _pump(
+      tester,
+      controller,
+      size: const Size(900, 900),
+      body: AiPage(controller: controller),
+    );
+    expect(find.text('输入统计与 AI 采用率'), findsOneWidget);
+    expect(find.text('35.0%'), findsOneWidget);
+    expect(find.text('200 词'), findsOneWidget);
+    expect(find.text('空格 150 · Tab 50'), findsOneWidget);
+    expect(find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'), findsOneWidget);
+  });
+
+  testWidgets('AppShell shows global AI quota exhaustion banner and tab badge', (
+    tester,
+  ) async {
+    final controller = _Controller(
+      platform: BridgePlatform.ios,
+      status: 'ACTIVE',
+    );
+    await _pump(
+      tester,
+      controller,
+      size: const Size(420, 840),
+      body: AppShell(controller: controller),
+    );
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
+    expect(find.text('本月 AI 额度已用完'), findsOneWidget);
+
+    // Switching to AI tab hides the global duplicate banner while keeping the tab indicator.
+    controller.selectPage(AppPage.ai);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
+    expect(find.text('本月 AI 额度已用完'), findsOneWidget);
+
+    // Dismissing on another tab hides the banner for the session until quota recovers.
+    controller.selectPage(AppPage.input);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ai-quota-banner-dismiss')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
+    expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
   });
 }

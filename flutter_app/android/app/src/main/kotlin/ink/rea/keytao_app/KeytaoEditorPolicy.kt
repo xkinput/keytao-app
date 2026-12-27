@@ -72,6 +72,16 @@ internal data class InputPrivacyMode(
      */
     val allowsVoiceInput: Boolean get() = !password && !noLearning
 
+    /**
+     * Whether AI panel (polish/translate) and AI cloud prediction may run for
+     * this editor.
+     *
+     * Matches [allowsVoiceInput]: password and incognito fields stay blocked,
+     * while `TYPE_TEXT_FLAG_NO_SUGGESTIONS` (used by QQ, WeChat, browsers,
+     * WebViews, etc. to hide system spellcheck underlines) does not block AI.
+     */
+    val allowsAi: Boolean get() = !password && !noLearning
+
     /** Whether committed text may be kept in memory for backspace restore. */
     val allowsTextRecall: Boolean get() = !password
 }

@@ -105,9 +105,80 @@ impl PredictionCancel {
     }
 }
 
+/// Privacy-preserving, count-only input & AI adoption metrics delta.
+/// Contains strictly non-negative integer counters — never any word/phrase text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputMetricsDelta {
+    pub word_commits: u64,
+    pub space_word_commits: u64,
+    pub tab_word_commits: u64,
+    pub ai_shown_count: u64,
+    pub ai_accepted_count: u64,
+    pub ai_accepted_tab_count: u64,
+    pub ai_accepted_space_count: u64,
+    pub ai_accepted_other_count: u64,
+    pub ai_correction_shown_count: u64,
+    pub ai_correction_accepted_count: u64,
+}
+
+impl InputMetricsDelta {
+    pub fn is_empty(&self) -> bool {
+        self.word_commits == 0
+            && self.space_word_commits == 0
+            && self.tab_word_commits == 0
+            && self.ai_shown_count == 0
+            && self.ai_accepted_count == 0
+            && self.ai_accepted_tab_count == 0
+            && self.ai_accepted_space_count == 0
+            && self.ai_accepted_other_count == 0
+            && self.ai_correction_shown_count == 0
+            && self.ai_correction_accepted_count == 0
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        self.word_commits = self.word_commits.saturating_add(other.word_commits);
+        self.space_word_commits = self
+            .space_word_commits
+            .saturating_add(other.space_word_commits);
+        self.tab_word_commits = self.tab_word_commits.saturating_add(other.tab_word_commits);
+        self.ai_shown_count = self.ai_shown_count.saturating_add(other.ai_shown_count);
+        self.ai_accepted_count = self
+            .ai_accepted_count
+            .saturating_add(other.ai_accepted_count);
+        self.ai_accepted_tab_count = self
+            .ai_accepted_tab_count
+            .saturating_add(other.ai_accepted_tab_count);
+        self.ai_accepted_space_count = self
+            .ai_accepted_space_count
+            .saturating_add(other.ai_accepted_space_count);
+        self.ai_accepted_other_count = self
+            .ai_accepted_other_count
+            .saturating_add(other.ai_accepted_other_count);
+        self.ai_correction_shown_count = self
+            .ai_correction_shown_count
+            .saturating_add(other.ai_correction_shown_count);
+        self.ai_correction_accepted_count = self
+            .ai_correction_accepted_count
+            .saturating_add(other.ai_correction_accepted_count);
+    }
+
+    pub fn total_events(&self) -> u64 {
+        self.word_commits
+            .saturating_add(self.ai_shown_count)
+            .saturating_add(self.ai_accepted_count)
+    }
+}
+
 /// Blocking; core calls it on its own background thread with no engine/Rime lock held.
 /// The provider enforces its own network timeout.
 pub trait PredictionProvider: Send + Sync {
+    /// Whether this provider currently has credentials/config needed to send requests.
+    /// Returning `false` skips showing the loading state and avoids no-op requests.
+    fn can_predict(&self) -> bool {
+        true
+    }
+
     fn predict(&self, request: &PredictionRequest) -> Result<Vec<PredictionItem>, String>;
 
     fn predict_cancellable(
@@ -120,6 +191,10 @@ pub trait PredictionProvider: Send + Sync {
         }
         self.predict(request)
     }
+
+    /// Records privacy-safe, count-only input/AI adoption metrics (no word text).
+    /// Must be non-blocking on the key path.
+    fn record_metrics(&self, _delta: InputMetricsDelta) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,9 +221,9 @@ impl Default for PredictionSettings {
             enabled: false,
             composing: true,
             trigger: PredictionTrigger::Auto,
-            delay_ms: 250,
+            delay_ms: 650,
             digit_select: false,
-            context_chars: 24,
+            context_chars: 48,
         }
     }
 }
@@ -161,7 +236,8 @@ impl Default for PredictionSettings {
     target_os = "ios"
 ))]
 pub(crate) use runtime::{
-    is_inline_english_composing, ComposingOverlay, Context, PredictionRuntime, RequestKind,
+    is_inline_english_composing, ComposingOverlay, Context, LoadingState, PredictionRuntime,
+    RequestKind,
 };
 
 #[cfg(any(
@@ -173,8 +249,8 @@ pub(crate) use runtime::{
 ))]
 mod runtime {
     use super::{
-        ComposingSnapshot, PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
-        PredictionRequest, PredictionSettings,
+        ComposingSnapshot, InputMetricsDelta, PredictionCancel, PredictionItem, PredictionKind,
+        PredictionProvider, PredictionRequest, PredictionSettings,
     };
     use crate::{english_mode, lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput};
     use std::{
@@ -190,24 +266,35 @@ mod runtime {
     const MAX_ITEMS: usize = 8;
     const MAX_COMPOSING_ITEMS: usize = 3;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TypingPace {
+        Paused,
+        Steady,
+        Fast,
+    }
+
     pub(crate) enum RequestKind {
         PostCommit,
         Composing,
         CandidateNavigation,
     }
 
-    fn effective_delay_ms(base_delay_ms: u32, kind: RequestKind, fast_typing: bool) -> u32 {
+    fn effective_delay_ms(base_delay_ms: u32, kind: RequestKind, pace: TypingPace) -> u32 {
         if base_delay_ms < 50 {
             return base_delay_ms;
         }
         match kind {
-            RequestKind::PostCommit if fast_typing => base_delay_ms.max(380),
-            RequestKind::PostCommit => base_delay_ms,
-            RequestKind::Composing if fast_typing => {
-                base_delay_ms.saturating_add(150).clamp(420, 2000)
-            }
-            RequestKind::Composing => base_delay_ms,
-            RequestKind::CandidateNavigation => base_delay_ms.min(200),
+            RequestKind::PostCommit => match pace {
+                TypingPace::Fast => base_delay_ms.saturating_add(450).clamp(1000, 2000),
+                TypingPace::Steady => base_delay_ms.saturating_add(200).clamp(800, 2000),
+                TypingPace::Paused => base_delay_ms,
+            },
+            RequestKind::Composing => match pace {
+                TypingPace::Fast => base_delay_ms.saturating_add(500).clamp(1100, 2000),
+                TypingPace::Steady => base_delay_ms.saturating_add(250).clamp(850, 2000),
+                TypingPace::Paused => base_delay_ms.max(700),
+            },
+            RequestKind::CandidateNavigation => base_delay_ms.min(350),
         }
     }
 
@@ -312,6 +399,12 @@ mod runtime {
         }
     }
 
+    #[derive(Clone)]
+    pub(crate) enum LoadingState {
+        PostCommit,
+        Composing(String),
+    }
+
     #[derive(Default)]
     pub(crate) struct Context {
         pub(crate) settings: PredictionSettings,
@@ -320,6 +413,7 @@ mod runtime {
         pub(crate) armed: Option<ImeState>,
         pub(crate) overlay: Option<ImeState>,
         pub(crate) composing: Option<ComposingOverlay>,
+        pub(crate) loading: Option<LoadingState>,
         pub(crate) navigated_native_candidates: bool,
         history: VecDeque<char>,
         recent_input: VecDeque<Instant>,
@@ -362,6 +456,7 @@ mod runtime {
     impl Context {
         pub(crate) fn advance(&mut self) -> u64 {
             self.composing = None;
+            self.loading = None;
             self.generation = self.generation.wrapping_add(1);
             self.generation
         }
@@ -376,23 +471,40 @@ mod runtime {
         }
 
         pub(crate) fn record_input(&mut self, now: Instant) {
-            if self.recent_input.len() == 4 {
+            if self.recent_input.len() == 6 {
                 self.recent_input.pop_front();
             }
             self.recent_input.push_back(now);
         }
 
-        fn is_fast_typing(&self, now: Instant) -> bool {
-            self.recent_input.iter().rev().nth(3).is_some_and(|fourth| {
-                now.saturating_duration_since(*fourth) <= Duration::from_millis(450)
-            })
+        fn typing_pace(&self, now: Instant) -> TypingPace {
+            let recent_4_in_1300 = self.recent_input.iter().rev().nth(3).is_some_and(|fourth| {
+                now.saturating_duration_since(*fourth) <= Duration::from_millis(1300)
+            });
+            let recent_3_in_850 = self.recent_input.iter().rev().nth(2).is_some_and(|third| {
+                now.saturating_duration_since(*third) <= Duration::from_millis(850)
+            });
+            let rapid_burst = self.recent_input.back().zip(self.recent_input.iter().rev().nth(1))
+                .is_some_and(|(latest, prev)| {
+                    now.saturating_duration_since(*latest) <= Duration::from_millis(450)
+                        && latest.saturating_duration_since(*prev) <= Duration::from_millis(320)
+                });
+            if recent_4_in_1300 || recent_3_in_850 || rapid_burst {
+                return TypingPace::Fast;
+            }
+            if self.recent_input.iter().rev().nth(1).is_some_and(|second| {
+                now.saturating_duration_since(*second) <= Duration::from_millis(1600)
+            }) {
+                return TypingPace::Steady;
+            }
+            TypingPace::Paused
         }
 
         pub(crate) fn delay_ms(&self, kind: RequestKind) -> u32 {
             effective_delay_ms(
                 self.settings.delay_ms,
                 kind,
-                self.is_fast_typing(Instant::now()),
+                self.typing_pace(Instant::now()),
             )
         }
 
@@ -458,6 +570,16 @@ mod runtime {
 
         pub(crate) fn has_provider(&self) -> bool {
             lock_ignore_poison(&self.worker.input).provider.is_some()
+        }
+
+        pub(crate) fn record_metrics(&self, delta: InputMetricsDelta) {
+            if delta.is_empty() {
+                return;
+            }
+            let provider = lock_ignore_poison(&self.worker.input).provider.clone();
+            if let Some(provider) = provider {
+                let _ = catch_unwind(AssertUnwindSafe(|| provider.record_metrics(delta)));
+            }
         }
 
         pub(crate) fn cancel_queued(&self, pending: &Arc<Mutex<PendingRuntimeInput>>) {
@@ -695,6 +817,10 @@ mod runtime {
 
         fn run(&self) {
             while let Some((request, provider, cancel)) = self.next_request() {
+                if !provider.can_predict() {
+                    self.clear_in_flight(&cancel);
+                    continue;
+                }
                 let Some(context) = request.context_text(self) else {
                     self.clear_in_flight(&cancel);
                     continue;
@@ -703,6 +829,48 @@ mod runtime {
                     self.clear_in_flight(&cancel);
                     continue;
                 }
+                let loading_callback = {
+                    let Some(pending) = request.pending.upgrade() else {
+                        self.clear_in_flight(&cancel);
+                        continue;
+                    };
+                    let mut pending = lock_ignore_poison(&pending);
+                    if pending.prediction.generation != request.generation
+                        || !self.current_provider(request.provider_generation)
+                        || cancel.is_cancelled()
+                    {
+                        self.clear_in_flight(&cancel);
+                        continue;
+                    }
+                    pending.prediction.loading = Some(match &request.target {
+                        Target::PostCommit(_) => LoadingState::PostCommit,
+                        Target::Composing(_, snapshot) => {
+                            LoadingState::Composing(snapshot.input.clone())
+                        }
+                    });
+                    pending.state_callback.clone()
+                };
+                if let Some(callback) = loading_callback {
+                    let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+                }
+                let clear_loading = || {
+                    let Some(pending) = request.pending.upgrade() else {
+                        return;
+                    };
+                    let callback = {
+                        let mut pending = lock_ignore_poison(&pending);
+                        if pending.prediction.generation == request.generation
+                            && pending.prediction.loading.take().is_some()
+                        {
+                            pending.state_callback.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(callback) = callback {
+                        let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+                    }
+                };
                 let input = PredictionRequest {
                     context,
                     composing: match &request.target {
@@ -715,12 +883,15 @@ mod runtime {
                 }));
                 self.clear_in_flight(&cancel);
                 if cancel.is_cancelled() {
+                    clear_loading();
                     continue;
                 }
                 let Ok(Ok(items)) = result else {
+                    clear_loading();
                     continue;
                 };
                 if items.is_empty() {
+                    clear_loading();
                     continue;
                 }
                 let Some(pending) = request.pending.upgrade() else {
@@ -731,16 +902,17 @@ mod runtime {
                     if pending.prediction.generation != request.generation
                         || !self.current_provider(request.provider_generation)
                     {
-                        return None;
+                        return (false, None);
                     }
+                    pending.prediction.loading = None;
                     if let Some(input) = composing_input {
                         pending.prediction.composing = Some(ComposingOverlay { input, state });
                     } else {
                         pending.prediction.overlay = Some(state);
                     }
-                    pending.state_callback.clone()
+                    (true, pending.state_callback.clone())
                 };
-                let callback = match request.target {
+                let (published, has_correction, callback) = match request.target {
                     Target::PostCommit(mut state) => {
                         state.candidates = items
                             .into_iter()
@@ -748,12 +920,19 @@ mod runtime {
                             .take(MAX_ITEMS)
                             .collect();
                         if state.candidates.is_empty() {
+                            clear_loading();
                             continue;
                         }
+                        let has_correction = state
+                            .candidates
+                            .iter()
+                            .any(|candidate| candidate.replace.is_some());
                         state.page_size = state.candidates.len();
                         state.prediction = true;
+                        state.prediction_loading = false;
                         state.select_keys = Some("123456789"[..state.page_size].into());
-                        publish(state, None)
+                        let (published, callback) = publish(state, None);
+                        (published, has_correction, callback)
                     }
                     Target::Composing(mut state, snapshot) => {
                         let mut corrections = Vec::new();
@@ -776,15 +955,18 @@ mod runtime {
                         } else {
                             MAX_COMPOSING_ITEMS + 1
                         };
+                        let has_correction = !corrections.is_empty();
                         let candidates: Vec<_> = corrections
                             .into_iter()
                             .chain(completions)
                             .take(cap)
                             .collect();
                         if candidates.is_empty() {
+                            clear_loading();
                             continue;
                         }
                         state.cloud_start = Some(state.candidates.len());
+                        state.prediction_loading = false;
                         state.candidates.extend(candidates);
                         if state.cloud_start == Some(0) {
                             state.page_size = state.candidates.len();
@@ -792,9 +974,19 @@ mod runtime {
                                 state.select_keys = Some("123456789"[..state.page_size].into());
                             }
                         }
-                        publish(state, Some(snapshot.input))
+                        let (published, callback) = publish(state, Some(snapshot.input));
+                        (published, has_correction, callback)
                     }
                 };
+                if published {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        provider.record_metrics(InputMetricsDelta {
+                            ai_shown_count: 1,
+                            ai_correction_shown_count: u64::from(has_correction),
+                            ..InputMetricsDelta::default()
+                        })
+                    }));
+                }
                 if let Some(callback) = callback {
                     let _ = catch_unwind(AssertUnwindSafe(|| callback()));
                 }
@@ -946,19 +1138,21 @@ mod runtime {
     #[test]
     fn prediction_delay_adapts_to_request_kind_and_cadence() {
         use RequestKind::*;
-        assert_eq!(effective_delay_ms(250, PostCommit, false), 250);
-        assert_eq!(effective_delay_ms(250, PostCommit, true), 380);
-        assert_eq!(effective_delay_ms(900, PostCommit, true), 900);
-        assert_eq!(effective_delay_ms(250, Composing, false), 250);
-        assert_eq!(effective_delay_ms(250, Composing, true), 420);
-        assert_eq!(effective_delay_ms(700, Composing, true), 850);
-        assert_eq!(effective_delay_ms(1900, Composing, false), 1900);
-        assert_eq!(effective_delay_ms(1900, Composing, true), 2000);
-        assert_eq!(effective_delay_ms(250, CandidateNavigation, true), 200);
-        assert_eq!(effective_delay_ms(150, CandidateNavigation, false), 150);
-        assert_eq!(effective_delay_ms(0, PostCommit, true), 0);
-        assert_eq!(effective_delay_ms(20, Composing, true), 20);
-        assert_eq!(effective_delay_ms(20, CandidateNavigation, true), 20);
+        use TypingPace::*;
+        assert_eq!(effective_delay_ms(650, PostCommit, Paused), 650);
+        assert_eq!(effective_delay_ms(650, PostCommit, Steady), 850);
+        assert_eq!(effective_delay_ms(650, PostCommit, Fast), 1100);
+        assert_eq!(effective_delay_ms(250, PostCommit, Fast), 1000);
+        assert_eq!(effective_delay_ms(650, Composing, Paused), 700);
+        assert_eq!(effective_delay_ms(650, Composing, Steady), 900);
+        assert_eq!(effective_delay_ms(650, Composing, Fast), 1150);
+        assert_eq!(effective_delay_ms(1900, Composing, Paused), 1900);
+        assert_eq!(effective_delay_ms(1900, Composing, Fast), 2000);
+        assert_eq!(effective_delay_ms(650, CandidateNavigation, Fast), 350);
+        assert_eq!(effective_delay_ms(200, CandidateNavigation, Paused), 200);
+        assert_eq!(effective_delay_ms(0, PostCommit, Fast), 0);
+        assert_eq!(effective_delay_ms(20, Composing, Fast), 20);
+        assert_eq!(effective_delay_ms(20, CandidateNavigation, Fast), 20);
     }
 
     #[cfg(test)]
@@ -968,18 +1162,20 @@ mod runtime {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         context.record_input(at(0));
-        context.record_input(at(150));
-        context.record_input(at(300));
-        assert!(!context.is_fast_typing(at(300)));
-        context.record_input(at(450));
-        assert!(context.is_fast_typing(at(450)));
-        assert!(!context.is_fast_typing(at(451)));
+        assert_eq!(context.typing_pace(at(0)), TypingPace::Paused);
         context.record_input(at(500));
-        context.record_input(at(550));
-        assert_eq!(context.recent_input.len(), 4);
-        assert!(context.is_fast_typing(at(550)));
+        assert_eq!(context.typing_pace(at(500)), TypingPace::Steady);
+        assert_eq!(context.typing_pace(at(1601)), TypingPace::Paused);
+        context.record_input(at(700));
+        assert_eq!(context.typing_pace(at(700)), TypingPace::Fast);
+        context.record_input(at(1000));
+        context.record_input(at(1250));
+        context.record_input(at(1500));
+        context.record_input(at(1750));
+        assert_eq!(context.recent_input.len(), 6);
+        assert_eq!(context.typing_pace(at(1750)), TypingPace::Fast);
         context.clear();
-        assert!(!context.is_fast_typing(at(550)));
+        assert_eq!(context.typing_pace(at(1750)), TypingPace::Paused);
     }
 
     #[cfg(test)]

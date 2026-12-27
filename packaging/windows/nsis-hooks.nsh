@@ -1,6 +1,7 @@
 !include LogicLib.nsh
 !include FileFunc.nsh
 !include x64.nsh
+!include WinVer.nsh
 
 !define KEYTAO_IME_STAGING_NATIVE "$INSTDIR\keytao-windows-ime-runtime\current"
 !define KEYTAO_IME_STAGING_ARM64X "$INSTDIR\keytao-windows-ime-runtime\arm64x"
@@ -82,20 +83,25 @@
     Return
   ${EndIf}
 
-  ; AppContainer hosts load this shared runtime read-only. Never grant access
-  ; to the user's Rime directory: Search uses its own private writable cache.
-  ClearErrors
-  ExecWait '"$WINDIR\System32\icacls.exe" "$R7" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /Q' $2
-  ${If} ${Errors}
-    WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "runtime AppContainer ACL failed to start"
-    DetailPrint "Unable to prepare read-only access for Windows search."
-    RMDir /r /REBOOTOK "$R7"
-    Return
-  ${ElseIf} $2 != 0
-    WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "runtime AppContainer ACL failed: $2"
-    DetailPrint "Unable to prepare read-only access for Windows search (exit $2)."
-    RMDir /r /REBOOTOK "$R7"
-    Return
+  ; AppContainer hosts (Windows 8+) load this shared runtime read-only. Never
+  ; grant access to the user's Rime directory: Search uses its own private
+  ; writable cache. Windows 7 lacks the AppContainer SID S-1-15-2-1.
+  ${If} ${AtLeastWin8}
+    ClearErrors
+    ExecWait '"$WINDIR\System32\icacls.exe" "$R7" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /Q' $2
+    ${If} ${Errors}
+      WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "runtime AppContainer ACL failed to start"
+      DetailPrint "Unable to prepare read-only access for Windows search."
+      RMDir /r /REBOOTOK "$R7"
+      Return
+    ${ElseIf} $2 != 0
+      WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "runtime AppContainer ACL failed: $2"
+      DetailPrint "Unable to prepare read-only access for Windows search (exit $2)."
+      RMDir /r /REBOOTOK "$R7"
+      Return
+    ${EndIf}
+  ${Else}
+    DetailPrint "Skipping AppContainer ACL on Windows 7."
   ${EndIf}
 
   ${If} ${RunningX64}

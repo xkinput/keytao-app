@@ -136,17 +136,21 @@ enum KeyTaoIOSBundledData {
   private var appLinkChannel: FlutterMethodChannel?
   private var appleBillingChannel: FlutterMethodChannel?
   private var appleBilling: AnyObject?
-  private var pendingAiUrl: String?
+  private var pendingAppUrl: String?
   private var appLinksReady = false
 
-  func receiveAiUrl(_ url: URL) -> Bool {
-    guard url.scheme == "keytao", url.host == "ime", url.path == "/ai-subscribe" else {
+  static func isSupportedAppUrl(_ url: URL) -> Bool {
+    url.scheme?.lowercased() == "keytao" && url.host?.lowercased() == "ime"
+  }
+
+  func receiveAppUrl(_ url: URL) -> Bool {
+    guard Self.isSupportedAppUrl(url) else {
       return false
     }
     if appLinksReady {
       appLinkChannel?.invokeMethod("openAppUrl", arguments: url.absoluteString)
     } else {
-      pendingAiUrl = url.absoluteString
+      pendingAppUrl = url.absoluteString
     }
     return true
   }
@@ -162,6 +166,17 @@ enum KeyTaoIOSBundledData {
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if receiveAppUrl(url) {
+      return true
+    }
+    return super.application(app, open: url, options: options)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
@@ -192,8 +207,8 @@ enum KeyTaoIOSBundledData {
         return
       }
       self.appLinksReady = true
-      result(self.pendingAiUrl)
-      self.pendingAiUrl = nil
+      result(self.pendingAppUrl)
+      self.pendingAppUrl = nil
     }
     let channel = FlutterMethodChannel(
       name: "keytao/ios",

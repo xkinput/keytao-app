@@ -1,0 +1,82 @@
+name: Sync CDN
+
+'on':
+  schedule:
+    # Twice a week: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
+    - cron: '0 4 * * 3,6'
+  workflow_dispatch:
+    inputs:
+      backfill_app_releases:
+        description: 'Backfill missing keytao-app releases from GitHub Releases to CDN'
+        required: false
+        default: true
+        type: boolean
+      backfill_limit:
+        description: 'Number of recent releases to backfill (in addition to top 2 stable & alpha per runtime)'
+        required: false
+        default: '2'
+        type: string
+      sync_models:
+        description: 'Sync grammar (.gram) and neural reranker (.safetensors) models'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-keytao-public-cdn
+  cancel-in-progress: false
+
+jobs:
+  sync-cdn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync-release-cdn.mjs
+            scripts/sync-schemes-cdn.mjs
+            scripts/lib/r2-storage.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sync app release index and backfill missing assets
+        if: github.event_name != 'workflow_dispatch' || inputs.backfill_app_releases
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+          BACKFILL_LIMIT: ${{ inputs.backfill_limit || '6' }}
+        run: |
+          node scripts/sync-release-cdn.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --sync-index \
+            --backfill-from-github \
+            --backfill-limit "$BACKFILL_LIMIT" \
+            --skip-if-unconfigured
+
+      - name: Sync in-app schemes, addons, models, and recommended Git archives
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+          SYNC_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_models }}
+        run: |
+          extra_args=()
+          if [ "$SYNC_MODELS" = "false" ]; then
+            extra_args+=(--skip-models)
+          fi
+          node scripts/sync-schemes-cdn.mjs --skip-if-unconfigured "${extra_args[@]}"

@@ -53,6 +53,48 @@ enum AiSubscriptionEntryReason {
   };
 }
 
+class AiWorkbenchRequest {
+  const AiWorkbenchRequest({
+    required this.translate,
+    required this.live,
+    required this.nonce,
+  });
+
+  final bool translate;
+  final bool live;
+  final int nonce;
+}
+
+class AiQuotaNotice {
+  const AiQuotaNotice({
+    required this.reason,
+    required this.title,
+    required this.detail,
+    required this.actionLabel,
+  });
+
+  final AiSubscriptionEntryReason reason;
+  final String title;
+  final String detail;
+  final String actionLabel;
+}
+
+class AiTransformOutcome {
+  const AiTransformOutcome({
+    this.result,
+    this.detectedLang,
+    this.error,
+    this.subscriptionReason,
+    this.upgradeRequired = false,
+  });
+
+  final String? result;
+  final String? detectedLang;
+  final String? error;
+  final AiSubscriptionEntryReason? subscriptionReason;
+  final bool upgradeRequired;
+}
+
 class AiEntitlementState {
   AiEntitlementState(String response)
     : data = jsonDecode(response) as Map<String, dynamic>;
@@ -126,8 +168,10 @@ class AiEntitlementState {
     final remaining = usage['remaining'] as Map<String, dynamic>;
     final bonus = usage['bonus'] as Map<String, dynamic>;
     bool exhausted(String period) =>
-        (remaining['${period}Predict'] == 0 && bonus['predict'] == 0) ||
-        (remaining['${period}Transform'] == 0 && bonus['transform'] == 0);
+        (((remaining['${period}Predict'] as num?) ?? 0) <= 0 &&
+            ((bonus['predict'] as num?) ?? 0) <= 0) ||
+        (((remaining['${period}Transform'] as num?) ?? 0) <= 0 &&
+            ((bonus['transform'] as num?) ?? 0) <= 0);
     if (exhausted('monthly')) {
       return trial
           ? AiSubscriptionEntryReason.trialExhausted
@@ -347,6 +391,7 @@ class AppController extends ChangeNotifier {
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
     this.runDesktopOpen = Process.run,
+    this.relaunchMacOsApp,
   });
   BridgeInfo _info;
   BridgeInfo get info => _info;
@@ -389,6 +434,7 @@ class AppController extends ChangeNotifier {
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
   final Future<ProcessResult> Function(String, List<String>) runDesktopOpen;
+  final Future<void> Function()? relaunchMacOsApp;
 
   bool get supportsUnifiedLocalSchemePicker =>
       info.platform == BridgePlatform.macOs || isIos;
@@ -455,6 +501,9 @@ class AppController extends ChangeNotifier {
   bool _disposed = false;
   final _pendingLuaActions = Queue<core.LuaActionDto>();
   bool _luaActionPollInFlight = false;
+  AiWorkbenchRequest? _aiWorkbenchRequest;
+  int _aiWorkbenchNonce = 0;
+  AiWorkbenchRequest? get aiWorkbenchRequest => _aiWorkbenchRequest;
   bool get hasPendingLuaAction => _pendingLuaActions.isNotEmpty;
   core.LuaActionDto? takePendingLuaAction() =>
       hasPendingLuaAction ? _pendingLuaActions.removeFirst() : null;
@@ -475,6 +524,18 @@ class AppController extends ChangeNotifier {
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
     if (normalizedPath == 'ai') {
       selectPage(AppPage.ai);
+      return true;
+    }
+    if (normalizedPath == 'ai-assistant') {
+      final mode = uri.queryParameters['mode']?.trim().toLowerCase();
+      final liveParam = uri.queryParameters['live']?.trim().toLowerCase();
+      _aiWorkbenchRequest = AiWorkbenchRequest(
+        translate: mode == 'translate',
+        live: liveParam == '1' || liveParam == 'true',
+        nonce: ++_aiWorkbenchNonce,
+      );
+      selectPage(AppPage.ai);
+      _changed();
       return true;
     }
     if (normalizedPath == 'ai-subscribe') {
@@ -542,6 +603,146 @@ class AppController extends ChangeNotifier {
     ));
     _changed();
     return true;
+  }
+
+  Future<String?> _readAuthTokenFromStateFile() async {
+    try {
+      String? dataDir;
+      switch (info.platform) {
+        case BridgePlatform.macOs:
+          final home = Platform.environment['HOME'];
+          if (home != null && home.startsWith('/')) {
+            dataDir = '$home/Library/Application Support/ink.rea.keytao-app';
+          }
+        case BridgePlatform.windows:
+          final local = Platform.environment['LOCALAPPDATA'];
+          if (local != null && local.isNotEmpty) {
+            dataDir = '$local\\ink.rea.keytao-app';
+          }
+        case BridgePlatform.linux:
+          final xdg = Platform.environment['XDG_DATA_HOME'];
+          final home = Platform.environment['HOME'];
+          if (xdg != null && xdg.startsWith('/')) {
+            dataDir = '$xdg/ink.rea.keytao-app';
+          } else if (home != null && home.startsWith('/')) {
+            dataDir = '$home/.local/share/ink.rea.keytao-app';
+          }
+        case BridgePlatform.android:
+          final paths = await const AndroidHost().paths();
+          dataDir = paths['dataDir'] as String?;
+        case BridgePlatform.ios:
+          final paths = await const IosHost().paths();
+          dataDir = paths['dataDir'] as String?;
+      }
+      if (dataDir == null || dataDir.isEmpty) return null;
+      final file = File('$dataDir${Platform.pathSeparator}app-state.json');
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return null;
+      final token = (decoded['auth_token'] as String?)?.trim();
+      if (token == null || token.isEmpty) return null;
+      return token;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<AiTransformOutcome> runAiTransform({
+    required String text,
+    required bool translate,
+    String style = 'natural',
+    String targetLang = 'en',
+  }) async {
+    final cleaned = text
+        .replaceAll(RegExp(r'[\u200B\u200E\u200F\u2060\uFEFF\u00AD\uFFFC]'), '')
+        .replaceAll(RegExp(r'[\u2028\u2029]'), '\n')
+        .trim();
+    if (cleaned.isEmpty || cleaned.runes.length > 500) {
+      return const AiTransformOutcome(error: '请输入 1–500 个字符。');
+    }
+    final token = await _readAuthTokenFromStateFile();
+    if (token == null) {
+      return const AiTransformOutcome(error: '请先登录 KeyTao 账号后再使用 AI 润色与翻译。');
+    }
+    final apiOrigin = (info.websiteOrigin?.trim().isNotEmpty == true)
+        ? info.websiteOrigin!.trim().replaceAll(RegExp(r'/+$'), '')
+        : keytaoWordPlatformUrl;
+    final endpoint = Uri.parse('$apiOrigin/api/ai/transform');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final request = await client
+          .postUrl(endpoint)
+          .timeout(const Duration(seconds: 12));
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      request.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+      request.headers.set('X-KeyTao-Client-Version', info.appVersion);
+      final payload = translate
+          ? <String, dynamic>{
+              'mode': 'translate',
+              'text': cleaned,
+              'targetLang': targetLang,
+            }
+          : <String, dynamic>{
+              'mode': 'polish',
+              'text': cleaned,
+              'style': style,
+            };
+      request.add(utf8.encode(jsonEncode(payload)));
+      final response = await request.close().timeout(const Duration(seconds: 12));
+      final bodyText = await utf8.decodeStream(response).timeout(
+        const Duration(seconds: 12),
+      );
+      Map<String, dynamic>? decoded;
+      try {
+        final parsed = jsonDecode(bodyText);
+        if (parsed is Map<String, dynamic>) decoded = parsed;
+      } catch (_) {}
+      if (response.statusCode == 200) {
+        final result = (decoded?['result'] as String?)?.trim() ?? '';
+        if (result.isEmpty) {
+          return const AiTransformOutcome(error: 'AI 服务返回为空，请重试。');
+        }
+        return AiTransformOutcome(
+          result: result,
+          detectedLang: decoded?['detectedLang'] as String?,
+        );
+      }
+      final code = decoded?['code'] as String?;
+      final message = (decoded?['error'] as String?)?.trim();
+      if (response.statusCode == 426 || code == 'UPGRADE_REQUIRED') {
+        return AiTransformOutcome(
+          error: (message?.isNotEmpty == true)
+              ? message
+              : 'AI 接口已升级，请更新至最新版 KeyTao App。',
+          upgradeRequired: true,
+        );
+      }
+      if (response.statusCode == 401) {
+        return const AiTransformOutcome(error: '登录已过期，请重新登录 KeyTao 账号。');
+      }
+      final reason = switch (code) {
+        'TRIAL_EXHAUSTED' => AiSubscriptionEntryReason.trialExhausted,
+        'TRIAL_EXPIRED' => AiSubscriptionEntryReason.trialExpired,
+        'SUBSCRIPTION_REQUIRED' => AiSubscriptionEntryReason.subscriptionRequired,
+        'DAILY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.dailyQuotaExceeded,
+        'MONTHLY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        _ => null,
+      };
+      return AiTransformOutcome(
+        error: (message?.isNotEmpty == true)
+            ? message
+            : (response.statusCode == 429
+                ? '请求过于频繁或额度不足，请稍后重试。'
+                : 'AI 服务暂时不可用（${response.statusCode}）。'),
+        subscriptionReason: reason,
+      );
+    } on TimeoutException {
+      return const AiTransformOutcome(error: 'AI 请求超时，请重试。');
+    } catch (_) {
+      return const AiTransformOutcome(error: '无法连接 AI 服务，请检查网络后重试。');
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<String?> resolveLuaActionPackage(core.LuaActionDto action) async {
@@ -712,6 +913,8 @@ class AppController extends ChangeNotifier {
   bool onboardingCompleted = false;
   static const Duration appUpdateCheckInterval = Duration(hours: 6);
   static const Duration appUpdateRetryInterval = Duration(minutes: 5);
+  // Keep background dictionary polling well above Neon's 5-minute auto-suspend window.
+  static const Duration userDictionaryPullInterval = Duration(minutes: 30);
 
   late bool _appUpdatePrereleases = info.appUpdatePrereleases;
   bool get appUpdatePrereleases => _appUpdatePrereleases;
@@ -2921,9 +3124,7 @@ class AppController extends ChangeNotifier {
         read(() async {
           candidatePageSize = await core.getCandidatePageSize();
         }),
-      if (info.platform == BridgePlatform.macOs ||
-          isIos ||
-          (isAndroid && storageReady))
+      if (!isAndroid || storageReady)
         read(() async {
           final previous = cloudPredictionSettings;
           final settings = await core.getCloudPredictionSettings();
@@ -3606,7 +3807,7 @@ class AppController extends ChangeNotifier {
       scheduleUserDictionaryPull();
     }
     _dictionaryPullTimer = Timer.periodic(
-      const Duration(minutes: 5),
+      userDictionaryPullInterval,
       (_) => scheduleUserDictionaryPull(),
     );
   }
@@ -4819,6 +5020,7 @@ class AppController extends ChangeNotifier {
     if (previous == value?.id) return;
     aiEntitlement = null;
     aiEntitlementError = null;
+    _dismissedAiQuotaNotice = null;
     _aiRefreshGeneration++;
     if (value != null) unawaited(refreshAiEntitlement());
     _dictionaryPullCooldown?.cancel();
@@ -4856,6 +5058,61 @@ class AppController extends ChangeNotifier {
   String? aiEntitlementError;
   int _aiRefreshGeneration = 0;
   AiSubscriptionEntryReason? _aiSubscriptionRequested;
+  (int, AiSubscriptionEntryReason)? _dismissedAiQuotaNotice;
+
+  AiQuotaNotice? get aiQuotaNotice {
+    if (accountUser == null) return null;
+    final entitlement = aiEntitlement;
+    if (entitlement == null) return null;
+    return switch (entitlement.exhaustionReason) {
+      AiSubscriptionEntryReason.trialExhausted => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExhausted,
+        title: 'AI 体验用量已用完',
+        detail: '云端联想与纠错已暂停，订阅会员后可继续使用',
+        actionLabel: '继续订阅',
+      ),
+      AiSubscriptionEntryReason.trialExpired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExpired,
+        title: '3 天免费体验已结束',
+        detail: '云端联想与纠错已暂停，订阅会员后可继续使用',
+        actionLabel: '继续订阅',
+      ),
+      AiSubscriptionEntryReason.dailyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.dailyQuotaExceeded,
+        title: '今日 AI 额度已用完',
+        detail: '云端联想与纠错今日已达上限，次日重置或升级额度后继续使用',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        title: '本月 AI 额度已用完',
+        detail: '云端联想与纠错当前周期已达上限，升级或购买额度包后继续使用',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.subscriptionRequired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.subscriptionRequired,
+        title: 'AI 订阅已到期',
+        detail: '云端联想与纠错已暂停，续费或购买额度包后继续使用',
+        actionLabel: '前往订阅',
+      ),
+      AiSubscriptionEntryReason.general => null,
+    };
+  }
+
+  bool get showGlobalAiQuotaBanner {
+    final user = accountUser;
+    final notice = aiQuotaNotice;
+    if (user == null || notice == null) return false;
+    return _dismissedAiQuotaNotice != (user.id, notice.reason);
+  }
+
+  void dismissGlobalAiQuotaBanner() {
+    final user = accountUser;
+    final notice = aiQuotaNotice;
+    if (user == null || notice == null) return;
+    _dismissedAiQuotaNotice = (user.id, notice.reason);
+    _changed();
+  }
 
   BillingChannel get billingChannel => BillingChannel.resolve(
     const String.fromEnvironment('KEYTAO_BILLING_CHANNEL', defaultValue: 'direct'),
@@ -4912,6 +5169,7 @@ class AppController extends ChangeNotifier {
       final state = AiEntitlementState(await core.fetchAiEntitlement());
       if (generation != _aiRefreshGeneration || _disposed) return;
       aiEntitlement = state;
+      if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
       billingService.listenForUpdates();
       aiEntitlementError = null;
     } catch (failure) {
@@ -5051,6 +5309,7 @@ class AppController extends ChangeNotifier {
     _changed();
     try {
       _setAccountUser(await exchangePkceCode(code, verifier));
+      await _enableCloudPredictionByDefaultAfterLogin();
       pendingDictionarySync = null;
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
@@ -5075,6 +5334,7 @@ class AppController extends ChangeNotifier {
     _changed();
     try {
       _setAccountUser(await core.accountLogin(name: name, password: password));
+      await _enableCloudPredictionByDefaultAfterLogin();
       pendingDictionarySync = null;
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
@@ -5087,6 +5347,35 @@ class AppController extends ChangeNotifier {
     } finally {
       loggingIn = false;
       _changed();
+    }
+  }
+
+  Future<void> _enableCloudPredictionByDefaultAfterLogin() async {
+    if (_disposed || accountUser == null) return;
+    if (isAndroid && !storageReady) return;
+    try {
+      final current =
+          cloudPredictionSettings ?? await core.getCloudPredictionSettings();
+      if (_disposed || accountUser == null) return;
+      if (current.enabled) {
+        cloudPredictionSettings = current;
+        return;
+      }
+      cloudPredictionSettings = await core.setCloudPredictionSettings(
+        settings: CloudPredictionSettingsDto(
+          enabled: true,
+          composing: current.composing,
+          trigger: current.trigger,
+          delayMs: current.delayMs,
+          digitSelect: current.digitSelect,
+          contextChars: current.contextChars,
+        ),
+      );
+      _changed();
+    } catch (failure) {
+      debugPrint(
+        'Default-enable cloud prediction after login failed: ${errorText(failure)}',
+      );
     }
   }
 
@@ -7472,6 +7761,9 @@ class AppController extends ChangeNotifier {
         case AppUpdateAction.openPackage:
         case AppUpdateAction.restart:
           final restartLinux = isLinux && action == AppUpdateAction.restart;
+          final restartMacOs =
+              info.platform == BridgePlatform.macOs &&
+              action == AppUpdateAction.restart;
           final executable = restartLinux ? Platform.resolvedExecutable : null;
           final path = await core.openAppUpdatePackage(
             version: version,
@@ -7488,6 +7780,10 @@ class AppController extends ChangeNotifier {
               throw StateError(AppStrings.appUpdateReopenManually);
             }
             exit(0);
+          }
+          if (restartMacOs) {
+            await _relaunchMacOsApp();
+            return true;
           }
           if (isAndroid) {
             if (await android.openAppUpdatePackage(path, version)) return true;
@@ -7519,6 +7815,28 @@ class AppController extends ChangeNotifier {
       _changed();
       _resumeDeferredActions();
     }
+  }
+
+  Future<void> _relaunchMacOsApp() async {
+    if (relaunchMacOsApp case final override?) {
+      await override();
+      return;
+    }
+    try {
+      await Process.start(
+        '/bin/sh',
+        [
+          '-c',
+          'pid="\$1"; i=0; while kill -0 "\$pid" 2>/dev/null && [ "\$i" -lt 100 ]; do /bin/sleep 0.1; i=\$((i + 1)); done; exec /usr/bin/open -a "/Applications/KeyTao.app"',
+          '_',
+          '$pid',
+        ],
+        mode: ProcessStartMode.detached,
+      );
+    } on ProcessException {
+      throw StateError(AppStrings.appUpdateReopenManually);
+    }
+    exit(0);
   }
 
   // A title change must not toggle `busy`; a missing desktop channel is ignored.

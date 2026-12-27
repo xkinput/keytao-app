@@ -97,6 +97,9 @@ fn release_package(releases: &str) -> Result<RemotePackage, String> {
 }
 
 async fn latest_package() -> Result<RemotePackage, String> {
+    if let Some(package) = crate::cdn::addon_package(SCHEMA_ID).await {
+        return Ok(package);
+    }
     latest_package_with(wanxiang::github_text).await
 }
 

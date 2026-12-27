@@ -534,19 +534,46 @@ fn main() {
             .is_some();
         hot_update::start(kwin_socket);
 
-        if !kwin_socket {
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(async {
-                if let Err(e) = enforce_single_instance().await {
-                    tracing::warn!("Another keytao-ime daemon is already running: {e}");
-                    std::process::exit(0);
-                }
-            });
-        }
-
         let Some(runtime_dir) = dirs::runtime_dir() else {
             tracing::error!("cannot publish readiness: XDG_RUNTIME_DIR is not set");
             std::process::exit(1);
+        };
+
+        let _instance_lock = if !kwin_socket {
+            let lock_name = if requested_backends.ibus_engine {
+                "keytao-ime-ibus.lock"
+            } else {
+                "keytao-ime.lock"
+            };
+            match acquire_single_instance_lock(&runtime_dir.join(lock_name)) {
+                Ok(lock) => {
+                    if !requested_backends.ibus_engine {
+                        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                        match rt.block_on(claim_dbus_single_instance()) {
+                            DbusInstanceOutcome::Primary => {}
+                            DbusInstanceOutcome::AlreadyOwned(owner) => {
+                                notify_duplicate_instance(&format!("D-Bus owner {owner}"));
+                                std::process::exit(0);
+                            }
+                            DbusInstanceOutcome::BusUnavailable(error) => {
+                                tracing::warn!(
+                                    "Session D-Bus unavailable during startup ({error}); relying on flock single-instance lock"
+                                );
+                            }
+                        }
+                    }
+                    Some(lock)
+                }
+                Err(DuplicateInstance { pid }) => {
+                    let detail = pid
+                        .map(|pid| format!("pid={pid}"))
+                        .unwrap_or_else(|| "lock held".to_owned());
+                    notify_duplicate_instance(&detail);
+                    std::process::exit(0);
+                }
+            }
+        } else {
+            None
         };
         let ready_path = runtime_dir.join(if kwin_socket {
             "keytao-ime-kwin.ready"
@@ -704,6 +731,24 @@ fn main() {
 
         if !kwin_socket {
             tray::spawn_tray();
+            if is_kde && has_wayland && !requested_backends.any() {
+                // Give KWin's own boot launch a moment to settle first. If the
+                // KWin-native Wayland IME is already running this is a no-op;
+                // otherwise it configures/wakes KWin via kwriteconfig --notify
+                // so rebooting into KDE Wayland works without manual Apply.
+                std::thread::Builder::new()
+                    .name("kde-vk-autowake".into())
+                    .spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        if stop_requested() {
+                            return;
+                        }
+                        let outcome =
+                            keytao_app_core::ime_status::linux::ensure_kde_wayland_virtual_keyboard();
+                        tracing::info!("KDE Wayland virtual keyboard check: {outcome:?}");
+                    })
+                    .ok();
+            }
         }
 
         if selected.ibus_engine {
@@ -863,35 +908,115 @@ fn remove_legacy_tmp_logs() {
 }
 
 #[cfg(target_os = "linux")]
-async fn enforce_single_instance() -> Result<(), Box<dyn std::error::Error>> {
+struct DuplicateInstance {
+    pid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn notify_duplicate_instance(detail: &str) {
+    tracing::warn!("Another keytao-ime daemon is already running ({detail}); skipping duplicate launch");
+    eprintln!(
+        "keytao-ime: KeyTao 输入法已在运行（{detail}），已跳过重复启动。"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_single_instance_lock(
+    lock_path: &std::path::Path,
+) -> Result<std::fs::File, DuplicateInstance> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(
+                "cannot open single-instance lock {}: {error}; continuing without flock",
+                lock_path.display()
+            );
+            // Fall back to /dev/null handle so D-Bus check still runs.
+            return Ok(std::fs::File::open("/dev/null").expect("/dev/null"));
+        }
+    };
+
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            let mut buf = String::new();
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.read_to_string(&mut buf);
+            let pid = buf.trim().parse::<u32>().ok().filter(|p| *p > 0);
+            return Err(DuplicateInstance { pid });
+        }
+        tracing::warn!("flock {} failed ({err}); continuing", lock_path.display());
+        return Ok(file);
+    }
+
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+enum DbusInstanceOutcome {
+    Primary,
+    AlreadyOwned(String),
+    BusUnavailable(String),
+}
+
+#[cfg(target_os = "linux")]
+async fn claim_dbus_single_instance() -> DbusInstanceOutcome {
     use zbus::fdo::DBusProxy;
     use zbus::Connection;
-    let conn = Connection::session().await?;
-    let dbus_proxy = DBusProxy::new(&conn).await?;
+    let conn = match Connection::session().await {
+        Ok(conn) => conn,
+        Err(error) => return DbusInstanceOutcome::BusUnavailable(error.to_string()),
+    };
+    let dbus_proxy = match DBusProxy::new(&conn).await {
+        Ok(proxy) => proxy,
+        Err(error) => return DbusInstanceOutcome::BusUnavailable(error.to_string()),
+    };
     let name = "org.xkinput.keytao.ime.Daemon";
+    let bus_name: zbus::names::WellKnownName<'_> = match name.try_into() {
+        Ok(bus_name) => bus_name,
+        Err(error) => return DbusInstanceOutcome::BusUnavailable(error.to_string()),
+    };
 
-    let reply = dbus_proxy
+    let reply = match dbus_proxy
         .request_name(
-            name.try_into()?,
+            bus_name.clone(),
             zbus::fdo::RequestNameFlags::DoNotQueue.into(),
         )
-        .await?;
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => return DbusInstanceOutcome::BusUnavailable(error.to_string()),
+    };
 
     match reply {
         zbus::fdo::RequestNameReply::PrimaryOwner => {
             Box::leak(Box::new(conn));
             tracing::info!("Claimed D-Bus name {name} successfully.");
+            DbusInstanceOutcome::Primary
         }
         other => {
             let owner = dbus_proxy
-                .get_name_owner(name.try_into()?)
+                .get_name_owner(zbus::names::BusName::WellKnown(bus_name))
                 .await
                 .map(|owner| owner.to_string())
-                .unwrap_or_else(|_| "unknown owner".to_owned());
-            return Err(format!("D-Bus name {name} is already owned by {owner}: {other:?}").into());
+                .unwrap_or_else(|_| format!("{other:?}"));
+            DbusInstanceOutcome::AlreadyOwned(owner)
         }
     }
-    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

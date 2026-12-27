@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
+import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import 'widgets.dart';
 
@@ -100,6 +103,15 @@ class AppMenus extends StatelessWidget {
         PlatformMenu(
           label: '窗口',
           menus: [
+            PlatformMenuItemGroup(
+              members: [
+                PlatformMenuItem(
+                  label: '关闭窗口',
+                  shortcut: closeWindowShortcutFor(BridgePlatform.macOs),
+                  onSelected: () => unawaited(closeCurrentWindow()),
+                ),
+              ],
+            ),
             for (final type in const [
               PlatformProvidedMenuItemType.minimizeWindow,
               PlatformProvidedMenuItemType.zoomWindow,

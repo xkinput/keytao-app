@@ -1,6 +1,6 @@
 //! System color emoji segmentation and Direct2D/DirectWrite rasterization.
 //!
-//! `fontdue` only rasterizes single-channel grayscale bitmaps and does not shape
+//! `outline_font` only rasterizes single-channel grayscale bitmaps and does not shape
 //! multi-codepoint emoji sequences or OpenType `COLR`/`CPAL` color tables. This
 //! module segments emoji clusters (including ZWJ, skin-tone modifiers, flags,
 //! keycaps, tags, and VS16) and renders them using Windows' `Segoe UI Emoji`

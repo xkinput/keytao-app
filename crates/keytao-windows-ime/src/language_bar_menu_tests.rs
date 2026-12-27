@@ -21,19 +21,23 @@ use windows::{
 
 use super::{
     create_context_menu, dispatch_menu_action, handle_button_click, AppAction, LanguageBarButton,
-    LanguageBarModel, MenuOpenGuard, MENU_OPEN_APP, MENU_REDEPLOY,
+    LanguageBarModel, MenuOpenGuard, MENU_AI_ASSISTANT, MENU_AI_LIVE_POLISH,
+    MENU_AI_LIVE_TRANSLATE, MENU_OPEN_APP, MENU_REDEPLOY,
 };
 use crate::globals::DllActivityGuard;
 
 #[test]
-fn native_menu_has_exactly_the_two_requested_labels_and_commands() {
+fn native_menu_has_expected_ai_and_app_labels_and_commands() {
     let menu = create_context_menu().unwrap();
     // Creating an HMENU does not display it or change desktop focus.
     unsafe {
-        assert_eq!(GetMenuItemCount(menu.0), 2);
+        assert_eq!(GetMenuItemCount(menu.0), 6);
         for (position, id, expected) in [
-            (0, MENU_REDEPLOY, "重新部署"),
-            (1, MENU_OPEN_APP, "打开 App"),
+            (0, MENU_AI_ASSISTANT, "AI 润色与翻译"),
+            (1, MENU_AI_LIVE_TRANSLATE, "边输边译"),
+            (2, MENU_AI_LIVE_POLISH, "边输边润色"),
+            (4, MENU_REDEPLOY, "重新部署"),
+            (5, MENU_OPEN_APP, "打开 App"),
         ] {
             assert_eq!(GetMenuItemID(menu.0, position), id);
             let mut label = [0u16; 32];
@@ -82,7 +86,13 @@ fn left_click_only_toggles_the_input_mode() {
 
 #[test]
 fn right_click_dispatches_each_command_once_without_changing_mode() {
-    for id in [MENU_REDEPLOY, MENU_OPEN_APP] {
+    for id in [
+        MENU_AI_ASSISTANT,
+        MENU_AI_LIVE_TRANSLATE,
+        MENU_AI_LIVE_POLISH,
+        MENU_REDEPLOY,
+        MENU_OPEN_APP,
+    ] {
         let menus = Cell::new(0);
         let launches = Cell::new(0);
         handle_button_click(
@@ -96,7 +106,11 @@ fn right_click_dispatches_each_command_once_without_changing_mode() {
                 launches.set(launches.get() + 1);
                 assert!(matches!(
                     (id, action),
-                    (MENU_REDEPLOY, AppAction::Redeploy) | (MENU_OPEN_APP, AppAction::OpenApp)
+                    (MENU_AI_ASSISTANT, AppAction::AiAssistant)
+                        | (MENU_AI_LIVE_TRANSLATE, AppAction::AiLiveTranslate)
+                        | (MENU_AI_LIVE_POLISH, AppAction::AiLivePolish)
+                        | (MENU_REDEPLOY, AppAction::Redeploy)
+                        | (MENU_OPEN_APP, AppAction::OpenApp)
                 ));
                 Ok(())
             },

@@ -1,18 +1,23 @@
 package ink.rea.keytao_app
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.Region
 import android.graphics.RectF
 import android.os.Build
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import kotlin.math.abs
 import kotlin.math.max
@@ -58,14 +63,93 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     internal var aiPanel: KeytaoAiPanel? = null
         private set
     private var aiBounds: CloudBarBounds? = null
+    private var departingAiPanel: KeytaoAiPanel? = null
+    private var aiAnchorInKeyboard: PointF? = null
 
-    internal fun showAiPanel(panel: KeytaoAiPanel?) {
-        aiPanel?.let { removeView(it) }
+    private fun animatorsEnabled(): Boolean = if (Build.VERSION.SDK_INT >= 26) {
+        ValueAnimator.areAnimatorsEnabled()
+    } else {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
+    }
+
+    private fun clearDepartingAiPanel() {
+        departingAiPanel?.let { old ->
+            old.animate().cancel()
+            removeView(old)
+        }
+        departingAiPanel = null
+    }
+
+    internal fun showAiPanel(
+        panel: KeytaoAiPanel?,
+        anchorInKeyboard: PointF? = null,
+        animate: Boolean = false,
+    ) {
+        clearDepartingAiPanel()
+        val previous = aiPanel
         aiPanel = panel
         aiBounds = null
+        if (panel != null && anchorInKeyboard != null) {
+            aiAnchorInKeyboard = PointF(anchorInKeyboard.x, anchorInKeyboard.y)
+        }
+        if (previous != null) {
+            previous.animate().cancel()
+            if (panel == null && animate && !previous.live && animatorsEnabled() && previous.width > 0 && previous.height > 0) {
+                departingAiPanel = previous
+                val anchor = aiAnchorInKeyboard
+                previous.pivotX = (anchor?.x ?: (previous.width * 0.35f)).coerceIn(0f, previous.width.toFloat())
+                previous.pivotY = (anchor?.y ?: 0f).coerceIn(0f, previous.height.toFloat())
+                previous.animate()
+                    .scaleX(0.18f)
+                    .scaleY(0.12f)
+                    .translationY(-6f * resources.displayMetrics.density)
+                    .alpha(0f)
+                    .setDuration(165L)
+                    .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
+                    .withEndAction {
+                        if (departingAiPanel === previous) {
+                            departingAiPanel = null
+                            removeView(previous)
+                        }
+                    }
+                    .start()
+            } else {
+                removeView(previous)
+            }
+        }
         panel?.updateBottomInset(effectiveAiBottomInsetPx())
         updateAiAccessibility()
-        if (panel != null) addView(panel)
+        if (panel != null) {
+            addView(panel)
+            if (animate && !panel.live && animatorsEnabled()) {
+                panel.alpha = 0f
+                panel.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        panel.viewTreeObserver.removeOnPreDrawListener(this)
+                        if (aiPanel !== panel || panel.live || panel.width <= 0 || panel.height <= 0) {
+                            panel.alpha = 1f
+                            return true
+                        }
+                        val anchor = aiAnchorInKeyboard
+                        panel.pivotX = (anchor?.x ?: (panel.width * 0.35f)).coerceIn(0f, panel.width.toFloat())
+                        panel.pivotY = (anchor?.y ?: 0f).coerceIn(0f, panel.height.toFloat())
+                        panel.scaleX = 0.18f
+                        panel.scaleY = 0.12f
+                        panel.translationY = -6f * resources.displayMetrics.density
+                        panel.alpha = 0f
+                        panel.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .translationY(0f)
+                            .alpha(1f)
+                            .setDuration(240L)
+                            .setInterpolator(PathInterpolator(0.2f, 0.9f, 0.2f, 1f))
+                            .start()
+                        return true
+                    }
+                })
+            }
+        }
         requestLayout()
     }
 

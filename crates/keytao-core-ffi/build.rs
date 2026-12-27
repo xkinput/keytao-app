@@ -38,6 +38,7 @@ fn link_ios_runtime(crate_dir: &str, target: &str) {
         "boost_system",
         "boost_atomic",
         "spdlog",
+        "glog",
         "leveldb",
         "marisa",
         "opencc",

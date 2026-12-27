@@ -24,6 +24,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewCanUndo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView)
+    func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView)
 }
 
 private final class KeyTaoActivatingAccessibilityElement: UIAccessibilityElement {
@@ -432,6 +433,26 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
     private var toolbarRects: [ToolbarRect] = []
     private var candidateExpandRect: CGRect?
+    private var aiSparkleDisplayLink: CADisplayLink?
+    private var aiSparkleStartTime: CFTimeInterval = 0
+    private var aiPanelLoading = false
+    private var isAiWorking: Bool { state.predictionLoading || aiPanelLoading }
+
+    func setAiPanelLoading(_ loading: Bool) {
+        guard aiPanelLoading != loading else { return }
+        aiPanelLoading = loading
+        syncAiSparkleAnimation()
+        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+    }
+
+    func aiToolbarAnchorCenter() -> CGPoint? {
+        if let item = toolbarRects.first(where: { $0.action.icon == .ai || $0.action.command.value == "ai" }) {
+            let rect = item.drawingRect ?? item.rect
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        guard bounds.width > 0 else { return nil }
+        return CGPoint(x: bounds.width * 0.35, y: config.candidateBarHeightDp * 0.5)
+    }
     private var inlineCandidateViewport: CGRect = .zero
     private var candidateScrollX: CGFloat = 0
     private var candidateContentWidth: CGFloat = 0
@@ -821,6 +842,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             navigate(to: .emptyCandidates)
         }
         self.state = state
+        syncAiSparkleAnimation()
         invalidateLayoutAndDisplay()
         prunePressFxSnapshots()
         if pressFxLayer?.markSnapshotsStale() == true { startPressFxDisplayLink() }
@@ -1013,12 +1035,32 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(clipboardSuggestion: String?, copiedAt: TimeInterval) {
-        guard self.clipboardSuggestion != clipboardSuggestion || clipboardSuggestionCopiedAt != copiedAt else { return }
-        self.clipboardSuggestion = clipboardSuggestion?.isEmpty == false && copiedAt != consumedClipboardSuggestionCopiedAt
-            ? clipboardSuggestion : nil
-        clipboardSuggestionCopiedAt = copiedAt
-        scheduleClipboardSuggestionExpiry()
-        invalidateLayoutAndDisplay()
+        if let suggestion = clipboardSuggestion, !suggestion.isEmpty, copiedAt != consumedClipboardSuggestionCopiedAt {
+            guard self.clipboardSuggestion != suggestion || clipboardSuggestionCopiedAt != copiedAt else { return }
+            self.clipboardSuggestion = suggestion
+            clipboardSuggestionCopiedAt = copiedAt
+            scheduleClipboardSuggestionExpiry()
+            invalidateLayoutAndDisplay()
+        } else {
+            clearClipboardSuggestion(consume: false)
+        }
+    }
+
+    func clearClipboardSuggestion(consume: Bool = true) {
+        clipboardSuggestionExpiryWorkItem?.cancel()
+        clipboardSuggestionExpiryWorkItem = nil
+        if consume, clipboardSuggestionCopiedAt > 0 {
+            consumedClipboardSuggestionCopiedAt = clipboardSuggestionCopiedAt
+        }
+        let hadSuggestion = clipboardSuggestion != nil
+        clipboardSuggestion = nil
+        clipboardSuggestionCopiedAt = 0
+        if hadSuggestion {
+            if consume {
+                delegate?.keyboardViewDidDismissClipboardSuggestion(self)
+            }
+            invalidateLayoutAndDisplay()
+        }
     }
 
     private func scheduleClipboardSuggestionExpiry() {
@@ -1028,13 +1070,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         let remaining = clipboardSuggestionCopiedAt + TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
             - Date().timeIntervalSince1970
         guard remaining > 0 else {
-            clipboardSuggestion = nil
+            clearClipboardSuggestion(consume: true)
             return
         }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.clipboardSuggestion = nil
-            self?.clipboardSuggestionExpiryWorkItem = nil
-            self?.invalidateLayoutAndDisplay()
+            self?.clearClipboardSuggestion(consume: true)
         }
         clipboardSuggestionExpiryWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
@@ -1422,9 +1462,57 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyPressAnimations.removeAll()
             keyPressLastTimestamp = 0
             stopMotionDisplayLink()
+            stopAiSparkleAnimation()
             contentTransitionProgress = 1
             tabIndicatorFromRect = nil
+        } else {
+            syncAiSparkleAnimation()
         }
+    }
+
+    private func syncAiSparkleAnimation() {
+        let shouldAnimate = isAiWorking && window != nil && !UIAccessibility.isReduceMotionEnabled
+        if shouldAnimate {
+            if aiSparkleDisplayLink == nil {
+                aiSparkleStartTime = CACurrentMediaTime()
+                let link = CADisplayLink(target: self, selector: #selector(tickAiSparkleAnimation))
+                link.preferredFramesPerSecond = 30
+                link.add(to: .main, forMode: .common)
+                aiSparkleDisplayLink = link
+            }
+        } else {
+            stopAiSparkleAnimation()
+        }
+    }
+
+    private func stopAiSparkleAnimation() {
+        aiSparkleDisplayLink?.invalidate()
+        aiSparkleDisplayLink = nil
+    }
+
+    @objc private func tickAiSparkleAnimation() {
+        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+    }
+
+    private func aiSparklePhase() -> CGFloat? {
+        guard isAiWorking else { return nil }
+        if UIAccessibility.isReduceMotionEnabled { return 0.5 }
+        let elapsed = CACurrentMediaTime() - aiSparkleStartTime
+        return CGFloat((elapsed / 1.3).truncatingRemainder(dividingBy: 1.0))
+    }
+
+    private func aiSparkleAccentColor() -> UIColor {
+        let style = theme.mobile.candidateBar
+        let pick = theme.ui.accentColor
+            ?? (style.selectedBorderColor.alpha >= 120 ? style.selectedBorderColor : nil)
+            ?? (style.selectedLabelColor.alpha >= 120 ? style.selectedLabelColor : nil)
+            ?? theme.mobile.keyboard.toolbar.foreground
+        return UIColor(
+            red: CGFloat(pick.red) / 255,
+            green: CGFloat(pick.green) / 255,
+            blue: CGFloat(pick.blue) / 255,
+            alpha: 1
+        )
     }
 
     override func draw(_ rect: CGRect) {
@@ -2374,12 +2462,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 text: command.value,
                 enabled: [KeyTaoCommandType.input, KeyTaoCommandType.rimeInput].contains(command.type)
             ) {
+                clearClipboardSuggestion()
                 delegate?.keyboardView(self, didTriggerChordKey: event)
                 return
             }
         }
         if isBackspace {
             if !selectionBackspace {
+                clearClipboardSuggestion()
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("begin"))
                 delegate?.keyboardView(self, didTrigger: actionForMode(key.spec))
             }
@@ -2932,20 +3022,18 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         dismissKeyboardButton.isHidden = replacesToolbarWithCloudBar || barContent == .fullHeightSymbolKeyboard
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
-        toolbarRects = !replacesToolbarWithCloudBar && (barContent == .functionPanel || barContent == .toolbar)
-            ? toolbarLayout() : []
+        toolbarRects = if replacesToolbarWithCloudBar {
+            []
+        } else if barContent == .clipboardSuggestion {
+            clipboardSuggestionToolbarLayout()
+        } else if barContent == .functionPanel || barContent == .toolbar {
+            toolbarLayout()
+        } else {
+            []
+        }
         switch barContent {
         case .candidates:
             layoutInlineCandidateBar()
-        case .clipboardSuggestion:
-            let rect = CGRect(x: panelGap * 1.5, y: 4,
-                              width: max(0, candidateBarContentWidth - panelGap * 3),
-                              height: max(0, config.candidateBarHeightDp - 8))
-            inlineCandidateRects = [CandidateRect(identifierIndex: -6000, selectIndex: -6000,
-                rect: rect, global: false, command: .panel("pasteClipboardSuggestion"),
-                label: "粘贴：\(visibleClipboardSuggestion ?? "")")]
-            candidateContentWidth = rect.width
-            candidateViewportWidth = rect.width
         default:
             inlineCandidateRects = []
             candidateContentWidth = 0
@@ -3344,9 +3432,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .fullHeightSymbolKeyboard:
             return
         case .candidates:
+            let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
             if let context = UIGraphicsGetCurrentContext() {
                 context.saveGState()
-                UIBezierPath(rect: inlineCandidateViewport).addClip()
+                let clipRect = CGRect(
+                    x: inlineCandidateViewport.minX,
+                    y: inlineCandidateViewport.minY,
+                    width: max(0, inlineCandidateViewport.width - aiBadgeReserve),
+                    height: inlineCandidateViewport.height
+                )
+                UIBezierPath(rect: clipRect).addClip()
                 let items = candidateDrawItems(inlineOnly: true)
                 let stacked = items.contains { belowComment($0) != nil }
                 for candidate in items {
@@ -3358,6 +3453,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                     drawCandidateOption(candidate, rect: layout.drawingRect ?? layout.rect, pressed: pressed, stacked: stacked)
                 }
                 context.restoreGState()
+            }
+            if isAiWorking {
+                let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
+                let badgeRect = CGRect(
+                    x: max(inlineCandidateViewport.minX, inlineCandidateViewport.maxX - 14 - badgeSize / 2),
+                    y: (config.candidateBarHeightDp - badgeSize) / 2,
+                    width: badgeSize,
+                    height: badgeSize
+                )
+                drawAiSparkle(in: badgeRect, color: aiSparkleAccentColor(), loadingPhase: aiSparklePhase())
             }
             for button in toolbarRects {
                 let context = UIGraphicsGetCurrentContext()
@@ -3374,11 +3479,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawBackspaceDeletionPreview()
             return
         case .clipboardSuggestion:
-            if let suggestion = inlineCandidateRects.first {
-                keyBackgroundColor().setFill()
-                UIBezierPath(roundedRect: suggestion.rect, cornerRadius: candidateCornerRadius()).fill()
-                drawTruncatedText(suggestion.label, in: suggestion.rect.insetBy(dx: candidatePaddingX(), dy: 0),
-                                  color: theme.mobile.candidateBar.foreground.uiColor, size: candidateTextSize(), alignment: .left)
+            if let paste = toolbarRects.first {
+                drawClipboardPasteChip(paste)
+            }
+            if toolbarRects.count > 1 {
+                let back = toolbarRects[1]
+                let pressed = pressedToolbar?.action.command == back.action.command && pressedToolbar?.action.label == back.action.label
+                drawBannerBackButton(back.drawingRect ?? back.rect, pressed: pressed)
             }
             return
         case .toolbar:
@@ -4897,12 +5004,70 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func clipboardSuggestionToolbarLayout() -> [ToolbarRect] {
+        guard let text = visibleClipboardSuggestion else { return [] }
+        let barHeight = config.candidateBarHeightDp
+        let leftPadding = panelGap * 1.5
+        let chipHeight = min(36, max(24, barHeight - 10))
+        let top = (barHeight - chipHeight) / 2
+        let gap: CGFloat = 6
+        let contentRight = max(leftPadding, candidateBarContentWidth - leftPadding)
+        let backWidth = min(40, max(0, contentRight - leftPadding))
+        let backLeft = max(leftPadding, contentRight - backWidth)
+        let pasteWidth = max(0, backLeft - gap - leftPadding)
+        let pasteRect = CGRect(x: leftPadding, y: top, width: pasteWidth, height: chipHeight)
+        let backRect = CGRect(x: backLeft, y: top, width: backWidth, height: chipHeight)
+        let preview = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let paste = ToolbarRect(
+            action: ToolbarAction(
+                label: "粘贴",
+                command: .panel("pasteClipboardSuggestion"),
+                secondaryLabel: preview
+            ),
+            rect: pasteRect
+        )
+        let back = ToolbarRect(
+            action: ToolbarAction(label: "返回", command: .panel("dismissClipboardSuggestion"), icon: .back),
+            rect: backRect
+        )
+        return [paste, back]
+    }
+
+    private func drawClipboardPasteChip(_ item: ToolbarRect) {
+        let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
+        let rect = item.drawingRect ?? item.rect
+        drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
+        let toolbar = theme.mobile.keyboard.toolbar
+        let color = (pressed ? toolbar.selectedForeground : toolbar.foreground).uiColor
+        let padding: CGFloat = 13
+        let inlineGap: CGFloat = 8
+        let labelFont = themedFont(size: labelSize, weight: theme.font.weight)
+        let labelWidth = ceil((item.action.label as NSString).size(withAttributes: [.font: labelFont]).width)
+        let labelRect = CGRect(
+            x: rect.minX + padding,
+            y: rect.minY,
+            width: min(labelWidth, max(0, rect.width - padding * 2)),
+            height: rect.height
+        )
+        drawText(item.action.label, in: labelRect, color: color, font: labelFont, alignment: .left)
+        let preview = item.action.secondaryLabel ?? ""
+        let previewX = labelRect.maxX + inlineGap
+        let previewWidth = rect.maxX - padding - previewX
+        if !preview.isEmpty, previewWidth > 4 {
+            let previewRect = CGRect(x: previewX, y: rect.minY, width: previewWidth, height: rect.height)
+            drawTruncatedText(preview, in: previewRect, color: color, size: commentSize, alignment: .left)
+        }
+    }
+
     private func drawToolbarChip(_ item: ToolbarRect) {
         let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
         let selected = pressed || item.action.selected
         let toolbar = theme.mobile.keyboard.toolbar
         let rect = item.drawingRect ?? item.rect
-        drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action), selected: item.action.selected)
+        let aiActive = item.action.icon == .ai && isAiWorking
+        drawToolbarSurface(rect, pressed: pressed, active: isAccentToolbar(item.action) || aiActive, selected: item.action.selected)
         if item.action.command == Self.emojiSearchFieldCommand {
             drawEmojiSearchQuery(item.action.label, in: rect)
             return
@@ -5026,13 +5191,84 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func drawAiSparkle(in rect: CGRect, color: UIColor, loadingPhase: CGFloat?) {
+        let size = min(rect.width, rect.height)
+        guard size > 0 else { return }
+        let unit = size / 24.0
+        let ox = rect.midX - size * 0.5
+        let oy = rect.midY - size * 0.5
+        func wave(_ p: CGFloat) -> CGFloat { 0.5 - 0.5 * cos(p * 2.0 * .pi) }
+
+        let glowAlpha: CGFloat
+        let mainScale: CGFloat
+        let mainAlpha: CGFloat
+        let sub1Scale: CGFloat
+        let sub1Alpha: CGFloat
+        let sub2Scale: CGFloat
+        let sub2Alpha: CGFloat
+        if let phase = loadingPhase {
+            let mainW = wave(phase)
+            let sub1W = wave((phase * 1.18).truncatingRemainder(dividingBy: 1.0))
+            let sub2W = wave((phase * 1.18 + 0.5).truncatingRemainder(dividingBy: 1.0))
+            glowAlpha = 0.08 + 0.18 * mainW
+            mainScale = 0.90 + 0.16 * mainW
+            mainAlpha = 0.55 + 0.45 * mainW
+            sub1Scale = 0.45 + 0.77 * sub1W
+            sub1Alpha = 0.14 + 0.86 * sub1W
+            sub2Scale = 0.45 + 0.77 * sub2W
+            sub2Alpha = 0.14 + 0.86 * sub2W
+        } else {
+            glowAlpha = 0
+            mainScale = 1
+            mainAlpha = 1
+            sub1Scale = 1
+            sub1Alpha = 0.65
+            sub2Scale = 1
+            sub2Alpha = 0.45
+        }
+
+        if glowAlpha > 0.005 {
+            let r = size * (0.48 + 0.08 * wave(loadingPhase ?? 0))
+            color.withAlphaComponent(glowAlpha).setFill()
+            UIBezierPath(ovalIn: CGRect(x: rect.midX - r, y: rect.midY - r, width: r * 2, height: r * 2)).fill()
+        }
+
+        func drawStar(sx: CGFloat, sy: CGFloat, baseR: CGFloat, insetRatio: CGFloat, scale: CGFloat, opacity: CGFloat) {
+            let r = baseR * unit * scale
+            guard r > 0.1 else { return }
+            let i = r * insetRatio
+            let cx = ox + sx * unit
+            let cy = oy + sy * unit
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: cx, y: cy - r))
+            path.addLine(to: CGPoint(x: cx + i, y: cy - i))
+            path.addLine(to: CGPoint(x: cx + r, y: cy))
+            path.addLine(to: CGPoint(x: cx + i, y: cy + i))
+            path.addLine(to: CGPoint(x: cx, y: cy + r))
+            path.addLine(to: CGPoint(x: cx - i, y: cy + i))
+            path.addLine(to: CGPoint(x: cx - r, y: cy))
+            path.addLine(to: CGPoint(x: cx - i, y: cy - i))
+            path.close()
+            color.withAlphaComponent(opacity).setFill()
+            path.fill()
+        }
+
+        drawStar(sx: 10.5, sy: 11.5, baseR: 8.0, insetRatio: 0.28, scale: mainScale, opacity: mainAlpha)
+        drawStar(sx: 18.5, sy: 5.5, baseR: 3.2, insetRatio: 0.30, scale: sub1Scale, opacity: sub1Alpha)
+        drawStar(sx: 18.0, sy: 18.0, baseR: 2.7, insetRatio: 0.30, scale: sub2Scale, opacity: sub2Alpha)
+    }
+
     private func drawToolbarIcon(_ icon: KeyTaoToolbarIcon, in rect: CGRect, color: UIColor) {
         let glyph: String
         switch icon {
         case .ai:
-            let size = min(18, rect.width, rect.height)
-            UIImage(systemName: "sparkles")?.withTintColor(color, renderingMode: .alwaysOriginal)
-                .draw(in: CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size))
+            let size = min(20, rect.width - 8, rect.height - 6)
+            let activeColor = isAiWorking ? aiSparkleAccentColor() : color
+            drawAiSparkle(
+                in: CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size),
+                color: activeColor,
+                loadingPhase: aiSparklePhase()
+            )
             return
         case .function: glyph = "\u{edba}"
         case .selection: glyph = "\u{ee6d}"
@@ -7562,6 +7798,11 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func dispatchKeyCommand(_ command: KeyTaoKeyCommand) {
+        let isClipboardSuggestionCommand = command.type == KeyTaoCommandType.panel
+            && (command.value == "pasteClipboardSuggestion" || command.value == "dismissClipboardSuggestion")
+        if command.type != KeyTaoCommandType.shift && !isClipboardSuggestionCommand {
+            clearClipboardSuggestion()
+        }
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
             && config.clipboardReturnAfterPaste && command.type == KeyTaoCommandType.edit && command.value == "paste"
         if command.type == KeyTaoCommandType.keyboardMode {
@@ -7620,10 +7861,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                 delegate?.keyboardView(self, didTrigger: command)
             case "clipboard":
                 openFunctionPanel(.clipboard)
+            case "dismissClipboardSuggestion":
+                clearClipboardSuggestion()
             case "pasteClipboardSuggestion":
                 if let text = visibleClipboardSuggestion {
-                    consumedClipboardSuggestionCopiedAt = clipboardSuggestionCopiedAt
-                    update(clipboardSuggestion: nil, copiedAt: 0)
+                    clearClipboardSuggestion()
                     delegate?.keyboardView(self, didTrigger: .directInput(text))
                 }
             case "phrases":

@@ -438,6 +438,49 @@ pub(crate) fn release_asset_package(json: &str, spec: &GrammarModelSpec) -> Resu
     })
 }
 
+async fn stream_model_from_url(
+    core: &Core,
+    client: &reqwest::Client,
+    url: &str,
+    expected_hint: Option<u64>,
+    root: &Path,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<(tempfile::TempPath, u64), String> {
+    let response = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
+        response = client.get(url).send() => response
+            .map_err(|error| format!("语法模型下载失败：{error}"))?
+            .error_for_status()
+            .map_err(|error| format!("语法模型下载失败：{error}"))?,
+    };
+    let expected = expected_hint
+        .or(response.content_length())
+        .ok_or("语法模型下载缺少可校验的文件大小")?;
+    if response
+        .content_length()
+        .is_some_and(|size| size != expected)
+    {
+        return Err("语法模型发布大小与下载大小不符".into());
+    }
+    wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, expected)?;
+    let path = wanxiang::save_grammar_stream(
+        root,
+        response.bytes_stream(),
+        expected,
+        cancel,
+        &|percent, message| {
+            core.emit(CoreEvent::InstallProgress(InstallProgress {
+                stage: "wanxiang-grammar-download".into(),
+                percent: u32::from(percent),
+                message: message.into(),
+            }));
+        },
+    )
+    .await?;
+    Ok((path, expected))
+}
+
 async fn download_spec_model(
     core: &Core,
     root: &Path,
@@ -446,7 +489,21 @@ async fn download_spec_model(
 ) -> Result<(tempfile::TempPath, RemotePackage), String> {
     let _operation = AppOperation::start("download_grammar_model");
     wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, spec.default_size)?;
-    let mut package = if let Some(api) = spec.release_api {
+    let cdn_entry = crate::cdn::grammar_model_entry(spec.id).await;
+    let mut package = if let Some(ref entry) = cdn_entry {
+        RemotePackage {
+            version: if entry.version.trim().is_empty() {
+                spec.default_version.into()
+            } else {
+                entry.version.clone()
+            },
+            source: spec.release_api.unwrap_or(spec.download_url).into(),
+            download_url: spec.download_url.into(),
+            download_bytes: reranker_spec(spec.id)
+                .map(|model| model.default_size)
+                .or_else(|| entry.size.filter(|size| *size > 0 && *size <= wanxiang::MAX_GRAMMAR_BYTES)),
+        }
+    } else if let Some(api) = spec.release_api {
         let lookup = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
@@ -470,40 +527,52 @@ async fn download_spec_model(
         }
     };
     let client = wanxiang::addon_client(Duration::from_secs(24 * 60 * 60), true)?;
-    let response = tokio::select! {
-        biased;
-        _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
-        response = client.get(&package.download_url).send() => response
-            .map_err(|error| format!("语法模型下载失败：{error}"))?
-            .error_for_status()
-            .map_err(|error| format!("语法模型下载失败：{error}"))?,
+    let cdn_url = match cdn_entry {
+        Some(entry) => Some(entry.url),
+        None => crate::cdn::resolve_mirror(&package.download_url)
+            .await
+            .map(|mirror| mirror.cdn_url),
     };
-    let expected = package
-        .download_bytes
-        .or(response.content_length())
-        .ok_or("语法模型下载缺少可校验的文件大小")?;
-    if response
-        .content_length()
-        .is_some_and(|size| size != expected)
+    let (path, expected) = if let Some(ref primary_cdn_url) = cdn_url
+        && primary_cdn_url != &package.download_url
     {
-        return Err("语法模型发布大小与下载大小不符".into());
-    }
-    wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, expected)?;
+        match stream_model_from_url(
+            core,
+            &client,
+            primary_cdn_url,
+            package.download_bytes,
+            root,
+            cancel,
+        )
+        .await
+        {
+            Ok(done) => done,
+            Err(error) if error == crate::download::DOWNLOAD_CANCELLED => return Err(error),
+            Err(error) => {
+                tracing::warn!(model = spec.id, %error, "CDN grammar model download failed; retrying from upstream");
+                stream_model_from_url(
+                    core,
+                    &client,
+                    &package.download_url,
+                    package.download_bytes,
+                    root,
+                    cancel,
+                )
+                .await?
+            }
+        }
+    } else {
+        stream_model_from_url(
+            core,
+            &client,
+            &package.download_url,
+            package.download_bytes,
+            root,
+            cancel,
+        )
+        .await?
+    };
     package.download_bytes = Some(expected);
-    let path = wanxiang::save_grammar_stream(
-        root,
-        response.bytes_stream(),
-        expected,
-        cancel,
-        &|percent, message| {
-            core.emit(CoreEvent::InstallProgress(InstallProgress {
-                stage: "wanxiang-grammar-download".into(),
-                percent: u32::from(percent),
-                message: message.into(),
-            }));
-        },
-    )
-    .await?;
     Ok((path, package))
 }
 

@@ -75,6 +75,11 @@ impl Drop for ReadyFile {
     }
 }
 
+/// Cold boot on Linux (fontconfig scan, Rime/libjd dictionary load, and session
+/// D-Bus bring-up) can easily take more than a few seconds; a tight deadline
+/// causes KWin to hit its 5-crash cap and permanently stop the virtual keyboard.
+pub(crate) const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
+
 pub fn wait_for_frontends(
     path: PathBuf,
     events: Receiver<Event>,
@@ -91,7 +96,7 @@ pub fn wait_for_frontends(
     ready
         .remove()
         .map_err(|e| format!("cannot clear readiness file: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + STARTUP_DEADLINE;
     loop {
         if stopping() {
             return Ok(());
@@ -134,7 +139,10 @@ pub fn wait_for_frontends(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if ready.active.is_empty() && Instant::now() >= deadline {
-                    return Err("no frontend backend connected within 3 seconds".into());
+                    return Err(format!(
+                        "no frontend backend connected within {} seconds",
+                        STARTUP_DEADLINE.as_secs()
+                    ));
                 }
             }
         }

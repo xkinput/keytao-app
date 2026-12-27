@@ -22,6 +22,8 @@ use keytao_theme::{
 };
 use tiny_skia::*;
 
+#[path = "../../keytao-theme/src/ai_sparkle.rs"]
+mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
 use panel_background::{draw_rounded_rect, PanelBackground};
@@ -29,9 +31,12 @@ use panel_background::{draw_rounded_rect, PanelBackground};
 use crate::panel_hit::{fit_candidate_widths, layout, PanelGeometry, PanelHitAreas, PanelRect};
 use x11rb::{
     connection::Connection as _,
-    protocol::xproto::{
-        ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
-        ImageFormat, Screen, VisualClass, WindowClass,
+    protocol::{
+        randr::ConnectionExt as _,
+        xproto::{
+            ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
+            ImageFormat, Screen, VisualClass, WindowClass,
+        },
     },
     rust_connection::RustConnection,
 };
@@ -395,13 +400,34 @@ struct StackedCandidate {
 
 pub type OverlaySender = std::sync::Arc<std::sync::mpsc::Sender<OverlayPanelMessage>>;
 
+/// Cursor rectangle anchor in X11 root coordinates.
+///
+/// `(x, y)` is the top-left of the caret and `height` is the caret/line height
+/// in pixels (`0` when the client only supplies a single baseline point).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorAnchor {
+    pub x: i32,
+    pub y: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 pub enum OverlayPanelMessage {
     Show {
         state: ImeState,
         session: crate::engine::ImeSession,
         menu: crate::engine::WordMenuSlot,
-        x: i32,
-        y: i32,
+        anchor: CursorAnchor,
+    },
+    Move {
+        anchor: CursorAnchor,
     },
     Button {
         button: u8,
@@ -410,30 +436,31 @@ pub enum OverlayPanelMessage {
     },
     ModeHint {
         ascii_mode: bool,
-        x: i32,
-        y: i32,
+        anchor: CursorAnchor,
     },
     SwitchHint {
         text: String,
-        x: i32,
-        y: i32,
+        anchor: CursorAnchor,
     },
     DeploymentHint {
         text: &'static str,
-        x: i32,
-        y: i32,
+        anchor: CursorAnchor,
     },
     Hide,
 }
 
 pub struct X11OverlayPanel {
     conn: std::sync::Arc<RustConnection>,
+    root: u32,
     panel_win: u32,
     gc: u32,
     depth: u8,
     screen_width: i32,
     screen_height: i32,
     visible: bool,
+    last_window_size: (u32, u32),
+    last_inset: i32,
+    last_centered: bool,
     renderer: PanelRenderer,
     hit_areas: PanelHitAreas,
 }
@@ -442,6 +469,101 @@ pub(crate) fn x11_shadow_supported(depth: u8, compositor_owner: u32) -> bool {
     depth == 32 && compositor_owner != 0
 }
 
+pub(crate) fn effective_caret_height(reported_height: i32, scale: f32) -> i32 {
+    if reported_height > 0 {
+        reported_height
+    } else {
+        (20.0 * clamp_panel_scale(scale)).round().max(1.0) as i32
+    }
+}
+
+pub(crate) fn select_monitor_rect(
+    monitors: &[MonitorRect],
+    point: (i32, i32),
+    fallback: MonitorRect,
+) -> MonitorRect {
+    if let Some(monitor) = monitors.iter().copied().find(|m| {
+        m.width > 0
+            && m.height > 0
+            && point.0 >= m.x
+            && point.0 < m.x + m.width
+            && point.1 >= m.y
+            && point.1 < m.y + m.height
+    }) {
+        return monitor;
+    }
+    monitors
+        .iter()
+        .copied()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .min_by_key(|m| {
+            let cx = point.0.clamp(m.x, m.x + m.width - 1);
+            let cy = point.1.clamp(m.y, m.y + m.height - 1);
+            let dx = i64::from(point.0 - cx);
+            let dy = i64::from(point.1 - cy);
+            dx * dx + dy * dy
+        })
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn x11_monitor_rect_for_point<C: x11rb::connection::Connection>(
+    conn: &C,
+    root: u32,
+    point: (i32, i32),
+    fallback_screen: (i32, i32),
+) -> MonitorRect {
+    let fallback = MonitorRect {
+        x: 0,
+        y: 0,
+        width: fallback_screen.0,
+        height: fallback_screen.1,
+    };
+    let Ok(cookie) = conn.randr_get_monitors(root, true) else {
+        return fallback;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return fallback;
+    };
+    let monitors: Vec<MonitorRect> = reply
+        .monitors
+        .iter()
+        .map(|m| MonitorRect {
+            x: i32::from(m.x),
+            y: i32::from(m.y),
+            width: i32::from(m.width),
+            height: i32::from(m.height),
+        })
+        .collect();
+    select_monitor_rect(&monitors, point, fallback)
+}
+
+pub(crate) fn x11_panel_position_for_caret(
+    caret_origin: (i32, i32),
+    caret_height: i32,
+    size: (u32, u32),
+    inset: i32,
+    monitor: MonitorRect,
+    margin: i32,
+    caret_gap: i32,
+) -> (i32, i32) {
+    let min_x = monitor.x + margin;
+    let max_x = (monitor.x + monitor.width - size.0 as i32 - margin).max(min_x);
+    let min_y = monitor.y;
+    let mon_bottom = monitor.y + monitor.height;
+    let max_y = (mon_bottom - size.1 as i32).max(min_y);
+    let caret_top = caret_origin.1;
+    let caret_bottom = caret_origin.1 + caret_height.max(0);
+    let mut y = caret_bottom + caret_gap - inset;
+    if y + size.1 as i32 > mon_bottom {
+        y = caret_top - caret_gap - size.1 as i32 + inset;
+    }
+    (
+        (caret_origin.0 - inset).clamp(min_x, max_x),
+        y.clamp(min_y, max_y),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn x11_panel_position(
     anchor: (i32, i32),
     size: (u32, u32),
@@ -450,13 +572,20 @@ pub(crate) fn x11_panel_position(
     margin: i32,
     caret_gap: i32,
 ) -> (i32, i32) {
-    let max_x = (screen.0 - size.0 as i32 - margin).max(margin);
-    let max_y = (screen.1 - size.1 as i32).max(0);
-    let mut y = anchor.1 + caret_gap - inset;
-    if y + size.1 as i32 > screen.1 {
-        y = anchor.1 - caret_gap - size.1 as i32 + inset;
-    }
-    ((anchor.0 - inset).clamp(margin, max_x), y.clamp(0, max_y))
+    x11_panel_position_for_caret(
+        anchor,
+        0,
+        size,
+        inset,
+        MonitorRect {
+            x: 0,
+            y: 0,
+            width: screen.0,
+            height: screen.1,
+        },
+        margin,
+        caret_gap,
+    )
 }
 
 pub(crate) fn x11_panel_visual<C: x11rb::connection::Connection>(
@@ -548,38 +677,72 @@ impl X11OverlayPanel {
 
         Some(Self {
             conn: std::sync::Arc::new(conn),
+            root,
             panel_win,
             gc,
             depth,
             screen_width,
             screen_height,
             visible: false,
+            last_window_size: (0, 0),
+            last_inset: 0,
+            last_centered: false,
             hit_areas: PanelHitAreas::default(),
             renderer,
         })
     }
 
-    pub fn show(&mut self, state: &ImeState, x: i32, y: i32) {
+    fn caret_gap(&self) -> i32 {
+        self.renderer.s(4.0).round().max(1.0) as i32
+    }
+
+    fn monitor_for_anchor(&self, anchor: CursorAnchor) -> MonitorRect {
+        x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
+            (anchor.x, anchor.y),
+            (self.screen_width, self.screen_height),
+        )
+    }
+
+    fn window_origin(&self, anchor: CursorAnchor, size: (u32, u32), inset: i32, centered: bool) -> (i32, i32) {
+        let monitor = self.monitor_for_anchor(anchor);
+        let anchor_x = if centered {
+            anchor.x - (size.0 as i32 - inset * 2) / 2
+        } else {
+            anchor.x
+        };
+        let caret_height = effective_caret_height(anchor.height, self.renderer.scale);
+        x11_panel_position_for_caret(
+            (anchor_x, anchor.y),
+            caret_height,
+            size,
+            inset,
+            monitor,
+            self.renderer.screen_margin(),
+            self.caret_gap(),
+        )
+    }
+
+    pub fn show(&mut self, state: &ImeState, anchor: CursorAnchor) {
         let theme = self.renderer.theme_resolver.current();
         if !crate::engine::panel_has_composition(state, &theme.ui) {
             self.hide();
             return;
         }
+        let monitor = self.monitor_for_anchor(anchor);
         let (pixels, w, h, hit_areas) = self.renderer.render_themed(
             state,
-            self.screen_width as f32,
+            monitor.width as f32,
             &theme,
             !theme.ui.effective_embedded_composition(),
         );
         self.hit_areas = hit_areas;
-        let (x, y) = x11_panel_position(
-            (x, y),
-            (w, h),
-            self.renderer.candidate_shadow_inset(),
-            (self.screen_width, self.screen_height),
-            self.renderer.screen_margin(),
-            0,
-        );
+        let inset = self.renderer.candidate_shadow_inset();
+        let (x, y) = self.window_origin(anchor, (w, h), inset, false);
+        self.last_window_size = (w, h);
+        self.last_inset = inset;
+        self.last_centered = false;
         self.conn
             .configure_window(
                 self.panel_win,
@@ -609,28 +772,40 @@ impl X11OverlayPanel {
         self.conn.flush().ok();
     }
 
-    pub fn show_mode_hint(&mut self, ascii_mode: bool, x: i32, y: i32) -> Option<Instant> {
+    pub fn show_mode_hint(&mut self, ascii_mode: bool, anchor: CursorAnchor) -> Option<Instant> {
         let (pixels, w, h) = self.renderer.render_mode_hint(ascii_mode);
-        self.show_hint_pixels(&pixels, w, h, x, y);
+        self.show_hint_pixels(&pixels, w, h, anchor);
         Some(Instant::now() + self.renderer.mode_hint_duration())
     }
 
-    pub fn show_deployment_hint(&mut self, text: &str, x: i32, y: i32) {
+    pub fn show_deployment_hint(&mut self, text: &str, anchor: CursorAnchor) {
         let (pixels, w, h) = self.renderer.render_text_hint(text);
-        self.show_hint_pixels(&pixels, w, h, x, y);
+        self.show_hint_pixels(&pixels, w, h, anchor);
     }
 
-    fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, x: i32, y: i32) {
+    pub fn reposition(&mut self, anchor: CursorAnchor) {
+        if !self.visible || self.last_window_size.0 == 0 || self.last_window_size.1 == 0 {
+            return;
+        }
+        let (x, y) = self.window_origin(
+            anchor,
+            self.last_window_size,
+            self.last_inset,
+            self.last_centered,
+        );
+        self.conn
+            .configure_window(self.panel_win, &ConfigureWindowAux::new().x(x).y(y))
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, anchor: CursorAnchor) {
         self.hit_areas = PanelHitAreas::default();
         let inset = self.renderer.hint_shadow_inset();
-        let (x, y) = x11_panel_position(
-            (x - (w as i32 - inset * 2) / 2, y),
-            (w, h),
-            inset,
-            (self.screen_width, self.screen_height),
-            self.renderer.screen_margin(),
-            0,
-        );
+        let (x, y) = self.window_origin(anchor, (w, h), inset, true);
+        self.last_window_size = (w, h);
+        self.last_inset = inset;
+        self.last_centered = true;
         self.conn
             .configure_window(
                 self.panel_win,
@@ -662,6 +837,7 @@ impl X11OverlayPanel {
 
     pub fn hide(&mut self) {
         self.hit_areas = PanelHitAreas::default();
+        self.last_window_size = (0, 0);
         if self.visible {
             self.conn.unmap_window(self.panel_win).ok();
             self.conn.flush().ok();
@@ -707,15 +883,20 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             });
         }
         let mut mode_hint_until: Option<Instant> = None;
-        let mut composition = None;
+        let mut composition: Option<(
+            ImeState,
+            crate::engine::ImeSession,
+            crate::engine::WordMenuSlot,
+            CursorAnchor,
+        )> = None;
         loop {
             let msg = match mode_hint_until {
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
                         if let Some(panel) = panel.as_mut() {
-                            if let Some((state, _, _, x, y)) = composition.as_ref() {
-                                panel.show(state, *x, *y);
+                            if let Some((state, _, _, anchor)) = composition.as_ref() {
+                                panel.show(state, *anchor);
                             } else {
                                 panel.hide();
                             }
@@ -735,9 +916,11 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                 break;
             };
             if let Some(panel) = panel.as_mut() {
-                if !matches!(msg, OverlayPanelMessage::Button { .. }) {
-                    if let Some((_, _, slot, _, _)) = composition.as_ref() {
-                        let slot: &crate::engine::WordMenuSlot = slot;
+                if !matches!(
+                    msg,
+                    OverlayPanelMessage::Button { .. } | OverlayPanelMessage::Move { .. }
+                ) {
+                    if let Some((_, _, slot, _)) = composition.as_ref() {
                         slot.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take();
@@ -745,11 +928,9 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                 }
                 match msg {
                     OverlayPanelMessage::Button { button, x, y } => {
-                        let Some((state, session, slot, anchor_x, anchor_y)) = composition.as_ref()
-                        else {
+                        let Some((state, session, slot, anchor)) = composition.as_ref() else {
                             continue;
                         };
-                        let slot: &crate::engine::WordMenuSlot = slot;
                         let mut menu = slot
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -760,14 +941,14 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                             {
                                 active.choose(index);
                             }
-                            panel.show(state, *anchor_x, *anchor_y);
+                            panel.show(state, *anchor);
                         } else if let (3, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                             (button, hit)
                         {
                             if let Some(active) = state.candidates.get(index).and_then(|word| {
                                 crate::engine::WordMenu::capture(session, index, &word.text)
                             }) {
-                                panel.show(&active.display(), *anchor_x, *anchor_y);
+                                panel.show(&active.display(), *anchor);
                                 *menu = Some(active);
                             }
                         }
@@ -776,25 +957,30 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         state,
                         session,
                         menu,
-                        x,
-                        y,
+                        anchor,
                     } => {
                         mode_hint_until = None;
-                        panel.show(&state, x, y);
-                        composition = Some((state, session, menu, x, y));
+                        panel.show(&state, anchor);
+                        composition = Some((state, session, menu, anchor));
                     }
-                    OverlayPanelMessage::ModeHint { ascii_mode, x, y } => {
+                    OverlayPanelMessage::Move { anchor } => {
+                        if let Some((_, _, _, stored_anchor)) = composition.as_mut() {
+                            *stored_anchor = anchor;
+                        }
+                        panel.reposition(anchor);
+                    }
+                    OverlayPanelMessage::ModeHint { ascii_mode, anchor } => {
                         composition = None;
-                        mode_hint_until = panel.show_mode_hint(ascii_mode, x, y);
+                        mode_hint_until = panel.show_mode_hint(ascii_mode, anchor);
                     }
-                    OverlayPanelMessage::SwitchHint { text, x, y } => {
-                        panel.show_deployment_hint(&text, x, y);
+                    OverlayPanelMessage::SwitchHint { text, anchor } => {
+                        panel.show_deployment_hint(&text, anchor);
                         mode_hint_until = Some(Instant::now() + panel.renderer.mode_hint_duration());
                     }
-                    OverlayPanelMessage::DeploymentHint { text, x, y } => {
+                    OverlayPanelMessage::DeploymentHint { text, anchor } => {
                         mode_hint_until = None;
                         composition = None;
-                        panel.show_deployment_hint(text, x, y);
+                        panel.show_deployment_hint(text, anchor);
                     }
                     OverlayPanelMessage::Hide => {
                         mode_hint_until = None;
@@ -880,19 +1066,25 @@ impl PanelRenderer {
             self.scale = scale;
             self.glyph_cache.get_mut().clear();
         }
+        // Wayland input-panel / input-popup surfaces have no window-geometry
+        // offset protocol: compositors anchor surface (0, 0) directly to the
+        // text-input cursor rectangle. Exterior shadow padding would shift the
+        // visible panel 24 logical px away from the caret on every side.
         let (pixels, width, height, mut hit_areas) = if let Some(text) = text_hint {
-            let (pixels, width, height) = self.render_text_hint_themed(text, theme);
+            let (pixels, width, height) = self.render_text_hint_with_shadow(text, theme, false);
             (pixels, width, height, PanelHitAreas::default())
         } else if let Some(state) = state {
-            self.render_themed(
+            self.render_themed_with_shadow(
                 state,
                 screen_width * scale,
                 theme,
                 !theme.ui.effective_embedded_composition(),
+                false,
             )
         } else {
             let model = theme.mode_hint_model(ascii_mode);
-            let (pixels, width, height) = self.render_text_hint_themed(&model.text, theme);
+            let (pixels, width, height) =
+                self.render_text_hint_with_shadow(&model.text, theme, false);
             (pixels, width, height, PanelHitAreas::default())
         };
         let logical_width = (width as f64 / scale as f64).ceil().max(1.0) as u32;
@@ -946,6 +1138,17 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         include_preedit: bool,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
+        self.render_themed_with_shadow(state, screen_width, theme, include_preedit, true)
+    }
+
+    fn render_themed_with_shadow(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+    ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let theme = scaled_candidate_panel(theme);
         self.update_theme_font(theme.font.effective_family.as_deref());
         let mut input = state_to_panel_input(state);
@@ -986,23 +1189,95 @@ impl PanelRenderer {
             single_line_height.max(comment_size)
         };
         let single_option_height = min_option_height.max(single_line_height + option_pad_y * 2.0);
+        let ai_loading = state.prediction_loading;
+        let has_ai_results = state.prediction || state.cloud_start.is_some();
+        let show_ai_badge = ai_loading || has_ai_results;
+        let ai_phase = ai_loading.then(ai_sparkle::ai_sparkle_phase);
+        let ai_color = ai_sparkle::ai_accent_color(&theme);
+        if ai_loading && model.candidates.is_empty() && model.preedit.is_none() {
+            let pill_h = (single_option_height + panel_pad_top + panel_pad_bottom)
+                .ceil()
+                .max(1.0) as u32;
+            let pill_w = (pill_h as f32 + self.s(8.0)).ceil().max(1.0) as u32;
+            let mut pm = Pixmap::new(pill_w, pill_h).expect("pixmap alloc");
+            if !self.supports_alpha {
+                let color = theme.panel.background;
+                pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
+            }
+            self.background.draw(
+                &mut pm,
+                theme.panel.background_image.as_deref(),
+                pill_h as f32 * 0.5,
+                theme.panel.background,
+                theme.panel.border_color,
+                self.s(theme.panel.border_width),
+                None,
+                theme.panel.material,
+            );
+            let icon_size = self.s(18.0).min(single_option_height * 0.72);
+            ai_sparkle::draw_ai_sparkle(
+                &mut pm,
+                pill_w as f32 * 0.5,
+                pill_h as f32 * 0.5,
+                icon_size,
+                ai_color,
+                ai_phase,
+            );
+            let (pm, _) = with_panel_shadow(
+                pm,
+                pill_h as f32 * 0.5,
+                allow_shadow && theme.panel.shadow && self.supports_alpha,
+                self.scale,
+            );
+            let (buffer_width, buffer_height) = (pm.width(), pm.height());
+            let mut out = pm.take();
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            return (out, buffer_width, buffer_height, PanelHitAreas::default());
+        }
+        let ai_badge_slot = if show_ai_badge { self.s(24.0) } else { 0.0 };
+        let ai_divider_w = self.scale.max(1.0);
+        let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
+            panel_gap + ai_divider_w + panel_gap
+        } else {
+            0.0
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let ai_leading = show_ai_badge
+            && state.prediction
+            && model.orientation == PanelOrientation::Horizontal;
         let nav_button = self.s(theme.navigation.button_size);
         let nav_count = usize::from(model.navigation.can_go_previous)
             + usize::from(model.navigation.can_go_next);
         let has_preedit = model.preedit.is_some();
+        let vertical_ai_header =
+            show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let header_row_height = if has_preedit {
-            if nav_in_header {
+            let base = if nav_in_header {
                 preedit_size.max(nav_button)
             } else {
                 preedit_size
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_slot)
+            } else {
+                base
             }
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
         let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit {
+        let preedit_height = if has_preedit || vertical_ai_header {
             header_row_height
                 + if has_body {
                     self.s(theme.panel.preedit_gap)
@@ -1099,9 +1374,14 @@ impl PanelRenderer {
         } else {
             nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
         };
+        let shadow_inset = if allow_shadow {
+            self.shadow_inset(theme.panel.shadow) as f32
+        } else {
+            0.0
+        };
         let screen_max_width = (screen_width
             - self.s(theme.panel.screen_margin).ceil() * 2.0
-            - self.shadow_inset(theme.panel.shadow) as f32 * 2.0)
+            - shadow_inset * 2.0)
             .floor()
             .max(1.0);
         let width_limit = theme
@@ -1113,7 +1393,8 @@ impl PanelRenderer {
         let candidate_count = model.candidates.len();
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let gaps = candidate_count.saturating_sub(1) + if nav_count > 0 { 2 } else { 0 };
-            let available = (row_width - nav_width - gaps as f32 * panel_gap).max(0.0);
+            let available =
+                (row_width - nav_width - ai_horizontal_extra - gaps as f32 * panel_gap).max(0.0);
             if natural_widths.iter().sum::<f32>() <= available {
                 natural_widths.clone()
             } else {
@@ -1162,11 +1443,16 @@ impl PanelRenderer {
             .map(|preedit| self.text_width(preedit, preedit_size))
             .unwrap_or(0.0);
         let header_width = if has_preedit {
-            if nav_in_header {
-                preedit_width + panel_gap + nav_width
-            } else {
-                preedit_width
+            let mut width = preedit_width;
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                width += panel_gap + ai_badge_slot;
             }
+            if nav_in_header {
+                width += panel_gap + nav_width;
+            }
+            width
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
@@ -1195,7 +1481,10 @@ impl PanelRenderer {
             } else {
                 0.0
             };
-            (candidate_width + nav_extra, preedit_height + option_height)
+            (
+                candidate_width + ai_horizontal_extra + nav_extra,
+                preedit_height + option_height,
+            )
         };
         let width = self
             .s(theme.panel.min_width)
@@ -1228,7 +1517,7 @@ impl PanelRenderer {
         let mut y = panel_pad_top;
         if let Some(preedit) = model.preedit.as_ref() {
             let preedit_top = y + (header_row_height - preedit_size) * 0.5;
-            let baseline = preedit_top + preedit_size;
+            let baseline = self.centered_line_baseline(y, header_row_height, preedit_size);
             if theme.ui.hide_candidate_panel {
                 draw_rounded_rect(
                     &mut pm,
@@ -1255,6 +1544,8 @@ impl PanelRenderer {
                 preedit_size,
             );
             y += preedit_height;
+        } else if vertical_ai_header {
+            y += preedit_height;
         }
 
         let header_right_x = panel_pad_left
@@ -1262,9 +1553,14 @@ impl PanelRenderer {
                 .max(header_width)
                 .max((self.s(theme.panel.min_width) - panel_pad_left - panel_pad_right).max(0.0))
                 .min(row_width);
+        let candidates_pad_x = if ai_leading {
+            panel_pad_left + ai_badge_slot + ai_divider_slot
+        } else {
+            panel_pad_left
+        };
         let mut areas = layout(&PanelGeometry {
             vertical: model.orientation == PanelOrientation::Vertical,
-            pad_x: panel_pad_left,
+            pad_x: candidates_pad_x,
             top: y,
             gap: panel_gap,
             option_widths: &option_widths,
@@ -1276,6 +1572,62 @@ impl PanelRenderer {
             header_nav: nav_in_header
                 .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
         });
+        if show_ai_badge && model.orientation == PanelOrientation::Horizontal && !ai_leading {
+            for rect in areas
+                .previous_page
+                .iter_mut()
+                .chain(areas.next_page.iter_mut())
+            {
+                rect.x += ai_horizontal_extra;
+            }
+        }
+        let draw_divider = |pm: &mut Pixmap, x: f32, cy: f32| {
+            let h = (option_height * 0.56).max(self.s(12.0));
+            let color = RgbaColor {
+                red: theme.candidate.foreground.red,
+                green: theme.candidate.foreground.green,
+                blue: theme.candidate.foreground.blue,
+                alpha: 38,
+            };
+            draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
+        };
+        if show_ai_badge {
+            let icon_size = self.s(18.0).min(option_height * 0.72);
+            if model.orientation == PanelOrientation::Vertical {
+                let cy = panel_pad_top + header_row_height * 0.5;
+                let cx = if vertical_ai_header {
+                    panel_pad_left + ai_badge_slot * 0.5
+                } else if nav_in_header {
+                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                } else {
+                    header_right_x - ai_badge_slot * 0.5
+                };
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            } else if ai_leading {
+                let cy = y + option_height * 0.5;
+                ai_sparkle::draw_ai_sparkle(
+                    &mut pm,
+                    panel_pad_left + ai_badge_slot * 0.5,
+                    cy,
+                    icon_size,
+                    ai_color,
+                    ai_phase,
+                );
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                }
+            } else {
+                let cy = y + option_height * 0.5;
+                let tail_x = last_visible
+                    .map(|idx| areas.candidates[idx].x + areas.candidates[idx].width)
+                    .unwrap_or(panel_pad_left);
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                }
+                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            }
+        }
         for (index, (candidate, rect)) in model
             .candidates
             .iter()
@@ -1334,7 +1686,7 @@ impl PanelRenderer {
         let (pm, inset) = with_panel_shadow(
             pm,
             self.s(theme.panel.corner_radius),
-            theme.panel.shadow && self.supports_alpha,
+            allow_shadow && theme.panel.shadow && self.supports_alpha,
             self.scale,
         );
         let (buffer_width, buffer_height) = (pm.width(), pm.height());
@@ -1374,6 +1726,15 @@ impl PanelRenderer {
         &mut self,
         label: &str,
         theme: &keytao_theme::ResolvedImeTheme,
+    ) -> (Vec<u8>, u32, u32) {
+        self.render_text_hint_with_shadow(label, theme, true)
+    }
+
+    fn render_text_hint_with_shadow(
+        &mut self,
+        label: &str,
+        theme: &keytao_theme::ResolvedImeTheme,
+        allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32) {
         self.update_theme_font(theme.font.effective_family.as_deref());
         let hint_size = self.s(theme.mode_hint.font_size);
@@ -1427,7 +1788,7 @@ impl PanelRenderer {
         let (pm, _) = with_panel_shadow(
             pm,
             self.s(theme.mode_hint.corner_radius),
-            theme.mode_hint.shadow && self.supports_alpha,
+            allow_shadow && theme.mode_hint.shadow && self.supports_alpha,
             self.scale,
         );
         let (width, hint_height) = (pm.width(), pm.height());
@@ -1522,7 +1883,7 @@ impl PanelRenderer {
                 top + stacked.comment_baseline,
             )
         } else {
-            let baseline = y + (height + font_size) * 0.5 - self.s(4.0);
+            let baseline = self.centered_line_baseline(y, height, font_size);
             (
                 label_x + self.text_width(&candidate.label, label_size) + inline_gap,
                 baseline,
@@ -1627,15 +1988,30 @@ impl PanelRenderer {
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
     ) {
-        let baseline = rect.y + (rect.height + font_size) * 0.5 - self.s(4.0);
+        let (left, top, right, bottom) = self.text_bounds(glyph, font_size);
+        let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
+        let baseline = (rect.y + (rect.height - (bottom - top)) * 0.5 - top).round();
         self.draw_text(
             pm,
             glyph,
-            rect.x + rect.width * 0.35,
+            x,
             baseline,
             bgra(theme.navigation.foreground),
             font_size,
         );
+    }
+
+    fn centered_line_baseline(&self, y: f32, height: f32, size: f32) -> f32 {
+        for sample in ['中', '候', 'H'] {
+            if let Some(layout) = self.layout_glyph(sample, size) {
+                if layout.width > 0 && layout.rows > 0 {
+                    let top = -layout.top;
+                    let bottom = top + layout.rows as f32;
+                    return (y + (height - (bottom - top)) * 0.5 - top).round();
+                }
+            }
+        }
+        (y + height * 0.5 + size * 0.38).round()
     }
 
     fn ellipsis(&self) -> &'static str {
@@ -1998,9 +2374,9 @@ pub(crate) fn state_to_panel_input(state: &ImeState) -> CandidatePanelInput {
                     if !is_cloud {
                         None
                     } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                        Some("☁ Tab".into())
+                        Some("Tab".into())
                     } else {
-                        Some("☁".into())
+                        None
                     }
                 });
                 ThemeCandidate {
@@ -2131,7 +2507,10 @@ fn lerp(bg: u8, fg: u8, a: f32) -> u8 {
 
 #[cfg(test)]
 mod x11_shadow_tests {
-    use super::{x11_panel_position, x11_shadow_supported};
+    use super::{
+        effective_caret_height, select_monitor_rect, x11_panel_position,
+        x11_panel_position_for_caret, x11_shadow_supported, MonitorRect,
+    };
 
     #[test]
     fn shadows_require_compositor_and_argb_visual() {
@@ -2186,6 +2565,68 @@ mod x11_shadow_tests {
             ),
             (300 - width / 2, 226),
         );
+    }
+
+    #[test]
+    fn caret_height_places_panel_below_bottom_and_flips_above_top() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Normal placement: panel body sits caret_gap below (y + caret_height).
+        let below = x11_panel_position_for_caret((300, 200), 36, (248, 148), 24, monitor, 8, 4);
+        assert_eq!((below.0 + 24, below.1 + 24), (300, 200 + 36 + 4));
+
+        // Near bottom of monitor: flips above caret top (y), never covering the text line.
+        let above = x11_panel_position_for_caret((300, 1010), 36, (248, 148), 24, monitor, 8, 4);
+        let visible_bottom = above.1 + 24 + 100;
+        assert_eq!(visible_bottom, 1010 - 4);
+    }
+
+    #[test]
+    fn multi_monitor_selection_clamps_to_active_monitor() {
+        let left = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let right = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let fallback = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 4480,
+            height: 1440,
+        };
+
+        // Caret near bottom of shorter left monitor must flip within 1080, not spill into dead space.
+        let active = select_monitor_rect(&[left, right], (1850, 1020), fallback);
+        assert_eq!(active, left);
+        let origin = x11_panel_position_for_caret((1850, 1020), 24, (248, 148), 24, active, 8, 4);
+        assert_eq!(origin.0 + 248 + 8, 1920);
+        assert_eq!(origin.1 + 24 + 100, 1020 - 4);
+
+        // Caret on right monitor clamps to right monitor coordinates.
+        let active_right = select_monitor_rect(&[left, right], (2000, 1380), fallback);
+        assert_eq!(active_right, right);
+        let origin_right =
+            x11_panel_position_for_caret((2000, 1380), 24, (248, 148), 24, active_right, 8, 4);
+        assert!(origin_right.0 >= right.x + 8);
+        assert_eq!(origin_right.1 + 24 + 100, 1380 - 4);
+    }
+
+    #[test]
+    fn effective_caret_height_preserves_reported_and_falls_back_on_zero() {
+        assert_eq!(effective_caret_height(32, 2.0), 32);
+        assert_eq!(effective_caret_height(0, 1.0), 20);
+        assert_eq!(effective_caret_height(-4, 2.0), 40);
     }
 }
 
@@ -2494,5 +2935,215 @@ mod tests {
 
         assert!(scaled_width > normal_width);
         assert!(scaled_height > normal_height);
+    }
+
+    #[test]
+    fn inline_candidate_and_navigation_glyphs_are_vertically_centered() {
+        let Some(source) = load_font() else {
+            eprintln!("skipping vertical alignment test: no CJK font found");
+            return;
+        };
+        let color = |red, green, blue| RgbaColor {
+            red,
+            green,
+            blue,
+            alpha: 255,
+        };
+        let mut state = ImeState::empty();
+        state.candidates = vec![
+            Candidate {
+                text: "这".into(),
+                comment: None,
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "只能".into(),
+                comment: Some("~a".into()),
+                ..Candidate::default()
+            },
+        ];
+        state.is_last_page = false;
+
+        for scale in [1.0_f32, 2.0] {
+            let Some(mut renderer) = PanelRenderer::with_scale(source.clone(), scale) else {
+                eprintln!("skipping vertical alignment test: font source could not be reopened");
+                return;
+            };
+            for font_size in [14.0_f32, 17.0, 22.0] {
+                let mut theme = keytao_theme::ResolvedImeTheme::default();
+                theme.panel.shadow = false;
+                theme.panel.orientation = PanelOrientation::Horizontal;
+                theme.candidate.comment_position = CommentPosition::Inline;
+                theme.candidate.min_height = 28.0;
+                theme.candidate.padding_y = 4.0;
+                theme.font.size = font_size;
+                theme.panel.background = color(20, 24, 30);
+                theme.candidate.selected_background = color(40, 60, 80);
+                theme.candidate.selected_foreground = color(0, 255, 0);
+                theme.navigation.foreground = color(255, 0, 255);
+
+                let (pixels, width, _, areas) =
+                    renderer.render_themed(&state, 1920.0 * scale, &theme, false);
+                let rect = areas.candidates[0];
+                let nav_rect = areas.next_page.expect("next page button should be visible");
+
+                let y_span = |target: RgbaColor, bounds: PanelRect| {
+                    let min_x = bounds.x.floor() as usize;
+                    let max_x = (bounds.x + bounds.width).ceil() as usize;
+                    let min_y = bounds.y.floor() as usize;
+                    let max_y = (bounds.y + bounds.height).ceil() as usize;
+                    let mut top = usize::MAX;
+                    let mut bottom = 0usize;
+                    for py in min_y..max_y {
+                        for px in min_x..max_x {
+                            let off = (py * width as usize + px) * 4;
+                            let p = &pixels[off..off + 4];
+                            // Identify glyphs blended toward the bright channel-distinct foreground.
+                            let matches = if target.green == 255 {
+                                p[1] > 180 && p[2] < 100
+                            } else {
+                                p[2] > 160 && p[0] > 160 && p[1] < 100
+                            };
+                            if matches {
+                                top = top.min(py);
+                                bottom = bottom.max(py);
+                            }
+                        }
+                    }
+                    assert!(
+                        top <= bottom,
+                        "expected visible glyph pixels at scale={scale} font_size={font_size}"
+                    );
+                    (top as f32, bottom as f32)
+                };
+
+                let (word_top, word_bottom) = y_span(theme.candidate.selected_foreground, rect);
+                let word_top_gap = word_top - rect.y;
+                let word_bottom_gap = (rect.y + rect.height - 1.0) - word_bottom;
+                assert!(
+                    (word_top_gap - word_bottom_gap).abs() <= 2.5 * scale,
+                    "candidate glyph off-center at scale={scale} font_size={font_size}: top_gap={word_top_gap}, bottom_gap={word_bottom_gap}"
+                );
+
+                let (nav_top, nav_bottom) = y_span(theme.navigation.foreground, nav_rect);
+                let nav_top_gap = nav_top - rect.y;
+                let nav_bottom_gap = (rect.y + rect.height - 1.0) - nav_bottom;
+                assert!(
+                    (nav_top_gap - nav_bottom_gap).abs() <= 2.0 * scale,
+                    "navigation glyph off-center at scale={scale} font_size={font_size}: top_gap={nav_top_gap}, bottom_gap={nav_bottom_gap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ai_sparkle_renders_for_loading_and_ai_results_without_fake_candidate() {
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping AI sparkle test: no CJK font found");
+            return;
+        };
+        let color = |red, green, blue| RgbaColor {
+            red,
+            green,
+            blue,
+            alpha: 255,
+        };
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.panel.background = color(20, 24, 30);
+        theme.candidate.selected_border_color = color(0, 220, 255);
+
+        let count_accent = |pixels: &[u8]| {
+            pixels
+                .chunks_exact(4)
+                .filter(|px| px[0] > 100 && px[1] > 90 && px[2] < 60 && px[3] > 0)
+                .count()
+        };
+
+        // 1) Post-commit loading-only compact pill (no candidates, no text)
+        let mut loading_only = ImeState::empty();
+        loading_only.prediction_loading = true;
+        let (pill_px, pill_w, pill_h, pill_areas) =
+            renderer.render_themed(&loading_only, 1920.0, &theme, false);
+        assert!(pill_w > 0 && pill_h > 0 && pill_w < 80, "expected compact pill, got {pill_w}x{pill_h}");
+        assert!(pill_areas.candidates.is_empty());
+        assert!(count_accent(&pill_px) > 10, "expected visible AI sparkle pixels in loading pill");
+
+        // 2) Composing + loading: no fake candidate added, panel expands for AI badge
+        let mut base = ImeState::empty();
+        base.candidates = vec![Candidate {
+            text: "不错".into(),
+            ..Candidate::default()
+        }];
+        let (_, base_w, _, base_areas) = renderer.render_themed(&base, 1920.0, &theme, false);
+        let mut composing_loading = base.clone();
+        composing_loading.prediction_loading = true;
+        let (comp_px, comp_w, _, comp_areas) =
+            renderer.render_themed(&composing_loading, 1920.0, &theme, false);
+        assert_eq!(comp_areas.candidates.len(), base_areas.candidates.len());
+        assert!(comp_w > base_w, "expected AI sparkle slot to widen horizontal row");
+        assert!(count_accent(&comp_px) > 10);
+
+        // 3) Post-commit AI results: leading static AI sparkle before candidate 0
+        let mut ai_post = ImeState::empty();
+        ai_post.prediction = true;
+        ai_post.candidates = vec![Candidate {
+            text: "开会吧".into(),
+            ..Candidate::default()
+        }];
+        let (post_px, post_w, _, post_areas) =
+            renderer.render_themed(&ai_post, 1920.0, &theme, false);
+        assert!(post_w > base_w);
+        assert!(post_areas.candidates[0].x > base_areas.candidates[0].x);
+        assert!(count_accent(&post_px) > 10);
+    }
+
+    #[test]
+    fn render_wayland_omits_exterior_shadow_padding_for_exact_caret_anchor() {
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping wayland shadow alignment test: no CJK font found");
+            return;
+        };
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = true;
+        theme.mode_hint.shadow = true;
+        theme.panel.corner_radius = 10.0;
+
+        let mut state = ImeState::empty();
+        state.preedit = "ni".into();
+        state.candidates = vec![Candidate {
+            text: "你".into(),
+            ..Candidate::default()
+        }];
+
+        let include_preedit = !theme.ui.effective_embedded_composition();
+        let (_, shadow_w, shadow_h, shadow_areas) =
+            renderer.render_themed_with_shadow(&state, 1920.0, &theme, include_preedit, true);
+        let wayland = renderer.render_wayland(Some(&state), false, 1.0, 1920.0, None, &theme);
+
+        // X11 shadow adds 24px margin on all four sides (48px total width/height).
+        assert_eq!(wayland.width + 48, shadow_w);
+        assert_eq!(wayland.height + 48, shadow_h);
+        assert!((shadow_areas.candidates[0].x - wayland.hit_areas.candidates[0].x - 24.0).abs() < 0.5);
+        assert!((shadow_areas.candidates[0].y - wayland.hit_areas.candidates[0].y - 24.0).abs() < 0.5);
+        // Rounded corner alpha stays transparent even without exterior shadow padding.
+        assert_eq!(wayland.pixels[3], 0);
+
+        // Mode hint and loading pill also omit exterior shadow padding on Wayland.
+        let (_, hint_shadow_w, hint_shadow_h) =
+            renderer.render_text_hint_with_shadow("中", &theme, true);
+        let wayland_hint = renderer.render_wayland(None, false, 1.0, 1920.0, Some("中"), &theme);
+        assert_eq!(wayland_hint.width + 48, hint_shadow_w);
+        assert_eq!(wayland_hint.height + 48, hint_shadow_h);
+
+        let mut loading = ImeState::empty();
+        loading.prediction_loading = true;
+        let (_, pill_shadow_w, pill_shadow_h, _) =
+            renderer.render_themed_with_shadow(&loading, 1920.0, &theme, false, true);
+        let wayland_pill = renderer.render_wayland(Some(&loading), false, 1.0, 1920.0, None, &theme);
+        assert_eq!(wayland_pill.width + 48, pill_shadow_w);
+        assert_eq!(wayland_pill.height + 48, pill_shadow_h);
     }
 }

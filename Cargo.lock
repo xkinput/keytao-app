@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1719,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-app-core"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
  "crc32fast",
  "dirs",
@@ -1789,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-linux-ime"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
  "dirs",
  "freetype-rs",
@@ -1815,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-schema-logo"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
  "image",
  "resvg",
@@ -1826,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-setup-helper"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1851,8 +1857,9 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
+ "ab_glyph_rasterizer",
  "embed-resource",
  "fontdb",
  "fontdue",
@@ -1860,17 +1867,19 @@ dependencies = [
  "keytao-core",
  "keytao-ime-ipc",
  "keytao-theme",
+ "memmap2 0.9.10",
  "serde_yaml",
  "tempfile",
  "tiny-skia",
  "tracing",
+ "ttf-parser",
  "windows",
  "windows-core",
 ]
 
 [[package]]
 name = "keytao-windows-ime-server"
-version = "3.0.4-alpha.2"
+version = "3.0.4"
 dependencies = [
  "keytao-app-core",
  "keytao-core",

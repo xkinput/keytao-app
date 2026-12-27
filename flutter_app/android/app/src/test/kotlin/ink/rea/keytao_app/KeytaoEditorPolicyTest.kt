@@ -304,6 +304,7 @@ class KeytaoEditorPolicyTest {
         assertFalse(mode.allowsLearning)
         assertFalse(mode.allowsCandidateWordActions)
         assertFalse(mode.allowsClipboard)
+        assertFalse(mode.allowsAi)
         assertFalse(mode.allowsTextRecall)
     }
 
@@ -327,6 +328,7 @@ class KeytaoEditorPolicyTest {
         assertFalse(mode.allowsLearning)
         assertFalse(mode.allowsCandidateWordActions)
         assertFalse(mode.allowsClipboard)
+        assertFalse(mode.allowsAi)
     }
 
     @Test
@@ -339,6 +341,7 @@ class KeytaoEditorPolicyTest {
         assertTrue(mode.allowsComposing)
         assertFalse(mode.allowsLearning)
         assertTrue(mode.allowsCandidateWordActions)
+        assertTrue(mode.allowsAi)
     }
 
     @Test

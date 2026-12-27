@@ -1,4 +1,5 @@
 pub mod account;
+pub mod cdn;
 pub mod cloud_packages;
 pub mod upload_bundle;
 pub mod scheme_sync;

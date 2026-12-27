@@ -28,6 +28,7 @@ final class KeyTaoIOSAiPanel: UIView {
     private let modeChanged: () -> Void
     private let openSubscription: (String) -> Void
     private let close: () -> Void
+    private let onLoadingChanged: (Bool) -> Void
     private var theme: KeyTaoImeTheme
     private let languages = [
         ("en", "英语", "EN"), ("zh", "中文", "中文"), ("ja", "日语", "日语"), ("ko", "韩语", "韩语"),
@@ -60,7 +61,8 @@ final class KeyTaoIOSAiPanel: UIView {
         hasFullAccess: @escaping () -> Bool,
         modeChanged: @escaping () -> Void,
         openSubscription: @escaping (String) -> Void,
-        close: @escaping () -> Void
+        close: @escaping () -> Void,
+        onLoadingChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self.theme = theme
         self.capture = capture
@@ -69,6 +71,7 @@ final class KeyTaoIOSAiPanel: UIView {
         self.modeChanged = modeChanged
         self.openSubscription = openSubscription
         self.close = close
+        self.onLoadingChanged = onLoadingChanged
         super.init(frame: .zero)
         clipsToBounds = true
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -109,9 +112,15 @@ final class KeyTaoIOSAiPanel: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: refresh)
     }
 
+    private func setLoading(_ active: Bool) {
+        guard loading != active else { return }
+        loading = active
+        onLoadingChanged(active)
+    }
+
     func cancel() {
         generation += 1
-        loading = false
+        setLoading(false)
         pendingRefresh?.cancel()
         pendingCopyReset?.cancel()
         request?.cancel()
@@ -119,6 +128,10 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func targetMeta() -> (code: String, name: String, short: String) {
         languages.first { $0.0 == target } ?? ("en", "英语", "EN")
+    }
+
+    private func styleName() -> String {
+        styles.first { $0.0 == style }?.1 ?? "自然"
     }
 
     private func load(force: Bool = true) {
@@ -130,23 +143,25 @@ final class KeyTaoIOSAiPanel: UIView {
         copied = false
         subscription = nil
         if !hasFullAccess() {
-            loading = false
+            setLoading(false)
             status = "请在系统设置中允许 KeyTao 完全访问"
             render()
             return
         }
         guard let next else {
-            loading = false
+            setLoading(false)
             status = live
-                ? "输入内容自动译为\(targetMeta().name)…"
+                ? (translates ? "输入内容自动译为\(targetMeta().name)…" : "输入内容自动生成\(styleName())润色建议…")
                 : "先在输入框选中文字，或输入一句话后再使用 AI"
             render()
             return
         }
-        loading = true
-        status = translates ? "正在译为\(targetMeta().name)…" : "正在润色…"
+        setLoading(true)
+        status = translates ? "正在译为\(targetMeta().name)…" : "正在生成\(styleName())润色建议…"
         render()
         let revision = generation
+        let isLivePolish = live && !translates
+        let originalTrimmed = next.text.trimmingCharacters(in: .whitespacesAndNewlines)
         request = KeyTaoIOSCloudPredictionClient.shared.transform(
             mode: translates ? "translate" : "polish",
             text: next.text,
@@ -155,11 +170,17 @@ final class KeyTaoIOSAiPanel: UIView {
             hasFullAccess: hasFullAccess()
         ) { [weak self] response in
             guard let self, generation == revision else { return }
-            loading = false
+            setLoading(false)
             switch response {
             case .success(let value):
-                result = value
-                status = ""
+                let outputTrimmed = value.result.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isLivePolish && outputTrimmed == originalTrimmed {
+                    result = nil
+                    status = "当前表达已很通顺，无需修改"
+                } else {
+                    result = value
+                    status = ""
+                }
             case .failure(let error):
                 status = error.guidance?.message ?? error.message
                 if let action = error.guidance?.action, let code = error.code {
@@ -199,9 +220,6 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func setLive(_ value: Bool) {
         live = value
-        if value {
-            translates = true
-        }
         modeChanged()
         if value {
             load()
@@ -215,13 +233,19 @@ final class KeyTaoIOSAiPanel: UIView {
         let liveBarBg: UIColor
         let cardBg: UIColor
         let cardBorder: UIColor
+        let cardBorderWidth: CGFloat
         let segmentBg: UIColor
+        let segmentBorder: UIColor
         let foreground: UIColor
         let muted: UIColor
         let buttonBg: UIColor
+        let buttonFg: UIColor
         let buttonBorder: UIColor
+        let buttonBorderWidth: CGFloat
         let accentBg: UIColor
         let accentFg: UIColor
+        let accentBorder: UIColor
+        let accentSparkle: UIColor
         let softAccentBg: UIColor
         let softAccentFg: UIColor
         let softAccentBorder: UIColor
@@ -234,45 +258,149 @@ final class KeyTaoIOSAiPanel: UIView {
         let keyboard = theme.mobile.keyboard
         let bar = theme.mobile.candidateBar
         let toolbar = keyboard.toolbar
+        let pixel = 1.0 / UIScreen.main.scale
         let fallbackBase = theme.mobile.isDark
             ? KeyTaoRgba(red: 28, green: 30, blue: 38, alpha: 255)
             : KeyTaoRgba(red: 236, green: 239, blue: 244, alpha: 255)
         let keyboardBase = KeyTaoColorMath.compositeOver(keyboard.background.rgba, background: fallbackBase)
         let pageBase = KeyTaoColorMath.compositeOver(keyboard.pageBackground.rgba, background: keyboardBase)
-        let liveBase = KeyTaoColorMath.compositeOver(bar.background.rgba, background: keyboardBase)
+        let liveRaw = toolbar.background.alpha > 0 ? toolbar.background.rgba : bar.background.rgba
+        let liveBase = KeyTaoColorMath.compositeOver(liveRaw, background: keyboardBase)
         let cardBase = KeyTaoColorMath.compositeOver(keyboard.key.background.rgba, background: pageBase)
-        let buttonBase = KeyTaoColorMath.compositeOver(toolbar.buttonBackground.rgba, background: pageBase)
-        let fg = bar.foreground.alpha > 0 ? bar.foreground.uiColor : keyboard.key.foreground.uiColor
-        let accentBg = bar.selectedBackground.alpha > 0
-            ? bar.selectedBackground.uiColor
-            : (theme.ui.accentColor?.uiColor ?? UIColor.systemBlue)
-        let accentFg = bar.selectedForeground.alpha > 0
-            ? bar.selectedForeground.uiColor
-            : UIColor.white
-        let borderColor = toolbar.buttonBorderColor.alpha > 0
-            ? toolbar.buttonBorderColor.uiColor
-            : fg.withAlphaComponent(0.14)
-        let cardBorder = keyboard.key.borderColor.alpha > 0
-            ? keyboard.key.borderColor.uiColor
-            : fg.withAlphaComponent(0.14)
+
+        let rawButtonBg = toolbar.buttonBackground.alpha > 0
+            ? toolbar.buttonBackground.rgba
+            : (bar.itemBackground.alpha > 0 ? bar.itemBackground.rgba : keyboard.key.background.rgba)
+        let buttonBase = KeyTaoColorMath.compositeOver(rawButtonBg, background: pageBase)
+
+        let preferredFg = toolbar.foreground.alpha > 0
+            ? toolbar.foreground.rgba
+            : (bar.foreground.alpha > 0 ? bar.foreground.rgba : keyboard.key.foreground.rgba)
+        let fgRgba = KeyTaoColorMath.readableForeground(
+            preferred: preferredFg,
+            over: cardBase,
+            fallbacks: [bar.foreground.rgba, keyboard.key.foreground.rgba, toolbar.foreground.rgba],
+            minRatio: 4.5
+        )
+        let buttonFgRgba = KeyTaoColorMath.readableForeground(
+            preferred: preferredFg,
+            over: buttonBase,
+            fallbacks: [bar.foreground.rgba, keyboard.key.foreground.rgba, fgRgba],
+            minRatio: 4.5
+        )
+        let rawMuted = bar.commentColor.alpha > 0
+            ? bar.commentColor.rgba
+            : (keyboard.key.hintForeground.alpha > 0 ? keyboard.key.hintForeground.rgba : fgRgba.withAlpha(158))
+        let mutedRgba = KeyTaoColorMath.readableForeground(
+            preferred: rawMuted,
+            over: cardBase,
+            fallbacks: [keyboard.key.hintForeground.rgba, fgRgba.withAlpha(178), fgRgba],
+            minRatio: 3.0
+        )
+
+        let rawAccentBg: KeyTaoRgba = {
+            if toolbar.selectedBackground.alpha > 0 { return toolbar.selectedBackground.rgba }
+            if bar.selectedBackground.alpha > 0 { return bar.selectedBackground.rgba }
+            if let accent = theme.ui.accentColor, accent.alpha > 0 { return accent.rgba }
+            if toolbar.activeBackground.alpha > 0 { return toolbar.activeBackground.rgba }
+            return keyboard.key.pressedBackground.rgba
+        }()
+        let accentBase = KeyTaoColorMath.compositeOver(rawAccentBg, background: pageBase)
+        let preferredAccentFg = toolbar.selectedForeground.alpha > 0
+            ? toolbar.selectedForeground.rgba
+            : (bar.selectedForeground.alpha > 0 ? bar.selectedForeground.rgba : fgRgba)
+        let accentFgRgba = KeyTaoColorMath.readableForeground(
+            preferred: preferredAccentFg,
+            over: accentBase,
+            fallbacks: [bar.selectedForeground.rgba, toolbar.foreground.rgba, keyboard.key.foreground.rgba],
+            minRatio: 4.5
+        )
+        let accentBorderRgba: KeyTaoRgba = {
+            if toolbar.activeBorderColor.alpha > 0 { return toolbar.activeBorderColor.rgba }
+            if bar.selectedBorderColor.alpha > 0 { return bar.selectedBorderColor.rgba }
+            return accentBase
+        }()
+
+        let rawSoftBg = toolbar.activeBackground.alpha > 0
+            ? toolbar.activeBackground.rgba
+            : rawAccentBg.withAlpha(theme.mobile.isDark ? 96 : 36)
+        let softBase = KeyTaoColorMath.compositeOver(rawSoftBg, background: pageBase)
+        let softAccentCandidates = [
+            toolbar.selectedForeground.rgba,
+            theme.ui.accentColor?.rgba,
+            toolbar.activeBorderColor.rgba,
+            bar.selectedLabelColor.rgba,
+            fgRgba,
+        ].compactMap { $0 }
+        let softFgRgba = KeyTaoColorMath.readableForeground(
+            preferred: softAccentCandidates.first ?? fgRgba,
+            over: softBase,
+            fallbacks: Array(softAccentCandidates.dropFirst()),
+            minRatio: 4.5
+        )
+        let softBorderColor: UIColor = {
+            if toolbar.activeBorderColor.alpha > 0 { return toolbar.activeBorderColor.uiColor }
+            if bar.selectedBorderColor.alpha > 0 { return bar.selectedBorderColor.uiColor }
+            return softFgRgba.uiColor.withAlphaComponent(0.28)
+        }()
+
+        let buttonBorderColor: UIColor = {
+            if toolbar.buttonBorderColor.alpha > 0 { return toolbar.buttonBorderColor.uiColor }
+            if bar.borderColor.alpha > 0 { return bar.borderColor.uiColor }
+            return fgRgba.uiColor.withAlphaComponent(0.14)
+        }()
+        let cardBorderColor: UIColor = {
+            if keyboard.key.borderColor.alpha > 0 { return keyboard.key.borderColor.uiColor }
+            if bar.borderColor.alpha > 0 { return bar.borderColor.uiColor }
+            return fgRgba.uiColor.withAlphaComponent(0.14)
+        }()
+        let segmentTrackRaw = toolbar.buttonBackground.alpha > 0
+            ? toolbar.buttonBackground.rgba.withAlpha(max(96, Int((Double(toolbar.buttonBackground.alpha) * 0.72).rounded())))
+            : fgRgba.withAlpha(theme.mobile.isDark ? 26 : 18)
+        let segmentTrack = KeyTaoColorMath.compositeOver(segmentTrackRaw, background: pageBase)
+
+        let sparkleCandidates = [
+            theme.ui.accentColor?.rgba,
+            toolbar.activeBorderColor.alpha >= 120 ? toolbar.activeBorderColor.rgba : nil,
+            bar.selectedBorderColor.alpha >= 120 ? bar.selectedBorderColor.rgba : nil,
+            bar.selectedLabelColor.alpha >= 120 ? bar.selectedLabelColor.rgba : nil,
+            accentBase,
+        ].compactMap { $0 }
+        let sparkleRgba = KeyTaoColorMath.readableAccent(
+            candidates: sparkleCandidates,
+            over: cardBase,
+            fallbackForeground: fgRgba,
+            minRatio: 3.0
+        )
+
+        let hairlineColor: UIColor = bar.borderColor.alpha > 0
+            ? bar.borderColor.uiColor.withAlphaComponent(max(0.22, CGFloat(bar.borderColor.alpha) / 255.0 * 0.5))
+            : fgRgba.uiColor.withAlphaComponent(0.12)
+
         return Palette(
             panelBg: pageBase.uiColor,
             liveBarBg: liveBase.uiColor,
             cardBg: cardBase.uiColor,
-            cardBorder: cardBorder,
-            segmentBg: fg.withAlphaComponent(theme.mobile.isDark ? 0.10 : 0.07),
-            foreground: fg,
-            muted: fg.withAlphaComponent(0.62),
+            cardBorder: cardBorderColor,
+            cardBorderWidth: keyboard.key.borderWidth > 0 ? max(pixel, keyboard.key.borderWidth) : pixel,
+            segmentBg: segmentTrack.uiColor,
+            segmentBorder: buttonBorderColor,
+            foreground: fgRgba.uiColor,
+            muted: mutedRgba.uiColor,
             buttonBg: buttonBase.uiColor,
-            buttonBorder: borderColor,
-            accentBg: accentBg,
-            accentFg: accentFg,
-            softAccentBg: accentBg.withAlphaComponent(theme.mobile.isDark ? 0.42 : 0.14),
-            softAccentFg: theme.mobile.isDark ? fg : accentBg,
-            softAccentBorder: theme.mobile.isDark ? fg.withAlphaComponent(0.24) : accentBg.withAlphaComponent(0.32),
-            hairline: fg.withAlphaComponent(0.12),
-            buttonRadius: max(8, toolbar.buttonCornerRadius),
-            cardRadius: max(12, keyboard.key.cornerRadius)
+            buttonFg: buttonFgRgba.uiColor,
+            buttonBorder: buttonBorderColor,
+            buttonBorderWidth: toolbar.buttonBorderWidth > 0 ? max(pixel, toolbar.buttonBorderWidth) : pixel,
+            accentBg: accentBase.uiColor,
+            accentFg: accentFgRgba.uiColor,
+            accentBorder: accentBorderRgba.uiColor,
+            accentSparkle: sparkleRgba.uiColor,
+            softAccentBg: softBase.uiColor,
+            softAccentFg: softFgRgba.uiColor,
+            softAccentBorder: softBorderColor,
+            hairline: hairlineColor,
+            buttonRadius: max(6, toolbar.buttonCornerRadius),
+            cardRadius: max(8, keyboard.key.cornerRadius)
         )
     }
 
@@ -304,6 +432,8 @@ final class KeyTaoIOSAiPanel: UIView {
         let segmentContainer = UIView()
         segmentContainer.backgroundColor = colors.segmentBg
         segmentContainer.layer.cornerRadius = colors.buttonRadius + 2
+        segmentContainer.layer.borderWidth = colors.buttonBorderWidth
+        segmentContainer.layer.borderColor = colors.segmentBorder.cgColor
         let segmentStack = UIStackView(arrangedSubviews: [
             segmentButton("润色", selected: !translates, colors: colors) { [weak self] in self?.selectMode(false) },
             segmentButton("翻译", selected: translates, colors: colors) { [weak self] in self?.selectMode(true) },
@@ -325,8 +455,8 @@ final class KeyTaoIOSAiPanel: UIView {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let liveBtn = tintedPillButton(
-            "边打边译",
-            systemImage: "bolt.fill",
+            translates ? "边输边译" : "边输边润色",
+            systemImage: nil,
             colors: colors
         ) { [weak self] in
             self?.setLive(true)
@@ -373,7 +503,7 @@ final class KeyTaoIOSAiPanel: UIView {
         let card = UIView()
         card.backgroundColor = colors.cardBg
         card.layer.cornerRadius = colors.cardRadius
-        card.layer.borderWidth = 1.0 / UIScreen.main.scale
+        card.layer.borderWidth = colors.cardBorderWidth
         card.layer.borderColor = colors.cardBorder.cgColor
         card.clipsToBounds = true
 
@@ -414,7 +544,7 @@ final class KeyTaoIOSAiPanel: UIView {
 
         if loading {
             let spinner = UIActivityIndicatorView(style: .medium)
-            spinner.color = colors.accentBg
+            spinner.color = colors.accentSparkle
             spinner.startAnimating()
             let loadingLabel = label(status, font: .systemFont(ofSize: 13.5), color: colors.muted)
             let loadingRow = UIStackView(arrangedSubviews: [spinner, loadingLabel])
@@ -432,7 +562,11 @@ final class KeyTaoIOSAiPanel: UIView {
                 let quickLiveRow = UIStackView()
                 quickLiveRow.axis = .horizontal
                 quickLiveRow.alignment = .center
-                let quickLive = tintedPillButton("开启边打边译（输入即译）", systemImage: "bolt.fill", colors: colors) { [weak self] in
+                let quickLive = tintedPillButton(
+                    translates ? "开启边输边译（输入即译）" : "开启边输边润色（输入即润色）",
+                    systemImage: nil,
+                    colors: colors
+                ) { [weak self] in
                     self?.setLive(true)
                 }
                 let filler = UIView()
@@ -445,6 +579,15 @@ final class KeyTaoIOSAiPanel: UIView {
 
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scroll.topEdgeEffect.isHidden = true
+            scroll.bottomEdgeEffect.isHidden = true
+            scroll.leftEdgeEffect.isHidden = true
+            scroll.rightEdgeEffect.isHidden = true
+        }
+        #endif
         preview.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(preview)
         card.addSubview(scroll)
@@ -534,8 +677,15 @@ final class KeyTaoIOSAiPanel: UIView {
     }
 
     private func renderLiveBar(colors: Palette) {
-        let dismiss = iconButton(systemName: "xmark", accessibilityLabel: "关闭边打边译", size: 26, colors: colors, action: close)
-        let modePill = tintedPillButton("译→\(targetMeta().short) ▾", systemImage: nil, colors: colors) { [weak self] in
+        let dismiss = iconButton(
+            systemName: "xmark",
+            accessibilityLabel: translates ? "关闭边输边译" : "关闭边输边润色",
+            size: 26,
+            colors: colors,
+            action: close
+        )
+        let modeLabel = translates ? "译→\(targetMeta().short) ▾" : "润色·\(styleName()) ▾"
+        let modePill = tintedPillButton(modeLabel, systemImage: nil, colors: colors) { [weak self] in
             self?.setLive(false)
         }
 
@@ -549,7 +699,7 @@ final class KeyTaoIOSAiPanel: UIView {
         if loading {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
-            spinner.color = colors.accentBg
+            spinner.color = colors.accentSparkle
             spinner.startAnimating()
             previewContainer.addArrangedSubview(spinner)
         }
@@ -568,7 +718,7 @@ final class KeyTaoIOSAiPanel: UIView {
                 self?.openSubscription(entry.reason)
             }
         } ?? (result == nil
-            ? pillButton("翻译", selected: false, prominent: false, enabled: !loading && source != nil, compact: true, colors: colors) { [weak self] in self?.load() }
+            ? pillButton(translates ? "翻译" : "润色", selected: false, prominent: false, enabled: !loading && source != nil, compact: true, colors: colors) { [weak self] in self?.load() }
             : pillButton("替换上屏", selected: true, prominent: true, compact: true, colors: colors) { [weak self] in self?.apply(replace: true) })
 
         for view in [dismiss, modePill, previewContainer, action] as [UIView] {
@@ -591,6 +741,16 @@ final class KeyTaoIOSAiPanel: UIView {
     private func addScrollRow(_ buttons: [UIButton]) {
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            scroll.topEdgeEffect.isHidden = true
+            scroll.bottomEdgeEffect.isHidden = true
+            scroll.leftEdgeEffect.isHidden = true
+            scroll.rightEdgeEffect.isHidden = true
+        }
+        #endif
         let row = UIStackView(arrangedSubviews: buttons)
         row.spacing = 6
         row.alignment = .center
@@ -670,7 +830,7 @@ final class KeyTaoIOSAiPanel: UIView {
         config.baseBackgroundColor = colors.softAccentBg
         config.background.cornerRadius = colors.buttonRadius
         config.background.strokeColor = colors.softAccentBorder
-        config.background.strokeWidth = 1.0 / UIScreen.main.scale
+        config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -686,12 +846,12 @@ final class KeyTaoIOSAiPanel: UIView {
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
         config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: size <= 26 ? 11 : 13, weight: .semibold))
-        config.baseForegroundColor = colors.foreground
+        config.baseForegroundColor = colors.buttonFg
         config.baseBackgroundColor = colors.buttonBg
         config.cornerStyle = .capsule
         config.contentInsets = .zero
         config.background.strokeColor = colors.buttonBorder
-        config.background.strokeWidth = 1.0 / UIScreen.main.scale
+        config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
         btn.accessibilityLabel = accessibilityLabel
         btn.setContentHuggingPriority(.required, for: .horizontal)
@@ -722,13 +882,11 @@ final class KeyTaoIOSAiPanel: UIView {
             attributes.font = .systemFont(ofSize: compact ? 12.5 : 13, weight: (selected || prominent) ? .semibold : .medium)
             return attributes
         }
-        configuration.baseForegroundColor = selected ? colors.accentFg : colors.foreground
+        configuration.baseForegroundColor = selected ? colors.accentFg : colors.buttonFg
         configuration.baseBackgroundColor = selected ? colors.accentBg : colors.buttonBg
         configuration.background.cornerRadius = colors.buttonRadius
-        if !selected {
-            configuration.background.strokeColor = colors.buttonBorder
-            configuration.background.strokeWidth = 1.0 / UIScreen.main.scale
-        }
+        configuration.background.strokeColor = selected ? colors.accentBorder : colors.buttonBorder
+        configuration.background.strokeWidth = colors.buttonBorderWidth
         let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
         button.isEnabled = enabled
         button.alpha = enabled ? 1.0 : 0.42

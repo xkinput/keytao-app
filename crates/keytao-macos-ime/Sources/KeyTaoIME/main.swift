@@ -71,27 +71,31 @@ guard inputEngineEnabled() else {
   exit(EXIT_SUCCESS)
 }
 
-let bundleID = Bundle.main.bundleIdentifier ?? KeyTaoInputSource.bundleID
-let connectionName =
-  Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String
-  ?? "\(bundleID)_Connection"
+final class KeyTaoAppDelegate: NSObject, NSApplicationDelegate {
+  private var imkServer: IMKServer?
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    let bundleID = Bundle.main.bundleIdentifier ?? KeyTaoInputSource.bundleID
+    let connectionName =
+      Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String
+      ?? "\(bundleID)_Connection"
+    let server = IMKServer(name: connectionName, bundleIdentifier: bundleID)
+    if server == nil {
+      NSLog("KeyTao: IMKServer returned nil — TIS may not have registered yet")
+    }
+    imkServer = server
+    _ = AccessibilityPermissionHelper.shared
+    _ = KeyTaoExecutableUpdateGuard.shared
+    // Bring the shared runtime up before the first client connects, so librime
+    // initialization never happens inside a synchronous IMKit callback.
+    KeyTaoRuntime.shared.start()
+  }
+}
 
 _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-let imkServer = IMKServer(
-  name: connectionName,
-  bundleIdentifier: bundleID
-)
-if imkServer == nil {
-  NSLog("KeyTao: IMKServer returned nil — TIS may not have registered yet")
-}
-_ = imkServer
-
 let app = NSApplication.shared
+let appDelegate = KeyTaoAppDelegate()
+app.delegate = appDelegate
 app.setActivationPolicy(.accessory)
 app.unhideWithoutActivation()
-_ = AccessibilityPermissionHelper.shared
-_ = KeyTaoExecutableUpdateGuard.shared
-// Bring the shared runtime up before the first client connects, so librime
-// initialization never happens inside a synchronous IMKit callback.
-KeyTaoRuntime.shared.start()
 app.run()

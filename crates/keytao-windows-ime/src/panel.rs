@@ -14,20 +14,63 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use tiny_skia::*;
 
+#[path = "../../keytao-theme/src/ai_sparkle.rs"]
+mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
 use panel_background::{draw_rounded_rect, PanelBackground};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AiPanelBadge {
+    #[default]
+    None,
+    Loading {
+        leading: bool,
+    },
+    Ready {
+        leading: bool,
+    },
+}
+
+impl AiPanelBadge {
+    pub(crate) fn from_state(state: &ImeState) -> Self {
+        if state.prediction_loading {
+            Self::Loading {
+                leading: state.prediction,
+            }
+        } else if state.prediction || state.cloud_start.is_some() {
+            Self::Ready {
+                leading: state.prediction,
+            }
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn is_visible(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn is_loading(self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    fn is_leading(self) -> bool {
+        matches!(self, Self::Loading { leading: true } | Self::Ready { leading: true })
+    }
+}
 
 use crate::{
     color_emoji::{
         composite_premultiplied_rgba, text_clusters, ColorEmojiGlyph, ColorEmojiRasterizer,
     },
     globals::dll_related_dirs,
+    outline_font::{FontData, Metrics, OutlineFont},
 };
 
 // ── Font loader ───────────────────────────────────────────────────────────────
@@ -36,27 +79,48 @@ const FONT_PROBE_SIZE: f32 = 24.0;
 
 pub struct FontSet {
     family: String,
-    fonts: Vec<Arc<fontdue::Font>>,
+    fonts: Vec<Arc<OutlineFont>>,
 }
 
-#[cfg(test)]
-fn font_with_samples(
-    data: &[u8],
-    collection_index: u32,
-    samples: &[char],
-) -> Option<fontdue::Font> {
-    let font = fontdue::Font::from_bytes(
-        data,
-        fontdue::FontSettings {
-            collection_index,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    has_visible_sample(&font, samples).then_some(font)
+impl FontSet {
+    /// First visible glyph in fallback order.
+    pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
+        self.fonts.iter().find_map(|font| {
+            if !font.has_glyph(ch) {
+                return None;
+            }
+            let (metrics, bitmap) = font.rasterize(ch, size);
+            (ch.is_whitespace()
+                || (metrics.width > 0
+                    && metrics.height > 0
+                    && bitmap.iter().any(|alpha| *alpha != 0)))
+            .then_some((metrics, bitmap))
+        })
+    }
 }
 
-fn has_visible_sample(font: &fontdue::Font, samples: &[char]) -> bool {
+/// Mapped pages are shared with GDI and other hosts instead of private memory.
+fn map_font(path: &Path) -> Option<FontData> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: callers pass system fonts only, and Windows refuses to truncate a mapped file.
+    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Arc::new(data))
+}
+
+/// A mapping would block uninstalling or replacing a font that the user installed.
+fn read_font(path: &Path) -> Option<FontData> {
+    Some(Arc::new(std::fs::read(path).ok()?))
+}
+
+fn is_system_font(path: &Path) -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    path.parent().is_some_and(|dir| {
+        dir.as_os_str()
+            .eq_ignore_ascii_case(Path::new(&root).join("Fonts"))
+    })
+}
+
+fn has_visible_sample(font: &OutlineFont, samples: &[char]) -> bool {
     samples.iter().any(|sample| {
         if !font.has_glyph(*sample) {
             return false;
@@ -66,16 +130,10 @@ fn has_visible_sample(font: &fontdue::Font, samples: &[char]) -> bool {
     })
 }
 
-fn load_font_with_samples(path: &str, samples: &[char]) -> Option<fontdue::Font> {
-    let data = std::fs::read(path).ok()?;
+fn load_font_with_samples(path: &str, samples: &[char]) -> Option<OutlineFont> {
+    let data = map_font(Path::new(path))?;
     for collection_index in 0..16 {
-        let Ok(font) = fontdue::Font::from_bytes(
-            data.as_slice(),
-            fontdue::FontSettings {
-                collection_index,
-                ..Default::default()
-            },
-        ) else {
+        let Some(font) = OutlineFont::new(Arc::clone(&data), collection_index) else {
             if collection_index == 0 {
                 tracing::debug!("rejected unreadable font: {path}");
             }
@@ -115,19 +173,15 @@ pub fn load_font(family: Option<&str>) -> Option<Arc<FontSet>> {
         }) else {
             continue;
         };
-        if let Some(font) = database
-            .with_face_data(id, |data, index| {
-                fontdue::Font::from_bytes(
-                    data,
-                    fontdue::FontSettings {
-                        collection_index: index,
-                        ..Default::default()
-                    },
-                )
-                .ok()
-            })
-            .flatten()
-        {
+        let Some((fontdb::Source::File(path), index)) = database.face_source(id) else {
+            continue;
+        };
+        let data = if is_system_font(&path) {
+            map_font(&path)
+        } else {
+            read_font(&path)
+        };
+        if let Some(font) = data.and_then(|data| OutlineFont::new(data, index)) {
             fonts.push(Arc::new(font));
         }
     }
@@ -196,7 +250,7 @@ fn load_font_set() -> Option<FontSet> {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
-type RasterizedGlyph = (fontdue::Metrics, Arc<[u8]>);
+type RasterizedGlyph = (Metrics, Arc<[u8]>);
 
 const MAX_MONO_GLYPHS: usize = 1024;
 const MAX_COLOR_GLYPHS: usize = 256;
@@ -282,6 +336,7 @@ impl PanelRenderer {
             preedit_caret,
             None,
             None,
+            AiPanelBadge::None,
         )
     }
 
@@ -295,6 +350,7 @@ impl PanelRenderer {
         preedit_caret: Option<usize>,
         hovered: Option<PanelClick>,
         pressed: Option<PanelClick>,
+        ai_badge: AiPanelBadge,
     ) -> RenderedPanel {
         let mut theme = scaled_candidate_panel(theme);
         let scale = scale_candidate_ui_metrics(&mut theme, scale);
@@ -379,6 +435,67 @@ impl PanelRenderer {
                 .max(content_height + option_pad_y * 2.0)
         };
         let option_height = padded_height(row_content_height);
+        let show_ai_badge = ai_badge.is_visible();
+        let ai_phase = ai_badge.is_loading().then(ai_sparkle::ai_sparkle_phase);
+        let ai_color = ai_sparkle::ai_accent_color(&theme);
+        if ai_badge.is_loading() && model.candidates.is_empty() && model.preedit.is_none() {
+            let pill_h = (option_height + panel_pad_top + panel_pad_bottom)
+                .ceil()
+                .max(1.0) as u32;
+            let pill_w = (pill_h as f32 + 8.0 * scale).ceil().max(1.0) as u32;
+            let Some(mut pm) = Pixmap::new(pill_w, pill_h) else {
+                return RenderedPanel::empty();
+            };
+            pm.fill(Color::from_rgba8(0, 0, 0, 0));
+            self.background.borrow_mut().draw(
+                &mut pm,
+                theme.panel.background_image.as_deref(),
+                pill_h as f32 * 0.5,
+                theme.panel.background,
+                theme.panel.border_color,
+                theme.panel.border_width,
+                None,
+                theme.panel.material,
+            );
+            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            ai_sparkle::draw_ai_sparkle(
+                &mut pm,
+                pill_w as f32 * 0.5,
+                pill_h as f32 * 0.5,
+                icon_size,
+                ai_color,
+                ai_phase,
+            );
+            let (pm, inset) = self.with_panel_shadow(pm, pill_h as f32 * 0.5, theme.panel.shadow, scale);
+            let (width, height) = (pm.width(), pm.height());
+            let mut out = pm.take();
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            return RenderedPanel {
+                pixels: out,
+                width,
+                height,
+                hit_areas: PanelHitAreas::default(),
+                shadow_inset: inset,
+            };
+        }
+        let ai_badge_slot = if show_ai_badge { 24.0 * scale } else { 0.0 };
+        let ai_divider_w = scale.max(1.0);
+        let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
+            panel_gap + ai_divider_w + panel_gap
+        } else {
+            0.0
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let ai_leading = show_ai_badge
+            && ai_badge.is_leading()
+            && model.orientation == PanelOrientation::Horizontal;
         let option_heights = (model.orientation == PanelOrientation::Vertical).then(|| {
             measurements
                 .iter()
@@ -394,19 +511,28 @@ impl PanelRenderer {
             nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
         };
         let has_preedit = model.preedit.is_some();
+        let vertical_ai_header =
+            show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let header_row_height = if has_preedit {
-            if nav_in_header {
+            let base = if nav_in_header {
                 preedit_size.max(nav_button)
             } else {
                 preedit_size
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_slot)
+            } else {
+                base
             }
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
         let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit {
+        let preedit_height = if has_preedit || vertical_ai_header {
             header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
         } else {
             0.0
@@ -432,8 +558,10 @@ impl PanelRenderer {
         let natural_widths: Vec<_> = measurements.iter().map(|measure| measure.width).collect();
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let count = natural_widths.len();
-            let budget =
-                inner_width - navigation_space(count) - count.saturating_sub(1) as f32 * panel_gap;
+            let budget = inner_width
+                - navigation_space(count)
+                - ai_horizontal_extra
+                - count.saturating_sub(1) as f32 * panel_gap;
             if natural_widths.iter().sum::<f32>() <= budget {
                 natural_widths
             } else {
@@ -481,11 +609,16 @@ impl PanelRenderer {
             .map(|preedit| self.text_width(preedit, preedit_size))
             .unwrap_or(0.0);
         let header_width = if has_preedit {
-            if nav_in_header {
-                preedit_width + panel_gap + nav_width
-            } else {
-                preedit_width
+            let mut width = preedit_width;
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                width += panel_gap + ai_badge_slot;
             }
+            if nav_in_header {
+                width += panel_gap + nav_width;
+            }
+            width
+        } else if vertical_ai_header {
+            ai_badge_slot
         } else {
             0.0
         };
@@ -512,7 +645,7 @@ impl PanelRenderer {
             let candidate_width =
                 option_widths.iter().sum::<f32>() + count.saturating_sub(1) as f32 * panel_gap;
             (
-                candidate_width + navigation_space(count),
+                candidate_width + ai_horizontal_extra + navigation_space(count),
                 preedit_height + option_height,
             )
         };
@@ -558,6 +691,8 @@ impl PanelRenderer {
                     .map(|index| (index, bgra(preedit_caret_color(theme.candidate.foreground)))),
             );
             y += preedit_height;
+        } else if vertical_ai_header {
+            y += preedit_height;
         }
 
         let header_right_x = panel_pad_left
@@ -565,9 +700,14 @@ impl PanelRenderer {
                 .max(header_width)
                 .max((theme.panel.min_width - panel_pad_left - panel_pad_right).max(0.0))
                 .min(inner_width);
+        let candidates_pad_x = if ai_leading {
+            panel_pad_left + ai_badge_slot + ai_divider_slot
+        } else {
+            panel_pad_left
+        };
         let mut hit_areas = layout(&PanelGeometry {
             vertical: model.orientation == PanelOrientation::Vertical,
-            pad_x: panel_pad_left,
+            pad_x: candidates_pad_x,
             top: y,
             gap: panel_gap,
             option_widths: &option_widths,
@@ -580,6 +720,62 @@ impl PanelRenderer {
                 .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
         });
         let last_visible = option_widths.iter().rposition(|width| *width > 0.0);
+        if show_ai_badge && model.orientation == PanelOrientation::Horizontal && !ai_leading {
+            for rect in hit_areas
+                .previous_page
+                .iter_mut()
+                .chain(hit_areas.next_page.iter_mut())
+            {
+                rect.x += ai_horizontal_extra;
+            }
+        }
+        let draw_divider = |pm: &mut Pixmap, x: f32, cy: f32| {
+            let h = (option_height * 0.56).max(12.0 * scale);
+            let color = RgbaColor {
+                red: theme.candidate.foreground.red,
+                green: theme.candidate.foreground.green,
+                blue: theme.candidate.foreground.blue,
+                alpha: 38,
+            };
+            draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
+        };
+        if show_ai_badge {
+            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            if model.orientation == PanelOrientation::Vertical {
+                let cy = panel_pad_top + header_row_height * 0.5;
+                let cx = if vertical_ai_header {
+                    panel_pad_left + ai_badge_slot * 0.5
+                } else if nav_in_header {
+                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                } else {
+                    header_right_x - ai_badge_slot * 0.5
+                };
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            } else if ai_leading {
+                let cy = y + option_height * 0.5;
+                ai_sparkle::draw_ai_sparkle(
+                    &mut pm,
+                    panel_pad_left + ai_badge_slot * 0.5,
+                    cy,
+                    icon_size,
+                    ai_color,
+                    ai_phase,
+                );
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
+                }
+            } else {
+                let cy = y + option_height * 0.5;
+                let tail_x = last_visible
+                    .map(|idx| hit_areas.candidates[idx].x + hit_areas.candidates[idx].width)
+                    .unwrap_or(panel_pad_left);
+                if !model.candidates.is_empty() {
+                    draw_divider(&mut pm, tail_x + panel_gap, cy);
+                }
+                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
+                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+            }
+        }
         for (index, ((candidate, measure), rect)) in model
             .candidates
             .iter()
@@ -995,8 +1191,7 @@ impl PanelRenderer {
         self.fonts
             .fonts
             .iter()
-            .filter_map(|font| font.horizontal_line_metrics(size))
-            .map(|metrics| metrics.new_line_size)
+            .map(|font| font.horizontal_line_metrics(size).new_line_size)
             .fold(size * 1.25, f32::max)
     }
 
@@ -1243,20 +1438,10 @@ impl PanelRenderer {
         if let Some(cached) = self.glyph_cache.borrow().get(&key) {
             return cached.clone();
         }
-        let glyph = self.fonts.fonts.iter().find_map(|font| {
-            if !font.has_glyph(ch) {
-                return None;
-            }
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            if ch.is_whitespace()
-                || (metrics.width > 0
-                    && metrics.height > 0
-                    && bitmap.iter().any(|alpha| *alpha != 0))
-            {
-                return Some((metrics, Arc::from(bitmap)));
-            }
-            None
-        });
+        let glyph = self
+            .fonts
+            .rasterize(ch, size)
+            .map(|(metrics, bitmap)| (metrics, Arc::from(bitmap)));
         let mut cache = self.glyph_cache.borrow_mut();
         if cache.len() >= MAX_MONO_GLYPHS {
             cache.clear();
@@ -1321,7 +1506,7 @@ fn text_block_lines(text: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
-// fontdue does not shape emoji sequences; isolated modifiers render as missing-glyph boxes.
+// Emoji sequences are not shaped here; isolated modifiers render as missing-glyph boxes.
 fn is_zero_width_emoji_component(ch: char) -> bool {
     matches!(
         ch,
@@ -1416,45 +1601,50 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
     } else {
         state.cloud_start
     };
+    let candidates: Vec<ThemeCandidate> = state
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let is_cloud = cloud_start.is_some_and(|start| index >= start);
+            let comment = candidate.comment.clone().or_else(|| {
+                if !is_cloud {
+                    None
+                } else if candidate.replace.is_some() && Some(index) == cloud_start {
+                    Some("Tab".into())
+                } else {
+                    None
+                }
+            });
+            ThemeCandidate {
+                text: candidate.text.clone(),
+                comment,
+                replace: candidate.replace.clone(),
+                delete_chars: candidate.delete_chars,
+                replace_tail: candidate.replace_tail.clone(),
+            }
+        })
+        .collect();
+    let loading_only = state.prediction_loading && cloud_start.is_none() && state.candidates.is_empty();
     CandidatePanelInput {
         preedit: if embedded {
             String::new()
         } else {
             preedit_with_caret(state)
         },
-        candidates: state
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| {
-                let is_cloud = cloud_start.is_some_and(|start| index >= start);
-                let comment = candidate.comment.clone().or_else(|| {
-                    if !is_cloud {
-                        None
-                    } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                        Some("☁ Tab".into())
-                    } else {
-                        Some("☁".into())
-                    }
-                });
-                ThemeCandidate {
-                    text: candidate.text.clone(),
-                    comment,
-                    replace: candidate.replace.clone(),
-                    delete_chars: candidate.delete_chars,
-                    replace_tail: candidate.replace_tail.clone(),
-                }
-            })
-            .collect(),
+        candidates,
         highlighted_candidate_index: state.highlighted_candidate_index,
-        page: state.page,
-        is_last_page: state.is_last_page,
+        page: if loading_only { 0 } else { state.page },
+        is_last_page: loading_only || state.is_last_page,
         select_keys: state.select_keys.clone(),
     }
 }
 
 /// `ImeState::cursor` counts Unicode scalar values.
 fn preedit_with_caret(state: &ImeState) -> String {
+    if state.preedit.is_empty() {
+        return String::new();
+    }
     let mut text = state.preedit.clone();
     let byte = state
         .preedit
@@ -2047,6 +2237,17 @@ mod tests {
     }
 
     #[test]
+    fn loading_only_state_leaves_preedit_empty_when_not_embedded() {
+        let mut state = ImeState::empty();
+        state.prediction_loading = true;
+
+        let input = state_to_panel_input(&state, false);
+        assert!(input.preedit.is_empty());
+        assert!(input.candidates.is_empty());
+        assert!(input.is_last_page);
+    }
+
+    #[test]
     fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
         let renderer = PanelRenderer::new(load_font(None).expect("load Windows candidate fonts"));
         for (background, foreground) in [
@@ -2156,12 +2357,15 @@ mod tests {
             }) else {
                 continue;
             };
-            let expected = database
-                .with_face_data(id, |data, index| {
-                    super::font_with_samples(data, index, &['中', '候'])
-                })
-                .flatten()
+            let (source, index) = database.face_source(id).expect("selected face source");
+            let fontdb::Source::File(path) = source else {
+                panic!("system face without a file: {family}");
+            };
+            assert!(super::is_system_font(&path), "{}", path.display());
+            let expected = super::read_font(&path)
+                .and_then(|data| super::OutlineFont::new(data, index))
                 .expect("load selected Windows face");
+            assert!(super::has_visible_sample(&expected, &['中', '候']));
             let requested = format!("Missing KeyTao Font, {family}");
             let selected = load_font(Some(&requested)).expect("load theme font family");
             assert_eq!(selected.family, requested);

@@ -28,7 +28,10 @@ use xim::{
 use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
-    panel::{load_font, x11_panel_position, x11_panel_visual, PanelRenderer},
+    panel::{
+        load_font, x11_monitor_rect_for_point, x11_panel_position_for_caret, x11_panel_visual,
+        PanelRenderer,
+    },
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
 };
@@ -327,9 +330,32 @@ impl KeyTaoHandler {
             return;
         };
         let state = owner.session.peek_state();
-        if state.prediction || state.cloud_start.is_some() {
+        if state.prediction || state.cloud_start.is_some() || state.prediction_loading {
+            self.draw_composition(&state);
+        } else if self.panel_visible && state.preedit.is_empty() && state.candidates.is_empty() {
+            self.hide_panel();
+        }
+    }
+
+    fn tick_prediction_animation(&mut self) {
+        if !self.panel_visible {
+            return;
+        }
+        let Some(owner) = &self.panel_owner else {
+            return;
+        };
+        let state = owner.session.peek_state();
+        if state.prediction_loading {
             self.draw_composition(&state);
         }
+    }
+
+    fn is_prediction_loading(&self) -> bool {
+        self.panel_visible
+            && self
+                .panel_owner
+                .as_ref()
+                .is_some_and(|owner| owner.session.peek_state().prediction_loading)
     }
 
     /// Drop the candidate window a librime reload just invalidated.
@@ -376,11 +402,18 @@ impl KeyTaoHandler {
             .renderer
             .as_ref()
             .map_or(0, PanelRenderer::screen_margin);
-        let (x, y) = x11_panel_position(
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
             (x, y),
+            (self.screen_width, self.screen_height),
+        );
+        let (x, y) = x11_panel_position_for_caret(
+            (x, y),
+            0,
             (w, h),
             inset,
-            (self.screen_width, self.screen_height),
+            monitor,
             margin,
             PANEL_CARET_GAP,
         );
@@ -465,7 +498,7 @@ impl KeyTaoHandler {
         }
         // Under both offered styles the preedit lives in this window, so a
         // composition without candidates still has to be visible.
-        if state.preedit.is_empty() && state.candidates.is_empty() {
+        if state.preedit.is_empty() && state.candidates.is_empty() && !state.prediction_loading {
             if !self.mode_hint_active() {
                 self.hide_panel();
             }
@@ -683,20 +716,26 @@ impl KeyTaoHandler {
         Ok(())
     }
 
-    /// Milliseconds until the mode hint expires, or -1 when none is showing.
+    /// Milliseconds until the next timer expires, or -1 when none is active.
     fn poll_timeout_ms(&self) -> i32 {
-        let Some(deadline) = self.mode_hint_until else {
-            return if self.deployment_text.is_some() {
-                250
-            } else {
-                -1
-            };
+        let mut timeout = match self.mode_hint_until {
+            Some(deadline) => {
+                let now = Instant::now();
+                if deadline <= now {
+                    0
+                } else {
+                    (deadline - now).as_millis().min(i32::MAX as u128) as i32
+                }
+            }
+            None => -1,
         };
-        let now = Instant::now();
-        if deadline <= now {
-            return 0;
+        if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
+            timeout = 50;
         }
-        (deadline - now).as_millis().min(i32::MAX as u128) as i32
+        if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
+            timeout = 250;
+        }
+        timeout
     }
 
     fn expire_mode_hint(&mut self) {
@@ -1152,6 +1191,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
 
         handler.refresh_deployment_hint();
         handler.expire_mode_hint();
+        handler.tick_prediction_animation();
         if let Err(e) = conn.flush() {
             tracing::warn!("X11 flush error: {e}");
         }

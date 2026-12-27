@@ -1,0 +1,219 @@
+import assert from "node:assert/strict"
+import crypto from "node:crypto"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import {
+  RELEASE_INDEX_KEY,
+  compareSemver,
+  computeLatestTrackTags,
+  parseAppReleaseTag,
+  selectReleasesToMirror,
+  syncAppReleaseCdn,
+} from "./sync-release-cdn.mjs"
+
+function createMemoryStorage(cdnBaseUrl = "https://dl.keytao.rea.ink") {
+  const objects = new Map()
+  const deleted = []
+  return {
+    cdnBaseUrl,
+    objects,
+    deleted,
+    async headObject(key) {
+      const obj = objects.get(key)
+      if (!obj) return null
+      return { size: obj.buffer.length, sha256: obj.sha256 }
+    },
+    async getJson(key) {
+      const obj = objects.get(key)
+      if (!obj) return null
+      return JSON.parse(obj.buffer.toString("utf8"))
+    },
+    async putFile(key, localPath, options = {}) {
+      const buffer = fs.readFileSync(localPath)
+      objects.set(key, {
+        buffer,
+        sha256: options.sha256 || crypto.createHash("sha256").update(buffer).digest("hex"),
+        contentType: options.contentType,
+        cacheControl: options.cacheControl,
+      })
+    },
+    async putJson(key, data, options = {}) {
+      const buffer = Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8")
+      objects.set(key, {
+        buffer,
+        sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
+        contentType: "application/json; charset=utf-8",
+        cacheControl: options.cacheControl,
+      })
+    },
+    async listKeys(prefix) {
+      return [...objects.keys()].filter(key => key.startsWith(prefix))
+    },
+    async deleteObject(key) {
+      deleted.push(key)
+      objects.delete(key)
+    },
+  }
+}
+
+test("parses flutter and exact release tags and orders SemVer prereleases accurately", () => {
+  const flutterStable = parseAppReleaseTag("v2.4.0")
+  const flutterAlpha9 = parseAppReleaseTag("v2.4.0-alpha.9")
+  const flutterAlpha10 = parseAppReleaseTag("v2.4.0-alpha.10")
+  const exactAlpha = parseAppReleaseTag("exact-v6.0.0-alpha.2")
+
+  assert.equal(flutterStable.runtime, "flutter")
+  assert.equal(flutterStable.prerelease, false)
+  assert.equal(exactAlpha.runtime, "exact")
+  assert.equal(exactAlpha.version, "6.0.0-alpha.2")
+  assert.equal(parseAppReleaseTag("nightly"), null)
+
+  assert.ok(compareSemver(flutterAlpha10.semver, flutterAlpha9.semver) > 0)
+  assert.ok(compareSemver(flutterStable.semver, flutterAlpha10.semver) > 0)
+})
+
+test("selectReleasesToMirror always includes highest stable and alpha per runtime even past backfillLimit", () => {
+  const githubReleases = [
+    ...Array.from({ length: 10 }, (_, idx) => ({
+      tag_name: `v2.5.0-alpha.${10 - idx}`,
+      draft: false,
+    })),
+    { tag_name: "v2.4.2", draft: false },
+    { tag_name: "exact-v6.0.0-alpha.3", draft: false },
+    { tag_name: "v2.3.0", draft: false },
+    { tag_name: "v2.1.0", draft: false },
+  ]
+  const selected = selectReleasesToMirror(githubReleases, 2).map(item => item.info.tag)
+  assert.ok(selected.includes("v2.5.0-alpha.10"), "includes highest flutter alpha")
+  assert.ok(selected.includes("v2.4.2"), "includes highest flutter stable even beyond top 2")
+  assert.ok(selected.includes("v2.3.0"), "includes second recent flutter stable")
+  assert.ok(selected.includes("exact-v6.0.0-alpha.3"), "includes highest exact alpha")
+  assert.ok(!selected.includes("v2.1.0"), "skips superseded 3rd older stable")
+})
+
+test("uploads local release build artifacts to R2 and updates releases/app/index.json", async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-sync-rel-test-"))
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }))
+
+  const dmgBytes = Buffer.from("macos-arm64-dmg-payload")
+  const exeBytes = Buffer.from("windows-x64-exe-payload")
+  fs.writeFileSync(path.join(tempDir, "keytao-app-2.4.0-macos-arm64.dmg"), dmgBytes)
+  fs.writeFileSync(path.join(tempDir, "keytao-app-2.4.0-windows-x64-setup.exe"), exeBytes)
+  fs.writeFileSync(path.join(tempDir, "unrelated-notes.txt"), "ignored")
+
+  const storage = createMemoryStorage()
+  // Seed an earlier exact alpha release in existing index.json
+  await storage.putJson(RELEASE_INDEX_KEY, {
+    schemaVersion: 1,
+    releases: [
+      {
+        tag: "exact-v6.0.0-alpha.5",
+        version: "6.0.0-alpha.5",
+        runtime: "exact",
+        prerelease: true,
+        publishedAt: "2026-12-20T00:00:00Z",
+        releaseUrl: "https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.5",
+        assets: [
+          {
+            name: "keytao-exact-6.0.0-alpha.5-windows-x64-setup.exe",
+            size: 12,
+            sha256: "a".repeat(64),
+            key: "releases/app/exact-v6.0.0-alpha.5/keytao-exact-6.0.0-alpha.5-windows-x64-setup.exe",
+            url: "https://dl.keytao.rea.ink/releases/app/exact-v6.0.0-alpha.5/keytao-exact-6.0.0-alpha.5-windows-x64-setup.exe",
+          },
+        ],
+      },
+    ],
+  })
+
+  const mockFetch = async () =>
+    new Response(
+      JSON.stringify([
+        {
+          tag_name: "v2.4.0",
+          name: "KeyTao (Flutter) v2.4.0",
+          draft: false,
+          prerelease: false,
+          published_at: "2026-12-26T10:00:00Z",
+          html_url: "https://github.com/xkinput/keytao-app/releases/tag/v2.4.0",
+          assets: [],
+        },
+      ]),
+      { status: 200 }
+    )
+
+  const index = await syncAppReleaseCdn({
+    storage,
+    repo: "xkinput/keytao-app",
+    tag: "v2.4.0",
+    assetsDir: tempDir,
+    syncIndex: true,
+    fetchImpl: mockFetch,
+    now: () => "2026-12-26T12:00:00Z",
+  })
+
+  assert.deepEqual(index.latest, {
+    flutter: { stable: "v2.4.0", alpha: "v2.4.0" },
+    exact: { stable: null, alpha: "exact-v6.0.0-alpha.5" },
+  })
+  const uploadedRel = index.releases.find(r => r.tag === "v2.4.0")
+  assert.ok(uploadedRel)
+  assert.equal(uploadedRel.assets.length, 2)
+  assert.equal(
+    uploadedRel.assets[0].sha256,
+    crypto.createHash("sha256").update(dmgBytes).digest("hex")
+  )
+  assert.equal(
+    uploadedRel.assets[0].url,
+    "https://dl.keytao.rea.ink/releases/app/v2.4.0/keytao-app-2.4.0-macos-arm64.dmg"
+  )
+  assert.ok(storage.objects.has("releases/app/v2.4.0/keytao-app-2.4.0-macos-arm64.dmg"))
+  assert.ok(storage.objects.has("releases/app/v2.4.0/keytao-app-2.4.0-windows-x64-setup.exe"))
+  assert.deepEqual(computeLatestTrackTags(index.releases), index.latest)
+})
+
+test("prunes superseded older alphas and excess historical releases from R2 after updating index.json", async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-prune-rel-test-"))
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(tempDir, "keytao-app-2.4.0-macos-arm64.dmg"), "v240")
+
+  const storage = createMemoryStorage()
+  const seedTags = ["v2.1.0", "v2.2.0", "v2.3.0", "v2.4.0-alpha.1", "v2.5.0-alpha.1", "v2.5.0-alpha.2", "v2.5.0-alpha.3"]
+  const seededReleases = []
+  for (const tag of seedTags) {
+    const parsed = parseAppReleaseTag(tag)
+    const key = `releases/app/${tag}/keytao-app-${parsed.version}-macos-arm64.dmg`
+    storage.objects.set(key, { buffer: Buffer.from(tag), sha256: "a".repeat(64) })
+    seededReleases.push({
+      tag,
+      version: parsed.version,
+      runtime: "flutter",
+      prerelease: parsed.prerelease,
+      publishedAt: "2026-12-01T00:00:00Z",
+      releaseUrl: `https://github.com/xkinput/keytao-app/releases/tag/${tag}`,
+      assets: [{ name: `keytao-app-${parsed.version}-macos-arm64.dmg`, size: 4, sha256: "a".repeat(64), key, url: `https://dl.keytao.rea.ink/${key}` }],
+    })
+  }
+  await storage.putJson(RELEASE_INDEX_KEY, { schemaVersion: 1, releases: seededReleases })
+
+  const index = await syncAppReleaseCdn({
+    storage,
+    repo: "xkinput/keytao-app",
+    tag: "v2.4.0",
+    assetsDir: tempDir,
+    syncIndex: true,
+    fetchImpl: async () => new Response("[]", { status: 200 }),
+  })
+
+  const keptTags = index.releases.map(r => r.tag)
+  // Keep top 2 stables (v2.4.0, v2.3.0) + top 2 newer alphas (v2.5.0-alpha.3, v2.5.0-alpha.2)
+  assert.deepEqual(keptTags, ["v2.5.0-alpha.3", "v2.5.0-alpha.2", "v2.4.0", "v2.3.0"])
+  assert.ok(!storage.objects.has("releases/app/v2.4.0-alpha.1/keytao-app-2.4.0-alpha.1-macos-arm64.dmg"))
+  assert.ok(!storage.objects.has("releases/app/v2.1.0/keytao-app-2.1.0-macos-arm64.dmg"))
+  assert.ok(!storage.objects.has("releases/app/v2.2.0/keytao-app-2.2.0-macos-arm64.dmg"))
+  assert.ok(!storage.objects.has("releases/app/v2.5.0-alpha.1/keytao-app-2.5.0-alpha.1-macos-arm64.dmg"))
+  assert.ok(storage.objects.has("releases/app/v2.3.0/keytao-app-2.3.0-macos-arm64.dmg"))
+  assert.ok(storage.objects.has("releases/app/v2.5.0-alpha.3/keytao-app-2.5.0-alpha.3-macos-arm64.dmg"))
+})

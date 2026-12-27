@@ -329,7 +329,9 @@ pub fn client_preedit<'a>(
 }
 
 pub fn panel_has_composition(state: &ImeState, ui: &keytao_theme::UiTheme) -> bool {
-    (!state.candidates.is_empty() && (!ui.hide_candidate_panel || state.is_package_switcher()))
+    state.prediction_loading
+        || (!state.candidates.is_empty()
+            && (!ui.hide_candidate_panel || state.is_package_switcher() || state.prediction))
         || (!ui.effective_embedded_composition() && !state.preedit.is_empty())
 }
 

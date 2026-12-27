@@ -1204,6 +1204,49 @@ do {
     expect(primaryExtreme <= 16.0, true, "extreme scale is capped at 16pt")
 }
 
+// Clipboard suggestion single-offer, persistence, dismissal, and expiry parity with Android
+do {
+    let suiteName = "ink.rea.keytao.tests.clipboard.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)
+    defer { defaults?.removePersistentDomain(forName: suiteName) }
+
+    var tracker = KeyTaoClipboardSuggestionTracker()
+    let first = tracker.evaluateOffer(text: "验证码 123456", changeCount: 7, now: 1000, timeoutSec: 30, enabled: true)
+    expect(first?.text, "验证码 123456", "fresh clipboard text is offered once")
+    expect(first?.copiedAt, 1000, "fresh clipboard offer records observation timestamp")
+    tracker.save(to: defaults)
+
+    // Reopening the keyboard extension reloads persisted tracker state and must not re-offer the same item.
+    var reloaded = KeyTaoClipboardSuggestionTracker()
+    reloaded.load(from: defaults)
+    let second = reloaded.evaluateOffer(text: "验证码 123456", changeCount: 7, now: 1005, timeoutSec: 30, enabled: true)
+    expect(second == nil, true, "reloading keyboard extension does not re-offer already offered clipboard item")
+    expect(reloaded.observedAt, 1000, "reloaded tracker preserves original observation timestamp")
+
+    // Observing without offering (e.g. opening clipboard panel) records timestamp; after timeout it must not offer.
+    let manualObservedAt = reloaded.observe(text: "稍后粘贴", changeCount: 8, now: 2000)
+    expect(manualObservedAt, 2000, "manual observe records timestamp for new changeCount")
+    let expired = reloaded.evaluateOffer(text: "稍后粘贴", changeCount: 8, now: 2035, timeoutSec: 30, enabled: true)
+    expect(expired == nil, true, "expired clipboard item is not offered after timeoutSec")
+
+    // New copy resets observation and is offered once; dismiss prevents re-offer.
+    let fresh = reloaded.evaluateOffer(text: "新复制内容", changeCount: 9, now: 2100, timeoutSec: 30, enabled: true)
+    expect(fresh?.text, "新复制内容", "new changeCount is offered")
+    reloaded.markDismissedCurrent()
+    reloaded.save(to: defaults)
+    var afterDismiss = KeyTaoClipboardSuggestionTracker()
+    afterDismiss.load(from: defaults)
+    expect(afterDismiss.evaluateOffer(text: "新复制内容", changeCount: 9, now: 2102, timeoutSec: 30, enabled: true) == nil, true, "dismissed item is never re-offered")
+
+    // Same changeCount after reboot with different text is treated as new.
+    let differentText = afterDismiss.evaluateOffer(text: "重启后的新内容", changeCount: 9, now: 2110, timeoutSec: 30, enabled: true)
+    expect(differentText?.text, "重启后的新内容", "different text fingerprint with same changeCount is treated as new")
+
+    // Blank or disabled never offers.
+    expect(afterDismiss.evaluateOffer(text: "   \n", changeCount: 10, now: 2120, timeoutSec: 30, enabled: true) == nil, true, "blank text is never offered")
+    expect(afterDismiss.evaluateOffer(text: "关闭建议", changeCount: 11, now: 2120, timeoutSec: 30, enabled: false) == nil, true, "disabled setting never offers")
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {
