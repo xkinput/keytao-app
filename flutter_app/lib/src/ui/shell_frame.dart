@@ -12,6 +12,7 @@ import 'components/components.dart';
 import 'features/about/logs_page.dart';
 import 'login.dart';
 import 'menus.dart';
+import 'shell_cover.dart';
 import 'widgets.dart';
 
 extension PageIcon on AppPage {
@@ -108,11 +109,13 @@ class _SubPageRoute extends PageRoute<void>
 
   @override
   Widget buildContent(BuildContext context) {
-    final page = ListenableBuilder(
-      listenable: app,
-      builder: (context, _) => ShellFrame(
-        controller: app,
-        child: Builder(builder: builder),
+    final page = CoveredPage(
+      child: ListenableBuilder(
+        listenable: app,
+        builder: (context, _) => ShellFrame(
+          controller: app,
+          child: Builder(builder: builder),
+        ),
       ),
     );
     // The shortcuts of the main pages end at their route. The macOS menu bar

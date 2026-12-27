@@ -715,7 +715,9 @@ class _ToastHostState extends State<ToastHost> {
     final bars = [
       for (final dock in _docks)
         if (dock.context.findRenderObject()
-            case RenderBox(hasSize: true, :final size) && final box
+                // The bar of a page below another one is no part of the tree.
+                case RenderBox(attached: true, hasSize: true, :final size) &&
+                final box
             when size.height > 0)
           box.localToGlobal(Offset.zero, ancestor: host) & size,
     ]..sort((a, b) => b.top.compareTo(a.top));
