@@ -23,8 +23,9 @@ Future<KeyboardController> _open(
   Size size = const Size(700, 1100),
 }) async {
   final c = KeyboardController();
-  await openSections(tester, c, size);
-  await press(tester, byKey('mobile-toolbar-editor-button'));
+  await openApp(tester, c, size, page: AppPage.settings);
+  await press(tester, byKey('settings-page-工具栏、剪贴板与语音'));
+  await press(tester, byKey('settings-toolbar-editor-button'));
   expect(byKey('mobile-toolbar-editor-page'), findsOneWidget);
   return c;
 }

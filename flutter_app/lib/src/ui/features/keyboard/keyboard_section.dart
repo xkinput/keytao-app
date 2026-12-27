@@ -12,13 +12,11 @@ import '../../components/components.dart';
 import 'keyboard_editor.dart';
 import 'keyboard_library_page.dart';
 import 'keyboard_pictures.dart';
-import 'toolbar_buttons.dart';
-import 'toolbar_editor.dart';
 
 export 'feedback_section.dart';
 
 /// 键盘 on the skin page: the keyboards and, on phones and tablets, their
-/// switches and the toolbar.
+/// switches.
 class KeyboardSection extends StatelessWidget {
   const KeyboardSection({
     super.key,
@@ -37,22 +35,6 @@ class KeyboardSection extends StatelessWidget {
       _Keyboards(controller: controller),
       if (!boardsOnly && controller.isMobile) ...[
         _Switches(controller: controller),
-        SettingGroup(
-          title: '候选工具栏',
-          children: [
-            SettingTile.action(
-              key: const ValueKey('mobile-toolbar-editor-button'),
-              label: '自定义工具栏',
-              description: mobileToolbarSummary(
-                controller.mobileToolbarButtons,
-              ),
-              onPress: _settingsReady(controller)
-                  ? () =>
-                        showMobileToolbarEditor(context, controller: controller)
-                  : null,
-            ),
-          ],
-        ),
         _Reset(controller: controller),
       ],
     ],
