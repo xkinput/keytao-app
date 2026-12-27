@@ -7,7 +7,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart' show errorText;
 import '../../../app/options.dart';
+import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../skin/pinned_columns.dart';
 
 /// Text with a heading for a part that has its own licence.
 typedef LicencePart = ({String? heading, String text});
@@ -56,6 +58,23 @@ String _reflow(String block) {
     last = text;
   }
   return out.toString();
+}
+
+/// The name of the licence with this [text], null for a text of its own.
+@visibleForTesting
+String? licenceKind(String text) {
+  final words = text.replaceAll(RegExp(r'\s+'), ' ');
+  bool has(String part) => words.contains(part);
+  if (has('Apache License')) return 'Apache-2.0';
+  if (has('Mozilla Public License')) return 'MPL-2.0';
+  if (has('Permission is hereby granted, free of charge')) return 'MIT';
+  if (has('Permission to use, copy, modify, and/or distribute')) return 'ISC';
+  if (has('Redistribution and use in source and binary forms')) {
+    return has('Neither the name') || has('may not be used to endorse')
+        ? 'BSD-3-Clause'
+        : 'BSD-2-Clause';
+  }
+  return null;
 }
 
 /// Name, licence and text of what KeyTao ships beside Dart packages.
@@ -154,22 +173,30 @@ class _LicenceText extends StatelessWidget {
   Widget build(BuildContext context) => SelectionArea(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s8,
+      spacing: AppSpace.s16,
       children: [
-        for (final part in parts) ...[
-          if (part.heading case final heading?)
-            Text(heading, style: AppType.strong),
-          Text(
-            part.text.trim(),
-            style: AppType.caption.copyWith(
-              color: AppPalette.of(context).muted,
-            ),
+        for (final part in parts)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s8,
+            children: [
+              if (part.heading case final heading?)
+                Text(heading, style: AppType.strong),
+              Text(
+                part.text.trim(),
+                style: AppType.caption.copyWith(
+                  color: AppPalette.of(context).muted,
+                ),
+              ),
+            ],
           ),
-        ],
       ],
     ),
   );
 }
+
+/// The licences of one package.
+typedef _Package = ({String name, String? kind, List<String> paragraphs});
 
 /// The licences of all packages in the App, as Flutter collects them.
 class LicencesPage extends StatefulWidget {
@@ -180,197 +207,220 @@ class LicencesPage extends StatefulWidget {
 }
 
 class _LicencesPageState extends State<LicencesPage> {
-  late final Future<Map<String, List<LicenseEntry>>> _packages = _collect();
+  late final Future<List<_Package>> _packages = _collect();
   String? _chosen;
 
-  static Future<Map<String, List<LicenseEntry>>> _collect() async {
-    final packages = <String, List<LicenseEntry>>{};
+  static Future<List<_Package>> _collect() async {
+    final packages = <String, List<List<String>>>{};
     await for (final entry in LicenseRegistry.licenses) {
+      final paragraphs = [
+        for (final part in entry.paragraphs)
+          '${'  ' * math.max(0, part.indent)}${part.text}',
+      ];
       for (final name in entry.packages) {
-        (packages[name] ??= []).add(entry);
+        (packages[name] ??= []).add(paragraphs);
       }
     }
-    return {
+    return [
       for (final name
           in packages.keys.toList()
             ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())))
-        name: packages[name]!,
-    };
+        (
+          name: name,
+          kind: switch ({
+            for (final entry in packages[name]!) ?licenceKind(entry.join(' ')),
+          }.join('、')) {
+            '' => null,
+            final kinds => kinds,
+          },
+          paragraphs: [
+            for (final (index, entry) in packages[name]!.indexed) ...[
+              if (index > 0) '———',
+              ...entry,
+            ],
+          ],
+        ),
+    ];
   }
-
-  static List<String> _paragraphs(List<LicenseEntry> entries) => [
-    for (final (index, entry) in entries.indexed) ...[
-      if (index > 0) '———',
-      for (final part in entry.paragraphs)
-        '${'  ' * math.max(0, part.indent)}${part.text}',
-    ],
-  ];
 
   @override
   Widget build(BuildContext context) {
     final columns = WidthClass.of(context) >= WidthClass.expanded;
     return FutureBuilder(
       future: _packages,
-      builder: (context, snapshot) => PageScaffold(
-        title: '全部开源许可',
-        onBack: () => Navigator.pop(context),
-        form: !columns,
-        children: [
-          switch (snapshot) {
-            AsyncSnapshot(:final error?) => _failed(error),
-            AsyncSnapshot(data: null) => const AppCard(
-              children: [Skeleton(lines: 6)],
-            ),
-            AsyncSnapshot(data: final packages?)
-                when columns && packages.isNotEmpty =>
-              _columns(context, packages),
-            AsyncSnapshot(data: final packages?) => SettingGroup(
-              children: [
-                for (final MapEntry(key: name, value: entries)
-                    in packages.entries)
-                  SettingTile.action(
-                    label: name,
-                    onPress: () => showLicence(
-                      context,
-                      name,
-                      SynchronousFuture([
-                        (
-                          heading: null,
-                          text: _paragraphs(entries).join('\n\n'),
-                        ),
-                      ]),
-                    ),
-                  ),
-              ],
-            ),
-          },
-        ],
-      ),
-    );
-  }
-
-  /// List and text side by side, each with its own scrolling: the text of a
-  /// name far down the list must not start above the window.
-  Widget _columns(
-    BuildContext context,
-    Map<String, List<LicenseEntry>> packages,
-  ) {
-    final chosen = _chosen ?? packages.keys.first;
-    final paragraphs = _paragraphs(packages[chosen]!);
-    final height = math.max(
-      320.0,
-      MediaQuery.sizeOf(context).height - 72 - 8 - 48,
-    );
-    final line = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
-      child: SizedBox(
-        height: 1,
-        child: ColoredBox(color: AppPalette.of(context).line),
-      ),
-    );
-    return PageColumns(
-      flex: const [4, 8],
-      children: [
-        _Sheet(
-          height: height,
-          child: ListView.separated(
-            primary: false,
-            itemCount: packages.length,
-            separatorBuilder: (_, _) => line,
-            itemBuilder: (context, index) {
-              final name = packages.keys.elementAt(index);
-              return _PackageLine(
-                name,
-                chosen: name == chosen,
-                onPress: () => setState(() => _chosen = name),
-              );
-            },
-          ),
-        ),
-        _Sheet(
-          height: height,
-          child: SelectionArea(
-            child: ListView.separated(
-              key: ValueKey(chosen),
-              primary: false,
-              padding: const EdgeInsets.all(AppSpace.s16),
-              itemCount: paragraphs.length + 1,
-              separatorBuilder: (_, _) => const SizedBox(height: AppSpace.s16),
-              itemBuilder: (context, index) => index == 0
-                  ? Text(chosen, style: AppType.title)
-                  : Text(
-                      paragraphs[index - 1],
-                      style: AppType.caption.copyWith(
-                        color: AppPalette.of(context).muted,
+      builder: (context, snapshot) {
+        final packages = snapshot.data ?? const [];
+        final chosen =
+            packages.where((package) => package.name == _chosen).firstOrNull ??
+            packages.firstOrNull;
+        final list = SettingGroup(
+          children: [
+            for (final package in packages)
+              _PackageLine(
+                package,
+                chosen: columns ? package == chosen : null,
+                onPress: () => columns
+                    ? setState(() => _chosen = package.name)
+                    : showLicence(
+                        context,
+                        package.name,
+                        SynchronousFuture([
+                          (
+                            heading: null,
+                            text: package.paragraphs.join('\n\n'),
+                          ),
+                        ]),
                       ),
-                    ),
-            ),
-          ),
-        ),
-      ],
+              ),
+          ],
+        );
+        return PageScaffold(
+          title: '全部开源许可',
+          onBack: () => Navigator.pop(context),
+          form: !columns,
+          sliver: columns && chosen != null
+              ? PinnedColumns(
+                  columns: [
+                    (flex: 4, pinned: null, body: list),
+                    (flex: 8, pinned: _PackageCard(chosen), body: null),
+                  ],
+                )
+              : null,
+          children: [
+            if (snapshot.error case final error?)
+              _failed(error)
+            else if (!snapshot.hasData)
+              const AppCard(children: [Skeleton(lines: 6)])
+            else if (!columns || chosen == null)
+              list,
+          ],
+        );
+      },
     );
   }
 }
 
-/// A card that scrolls inside.
-class _Sheet extends StatelessWidget {
-  const _Sheet({required this.height, required this.child});
-  final double height;
-  final Widget child;
+/// The text beside the list. It stays in the window and scrolls inside where
+/// it is longer.
+class _PackageCard extends StatelessWidget {
+  const _PackageCard(this.package);
+  final _Package package;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final window = MediaQuery.sizeOf(context).height;
     return Container(
-      height: height,
+      // Below the header, with 8 above and below.
+      constraints: BoxConstraints(maxHeight: math.max(320, window - 72 - 16)),
+      padding: const EdgeInsets.all(AppSpace.s16),
       decoration: AppDecoration(
         color: palette.surfaceFill,
         border: palette.line,
         highlight: palette.highlight,
         radius: AppRadius.lg,
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(
-          AppRadius.lg - AppDecoration.borderWidth,
-        ),
-        child: child,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AppSpace.s12,
+        children: [
+          SectionHeader(
+            title: package.name,
+            description: package.kind,
+            minHeight: 24,
+          ),
+          Flexible(
+            child: SelectionArea(
+              // A long text is built while it scrolls.
+              child: ListView.builder(
+                key: ValueKey(package.name),
+                primary: false,
+                shrinkWrap: true,
+                itemCount: package.paragraphs.length,
+                itemBuilder: (context, index) => Padding(
+                  padding: EdgeInsets.only(top: index == 0 ? 0 : AppSpace.s16),
+                  child: Text(
+                    package.paragraphs[index],
+                    style: AppType.caption.copyWith(color: palette.muted),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
 class _PackageLine extends StatelessWidget {
-  const _PackageLine(this.name, {required this.chosen, required this.onPress});
-  final String name;
-  final bool chosen;
+  const _PackageLine(
+    this.package, {
+    required this.chosen,
+    required this.onPress,
+  });
+  final _Package package;
+
+  /// Null where the text opens in a dialog.
+  final bool? chosen;
   final VoidCallback onPress;
 
   @override
   Widget build(BuildContext context) => Pressable(
-    label: name,
-    selected: chosen,
+    label: [package.name, ?package.kind].join('，'),
+    selected: chosen ?? false,
     ringInside: true,
     bounce: false,
     onPress: onPress,
     builder: (context, state) {
       final palette = AppPalette.of(context);
       final density = AppDensity.of(context);
+      final chosen = this.chosen ?? false;
       return Container(
         height: density.row,
         padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
-        alignment: AlignmentDirectional.centerStart,
         decoration: AppDecoration(
           color: chosen || state == PressState.idle ? null : palette.hover,
           gradient: chosen ? palette.softFill : null,
         ),
-        child: Text(
-          name,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: density.labelStyle.copyWith(
-            color: chosen ? palette.onAccentSoft : palette.ink,
-            fontWeight: chosen ? FontWeight.w600 : null,
-          ),
+        child: Row(
+          spacing: AppSpace.s12,
+          children: [
+            Expanded(
+              child: Text(
+                package.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: chosen
+                    ? AppType.strong.copyWith(color: palette.onAccentSoft)
+                    : AppType.body,
+              ),
+            ),
+            if (this.chosen == null)
+              Row(
+                spacing: AppSpace.s8,
+                children: [
+                  if (package.kind case final kind?)
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 180),
+                      child: Text(
+                        kind,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: density.labelStyle.copyWith(
+                          color: palette.mutedControl,
+                        ),
+                      ),
+                    ),
+                  Icon(
+                    AppIcons.chevronRight,
+                    size: AppIconSize.small,
+                    color: palette.mutedControl,
+                  ),
+                ],
+              ),
+          ],
         ),
       );
     },

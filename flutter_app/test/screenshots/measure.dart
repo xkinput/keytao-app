@@ -5,7 +5,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+import 'package:material_ui/material_ui.dart' show InputDecorator;
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/components/status.dart' show LoadingPulse;
 
 /// What a picture of the App shows, in the form that the export of the
 /// prototype has too: every text, box and icon with its place and its look.
@@ -15,9 +17,15 @@ import 'package:keytao/src/ui/components/components.dart';
 /// the layers of the real picture: take it first.
 Map<String, Object> measure(Element root, RenderBox boundary) {
   final layers = <RenderObject, String>{}, pictures = <RenderObject, String>{};
-  final previews = <RenderObject>{};
+  final previews = <RenderObject>{}, hints = <RenderObject>{};
+  final dots = <RenderObject, Color>{};
+  String? ground;
   void visit(Element element, String layer, bool preview) {
     final type = element.widget.runtimeType.toString();
+    if (type == '_AmbientPaint') {
+      final palette = AppPalette.of(element);
+      ground = _gradient(glows: palette.ambientGlows, ground: palette.ground);
+    }
     layer = switch (type) {
       '_SideNavigation' => 'nav',
       'PageNotices' => 'notice',
@@ -29,23 +37,29 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
       'StickySlot' => 'page',
       'GlassSurface' when layer == 'page' => _glassLayer(element),
       'DecoratedBox' when _isFade(element.widget as DecoratedBox) => 'nav',
-      _ => layer,
+      _ => element.widget.key == const ValueKey('nav') ? 'nav' : layer,
     };
     preview =
         preview ||
         _previews.contains(type) ||
         // What a stage shows, scaled to fit.
         type == 'FittedBox' &&
-            element.findAncestorWidgetOfExactType<PreviewStage>() != null;
+            element.findAncestorWidgetOfExactType<PreviewStage>() != null &&
+            element.findAncestorWidgetOfExactType<LoadingPulse>() == null;
     if (element is RenderObjectElement) {
       layers[element.renderObject] = layer;
       if (preview) previews.add(element.renderObject);
+      if (type == 'RichText' &&
+          element.findAncestorWidgetOfExactType<InputDecorator>() != null) {
+        hints.add(element.renderObject);
+      }
       if (type == 'RawImage') {
         pictures[element.renderObject] = 'logo';
       } else if (type == 'CustomPaint') {
-        final painter = (element.widget as CustomPaint).painter;
-        if (painter.runtimeType.toString() == '_AiSparklePainter') {
-          pictures[element.renderObject] = 'ai-star';
+        if ((element.widget as CustomPaint).painter case StageDots(
+          :final color,
+        )) {
+          dots[element.renderObject] = color;
         }
       }
     }
@@ -53,7 +67,15 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
   }
 
   visit(root, 'page', false);
-  final paper = _Paper(boundary, layers, previews, pictures);
+  final paper = _Paper(
+    boundary,
+    layers,
+    previews,
+    hints,
+    pictures,
+    dots,
+    ground,
+  );
   AppDecoration.debugCapture = paper.decoration;
   try {
     paper.paintChild(boundary, Offset.zero);
@@ -74,6 +96,13 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
     'icons': paper.icons,
   };
 }
+
+/// Forui paints the surface of a menu, not a widget of ours.
+final _floating = {
+  for (final brightness in Brightness.values)
+    for (final glass in [true, false])
+      AppPalette.resolve(brightness, glass: glass).floatFill,
+};
 
 const _previews = {
   'MobileKeyboardPreview',
@@ -109,6 +138,42 @@ final _iconNames = {
     ),
 };
 
+String _css(Color color, [double strength = 1]) =>
+    'rgba(${(color.r * 255).round()}, ${(color.g * 255).round()}, '
+    '${(color.b * 255).round()}, ${(color.a * strength).toStringAsFixed(3)})';
+
+/// The gradients of the App look, as the style sheet of the prototype has them.
+String? _gradient({
+  (Color, Color)? line,
+  List<AppGlow> glows = const [],
+  Color? ground,
+}) {
+  String part(double value) => '${(value * 100).round()}%';
+  final all = [
+    if (line case (final from, final to))
+      'linear-gradient(135deg, ${_css(from)}, ${_css(to)})',
+    for (final (:size, :center, :color) in glows)
+      'radial-gradient(${part(size.width)} ${part(size.height)} at '
+          '${part(center.dx)} ${part(center.dy)}, ${[
+            for (final (strength, stop) in const [(1.0, 0), (.74, 22), (.38, 46), (.12, 72), (0.0, 100)]) '${_css(color, strength)} $stop%',
+          ].join(', ')})',
+    if (ground != null) 'linear-gradient(${_css(ground)}, ${_css(ground)})',
+  ];
+  return all.isEmpty ? null : all.join(', ');
+}
+
+String _straight(LinearGradient line) {
+  final way = switch ((line.begin, line.end)) {
+    (Alignment.bottomCenter, Alignment.topCenter) => 'to top, ',
+    (Alignment.topCenter, Alignment.bottomCenter) => '',
+    (Alignment.centerLeft, Alignment.centerRight) => 'to right, ',
+    _ => null,
+  };
+  if (way == null) return 'gradient';
+  final stops = line.stops;
+  return 'linear-gradient($way${[for (final (index, color) in line.colors.indexed) _css(color) + (stops == null ? '' : ' ${(stops[index] * 100).round()}%')].join(', ')})';
+}
+
 typedef _Place = ({
   RenderObject object,
   Offset offset,
@@ -117,15 +182,24 @@ typedef _Place = ({
 });
 
 class _Paper extends PaintingContext {
-  _Paper(this.root, this.layers, this.previews, this.pictures)
-    : super(ContainerLayer(), Rect.largest) {
+  _Paper(
+    this.root,
+    this.layers,
+    this.previews,
+    this.hints,
+    this.pictures,
+    this.dots,
+    this.ground,
+  ) : super(ContainerLayer(), Rect.largest) {
     canvas = _Pen(this);
     clip = Offset.zero & root.size;
   }
 
   final RenderBox root;
   final Map<RenderObject, String> layers, pictures;
-  final Set<RenderObject> previews;
+  final Set<RenderObject> previews, hints;
+  final Map<RenderObject, Color> dots;
+  final String? ground;
   final texts = <Map<String, Object>>[], boxes = <Map<String, Object>>[];
   final icons = <Map<String, Object>>[];
 
@@ -177,12 +251,25 @@ class _Paper extends PaintingContext {
       _paragraph(child, offset);
     } else if (child is RenderEditable) {
       if (child.text case final text?) {
-        _text(child, text, child.getBoxesForSelection, field: true);
+        _text(
+          child,
+          text,
+          child.getBoxesForSelection,
+          fieldLine: child.preferredLineHeight,
+        );
       }
     } else if (child is RenderDecoratedBox) {
       if (child.decoration case final BoxDecoration look) {
         _box(offset & child.size, look);
       }
+    }
+    if (dots[child] case final color?) {
+      box(
+        offset & (child as RenderBox).size,
+        image:
+            'radial-gradient(circle, ${_css(color)} 0px, ${_css(color)} 1px, '
+            'rgba(0, 0, 0, 0) 1px)',
+      );
     }
     if (pictures[child] case final name?) _icon(offset, child, name, null);
     child.paint(this, offset);
@@ -233,6 +320,34 @@ class _Paper extends PaintingContext {
     if (fill == null && image == null && border == null && shadows.isEmpty) {
       return;
     }
+    // One box in several strokes: a field paints its fill, then its border.
+    if (boxes.lastOrNull case final last?
+        when last['layer'] == _layer &&
+            (last['z']! as int) == _order - 1 &&
+            [
+              ('x', place.left),
+              ('y', place.top),
+              ('w', place.width),
+              ('h', place.height),
+            ].every((side) => ((last[side.$1]! as num) - side.$2).abs() < .1) &&
+            [
+              ('fill', fill),
+              ('image', image),
+              ('border', border),
+            ].every((part) => part.$2 == null || !last.containsKey(part.$1)) &&
+            (!last.containsKey('shadow') || fill != null)) {
+      last.addAll({
+        if (fill != null) 'fill': _tone(fill),
+        'image': ?image,
+        if (border != null) ...{
+          'border': _tone(border),
+          'bw': _round(borderWidth * _scale),
+        },
+        if (shadows.isNotEmpty)
+          'shadow': [...?last['shadow'] as List?, ...shadows],
+      });
+      return;
+    }
     final thin = place.width <= 1.01 || place.height <= 1.01;
     boxes.add({
       ..._entry(place),
@@ -270,10 +385,14 @@ class _Paper extends PaintingContext {
   /// Every [AppDecoration], also inside the painter of a control.
   bool decoration(Canvas target, Rect rect, AppDecoration look) {
     if (target != canvas) return false;
+    if (_layer != 'toast' && _floating.contains(look.color)) {
+      _floats = true;
+      _layer = 'overlay';
+    }
     box(
       rect,
       fill: look.color,
-      image: look.gradient == null && look.glows.isEmpty ? null : 'gradient',
+      image: _gradient(line: look.gradient, glows: look.glows),
       border: look.border,
       shadows: [
         for (final shadow in look.shadows) _shadow(shadow),
@@ -299,7 +418,11 @@ class _Paper extends PaintingContext {
     box(
       rect,
       fill: look.color,
-      image: look.gradient == null && look.image == null ? null : 'gradient',
+      image: switch (look.gradient) {
+        final LinearGradient line => _straight(line),
+        null when look.image == null => null,
+        _ => 'gradient',
+      },
       border: even && width > 0 ? border.top.color : null,
       borderWidth: width,
       shadows: [
@@ -342,12 +465,36 @@ class _Paper extends PaintingContext {
   }
 
   void _paragraph(RenderParagraph object, Offset offset) {
+    var shift = Offset.zero;
+    if (hints.contains(object)) {
+      // A placeholder shares the baseline of what is typed.
+      double baseline(InlineSpan text) => (TextPainter(
+        text: text,
+        textDirection: TextDirection.ltr,
+      )..layout()).computeDistanceToActualBaseline(TextBaseline.alphabetic);
+      final typed = TextSpan(text: 'x', style: (object.text as TextSpan).style);
+      shift = Offset(0, baseline(object.text) - baseline(typed));
+    }
     if (object.text case TextSpan(:final text?, :final style?)
         when text.runes.length == 1 &&
             style.fontFamily != null &&
             _iconNames.containsKey(text.runes.single)) {
       _icon(offset, object, _iconNames[text.runes.single]!, style.color);
       return;
+    }
+    if (object.parent.runtimeType.toString().contains('Decoration')) {
+      // A placeholder shares the baseline of what is typed.
+      final own = TextPainter(
+        text: TextSpan(text: 'x', style: (object.text as TextSpan).style),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      const line = TextBaseline.alphabetic;
+      offset += Offset(
+        0,
+        object.getDistanceToBaseline(line, onlyReal: true)! -
+            own.computeDistanceToActualBaseline(line),
+      );
+      own.dispose();
     }
     _text(
       object,
@@ -357,6 +504,7 @@ class _Paper extends PaintingContext {
         boxHeightStyle: ui.BoxHeightStyle.max,
       ),
       cut: object.didExceedMaxLines,
+      shift: shift,
     );
   }
 
@@ -366,7 +514,8 @@ class _Paper extends PaintingContext {
     InlineSpan root,
     List<ui.TextBox> Function(TextSelection part) boxes, {
     bool cut = false,
-    bool field = false,
+    double? fieldLine,
+    Offset shift = Offset.zero,
   }) {
     var from = 0;
     void walk(InlineSpan span, TextStyle outer) {
@@ -377,11 +526,16 @@ class _Paper extends PaintingContext {
       final style = outer.merge(span.style), text = span.text ?? '';
       final to = from + text.length;
       if (text.trim().isNotEmpty) {
+        // Word by word: the space at the end of a line takes no room.
         final all = [
-          for (final box in boxes(
-            TextSelection(baseOffset: from, extentOffset: to),
-          ))
-            if (box.right > box.left) box.toRect(),
+          for (final word in RegExp(r'\S+').allMatches(text))
+            for (final box in boxes(
+              TextSelection(
+                baseOffset: from + word.start,
+                extentOffset: from + word.end,
+              ),
+            ))
+              if (box.right > box.left) box.toRect(),
         ];
         final rows = <double>[];
         for (final box in all) {
@@ -391,7 +545,11 @@ class _Paper extends PaintingContext {
           final size = style.fontSize ?? 14, high = size * (style.height ?? 1);
           final right = all.map((box) => box.right).reduce(math.max);
           final width = object.size.width;
-          final top = rows.reduce(math.min) + (all.first.height - high) / 2;
+          final first = rows.reduce(math.min);
+          // A field keeps its lines apart itself.
+          final top = fieldLine == null
+              ? first + (all.first.height - high) / 2
+              : (first / fieldLine + .1).floor() * fieldLine;
           final left = all.map((box) => box.left).reduce(math.min);
           final rect = locate(
             Rect.fromLTRB(
@@ -399,7 +557,7 @@ class _Paper extends PaintingContext {
               top,
               cut ? math.min(right, width) : right,
               top + rows.length * high,
-            ).shift(at!.offset),
+            ).shift(at!.offset + shift),
           );
           if (_seen(rect)) {
             final part = rect.intersect(clip), scale = _scale;
@@ -418,7 +576,7 @@ class _Paper extends PaintingContext {
                     style.color ??
                     const Color(0xFF000000),
               ),
-              if (field) 'field': 1,
+              if (fieldLine != null) 'field': 1,
             });
           }
         }
@@ -696,7 +854,7 @@ class _Pen implements Canvas {
   void drawImageRect(ui.Image image, Rect src, Rect dst, Paint paint) {
     if (paper.at!.object.runtimeType.toString() != '_RenderAmbient') return;
     paper._layer = 'ground';
-    paper.box(dst, image: 'gradient');
+    paper.box(dst, image: paper.ground);
     paper._layer = 'page';
   }
 

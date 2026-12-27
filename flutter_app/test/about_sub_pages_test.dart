@@ -73,6 +73,20 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
+  test('a package shows the licence that its text is', () {
+    const bsd = 'Redistribution and use in source and binary forms, with or';
+    for (final (text, name) in [
+      ('Apache License Version 2.0', 'Apache-2.0'),
+      ('Mozilla Public License Version 2.0', 'MPL-2.0'),
+      ('Permission is hereby granted, free\n  of charge, to any', 'MIT'),
+      ('$bsd without. Neither the name of', 'BSD-3-Clause'),
+      ('$bsd without modification.', 'BSD-2-Clause'),
+      ('All rights reserved.', null),
+    ]) {
+      expect(licenceKind(text), name, reason: text);
+    }
+  });
+
   Future<_LogsController> logs(
     WidgetTester tester,
     BridgePlatform platform,

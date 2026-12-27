@@ -10,16 +10,10 @@ import 'surface.dart';
 
 enum Tone { neutral, accent, success, warning, error }
 
-/// Repeats while it is on screen. Under reduced motion it stays at [rest].
+/// Repeats while it is on screen. Under reduced motion it stays at the start.
 class _Loop extends StatefulWidget {
-  const _Loop({
-    required this.period,
-    this.rest = 0,
-    required this.builder,
-    this.child,
-  });
+  const _Loop({required this.period, required this.builder, this.child});
   final Duration period;
-  final double rest;
   final ValueWidgetBuilder<double> builder;
   final Widget? child;
 
@@ -37,7 +31,7 @@ class _LoopState extends State<_Loop> with SingleTickerProviderStateMixin {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (AppMotion.reduced(context)) {
-      _controller.value = widget.rest;
+      _controller.value = 0;
     } else if (!_controller.isAnimating) {
       _controller.repeat();
     }
@@ -106,7 +100,7 @@ class StatusBadge extends StatelessWidget {
     final (fill, ink) = switch (tone) {
       Tone.neutral => (
         palette.tinted ? palette.tint : palette.control,
-        palette.muted,
+        palette.mutedControl,
       ),
       Tone.accent => (
         palette.tinted ? palette.tint : null,
@@ -342,32 +336,35 @@ class EmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpace.s16,
-        vertical: AppSpace.s32,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        spacing: AppSpace.s8,
-        children: [
-          Icon(icon, size: AppIconSize.large, color: palette.muted),
-          Text(title, textAlign: TextAlign.center, style: AppType.strong),
-          if (description case final text?)
-            Text(
-              text,
-              textAlign: TextAlign.center,
-              style: AppType.body.copyWith(color: palette.muted),
-            ),
-          if (actions.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: AppSpace.s8),
-              child: ActionBar(
-                alignment: WrapAlignment.center,
-                children: actions,
+    return Center(
+      heightFactor: 1,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s16,
+          vertical: AppSpace.s32,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: [
+            Icon(icon, size: AppIconSize.large, color: palette.mutedControl),
+            Text(title, textAlign: TextAlign.center, style: AppType.strong),
+            if (description case final text?)
+              Text(
+                text,
+                textAlign: TextAlign.center,
+                style: AppType.body.copyWith(color: palette.muted),
               ),
-            ),
-        ],
+            if (actions.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpace.s8),
+                child: ActionBar(
+                  alignment: WrapAlignment.center,
+                  children: actions,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -422,7 +419,7 @@ class AppProgress extends StatelessWidget {
     final percent = value == null ? null : '${(value * 100).round()}%';
     final style = AppType.caption
         .merge(AppType.tabular)
-        .copyWith(color: palette.muted);
+        .copyWith(color: palette.mutedControl);
     return Semantics(
       container: true,
       label: label,
@@ -442,11 +439,11 @@ class AppProgress extends StatelessWidget {
             ),
             SizedBox(
               height: 4,
-              child: value == null
+              child: value == null && AppMotion.reduced(context)
+                  ? _bar(palette, 0, .4)
+                  : value == null
                   ? _Loop(
                       period: const Duration(milliseconds: 1400),
-                      // Where the piece touches the left end.
-                      rest: .4 / 1.4,
                       builder: (_, turn, _) => _bar(
                         palette,
                         AppMotion.ease.transform(turn) * 1.4 - .4,
@@ -487,7 +484,7 @@ class _BarPainter extends CustomPainter {
       canvas,
       track,
       Rect.fromLTWH(size.width * start, 0, size.width * length, size.height),
-      palette,
+      palette.track,
     );
   }
 
