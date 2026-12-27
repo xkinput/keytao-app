@@ -101,34 +101,58 @@ class PhoneKeyboardPreview extends StatelessWidget {
       );
     }
 
+    final underColor = floats ? null : _keyboardBottomColor(theme);
+    final homePillColor =
+        (floats ? null : _toolbarForegroundColor(theme)) ?? palette.ink;
+    final screenHeight = landscape
+        ? phone.height
+        : (s.numberRowEnabled ? 424.0 : 349.0) + 24.0;
     final screen = Container(
       width: phone.width,
-      height: landscape ? phone.height : 420,
+      height: screenHeight,
       clipBehavior: Clip.antiAlias,
       decoration: AppDecoration(
         color: palette.surface,
         border: palette.line,
         radius: AppRadius.xl,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(child: _Messages(palette)),
-          Padding(
-            padding: EdgeInsets.only(bottom: floats ? AppSpace.s8 : 0),
-            child: Align(
-              alignment: on && !landscape && c.isIos
-                  ? Alignment.bottomRight
-                  : Alignment.bottomCenter,
-              heightFactor: 1,
-              child: SizedBox(
-                width: width * scale,
-                child: FittedBox(fit: BoxFit.fitWidth, child: keyboard),
+      child: OverflowBox(
+        alignment: Alignment.bottomCenter,
+        minWidth: phone.width,
+        maxWidth: phone.width,
+        minHeight: screenHeight,
+        maxHeight: double.infinity,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.end,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _Messages(palette),
+            ColoredBox(
+              color: underColor ?? const Color(0x00000000),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: EdgeInsets.only(bottom: floats ? AppSpace.s8 : 0),
+                    child: Align(
+                      alignment: on && !landscape && c.isIos
+                          ? Alignment.bottomRight
+                          : Alignment.bottomCenter,
+                      heightFactor: 1,
+                      child: SizedBox(
+                        width: width * scale,
+                        child: FittedBox(fit: BoxFit.fitWidth, child: keyboard),
+                      ),
+                    ),
+                  ),
+                  if (!flush) _HomeBar(homePillColor.withValues(alpha: 0.75)),
+                ],
               ),
             ),
-          ),
-          if (!flush) _HomeBar(palette),
-        ],
+          ],
+        ),
       ),
     );
     return IgnorePointer(
@@ -239,36 +263,29 @@ class _Messages extends StatelessWidget {
         ),
       ),
     );
-    // A keyboard at 130% leaves room for the last one only.
-    return ClipRect(
-      child: OverflowBox(
-        alignment: Alignment.bottomCenter,
-        maxHeight: double.infinity,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppSpace.s12,
-            0,
-            AppSpace.s12,
-            AppSpace.s8,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            spacing: AppSpace.s8,
-            children: [
-              bubble(.56, Alignment.centerLeft, 32),
-              bubble(.4, Alignment.centerRight, 32),
-              bubble(1, Alignment.center, 40),
-            ],
-          ),
-        ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpace.s12,
+        0,
+        AppSpace.s12,
+        AppSpace.s8,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: AppSpace.s8,
+        children: [
+          bubble(.56, Alignment.centerLeft, 32),
+          bubble(.4, Alignment.centerRight, 32),
+          bubble(1, Alignment.center, 40),
+        ],
       ),
     );
   }
 }
 
 class _HomeBar extends StatelessWidget {
-  const _HomeBar(this.palette);
-  final AppPalette palette;
+  const _HomeBar(this.color);
+  final Color color;
 
   @override
   Widget build(BuildContext context) => SizedBox(
@@ -277,10 +294,34 @@ class _HomeBar extends StatelessWidget {
       child: Container(
         width: 112,
         height: 4,
-        decoration: AppDecoration(color: palette.muted, radius: AppRadius.full),
+        decoration: AppDecoration(color: color, radius: AppRadius.full),
       ),
     ),
   );
+}
+
+Color? _rgba(Object? raw) {
+  if (raw is! Map) return null;
+  final a = raw['alpha'], r = raw['red'], g = raw['green'], b = raw['blue'];
+  if (a is! num || r is! num || g is! num || b is! num) return null;
+  return Color.fromARGB(a.round(), r.round(), g.round(), b.round());
+}
+
+Color? _keyboardBottomColor(Map<String, dynamic> theme) {
+  final keyboard = (theme['mobile'] as Map?)?['keyboard'] as Map?;
+  if (keyboard == null) return null;
+  final stops = keyboard['backgroundGradient'];
+  if (stops is List && stops.isNotEmpty) {
+    final last = _rgba(stops.last);
+    if (last != null) return last;
+  }
+  return _rgba(keyboard['background']);
+}
+
+Color? _toolbarForegroundColor(Map<String, dynamic> theme) {
+  final toolbar =
+      ((theme['mobile'] as Map?)?['keyboard'] as Map?)?['toolbar'] as Map?;
+  return _rgba(toolbar?['foreground']);
 }
 
 /// [settings] with a value that is still under the finger.
