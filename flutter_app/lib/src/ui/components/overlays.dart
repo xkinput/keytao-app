@@ -595,15 +595,15 @@ class DialogPane extends StatelessWidget {
               ToastDock(
                 child: Container(
                   padding: dialog
-                      ? const EdgeInsets.symmetric(
+                      ? EdgeInsets.symmetric(
                           horizontal: AppSpace.s24,
-                          vertical: AppSpace.s16,
+                          vertical: AppSpace.s16 - touchSlop(context).top,
                         )
-                      : const EdgeInsets.fromLTRB(
+                      : EdgeInsets.fromLTRB(
                           AppSpace.s16,
-                          AppSpace.s12,
+                          AppSpace.s12 - touchSlop(context).top,
                           AppSpace.s16,
-                          AppSpace.s16,
+                          AppSpace.s16 - touchSlop(context).top,
                         ),
                   decoration: BoxDecoration(
                     border: alert
