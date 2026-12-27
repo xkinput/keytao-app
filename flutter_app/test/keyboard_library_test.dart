@@ -457,6 +457,34 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 5));
     });
+
+    testWidgets('importing progress hides during conflict question and returns', (
+      tester,
+    ) async {
+      _clipboard(tester, text: 'x');
+      final c = await open(tester);
+      final own = c.keyboards.last;
+      c.importPreview = KeyboardCalls.importOf(own, conflict: true);
+      await paste(tester);
+      expect(find.text('同名键盘配置已存在'), findsOneWidget);
+      expect(find.text('正在导入'), findsNothing);
+
+      final gate = Completer<void>();
+      c.gate = gate.future;
+      await tapText(tester, '覆盖');
+      expect(find.text('正在导入'), findsOneWidget);
+      // Applying or editing stays off while the import writes keyboard state.
+      expect(
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao30')).onPress,
+        isNull,
+      );
+      gate.complete();
+      c.gate = null;
+      await tester.pumpAndSettle();
+      expect(find.text('正在导入'), findsNothing);
+      expect(find.text('已覆盖 自用键盘'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    });
   });
 
   testWidgets('the shell offers the recommended keyboards with a preview', (
