@@ -222,7 +222,17 @@ void main() {
     testWidgets('我的 opens subscription from $action', (tester) async {
       final controller = _Controller(status: 'ACTIVE');
       await _pump(tester, controller, body: AppShell(controller: controller));
-      await tester.tap(find.bySemanticsLabel('我的'));
+      await tester.tap(
+        find.descendant(
+          of: find
+              .ancestor(
+                of: find.byKey(const ValueKey('open-logs')),
+                matching: find.byType(Column),
+              )
+              .first,
+          matching: find.bySemanticsLabel('我的'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.text('当前计划'), findsOneWidget);
       expect(find.text('专业 Pro'), findsOneWidget);
