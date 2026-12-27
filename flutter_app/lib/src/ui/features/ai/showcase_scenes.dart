@@ -1155,7 +1155,7 @@ class ShowcaseDemoScene extends StatelessWidget {
                     style: _inputTextStyle(
                       context,
                       size: 14,
-                      height: 20 / 14,
+                      height: 24 / 14,
                       weight: FontWeight.w500,
                       color: tokens.toolFg,
                     ),
@@ -1323,21 +1323,29 @@ class ShowcaseDemoScene extends StatelessWidget {
   InlineSpan _markSpan(BuildContext context, String text) {
     final palette = AppPalette.of(context);
     return WidgetSpan(
-      alignment: PlaceholderAlignment.middle,
-      child: Container(
-        height: 21,
-        alignment: Alignment.center,
-        color: palette.accentSoft,
-        child: Text(
-          text,
-          style: DefaultTextStyle.of(context).style.copyWith(
-            fontSize: 16,
-            height: 21 / 16,
-            fontWeight: FontWeight.w400,
-            color: palette.ink,
-            leadingDistribution: TextLeadingDistribution.even,
+      alignment: PlaceholderAlignment.baseline,
+      baseline: TextBaseline.alphabetic,
+      child: Stack(
+        alignment: Alignment.centerLeft,
+        children: [
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 2.5,
+            bottom: 2.5,
+            child: ColoredBox(color: palette.accentSoft),
           ),
-        ),
+          Text(
+            text,
+            style: DefaultTextStyle.of(context).style.copyWith(
+              fontSize: 16,
+              height: 24 / 16,
+              fontWeight: FontWeight.w400,
+              color: palette.ink,
+              leadingDistribution: TextLeadingDistribution.even,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1360,8 +1368,13 @@ class ShowcaseDemoScene extends StatelessWidget {
   }) {
     final bw = tokens.panelBorderWidth;
     final radius = BorderRadius.circular(tokens.panelRadius);
-    final innerPadding = padding + EdgeInsets.all(bw);
     final backdrop = tokens.panelBackdrop;
+    // When backdrop is null, the border lives on Container.decoration, which
+    // already insets its child by bw on all sides (matching CSS border-box vs
+    // content-box sizing). When backdrop is non-null, the border is painted on
+    // foregroundDecoration so we inset innerPadding by bw manually.
+    final inset = backdrop == null ? bw : 0.0;
+    final innerPadding = backdrop == null ? padding : padding + EdgeInsets.all(bw);
     final paddedChild = Padding(padding: innerPadding, child: child);
 
     Widget inner;
@@ -1372,7 +1385,7 @@ class ShowcaseDemoScene extends StatelessWidget {
         child: paddedChild,
       );
       inner = SizedBox(
-        height: height,
+        height: math.max(0.0, height - inset * 2),
         child: backdrop == null
             ? aligned
             : Stack(
@@ -1386,7 +1399,9 @@ class ShowcaseDemoScene extends StatelessWidget {
       );
     } else {
       final sized = ConstrainedBox(
-        constraints: BoxConstraints(minHeight: minHeight ?? 0),
+        constraints: BoxConstraints(
+          minHeight: math.max(0.0, (minHeight ?? 0) - inset * 2),
+        ),
         child: Align(
           alignment: alignment,
           widthFactor: 1,
@@ -1405,17 +1420,18 @@ class ShowcaseDemoScene extends StatelessWidget {
             );
     }
 
+    final border = bw > 0
+        ? Border.all(color: tokens.panelBorderColor, width: bw)
+        : null;
     return Container(
       decoration: BoxDecoration(
         color: backdrop == null ? tokens.panelColor : null,
         borderRadius: radius,
+        border: backdrop == null ? border : null,
         boxShadow: tokens.panelShadow,
       ),
-      foregroundDecoration: bw > 0
-          ? BoxDecoration(
-              borderRadius: radius,
-              border: Border.all(color: tokens.panelBorderColor, width: bw),
-            )
+      foregroundDecoration: backdrop != null && border != null
+          ? BoxDecoration(borderRadius: radius, border: border)
           : null,
       child: ClipRRect(borderRadius: radius, child: inner),
     );
@@ -1472,7 +1488,7 @@ class ShowcaseDemoScene extends StatelessWidget {
     final size = phone ? 17.0 : 16.0;
     return Row(
       mainAxisSize: MainAxisSize.min,
-      spacing: 6,
+      spacing: phone ? 4 : 6,
       children: [
         for (var i = 0; i < items.length; i++)
           Container(
@@ -1652,7 +1668,7 @@ class ShowcaseDemoScene extends StatelessWidget {
             width: 176,
             padding: const EdgeInsets.all(4),
             decoration: AppDecoration(
-              color: palette.floatFill,
+              color: palette.opaque.floatFill,
               shadows: palette.shadowFloat,
               radius: 12,
             ),
@@ -1723,7 +1739,7 @@ class _OffsetUnderlinePainter extends CustomPainter {
       ..strokeWidth = 1.0
       ..strokeCap = StrokeCap.round
       ..isAntiAlias = true;
-    final y = size.height - 1.5;
+    final y = wavy ? size.height - 0.5 : size.height - 1.0;
     if (!wavy) {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
       return;
