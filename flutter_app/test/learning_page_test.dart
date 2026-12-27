@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/ui/components/components.dart' show DialogPane;
 import 'package:keytao/src/ui/learning_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -286,13 +287,17 @@ void main() {
     },
   );
 
-  for (final (size, scale, platform) in const [
-    (Size(320, 640), 1.5, BridgePlatform.android),
-    (Size(390, 844), 1.0, BridgePlatform.ios),
-    (Size(390, 700), 1.0, BridgePlatform.windows),
-    (Size(700, 800), 1.5, BridgePlatform.linux),
-    (Size(1000, 700), 1.0, BridgePlatform.android),
-    (Size(1440, 900), 1.0, BridgePlatform.macOs),
+  for (final (size, scale, platform) in [
+    for (final size in const [
+      Size(320, 640),
+      Size(390, 844),
+      Size(700, 800),
+      Size(1000, 700),
+      Size(1440, 900),
+    ])
+      for (final scale in [1.0, 1.5])
+        for (final platform in [BridgePlatform.android, BridgePlatform.windows])
+          (size, scale, platform),
   ]) {
     testWidgets('fits ${size.width.toInt()} wide on ${platform.name} at '
         'text size $scale', (tester) async {
@@ -316,6 +321,12 @@ void main() {
       await tester.tap(v);
       await tester.pumpAndSettle();
       expect(find.textContaining('输入 ~r'), findsOneWidget);
+      final custom = find.byKey(const ValueKey('learning-custom-sentence'));
+      await tester.ensureVisible(custom);
+      await tester.pumpAndSettle();
+      await tester.tap(custom);
+      await tester.pumpAndSettle();
+      expect(find.byType(DialogPane), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

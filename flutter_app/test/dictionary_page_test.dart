@@ -166,20 +166,23 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  for (final (size, scale) in const [
-    (Size(320, 700), 1.0),
-    (Size(390, 844), 1.5),
-    (Size(700, 800), 1.0),
-    (Size(1000, 800), 1.5),
-    (Size(1440, 900), 1.0),
+  for (final (size, scale, platform) in [
+    for (final size in const [
+      Size(320, 700),
+      Size(390, 844),
+      Size(700, 800),
+      Size(1000, 800),
+      Size(1440, 900),
+    ])
+      for (final scale in [1.0, 1.5])
+        for (final platform in [BridgePlatform.android, BridgePlatform.linux])
+          (size, scale, platform),
   ]) {
-    testWidgets('${size.width.toInt()} wide at text size $scale: search, '
-        'filters and the next page', (tester) async {
-      start(
-        platform: size.width < 600
-            ? BridgePlatform.android
-            : BridgePlatform.linux,
-      );
+    testWidgets('${size.width.toInt()} wide at text size $scale on '
+        '${platform.name}: search, filters, the next page and the form', (
+      tester,
+    ) async {
+      start(platform: platform);
       useWideWindow(tester, size);
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -198,6 +201,17 @@ void main() {
       expect(core.queries.last, (query: 'c4', offset: 0, table: null));
       expect(find.text('共 22 条'), findsOneWidget);
       expect(find.bySemanticsLabel('下一页'), findsNothing);
+
+      final row = find.bySemanticsLabel(RegExp('^词8，'));
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('编辑 词9'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('修改编码'));
+      await tester.pumpAndSettle();
+      expect(find.text('新编码'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

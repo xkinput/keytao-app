@@ -545,7 +545,12 @@ class _WordEditorState extends State<WordEditor> {
           Segmented<bool>(
             label: '添加方式',
             full: true,
-            options: const {false: '单个添加', true: '批量添加（Rime 格式）'},
+            options: {
+              false: '单个添加',
+              true: WidthClass.of(context) == WidthClass.compact
+                  ? '批量添加'
+                  : '批量添加（Rime 格式）',
+            },
             value: _batchMode,
             onChanged: canEdit
                 ? (batch) => setState(() {

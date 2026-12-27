@@ -200,6 +200,65 @@ void main() {
     });
   }
 
+  for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0]) {
+    for (final scale in [1.0, 1.5]) {
+      for (final platform in [BridgePlatform.android, BridgePlatform.linux]) {
+        testWidgets('page and forms have room at ${width.toInt()}, text size '
+            '$scale on ${platform.name}', (tester) async {
+          start(_words(8), platform: platform);
+          useWideWindow(tester, Size(width, 800));
+          // No small window of its own: the form opens inside the App.
+          final messenger = tester.binding.defaultBinaryMessenger
+            ..setMockMethodCallHandler(
+              quickAddChannel,
+              (_) async => throw MissingPluginException(),
+            );
+          addTearDown(
+            () => messenger.setMockMethodCallHandler(quickAddChannel, null),
+          );
+          tester.platformDispatcher.textScaleFactorTestValue = scale;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          Future<void> tap(Finder finder) async {
+            await tester.ensureVisible(finder);
+            await tester.pumpAndSettle();
+            await tester.tap(finder);
+            await tester.pumpAndSettle();
+          }
+
+          await openInShell(tester);
+          await tap(find.bySemanticsLabel('选择 词0'));
+          expect(find.text('检测并提交（1）').hitTestable(), findsOneWidget);
+          await tap(find.text('检测并提交（1）'));
+          expect(find.text('警告 1'), findsOneWidget);
+          await tap(find.text('取消'));
+          expect(core.submitted, isEmpty);
+
+          await tap(find.bySemanticsLabel(RegExp('^词2，')));
+          expect(find.text('编辑自造词'), findsOneWidget);
+          await tap(find.text('取消'));
+          // The header scrolls away on a small screen.
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, 2000),
+          );
+          await tester.pumpAndSettle();
+          await tap(find.bySemanticsLabel('添加').first);
+          await tap(find.textContaining('批量添加').last);
+          expect(find.text('Rime 词库文本'), findsOneWidget);
+          await tap(find.text('取消'));
+
+          await tester.tap(find.bySemanticsLabel('删除 词1'));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text('撤销').hitTestable(), findsOneWidget);
+          await tester.tap(find.text('撤销'));
+          await tester.pumpAndSettle();
+          expect(core.deleted, isEmpty);
+          expect(tester.takeException(), isNull);
+        });
+      }
+    }
+  }
+
   testWidgets('leaving through the navigation writes a pending deletion', (
     tester,
   ) async {
