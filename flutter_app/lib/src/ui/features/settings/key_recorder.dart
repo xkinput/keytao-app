@@ -154,12 +154,13 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     if (!down) return KeyEventResult.handled;
 
     _pendingModifier = null;
+    final altName = widget.isMacOs ? 'Option' : 'Alt';
     final token = rimeKeyTokenForLogicalKey(key);
     if (token == null) {
       _refuse(
         widget.single
-            ? '暂不支持该按键，请改用修饰键或 Ctrl / Alt 组合键'
-            : '暂不支持该按键，请使用功能键或 Ctrl / Alt 组合键',
+            ? '暂不支持该按键，请改用修饰键或 Ctrl / $altName 组合键'
+            : '暂不支持该按键，请使用功能键或 Ctrl / $altName 组合键',
       );
       return KeyEventResult.handled;
     }
@@ -169,8 +170,8 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     if (!ctrl && !alt && !isShiftSafe && !isFunctionKey) {
       _refuse(
         widget.single
-            ? '请轻按单个修饰键，或使用 Ctrl / Alt 组合键、Shift+空格、F1–F12'
-            : '请使用 Ctrl / Alt 组合键、Shift+空格 或功能键 F1–F12',
+            ? '请轻按单个修饰键，或使用 Ctrl / $altName 组合键、Shift+空格、F1–F12'
+            : '请使用 Ctrl / $altName 组合键、Shift+空格 或功能键 F1–F12',
       );
       return KeyEventResult.handled;
     }

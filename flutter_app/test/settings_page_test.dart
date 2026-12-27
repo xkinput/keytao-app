@@ -296,7 +296,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-  testWidgets('macOS switcher hotkey recorder names Option key', (
+  testWidgets('macOS key recorders name Option key in help and error text', (
     tester,
   ) async {
     final c = _Controller(BridgePlatform.macOs);
@@ -306,6 +306,30 @@ void main() {
       find.byKey(const ValueKey('switcher-hotkey-record-button')),
     );
     expect(find.textContaining('Option+`'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(
+      find.text('请使用 Ctrl / Option 组合键、Shift+空格 或功能键 F1–F12'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Alt'), findsNothing);
+    await _tap(tester, find.text('取消'));
+
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('english-switch-key-record-button')),
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(
+      find.text('请轻按单个修饰键，或使用 Ctrl / Option 组合键、Shift+空格、F1–F12'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Alt'), findsNothing);
     await _tap(tester, find.text('取消'));
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
