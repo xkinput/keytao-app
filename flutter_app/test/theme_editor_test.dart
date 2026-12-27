@@ -318,6 +318,34 @@ void main() {
     expect(app.core.calls, isEmpty);
   });
 
+  testWidgets('a failure comes into view', (tester) async {
+    await _edit(
+      tester,
+      size: const Size(900, 680),
+      setUp: (app) => app.core.editByHand('pc.panel.borderWidth', 3),
+    );
+    await _tap(tester, find.text('移动端'));
+    await _open(tester, '按键细节');
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(ThemeEditorPage),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    for (var time = 0; time < 2; time++) {
+      position.jumpTo(position.maxScrollExtent);
+      await _settle(tester);
+      expect(position.pixels, greaterThan(100));
+      await _tap(tester, byLabel('主题，更多'));
+      await _tap(tester, byLabel('重命名'));
+      expect(find.text('内置主题不能重命名').hitTestable(), findsOneWidget);
+    }
+  });
+
   testWidgets('a theme.yaml that was edited by hand can be edited and saved', (
     tester,
   ) async {

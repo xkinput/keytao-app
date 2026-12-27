@@ -85,8 +85,18 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
   ThemeCategory get _category => _categories[_open[_draft.mobile]!];
   String get _query => _search.text.trim().toLowerCase();
 
+  late int _failures;
+
+  @override
+  void initState() {
+    super.initState();
+    _failures = _draft.failures;
+    _draft.addListener(_showFailure);
+  }
+
   @override
   void dispose() {
+    _draft.removeListener(_showFailure);
     _search.dispose();
     _focus.dispose();
     super.dispose();
@@ -101,15 +111,17 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     _toTop();
   }
 
+  void _showFailure() {
+    if (_failures == _draft.failures) return;
+    _failures = _draft.failures;
+    _toTop();
+  }
+
   /// Where the settings of a category start, and where a failure stands.
   void _toTop() {
     if (_top.currentContext case final top?) {
       Scrollable.maybeOf(top)?.position.jumpTo(0);
     }
-  }
-
-  Future<void> _save() async {
-    if (!await saveThemeDraft(context, _draft) && mounted) _toTop();
   }
 
   /// Opens the setting at [path], for a part of the preview.
@@ -199,8 +211,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
         if (popped) return;
         final navigator = Navigator.of(context);
         final leave = await leaveThemeDraft(context, _draft);
-        if (!mounted) return;
-        leave ? navigator.pop() : _toTop();
+        if (leave && mounted) navigator.pop();
       },
       child: _page(context),
     ),
@@ -313,7 +324,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
         '保存',
         rank: ButtonRank.primary,
         busy: draft.saving,
-        onPress: draft.canSave ? _save : null,
+        onPress: draft.canSave ? () => saveThemeDraft(context, draft) : null,
       ),
     ];
   }

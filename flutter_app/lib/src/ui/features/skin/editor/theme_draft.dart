@@ -67,6 +67,9 @@ class ThemeDraft extends ChangeNotifier {
 
   String? error;
 
+  /// Counts up with every [error], also with the same one again.
+  int failures = 0;
+
   bool get storageReady => !controller.isAndroid || controller.storageReady;
   bool get loading => _loading;
   bool get saving => _saving != null;
@@ -220,6 +223,7 @@ class ThemeDraft extends ChangeNotifier {
       final refused = error;
       _resolve();
       error = refused;
+      failures++;
     }
     _notify();
   }
@@ -338,7 +342,7 @@ class ThemeDraft extends ChangeNotifier {
         _accept(snapshot);
       }
     } catch (failure) {
-      error = errorText(failure);
+      _failed(failure);
     } finally {
       _loading = false;
       _notify();
@@ -348,7 +352,7 @@ class ThemeDraft extends ChangeNotifier {
   void _accept(Json snapshot) {
     _snapshot = snapshot;
     _saved.clear();
-    _resolve();
+    if (!_resolve()) failures++;
   }
 
   /// Writes the draft. Changes that could not be written stay in it.
@@ -369,8 +373,13 @@ class ThemeDraft extends ChangeNotifier {
 
   /// Shows a failure of something else, such as an import.
   void fail(Object failure) {
-    error = errorText(failure);
+    _failed(failure);
     _notify();
+  }
+
+  void _failed(Object failure) {
+    error = errorText(failure);
+    failures++;
   }
 
   void clearError() {
@@ -427,7 +436,7 @@ class ThemeDraft extends ChangeNotifier {
         _accept(snapshot);
       }
     } catch (failure) {
-      error = errorText(failure);
+      _failed(failure);
     }
   }
 
