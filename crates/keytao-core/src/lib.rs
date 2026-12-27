@@ -5831,6 +5831,8 @@ mod desktop {
     fn extract_state_with_commit(engine: &RimeBackend) -> ImeState {
         let committed = engine.session.commit().map(|c| c.text().to_string());
         if committed.is_some() {
+            // A mouse or touch selection comes without a key press.
+            save_commit_of_other_session(engine.session.session_id);
             LAST_COMMIT_SESSION.store(engine.session.session_id, Ordering::Relaxed);
         }
         extract_state(engine, committed)

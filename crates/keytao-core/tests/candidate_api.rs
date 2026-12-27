@@ -1277,6 +1277,134 @@ fn learned_word_survives_a_kill_after_typing_in_another_session() {
     cleanup(&dir);
 }
 
+/// A touch or mouse candidate selection commits without a key press, so it must
+/// still flush an earlier session's open commit before recording its own.
+#[test]
+fn learned_word_survives_a_kill_after_touch_selection_in_another_session() {
+    const CHILD_DIR: &str = "KEYTAO_TEST_LEARN_TOUCH_AND_KILL";
+    const OTHER_SCHEMA: &str = "keytao_other";
+    const LEARNED: &str = smoke_fixture::WORDS[1];
+    const READY: &str = "typed after touch selection";
+
+    let _serialized = serialized();
+    if let Some(dir) = std::env::var_os(CHILD_DIR).map(std::path::PathBuf::from) {
+        let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        runtime.init_without_deploy().unwrap();
+        let session_a = runtime.create_session().unwrap();
+        let session_b = runtime.create_session().unwrap();
+        let session_c = runtime.create_session().unwrap();
+
+        // Session C uses another schema so its own commit does not share
+        // session A's user dictionary transaction.
+        session_c.select_schema(OTHER_SCHEMA).unwrap();
+        type_code(&session_c);
+
+        session_a.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+        type_code(&session_a);
+        let state = session_a.select_candidate_on_page(1).unwrap();
+        assert_eq!(state.committed.as_deref(), Some(LEARNED));
+
+        let state = session_c.select_candidate_on_page(0).unwrap();
+        assert_eq!(state.committed.as_deref(), Some("他"));
+
+        type_code(&session_b);
+        println!("{READY}");
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("the parent did not kill this process");
+    }
+
+    let dir = smoke_fixture::scratch_dir("learn-touch-and-kill");
+    smoke_fixture::write_with_user_dictionary(&dir, true).unwrap();
+    std::fs::write(
+        dir.join("default.yaml"),
+        format!(
+            "config_version: \"1\"\n\
+             schema_list:\n  \
+             - schema: {}\n  \
+             - schema: {OTHER_SCHEMA}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("default.custom.yaml"),
+        format!(
+            "patch:\n  \
+             schema_list:\n    \
+             - schema: {}\n    \
+             - schema: {OTHER_SCHEMA}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{OTHER_SCHEMA}.schema.yaml")),
+        format!(
+            "schema:\n  \
+               schema_id: {OTHER_SCHEMA}\n  \
+               name: KeyTao Other\n  \
+               version: \"1\"\n\
+             engine:\n  \
+               processors:\n    \
+               - speller\n    \
+               - selector\n    \
+               - express_editor\n  \
+               segmentors:\n    \
+               - abc_segmentor\n  \
+               translators:\n    \
+               - table_translator\n\
+             speller:\n  \
+               alphabet: 'abcdefghijklmnopqrstuvwxyz'\n\
+             translator:\n  \
+               dictionary: {OTHER_SCHEMA}\n  \
+               enable_user_dict: false\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{OTHER_SCHEMA}.dict.yaml")),
+        format!(
+            "---\n\
+             name: {OTHER_SCHEMA}\n\
+             version: \"1\"\n\
+             sort: original\n\
+             use_preset_vocabulary: false\n\
+             ...\n\
+             他\t{}\n",
+            smoke_fixture::CODE
+        ),
+    )
+    .unwrap();
+
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+    runtime.init().expect("deploy the two-schema fixture");
+    runtime.shutdown().expect("close the user dictionary");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "learned_word_survives_a_kill_after_touch_selection_in_another_session",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, &dir)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains(READY));
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(ready, "the child failed before finishing all three sessions");
+
+    runtime.init_without_deploy().expect("reopen the fixture");
+    let session = runtime.create_session().expect("create a session");
+    session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    assert_eq!(type_code(&session).candidates[0].text, LEARNED);
+
+    drop(session);
+    cleanup(&dir);
+}
+
 #[test]
 fn selection_and_paging_go_through_librime() {
     let _serialized = serialized();
