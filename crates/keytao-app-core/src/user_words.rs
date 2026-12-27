@@ -4732,4 +4732,42 @@ mod tests {
                 .contains("仅运行词\tjyc")
         );
     }
+
+    #[test]
+    fn waiting_writer_never_recreates_removed_runtime_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("removed-rt-root");
+        let runtime_dir = setup_isolated_root(&root, "builtin/keytao");
+        let header = "---\nname: keytao.user\n...\n原词\tyc\n";
+        fs::write(root.join("keytao.user.dict.yaml"), header).unwrap();
+        fs::write(runtime_dir.join("keytao.user.dict.yaml"), header).unwrap();
+
+        let held =
+            crate::package_fs::file_lease(&runtime_dir.join(USER_WORDS_LOCK_FILE), false).unwrap();
+        let root_clone = root.clone();
+        let waiter = std::thread::spawn(move || {
+            quick_add_ime_user_word(
+                &root_clone,
+                Some("builtin/keytao"),
+                Some("keytao"),
+                "不建半目录",
+                "bjbml",
+            )
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let backup = dir.path().join("moved-runtime");
+        fs::rename(&runtime_dir, &backup).unwrap();
+        drop(held);
+
+        let result = waiter.join().unwrap();
+        assert!(
+            result.is_err(),
+            "quick_add must not succeed into a removed runtime dir: {result:?}"
+        );
+        assert!(
+            !runtime_dir.exists(),
+            "waiting writer must never recreate a half runtime directory"
+        );
+    }
 }

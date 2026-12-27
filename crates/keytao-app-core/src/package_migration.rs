@@ -709,6 +709,7 @@ fn preserved_during_migration(name: &str) -> bool {
             | keytao_core::english_mode::SETTINGS_FILE
             | crate::account::USER_DICTIONARY
             | "keytao.user.remove.txt"
+            | crate::user_words::USER_WORDS_LOCK_FILE
             | ".keytao-migration.lock"
             | ".keytao-package-deploy.lock"
             | crate::rime_sync::INSTALLATION_LOCK
@@ -1298,5 +1299,44 @@ mod tests {
         assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert_eq!(fs::read(backup.join("runtime.1/xmjd/example.schema.yaml")).unwrap(), b"old schema");
         assert_eq!(fs::read(backup.join("default.yaml.1")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn migration_preserves_user_words_lock_in_root() {
+        let _serial = crate::wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(preserved_during_migration(
+            crate::user_words::USER_WORDS_LOCK_FILE
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let core = fixture(&temp.path().join("data"), "2.0.0");
+        let root = temp.path().join("rime");
+        put(&root, "default.yaml", b"original");
+        put(&root, crate::account::USER_DICTIONARY, b"---\nname: keytao.user\n...\n");
+        let lock_path = root.join(crate::user_words::USER_WORDS_LOCK_FILE);
+        let held = crate::package_fs::file_lease(&lock_path, false).unwrap();
+        #[cfg(unix)]
+        let before_id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = held.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        };
+        start_app(&core, &root).unwrap();
+        assert!(
+            lock_path.is_file(),
+            ".keytao-user-words.lock must remain in root during migration"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after = fs::symlink_metadata(&lock_path).unwrap();
+            assert_eq!((after.dev(), after.ino()), before_id);
+        }
+        assert!(
+            !root
+                .join("migrations/2.0.0")
+                .join(crate::user_words::USER_WORDS_LOCK_FILE)
+                .exists()
+        );
+        drop(held);
     }
 }
