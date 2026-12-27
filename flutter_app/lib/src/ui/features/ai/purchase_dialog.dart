@@ -19,6 +19,7 @@ const _receiptIcon = IconData(0xedfd, fontFamily: 'KeyTaoIcons');
 
 Future<void>? _activeDialog;
 NavigatorState? _activeNavigator;
+ModalRoute<dynamic>? _activePurchaseRoute;
 
 Route<dynamic>? _topRoute(NavigatorState navigator) {
   Route<dynamic>? top;
@@ -29,16 +30,44 @@ Route<dynamic>? _topRoute(NavigatorState navigator) {
   return top;
 }
 
-/// Opens the AI plan purchase window. Closes any open plain dialog (such as
-/// 我的 or login) first so dialogs never stack. If an open dialog refuses to
-/// close (for example because of unsaved work in [LeaveGuard]), that dialog
-/// stays and the purchase window is not opened.
+bool _isMenuPopupRoute(Route<dynamic> route) {
+  if (route is! PopupRoute) return false;
+  final name = route.runtimeType.toString();
+  if (name.contains('Menu') || name.contains('Dropdown')) return true;
+  var hasMenuLines = false;
+  void visit(Element element) {
+    if (hasMenuLines) return;
+    if (element.widget is MenuLines) {
+      hasMenuLines = true;
+      return;
+    }
+    element.visitChildren(visit);
+  }
+  final ctx = route.subtreeContext;
+  if (ctx is Element) visit(ctx);
+  return hasMenuLines;
+}
+
+void _closeRouteOnly(NavigatorState navigator, ModalRoute<dynamic>? route) {
+  if (!navigator.mounted || route == null || !route.isActive) return;
+  if (route.isCurrent) {
+    navigator.pop();
+  } else {
+    navigator.removeRoute(route);
+  }
+}
+
+/// Opens the AI plan purchase window. Closes only 我的, the login dialog,
+/// menus, and any older purchase window; any other dialog or form stays intact
+/// with its text and the purchase window opens above it.
 Future<void> showAiSubscriptionDialog(
   BuildContext context,
   AppController controller, {
   AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
 }) {
-  if (_activeDialog case final active? when _activeNavigator?.mounted == true) {
+  if (_activeDialog case final active?
+      when _activeNavigator?.mounted == true &&
+          (_activePurchaseRoute?.isCurrent ?? true)) {
     return active;
   }
   final navigator = Navigator.of(context);
@@ -49,6 +78,7 @@ Future<void> showAiSubscriptionDialog(
     if (identical(_activeDialog, future)) {
       _activeDialog = null;
       _activeNavigator = null;
+      _activePurchaseRoute = null;
     }
   });
 }
@@ -58,14 +88,15 @@ Future<void> _openSubscriptionDialog(
   AppController controller,
   AiSubscriptionEntryReason reason,
 ) async {
+  closeAccountDialogIfOpen();
+  if (_activeNavigator case final oldNav? when oldNav.mounted) {
+    _closeRouteOnly(oldNav, _activePurchaseRoute);
+  }
   while (navigator.mounted) {
     final top = _topRoute(navigator);
-    if (top is! PopupRoute) break;
-    if (top.popDisposition == RoutePopDisposition.doNotPop) {
-      return;
-    }
-    await navigator.maybePop();
-    if (!navigator.mounted || identical(_topRoute(navigator), top)) return;
+    if (top == null || !_isMenuPopupRoute(top)) break;
+    navigator.pop();
+    if (!navigator.mounted || identical(_topRoute(navigator), top)) break;
   }
   if (!navigator.mounted || !navigator.context.mounted) return;
   unawaited(controller.refreshAiEntitlement());
@@ -103,6 +134,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   bool _refreshingEntitlement = false;
   late String _tier;
   String? _codeError;
+  String? _catalogError;
   (Tone, String)? _notice;
   Object? _account;
   String? _catalogKey;
@@ -139,6 +171,13 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null) _activePurchaseRoute = route;
+  }
+
+  @override
   void dispose() {
     c.removeListener(_accountChanged);
     _flight.listeners.remove(_onFlightChanged);
@@ -167,8 +206,9 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   }
 
   bool _handleOutcome(AiBillingOutcome outcome) {
-    if (!mounted) return false;
+    if (!isBillingRouteActive(context)) return false;
     if (outcome.isToast) {
+      if (_notice != null) setState(() => _notice = null);
       showToast(context, outcome.message);
       return true;
     }
@@ -186,12 +226,13 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     final current = c.accountUser?.id;
     if (_account == current) return;
     _account = current;
-    _flight.clearForeignOutcome(current);
+    final queued = _flight.takePendingOutcome(current);
     _code.clear();
     if (!mounted) return;
     setState(() {
       _codeError = null;
-      _notice = null;
+      _catalogError = null;
+      _notice = queued == null ? null : (queued.tone, queued.message);
     });
   }
 
@@ -231,6 +272,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     _catalogKey = key;
     _prices = {};
     _catalogFailed = false;
+    _catalogError = null;
     if (mounted) {
       setState(() => _loadingCatalog = ids.isNotEmpty);
     } else {
@@ -244,6 +286,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           _prices = prices;
           _loadingCatalog = false;
           _catalogFailed = prices.isEmpty;
+          _catalogError = null;
         });
       }
     } catch (error) {
@@ -251,7 +294,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         setState(() {
           _loadingCatalog = false;
           _catalogFailed = true;
-          _notice = (Tone.error, errorText(error));
+          _catalogError = errorText(error);
         });
         _scrollTo(_topAnchor);
       }
@@ -273,14 +316,12 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     try {
       await action(startAccount);
     } catch (error) {
-      final message = errorText(error);
       flight.deliver(
         c,
         AiBillingOutcome(
           accountId: startAccount,
           tone: Tone.error,
-          message: message,
-          isAccountSwitch: message.contains('账号已切换'),
+          message: errorText(error),
         ),
       );
     } finally {
@@ -329,8 +370,19 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     try {
       final result = await _store!.purchase(product);
       timer.cancel();
-      switch (result['status']) {
+      final status = result['status'];
+      final code = result['code'];
+      if (status == 'error' && (code == 7 || code == '7')) {
+        c.markUnverifiedStoreProduct(startAccount, product);
+        if (startAccount == c.accountUser?.id &&
+            (!mounted || !isBillingRouteActive(context))) {
+          c.showToast('已支付的订单尚未完成验证，请点击「恢复购买」同步额度。');
+        }
+        return;
+      }
+      switch (status) {
         case 'purchased':
+          c.clearUnverifiedStoreProducts(startAccount, product: product);
           flight.deliver(
             c,
             AiBillingOutcome(
@@ -371,13 +423,14 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     } catch (error) {
       timer.cancel();
       final raw = errorText(error);
-      final isAccountSwitch = raw.contains('账号已切换');
+      final isAccountSwitch = raw.contains('账号已切换，请恢复购买');
       final isKnownPrePurchase =
-          isAccountSwitch ||
           raw.contains('当前账号无法使用应用商店支付') ||
-          raw.contains('应用商店未返回购买结果') ||
-          raw.contains('恢复购买');
-      final message = isKnownPrePurchase
+          raw.contains('应用商店未返回购买结果');
+      if (!isKnownPrePurchase) {
+        c.markUnverifiedStoreProduct(startAccount, product);
+      }
+      final message = isAccountSwitch || isKnownPrePurchase || raw.contains('恢复购买')
           ? raw
           : '$raw 如已完成扣款，请点击「恢复购买」或稍后刷新额度。';
       flight.deliver(
@@ -399,29 +452,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     }
   }
 
-  Future<void> _restore() => _run(AiBillingAction.restore, (startAccount) async {
-    final count = await _store!.restorePurchases();
-    if (count == 0) {
-      _flight.deliver(
-        c,
-        AiBillingOutcome(
-          accountId: startAccount,
-          tone: Tone.accent,
-          message: '没有可恢复的购买。',
-        ),
-      );
-    } else {
-      _flight.deliver(
-        c,
-        AiBillingOutcome(
-          accountId: startAccount,
-          tone: Tone.accent,
-          message: '购买已恢复。',
-          isToast: true,
-        ),
-      );
-    }
-  });
+  Future<void> _restore() async {
+    if (mounted) setState(() => _notice = null);
+    await runAiStoreRestore(c);
+  }
 
   Future<void> _openWebBilling([String fragment = '']) =>
       _run(AiBillingAction.web, (_) async {
@@ -505,9 +539,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
 
   void _openLoginFromDialog(BuildContext context) {
     final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
     final hostContext = navigator.context;
     final reason = widget.entryReason;
-    navigator.pop();
+    _closeRouteOnly(navigator, route);
     unawaited(
       Future<void>.microtask(() async {
         if (!hostContext.mounted) return;
@@ -531,20 +566,29 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         entitlement?.exhaustionReason ?? widget.entryReason,
       final value => value,
     };
+    final allTotalUsed =
+        entitlement == null ||
+        (entitlement.totalAvailablePredict <= 0 &&
+            entitlement.totalAvailableTransform <= 0);
+    final allTodayUsed =
+        entitlement == null ||
+        (entitlement.todayAvailablePredict <= 0 &&
+            entitlement.todayAvailableTransform <= 0);
     return switch (reason) {
-      AiSubscriptionEntryReason.trialExpired => (
+      AiSubscriptionEntryReason.trialExpired
+          when entitlement == null || !entitlement.active => (
         '你的 ${entitlement?.trialDays ?? 3} 天免费体验已结束',
         '选择方案，继续使用云端联想、纠错、润色与翻译。',
       ),
-      AiSubscriptionEntryReason.trialExhausted => (
+      AiSubscriptionEntryReason.trialExhausted when allTotalUsed => (
         '你的体验用量已用完',
         '选择方案，继续使用云端联想、纠错、润色与翻译。',
       ),
-      AiSubscriptionEntryReason.dailyQuotaExceeded => (
+      AiSubscriptionEntryReason.dailyQuotaExceeded when allTodayUsed => (
         '今日 AI 用量已用完',
         '每日额度将于明日 00:00 重置。也可升级增加额度。',
       ),
-      AiSubscriptionEntryReason.monthlyQuotaExceeded => (
+      AiSubscriptionEntryReason.monthlyQuotaExceeded when allTotalUsed => (
         '本月 AI 用量已用完',
         '升级方案可增加每月额度。',
       ),
@@ -633,7 +677,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
               AppButton(
                 '恢复购买',
                 busy: _busyAction == AiBillingAction.restore,
-                onPress: _busy || signedOut ? null : _restore,
+                onPress:
+                    _busy || _flight.restoreInFlight || signedOut
+                        ? null
+                        : _restore,
               ),
               AppButton(
                 c.billingChannel == BillingChannel.appStore
@@ -682,8 +729,19 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   subtitle,
                   style: AppType.body.copyWith(color: palette.muted),
                 ),
+                if (c.hasUnverifiedStoreProducts)
+                  AiUnverifiedPaymentBanner(controller: c),
+                if (_catalogError case final err?)
+                  NoticeBanner(tone: Tone.error, title: err),
                 if (_notice case (final tone, final text))
                   NoticeBanner(tone: tone, title: text),
+                if (productStillPending &&
+                    _busyAction != AiBillingAction.buy &&
+                    _notice == null)
+                  const NoticeBanner(
+                    tone: Tone.accent,
+                    title: '该方案购买正在等待应用商店响应，可切换其他操作或稍后点击「恢复购买」。',
+                  ),
                 if (refreshFailedWithData)
                   NoticeBanner(
                     tone: Tone.error,
@@ -716,7 +774,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
             child: AppIconButton(
               AppIcons.x,
               label: '关闭',
-              onPress: () => Navigator.of(context).pop(),
+              onPress: () => _closeRouteOnly(
+                Navigator.of(context),
+                ModalRoute.of(context),
+              ),
             ),
           ),
         ],

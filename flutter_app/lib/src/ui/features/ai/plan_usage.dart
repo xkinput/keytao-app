@@ -1,8 +1,39 @@
+import 'dart:async' show unawaited;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import 'plan_billing_state.dart';
+
+/// Persistent banner derived from [AppController.hasUnverifiedStoreProducts].
+/// Shown in its own slot across the purchase window, AI page card, and 我的.
+class AiUnverifiedPaymentBanner extends StatelessWidget {
+  const AiUnverifiedPaymentBanner({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!controller.hasUnverifiedStoreProducts) return const SizedBox.shrink();
+    final flight = aiBillingFlightOf(controller);
+    final busy = flight.action != null || controller.claimingAiTrial;
+    return NoticeBanner(
+      tone: Tone.error,
+      title: '已支付的订单尚未完成验证，请点击「恢复购买」同步额度。',
+      actions: [
+        AppButton(
+          '恢复购买',
+          busy: flight.action == AiBillingAction.restore,
+          onPress: busy || flight.restoreInFlight
+              ? null
+              : () => unawaited(runAiStoreRestore(controller)),
+        ),
+      ],
+    );
+  }
+}
 
 /// Canonical plan tier ID (`lite`, `pro`, `max`) if the entitlement names one.
 String? aiPlanTierId(AiEntitlementState? entitlement) {
@@ -51,7 +82,7 @@ String aiPlanStatusHeader(AiEntitlementState entitlement) {
     }
     return '${aiPlanDisplayName(entitlement)} · 已订阅';
   }
-  if (entitlement.hasBonusQuota || entitlement.hasBonusHistory) {
+  if (entitlement.hasBonusQuota) {
     if (entitlement.canClaimTrial) {
       return '可领取 ${entitlement.trialDays} 天免费试用（当前可直接使用单次额度包）';
     }
@@ -60,6 +91,9 @@ String aiPlanStatusHeader(AiEntitlementState entitlement) {
     }
   }
   if (entitlement.expired) return '订阅已到期';
+  if (entitlement.canClaimTrial) {
+    return '可领取 ${entitlement.trialDays} 天免费试用';
+  }
   if (entitlement.hasUsedTrial) {
     return '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）';
   }

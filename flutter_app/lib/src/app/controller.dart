@@ -5210,9 +5210,36 @@ class AppController extends ChangeNotifier {
   DateTime? _lastAiResumeRefreshAt;
   bool _claimingAiTrial = false;
   Future<void>? _claimAiTrialFlight;
+  final Map<Object, Set<String>> _unverifiedStoreProducts = {};
 
   bool get pendingWebBillingSync => _pendingWebBillingSync;
   bool get claimingAiTrial => _claimingAiTrial;
+
+  Set<String> unverifiedStoreProductsFor(Object? accountId) => accountId == null
+      ? const <String>{}
+      : Set<String>.unmodifiable(
+          _unverifiedStoreProducts[accountId] ?? const <String>{},
+        );
+
+  bool get hasUnverifiedStoreProducts =>
+      unverifiedStoreProductsFor(accountUser?.id).isNotEmpty;
+
+  void markUnverifiedStoreProduct(Object? accountId, String product) {
+    if (accountId == null || product.isEmpty) return;
+    final set = _unverifiedStoreProducts.putIfAbsent(accountId, () => {});
+    if (set.add(product)) _changed();
+  }
+
+  void clearUnverifiedStoreProducts(Object? accountId, {String? product}) {
+    if (accountId == null) return;
+    final changed = product == null
+        ? _unverifiedStoreProducts.remove(accountId) != null
+        : (_unverifiedStoreProducts[accountId]?.remove(product) ?? false);
+    if (_unverifiedStoreProducts[accountId]?.isEmpty ?? false) {
+      _unverifiedStoreProducts.remove(accountId);
+    }
+    if (changed) _changed();
+  }
 
   void markPendingWebBillingSync() {
     _pendingWebBillingSync = true;
@@ -5266,20 +5293,21 @@ class AppController extends ChangeNotifier {
 
   Future<void> claimAiTrial() {
     if (_claimAiTrialFlight case final active?) return active;
-    final flight = () async {
+    late final Future<void> flight;
+    flight = () async {
       _claimingAiTrial = true;
       _changed();
       try {
+        await Future<void>.value();
         await core.claimAiTrial();
         await refreshAiEntitlement();
       } finally {
         _claimingAiTrial = false;
-        _claimAiTrialFlight = null;
+        if (identical(_claimAiTrialFlight, flight)) _claimAiTrialFlight = null;
         _changed();
       }
     }();
-    _claimAiTrialFlight = flight;
-    return flight;
+    return _claimAiTrialFlight = flight;
   }
 
   Future<void> redeemAiCode(String code) async {
@@ -5298,11 +5326,48 @@ class AppController extends ChangeNotifier {
   Future<void> submitAiPayerNote(String orderNo, String note) =>
       core.submitBillingPayerNote(orderNo: orderNo, note: note);
 
-  Future<void> verifyApplePurchase(String signedTransaction, String plan) =>
-      core.verifyAppleIap(signedTransaction: signedTransaction, planSlug: plan);
+  String storeProductKey(String planSlug, String productField) {
+    for (final plan in aiEntitlement?.plans ?? const <Map<String, dynamic>>[]) {
+      if (plan['slug'] == planSlug && plan[productField] is String) {
+        return plan[productField] as String;
+      }
+    }
+    return planSlug.isNotEmpty ? planSlug : productField;
+  }
 
-  Future<void> verifyGooglePurchase(String token, String productId, String plan) =>
-      core.verifyGooglePlayPurchase(purchaseToken: token, productId: productId, planSlug: plan);
+  Future<void> trackStoreVerification(
+    String product,
+    Future<void> Function() verify,
+  ) async {
+    final accountId = accountUser?.id;
+    markUnverifiedStoreProduct(accountId, product);
+    await verify();
+    clearUnverifiedStoreProducts(accountId, product: product);
+  }
+
+  Future<void> verifyApplePurchase(String signedTransaction, String plan) =>
+      trackStoreVerification(
+        storeProductKey(plan, 'appleProductId'),
+        () => core.verifyAppleIap(
+          signedTransaction: signedTransaction,
+          planSlug: plan,
+        ),
+      );
+
+  Future<void> verifyGooglePurchase(
+    String token,
+    String productId,
+    String plan,
+  ) => trackStoreVerification(
+    productId.isNotEmpty
+        ? productId
+        : storeProductKey(plan, 'googleProductId'),
+    () => core.verifyGooglePlayPurchase(
+      purchaseToken: token,
+      productId: productId,
+      planSlug: plan,
+    ),
+  );
 
   Future<void> _refreshAccountProfileSilently() async {
     if (accountUser == null) return;

@@ -45,7 +45,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
     _account = c.accountUser?.id;
     c.addListener(_onControllerChanged);
     _flight.listeners.add(_onFlightChanged);
-    _flight.onCardOutcome = _handleCardOutcome;
+    _flight.cardHandlers.add(_handleCardOutcome);
   }
 
   @override
@@ -65,9 +65,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
   void dispose() {
     c.removeListener(_onControllerChanged);
     _flight.listeners.remove(_onFlightChanged);
-    if (_flight.onCardOutcome == _handleCardOutcome) {
-      _flight.onCardOutcome = null;
-    }
+    _flight.cardHandlers.remove(_handleCardOutcome);
     super.dispose();
   }
 
@@ -75,9 +73,15 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
     final current = c.accountUser?.id;
     if (_account != current) {
       _account = current;
-      _flight.clearForeignOutcome(current);
-      if (_cardOutcome != null && mounted) {
-        setState(() => _cardOutcome = null);
+      final queued = context.findAncestorWidgetOfExactType<DialogPane>() != null
+          ? _flight.takePendingOutcome(current)
+          : null;
+      if (mounted) {
+        setState(
+          () => _cardOutcome = queued == null
+              ? null
+              : (queued.tone, queued.message),
+        );
       }
     }
   }
@@ -87,7 +91,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
   }
 
   bool _handleCardOutcome(AiBillingOutcome outcome) {
-    if (!mounted) return false;
+    if (!isBillingRouteActive(context)) return false;
     if (outcome.isToast) {
       showToast(context, outcome.message);
       setState(() => _cardOutcome = null);
@@ -120,7 +124,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
     final inPopup = ModalRoute.of(context) is PopupRoute;
     final host = inPopup ? Navigator.of(context).context : context;
     if (inPopup) {
-      Navigator.of(context).popUntil((route) => route is! PopupRoute);
+      closeAccountDialogIfOpen();
     }
     unawaited(
       showAccountDialog(
@@ -192,6 +196,10 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
               ),
           ];
 
+          final unverifiedBanner = c.hasUnverifiedStoreProducts
+              ? AiUnverifiedPaymentBanner(controller: c)
+              : null;
+
           if (loading) {
             final body = Builder(
               builder: (context) {
@@ -223,14 +231,15 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                 );
               },
             );
+            final children = [?unverifiedBanner, body];
             return hero
                 ? AppCard(
                     look: CardLook.hero,
                     title: '当前计划',
                     trailing: trailing,
-                    children: [body],
+                    children: children,
                   )
-                : PageSection(title: '当前计划', children: [body]);
+                : PageSection(title: '当前计划', children: children);
           }
 
           if (failedWithoutData) {
@@ -267,13 +276,14 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                 );
               },
             );
+            final children = [?unverifiedBanner, body];
             return hero
                 ? AppCard(
                     look: CardLook.hero,
                     title: '当前计划',
-                    children: [body],
+                    children: children,
                   )
-                : PageSection(title: '当前计划', children: [body]);
+                : PageSection(title: '当前计划', children: children);
           }
 
           final canDirectClaim =
@@ -350,6 +360,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
           if (!hasMeters) {
             final content = <Widget>[
               if (stackedNotice) StatusDot(cardNotice.title, tone: Tone.warning),
+              ?unverifiedBanner,
               ?refreshErrorBanner,
               _LeadRow(lead: leadWidget, action: cta),
               ?outcomeBanner,
@@ -392,6 +403,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                   children: [
                     if (stackedNotice)
                       StatusDot(cardNotice.title, tone: Tone.warning),
+                    ?unverifiedBanner,
                     ?refreshErrorBanner,
                     leadWidget,
                     meters,
@@ -404,6 +416,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                   children: [
                     if (stackedNotice)
                       StatusDot(cardNotice.title, tone: Tone.warning),
+                    ?unverifiedBanner,
                     ?refreshErrorBanner,
                     leadWidget,
                     meters,
