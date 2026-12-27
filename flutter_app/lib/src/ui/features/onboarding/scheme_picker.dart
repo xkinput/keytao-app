@@ -6,9 +6,9 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import 'setup_parts.dart';
 
-/// The scheme that the first launch installs, where it comes from and its
-/// version.
+/// The scheme that the first launch installs and its version.
 class SetupSchemePicker extends StatelessWidget {
   const SetupSchemePicker({super.key, required this.controller});
   final AppController controller;
@@ -17,7 +17,6 @@ class SetupSchemePicker extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final editable = !c.busyOutsideDeployment;
-    final sources = c.sourceVersions;
     // Empty until the release is known.
     final file = c.selectedSchemeAsset;
     return Column(
@@ -44,11 +43,7 @@ class SetupSchemePicker extends StatelessWidget {
                     width: width - .01,
                     child: _Choice(
                       name: name,
-                      detail: family == c.schemeFamily
-                          ? c.releaseVersion ?? (file.isEmpty ? '—' : file)
-                          : family == 'keytao'
-                          ? sources[c.source] ?? c.latestRelease?.version ?? '—'
-                          : schemeAssets[family]!,
+                      detail: _schemeDetail(c, family, file),
                       selected: family == c.schemeFamily,
                       onPress: editable
                           ? () => c.selectSchemeFamily(family)
@@ -59,53 +54,95 @@ class SetupSchemePicker extends StatelessWidget {
             );
           },
         ),
-        SettingGroup(
+        SetupBox(
           children: [
             if (c.schemeFamily == 'xmjd')
-              SegmentedTile<String>(
+              _segmentedRow(
                 label: '具体文件',
                 description: '两包词库内容相同，只差顶功开关',
                 options: xmjdVariantSchemes,
                 value: c.scheme,
                 onChanged: editable ? c.selectScheme : null,
               ),
-            // Gitee is the usual source: it alone leaves nothing to choose.
-            if (c.scheme == 'keytao' &&
-                (sources.length > 1 || sources.containsKey('github')))
-              SegmentedTile<String>(
-                label: '下载来源',
-                options: {
-                  for (final MapEntry(key: id, value: version)
-                      in sources.entries)
-                    id: '${downloadSources[id]} $version',
-                },
-                value: c.source,
-                onChanged: c.selectSource,
-              ),
-            _version(context, file),
+            _version(context, file, editable: editable),
           ],
         ),
         if (c.releaseError case final error?)
           SelectionArea(
-            child: NoticeBanner(tone: Tone.error, title: error),
+            child: NoticeBanner(
+              tone: Tone.error,
+              title: error,
+              actions: [
+                AppButton(
+                  '重试',
+                  icon: AppIcons.refresh,
+                  onPress: c.releaseLoading ? null : c.refreshRelease,
+                ),
+              ],
+            ),
           ),
       ],
     );
   }
 
-  Widget _version(BuildContext context, String file) {
+  String _schemeDetail(AppController c, String family, String file) {
+    final latest = c.latestSchemeVersionFor(family);
+    if (family == c.schemeFamily) {
+      return c.releaseVersion ?? latest ?? (file.isEmpty ? '—' : file);
+    }
+    return latest ??
+        (family == 'keytao'
+            ? c.latestRelease?.version ?? '—'
+            : schemeAssets[family]!);
+  }
+
+  Widget _segmentedRow({
+    required String label,
+    String? description,
+    required Map<String, String> options,
+    required String value,
+    required ValueChanged<String>? onChanged,
+  }) => LayoutBuilder(
+    builder: (context, box) {
+      final touch = AppDensity.of(context).isTouch;
+      final beside =
+          SettingTile.hasRoom(context, box.maxWidth, label, options.values) &&
+          (description == null || !touch);
+      final control = Segmented<String>(
+        label: label,
+        full: !beside,
+        options: options,
+        value: value,
+        onChanged: onChanged,
+      );
+      return beside
+          ? SetupRow(label: label, description: description, control: control)
+          : SetupRow(label: label, description: description, below: control);
+    },
+  );
+
+  Widget _version(
+    BuildContext context,
+    String file, {
+    required bool editable,
+  }) {
     final c = controller;
     final notes = c.changelogBody;
-    return SettingTile(
+    final versionText =
+        c.releaseVersion ??
+        c.latestSchemeVersionFor(c.schemeFamily) ??
+        c.latestRelease?.version ??
+        '—';
+    return SetupRow(
       label: '最新版本',
       description: file.isEmpty ? null : file,
       control: Row(
         mainAxisSize: MainAxisSize.min,
-        spacing: AppSpace.s4,
+        spacing: AppSpace.s8,
         children: [
           Flexible(
             child: Text(
-              c.releaseVersion ?? c.latestRelease?.version ?? '—',
+              versionText,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppType.body
@@ -117,27 +154,47 @@ class SetupSchemePicker extends StatelessWidget {
             AppIcons.refresh,
             label: AppStrings.checkUpdate,
             busy: c.releaseLoading,
-            onPress: c.releaseLoading ? null : c.refreshRelease,
+            onPress: !editable || c.releaseLoading ? null : c.refreshRelease,
           ),
           if (notes != null)
             AppButton(
               AppStrings.changelog,
-              onPress: () => showAppDialog<void>(
-                context,
-                large: true,
-                builder: (context) => DialogPane(
-                  title: c.changelogTitle!,
-                  actions: [
-                    AppButton(
-                      AppStrings.close,
-                      onPress: () => Navigator.pop(context),
-                    ),
-                  ],
-                  child: SelectionArea(child: Text(notes)),
-                ),
-              ),
+              onPress: !editable
+                  ? null
+                  : () => _showChangelog(context, c, versionText, notes),
             ),
         ],
+      ),
+    );
+  }
+
+  void _showChangelog(
+    BuildContext context,
+    AppController c,
+    String version,
+    String notes,
+  ) {
+    final name = schemes[c.schemeFamily] ?? c.schemeFamily;
+    final lines = [
+      for (final raw in notes.split('\n'))
+        if (raw.trim().isNotEmpty)
+          raw.trim().replaceFirst(RegExp(r'^[-*•]\s+'), ''),
+    ];
+    showAppDialog<void>(
+      context,
+      builder: (context) => DialogPane(
+        title: '$name $version',
+        actions: [
+          AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
+        ],
+        child: SelectionArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s8,
+            children: [for (final line in lines) Text(line)],
+          ),
+        ),
       ),
     );
   }
@@ -197,11 +254,13 @@ class _Choice extends StatelessWidget {
                   ),
                   Text(
                     detail,
-                    style: AppType.caption
-                        .merge(AppType.tabular)
-                        .copyWith(
-                          color: off ? palette.unselected : palette.muted,
-                        ),
+                    style: AppType.caption.copyWith(
+                      color: off
+                          ? palette.unselected
+                          : selected
+                          ? palette.onAccentSoft
+                          : palette.muted,
+                    ),
                   ),
                 ],
               ),

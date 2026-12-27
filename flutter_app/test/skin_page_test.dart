@@ -10,6 +10,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/reset_slider.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/features/skin/theme_cards.dart';
@@ -79,6 +80,9 @@ void main() {
       Iterable<Rect> places() => [
         for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
           ...rects(find.byType(type)),
+        // The accent reset and radius that the theme has.
+        ...rects(byLabel('主题色：恢复默认')),
+        ...rects(find.widgetWithText(ResetSlider, '圆角')),
       ];
       Iterable<Rect> names() => rects(find.text(app.core.theme.name));
       Future<ByteData> shoot() async => (await tester.runAsync(() async {
@@ -118,6 +122,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(app.core.current, other.theme.id);
       expect(app.uiSettings!.accentColor, isNot('#3B73D9'));
+      final radius =
+          app.core.resolve(
+                app.core.theme.source,
+                false,
+              )['panel']['cornerRadius']
+              as num;
+      expect(
+        tester
+            .widget<AppSlider>(find.widgetWithText(AppSlider, '圆角').first)
+            .value,
+        radius.round(),
+      );
 
       expect(places(), before);
       final second = await shoot();
@@ -170,6 +186,65 @@ void main() {
       expect(places(), before);
     });
   }
+
+  testWidgets('resetting 主题色 removes only the accent override', (tester) async {
+    final app = await _open(
+      tester,
+      size: const Size(1200, 1600),
+      setUp: (app) {
+        app.selectTheme('keytao.standard');
+        final current = app.uiSettings!;
+        app.uiSettings = app.core.settings = ImeUiSettingsDto(
+          colorScheme: UiColorSchemeDto.dark,
+          effectiveColorScheme: EffectiveColorSchemeDto.dark,
+          orientation: PanelOrientationDto.vertical,
+          embeddedComposition: false,
+          hideCandidatePanel: false,
+          showTrayModeIndicator: current.showTrayModeIndicator,
+          effectiveEmbeddedComposition: false,
+          accentColor: current.accentColor,
+          accentColorOverride: null,
+          fontSize: 22,
+          cornerRadius: 20,
+          backgroundColor: '#EDF1F6',
+          candidatePanelMaxWidth: 720,
+          themeExists: current.themeExists,
+          themePath: current.themePath,
+          message: current.message,
+        );
+      },
+    );
+    expect(
+      tester
+          .widget<Pressable>(byLabel('主题色：恢复默认'))
+          .onPress,
+      isNull,
+    );
+    await _tap(tester, byLabel('草绿 #16A34A'));
+    expect(app.uiSettings!.accentColorOverride, '#16A34A');
+    expect(
+      tester
+          .widget<Pressable>(byLabel('主题色：恢复默认'))
+          .onPress,
+      isNotNull,
+    );
+    app.core.calls.clear();
+    await _tap(tester, byLabel('主题色：恢复默认'));
+    expect(app.core.calls, [
+      'update light common.accentColor null',
+      'update dark common.accentColor null',
+    ]);
+    final after = app.uiSettings!;
+    expect(after.accentColorOverride, isNull);
+    expect(after.colorScheme, UiColorSchemeDto.dark);
+    expect(after.orientation, PanelOrientationDto.vertical);
+    expect(after.embeddedComposition, isFalse);
+    expect(after.hideCandidatePanel, isFalse);
+    expect(after.fontSize, 22);
+    expect(after.cornerRadius, 20);
+    expect(after.backgroundColor, '#EDF1F6');
+    expect(after.candidatePanelMaxWidth, 720);
+  });
 
   testWidgets('a new font keeps the weight of each appearance', (tester) async {
     final app = await _open(

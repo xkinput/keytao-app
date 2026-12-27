@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/app.dart';
@@ -15,12 +16,38 @@ import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/features/input/package_orphans.dart';
 import 'package:keytao/src/ui/features/settings/settings_page.dart' show MacosImeCard;
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart' show SchemaLogo;
+import 'package:keytao/src/ui/schema_logo.dart' show SchemaLogo;
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
 import 'scheme_menu.dart';
 import 'view_fixture.dart';
+
+/// Rime itself also switches to the package it is told to.
+class _ActivatingCore extends _FollowupsCore {
+  @override
+  Future<void> crateApiCoreSwitchPackage({
+    required String packageKey,
+    String? schemaId,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('switchPackage:$packageKey:${schemaId ?? ''}');
+    customInstalledPackages = [
+      for (final package in customInstalledPackages!)
+        InstalledPackageDto(
+          schemeKey: package.schemeKey,
+          active: package.schemeKey == packageKey,
+          hasPackageZip: true,
+        ),
+    ];
+    local = LocalSchemaDto(
+      installed: true,
+      deployed: true,
+      installedScheme: packageKey,
+      schemas: [packageKey],
+    );
+  }
+}
 
 class _FollowupsCore extends FakeCore {
   _FollowupsCore() {
@@ -106,7 +133,6 @@ class _FollowupsCore extends FakeCore {
   @override
   Future<void> crateApiCoreDownloadSchemePackage({
     required String schemeKey,
-    required String source,
   }) async {
     calls.add('downloadSchemePackage:$schemeKey');
     await _storeDownloadedPackage(schemeKey);
@@ -530,6 +556,56 @@ void main() {
   );
 
   testWidgets(
+    'orphan dialog formats controller operation logs without parsing dates',
+    (tester) async {
+      final c = _OrphanController();
+      c.operationLogs
+        ..clear()
+        ..addAll(const [
+          '[21:38:02] [DEPLOY] 键道6 部署完成',
+          '2026-12-26 21:38 [DEPLOY] 旧格式行',
+        ]);
+      addTearDown(c.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: Builder(
+            builder: (context) => FScaffold(
+              child: AppButton(
+                '打开清理',
+                onPress: () => showPackageOrphans(context, c),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开清理'));
+      await tester.pumpAndSettle();
+
+      List<String> spansOf(String substring) {
+        final widget = tester
+            .widgetList<Text>(find.byType(Text))
+            .singleWhere(
+              (text) =>
+                  (text.textSpan?.toPlainText() ?? '').contains(substring),
+            );
+        final root = widget.textSpan! as TextSpan;
+        return [for (final child in root.children ?? const []) child.toPlainText()];
+      }
+
+      expect(spansOf('键道6 部署完成'), ['21:38', ' [DEPLOY] 键道6 部署完成']);
+      expect(spansOf('旧格式行'), ['2026-12-26 21:38 [DEPLOY] 旧格式行']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'live migration stays on the workbench and backup actions live in cleanup',
     (tester) async {
       final root = Directory.systemTemp.createTempSync('keytao-migration-ui-');
@@ -619,11 +695,11 @@ void main() {
       expect(find.text('清理残留文件'), findsOneWidget);
       await tester.tap(find.text('清理残留文件'));
       await tester.pumpAndSettle();
-      expect(find.text(backup.path), findsOneWidget);
+      expect(find.text('migrations/$backupName'), findsOneWidget);
       expect(find.text('没有发现残留文件。'), findsNothing);
       expect(find.text('全选'), findsNothing);
       final row = find.ancestor(
-        of: find.text(backup.path), matching: find.byType(Column),
+        of: find.text('migrations/$backupName'), matching: find.byType(Column),
       ).first;
       await tester.tap(find.descendant(of: row, matching: find.text('打开目录')));
       await tester.pumpAndSettle();
@@ -718,6 +794,76 @@ void main() {
     },
   );
 
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {
+    testWidgets('${platform.name}: 部署 after a failed deployment activates '
+        'the scheme', (tester) async {
+      final api = _ActivatingCore()
+        ..customInstalledPackages = const [
+          InstalledPackageDto(
+            schemeKey: 'keytao',
+            active: true,
+            hasPackageZip: true,
+          ),
+          InstalledPackageDto(
+            schemeKey: 'xmjd',
+            active: false,
+            hasPackageZip: true,
+          ),
+        ];
+      RustLib.initMock(api: api);
+      const channel = MethodChannel('keytao/android');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => {'granted': true, 'writable': true},
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final c =
+          AppController(
+              info: BridgeInfo(
+                platform: platform,
+                appVersion: '3.0.4',
+                userRoot: '/rime',
+              ),
+            )
+            ..local = deployedLocal
+            ..installedPackages = api.customInstalledPackages!;
+      c.deploySteps.add(
+        const DeployStep(
+          '星猫键道 部署失败',
+          DeployStepState.failed,
+          packageKey: 'xmjd',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: c,
+              builder: (_, _) =>
+                  SchemePackageRow(controller: c, schemeKey: 'xmjd'),
+            ),
+          ),
+        ),
+      );
+      expect(c.activeSchemeKey, 'keytao');
+      expect(find.text('部署失败'), findsOneWidget);
+      await tester.tap(schemeButton('xmjd', '部署'));
+      await tester.pumpAndSettle();
+      expect(
+        api.calls.where(RegExp('^(switchPackage|deploy)').hasMatch),
+        ['switchPackage:xmjd:'],
+      );
+      expect(c.activeSchemeKey, 'xmjd');
+    });
+  }
+
   testWidgets(
     'ime-jd import shows dictionary progress only on its card and then shows active state',
     (tester) async {
@@ -788,7 +934,7 @@ void main() {
       );
       Finder inCard(String key, Finder child) =>
           find.descendant(of: find.byKey(ValueKey(key)), matching: child);
-      await tester.tap(inCard(target, find.text('使用')));
+      await tester.tap(inCard(target, find.text('部署')));
       await tester.pump();
       expect(api.calls, contains('importLibjd:$target'));
       final progress = find.text('正在转换词库 1/2');
@@ -802,7 +948,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(inCard(target, find.text('使用中')), findsOneWidget);
       expect(inCard(target, find.text('切回 Rime')), findsNothing);
-      expect(inCard(other, find.text('使用')), findsOneWidget);
+      expect(inCard(other, find.text('部署')), findsOneWidget);
       expect(progress, findsNothing);
       expect(c.activeSchemeKey, target);
     },

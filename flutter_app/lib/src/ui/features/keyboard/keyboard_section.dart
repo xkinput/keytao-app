@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:forui/forui.dart' show FTooltip;
@@ -19,8 +20,13 @@ export 'feedback_section.dart';
 /// 键盘 on the skin page: the keyboards and, on phones and tablets, their
 /// switches and the toolbar.
 class KeyboardSection extends StatelessWidget {
-  const KeyboardSection({super.key, required this.controller});
+  const KeyboardSection({
+    super.key,
+    required this.controller,
+    this.boardsOnly = false,
+  });
   final AppController controller;
+  final bool boardsOnly;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -29,14 +35,14 @@ class KeyboardSection extends StatelessWidget {
     spacing: AppSpace.s24,
     children: [
       _Keyboards(controller: controller),
-      if (controller.isMobile) ...[
+      if (!boardsOnly && controller.isMobile) ...[
         _Switches(controller: controller),
         SettingGroup(
+          title: '候选工具栏',
           children: [
             SettingTile.action(
               key: const ValueKey('mobile-toolbar-editor-button'),
-              icon: AppIcons.gridDots,
-              label: '候选工具栏',
+              label: '自定义工具栏',
               description: mobileToolbarSummary(
                 controller.mobileToolbarButtons,
               ),
@@ -191,6 +197,7 @@ class _KeyboardsState extends State<_Keyboards> {
         else
           _CardRow(
             key: const ValueKey('keyboard-profile-grid'),
+            current: boards.indexWhere((board) => board.current),
             children: [
               for (final board in boards)
                 (width) => _PictureCard(
@@ -208,11 +215,24 @@ class _KeyboardsState extends State<_Keyboards> {
                   onEdit: free
                       ? () => openKeyboardEditor(context, c, id: board.id)
                       : null,
-                  picture: KeyboardThumb(
-                    controller: c,
-                    theme: theme,
-                    schemeName: schemeName,
-                    keyboard: board,
+                  picture: ExcludeSemantics(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: AppPalette.of(context).stageFill,
+                        borderRadius: const BorderRadius.vertical(
+                          top: Radius.circular(AppRadius.md),
+                        ),
+                      ),
+                      child: FittedBox(
+                        child: KeyboardPicture(
+                          controller: c,
+                          theme: theme,
+                          schemeName: schemeName,
+                          layoutJson: board.previewLayoutJson,
+                          mnemonics: showsMnemonics(board),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
             ],
@@ -223,14 +243,36 @@ class _KeyboardsState extends State<_Keyboards> {
 }
 
 /// One row to swipe on a phone, a grid from there on.
-class _CardRow extends StatelessWidget {
-  const _CardRow({super.key, required this.children});
+class _CardRow extends StatefulWidget {
+  const _CardRow({super.key, required this.children, this.current = -1});
 
   /// Each takes its width: the cards of a row are measured to be equally high.
   final List<Widget Function(double width)> children;
 
+  /// The current keyboard, scrolled into view on a phone.
+  final int current;
+
+  @override
+  State<_CardRow> createState() => _CardRowState();
+}
+
+class _CardRowState extends State<_CardRow> {
+  static const _phoneWidth = 152.0;
+
+  late final _scroll = ScrollController(
+    initialScrollOffset:
+        math.max(0, widget.current) * (_phoneWidth + AppSpace.s12),
+  );
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
+    final children = widget.children;
     if (WidthClass.of(context) == WidthClass.compact) {
       return ScrollConfiguration(
         // A mouse has to reach the end of the row in a narrow window too.
@@ -239,12 +281,13 @@ class _CardRow extends StatelessWidget {
           scrollbars: false,
         ),
         child: SingleChildScrollView(
+          controller: _scroll,
           scrollDirection: Axis.horizontal,
           child: IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: AppSpace.s12,
-              children: [for (final child in children) child(152)],
+              children: [for (final child in children) child(_phoneWidth)],
             ),
           ),
         ),
@@ -301,9 +344,20 @@ class _PictureCard extends StatelessWidget {
   final VoidCallback? onPress, onEdit;
   final Widget picture;
 
+  static double _nameHeight(BuildContext context) {
+    final density = AppDensity.of(context);
+    const style = AppType.body;
+    final line = MediaQuery.textScalerOf(context).scale(style.fontSize!);
+    return math.max(
+      density.isTouch ? 56 : 48,
+      line * style.height! * 2 + AppSpace.s4,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
+    final palette = AppPalette.of(context), touch = AppDensity.of(context).isTouch;
+    const corner = Radius.circular(AppRadius.md);
     return SizedBox(
       width: width,
       child: Stack(
@@ -311,7 +365,7 @@ class _PictureCard extends StatelessWidget {
         children: [
           Pressable(
             label: recommended ? '$name，推荐' : name,
-            radius: AppRadius.lg,
+            radius: AppRadius.md,
             selected: current,
             exclusive: true,
             checked: current,
@@ -320,36 +374,31 @@ class _PictureCard extends StatelessWidget {
               decoration: AppDecoration(
                 color: palette.surfaceFill,
                 gradient: current ? palette.softFill : null,
-                border: state == PressState.hovered
-                    ? palette.controlBorder
-                    : palette.line,
-                radius: AppRadius.lg,
+                border: palette.line,
+                highlight: palette.highlight,
+                radius: AppRadius.md,
               ),
-              foregroundDecoration: current
+              foregroundDecoration:
+                  !current &&
+                      (state == PressState.hovered ||
+                          state == PressState.pressed)
                   ? BoxDecoration(
-                      border: Border.all(color: palette.accentUi, width: 2),
-                      borderRadius: BorderRadius.circular(AppRadius.lg),
+                      borderRadius: const BorderRadius.all(corner),
+                      border: Border.all(color: palette.controlBorder),
                     )
                   : null,
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  ClipRRect(
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(AppRadius.lg - 1),
-                    ),
-                    child: SizedBox(
-                      height: width * 104 / 160,
+                  AspectRatio(
+                    aspectRatio: 160 / 104,
+                    child: ClipRRect(
+                      borderRadius: const BorderRadius.vertical(top: corner),
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
                           picture,
-                          if (busy || current)
-                            Positioned(
-                              right: AppSpace.s8,
-                              bottom: AppSpace.s8,
-                              child: _Mark(busy: busy),
-                            ),
                           if (recommended)
                             const PositionedDirectional(
                               start: AppSpace.s8,
@@ -363,14 +412,19 @@ class _PictureCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  Padding(
-                    padding: const EdgeInsets.all(AppSpace.s12),
+                  Container(
+                    height: _nameHeight(context),
+                    alignment: AlignmentDirectional.centerStart,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: touch ? AppSpace.s12 : AppSpace.s8,
+                    ),
                     child: Text(
                       name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: AppType.strong.copyWith(
+                      style: AppType.body.copyWith(
                         color: current ? palette.onAccentSoft : palette.ink,
+                        fontWeight: current ? FontWeight.w600 : null,
                       ),
                     ),
                   ),
@@ -378,11 +432,29 @@ class _PictureCard extends StatelessWidget {
               ),
             ),
           ),
+          if (busy || current)
+            Positioned(
+              right: AppSpace.s8,
+              bottom:
+                  _nameHeight(context) + AppSpace.s8 + AppDecoration.borderWidth,
+              child: IgnorePointer(child: _Mark(busy: busy)),
+            ),
           Positioned(
-            right: AppSpace.s8,
-            top: AppSpace.s8,
+            right: touch ? 1 : 5,
+            top: touch ? 1 : 5,
             child: _EditButton(name: name, onPress: onEdit),
           ),
+          if (current)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: const BorderRadius.all(corner),
+                    border: Border.all(color: palette.accentUi, width: 2),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -391,23 +463,21 @@ class _PictureCard extends StatelessWidget {
 
 /// Keeps what lies on a picture readable.
 class _Solid extends StatelessWidget {
-  const _Solid({required this.radius, this.shadows = const [], this.child});
+  const _Solid({required this.radius, this.child});
   final double radius;
-  final List<BoxShadow> shadows;
   final Widget? child;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: AppDecoration(
       color: AppPalette.of(context).surface,
-      shadows: shadows,
       radius: radius,
     ),
     child: child,
   );
 }
 
-/// The pencil on a card: 28 to see, 44 to touch.
+/// The pencil on a card: 24/28 to see, 44 to touch.
 class _EditButton extends StatelessWidget {
   const _EditButton({required this.name, required this.onPress});
   final String name;
@@ -416,6 +486,7 @@ class _EditButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = '$name，详情与编辑';
+    final touch = AppDensity.of(context).isTouch;
     return FTooltip(
       tipBuilder: (_, _) => Text(label),
       child: Pressable(
@@ -424,24 +495,27 @@ class _EditButton extends StatelessWidget {
         onPress: onPress,
         builder: (context, state) {
           final palette = AppPalette.of(context);
+          final circle = touch ? 28.0 : 24.0;
           return SizedBox.square(
-            dimension: AppDensity.of(context).isTouch ? 44 : 28,
-            child: Align(
-              alignment: AlignmentDirectional.topEnd,
-              child: SizedBox.square(
-                dimension: 28,
-                child: _Solid(
+            dimension: touch ? 44 : 24,
+            child: Center(
+              child: Container(
+                width: circle,
+                height: circle,
+                alignment: Alignment.center,
+                decoration: AppDecoration(
+                  color: palette.opaque.surfaceFill,
+                  border: palette.line,
                   radius: AppRadius.full,
-                  shadows: palette.shadowThumb,
-                  child: Icon(
-                    AppIcons.pencil,
-                    size: AppIconSize.small,
-                    color: switch (state) {
-                      PressState.disabled => palette.unselected,
-                      PressState.idle => palette.muted,
-                      _ => palette.ink,
-                    },
-                  ),
+                ),
+                child: Icon(
+                  AppIcons.pencil,
+                  size: AppIconSize.small,
+                  color: switch (state) {
+                    PressState.disabled => palette.unselected,
+                    PressState.idle => palette.muted,
+                    _ => palette.ink,
+                  },
                 ),
               ),
             ),
@@ -459,15 +533,16 @@ class _Mark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    width: 24,
-    height: 24,
+    width: 20,
+    height: 20,
     alignment: Alignment.center,
-    decoration: const AppDecoration(
+    decoration: AppDecoration(
       gradient: AppPalette.accentFill,
+      shadows: AppPalette.of(context).shadowThumb,
       radius: AppRadius.full,
     ),
     child: busy
-        ? const Spinner(size: AppIconSize.small, color: AppPalette.onAccent)
+        ? const Spinner(size: 14, color: AppPalette.onAccent)
         : const Icon(
             AppIcons.check,
             size: AppIconSize.small,

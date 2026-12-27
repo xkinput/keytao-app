@@ -166,13 +166,7 @@ fn ime_ui_settings_from_paths(
         .ui
         .accent_color
         .filter(|_| {
-            !matches!(
-                keytao_theme::theme_store::current_theme_source_path(&theme_path),
-                Ok(Some(path)) if path.file_stem().is_some_and(|id| {
-                    id == keytao_theme::material_you::SYSTEM_THEME_ID
-                        || id == keytao_theme::theme_store::SYSTEM_DEFAULT_THEME_ID
-                })
-            )
+            !keytao_theme::theme_store::accent_comes_with_theme(&theme_path, &theme.ui)
         })
         .map(color_to_hex);
     Ok(ImeUiSettings {
@@ -3270,6 +3264,54 @@ mod tests {
                 source.value()["common"]["accentColor"].as_str(),
                 accent.as_ref().map(|value| format!("{value}FF")).as_deref()
             );
+        }
+    }
+
+    /// Only a picked accent travels with a profile, whatever its color.
+    #[test]
+    fn a_picked_accent_is_an_override_and_the_one_of_the_default_look_is_not() {
+        use keytao_theme::theme_store::{self, DEFAULT_ACCENT, DEFAULT_THEME_ID};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.yaml");
+        let own = || {
+            let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
+            settings.accent_color_override
+        };
+        let pick = |accent: Option<&str>, radius: Option<f32>| {
+            keytao_theme::write_ime_ui_settings_to_path_with_changes(
+                &path,
+                keytao_theme::UiColorScheme::Light,
+                keytao_theme::PanelOrientation::Horizontal,
+                accent.map(str::to_owned),
+                17.0,
+                radius,
+                String::new(),
+                Some(u8::from(radius.is_some())),
+            )
+            .unwrap();
+        };
+        assert_eq!(own(), None);
+        for id in ["keytao.calm", "keytao.default", DEFAULT_THEME_ID] {
+            theme_store::apply_theme(&path, id).unwrap();
+            if id == DEFAULT_THEME_ID {
+                assert_eq!(own(), None);
+                pick(None, Some(4.0));
+                assert_eq!(own(), None);
+            }
+            for accent in ["#D87A32", DEFAULT_ACCENT] {
+                pick(Some(accent), None);
+                assert_eq!(own().as_deref(), Some(accent), "{id}");
+            }
+        }
+        // The theme editor sets one appearance.
+        theme_store::apply_theme(&path, DEFAULT_THEME_ID).unwrap();
+        for accent in ["#D87A32", DEFAULT_ACCENT] {
+            let platform = keytao_theme::editor::EditorPlatform::Macos;
+            let value = Some(accent.into());
+            theme_store::update_theme_editor(&path, platform, "light", "common.accentColor", value)
+                .unwrap();
+            assert_eq!(own().as_deref(), Some(accent));
         }
     }
 

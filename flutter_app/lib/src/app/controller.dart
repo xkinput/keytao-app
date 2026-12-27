@@ -23,7 +23,6 @@ import 'options.dart'
     show
         AppPage,
         SchemeLibraryTag,
-        defaultDownloadSource,
         keytaoWordPlatformUrl,
         recommendedSchemes,
         schemeAssets,
@@ -156,6 +155,24 @@ class AiEntitlementState {
       (active ? monthlyPredictRemaining : 0) + bonusPredict;
   int get totalAvailableTransform =>
       (active ? monthlyTransformRemaining : 0) + bonusTransform;
+  bool get canUsePredict => unlimited || todayAvailablePredict > 0;
+  bool get canUseTransform => unlimited || todayAvailableTransform > 0;
+  AiSubscriptionEntryReason get transformBlockReason {
+    if (canUseTransform) return AiSubscriptionEntryReason.general;
+    if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
+    if (expired) {
+      return data['trialExpired'] == false
+          ? AiSubscriptionEntryReason.subscriptionRequired
+          : AiSubscriptionEntryReason.trialExpired;
+    }
+    if (!active) return AiSubscriptionEntryReason.subscriptionRequired;
+    if (monthlyTransformRemaining <= 0) {
+      return trial
+          ? AiSubscriptionEntryReason.trialExhausted
+          : AiSubscriptionEntryReason.monthlyQuotaExceeded;
+    }
+    return AiSubscriptionEntryReason.dailyQuotaExceeded;
+  }
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
     if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
@@ -547,6 +564,7 @@ class AppController extends ChangeNotifier {
     }
     if (normalizedPath == 'billing-return') {
       _pendingWebBillingSync = false;
+      _changed();
       if (accountUser != null) {
         _lastAiResumeRefreshAt = DateTime.now();
         unawaited(refreshAiEntitlement());
@@ -659,6 +677,13 @@ class AppController extends ChangeNotifier {
     if (cleaned.isEmpty || cleaned.runes.length > 500) {
       return const AiTransformOutcome(error: '请输入 1–500 个字符。');
     }
+    final blocked = aiTransformBlockedNotice;
+    if (blocked != null) {
+      return AiTransformOutcome(
+        error: '${blocked.title}：${blocked.detail}',
+        subscriptionReason: blocked.reason,
+      );
+    }
     final token = await _readAuthTokenFromStateFile();
     if (token == null) {
       return const AiTransformOutcome(error: '请先登录 KeyTao 账号后再使用 AI 润色与翻译。');
@@ -720,6 +745,7 @@ class AppController extends ChangeNotifier {
         return const AiTransformOutcome(error: '登录已过期，请重新登录 KeyTao 账号。');
       }
       final reason = switch (code) {
+        'TRIAL_AVAILABLE' => AiSubscriptionEntryReason.subscriptionRequired,
         'TRIAL_EXHAUSTED' => AiSubscriptionEntryReason.trialExhausted,
         'TRIAL_EXPIRED' => AiSubscriptionEntryReason.trialExpired,
         'SUBSCRIPTION_REQUIRED' => AiSubscriptionEntryReason.subscriptionRequired,
@@ -727,6 +753,9 @@ class AppController extends ChangeNotifier {
         'MONTHLY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.monthlyQuotaExceeded,
         _ => null,
       };
+      if (reason != null) {
+        unawaited(refreshAiEntitlement());
+      }
       return AiTransformOutcome(
         error: (message?.isNotEmpty == true)
             ? message
@@ -1066,6 +1095,7 @@ class AppController extends ChangeNotifier {
   });
   String? addonLatestVersion;
   static final _failedAddonUpdateCheck = Object();
+  String? _addonCheckError;
   final _addonUpdateChecks = <String, Object>{};
   DebugLogsDto? systemLogs;
   String? error;
@@ -1362,7 +1392,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  String source = defaultDownloadSource;
   ReleaseInfoDto? latestRelease;
   SchemeReleaseDto? schemeRelease;
   AccountUserDto? accountUser;
@@ -2131,10 +2160,6 @@ class AppController extends ChangeNotifier {
   String get schemeSelectionText =>
       '${AppStrings.selection} ${schemes[schemeFamily] ?? scheme}'
       '${releaseVersion == null ? '' : ' $releaseVersion'} · $selectedSchemeAsset';
-  Map<String, String> get sourceVersions => {
-    if (latestRelease?.github case final release?) 'github': release.version,
-    if (latestRelease?.gitee case final release?) 'gitee': release.version,
-  };
   String? get changelogBody =>
       scheme == 'keytao' && latestRelease?.body.isNotEmpty == true
       ? latestRelease!.body
@@ -2294,35 +2319,11 @@ class AppController extends ChangeNotifier {
         (!hasOnboarding || macosIme?.installed == true);
   }
 
-  PlatformReleaseDto? get selectedRelease {
-    final primary = source == 'github'
-        ? latestRelease?.github
-        : latestRelease?.gitee;
-    final fallback = source == 'github'
-        ? latestRelease?.gitee
-        : latestRelease?.github;
-    if (_platformDownloadUrl(primary)?.isNotEmpty == true) return primary;
-    if (_platformDownloadUrl(fallback)?.isNotEmpty == true) return fallback;
-    return primary ?? fallback;
-  }
   String? get releaseVersion =>
-      scheme == 'keytao' ? selectedRelease?.version : schemeRelease?.version;
+      scheme == 'keytao' ? latestRelease?.version : schemeRelease?.version;
   String? get downloadUrl => scheme == 'keytao'
-      ? _platformDownloadUrl(selectedRelease)
+      ? latestRelease?.downloadUrl
       : schemeRelease?.downloadUrl;
-
-  String? _platformDownloadUrl(PlatformReleaseDto? release) {
-    final platformUrl = switch (info.platform) {
-      BridgePlatform.android => release?.downloadUrls.android,
-      BridgePlatform.ios => release?.downloadUrls.ios,
-      BridgePlatform.windows => release?.downloadUrls.windows,
-      BridgePlatform.linux => release?.downloadUrls.linux,
-      BridgePlatform.macOs => release?.downloadUrls.macos,
-    };
-    if (platformUrl != null && platformUrl.isNotEmpty) return platformUrl;
-    final universal = release?.downloadUrl;
-    return universal != null && universal.isNotEmpty ? universal : null;
-  }
 
   void _changed() {
     if (!_disposed) notifyListeners();
@@ -3394,7 +3395,8 @@ class AppController extends ChangeNotifier {
       }
       _changed();
       return latest;
-    } catch (_) {
+    } catch (failure) {
+      if (force) _addonCheckError = errorText(failure);
       if (identical(_addonUpdateChecks[id], check)) {
         _addonUpdateChecks[id] = _failedAddonUpdateCheck;
       }
@@ -3633,10 +3635,15 @@ class AppController extends ChangeNotifier {
         _ => rimeAddons[key]?.status,
       };
       if (addonStatus != null) {
+        _addonCheckError = null;
         final latest = await _checkAddonUpdate(key, addonStatus.version, force: true);
         if (_disposed) return;
         if (latest == null) {
-          showToast('无法确认该方案的版本');
+          showToast(
+            _addonCheckError == null
+                ? '无法确认该方案的版本'
+                : '检查更新失败：$_addonCheckError',
+          );
         } else {
           _showSchemeVersionResult(key, latest,
               _normalizedVersion(addonStatus.version) != _normalizedVersion(latest));
@@ -3675,8 +3682,12 @@ class AppController extends ChangeNotifier {
       return false;
     }
     _refreshingSchemeLibrary = true;
+    _addonCheckError = null;
     try {
       await refreshSchemeUpdates(forceAddonVersions: true);
+      if (!_disposed && _addonCheckError != null) {
+        showToast('检查更新失败：$_addonCheckError');
+      }
       return !_disposed && await refreshWorkspace();
     } finally {
       _refreshingSchemeLibrary = false;
@@ -3754,6 +3765,7 @@ class AppController extends ChangeNotifier {
       if (due) {
         _pendingWebBillingSync = false;
         _lastAiResumeRefreshAt = now;
+        _changed();
         unawaited(refreshAiEntitlement());
       }
     }
@@ -3847,16 +3859,6 @@ class AppController extends ChangeNotifier {
     _changed();
     unawaited(_persistSchemeSettings());
     unawaited(refreshRelease());
-  }
-
-  void selectSource(String value) {
-    if (value == source || (value != 'github' && value != 'gitee')) {
-      return;
-    }
-    source = value;
-    if (!_schemeSettingsLoaded) _schemeSettings['download_source'] = value;
-    _changed();
-    unawaited(_persistSchemeSettings());
   }
 
   void selectWanxiangVariant(String? value) {
@@ -4103,12 +4105,9 @@ class AppController extends ChangeNotifier {
   Future<bool> installSchemePackage(String key) =>
       recommendedSchemes.containsKey(key)
       ? downloadSchemePackage(key)
-      : _installSchemePackage(
-          key,
-          latest: installedPackageFor(key)?.active == true,
-        );
+      : _installSchemePackage(key);
 
-  Future<bool> _installSchemePackage(String key, {required bool latest}) {
+  Future<bool> _installSchemePackage(String key) {
     if (!schemeAssets.containsKey(key)) return Future.value(false);
     if (prefersLibjd) return downloadSchemePackage(key);
     return run(() async {
@@ -4120,27 +4119,8 @@ class AppController extends ChangeNotifier {
         if (!await refreshRelease()) {
           throw StateError(releaseError ?? '获取方案版本信息失败，请检查网络后重试');
         }
-        if (latest && key == 'keytao' && latestRelease != null) {
-          final version = _normalizedVersion(latestRelease!.version);
-          final matching = sourceVersions.entries.where(
-            (entry) =>
-                _normalizedVersion(entry.value) == version &&
-                _platformDownloadUrl(
-                      entry.key == 'github'
-                          ? latestRelease!.github
-                          : latestRelease!.gitee,
-                    )?.isNotEmpty ==
-                    true,
-          );
-          if (matching.isEmpty) {
-            throw StateError('当前版本缺少适用于此平台的方案安装包，请稍后重试或切换下载源');
-          }
-          if (!matching.any((entry) => entry.key == source)) {
-            source = matching.first.key;
-          }
-        }
         if (downloadUrl?.isNotEmpty != true) {
-          throw StateError('当前版本缺少适用于此平台的方案安装包，请稍后重试或切换下载源');
+          throw StateError('方案安装包暂时不可用，请稍后重试');
         }
         await _install();
         if (verification.every((entry) => entry.ok)) {
@@ -4171,7 +4151,7 @@ class AppController extends ChangeNotifier {
       _startOperation(OperationKind.install, AppStrings.installing);
       try {
         if (isAndroid) await _requireStorage(redirect: true);
-        await core.downloadSchemePackage(schemeKey: key, source: source);
+        await core.downloadSchemePackage(schemeKey: key);
         if (prefersLibjd) {
           await _readInstalledPackages();
           final defer = await _deferDeployForSchemaSelection(
@@ -5053,11 +5033,26 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  AiEntitlementState? aiEntitlement;
+  AiEntitlementState? _aiEntitlement;
+  Object? _aiEntitlementAccountId;
   String? aiEntitlementError;
   int _aiRefreshGeneration = 0;
+  Object? _aiRefreshAccountId;
+  Future<void>? _aiRefreshFlight;
   AiSubscriptionEntryReason? _aiSubscriptionRequested;
   (int, AiSubscriptionEntryReason)? _dismissedAiQuotaNotice;
+
+  AiEntitlementState? get aiEntitlement => _aiEntitlement;
+
+  AiEntitlementState? aiEntitlementFor(Object? accountId) =>
+      accountId != null && _aiEntitlementAccountId == accountId
+      ? _aiEntitlement
+      : null;
+
+  set aiEntitlement(AiEntitlementState? value) {
+    _aiEntitlement = value;
+    _aiEntitlementAccountId = value == null ? null : accountUser?.id;
+  }
 
   AiQuotaNotice? get aiQuotaNotice {
     if (accountUser == null) return null;
@@ -5098,6 +5093,53 @@ class AppController extends ChangeNotifier {
     };
   }
 
+  AiQuotaNotice? get aiTransformBlockedNotice {
+    if (accountUser == null) return null;
+    final entitlement = aiEntitlement;
+    if (entitlement == null || entitlement.canUseTransform) return null;
+    if (entitlement.canClaimTrial && !entitlement.active) {
+      return AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.general,
+        title: '尚未开启 AI 用量',
+        detail: '领取 ${entitlement.trialDays} 天免费试用或购买额度方案后即可使用（用完即停，不自动续费）。',
+        actionLabel: '前往领取试用',
+      );
+    }
+    return switch (entitlement.transformBlockReason) {
+      AiSubscriptionEntryReason.trialExhausted => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExhausted,
+        title: '免费试用润色额度已用完',
+        detail: '免费额度用完即停，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.trialExpired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExpired,
+        title: '3 天免费体验已结束',
+        detail: '体验到期即停，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.dailyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.dailyQuotaExceeded,
+        title: '今日润色与翻译额度已用完',
+        detail: '今日额度用完即停，明日 00:00 重置，或升级/购买方案后继续使用。',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        title: '本月润色与翻译额度已用完',
+        detail: '当月额度用完即停，升级或购买方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.subscriptionRequired ||
+      AiSubscriptionEntryReason.general => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.subscriptionRequired,
+        title: '当前无可用润色与翻译额度',
+        detail: '免费或已购用量已用完/已到期，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+    };
+  }
+
   bool get showGlobalAiQuotaBanner {
     final user = accountUser;
     final notice = aiQuotaNotice;
@@ -5129,9 +5171,72 @@ class AppController extends ChangeNotifier {
   String? _pendingLoginUsername;
   bool _pendingWebBillingSync = false;
   DateTime? _lastAiResumeRefreshAt;
+  bool _claimingAiTrial = false;
+  Future<void>? _claimAiTrialFlight;
+  int _unverifiedOrderSeq = 0;
+  final Map<Object, Map<String, UnverifiedStoreOrder>> _unverifiedStoreOrders =
+      {};
+
+  bool get pendingWebBillingSync => _pendingWebBillingSync;
+  bool get claimingAiTrial => _claimingAiTrial;
+  int get unverifiedOrderSeq => _unverifiedOrderSeq;
+
+  List<UnverifiedStoreOrder> unverifiedStoreOrdersFor(Object? accountId) =>
+      accountId == null
+          ? const <UnverifiedStoreOrder>[]
+          : List.unmodifiable(
+              _unverifiedStoreOrders[accountId]?.values ??
+                  const <UnverifiedStoreOrder>[],
+            );
+
+  bool get hasUnverifiedStoreOrders =>
+      unverifiedStoreOrdersFor(accountUser?.id).isNotEmpty;
+
+  void markUnverifiedStoreOrder(
+    Object? accountId, {
+    required String orderId,
+    required String productId,
+  }) {
+    if (accountId == null || orderId.isEmpty) return;
+    final orders = _unverifiedStoreOrders.putIfAbsent(accountId, () => {});
+    if (orders.containsKey(orderId)) return;
+    orders[orderId] = UnverifiedStoreOrder(
+      orderId: orderId,
+      productId: productId,
+      enteredSeq: ++_unverifiedOrderSeq,
+    );
+    _changed();
+  }
+
+  void clearUnverifiedStoreOrder(Object? accountId, String orderId) {
+    if (accountId == null || orderId.isEmpty) return;
+    final orders = _unverifiedStoreOrders[accountId];
+    if (orders == null || orders.remove(orderId) == null) return;
+    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
+    _changed();
+  }
+
+  void reconcileUnverifiedStoreOrders(
+    Object? accountId, {
+    required int restoreStartedSeq,
+    required Set<String> returnedOrderIds,
+  }) {
+    if (accountId == null) return;
+    final orders = _unverifiedStoreOrders[accountId];
+    if (orders == null || orders.isEmpty) return;
+    final before = orders.length;
+    orders.removeWhere(
+      (id, order) =>
+          order.enteredSeq <= restoreStartedSeq &&
+          !returnedOrderIds.contains(id),
+    );
+    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
+    if (orders.length != before) _changed();
+  }
 
   void markPendingWebBillingSync() {
     _pendingWebBillingSync = true;
+    _changed();
   }
 
   void requestAccountLogin({String? username}) {
@@ -5161,26 +5266,94 @@ class AppController extends ChangeNotifier {
     return requested;
   }
 
-  Future<void> refreshAiEntitlement() async {
-    if (accountUser == null || _disposed) return;
-    final generation = ++_aiRefreshGeneration;
-    try {
-      final state = AiEntitlementState(await core.fetchAiEntitlement());
-      if (generation != _aiRefreshGeneration || _disposed) return;
-      aiEntitlement = state;
-      if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
-      billingService.listenForUpdates();
-      aiEntitlementError = null;
-    } catch (failure) {
-      if (generation != _aiRefreshGeneration || _disposed) return;
-      aiEntitlementError = errorText(failure);
+  Future<void> ensureAiEntitlementLoaded() {
+    final accountId = accountUser?.id;
+    if (accountId == null || _disposed || aiEntitlementFor(accountId) != null) {
+      return Future<void>.value();
     }
-    _changed();
+    if (_aiRefreshAccountId == accountId && _aiRefreshFlight != null) {
+      return _aiRefreshFlight!;
+    }
+    var completed = false;
+    Future<void>? flight;
+    flight = () async {
+      try {
+        await refreshAiEntitlement();
+      } finally {
+        completed = true;
+        if (flight != null && identical(_aiRefreshFlight, flight)) {
+          _aiRefreshFlight = null;
+          _aiRefreshAccountId = null;
+        }
+      }
+    }();
+    if (!completed) {
+      _aiRefreshAccountId = accountId;
+      _aiRefreshFlight = flight;
+    }
+    return flight;
   }
 
-  Future<void> claimAiTrial() async {
-    await core.claimAiTrial();
-    await refreshAiEntitlement();
+  Future<void> refreshAiEntitlement() {
+    final accountId = accountUser?.id;
+    if (accountId == null || _disposed) return Future<void>.value();
+    final generation = ++_aiRefreshGeneration;
+    var completed = false;
+    Future<void>? flight;
+    flight = () async {
+      try {
+        final state = AiEntitlementState(await core.fetchAiEntitlement());
+        if (generation != _aiRefreshGeneration ||
+            accountUser?.id != accountId ||
+            _disposed) {
+          return;
+        }
+        _aiEntitlement = state;
+        _aiEntitlementAccountId = accountId;
+        if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
+        billingService.listenForUpdates();
+        aiEntitlementError = null;
+        _pendingWebBillingSync = false;
+      } catch (failure) {
+        if (generation != _aiRefreshGeneration ||
+            accountUser?.id != accountId ||
+            _disposed) {
+          return;
+        }
+        aiEntitlementError = errorText(failure);
+      } finally {
+        completed = true;
+        if (flight != null && identical(_aiRefreshFlight, flight)) {
+          _aiRefreshFlight = null;
+          _aiRefreshAccountId = null;
+        }
+      }
+      _changed();
+    }();
+    if (!completed) {
+      _aiRefreshAccountId = accountId;
+      _aiRefreshFlight = flight;
+    }
+    return flight;
+  }
+
+  Future<void> claimAiTrial() {
+    if (_claimAiTrialFlight case final active?) return active;
+    late final Future<void> flight;
+    flight = () async {
+      _claimingAiTrial = true;
+      _changed();
+      try {
+        await Future<void>.value();
+        await core.claimAiTrial();
+        await refreshAiEntitlement();
+      } finally {
+        _claimingAiTrial = false;
+        if (identical(_claimAiTrialFlight, flight)) _claimAiTrialFlight = null;
+        _changed();
+      }
+    }();
+    return _claimAiTrialFlight = flight;
   }
 
   Future<void> redeemAiCode(String code) async {
@@ -5202,8 +5375,15 @@ class AppController extends ChangeNotifier {
   Future<void> verifyApplePurchase(String signedTransaction, String plan) =>
       core.verifyAppleIap(signedTransaction: signedTransaction, planSlug: plan);
 
-  Future<void> verifyGooglePurchase(String token, String productId, String plan) =>
-      core.verifyGooglePlayPurchase(purchaseToken: token, productId: productId, planSlug: plan);
+  Future<void> verifyGooglePurchase(
+    String token,
+    String productId,
+    String plan,
+  ) => core.verifyGooglePlayPurchase(
+    purchaseToken: token,
+    productId: productId,
+    planSlug: plan,
+  );
 
   Future<void> _refreshAccountProfileSilently() async {
     if (accountUser == null) return;
@@ -5401,9 +5581,6 @@ class AppController extends ChangeNotifier {
   }
 
   void _readSchemeSyncState(String value, {bool preserveSelection = false}) {
-    final pendingSource = preserveSelection
-        ? _schemeSettings['download_source'] as String?
-        : null;
     final state = jsonDecode(value) as Map<String, dynamic>;
     followAccountSync = state['follow_account_sync'] == true;
     syncedSchemes
@@ -5419,10 +5596,6 @@ class AppController extends ChangeNotifier {
       ..remove('_ack_sync_at')
       ..remove('_sync_dirty')
       ..remove('_meta_only');
-    if ((pendingSource ?? _schemeSettings['download_source'])
-        case final String value) {
-      source = value;
-    }
     if (_schemeSettings['selected_scheme'] case final String value
         when !preserveSelection || !_manuallySelectedScheme) {
       if (value != scheme) {
@@ -5475,7 +5648,6 @@ class AppController extends ChangeNotifier {
           'tags': schemeLibraryTags.map((tag) => tag.name).toList(),
           'order': schemeLibraryTagOrder.map((tag) => tag.name).toList(),
         },
-      'download_source': source,
       'selected_scheme': scheme,
       if (input != null)
         'android': {
@@ -5899,7 +6071,6 @@ class AppController extends ChangeNotifier {
   }, waitForDeployment: true);
 
   Future<void> _applyCloudSettings(Map<String, dynamic> settings) async {
-    if (settings['download_source'] case final String value) source = value;
     if (settings['selected_scheme'] case final String value) {
       if (value != scheme) {
         scheme = value;
@@ -7607,6 +7778,17 @@ class AppController extends ChangeNotifier {
       }
     });
   }
+
+  Future<bool> resetAccentColor() => _saveAppearance(() async {
+    for (final target in const ['light', 'dark']) {
+      await core.updateThemeEditor(
+        target: target,
+        path: 'common.accentColor',
+        valueJson: null,
+      );
+    }
+    uiSettings = await core.getImeUiSettings();
+  });
 
   Future<bool> _saveAppearance(Future<void> Function() save) async {
     if (_disposed || !canSaveTheme) return false;

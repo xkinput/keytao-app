@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
-import '../skin/skin_page.dart' show SkinTab, openSkin;
+import '../keyboard/toolbar_buttons.dart'
+    show ToolbarButton, isDefaultToolbar, mobileToolbarSummary;
+import '../keyboard/toolbar_editor.dart' show showMobileToolbarEditor;
 import 'phone_pages.dart' show SettingsSubPage;
 import 'setting_fields.dart';
 import 'voice_section.dart';
@@ -14,16 +16,27 @@ class ToolsPage extends StatelessWidget {
 
   static const title = '工具栏、剪贴板与语音';
 
+  static String _toolbarSummary(List<ToolbarButton> buttons) {
+    if (buttons.isEmpty || isDefaultToolbar(buttons)) {
+      return '方案、中英、AI、选择、剪贴板、表情、布局';
+    }
+    return mobileToolbarSummary(buttons);
+  }
+
   @override
   Widget build(BuildContext context) => SettingsSubPage(
     title: title,
     children: [
       SettingGroup(
+        title: '候选工具栏',
         children: [
           SettingTile.action(
-            label: '候选工具栏',
-            value: '皮肤与键盘',
-            onPress: () => openSkin(controller, SkinTab.keyboard),
+            key: const ValueKey('settings-toolbar-editor-button'),
+            label: '自定义工具栏',
+            description: _toolbarSummary(controller.mobileToolbarButtons),
+            onPress: KeyboardFields(controller).enabled
+                ? () => showMobileToolbarEditor(context, controller: controller)
+                : null,
           ),
         ],
       ),

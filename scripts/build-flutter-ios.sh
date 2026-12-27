@@ -10,10 +10,11 @@ PUBSPEC_VERSION="$(awk '/^version:/ {print $2; exit}' "$PROJECT_DIR/flutter_app/
 VERSION="${PUBSPEC_VERSION%%+*}"
 BUILD_NUMBER="${PUBSPEC_VERSION##*+}"
 BUILD_FFI=true
+BILLING_CHANNEL="direct"
 
 usage() {
     cat <<EOF
-Usage: $0 [--version VERSION] [--build-number NUMBER] [--output-dir DIR] [--skip-ffi]
+Usage: $0 [--version VERSION] [--build-number NUMBER] [--output-dir DIR] [--billing-channel direct|app_store] [--skip-ffi]
 
 Builds iOS release with --no-codesign and packages it with ad-hoc App Group
 entitlements for re-signing (no developer certificate or provisioning profile):
@@ -32,6 +33,7 @@ while [ "$#" -gt 0 ]; do
         --version) VERSION="${2:?--version requires a value}"; shift 2 ;;
         --build-number) BUILD_NUMBER="${2:?--build-number requires a value}"; shift 2 ;;
         --output-dir) OUTPUT_DIR="${2:?--output-dir requires a value}"; shift 2 ;;
+        --billing-channel) BILLING_CHANNEL="${2:?--billing-channel requires a value}"; shift 2 ;;
         --skip-ffi) BUILD_FFI=false; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
@@ -39,6 +41,8 @@ while [ "$#" -gt 0 ]; do
 done
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || die "invalid version: $VERSION"
 [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || die "build number must be numeric"
+[[ "$BILLING_CHANNEL" == "direct" || "$BILLING_CHANNEL" == "app_store" ]] || \
+    die "invalid billing channel: $BILLING_CHANNEL (expected direct or app_store)"
 command -v "$FLUTTER_BIN" >/dev/null || die "Flutter not found: $FLUTTER_BIN"
 
 RIME_LIB="$PROJECT_DIR/vendor/librime/ios/iphoneos-arm64/lib"
@@ -61,7 +65,8 @@ test -f "$PROJECT_DIR/target/keytao-ios-libjd/libjd-engine.a" || \
     cd "$PROJECT_DIR/flutter_app"
     "$FLUTTER_BIN" build ios --release --no-codesign \
         --build-name "${VERSION%%-*}" --build-number "$BUILD_NUMBER" \
-        "--dart-define=KEYTAO_VERSION=$VERSION"
+        "--dart-define=KEYTAO_VERSION=$VERSION" \
+        "--dart-define=KEYTAO_BILLING_CHANNEL=$BILLING_CHANNEL"
 )
 
 APP="$PROJECT_DIR/flutter_app/build/ios/iphoneos/KeyTao.app"

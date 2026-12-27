@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -21,6 +22,13 @@ class _ActionsController extends ViewController {
   @override
   Future<bool> deploy({int? imeActionId, String? schemeKey}) async {
     calls.add('deploy');
+    return true;
+  }
+
+  @override
+  Future<bool> setInputEngine(String engine) async {
+    calls.add('engine:$engine');
+    update(() => inputEngine = engine);
     return true;
   }
 
@@ -103,12 +111,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final add = find.byKey(const ValueKey('add-scheme-button'));
-      final source = find.byKey(const ValueKey('scheme-source'));
       final refresh = find.byKey(const ValueKey('scheme-update-button'));
-      expect(
-        tester.getCenter(source).dx,
-        lessThan(tester.getCenter(refresh).dx),
-      );
       expect(tester.getCenter(refresh).dx, lessThan(tester.getCenter(add).dx));
       await tester.ensureVisible(refresh);
       await tester.tap(refresh);
@@ -184,5 +187,72 @@ void main() {
     expect(button('input-deploy-button').onPress, isNull);
     expect(c.calls, ['deploy']);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the arrow of the scheme name keeps its colour during a job', (
+    tester,
+  ) async {
+    final c = await _show(tester);
+    final arrow = find.descendant(
+      of: find.byKey(const ValueKey('current-schema-selector')),
+      matching: find.byIcon(AppIcons.chevronDown),
+    );
+    c.update(() {
+      c.schemas = const [SchemaDto(id: 'keytao', name: '键道6')];
+      c.currentSchemaId = 'keytao';
+      c.busy = true;
+    });
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<Icon>(arrow).color,
+      AppPalette.of(tester.element(arrow)).ink,
+    );
+  });
+
+  testWidgets('ime-jd without a scheme can go back to Rime', (tester) async {
+    final c = await _show(tester);
+    final engine = find.byKey(const ValueKey('current-engine-selector'));
+    c.update(() {
+      c.libjd = const LibjdStatusDto(available: true);
+      c.inputEngine = 'libjd_engine';
+      c.local = const LocalSchemaDto(
+        installed: false,
+        deployed: false,
+        schemas: [],
+      );
+    });
+    await tester.pumpAndSettle();
+    expect(c.activeSchemeDownloaded, isFalse);
+    await tester.tap(
+      find.descendant(of: engine, matching: find.text('Rime')).last,
+    );
+    await tester.pumpAndSettle();
+    expect(c.calls, ['engine:rime']);
+    // As in the prototype: without a scheme there is nothing to convert.
+    expect(tester.widget<Segmented<String>>(engine).onChanged, isNull);
+  });
+
+  testWidgets('ime-jd with unavailable engine can still switch back to Rime', (
+    tester,
+  ) async {
+    final c = await _show(tester);
+    final engine = find.byKey(const ValueKey('current-engine-selector'));
+    c.update(() {
+      c.libjd = const LibjdStatusDto(available: false);
+      c.inputEngine = 'libjd_engine';
+      c.local = const LocalSchemaDto(
+        installed: false,
+        deployed: false,
+        schemas: [],
+      );
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: engine, matching: find.text('Rime')).last,
+    );
+    await tester.pumpAndSettle();
+    expect(c.calls, ['engine:rime']);
+    expect(c.inputEngine, 'rime');
+    expect(engine, findsNothing);
   });
 }

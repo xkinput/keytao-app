@@ -214,9 +214,8 @@ final mobileThemeCategories = [
     for (final MapEntry(:key, :value) in _keyTypes.entries) ...[
       ThemeField.color('$value底色', 'mobile.keyboard.$key.background'),
       ThemeField.color('$value边框', 'mobile.keyboard.$key.borderColor'),
-    ],
-    for (final MapEntry(:key, :value) in _keyTypes.entries)
       ThemeField.color('$value字色', 'mobile.keyboard.$key.foreground'),
+    ],
     ..._colors('mobile.keyboard', const {
       'keyTypes.backspace.background': '退格键底色',
       'keyTypes.shift.background': 'Shift 键底色',
@@ -233,9 +232,9 @@ final mobileThemeCategories = [
   ]),
   const ThemeCategory('按键细节', [
     ThemeField.color('边框', '$_key.borderColor'),
-    ThemeField.color('阴影', '$_key.shadowColor'),
     ThemeField.color('按下底色', '$_key.pressedBackground'),
     ThemeField.color('选中底色', 'mobile.keyboard.keyStates.selected.background'),
+    ThemeField.color('阴影', '$_key.shadowColor'),
     ThemeField.color('按下阴影', '$_key.pressedShadowColor'),
     ThemeField.color('高光', '$_key.highlightColor'),
     ThemeField(FieldKind.gradient, '按键渐变', _key),
@@ -336,14 +335,13 @@ final mobileThemeCategories = [
   ], tool: PreviewTool.demo),
   ThemeCategory('候选栏', [
     const ThemeField.choice('注释位置', '$_bar.commentPosition', _commentPositions),
-    const ThemeField.toggle('显示注释', '$_bar.showComment'),
+    const ThemeField.number('注释字号', '$_bar.commentFontSize', 9, 24),
     ..._colors(_bar, const {
       'itemBackground': '候选底色',
       ..._candidateColors,
       'background': '栏背景',
       'expandedBackground': '展开背景',
     }),
-    const ThemeField.number('注释字号', '$_bar.commentFontSize', 9, 24),
     const ThemeField.number('边框宽度', '$_bar.borderWidth', 0, 2, step: .5),
     const ThemeField.number(
       '高亮边框宽度',
@@ -356,6 +354,7 @@ final mobileThemeCategories = [
     const ThemeField.number('横向内边距', '$_bar.paddingX', 0, 28),
     const ThemeField.number('文字间距', '$_bar.inlineGap', 0, 18),
     const ThemeField.number('字号缩放', '$_bar.fontScale', 80, 130, unit: '%'),
+    const ThemeField.toggle('显示注释', '$_bar.showComment'),
   ]),
   ThemeCategory('工具栏', [
     ..._colors(toolbarPath, const {
@@ -419,20 +418,20 @@ final pcThemeCategories = [
       'pc.candidate.commentPosition',
       _commentPositions,
     ),
-    const ThemeField(FieldKind.text, '序号后缀', 'pc.candidate.labelSuffix'),
-    const ThemeField.toggle('竖排高亮等宽', 'pc.candidate.verticalFullWidth'),
-    const ThemeField.toggle('显示候选分隔线', 'pc.candidate.separatorVisible'),
+    const ThemeField.number('注释字号', 'pc.font.commentSize', 9, 28),
     ..._colors('pc.candidate', const {
       'background': '候选底色',
       ..._candidateColors,
       'hoverBackground': '悬停底色',
       'separatorColor': '分隔线颜色',
     }),
-    const ThemeField.number('注释字号', 'pc.font.commentSize', 9, 28),
     const ThemeField.number('边框宽度', 'pc.candidate.borderWidth', 0, 3, step: .5),
     const ThemeField.number('高亮圆角', 'pc.candidate.cornerRadius', 0, 24),
     const ThemeField.number('候选左右内间距', 'pc.candidate.paddingX', 0, 28),
     const ThemeField.number('候选上下内间距', 'pc.candidate.paddingY', 0, 24),
+    const ThemeField.toggle('竖排高亮等宽', 'pc.candidate.verticalFullWidth'),
+    const ThemeField.toggle('显示候选分隔线', 'pc.candidate.separatorVisible'),
+    const ThemeField(FieldKind.text, '序号后缀', 'pc.candidate.labelSuffix'),
   ]),
   const ThemeCategory('翻页按钮', [
     ThemeField.toggle('横排（非内嵌）隐藏', 'pc.navigation.hideHorizontal'),

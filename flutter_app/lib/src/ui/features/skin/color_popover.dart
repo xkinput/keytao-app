@@ -25,6 +25,7 @@ Future<String?> pickThemeColor(
   required String value,
   bool alpha = true,
   ValueChanged<String>? onPreview,
+  VoidCallback? onReset,
 }) {
   Widget pane(BuildContext context) => PaletteScope(
     // Colours are judged on it, so nothing may shine through.
@@ -36,6 +37,7 @@ Future<String?> pickThemeColor(
         value: value,
         alpha: alpha,
         onPreview: onPreview,
+        onReset: onReset,
       ),
     ),
   );
@@ -132,10 +134,12 @@ class _ColorPane extends StatefulWidget {
     required this.value,
     required this.alpha,
     this.onPreview,
+    this.onReset,
   });
   final String title, value;
   final bool alpha;
   final ValueChanged<String>? onPreview;
+  final VoidCallback? onReset;
 
   @override
   State<_ColorPane> createState() => _ColorPaneState();
@@ -195,9 +199,20 @@ class _ColorPaneState extends State<_ColorPane> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
     final opaque = _color.withAlpha(1).toColor();
     final sheet = _asSheet(context);
+    final side = sheet ? AppSpace.s16 : AppSpace.s24;
     final buttons = [
+      if (widget.onReset case final reset?)
+        AppButton(
+          '恢复默认',
+          rank: ButtonRank.ghost,
+          onPress: () {
+            Navigator.pop(context);
+            reset();
+          },
+        ),
       AppButton(AppStrings.cancel, onPress: () => Navigator.pop(context)),
       AppButton(
         AppStrings.apply,
@@ -210,64 +225,106 @@ class _ColorPaneState extends State<_ColorPane> {
       namesRoute: true,
       explicitChildNodes: true,
       label: widget.title,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(AppSpace.s16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s8,
-          children: [
-            Semantics(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (sheet)
+            Center(
+              child: Container(
+                width: 32,
+                height: 4,
+                margin: const EdgeInsets.only(top: AppSpace.s8),
+                decoration: AppDecoration(
+                  color: palette.controlBorder,
+                  radius: AppRadius.full,
+                ),
+              ),
+            ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              side,
+              sheet ? AppSpace.s12 : AppSpace.s24,
+              side,
+              AppSpace.s8,
+            ),
+            child: Semantics(
               header: true,
               child: Text(widget.title, style: AppType.title),
             ),
-            _ColorField(color: _color, onChanged: _update),
-            _ColorSlider(
-              label: '色相',
-              value: _color.hue / 360,
-              format: (value) => '${(value * 360).round()}°',
-              colors: [
-                for (var hue = 0; hue <= 360; hue += 60)
-                  HSVColor.fromAHSV(1, hue % 360, 1, 1).toColor(),
-              ],
-              onChanged: (value) => _update(_color.withHue(value * 360)),
-            ),
-            if (widget.alpha)
-              _ColorSlider(
-                label: '不透明度',
-                value: _color.alpha,
-                format: (value) => '${(value * 100).round()}%',
-                colors: [opaque.withValues(alpha: 0), opaque],
-                onChanged: (value) => _update(_color.withAlpha(value)),
-              ),
-            AppTextField(
-              label: 'HEX',
-              controller: _text,
-              inputFormatters: [LengthLimitingTextInputFormatter(11)],
-              error: _valid
-                  ? null
-                  : widget.alpha
-                  ? '请输入 #RGB、#RRGGBB 或 #RRGGBBAA'
-                  : '请输入 #RGB 或 #RRGGBB',
-              trailing: Padding(
-                padding: const EdgeInsets.only(right: AppSpace.s12),
-                child: ThemeColorSwatch(value: _hex),
-              ),
-              onChanged: _typed,
-              onSubmitted: (_) => _apply(),
-            ),
-            const SizedBox(height: AppSpace.s4),
-            if (sheet)
-              Row(
+          ),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(side, AppSpace.s4, side, AppSpace.s24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: AppSpace.s8,
                 children: [
-                  for (final button in buttons) Expanded(child: button),
+                  _ColorField(color: _color, onChanged: _update),
+                  _ColorSlider(
+                    label: '色相',
+                    value: _color.hue / 360,
+                    format: (value) => '${(value * 360).round()}°',
+                    colors: [
+                      for (var hue = 0; hue <= 360; hue += 60)
+                        HSVColor.fromAHSV(1, hue % 360, 1, 1).toColor(),
+                    ],
+                    onChanged: (value) => _update(_color.withHue(value * 360)),
+                  ),
+                  if (widget.alpha)
+                    _ColorSlider(
+                      label: '不透明度',
+                      value: _color.alpha,
+                      format: (value) => '${(value * 100).round()}%',
+                      colors: [opaque.withValues(alpha: 0), opaque],
+                      onChanged: (value) => _update(_color.withAlpha(value)),
+                    ),
+                  AppTextField(
+                    label: 'HEX',
+                    controller: _text,
+                    inputFormatters: [LengthLimitingTextInputFormatter(11)],
+                    error: _valid
+                        ? null
+                        : widget.alpha
+                        ? '请输入 #RGB、#RRGGBB 或 #RRGGBBAA'
+                        : '请输入 #RGB 或 #RRGGBB',
+                    trailing: Padding(
+                      padding: const EdgeInsets.only(right: AppSpace.s12),
+                      child: ThemeColorSwatch(value: _hex),
+                    ),
+                    onChanged: _typed,
+                    onSubmitted: (_) => _apply(),
+                  ),
                 ],
-              )
-            else
-              ActionBar(alignment: WrapAlignment.end, children: buttons),
-          ],
-        ),
+              ),
+            ),
+          ),
+          Container(
+            padding: sheet
+                ? const EdgeInsets.fromLTRB(
+                    AppSpace.s16,
+                    AppSpace.s12,
+                    AppSpace.s16,
+                    AppSpace.s16,
+                  )
+                : const EdgeInsets.symmetric(
+                    horizontal: AppSpace.s24,
+                    vertical: AppSpace.s16,
+                  ),
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: palette.line)),
+            ),
+            child: sheet
+                ? Row(
+                    spacing: AppSpace.s8,
+                    children: [
+                      for (final button in buttons) Expanded(child: button),
+                    ],
+                  )
+                : ActionBar(alignment: WrapAlignment.end, children: buttons),
+          ),
+        ],
       ),
     );
   }
@@ -344,9 +401,35 @@ class _ColorFieldState extends State<_ColorField> {
                   behavior: HitTestBehavior.opaque,
                   onPointerDown: (event) => pick(event.localPosition),
                   onPointerMove: (event) => pick(event.localPosition),
-                  child: CustomPaint(
-                    size: Size(box.maxWidth, _height),
-                    painter: _FieldPainter(color),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      CustomPaint(
+                        size: Size(box.maxWidth, _height),
+                        painter: _FieldPainter(color),
+                      ),
+                      Positioned(
+                        left: color.saturation * box.maxWidth - 10,
+                        top: (1 - color.value) * _height - 10,
+                        child: IgnorePointer(
+                          child: Container(
+                            width: 20,
+                            height: 20,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: color.withAlpha(1).toColor(),
+                              border: Border.all(color: _white, width: 2),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: _black.withValues(alpha: .5),
+                                  spreadRadius: 1,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               );
@@ -359,14 +442,6 @@ class _ColorFieldState extends State<_ColorField> {
 }
 
 const _white = Color(0xFFFFFFFF), _black = Color(0xFF000000);
-
-/// The mark on the field and on the sliders: a ring that shows on any colour.
-void _paintMark(Canvas canvas, Offset center, Color fill) {
-  canvas
-    ..drawCircle(center, 10, Paint()..color = _black.withValues(alpha: .5))
-    ..drawCircle(center, 9, Paint()..color = _white)
-    ..drawCircle(center, 7, Paint()..color = fill);
-}
 
 class _FieldPainter extends CustomPainter {
   _FieldPainter(this.color);
@@ -391,11 +466,6 @@ class _FieldPainter extends CustomPainter {
     ]) {
       canvas.drawRRect(shape, Paint()..shader = gradient.createShader(rect));
     }
-    _paintMark(
-      canvas,
-      Offset(color.saturation * size.width, (1 - color.value) * size.height),
-      color.withAlpha(1).toColor(),
-    );
   }
 
   @override
@@ -458,12 +528,12 @@ class _ColorSliderState extends State<_ColorSlider> {
               focused: _focus.hasFocus,
               style: focusRing(context, AppRadius.sm),
               child: SizedBox(
-                height: density.isTouch ? 44 : 24,
+                height: density.isTouch ? 44 : 32,
                 child: SliderTheme(
                   data: SliderThemeData(
-                    trackHeight: 8,
-                    trackShape: _ColorTrack(widget.colors, palette.line),
-                    thumbShape: const _ColorThumb(),
+                    trackHeight: 4,
+                    trackShape: _ColorTrack(widget.colors, palette.trackSolid),
+                    thumbShape: _ColorThumb(palette),
                     overlayShape: SliderComponentShape.noOverlay,
                     padding: EdgeInsets.zero,
                   ),
@@ -486,10 +556,26 @@ class _ColorSliderState extends State<_ColorSlider> {
   }
 }
 
-class _ColorTrack extends SliderTrackShape with BaseSliderTrackShape {
+class _ColorTrack extends SliderTrackShape {
   _ColorTrack(this.colors, this.line);
   final List<Color> colors;
   final Color line;
+
+  static const _thumb = 20.0;
+
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) => Rect.fromLTWH(
+    offset.dx + _thumb / 2,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
+    parentBox.size.width - _thumb,
+    sliderTheme.trackHeight!,
+  );
 
   @override
   void paint(
@@ -509,26 +595,29 @@ class _ColorTrack extends SliderTrackShape with BaseSliderTrackShape {
       offset: offset,
       sliderTheme: sliderTheme,
     );
+    final rect = Rect.fromLTRB(
+      offset.dx,
+      thumb.top,
+      offset.dx + parentBox.size.width,
+      thumb.bottom,
+    );
     final shape = RRect.fromRectAndRadius(
-      Rect.fromLTRB(
-        offset.dx,
-        thumb.top,
-        offset.dx + parentBox.size.width,
-        thumb.bottom,
-      ),
+      rect,
       const Radius.circular(AppRadius.full),
     );
-    context.canvas
-      ..drawRRect(shape, Paint()..color = line)
-      ..drawRRect(
-        shape,
-        Paint()..shader = LinearGradient(colors: colors).createShader(thumb),
-      );
+    if (colors.any((color) => color.a < 1)) {
+      context.canvas.drawRRect(shape, Paint()..color = line);
+    }
+    context.canvas.drawRRect(
+      shape,
+      Paint()..shader = LinearGradient(colors: colors).createShader(rect),
+    );
   }
 }
 
 class _ColorThumb extends SliderComponentShape {
-  const _ColorThumb();
+  const _ColorThumb(this.palette);
+  final AppPalette palette;
 
   @override
   Size getPreferredSize(bool isEnabled, bool isDiscrete) =>
@@ -548,5 +637,35 @@ class _ColorThumb extends SliderComponentShape {
     required double value,
     required double textScaleFactor,
     required Size sizeWithOverflow,
-  }) => _paintMark(context.canvas, center, _white);
+  }) {
+    final core = 20.0 - 2 * (5 - activationAnimation.value);
+    for (final (size, look) in [
+      (
+        20.0,
+        AppDecoration(
+          color: AppPalette.onAccent,
+          shadows: [
+            ...palette.shadowThumb,
+            BoxShadow(color: palette.line, spreadRadius: 1),
+          ],
+          radius: AppRadius.full,
+        ),
+      ),
+      (
+        core,
+        const AppDecoration(
+          gradient: AppPalette.accentFill,
+          radius: AppRadius.full,
+        ),
+      ),
+    ]) {
+      look.createBoxPainter()
+        ..paint(
+          context.canvas,
+          center - Offset(size / 2, size / 2),
+          ImageConfiguration(size: Size.square(size)),
+        )
+        ..dispose();
+    }
+  }
 }

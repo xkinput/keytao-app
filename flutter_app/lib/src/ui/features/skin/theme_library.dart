@@ -9,6 +9,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import 'storage_missing.dart';
 import 'theme_actions.dart';
 import 'theme_cards.dart';
 import 'theme_thumbnail.dart';
@@ -25,7 +26,7 @@ enum _Group {
 
   /// The default of the App and the looks that follow a system.
   static const _systemThemes = {
-    'keytao.default',
+    'keytao.standard',
     'keytao.material-you',
     'keytao.system',
     'keytao.ios',
@@ -70,6 +71,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   List<ThemeSummaryDto> _hiddenThemes = [];
   _Group? _group;
   String? _lastCurrentId;
+  final _forkedFrom = <String, String>{};
   late int _revision;
   ImeUiSettingsDto? _settings;
   bool _storageReady = false;
@@ -149,18 +151,34 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         for (final theme in themes)
           if (!theme.builtIn || theme.current) theme.id,
       ]);
+      final previous = _lastCurrentId;
+      final previousBuiltIn = previous == null
+          ? false
+          : _themes.any((theme) => theme.id == previous && theme.builtIn);
+      final isFreshFork =
+          previous != null &&
+          previousBuiltIn &&
+          current != null &&
+          !current.builtIn &&
+          !_themes.any((theme) => theme.id == current.id);
       setState(() {
         _themes = visible;
         _hiddenThemes = themes
             .where((theme) => hidden.contains(theme.id))
             .toList();
+        if (isFreshFork) {
+          _forkedFrom[current.id] = previous;
+        }
         if (_group == null ||
-            (current != null && current.id != _lastCurrentId)) {
+            (current != null && current.id != _lastCurrentId && !isFreshFork)) {
           _group = current == null ? _Group.system : _Group.of(current);
         }
         _lastCurrentId = current?.id;
         _loaded = true;
       });
+      if (isFreshFork && !_working) {
+        _notice('已存为我的主题「${current.name}」');
+      }
     } catch (failure) {
       if (mounted) setState(() => _error = errorText(failure));
     } finally {
@@ -222,17 +240,16 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     if (!_enabled) return;
     final remaining = _themes.where((other) => other.id != theme.id);
     final fallback =
-        remaining.where((other) => other.id == 'keytao.default').firstOrNull ??
+        remaining.where((other) => other.id == 'keytao.standard').firstOrNull ??
         remaining.firstOrNull;
     if (theme.builtIn && theme.current && fallback == null) return;
     final confirmed = await confirm(
       context,
       title: theme.builtIn ? '移出内置主题' : '删除主题',
-      text: [
-        theme.name,
-        if (theme.current) '将切换到${theme.builtIn ? fallback!.name : '默认'}主题。',
-        theme.builtIn ? '之后可在主题库中恢复。' : '删除后无法恢复。',
-      ].join('\n'),
+      text:
+          '${theme.name}。'
+          '${theme.current ? '将切换到${theme.builtIn ? fallback!.name : '默认'}主题。' : ''}'
+          '${theme.builtIn ? '之后可在主题库中恢复。' : '删除后无法恢复。'}',
       ok: theme.builtIn ? '移出主题库' : '删除',
       danger: !theme.builtIn,
     );
@@ -252,9 +269,9 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
             }
           } else {
             if (theme.current &&
-                _hiddenThemes.any((other) => other.id == 'keytao.default')) {
+                _hiddenThemes.any((other) => other.id == 'keytao.standard')) {
               await _controller.setThemePresetHidden(
-                'keytao.default',
+                'keytao.standard',
                 hidden: false,
               );
             }
@@ -264,7 +281,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         refresh: theme.current,
         libraryChanged: true,
         appliedThemeId: theme.current
-            ? (theme.builtIn ? fallback?.id : 'keytao.default')
+            ? (theme.builtIn ? fallback?.id : 'keytao.standard')
             : null,
       );
       _notice('${theme.builtIn ? '已移出' : '已删除'} ${theme.name}');
@@ -305,7 +322,17 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     if (!mounted) return;
     var overwrite = false;
     if (preview.conflict && preview.canOverwrite) {
-      final choice = await askThemeOverwrite(context, preview.name);
+      final existing = _themes
+          .where(
+            (theme) => theme.id == preview.id || theme.name == preview.name,
+          )
+          .firstOrNull;
+      final choice = await askThemeOverwrite(
+        context,
+        preview.name,
+        controller: _controller,
+        existing: existing,
+      );
       if (choice == null) return;
       overwrite = choice;
     }
@@ -397,7 +424,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     [
       MenuEntry(
         '复制分享串',
-        icon: AppIcons.clipboard,
+        icon: AppIcons.share,
         onPress: _enabled ? () => _export(theme.id, copy: true) : null,
       ),
       MenuEntry(
@@ -422,14 +449,11 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   /// As in [PageSection], but a long name of a theme does not make it higher:
   /// the cards below would move when a theme is applied.
   Widget _header(BuildContext context) {
-    final page = widget.quickSwitch;
     final name = Text(
       _current?.name ?? ' ',
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: page
-          ? AppType.caption.copyWith(color: AppPalette.of(context).muted)
-          : AppType.title,
+      style: AppType.caption.copyWith(color: AppPalette.of(context).muted),
     );
     return Row(
       spacing: AppSpace.s8,
@@ -438,18 +462,31 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // A dialog has its own title.
               Semantics(
                 header: true,
-                child: page ? const Text('输入主题', style: AppType.title) : name,
+                child: const Text('输入主题', style: AppType.title),
               ),
-              if (page) name,
+              name,
             ],
           ),
         ),
         if (widget.onEdit case final onEdit?)
-          AppButton('编辑主题', icon: AppIcons.pencil, onPress: onEdit),
-        AppMenuButton(label: '主题库操作', groups: _menu()),
+          AppButton(
+            '编辑主题',
+            icon: AppIcons.pencil,
+            onPress: _ready ? onEdit : null,
+          ),
+        if (!_ready)
+          const AppIconButton(
+            AppIcons.dots,
+            label: '主题库操作',
+            onPress: null,
+          )
+        else
+          AppMenuButton(
+            label: '主题库操作',
+            groups: _menu(),
+          ),
       ],
     );
   }
@@ -480,12 +517,15 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           ),
         if (_imported case (final title, final changes)?)
           NoticeBanner(
+            icon: AppIcons.circleCheck,
             title: title,
             description: changes.join('\n'),
             onDismiss: () => setState(() => _imported = null),
           ),
-        if (!_loaded && _error == null)
-          _cards(6, (_, _) => const ThemeCardSkeleton())
+        if (!_ready)
+          StorageMissing(controller: _controller)
+        else if (!_loaded && _error == null)
+          _cards(8, (_, _) => const ThemeCardSkeleton(), height: 112)
         else if (_loaded)
           ..._library(),
       ],
@@ -523,6 +563,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
               controller: _controller,
               theme: themes[index],
               working: _applyingId == themes[index].id,
+              base: themes[index].id == _forkedFrom[_current?.id],
               menu: _cardMenu(themes[index]),
               onApply: _canSave && !themes[index].current
                   ? () => _apply(themes[index])
@@ -534,11 +575,21 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     ];
   }
 
-  Widget _cards(int count, IndexedWidgetBuilder card, {int current = -1}) =>
+  Widget _cards(
+    int count,
+    IndexedWidgetBuilder card, {
+    int current = -1,
+    double? height,
+  }) =>
       widget.quickSwitch &&
           AppDensity.of(context).isTouch &&
           WidthClass.of(context) == WidthClass.compact
-      ? ThemeStrip(count: count, current: current, card: card)
+      ? ThemeStrip(
+          count: count,
+          current: current,
+          height: height,
+          card: card,
+        )
       : ThemeGrid(
           count: count,
           current: current,

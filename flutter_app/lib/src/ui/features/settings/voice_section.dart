@@ -63,7 +63,7 @@ class VoiceSection extends StatelessWidget {
         ? AppStrings.voiceEngineSystemDefault
         : '已选择';
 
-    final pick = busy || status == null
+    final pick = busy || status == null || !enabled || !installed
         ? null
         : () => _chooseEngine(context, status);
     final (state, tone) = voiceState(status);
@@ -136,6 +136,7 @@ class VoiceSection extends StatelessWidget {
             if (status == null || granted)
               SettingTile(
                 label: AppStrings.voicePermission,
+                enabled: enabled,
                 value: status == null
                     ? AppStrings.checking
                     : AppStrings.voicePermissionGranted,
@@ -144,7 +145,8 @@ class VoiceSection extends StatelessWidget {
               SettingTile.action(
                 label: AppStrings.voicePermission,
                 value: AppStrings.voicePermissionMissing,
-                onPress: busy ? null : c.requestVoicePermission,
+                chevron: false,
+                onPress: busy || !enabled ? null : c.requestVoicePermission,
               ),
             if (installed)
               SettingTile.action(
@@ -153,7 +155,9 @@ class VoiceSection extends StatelessWidget {
                     ? AppStrings.voiceModelSettingsUnavailable
                     : null,
                 endIcon: AppIcons.externalLink,
-                onPress: busy || !hasSettings ? null : c.openVoiceModelSettings,
+                onPress: busy || !enabled || !selected || invalid || !hasSettings
+                    ? null
+                    : c.openVoiceModelSettings,
               ),
           ],
         ),

@@ -2734,7 +2734,7 @@ light:
         let theme = resolve_theme_from_paths(None, Some(&path));
         assert_eq!(theme.ui.corner_radius, Some(24.0));
         assert_eq!(theme.panel.background.red, 0x65);
-        assert_eq!(theme.panel.background.alpha, 0xF2);
+        assert_eq!(theme.panel.background.alpha, 0xFF);
         let before = std::fs::read(&path).unwrap();
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(!keytao_write_theme_appearance(
@@ -2756,7 +2756,8 @@ light:
         let theme = resolve_theme_from_paths(None, Some(&path));
         assert_eq!(theme.ui.corner_radius, None);
         assert_eq!(theme.ui.background_color, None);
-        assert_eq!(theme.ui.accent_color, None);
+        // Back to the accent of the default look.
+        assert_eq!(theme.ui.accent_color.map(|color| color.red), Some(0x3B));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

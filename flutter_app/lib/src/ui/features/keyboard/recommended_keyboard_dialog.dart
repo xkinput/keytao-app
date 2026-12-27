@@ -57,7 +57,6 @@ Future<String?> showRecommendedKeyboardDialog(
                 ),
               ),
             PreviewStage.keyboard(
-              showLabel: false,
               child: KeyboardPicture(
                 controller: controller,
                 theme: theme,

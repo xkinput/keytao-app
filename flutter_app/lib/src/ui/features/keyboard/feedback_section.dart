@@ -138,6 +138,7 @@ class FeedbackSection extends StatelessWidget {
                 enabled: ready,
                 control: Row(
                   mainAxisSize: MainAxisSize.min,
+                  spacing: AppSpace.s8,
                   children: [
                     hear(
                       '$name音效',
@@ -197,6 +198,7 @@ class FeedbackSection extends StatelessWidget {
                 enabled: ready,
                 control: Row(
                   mainAxisSize: MainAxisSize.min,
+                  spacing: AppSpace.s8,
                   children: [
                     hear(item.name, item.filename),
                     AppIconButton(
@@ -305,6 +307,7 @@ String _soundName(
   if (value.isEmpty) return '跟随主方案（${_profileName(profile)}）';
   if (value == 'system') return '系统默认';
   if (value.startsWith('builtin:')) {
+    if (value == 'builtin:typewriter:return') return '复古打字机 · 回车铃';
     final parts = value.substring('builtin:'.length).split(':');
     final name = _builtInSounds[parts.first] ?? parts.first;
     if (parts.length >= 2 && parts[1] != slot) {
@@ -366,7 +369,7 @@ class _Options extends StatelessWidget {
   Widget build(BuildContext context) => Column(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s4,
+    spacing: AppSpace.s8,
     children: [
       Semantics(
         header: true,
@@ -375,7 +378,11 @@ class _Options extends StatelessWidget {
           style: AppType.label.copyWith(color: AppPalette.of(context).muted),
         ),
       ),
-      ...children,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
     ],
   );
 }
@@ -396,6 +403,7 @@ class _Option extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
+    spacing: AppSpace.s4,
     children: [
       Expanded(
         child: Pressable(
@@ -410,17 +418,16 @@ class _Option extends StatelessWidget {
             final palette = AppPalette.of(context);
             final density = AppDensity.of(context);
             return Container(
-              constraints: BoxConstraints(minHeight: density.row),
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpace.s8,
-                vertical: AppSpace.s4,
+              constraints: BoxConstraints(
+                minHeight: density.isTouch ? 48 : 40,
               ),
+              padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
               decoration: AppDecoration(
                 color: state == PressState.idle ? null : palette.hover,
                 radius: AppRadius.sm,
               ),
               child: Row(
-                spacing: AppSpace.s8,
+                spacing: density.isTouch ? AppSpace.s12 : AppSpace.s8,
                 children: [
                   Expanded(
                     child: Column(
@@ -441,8 +448,8 @@ class _Option extends StatelessWidget {
                   if (selected)
                     Icon(
                       AppIcons.check,
-                      size: AppIconSize.normal,
-                      color: palette.accentUi,
+                      size: density.icon,
+                      color: palette.muted,
                     ),
                 ],
               ),
@@ -450,7 +457,14 @@ class _Option extends StatelessWidget {
           },
         ),
       ),
-      AppIconButton(AppIcons.playerPlay, label: '试听 $label', onPress: onHear),
+      Transform.translate(
+        offset: Offset(AppDensity.of(context).isTouch ? 12 : 0, 0),
+        child: AppIconButton(
+          AppIcons.playerPlay,
+          label: '试听 $label',
+          onPress: onHear,
+        ),
+      ),
     ],
   );
 }

@@ -6,6 +6,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../theme.dart' show appFontFallback;
 
 /// 更新内容 of 键道6. The controller has it only while 键道6 is the selected
 /// scheme, else it is loaded here and the selection stays.
@@ -72,7 +73,24 @@ class _ChangelogState extends State<_Changelog> {
       return const EmptyState(icon: AppIcons.fileDescription, title: '暂无更新内容');
     }
     return SelectionArea(
-      child: Text(body, style: AppType.body.copyWith(fontFamily: 'monospace')),
+      child: Text(
+        body,
+        style: AppType.caption.copyWith(
+          height: 20 / 12,
+          fontFamily: 'Menlo',
+          fontFamilyFallback: [
+            'Consolas',
+            'monospace',
+            ...appFontFallback(context),
+          ],
+        ),
+        strutStyle: const StrutStyle(
+          fontSize: 12,
+          height: 20 / 12,
+          leadingDistribution: TextLeadingDistribution.even,
+          forceStrutHeight: true,
+        ),
+      ),
     );
   }
 }

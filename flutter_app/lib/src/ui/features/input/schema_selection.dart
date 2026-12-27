@@ -71,7 +71,7 @@ class _LocalImportSelectionState extends State<_LocalImportSelection> {
                 ? '检测到 ${groups.length} 个独立方案（共 $total 个子方案）。同一方案下的子方案将归集为一个方案包并支持切换，不同方案将分别创建独立方案包。'
                 : '检测到同一方案下的 $total 个子方案，将归集为一个方案包并支持切换使用，请选择要导入的方案。',
           ),
-          const SizedBox(height: AppSpace.s12),
+          const SizedBox(height: AppSpace.s16),
           for (final group in groups) ...[
             if (several) _group(group),
             for (final schema in group.schemas)
@@ -106,8 +106,7 @@ class _LocalImportSelectionState extends State<_LocalImportSelection> {
             onChanged: (value) => _set(group.schemas, value),
           ),
         ),
-        if (group.schemas.length > 1)
-          StatusBadge('${group.schemas.length} 个子方案'),
+        StatusBadge('${group.schemas.length} 个子方案'),
       ],
     );
   }

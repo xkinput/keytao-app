@@ -81,10 +81,12 @@ class ThemeStrip extends StatefulWidget {
     required this.count,
     required this.card,
     this.current = -1,
+    this.height,
   });
   final int count;
   final IndexedWidgetBuilder card;
   final int current;
+  final double? height;
 
   static const _width = 152.0;
 
@@ -109,24 +111,26 @@ class _ThemeStripState extends State<ThemeStrip> {
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height:
-        _rows * ThemeCard.heightOf(context, ThemeStrip._width) +
-        (_rows - 1) * AppSpace.s12,
-    child: GridView.builder(
-      controller: _scroll,
-      scrollDirection: Axis.horizontal,
-      padding: EdgeInsets.zero,
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: _rows,
-        mainAxisExtent: ThemeStrip._width,
-        crossAxisSpacing: AppSpace.s12,
-        mainAxisSpacing: AppSpace.s12,
+  Widget build(BuildContext context) {
+    final cardHeight =
+        widget.height ?? ThemeCard.heightOf(context, ThemeStrip._width);
+    return SizedBox(
+      height: _rows * cardHeight + (_rows - 1) * AppSpace.s12,
+      child: GridView.builder(
+        controller: _scroll,
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.zero,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: _rows,
+          mainAxisExtent: ThemeStrip._width,
+          crossAxisSpacing: AppSpace.s12,
+          mainAxisSpacing: AppSpace.s12,
+        ),
+        itemCount: widget.count,
+        itemBuilder: widget.card,
       ),
-      itemCount: widget.count,
-      itemBuilder: widget.card,
-    ),
-  );
+    );
+  }
 }
 
 /// One theme: its picture, its name and a menu. The size does not depend on
@@ -139,12 +143,16 @@ class ThemeCard extends StatelessWidget {
     required this.working,
     required this.menu,
     required this.onApply,
+    this.base = false,
   });
   final AppController controller;
   final ThemeSummaryDto theme;
 
   /// This theme is being applied.
   final bool working;
+
+  /// The built-in theme that the current custom theme was forked from.
+  final bool base;
   final List<List<MenuEntry>> menu;
 
   /// Null for the current theme and while nothing can be saved.
@@ -152,7 +160,8 @@ class ThemeCard extends StatelessWidget {
 
   /// Two lines of text.
   static double _nameHeight(BuildContext context) {
-    final density = AppDensity.of(context), style = density.labelStyle;
+    final density = AppDensity.of(context);
+    const style = AppType.body;
     final line = MediaQuery.textScalerOf(context).scale(style.fontSize!);
     return math.max(
       density.isTouch ? 56 : 48,
@@ -171,6 +180,7 @@ class ThemeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context), density = AppDensity.of(context);
     final touch = density.isTouch, current = theme.current;
+    final outlined = current || base;
     const corner = Radius.circular(AppRadius.md);
     return Stack(
       children: [
@@ -188,14 +198,14 @@ class ThemeCard extends StatelessWidget {
               highlight: palette.highlight,
               radius: AppRadius.md,
             ),
-            foregroundDecoration: BoxDecoration(
-              borderRadius: const BorderRadius.all(corner),
-              border: current
-                  ? Border.all(color: palette.accentUi, width: 2)
-                  : state == PressState.hovered || state == PressState.pressed
-                  ? Border.all(color: palette.controlBorder)
-                  : null,
-            ),
+            foregroundDecoration:
+                !outlined &&
+                    (state == PressState.hovered || state == PressState.pressed)
+                ? BoxDecoration(
+                    borderRadius: const BorderRadius.all(corner),
+                    border: Border.all(color: palette.controlBorder),
+                  )
+                : null,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -214,7 +224,7 @@ class ThemeCard extends StatelessWidget {
                     theme.name,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: density.labelStyle.copyWith(
+                    style: AppType.body.copyWith(
                       color: current ? palette.onAccentSoft : palette.ink,
                       fontWeight: current ? FontWeight.w600 : null,
                     ),
@@ -224,32 +234,36 @@ class ThemeCard extends StatelessWidget {
             ),
           ),
         ),
-        if (current || working)
+        if (current || base || working)
           Positioned(
             right: AppSpace.s8,
-            bottom: _nameHeight(context) + AppSpace.s8,
+            bottom: _nameHeight(context) + AppSpace.s8 + AppDecoration.borderWidth,
             child: IgnorePointer(
               child: Container(
                 width: 20,
                 height: 20,
                 alignment: Alignment.center,
                 decoration: AppDecoration(
-                  gradient: AppPalette.accentFill,
+                  color: base && !current ? palette.opaque.surfaceFill : null,
+                  gradient: base && !current ? null : AppPalette.accentFill,
+                  shadows: palette.shadowThumb,
                   radius: AppRadius.full,
                 ),
                 child: working
                     ? Spinner(size: 14, color: AppPalette.onAccent)
                     : Icon(
-                        AppIcons.check,
-                        size: 14,
-                        color: AppPalette.onAccent,
+                        base && !current ? AppIcons.pencil : AppIcons.check,
+                        size: AppIconSize.small,
+                        color: base && !current
+                            ? palette.accentUi
+                            : AppPalette.onAccent,
                       ),
               ),
             ),
           ),
         Positioned(
-          right: touch ? 0 : AppSpace.s4,
-          top: touch ? 0 : AppSpace.s4,
+          right: touch ? 1 : 5,
+          top: touch ? 1 : 5,
           child: Stack(
             alignment: Alignment.center,
             children: [
@@ -271,6 +285,17 @@ class ThemeCard extends StatelessWidget {
             ],
           ),
         ),
+        if (outlined)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: const BorderRadius.all(corner),
+                  border: Border.all(color: palette.accentUi, width: 2),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -283,13 +308,11 @@ class ThemeCardSkeleton extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExcludeSemantics(
     child: LoadingPulse(
-      child: LayoutBuilder(
-        builder: (context, box) => Container(
-          height: ThemeCard.heightOf(context, box.maxWidth),
-          decoration: AppDecoration(
-            color: AppPalette.of(context).control,
-            radius: AppRadius.md,
-          ),
+      child: Container(
+        height: 112,
+        decoration: AppDecoration(
+          color: AppPalette.of(context).control,
+          radius: AppRadius.md,
         ),
       ),
     ),

@@ -1066,10 +1066,7 @@ pub async fn fetch_learning_sentences_at(
     };
 
     let client = match cached_client(
-        ClientProfile::Addon {
-            timeout: Duration::from_secs(8),
-            follow_redirects: true,
-        },
+        ClientProfile::Learning,
         || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))

@@ -271,6 +271,19 @@ pub fn edit_theme_source_field(
             .pointer(&pointer)
             .ok_or("Invalid theme field value")?;
         set_field(&mut next[target], &parts, value.clone());
+        // A solid color picked over a gradient without a control of its own replaces it.
+        let gradient = format!("{path}Gradient");
+        let stops = |layer: &Value| {
+            layer
+                .pointer(&format!("/{}", gradient.replace('.', "/")))
+                .is_some_and(|stops| stops != &json!([]))
+        };
+        if !FIELDS.iter().any(|(field, _)| *field == gradient)
+            && (stops(&next[target]) || stops(&next))
+        {
+            let parts: Vec<_> = gradient.split('.').collect();
+            set_field(&mut next[target], &parts, json!([]));
+        }
     } else {
         remove_field(&mut next, &parts);
         if let Some(layer) = next.get_mut(target) {
@@ -280,6 +293,7 @@ pub fn edit_theme_source_field(
             }
         }
     }
+    crate::default_look::follow_controls(&source.value, &mut next);
     crate::source::parse_local_theme_source(next)
 }
 
@@ -643,5 +657,20 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_solid_color_replaces_a_gradient_that_has_no_control() {
+        let source = crate::source::parse_theme_source_json(            &json!({"version":3,"meta":{"id":"my.glass","name":"Glass"},
+                "pc":{"panel":{"backgroundGradient":["#FFFFFF","#F0F4FC"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let edited =
+            edit_theme_source_field(&source, "light", "pc.panel.background", Some(json!("#ABCDEF")))
+                .unwrap();
+        let panel = |scheme| crate::source::resolve_theme_source(&edited, scheme).panel;
+        assert!(panel(crate::EffectiveColorScheme::Light).background_gradient.is_empty());
+        assert_eq!(panel(crate::EffectiveColorScheme::Dark).background_gradient.len(), 2);
     }
 }

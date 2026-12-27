@@ -158,7 +158,14 @@ class _GitSchemeState extends State<_GitScheme> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: AppSpace.s4,
             children: [
-              const ExcludeSemantics(child: Text('下载方式', style: AppType.label)),
+              ExcludeSemantics(
+                child: Text(
+                  '下载方式',
+                  style: AppType.label.copyWith(
+                    color: AppPalette.of(context).mutedControl,
+                  ),
+                ),
+              ),
               Segmented<String>(
                 key: const ValueKey('git-scheme-mode'),
                 label: '下载方式',

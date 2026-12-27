@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../theme.dart' show appFontFallback;
 
 /// [style] for the keys of an input code.
@@ -107,7 +106,6 @@ class EditorPane extends StatelessWidget {
     }
     final palette = AppPalette.of(context);
     if (phoneHeader) {
-      final slop = touchSlop(context);
       return Semantics(
         role: SemanticsRole.dialog,
         scopesRoute: true,
@@ -122,12 +120,12 @@ class EditorPane extends StatelessWidget {
               SizedBox(
                 height: 56,
                 child: Padding(
-                  padding: EdgeInsets.only(
-                    left: AppSpace.s4 - slop.left,
+                  padding: const EdgeInsets.only(
+                    left: AppSpace.s4,
                     right: AppSpace.s16,
                   ),
                   child: Row(
-                    spacing: AppSpace.s8 - slop.right,
+                    spacing: AppSpace.s8,
                     children: [
                       AppIconButton(
                         AppIcons.arrowLeft,
@@ -250,8 +248,7 @@ class TickBox extends StatelessWidget {
 
   /// The box itself; the area to press is larger.
   static const box = 20.0;
-  static double sizeOf(BuildContext context) =>
-      AppDensity.of(context).control + touchSlop(context).horizontal;
+  static double sizeOf(BuildContext context) => AppDensity.of(context).control;
 
   @override
   Widget build(BuildContext context) {

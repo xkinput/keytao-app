@@ -31,6 +31,7 @@ class PreviewStage extends StatelessWidget {
     this.label = '键盘预览',
     this.showLabel = true,
     this.controls = const [],
+    this.controlSpacing = AppSpace.s4,
     this.loading = false,
     required this.child,
   }) : _keyboard = true;
@@ -40,6 +41,7 @@ class PreviewStage extends StatelessWidget {
     this.label = '候选框预览',
     this.showLabel = true,
     this.controls = const [],
+    this.controlSpacing = AppSpace.s4,
     this.loading = false,
     required this.child,
   }) : _keyboard = false;
@@ -49,6 +51,9 @@ class PreviewStage extends StatelessWidget {
   /// Off when a heading next to the stage already says it.
   final bool showLabel;
   final List<Widget> controls;
+
+  /// Space between [controls] in the bar.
+  final double controlSpacing;
   final bool loading;
 
   /// Null only while [loading].
@@ -108,7 +113,6 @@ class PreviewStage extends StatelessWidget {
               right: AppSpace.s4,
             ),
             child: Row(
-              spacing: AppSpace.s4,
               children: [
                 Expanded(
                   child: showLabel
@@ -122,7 +126,10 @@ class PreviewStage extends StatelessWidget {
                         )
                       : const SizedBox.shrink(),
                 ),
-                ...controls,
+                for (var i = 0; i < controls.length; i++) ...[
+                  SizedBox(width: i == 0 ? AppSpace.s4 : controlSpacing),
+                  controls[i],
+                ],
               ],
             ),
           ),

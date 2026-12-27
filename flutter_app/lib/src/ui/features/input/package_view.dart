@@ -104,7 +104,10 @@ SchemeView packageView(
       )
     else if (active || package.hasPackageZip)
       action(
-        '使用',
+        // Makes it the active one, which also deploys or converts it.
+        (c.prefersLibjd ? !c.usesImportedLibjd(key) : deployFailed)
+            ? AppStrings.deploy
+            : '使用',
         AppIcons.playerPlay,
         onActivate ?? () => c.activateSchemePackage(key),
       )
@@ -160,8 +163,7 @@ SchemeView packageView(
                 )
         else if (c.prefersLibjd &&
             package?.hasPackageZip == true &&
-            !inUse &&
-            update == null)
+            !inUse)
           conversionBadge(converted: c.usesImportedLibjd(key)),
         if (update != null && !queued) updateBadge,
       ],
@@ -169,7 +171,7 @@ SchemeView packageView(
     job: download?.job ?? conversion,
     errors: [
       if (deployError != null)
-        deployError
+        deployError.startsWith('部署失败') ? deployError : '部署失败：$deployError'
       else if (!deploying)
         for (final step in failedSteps) step.message,
       if (c.scheme == key) ?c.releaseError,

@@ -78,9 +78,9 @@ class _ModelSettingsState extends State<_ModelSettings> {
             if (schema.selected && schema.id != 'easy_en') schema,
         ];
         if (schemas.isEmpty) {
-          return const EmptyState(
-            icon: AppIcons.cpu,
-            title: '此方案包中没有可配置的输入方案。',
+          return Text(
+            '此方案包中没有可配置的输入方案。',
+            style: TextStyle(color: AppPalette.of(context).muted),
           );
         }
         return ListenableBuilder(
@@ -141,14 +141,17 @@ class _ModelSettingsState extends State<_ModelSettings> {
     final model = c.grammarModelForSchema(key, schema.id);
     final files = schema.bundledModelFiles;
     final language = schema.defaultGrammarLanguage;
-    final hasDefault = files != null || language != null || model == '@off';
+    final declared =
+        files?.isNotEmpty == true || language != null || model == '@off';
+    // The core knows the files of the scheme, even if there are none.
+    final hasDefault = declared || files != null;
     final path = language == null ? null : '$language.gram';
     final canChoose = c.canToggleWanxiangGrammarOnPackages;
     final note = switch ((path, files?[path])) {
       (null, _) => '默认关闭 · 此输入方案未引用语法模型',
       (final path?, null) => '缺少模型文件 · $path',
       (final path?, final size?) =>
-        '${canChoose ? '默认开启' : '默认引用'} · $path · ${formatLogBytes(size)}',
+        '默认引用 · $path · ${formatLogBytes(size)}',
     };
     final unreferenced = [
       for (final file in (files ?? const <String, BigInt>{}).entries)
@@ -186,10 +189,16 @@ class _ModelSettingsState extends State<_ModelSettings> {
                 ),
           ],
         )
+      else if (!declared && !c.showModelLibrary)
+        Text(
+          '此输入方案未声明语法模型，也没有随包的 .gram 文件。',
+          style: TextStyle(color: AppPalette.of(context).muted),
+        )
       else if (hasDefault)
-        Text('$note\n当前平台未加载语法模型插件。')
-      else if (!c.showModelLibrary)
-        const Text('此输入方案未声明语法模型，也没有随包的 .gram 文件。'),
+        Text(
+          '$note\n当前平台未加载语法模型插件。',
+          style: TextStyle(color: AppPalette.of(context).muted),
+        ),
       if (unreferenced.isNotEmpty)
         _Unreferenced(
           key: ValueKey('bundled-grammar-files-${schema.id}'),
@@ -230,7 +239,7 @@ class _ModelSettingsState extends State<_ModelSettings> {
     );
   }
 
-  Widget _modelChoice(
+  RadioLine _modelChoice(
     BuildContext context,
     PackageSchemaDto schema,
     GrammarModelItemDto option, {
@@ -247,7 +256,7 @@ class _ModelSettingsState extends State<_ModelSettings> {
     save: save,
   );
 
-  Widget _choice({
+  RadioLine _choice({
     required String id,
     required String title,
     String? description,
@@ -323,17 +332,49 @@ class _ModelSettingsState extends State<_ModelSettings> {
 class _Choices extends StatelessWidget {
   const _Choices({required this.title, required this.children});
   final String title;
-  final List<Widget> children;
+  final List<RadioLine> children;
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Semantics(header: true, child: Text(title, style: AppType.strong)),
-      ...children,
-    ],
-  );
+  Widget build(BuildContext context) {
+    final density = AppDensity.of(context);
+    final pad = density.isTouch ? AppSpace.s16 : AppSpace.s12;
+    var reserved = 0.0;
+    for (final line in children) {
+      if (line.trailing case AppButton(:final label)) {
+        final width =
+            TextPainter.computeMaxIntrinsicWidth(
+              text: TextSpan(
+                text: label,
+                style: DefaultTextStyle.of(context).style.merge(AppType.strong),
+              ),
+              textDirection: Directionality.of(context),
+              textScaler: MediaQuery.textScalerOf(context),
+            ).ceilToDouble() +
+            2 * pad;
+        if (width > reserved) reserved = width;
+      }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(header: true, child: Text(title, style: AppType.strong)),
+        for (final line in children)
+          if (reserved > 0 && line.trailing == null)
+            RadioLine(
+              key: line.key,
+              label: line.label,
+              description: line.description,
+              selected: line.selected,
+              busy: line.busy,
+              trailing: SizedBox(width: reserved),
+              onPress: line.onPress,
+            )
+          else
+            line,
+      ],
+    );
+  }
 }
 
 /// Models of the package that the schema does not use, folded.

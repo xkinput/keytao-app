@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart' show Slider;
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -19,45 +20,55 @@ import 'shots.dart';
 /// The themes that the prototype shows: its default one, the presets that it
 /// had, and two of the user.
 SkinCore _prototype() {
-  final core = SkinCore();
-  final standard = core.find('keytao.default');
-  core.themes
-    ..removeWhere(
-      (theme) => const {
-        'keytao.art-dune',
-        'keytao.art-moss',
-        'keytao.art-pearl',
-        'keytao.art-amethyst',
-        'keytao.art-cyanotype',
-      }.contains(theme.id),
-    )
-    ..insertAll(8, [
-      for (final (id, name) in const [
-        ('keytao.old', '默认（旧版）'),
-        ('keytao.material-you', 'Material You'),
-      ])
-        SkinTheme(id, name, standard.source, standard.looks),
-    ]);
-  standard.name = 'KeyTao 默认';
-  for (final look in standard.looks.values) {
-    look['panel']['cornerRadius'] = 12.0;
+  final core = SkinCore()..current = 'keytao.standard';
+  final standard = core.find('keytao.standard');
+  // Match the prototype's sample defaults where the core can hold them.
+  for (final look in const ['light', 'dark']) {
+    final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
+    key['fontScale'] = 1.0;
+    key['pressEffectColor'] = standard.looks[look]['ui']['accentColor'];
+    standard.looks[look]['mobile']['keyboard']['backgroundTextureColor'] = {
+      'red': look == 'dark' ? 238 : 22,
+      'green': look == 'dark' ? 242 : 29,
+      'blue': look == 'dark' ? 252 : 46,
+      'alpha': 36,
+    };
+    final sourceKey =
+        standard.source[look]?['mobile']?['keyboard']?['key'] as Map?;
+    if (sourceKey != null) sourceKey['fontScale'] = 1.0;
   }
+  core.themes.removeWhere(
+    (theme) => const {
+      'keytao.art-dune',
+      'keytao.art-moss',
+      'keytao.art-pearl',
+      'keytao.art-amethyst',
+      'keytao.art-cyanotype',
+    }.contains(theme.id),
+  );
   for (final (id, name, from, accent) in const [
     ('my.celadon', '青瓷 · 夏', 'keytao.celadon', '#0B7F73'),
     ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32'),
   ]) {
     final base = core.find(from);
+    final source = jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
+      ..['meta']['id'] = id;
+    for (final layer in [source, source['light'], source['dark']]) {
+      if (layer is! Map) continue;
+      final common = Map<String, dynamic>.from(layer['common'] as Map? ?? {});
+      common['accentColor'] = accent;
+      if (id == 'my.celadon') {
+        common['cornerRadius'] = 18;
+      } else {
+        common.remove('cornerRadius');
+      }
+      layer['common'] = common;
+    }
     core.themes.add(
       SkinTheme(
         id,
         name,
-        jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
-          ..['meta']['id'] = id
-          ..['common'] = {
-            ...?base.source['common'] as Map?,
-            'accentColor': accent,
-            if (id == 'my.celadon') 'cornerRadius': 18,
-          },
+        source,
         base.looks,
         builtIn: false,
       ),
@@ -144,6 +155,22 @@ class _Skin {
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
     app.mobileKeySounds = _sounds(false);
+    final thirty = app.keyboards.firstWhere(
+      (board) => board.id == 'keytao.keytao30',
+    );
+    app.keyboards = [
+      ...app.keyboards,
+      KeyboardSummaryDto(
+        id: 'custom.1',
+        name: '键道6 分号键盘（自定义）',
+        description: thirty.description,
+        builtIn: false,
+        current: false,
+        hasMnemonics: thirty.hasMnemonics,
+        recommendedSchemas: const [],
+        previewLayoutJson: thirty.previewLayoutJson,
+      ),
+    ];
     setUp?.call(app);
     openSkin(app, tab);
     await s.open(app, page: AppPage.skin);
@@ -167,7 +194,21 @@ class _Skin {
   }
 
   Future<void> editor({void Function(SkinController app)? setUp}) async {
-    await open(setUp: setUp);
+    await open(
+      setUp: (app) {
+        final standard = app.core.find('keytao.standard');
+        // The prototype editor shows the first gradient stop (#FFFFFF) of panel.fill.
+        standard.looks['light']['panel']['background'] = {
+          'red': 255,
+          'green': 255,
+          'blue': 255,
+          'alpha': 255,
+        };
+        (standard.source['light']['pc']['panel'] as Map)['background'] =
+            '#FFFFFFFF';
+        setUp?.call(app);
+      },
+    );
     await press('编辑主题');
   }
 
@@ -185,12 +226,38 @@ Future<void> _page(_Skin skin) async {
   await s.shoot('skin');
   await s.shootFull('skin-full');
   if (!s.phone) {
-    await skin.open(tab: SkinTab.candidate);
+    await skin.open(
+      tab: SkinTab.candidate,
+      setUp: (app) {
+        app.candidatePageSize = 9;
+        final current = app.uiSettings!;
+        app.uiSettings = ImeUiSettingsDto(
+          colorScheme: current.colorScheme,
+          effectiveColorScheme: current.effectiveColorScheme,
+          orientation: PanelOrientationDto.vertical,
+          embeddedComposition: current.embeddedComposition,
+          hideCandidatePanel: current.hideCandidatePanel,
+          showTrayModeIndicator: current.showTrayModeIndicator,
+          effectiveEmbeddedComposition: current.effectiveEmbeddedComposition,
+          accentColor: current.accentColor,
+          accentColorOverride: current.accentColorOverride,
+          fontSize: current.fontSize,
+          cornerRadius: current.cornerRadius,
+          backgroundColor: current.backgroundColor,
+          candidatePanelMaxWidth: current.candidatePanelMaxWidth,
+          themeExists: current.themeExists,
+          themePath: current.themePath,
+          message: current.message,
+        );
+        app.core.settings = app.uiSettings;
+      },
+    );
     await s.shoot('skin-candidates');
     await s.shootFull('skin-candidates-full');
   }
   if (!s.phone && !skin.wide) {
     // One preview for both.
+    await skin.open();
     await skin.text('移动端键盘');
     await s.shoot('skin-see-keyboard');
     await skin.text('双端预览');
@@ -203,7 +270,9 @@ Future<void> _page(_Skin skin) async {
   await s.shootFull('skin-nine');
   if (skin.wide) {
     await skin.open();
-    await skin.press(s.brightness == Brightness.dark ? '预览浅色' : '预览深色');
+    if (s.brightness == Brightness.light) {
+      await skin.press('预览深色');
+    }
     await s.shoot('skin-dark-half');
   }
   if (!s.phone) return;
@@ -264,7 +333,30 @@ Future<void> _dialogs(_Skin skin) async {
   await skin.open();
   await skin.press(AppStrings.chooseAccentColor);
   await s.shoot('skin-colour');
-  await skin.open();
+  await skin.open(
+    setUp: (app) => app.systemFonts = [
+      for (final (display, family) in const [
+        ('苹方-简', 'PingFang SC'),
+        ('黑体-简', 'Heiti SC'),
+        ('宋体-简', 'Songti SC'),
+        ('楷体-简', 'Kaiti SC'),
+        ('圆体-简', 'Yuanti SC'),
+        ('冬青黑体', 'Hiragino Sans GB'),
+        ('霞鹜文楷', 'LXGW WenKai'),
+        ('思源黑体', 'Noto Sans CJK SC'),
+        ('思源宋体', 'Noto Serif CJK SC'),
+        ('Avenir Next', 'Avenir Next'),
+        ('Helvetica Neue', 'Helvetica Neue'),
+        ('JetBrains Mono', 'JetBrains Mono'),
+        ('Menlo', 'Menlo'),
+      ])
+        SystemFontFamilyDto(
+          family: family,
+          displayName: display,
+          weights: ['regular', 'medium', 'semibold', 'bold'],
+        ),
+    ],
+  );
   await skin.tap(find.text('字体'));
   await s.shoot('skin-font');
 
@@ -280,13 +372,30 @@ Future<void> _dialogs(_Skin skin) async {
       null,
     ),
   );
-  await skin.open(setUp: clipboard);
+  await skin.open(
+    setUp: (app) {
+      clipboard(app);
+      app.core
+        ..importId = 'rain-sky-2'
+        ..importName = '雨过天青'
+        ..importBaseId = 'keytao.celadon'
+        ..importAccent = '#0284C7'
+        ..importRadius = 12
+        ..importRenamedFrom = 'rain-sky'
+        ..importDropped = const ['candidate.shadowBlur']
+        ..importClamped = const ['圆角']
+        ..importUnknown = const ['keyboard.glow'];
+    },
+  );
   await skin.menu('主题库操作', '粘贴导入');
   await s.shoot('skin-imported');
   await skin.open(
     setUp: (app) {
       clipboard(app);
-      app.core.conflict = true;
+      app.core
+        ..conflict = true
+        ..importId = 'my.celadon'
+        ..importName = '青瓷 · 夏';
     },
   );
   await skin.menu('主题库操作', '粘贴导入');
@@ -312,7 +421,7 @@ Future<void> _states(_Skin skin) async {
   await skin.text('我的 0');
   await s.shootFull('skin-empty');
   await skin.open(
-    setUp: (app) => app.activeThemeId = app.core.current = 'my.night',
+    setUp: (app) => app.selectTheme('my.night'),
   );
   await skin.text('我的 2');
   await s.shootFull('skin-mine');
@@ -340,11 +449,16 @@ Future<void> _states(_Skin skin) async {
   await skin.press('应用主题 青瓷');
   await s.shoot('skin-error');
   await skin.open(
-    setUp: (app) =>
-        app.core.library = Completer<List<ThemeSummaryDto>>().future,
+    setUp: (app) => app
+      ..loadingStatus = '加载中'
+      ..core.library = Completer<List<ThemeSummaryDto>>().future,
   );
   await s.shoot('skin-load');
-  await skin.open(setUp: (app) => app.uiSettings = null);
+  await skin.open(
+    setUp: (app) => app
+      ..uiSettings = null
+      ..imeUiError = 'theme.yaml 第 12 行格式不正确',
+  );
   await s.shoot('skin-fail');
   if (s.phone) {
     await skin.open(
@@ -364,6 +478,42 @@ Future<void> _states(_Skin skin) async {
 Future<void> _editor(_Skin skin) async {
   final s = skin.s, tester = skin.tester;
   Future<void> other() => skin.text(s.phone ? 'PC' : '移动端');
+  Future<void> pickColor(String label, String hex) async {
+    await skin.tap(find.text(label));
+    final input = find.descendant(
+      of: find.byKey(const ValueKey('theme-color-popup')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(input, hex);
+    await s.settle();
+    await skin.text('应用');
+  }
+
+  Future<void> pickStop(String label, String hex) async {
+    await skin.press(label);
+    final input = find.descendant(
+      of: find.byKey(const ValueKey('theme-color-popup')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(input, hex);
+    await s.settle();
+    await skin.text('应用');
+  }
+
+  Future<void> editBothModes(Future<void> Function(bool dark) body) async {
+    await body(false);
+    if (!skin.wide) {
+      s.scroll.jumpTo(0);
+      await s.settle();
+    }
+    await skin.text('深色');
+    await body(true);
+    if (!skin.wide) {
+      s.scroll.jumpTo(0);
+      await s.settle();
+    }
+    await skin.text('浅色');
+  }
 
   await skin.editor();
   await s.shoot('skin-theme-editor');
@@ -378,14 +528,38 @@ Future<void> _editor(_Skin skin) async {
 
   if (!s.phone) await other();
   await skin.category('功能键');
-  await s.shoot('skin-editor-colours');
-  await skin.category('背景与纹理');
-  await skin.text('双色');
-  await skin.press('键盘纹理');
-  await skin.text('点阵');
+  await editBothModes((dark) async {
+    await pickColor('功能键底色', dark ? '#1F4F48FF' : '#CFE7E2FF');
+    await pickColor('回车底色', '#0F9F8FFF');
+  });
   s.scroll.jumpTo(0);
+  await s.settle();
+  await s.shoot('skin-editor-colours');
+
+  await skin.editor();
+  if (!s.phone) await other();
+  await skin.category('背景与纹理');
+  await editBothModes((dark) async {
+    await skin.text('双色');
+    await pickStop('键盘渐变 1', dark ? '#2A1C30' : '#FDF1E6');
+    await pickStop('键盘渐变 2', dark ? '#141B33' : '#F8DCE4');
+    final slider = find.descendant(
+      of: sliderOf('键盘渐变方向'),
+      matching: find.byType(Slider),
+    );
+    await tester.ensureVisible(slider);
+    await s.settle();
+    final box = tester.getRect(slider);
+    await tester.tapAt(Offset(box.left + box.width * (160 / 360), box.center.dy));
+    await s.settle();
+    await skin.press('键盘纹理');
+    await skin.text('点阵');
+  });
+  s.scroll.jumpTo(0);
+  await s.settle();
   await s.shoot('skin-editor-background');
   await s.shootFull('skin-editor-background-full');
+
   await skin.editor();
   if (!s.phone) await other();
   await skin.category('动效与特效');
@@ -400,8 +574,9 @@ Future<void> _editor(_Skin skin) async {
   await skin.editor();
   if (s.phone) await other();
   await skin.category('面板');
-  await skin.press('面板阴影');
+  await editBothModes((_) => pickColor('面板边框', '#0F9F8FFF'));
   s.scroll.jumpTo(0);
+  await s.settle();
   await s.shoot('skin-editor-panel');
   await skin.editor();
   if (s.phone) await other();
@@ -411,19 +586,45 @@ Future<void> _editor(_Skin skin) async {
   await s.shoot('skin-editor-candidate');
   await skin.category('翻页按钮');
   await s.shoot('skin-editor-paging');
+
+  await skin.editor();
   await tester.enterText(find.byType(EditableText), '圆角');
+  await s.settle();
   await s.shoot('skin-editor-search');
   await tester.enterText(find.byType(EditableText), '透明度调节');
+  await s.settle();
   await s.shoot('skin-editor-nothing');
 
   await skin.editor();
-  await skin.category(s.phone ? '全局与按键' : '全局与布局');
+  if (!s.phone) await other();
+  final enterKey = find.byWidgetPredicate(
+    (widget) =>
+        widget.key is ValueKey<String> &&
+        const {
+          'keyboard-preview-key-换行',
+          'keyboard-preview-key-发送',
+          'keyboard-preview-key-↵',
+        }.contains((widget.key! as ValueKey<String>).value),
+  );
+  final enterBox = tester.getRect(enterKey.last);
+  await tester.tapAt(enterBox.topLeft + const Offset(4, 4));
+  await s.settle();
+  await s.shoot('skin-editor-pick');
+
+  await skin.editor();
+  if (!s.phone) await other();
+  await skin.category('全局与按键');
+  await pickColor('强调色', '#DB2777');
   await skin.tap(find.text('强调色'));
   await s.shoot('skin-editor-colour');
 
   await skin.editor(setUp: (app) => app.core.failing = 'update');
-  await skin.category(s.phone ? '候选栏' : '面板');
-  await skin.press(s.phone ? '显示注释' : '面板阴影');
+  await skin.category(s.phone ? '全局与按键' : '面板');
+  if (s.phone) {
+    await pickColor('强调色', '#16A34A');
+  } else {
+    await skin.press('面板阴影');
+  }
   await skin.text('保存');
   await s.shoot('skin-editor-refused');
   await skin.press('返回');
@@ -435,6 +636,6 @@ Future<void> _editor(_Skin skin) async {
   await skin.text('切换主题');
   await s.shoot('skin-editor-library');
 
-  await skin.editor(setUp: (app) => app.editorError = '主题文件第 12 行格式不正确');
+  await skin.editor(setUp: (app) => app.editorError = 'theme.yaml 第 12 行格式不正确');
   await s.shoot('skin-editor-fail');
 }

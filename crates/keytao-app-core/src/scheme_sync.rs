@@ -155,6 +155,7 @@ fn sanitize_settings(input: &Value) -> Value {
         }
     }
     for (key, choices) in [
+        // Older App versions in the same account still choose and send a source.
         ("download_source", &["github", "gitee"][..]),
         (
             "selected_scheme",
@@ -351,6 +352,16 @@ fn sanitize_profile_settings(input: &Value) -> Value {
         settings.remove("custom_git_schemes");
         settings.remove("scheme_library");
     }
+    // The id that an earlier version gave to an untouched default is nobody's choice. Another
+    // device would show the old default for it.
+    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut) {
+        let own = |key: &str| ui.get(key).is_some_and(|value| !value.is_null() && value != "");
+        if ui.get("theme_id").is_some_and(|id| id == keytao_theme::theme_store::CURRENT_THEME_ID)
+            && !["accent_color", "corner_radius", "background_color"].into_iter().any(own)
+        {
+            ui.remove("theme_id");
+        }
+    }
     // 系统默认 takes its style from each device. Values of another system would edit it there.
     if let Some(ui) = settings
         .get_mut("ime_ui")
@@ -525,11 +536,7 @@ pub async fn apply_profile_at(
             tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
             skipped.push(package.scheme_key);
         } else {
-            let source = profile.settings["download_source"]
-                .as_str()
-                .unwrap_or("gitee");
-            crate::packages::download_scheme_package(core, &package.scheme_key, source, user_root)
-                .await?;
+            crate::packages::download_scheme_package(core, &package.scheme_key, user_root).await?;
         }
     }
     core.update_state(|state| {

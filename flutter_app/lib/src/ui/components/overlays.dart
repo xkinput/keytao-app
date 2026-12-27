@@ -19,6 +19,8 @@ class MenuEntry {
   const MenuEntry(
     this.label, {
     this.subtitle,
+    this.tooltip,
+    this.semanticsLabel,
     this.icon,
     this.danger = false,
     this.checked,
@@ -29,6 +31,12 @@ class MenuEntry {
 
   /// A second line, such as why the entry is off.
   final String? subtitle;
+
+  /// Shown on hover or long press, such as why a disabled entry is off.
+  final String? tooltip;
+
+  /// In place of [label] for screen readers.
+  final String? semanticsLabel;
   final IconData? icon;
   final bool danger;
 
@@ -68,7 +76,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   );
   final _start = FocusNode(debugLabel: 'AppMenu first entry');
   double _width = 0, _room = double.infinity;
-  var _place = const _MenuPlace();
+  static const _place = _MenuPlace();
 
   @override
   void dispose() {
@@ -84,10 +92,15 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
     _width = trigger.width;
     // Of the window: the page around the button has taken its padding.
     final window = MediaQueryData.fromView(View.of(context));
-    _place = _MenuPlace(window.viewPadding);
+    final bars = EdgeInsets.fromLTRB(
+      math.max(window.viewPadding.left, window.viewInsets.left),
+      math.max(window.viewPadding.top, window.viewInsets.top),
+      math.max(window.viewPadding.right, window.viewInsets.right),
+      math.max(window.viewPadding.bottom, window.viewInsets.bottom),
+    );
     _room = math.max(
-      _place.above(trigger),
-      _place.below(MediaQuery.sizeOf(context), trigger),
+      _MenuPlace.above(trigger, bars),
+      _MenuPlace.below(MediaQuery.sizeOf(context), trigger, bars),
     );
     unawaited(_popover.toggle());
     if (!_popover.status.isForwardOrCompleted) return;
@@ -112,6 +125,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
         onChange: (_) => setState(() {}),
       ),
       style: FPopoverMenuStyleDelta.delta(
+        popoverPadding: const EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
         itemGroupStyle: const FItemGroupStyleDelta.delta(
           decoration: DecorationDelta.value(BoxDecoration()),
         ),
@@ -156,17 +170,20 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
 }
 
 /// Below its button and level with its left edge. Above it where only that has
-/// the room, and level with the right edge near the side of the window. The
-/// [bars] of the system stay free.
+/// the room, and level with the right edge near the side of the window.
+/// `FPopoverMenu` already removes the system bars from `view`.
 class _MenuPlace implements FPortalOverflow {
-  const _MenuPlace([this.bars = EdgeInsets.zero]);
-  final EdgeInsets bars;
+  const _MenuPlace();
 
   static const _gap = AppSpace.s4, _edge = AppSpace.s8;
 
-  double above(Rect button) => button.top - bars.top - _gap - _edge;
-  double below(Size view, Rect button) =>
-      view.height - bars.bottom - button.bottom - _gap - _edge;
+  static double above(Rect button, [EdgeInsets bars = EdgeInsets.zero]) =>
+      button.top - bars.top - _gap - _edge;
+  static double below(
+    Size view,
+    Rect button, [
+    EdgeInsets bars = EdgeInsets.zero,
+  ]) => view.height - bars.bottom - button.bottom - _gap - _edge;
 
   @override
   Offset call(Size view, FPortalChildRect child, FPortalRect portal) {
@@ -281,8 +298,14 @@ class _MenuLine extends StatelessWidget {
     final touch = density.isTouch;
     final radius = side == null ? AppRadius.sm : density.controlRadius;
     final iconSize = touch ? AppIconSize.normal : AppIconSize.small;
-    return Pressable(
-      label: [entry.label, ?entry.subtitle].join('，'),
+    final line = Pressable(
+      label:
+          entry.semanticsLabel ??
+          [
+            entry.label,
+            ?entry.subtitle,
+            if (entry.onPress == null && entry.subtitle == null) ?entry.tooltip,
+          ].join('，'),
       role: entry.checked == null
           ? SemanticsRole.menuItem
           : SemanticsRole.menuItemRadio,
@@ -347,6 +370,13 @@ class _MenuLine extends StatelessWidget {
         );
       },
     );
+    if (entry.tooltip case final tooltip?) {
+      return FTooltip(
+        tipBuilder: (context, _) => ExcludeSemantics(child: Text(tooltip)),
+        child: line,
+      );
+    }
+    return line;
   }
 }
 
@@ -449,22 +479,17 @@ Future<T?> showAppDialog<T>(
         if (fullPage) {
           return SizedBox(
             height: media.size.height,
-            child: FloatingLayer(
-              child: PaletteScope(
-                palette: palette.onGlass,
-                child: ColoredBox(
-                  color: palette.opaque.floatFill,
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: top,
-                      bottom: math.max(
-                        media.padding.bottom,
-                        media.viewInsets.bottom,
-                      ),
-                    ),
-                    child: pane,
+            child: FloatingSurface(
+              fullPage: true,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  top: top,
+                  bottom: math.max(
+                    media.padding.bottom,
+                    media.viewInsets.bottom,
                   ),
                 ),
+                child: pane,
               ),
             ),
           );
@@ -525,16 +550,29 @@ Future<T?> showAppDialog<T>(
   );
 }
 
-/// Title, scrolling content and actions of a dialog or sheet.
+/// Title, optional subtitle, scrolling content and actions of a dialog or sheet.
 class DialogPane extends StatelessWidget {
   const DialogPane({
     super.key,
     required this.title,
+    this.subtitle,
+    this.onClose,
     this.actions = const [],
     required this.child,
   });
 
   final String title;
+
+  /// Shown 4 px below [title] at the top of the scrolling body.
+  final String? subtitle;
+
+  /// Shows a close button at the top right when set.
+  ///
+  /// When the enclosing route blocks popping (such as a [PopScope] with
+  /// `canPop: false` for unsaved work), pressing the button asks through
+  /// [Navigator.maybePop] instead of calling [onClose], matching Escape and
+  /// the modal barrier.
+  final VoidCallback? onClose;
 
   /// Cancel first, the main action last.
   final List<Widget> actions;
@@ -543,10 +581,128 @@ class DialogPane extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
     final scope = _PaneScope.of(context);
     final kind = scope.kind, alert = scope.alert;
     final dialog = kind == _PaneKind.dialog;
     final side = dialog ? AppSpace.s24 : AppSpace.s16;
+    final headerTop = dialog ? AppSpace.s24 : AppSpace.s12;
+    Widget titleWidget = Semantics(
+      header: true,
+      child: Text(title, style: AppType.title),
+    );
+    if (onClose != null) {
+      titleWidget = Padding(
+        padding: const EdgeInsets.only(
+          right: AppIconSize.normal + AppSpace.s12,
+        ),
+        child: titleWidget,
+      );
+    }
+    Widget content = Column(
+      mainAxisSize: kind == _PaneKind.page
+          ? MainAxisSize.max
+          : MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (kind == _PaneKind.sheet)
+          Center(
+            child: Container(
+              width: 32,
+              height: 4,
+              margin: const EdgeInsets.only(top: AppSpace.s8),
+              decoration: AppDecoration(
+                color: palette.controlBorder,
+                radius: AppRadius.full,
+              ),
+            ),
+          ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            side,
+            headerTop,
+            side,
+            subtitle == null ? AppSpace.s8 : AppSpace.s4,
+          ),
+          child: titleWidget,
+        ),
+        Flexible(
+          fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
+              subtitle == null ? AppSpace.s4 : 0,
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
+              alert && dialog ? AppSpace.s8 : AppSpace.s24,
+            ),
+            child: subtitle == null
+                ? child
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s16,
+                    children: [
+                      Text(
+                        subtitle!,
+                        style: AppType.body.copyWith(color: palette.muted),
+                      ),
+                      child,
+                    ],
+                  ),
+          ),
+        ),
+        if (actions.isNotEmpty)
+          ToastDock(
+            child: Container(
+              padding: dialog
+                  ? const EdgeInsets.symmetric(
+                      horizontal: AppSpace.s24,
+                      vertical: AppSpace.s16,
+                    )
+                  : const EdgeInsets.fromLTRB(
+                      AppSpace.s16,
+                      AppSpace.s12,
+                      AppSpace.s16,
+                      AppSpace.s16,
+                    ),
+              decoration: BoxDecoration(
+                border: alert
+                    ? null
+                    : Border(top: BorderSide(color: palette.line)),
+              ),
+              child: dialog
+                  ? ActionBar(alignment: WrapAlignment.end, children: actions)
+                  : _SheetActions(children: actions),
+            ),
+          ),
+      ],
+    );
+    if (onClose case final close?) {
+      final titleCenter =
+          (kind == _PaneKind.sheet ? AppSpace.s8 + 4 : 0) + headerTop + 12;
+      content = Stack(
+        children: [
+          content,
+          Positioned(
+            top: titleCenter - density.control / 2,
+            right: side - (density.control - AppIconSize.normal) / 2,
+            child: AppIconButton(
+              AppIcons.x,
+              label: '关闭',
+              onPress: () {
+                final route = ModalRoute.of(context);
+                if (route != null &&
+                    route.popDisposition != RoutePopDisposition.pop) {
+                  unawaited(Navigator.maybePop(context));
+                  return;
+                }
+                close();
+              },
+            ),
+          ),
+        ],
+      );
+    }
     return Semantics(
       role: alert ? SemanticsRole.alertDialog : SemanticsRole.dialog,
       scopesRoute: true,
@@ -555,77 +711,7 @@ class DialogPane extends StatelessWidget {
       label: title,
       child: DefaultTextStyle.merge(
         style: AppType.body.copyWith(color: palette.ink),
-        child: Column(
-          mainAxisSize: kind == _PaneKind.page
-              ? MainAxisSize.max
-              : MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (kind == _PaneKind.sheet)
-              Center(
-                child: Container(
-                  width: 32,
-                  height: 4,
-                  margin: const EdgeInsets.only(top: AppSpace.s8),
-                  decoration: AppDecoration(
-                    color: palette.controlBorder,
-                    radius: AppRadius.full,
-                  ),
-                ),
-              ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                side,
-                dialog ? AppSpace.s24 : AppSpace.s12,
-                side,
-                AppSpace.s8,
-              ),
-              child: Semantics(
-                header: true,
-                child: Text(title, style: AppType.title),
-              ),
-            ),
-            Flexible(
-              fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(
-                  side - (child is MenuLines ? AppSpace.s8 : 0),
-                  AppSpace.s4,
-                  side - (child is MenuLines ? AppSpace.s8 : 0),
-                  alert && dialog ? AppSpace.s8 : AppSpace.s24,
-                ),
-                child: child,
-              ),
-            ),
-            if (actions.isNotEmpty)
-              ToastDock(
-                child: Container(
-                  padding: dialog
-                      ? EdgeInsets.symmetric(
-                          horizontal: AppSpace.s24,
-                          vertical: AppSpace.s16 - touchSlop(context).top,
-                        )
-                      : EdgeInsets.fromLTRB(
-                          AppSpace.s16,
-                          AppSpace.s12 - touchSlop(context).top,
-                          AppSpace.s16,
-                          AppSpace.s16 - touchSlop(context).top,
-                        ),
-                  decoration: BoxDecoration(
-                    border: alert
-                        ? null
-                        : Border(top: BorderSide(color: palette.line)),
-                  ),
-                  child: dialog
-                      ? ActionBar(
-                          alignment: WrapAlignment.end,
-                          children: actions,
-                        )
-                      : _SheetActions(children: actions),
-                ),
-              ),
-          ],
-        ),
+        child: content,
       ),
     );
   }

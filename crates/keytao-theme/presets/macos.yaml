@@ -9,8 +9,7 @@ common:
   font: {weight: medium}
 pc:
   font: {size: 17, labelSize: 10, commentSize: 12, preeditSize: 13}
-  # 2.25 on every side in macOS; the code line above the candidates needs 4.5 to clear the round corner.
-  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 4.5, paddingY: 2.25, gap: 2, preeditGap: 0}
+  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 2.25, paddingY: 2.25, gap: 2, preeditGap: 0, preeditPaddingX: 8, preeditMinHeight: 20.75}
   candidate:
     commentPosition: inline
     cornerRadius: 12.75
@@ -30,6 +29,10 @@ pc:
   modeHint: {textOutlineColor: transparent, background: "#1E6BFC", foreground: "#FFFFFF", borderColor: transparent, borderWidth: 0, cornerRadius: 12, width: 32, height: 23, fontSize: 14}
 mobile:
   keyboard:
+    keyInsetX: 1
+    keyInsetY: 2.5
+    enterIcon: true
+    bubble: {cornerRadius: 14, width: 57, height: 64, gap: 3, fontSize: 34}
     key:
       cornerRadius: 8
       borderWidth: 0
@@ -52,6 +55,8 @@ mobile:
       selectedForeground: "#FFFFFF"
       pressedBackground: "#1E6BFC"
   candidateBar:
+    labelFontSize: 11
+    labelSuffix: ""
     cornerRadius: 24
     paddingX: 11
     inlineGap: 5
@@ -62,12 +67,16 @@ mobile:
 light:
   common: {backgroundColor: "#F9F9F9"}
   pc:
-    panel: {background: "#F9F9F9", borderColor: "#B1B1B1"}
+    panel:
+      background: "#F9F9F9"
+      borderColor: "#B1B1B1"
+      shadowLayers: [{color: "#0000003D", offsetY: 4, blurRadius: 16}]
     candidate: {foreground: "#262626", labelColor: "#696969", commentColor: "#696969", hoverBackground: "#EAEAEA", pressedBackground: "#EAEAEA", pressedForeground: "#262626"}
     navigation: {foreground: "#858585", hoverBackground: "#EAEAEA"}
   mobile:
     keyboard:
       background: "#EEEEEE"
+      bubble: {background: "#FFFFFF", foreground: "#000000", shadowLayers: [{color: "#00000038", offsetY: 2, blurRadius: 14}]}
       key: {background: "#FFFFFF", foreground: "#000000", hintForeground: "#666666", pressedBackground: "#E6E6E6", pressedForeground: "#000000"}
       keyTypes:
         function: {background: "#FFFFFF", foreground: "#000000"}
@@ -83,12 +92,16 @@ light:
 dark:
   common: {backgroundColor: "#303030"}
   pc:
-    panel: {background: "#303030", borderColor: "#050505"}
+    panel:
+      background: "#303030"
+      borderColor: "#050505"
+      shadowLayers: [{color: "#00000073", offsetY: 4, blurRadius: 16}]
     candidate: {foreground: "#DFDFDF", labelColor: "#AAAAAA", commentColor: "#AAAAAA", hoverBackground: "#3A3A3A", pressedBackground: "#3A3A3A", pressedForeground: "#DFDFDF"}
     navigation: {foreground: "#868686", hoverBackground: "#3A3A3A"}
   mobile:
     keyboard:
       background: "#303030"
+      bubble: {background: "#4A4A4B", backgroundGradient: ["#3F3F41", "#555555"], foreground: "#FFFFFF", shadowLayers: [{color: "#00000080", offsetY: 2, blurRadius: 14}]}
       key: {background: "#515151", foreground: "#FFFFFF", hintForeground: "#D6D6D6", pressedBackground: "#5D5D5D", pressedForeground: "#FFFFFF"}
       keyTypes:
         function: {background: "#515151", foreground: "#FFFFFF"}

@@ -329,6 +329,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var keyboardTexture: UIColor?
     private var keyboardTextureScale: CGFloat = 0
     private var keyDrawingPadding = CGSize(width: 6, height: 5)
+    private var bubbleDrawingPadding = CGSize(width: 6, height: 5)
+    private var bubbleShadows: [ShadowLayer] = []
+    private var keyInset = CGSize.zero
     private var candidateBackdrop: UIVisualEffectView?
     private var candidateBackdropMaterial: String?
     private var keyGlassGroup: UIVisualEffectView?
@@ -754,10 +757,20 @@ final class KeyTaoIOSKeyboardView: UIView {
                 highlightBlur: style.highlightBlur, body: pressFx ? style.pressFx?.body : nil
             )
         })
+        keyInset = CGSize(width: Self.clamped(keyboard.keyInsetX, 0...4), height: Self.clamped(keyboard.keyInsetY, 0...4))
+        // The first layer is on top, as in CSS.
+        bubbleShadows = (keyboard.bubble?.shadowLayers ?? []).reversed().map {
+            ShadowLayer(color: $0.color, offsetY: Self.clamped($0.offsetY, 0...32), blur: Self.clamped($0.blurRadius, 0...64))
+        }
+        bubbleDrawingPadding = bubbleShadows.reduce(keyDrawingPadding) {
+            CGSize(width: max($0.width, $1.blur + 1), height: max($0.height, $1.blur + $1.offsetY + 1))
+        }
         // Like the preview, liquid material keeps solid key faces.
         keyGradients = [:]
         if theme.mobile.candidateBar.material != "liquid" {
-            for stops in styles.compactMap(\.backgroundGradient) where (2...3).contains(stops.count) && keyGradients[stops] == nil {
+            let gradients = styles.map(\.backgroundGradient)
+                + [keyboard.bubble?.backgroundGradient, theme.mobile.candidateBar.selectedBackgroundGradient]
+            for stops in gradients.compactMap({ $0 }) where (2...3).contains(stops.count) && keyGradients[stops] == nil {
                 keyGradients[stops] = CGGradient(
                     colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops.map { $0.uiColor.cgColor } as CFArray, locations: nil
                 )
@@ -1353,10 +1366,10 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let offset = layout.offset(stackOffsets[index] ?? 0)
                 for item in stack.indices {
                     let frame = layout.rect(for: item, viewport: key.rect, offset: offset)
-                    placeGlass(frame.intersection(visibleRect), color: style.background, radius: style.cornerRadius)
+                    placeGlass(insetKey(frame).intersection(visibleRect), color: style.background, radius: style.cornerRadius)
                 }
             } else {
-                placeGlass(visibleRect, color: style.background, radius: style.cornerRadius)
+                placeGlass(visibleRect.intersection(insetKey(key.rect)), color: style.background, radius: style.cornerRadius)
             }
         }
         let toolbar = theme.mobile.keyboard.toolbar
@@ -2512,10 +2525,10 @@ final class KeyTaoIOSKeyboardView: UIView {
                     prunePressFxSnapshots()
                     #endif
                     if previousPreview != nil {
-                        setNeedsDisplay(keyDrawingBounds(keyPreviewRect(for: currentTouch.key)))
+                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: currentTouch.key)))
                     }
                     if updatedPreview != nil {
-                        setNeedsDisplay(keyDrawingBounds(keyPreviewRect(for: updatedTouch.key)))
+                        setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: updatedTouch.key)))
                     }
                 }
             } else {
@@ -3444,13 +3457,23 @@ final class KeyTaoIOSKeyboardView: UIView {
                 UIBezierPath(rect: clipRect).addClip()
                 let items = candidateDrawItems(inlineOnly: true)
                 let stacked = items.contains { belowComment($0) != nil }
+                let separator = theme.mobile.candidateBar.separatorColor?.uiColor
+                var plainEnd: CGFloat?
                 for candidate in items {
                     guard let layout = inlineCandidateRects.first(where: { $0.identifierIndex == candidate.identifierIndex }) else {
                         continue
                     }
                     let pressed = pressedCandidate?.pageIndex == candidate.identifierIndex &&
                         inlineCandidateTouchActive && !candidateDragging && !candidateLongPressConsumed
-                    drawCandidateOption(candidate, rect: layout.drawingRect ?? layout.rect, pressed: pressed, stacked: stacked)
+                    let option = layout.drawingRect ?? layout.rect
+                    // A line in the middle of the gap, but not beside a candidate that is filled.
+                    let plain = !candidate.selected && !pressed
+                    if let separator, plain, let end = plainEnd {
+                        separator.setFill()
+                        UIRectFill(CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - 11, width: 1, height: 22))
+                    }
+                    plainEnd = plain ? option.maxX : nil
+                    drawCandidateOption(candidate, rect: option, pressed: pressed, stacked: stacked)
                 }
                 context.restoreGState()
             }
@@ -4091,7 +4114,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         if selected && !glass {
             drawSurfaceShadow(rect, pressed: pressed, cornerRadius: candidateBar.cornerRadius)
         }
-        if !glass || pressed {
+        if selected, !glass, let stops = candidateBar.selectedBackgroundGradient, let gradient = keyGradients[stops] {
+            fillGradient(gradient, angle: candidateBar.selectedBackgroundGradientAngle, rect: rect,
+                         path: UIBezierPath(roundedRect: rect, cornerRadius: candidateBar.cornerRadius))
+        } else if !glass || pressed {
             let color = (selected ? candidateBar.selectedBackground : candidateBar.itemBackground).uiColor
             color.withAlphaComponent(color.cgColor.alpha * (glass ? 0.45 : 1)).setFill()
             UIBezierPath(roundedRect: rect, cornerRadius: candidateBar.cornerRadius).fill()
@@ -4801,7 +4827,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         drawText(
             item.statusLabel ?? (item.selected ? "ON" : "OFF"),
             in: statusRect,
-            color: item.selected ? theme.mobile.candidateBar.selectedBackground.uiColor : theme.mobile.candidateBar.foreground.uiColor.withAlphaComponent(0.78),
+            // Over the panel, because the selection may be translucent.
+            color: item.selected
+                ? KeyTaoColorMath.compositeOver(
+                    theme.mobile.candidateBar.selectedBackground.rgba, background: effectiveExpandedBackgroundRgba()
+                ).uiColor
+                : theme.mobile.candidateBar.foreground.uiColor.withAlphaComponent(0.78),
             size: panelBadgeTextSize(),
             weight: theme.font.weight,
             alignment: .center
@@ -5343,7 +5374,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
         let label = displayLabel(key)
         let command = actionForMode(key).type
-        var keyRect = rect
+        var keyRect = insetKey(rect)
         if let fx {
             keyRect.origin.y += fx.offsetY
             let x = min(fx.scale(horizontal: true), 1 + 12 / max(1, keyRect.width))
@@ -5399,7 +5430,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         case KeyTaoCommandType.backspace where key.icon != "label":
             symbol = key.icon == "filled" ? "\u{f7dc}" : "\u{ea2d}"
-        case KeyTaoCommandType.enter where key.icon != "label" && ["↵", "↩", "⏎"].contains(label):
+        // The names of actions, such as 发送, stay readable.
+        case KeyTaoCommandType.enter where key.icon != "label" && (["↵", "↩", "⏎"].contains(label)
+            || theme.mobile.keyboard.enterIcon == true && ["换行", "Return"].contains(label)):
             symbol = "\u{ea7c}"
         default: symbol = nil
         }
@@ -5568,7 +5601,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         for (index, item) in stack.enumerated() {
             let pressed = pressedStackIndices.contains(index)
             let itemPressProgress = pressed ? pressProgress : 0
-            var itemRect = layout.rect(for: index, viewport: rect, offset: offset)
+            var itemRect = insetKey(layout.rect(for: index, viewport: rect, offset: offset))
             guard itemRect.intersects(rect) else { continue }
             if itemPressProgress > 0, keyGlassGroup?.isHidden != false {
                 itemRect.origin.y += itemPressProgress
@@ -5604,19 +5637,27 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     /// A raised key may show a cached gradient face; a pressed key stays solid (D2).
     private func fillKeyFace(_ path: UIBezierPath, rect: CGRect, style: KeyTaoImeTheme.KeyStyle, pressProgress: CGFloat) {
-        if pressProgress <= 0, let stops = style.backgroundGradient, let gradient = keyGradients[stops],
-           let context = UIGraphicsGetCurrentContext() {
-            let angle = style.backgroundGradientAngle.map { $0.isNaN ? 180 : min(max($0, 0), 360) } ?? 180
-            let (start, end) = gradientEndpoints(angle: angle, rect: rect)
-            context.saveGState()
-            path.addClip()
-            context.drawLinearGradient(gradient, start: start, end: end,
-                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-            context.restoreGState()
+        if pressProgress <= 0, let stops = style.backgroundGradient, let gradient = keyGradients[stops] {
+            fillGradient(gradient, angle: style.backgroundGradientAngle, rect: rect, path: path)
             return
         }
         keySurfaceColor(style, pressProgress: pressProgress).setFill()
         path.fill()
+    }
+
+    private func fillGradient(_ gradient: CGGradient, angle: CGFloat?, rect: CGRect, path: UIBezierPath) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        let (start, end) = gradientEndpoints(angle: angle.map { $0.isNaN ? 180 : min(max($0, 0), 360) } ?? 180, rect: rect)
+        context.saveGState()
+        path.addClip()
+        context.drawLinearGradient(gradient, start: start, end: end,
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        context.restoreGState()
+    }
+
+    /// The part of a cell that is drawn; the whole cell takes touches.
+    private func insetKey(_ rect: CGRect) -> CGRect {
+        rect.insetBy(dx: keyInset.width, dy: keyInset.height)
     }
 
     private func drawPressFxSurface(_ rect: CGRect, path: UIBezierPath, style: KeyTaoImeTheme.KeyStyle, fx: KeyTaoIOSPressFrame) {
@@ -5720,7 +5761,8 @@ final class KeyTaoIOSKeyboardView: UIView {
               shiftState != .off || temporaryEnglish else {
             return
         }
-        let color = style.borderColor.uiColor
+        // A theme without borders still has to show the lock.
+        let color = (style.borderColor.alpha > 0 ? style.borderColor : style.foreground).uiColor
         if shiftState == .once || (shiftState == .off && temporaryEnglish) {
             color.setStroke()
             let outline = UIBezierPath(
@@ -5807,48 +5849,78 @@ final class KeyTaoIOSKeyboardView: UIView {
         rect.insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height)
     }
 
+    private func bubbleDrawingBounds(_ rect: CGRect) -> CGRect {
+        rect.insetBy(dx: -bubbleDrawingPadding.width, dy: -bubbleDrawingPadding.height)
+    }
+
     private func invalidateKeyTouchFeedback(_ touch: ActiveTouch) {
         setNeedsDisplay(keyDrawingBounds(touch.key.rect))
         if let panel = touch.alternatePanel {
             setNeedsDisplay(keyDrawingBounds(panel.rect))
         } else if previewText(for: touch) != nil {
-            setNeedsDisplay(keyDrawingBounds(keyPreviewRect(for: touch.key)))
+            setNeedsDisplay(bubbleDrawingBounds(keyPreviewRect(for: touch.key)))
         }
     }
 
     private func keyPreviewRect(for key: KeyRect) -> CGRect {
         let margin = Self.keyPreviewMargin
+        let look = theme.mobile.keyboard.bubble
+        let width = Self.clamped(look?.width, 0...96)
+        let height = Self.clamped(look?.height, 0...96)
         let bubbleWidth = min(
-            max(Self.keyPreviewMinimumWidth, key.rect.width * 1.08),
+            width > 0 ? width : max(Self.keyPreviewMinimumWidth, key.rect.width * 1.08),
             max(CGFloat(1), bounds.width - margin * 2)
         )
-        let bubbleHeight = max(
+        let bubbleHeight = height > 0 ? height : max(
             Self.keyPreviewMinimumHeight,
             min(Self.keyPreviewMaximumHeight, key.rect.height * 1.12)
         )
+        let gap = look.map { Self.clamped($0.gap, -12...16) } ?? -Self.keyPreviewKeyOverlap
         let left = max(margin, min(bounds.width - margin - bubbleWidth, key.rect.midX - bubbleWidth / 2))
-        let top = max(margin, key.rect.minY - bubbleHeight + Self.keyPreviewKeyOverlap)
+        let top = max(margin, insetKey(key.rect).minY - bubbleHeight - gap)
         return CGRect(x: left, y: top, width: bubbleWidth, height: bubbleHeight)
     }
 
     private func drawKeyPreview(for key: KeyRect, text: String) {
         let bubble = keyPreviewRect(for: key)
         let style = resolvedKeyStyle(key.spec, selected: isActiveKey(key.spec))
-        drawSurfaceShadow(bubble, pressed: true, style: style)
-        style.pressedBackground.uiColor.setFill()
-        UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius).fill()
-        style.borderColor.uiColor.setStroke()
-        let border = UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius)
-        border.lineWidth = style.borderWidth
-        border.stroke()
+        let look = theme.mobile.keyboard.bubble
+        if let look {
+            drawBubbleSurface(bubble, look: look)
+        } else {
+            drawSurfaceShadow(bubble, pressed: true, style: style)
+            style.pressedBackground.uiColor.setFill()
+            UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius).fill()
+            style.borderColor.uiColor.setStroke()
+            let border = UIBezierPath(roundedRect: bubble, cornerRadius: style.cornerRadius)
+            border.lineWidth = style.borderWidth
+            border.stroke()
+        }
         drawText(
             text,
             in: bubble,
-            color: style.pressedForeground.uiColor,
-            size: Self.keyPreviewTextSize * style.fontScale,
+            color: (look?.foreground ?? style.pressedForeground).uiColor,
+            size: look?.fontSize ?? Self.keyPreviewTextSize * style.fontScale,
             weight: style.fontWeight,
             alignment: .center
         )
+    }
+
+    private func drawBubbleSurface(_ rect: CGRect, look: KeyTaoImeTheme.Mobile.Keyboard.Bubble) {
+        let radius = min(Self.clamped(look.cornerRadius, 0...64), min(rect.width, rect.height) / 2)
+        drawShadowLayers(rect, radius: radius, layers: bubbleShadows)
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+        if let stops = look.backgroundGradient, let gradient = keyGradients[stops] {
+            fillGradient(gradient, angle: look.backgroundGradientAngle, rect: rect, path: path)
+        } else {
+            look.background.uiColor.setFill()
+            path.fill()
+        }
+        guard look.borderColor.alpha > 0 else { return }
+        look.borderColor.uiColor.setStroke()
+        let border = UIBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: radius)
+        border.lineWidth = 1
+        border.stroke()
     }
 
     private func drawAlternatePanel(_ panel: AlternatePanel) {
@@ -6873,7 +6945,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return CandidateDrawItem(
                 identifierIndex: candidate.index,
                 selectIndex: inlineOnly ? global : global,
-                label: candidate.label,
+                label: theme.candidateLabel(candidate.label),
                 text: candidate.text,
                 comment: candidate.comment,
                 selected: candidate.selected,
@@ -7143,7 +7215,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return CandidateDrawItem(
                 identifierIndex: globalIndex,
                 selectIndex: globalIndex,
-                label: "\(globalIndex + 1).",
+                label: "\(globalIndex + 1)\(theme.mobile.candidateBar.labelSuffix ?? ".")",
                 text: candidate.text,
                 comment: candidate.comment,
                 selected: globalIndex == selected,
@@ -9554,7 +9626,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func candidateLabelSize() -> CGFloat {
-        let desired = 14 * config.candidateFontScale * theme.mobile.candidateBar.fontScale
+        let desired = (theme.mobile.candidateBar.labelFontSize ?? 14) * config.candidateFontScale
+            * theme.mobile.candidateBar.fontScale
         return max(9, min(desired, candidateFontHeightLimit() * 0.76))
     }
 

@@ -1,5 +1,6 @@
 import Flutter
 import StoreKit
+import UIKit
 
 @available(iOS 15.0, *)
 @MainActor
@@ -18,12 +19,23 @@ final class KeyTaoStoreKitBilling {
     private func payload(_ verification: VerificationResult<Transaction>) -> [String: String]? {
         guard case .verified(let transaction) = verification else { return nil }
         transactions[transaction.id] = transaction
-        return [
+        var data = [
             "status": "purchased",
             "productId": transaction.productID,
             "transactionId": String(transaction.id),
             "signedTransaction": verification.jwsRepresentation,
         ]
+        if let accountToken = transaction.appAccountToken?.uuidString {
+            data["accountToken"] = accountToken
+        }
+        return data
+    }
+
+    private func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -66,7 +78,16 @@ final class KeyTaoStoreKitBilling {
                     guard let id = args["productId"] as? String, let product = products[id],
                           let token = args["appAccountToken"] as? String, let uuid = UUID(uuidString: token)
                     else { throw BillingError.invalidArguments }
-                    switch try await product.purchase(options: [.appAccountToken(uuid)]) {
+                    let purchaseResult: Product.PurchaseResult
+                    if #available(iOS 18.2, *), let scene = activeWindowScene() {
+                        purchaseResult = try await product.purchase(
+                            confirmIn: scene,
+                            options: [.appAccountToken(uuid)]
+                        )
+                    } else {
+                        purchaseResult = try await product.purchase(options: [.appAccountToken(uuid)])
+                    }
+                    switch purchaseResult {
                     case .success(let verification):
                         guard let data = payload(verification) else { throw BillingError.unverified }
                         result(data)
@@ -94,6 +115,8 @@ final class KeyTaoStoreKitBilling {
                     result(Array(restored.values))
                 default: result(FlutterMethodNotImplemented)
                 }
+            } catch BillingError.unverified {
+                result(FlutterError(code: "storekit_unverified", message: "StoreKit could not verify the transaction locally.", details: nil))
             } catch {
                 result(FlutterError(code: "storekit", message: error.localizedDescription, details: nil))
             }

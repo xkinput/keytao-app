@@ -706,13 +706,12 @@ pub async fn take_user_words_report(scheme_key: String) -> Result<UserWordsRepor
     )
 }
 
-pub async fn download_scheme_package(scheme_key: String, source: String) -> Result<(), String> {
+pub async fn download_scheme_package(scheme_key: String) -> Result<(), String> {
     let state = runtime::state()?;
     let _guard = state.install_lock.lock().await;
     keytao_app_core::packages::download_scheme_package(
         &state.core,
         &scheme_key,
-        &source,
         &state.host.user_root()?,
     )
     .await
@@ -1271,12 +1270,11 @@ pub async fn account_submit_words(preview_json: String) -> Result<String, String
 }
 
 pub async fn fetch_scheme_release(scheme: String) -> Result<SchemeReleaseDto, String> {
-    let release = keytao_app_core::scheme::fetch_scheme_release(&runtime::state()?.core, scheme)
+    let release = keytao_app_core::scheme::fetch_scheme_release(&scheme)
         .await
         .map_err(|error| error.to_string())?;
     Ok(SchemeReleaseDto {
         scheme: release.scheme,
-        source_type: release.source_type,
         label: release.label,
         version: release.version,
         name: release.name,
@@ -1396,7 +1394,7 @@ fn downloaded_archive_path(state: &runtime::BridgeState, path: &str) -> Result<s
     Ok(archive)
 }
 
-/// Installs a selected GitHub/Gitee or scheme release URL without deploying.
+/// Installs the published archive of a built-in scheme without deploying.
 pub async fn install_scheme_from_url(
     url: String,
     scheme_key: String,
@@ -2753,7 +2751,6 @@ pub fn rime_lssp_status() -> Result<AddonStatusDto, String> {
     )
 }
 
-/// A failed upstream check leaves the locally installed status available.
 pub async fn check_addon_update(id: String) -> Result<AddonStatusDto, String> {
     let mut status = match id.as_str() {
         "easy_en" => addon_schema_status(id.clone())?,
@@ -2764,14 +2761,8 @@ pub async fn check_addon_update(id: String) -> Result<AddonStatusDto, String> {
         "triple_pinyin_lssp" => rime_lssp_status()?,
         _ => return Err(format!("Unsupported add-on: {id}")),
     };
-    status.latest_version = match id.as_str() {
-        "easy_en" => keytao_app_core::addon::latest_version().await.ok(),
-        "rime_ice" => keytao_app_core::rime_ice::latest_version().await.ok(),
-        "rime_mint" => keytao_app_core::rime_mint::latest_version().await.ok(),
-        "rime_frost" => keytao_app_core::rime_frost::latest_version().await.ok(),
-        "triple_pinyin_lssp" => keytao_app_core::rime_lssp::latest_version().await.ok(),
-        _ => keytao_app_core::wanxiang::latest_version().await.ok(),
-    };
+    let latest = keytao_app_core::packages::latest_addon_version(&id, &status.version).await?;
+    status.latest_version = Some(latest);
     Ok(status)
 }
 

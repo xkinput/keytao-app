@@ -46,13 +46,12 @@ class EditorStage extends StatefulWidget {
 class _EditorStageState extends State<EditorStage> {
   /// Null follows the saved theme.
   bool? _dark;
-  bool _shifted = false, _focused = false;
-  late bool _mnemonics = widget.mnemonics;
+  bool _shifted = false, _focused = false, _mnemonics = false;
 
   @override
   void didUpdateWidget(EditorStage old) {
     super.didUpdateWidget(old);
-    if (old.draft?.id != widget.draft?.id) _mnemonics = widget.mnemonics;
+    if (old.draft?.id != widget.draft?.id) _mnemonics = false;
   }
 
   @override
@@ -62,22 +61,27 @@ class _EditorStageState extends State<EditorStage> {
       final scaler = MediaQuery.textScalerOf(context);
       final room = box.maxWidth / (scaler.scale(16) / 16);
       final draft = widget.draft;
-      return PreviewStage.keyboard(
-        key: const ValueKey('keyboard-detail-live-preview'),
-        label: '实时预览',
-        showLabel: room >= 356,
-        controls: draft == null
-            ? const []
-            : _controls(
-                context,
-                draft,
-                language: room >= 340,
-                toggles:
-                    room >= 420 && WidthClass.of(context) != WidthClass.compact,
-                menuWidth: scaler.scale(room >= 420 ? 160 : 112),
-              ),
-        loading: draft == null,
-        child: draft == null ? null : _keys(context, draft),
+      return PaletteScope(
+        palette: AppPalette.of(context).onGlass,
+        child: PreviewStage.keyboard(
+          key: const ValueKey('keyboard-detail-live-preview'),
+          label: '实时预览',
+          showLabel: room >= 356,
+          controlSpacing: AppSpace.s8,
+          controls: draft == null
+              ? const []
+              : _controls(
+                  context,
+                  draft,
+                  language: room >= 340,
+                  toggles:
+                      room >= 420 &&
+                      WidthClass.of(context) != WidthClass.compact,
+                  menuWidth: scaler.scale(room >= 420 ? 160 : 112),
+                ),
+          loading: draft == null,
+          child: draft == null ? null : _keys(context, draft),
+        ),
       );
     },
   );
@@ -118,12 +122,10 @@ class _EditorStageState extends State<EditorStage> {
           groups: _layers(context, draft),
           trigger:
               (context, {required open, required toggle, required focusNode}) =>
-                  AppButton(
-                    layerLabel(draft.layer),
-                    semanticsLabel: '键盘层：${layerLabel(draft.layer)}',
-                    iconEnd: AppIcons.chevronDown,
+                  _LayerTrigger(
+                    label: layerLabel(draft.layer),
+                    open: open,
                     focusNode: focusNode,
-                    expanded: open,
                     onPress: toggle,
                   ),
         ),
@@ -289,6 +291,73 @@ class _EditorStageState extends State<EditorStage> {
           child: keyboard,
         ),
       ),
+    );
+  }
+}
+
+/// Layer menu trigger styled as `.k-select` with `min-width: 0`.
+class _LayerTrigger extends StatelessWidget {
+  const _LayerTrigger({
+    required this.label,
+    required this.open,
+    required this.focusNode,
+    required this.onPress,
+  });
+
+  final String label;
+  final bool open;
+  final FocusNode focusNode;
+  final VoidCallback onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    return Pressable(
+      label: '键盘层：$label',
+      radius: density.controlRadius,
+      expanded: open,
+      focusNode: focusNode,
+      onPress: onPress,
+      builder: (context, state) {
+        final active = open || state == PressState.hovered;
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(minHeight: density.control),
+          padding: const EdgeInsets.only(
+            left: AppSpace.s12,
+            right: AppSpace.s8,
+          ),
+          decoration: AppDecoration(
+            color: active || state == PressState.pressed
+                ? palette.controlHover
+                : palette.control,
+            radius: density.controlRadius,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            spacing: AppSpace.s8,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppType.body.copyWith(color: palette.ink),
+                ),
+              ),
+              Icon(
+                AppIcons.chevronDown,
+                size: AppIconSize.small,
+                color: palette.mutedControl,
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

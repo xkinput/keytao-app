@@ -11,8 +11,8 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/login.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/account/login.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/shell.dart';
 
 import 'shots.dart';
@@ -136,19 +136,17 @@ class _Account extends ShotController {
 class _Setup extends ShotController {
   _Setup(super.platform) {
     const version = '2026.12.20';
-    latestRelease = ReleaseInfoDto(
+    latestRelease = const ReleaseInfoDto(
       version: version,
       name: version,
       publishedAt: version,
       body: '- 新增 128 个词条\n- 修正 6 处编码\n- 调整重码顺序',
-      gitee: PlatformReleaseDto(
-        version: version,
-        downloadUrls: DownloadUrlsDto(
-          macos: 'https://dl.keytao.rea.ink/keytao-mac.zip',
-        ),
-      ),
+      downloadUrl: 'https://dl.keytao.rea.ink/keytao-mac.zip',
     );
   }
+
+  @override
+  Future<bool> openInputMethodSettings() async => true;
 
   @override
   String? latestSchemeVersionFor(String key) => const {
@@ -223,6 +221,8 @@ Future<void> _onboarding(Shots s) async {
         ..iosKeyboardEnabled = true
         ..iosKeyboardFullAccess = false,
     );
+    await s.tap(find.text(AppStrings.openSystemSettings));
+    await s.shoot('onboarding-ios-access-probe');
     return;
   }
 
@@ -245,16 +245,28 @@ Future<void> _onboarding(Shots s) async {
   await s.shoot('onboarding-changelog');
   await open(mac, 'install-xmjd', (c) {
     missing(c, scheme: true);
-    c.scheme = 'xmjd';
+    c
+      ..scheme = 'xmjd'
+      ..schemeRelease = const SchemeReleaseDto(
+        scheme: 'xmjd',
+        label: '星猫键道',
+        version: '2026.11.08',
+        name: '2026.11.08',
+        downloadUrl: 'https://dl.keytao.rea.ink/xmjd6.zip',
+        assetName: 'xmjd6.zip',
+      );
   });
   await open(mac, 'installing', (c) {
     missing(c, scheme: true);
     c
       ..busy = true
       ..operation = OperationKind.install
-      ..operationLogs.add('[14:21:03] [INSTALL] 键道6')
+      ..operationLogs.addAll(const [
+        '[09:40:58] [INSTALL] 键道6 已写入用户目录',
+        '[09:41:06] [DEPLOY] 键道6 部署完成',
+      ])
       ..installProgress = const InstallProgressDto(
-        stage: 'download',
+        stage: 'downloading',
         percent: 40,
         message: '正在下载键道6',
       );
@@ -263,11 +275,26 @@ Future<void> _onboarding(Shots s) async {
     missing(c, scheme: true);
     c.installError = '下载失败：连接超时';
   });
-  void deployable(ShotController c) => c.local = const LocalSchemaDto(
-    installed: true,
-    deployed: false,
-    schemas: ['keytao'],
-  );
+  void deployable(ShotController c) => c
+    ..installedPackages = const [
+      InstalledPackageDto(
+        schemeKey: 'keytao',
+        version: '2026.12.20',
+        active: true,
+        hasPackageZip: true,
+      ),
+    ]
+    ..addon = const AddonStatusDto(
+      installed: true,
+      deployed: false,
+      version: '2026.01.01',
+      englishAvailable: true,
+    )
+    ..local = const LocalSchemaDto(
+      installed: true,
+      deployed: false,
+      schemas: ['keytao'],
+    );
   await open(mac, 'deploy', deployable);
   await open(mac, 'deploying', (c) {
     deployable(c);
@@ -283,12 +310,16 @@ Future<void> _onboarding(Shots s) async {
   await open(mac, 'deploy-failed', (c) {
     deployable(c);
     c
-      ..operationLogs.add('[14:21:05] [DEPLOY ERROR] 冰雪键道')
-      ..deploySteps.add(
-        const DeployStep('冰雪键道：缺少词典 jdbx.extended', DeployStepState.failed),
-      );
+      ..operationLogs.addAll(const [
+        '[09:40:58] [INSTALL] 键道6 已写入用户目录',
+        '[09:41:06] [DEPLOY] 键道6 部署完成',
+      ])
+      ..deploySteps.addAll(const [
+        DeployStep('冰雪键道：缺少词典 jdbx.extended', DeployStepState.failed),
+        DeployStep('Easy English', DeployStepState.neutral),
+      ]);
   });
-  await s.tap(find.text('日志 (1)'));
+  await s.tap(find.text('日志 (2)'));
   await s.shoot('onboarding-logs');
   await open(mac, 'finish');
 }

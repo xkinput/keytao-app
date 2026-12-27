@@ -58,7 +58,8 @@ class WindowsImeCard extends StatelessWidget {
     final c = controller;
     final s = c.windowsIme;
     final busy = c.windowsRegistrationBusy;
-    final tone = busy || s == null
+    final checking = busy || s == null && c.windowsImeError == null;
+    final tone = checking || s == null
         ? Tone.neutral
         : s.registered
         ? Tone.success
@@ -75,15 +76,30 @@ class WindowsImeCard extends StatelessWidget {
       if (s?.profileStatus case final status? when status.isNotEmpty)
         _profile: status,
     };
+    final registration = s == null
+        ? ''
+        : s.registered
+        ? AppStrings.registered
+        : s.registrationState == 'partial'
+        ? AppStrings.partiallyRegistered
+        : AppStrings.notRegistered;
     return _ImeCard(
       controller: c,
       title: AppStrings.windowsIme,
-      status: StatusDot(c.windowsRegistrationLabel, tone: tone),
+      status: StatusDot(
+        busy
+            ? c.windowsRegistrationLabel
+            : checking
+            ? AppStrings.checkingRegistration
+            : c.windowsRegistrationLabel,
+        tone: tone,
+      ),
       onRecheck: c.refreshWindowsIme,
-      rechecking: busy,
+      rechecking: checking,
+      showEngine: !checking,
       errors: [?c.windowsImeError, ?c.imeUiError],
       children: [
-        if (busy || s == null && c.windowsImeError == null) ...[
+        if (checking) ...[
           const AppProgress(label: AppStrings.windowsChecking),
           const Skeleton(lines: 4),
         ] else if (s != null) ...[
@@ -92,10 +108,7 @@ class WindowsImeCard extends StatelessWidget {
               AppStrings.windowsPackage(s.packaged),
               need(s.packaged),
             ),
-            _Check.split(
-              AppStrings.windowsRegistration(c.windowsRegistrationLabel),
-              tone,
-            ),
+            _Check.split(AppStrings.windowsRegistration(registration), tone),
             _Check.split(
               AppStrings.windowsDll(s.registeredDll),
               need(s.registeredDll),
@@ -175,6 +188,7 @@ class _ImeCard extends StatelessWidget {
     required this.status,
     this.onRecheck,
     this.rechecking = false,
+    this.showEngine = true,
     this.errors = const [],
     this.children = const [],
   });
@@ -184,6 +198,7 @@ class _ImeCard extends StatelessWidget {
   final Widget? status;
   final VoidCallback? onRecheck;
   final bool rechecking;
+  final bool showEngine;
   final List<String> errors;
   final List<Widget> children;
 
@@ -208,7 +223,7 @@ class _ImeCard extends StatelessWidget {
       children: [
         ...children,
         for (final error in errors) _Message(error, error: true),
-        _EngineRow(controller),
+        if (showEngine) _EngineRow(controller),
       ],
     ),
   );
@@ -254,7 +269,7 @@ class _EngineRow extends StatelessWidget {
     final c = controller;
     final palette = AppPalette.of(context);
     return Container(
-      padding: const EdgeInsets.only(top: AppSpace.s12),
+      padding: const EdgeInsets.only(top: 9, bottom: 2),
       decoration: BoxDecoration(
         border: Border(top: BorderSide(color: palette.line)),
       ),
@@ -314,15 +329,22 @@ class _Checks extends StatelessWidget {
         1,
         checks.length,
       );
-      final width = (box.maxWidth - gap * (columns - 1)) / columns;
-      return Wrap(
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: gap,
-        runSpacing: gap,
         children: [
-          for (final check in checks)
-            SizedBox(
-              width: width.floorToDouble(),
-              child: _cell(context, check),
+          for (var start = 0; start < checks.length; start += columns)
+            Row(
+              spacing: gap,
+              children: [
+                for (var i = 0; i < columns; i++)
+                  Expanded(
+                    child: start + i < checks.length
+                        ? _cell(context, checks[start + i])
+                        : const SizedBox.shrink(),
+                  ),
+              ],
             ),
         ],
       );
@@ -348,7 +370,7 @@ class _Checks extends StatelessWidget {
             size: AppIconSize.normal,
             color: switch (check.tone) {
               Tone.success => palette.success,
-              Tone.warning => palette.warning,
+              Tone.warning => palette.warningText,
               Tone.error => palette.error,
               _ => palette.muted,
             },
@@ -395,9 +417,12 @@ class _Paths extends StatelessWidget {
                     top: index == 0 ? 0 : AppSpace.s4,
                     right: AppSpace.s12,
                   ),
-                  child: Text(
-                    name,
-                    style: AppType.body.copyWith(color: palette.muted),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 48),
+                    child: Text(
+                      name,
+                      style: AppType.body.copyWith(color: palette.muted),
+                    ),
                   ),
                 ),
                 Padding(

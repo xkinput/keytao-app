@@ -63,7 +63,12 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
   @override
   Widget build(BuildContext context) {
     final c = _controller, canSave = c.canSaveTheme;
-    final font = skinTheme(context, _values)['font'] as Map<String, dynamic>;
+    final theme = skinTheme(context, _values);
+    final font = theme['font'] as Map<String, dynamic>;
+    final radius =
+        _values.radius ??
+        ((theme['panel'] as Map<String, dynamic>)['cornerRadius'] as num)
+            .roundToDouble();
     final family = font['family'] as String? ?? '';
     final fontName =
         SystemFontCatalog.forController(c).families
@@ -90,9 +95,11 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
           children: [
             AccentPicker(
               controller: c,
-              onPreview: (hex) =>
-                  preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
-              onChanged: (hex) => _values.save(SkinValue.accent, hex),
+              onPreview: (hex) => hex.isEmpty
+                  ? _values.revert(SkinValue.accent)
+                  : preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
+              onChanged: (hex) =>
+                  _values.save(SkinValue.accent, hex.isEmpty ? null : hex),
             ),
             BackgroundPicker(
               controller: c,
@@ -106,7 +113,7 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
             ResetSlider(
               slider: AppSlider(
                 label: '圆角',
-                value: _values.radius ?? 16,
+                value: radius,
                 min: 0,
                 max: 28,
                 onChanged: canSave

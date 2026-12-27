@@ -306,7 +306,7 @@ void main() {
     await expectHint(LogicalKeyboardKey.metaLeft, '不支持 Command / Win 系统保留键');
     await expectHint(
       LogicalKeyboardKey.keyA,
-      '请轻按单个修饰键，或使用 Ctrl / Alt 组合键、Shift+空格、F1–F12',
+      '请轻按单个修饰键，或使用 Ctrl / Option 组合键、Shift+空格、F1–F12',
     );
     // Moving on with Shift+Tab, or with a tap, does not wait for the Shift.
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);

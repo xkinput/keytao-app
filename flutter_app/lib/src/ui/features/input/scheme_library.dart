@@ -173,13 +173,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         !c.isManagingLibjd &&
         (waiting || target == null || !shown.contains(target));
     final errors = {c.installError, c.packageError, _addError}.nonNulls;
-    final scaler = MediaQuery.textScalerOf(context);
-    // Leaves the title its line on a narrow phone or with large text.
-    final toolbar = _toolbar(
-      touch,
-      short: width < scaler.scale(touch ? 348 : 408),
-    );
-    final beside = width >= scaler.scale(touch ? 196 : 268);
+    final toolbar = _toolbar(touch);
+    // Leaves the title its line with large text.
+    final beside =
+        width >= MediaQuery.textScalerOf(context).scale(touch ? 132 : 208);
     return PageSection(
       title: '方案库',
       trailing: beside ? toolbar : const [],
@@ -220,7 +217,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           NoticeBanner(
             tone: Tone.error,
             title: '内置方案列表加载失败',
-            description: errorText(bundled.error!),
+            description: switch (errorText(bundled.error!)) {
+              '' => null,
+              final text => text,
+            },
             actions: [
               AppButton(
                 '重试加载内置方案',
@@ -234,36 +234,9 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     );
   }
 
-  List<Widget> _toolbar(bool touch, {required bool short}) {
+  List<Widget> _toolbar(bool touch) {
     final c = _c;
-    final source = downloadSources[c.source] ?? c.source;
     return [
-      AppMenu(
-        key: const ValueKey('scheme-source'),
-        trigger:
-            (context, {required open, required toggle, required focusNode}) =>
-                AppButton(
-                  short ? source : '来源 · $source',
-                  semanticsLabel: '下载来源，$source',
-                  rank: ButtonRank.ghost,
-                  iconEnd: AppIcons.chevronDown,
-                  focusNode: focusNode,
-                  expanded: open,
-                  onPress: c.busyOutsideDeployment ? null : toggle,
-                ),
-        groups: [
-          [
-            for (final entry in downloadSources.entries)
-              MenuEntry(
-                entry.value,
-                checked: c.source == entry.key,
-                onPress: c.busyOutsideDeployment
-                    ? null
-                    : () => c.selectSource(entry.key),
-              ),
-          ],
-        ],
-      ),
       AppIconButton(
         AppIcons.refresh,
         key: const ValueKey('scheme-update-button'),
@@ -317,8 +290,13 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           for (var i = 0; i < 3; i++) const AppCard(children: [Skeleton()]),
         ]);
 
-  Widget _masonry(List<Widget> cards) =>
-      Masonry(minColumnWidth: 280, maxColumns: 3, children: cards);
+  Widget _masonry(List<Widget> cards) => Masonry(
+    minColumnWidth: 280,
+    maxColumns: 3,
+    gap: AppSpace.s16,
+    shortestFirst: true,
+    children: cards,
+  );
 
   ({List<Widget> cards, List<SchemeLibraryTag> tagOrder, Set<String> shown})
   _cards(List<BundledSchemeChoice> choices) {
@@ -367,10 +345,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           : c.schemeUsageCount(key),
     );
     final tags = {for (final key in ordered) key: _tagOf(c, key)};
-    final tagOrder = [
-      for (final tag in c.schemeLibraryTagOrder)
-        if (tag != SchemeLibraryTag.mine || tags.containsValue(tag)) tag,
-    ];
+    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
     final shown = {
       for (final tag in tagOrder)
         if (c.schemeLibraryTags.contains(tag))
@@ -465,7 +440,7 @@ SchemeLibraryTag? _tagOf(AppController c, String key) {
   if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
     return SchemeLibraryTag.jiandao;
   }
-  if (key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
+  if (key == 'easy_en' || key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
     return SchemeLibraryTag.pinyin;
   }
   final installed = c.installedPackageFor(key);

@@ -695,41 +695,6 @@ class DeployResultDto {
 
 enum DeployStepDto { materialize, compile, validate, prune, skip, done, failed }
 
-class DownloadUrlsDto {
-  final String? macos;
-  final String? windows;
-  final String? linux;
-  final String? android;
-  final String? ios;
-
-  const DownloadUrlsDto({
-    this.macos,
-    this.windows,
-    this.linux,
-    this.android,
-    this.ios,
-  });
-
-  @override
-  int get hashCode =>
-      macos.hashCode ^
-      windows.hashCode ^
-      linux.hashCode ^
-      android.hashCode ^
-      ios.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is DownloadUrlsDto &&
-          runtimeType == other.runtimeType &&
-          macos == other.macos &&
-          windows == other.windows &&
-          linux == other.linux &&
-          android == other.android &&
-          ios == other.ios;
-}
-
 enum EffectiveColorSchemeDto { light, dark }
 
 enum EnglishModeDto { ascii, schema }
@@ -1592,46 +1557,19 @@ class PackageSchemaDto {
 
 enum PanelOrientationDto { horizontal, vertical }
 
-class PlatformReleaseDto {
-  final String version;
-  final String? downloadUrl;
-  final DownloadUrlsDto downloadUrls;
-
-  const PlatformReleaseDto({
-    required this.version,
-    this.downloadUrl,
-    required this.downloadUrls,
-  });
-
-  @override
-  int get hashCode =>
-      version.hashCode ^ downloadUrl.hashCode ^ downloadUrls.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PlatformReleaseDto &&
-          runtimeType == other.runtimeType &&
-          version == other.version &&
-          downloadUrl == other.downloadUrl &&
-          downloadUrls == other.downloadUrls;
-}
-
 class ReleaseInfoDto {
   final String version;
   final String name;
   final String publishedAt;
   final String body;
-  final PlatformReleaseDto? github;
-  final PlatformReleaseDto? gitee;
+  final String downloadUrl;
 
   const ReleaseInfoDto({
     required this.version,
     required this.name,
     required this.publishedAt,
     required this.body,
-    this.github,
-    this.gitee,
+    required this.downloadUrl,
   });
 
   @override
@@ -1640,8 +1578,7 @@ class ReleaseInfoDto {
       name.hashCode ^
       publishedAt.hashCode ^
       body.hashCode ^
-      github.hashCode ^
-      gitee.hashCode;
+      downloadUrl.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1652,8 +1589,7 @@ class ReleaseInfoDto {
           name == other.name &&
           publishedAt == other.publishedAt &&
           body == other.body &&
-          github == other.github &&
-          gitee == other.gitee;
+          downloadUrl == other.downloadUrl;
 }
 
 class RimeSyncSettingsDto {
@@ -1831,7 +1767,6 @@ class SchemaSwitchDto {
 
 class SchemeReleaseDto {
   final String scheme;
-  final String? sourceType;
   final String label;
   final String version;
   final String name;
@@ -1841,7 +1776,6 @@ class SchemeReleaseDto {
 
   const SchemeReleaseDto({
     required this.scheme,
-    this.sourceType,
     required this.label,
     required this.version,
     required this.name,
@@ -1853,7 +1787,6 @@ class SchemeReleaseDto {
   @override
   int get hashCode =>
       scheme.hashCode ^
-      sourceType.hashCode ^
       label.hashCode ^
       version.hashCode ^
       name.hashCode ^
@@ -1867,7 +1800,6 @@ class SchemeReleaseDto {
       other is SchemeReleaseDto &&
           runtimeType == other.runtimeType &&
           scheme == other.scheme &&
-          sourceType == other.sourceType &&
           label == other.label &&
           version == other.version &&
           name == other.name &&

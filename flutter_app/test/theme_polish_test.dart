@@ -33,8 +33,8 @@ void main() {
       );
       final api = _CategoryApi([
         const ThemeSummaryDto(
-          id: 'keytao.default',
-          name: '默认',
+          id: 'keytao.standard',
+          name: 'KeyTao 默认',
           builtIn: true,
           category: 'solid',
           current: false,
@@ -45,6 +45,7 @@ void main() {
           ('keytao.material-you', 'Material You'),
           ('keytao.system', '系统默认'),
           ('keytao.windows', 'Windows'),
+          ('keytao.default', '默认（旧版）'),
           ('keytao.windows11', 'Windows 11'),
         ])
           ThemeSummaryDto(
@@ -95,22 +96,23 @@ void main() {
 
       // The group of the current theme is open.
       expect(byLabel('星云 主题操作'), findsOneWidget);
-      expect(find.text('默认'), findsNothing);
+      expect(find.text('KeyTao 默认'), findsNothing);
       expect(find.text('示例图片'), findsNothing);
 
       await tap(find.text('KeyTao 与系统 4'));
-      for (final name in ['默认', 'Material You', '系统默认', 'Windows']) {
+      for (final name in ['KeyTao 默认', 'Material You', '系统默认', 'Windows']) {
         expect(find.text(name), findsOneWidget);
       }
       expect(find.text('Windows 11'), findsNothing);
-      await tap(find.text('内置 1'));
+      await tap(find.text('内置 2'));
+      expect(find.text('默认（旧版）'), findsOneWidget);
       expect(find.text('Windows 11'), findsOneWidget);
-      expect(find.text('默认'), findsNothing);
+      expect(find.text('KeyTao 默认'), findsNothing);
       await tap(find.text('KeyTao 与系统 4'));
-      expect(find.text('默认'), findsOneWidget);
+      expect(find.text('KeyTao 默认'), findsOneWidget);
       expect(find.text('示例图片'), findsNothing);
       expect(byLabel('星云 主题操作'), findsNothing);
-      await tap(byLabel('默认 主题操作'));
+      await tap(byLabel('KeyTao 默认 主题操作'));
       expect(find.text('移出主题库'), findsOneWidget);
       expect(find.text('删除'), findsNothing);
       expect(find.text('重命名'), findsNothing);
@@ -119,7 +121,7 @@ void main() {
 
       await tap(find.text('图片 1'));
       expect(find.text('示例图片'), findsOneWidget);
-      expect(find.text('默认'), findsNothing);
+      expect(find.text('KeyTao 默认'), findsNothing);
       expect(byLabel('星云 主题操作'), findsNothing);
 
       await tap(find.text('我的 1'));

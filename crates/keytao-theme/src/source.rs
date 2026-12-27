@@ -154,7 +154,7 @@ fn parse_value(mut value: Value, preserve_local_text: bool) -> Result<ThemeSourc
     Ok(source)
 }
 
-fn resolved_color(v: &Value) -> Option<RgbaColor> {
+pub(crate) fn resolved_color(v: &Value) -> Option<RgbaColor> {
     Some(rgba(
         v["red"].as_u64()? as u8,
         v["green"].as_u64()? as u8,
@@ -217,6 +217,14 @@ fn source_schema(preserve_local_text: bool) -> Value {
         }
     }
     describe(&mut pc_schema, "", preserve_local_text);
+    pc_schema["candidate"]["selectedBackgroundGradient"] = json!("colorList");
+    pc_schema["candidate"]["selectedBackgroundGradientAngle"] = json!(0);
+    pc_schema["panel"]["backgroundGradient"] = json!("colorList");
+    pc_schema["panel"]["backgroundGradientAngle"] = json!(0);
+    pc_schema["panel"]["shadowLayers"] = json!("shadowList");
+    pc_schema["panel"]["preeditPaddingX"] = json!(0);
+    pc_schema["panel"]["preeditMinHeight"] = json!(0);
+    pc_schema["panel"]["highlightColor"] = json!("color");
     pc_schema["panel"]["backgroundImage"] = json!("imageId");
     pc_schema["panel"]["material"] = json!("panelMaterial");
     pc_schema["modeHint"]["textOutlineColor"] = json!("color");
@@ -229,12 +237,18 @@ fn source_schema(preserve_local_text: bool) -> Value {
     key["swipeHintVisible"] = json!(true);
     let mut colors = style.clone();
     colors.as_object_mut().unwrap().retain(|_, v| v == "color");
+    // Rows and ids tint a key; a state may also bring its own gradient.
+    let mut state = colors.clone();
+    state["backgroundGradient"] = json!("colorList");
+    state["backgroundGradientAngle"] = json!(0);
     let mut mobile = json!({"keyboard": {"background":"color","backgroundImage":"imageId","backgroundGradient":"colorList","backgroundGradientAngle":0,"backgroundOpacity":1,"pageBackground":"color","keySurface":"keySurface","backgroundTexture":"texture","backgroundTextureColor":"color","backgroundTextureScale":1,"motion":{"keyPressDuration":0,"panelTransitionDuration":0,"tabSwitchDuration":0,"popupEnterDuration":0},"key":key,
         "keyTypes":{"character":style,"function":style,"space":style,"enter":style,"backspace":style,"shift":style},
-        "keyClasses":{"accent":style},"keyStates":{"selected":colors,"shiftOn":colors},
+        "keyClasses":{"accent":style},"keyStates":{"selected":state,"shiftOn":state},
+        "keyInsetX":0,"keyInsetY":0,"enterIcon":true,
+        "bubble":{"background":"color","backgroundGradient":"colorList","backgroundGradientAngle":0,"foreground":"color","borderColor":"color","cornerRadius":0,"shadowLayers":"shadowList","width":0,"height":0,"gap":0,"fontSize":0},
         "toolbar":{"background":"color","foreground":"color","selectedForeground":"color",
             "buttonBackground":"color","buttonBorderColor":"color","activeBackground":"color","selectedBackground":"color","pressedBackground":"color","activeBorderColor":"color","buttonBorderWidth":0,"buttonCornerRadius":0},"floating":{"borderColor":"color","shadowColor":"color"}},
-        "candidateBar":{"material":"panelMaterial","background":"color","foreground":"color","selectedForeground":"color","selectedBackground":"color","commentColor":"color","fontScale":1,"commentFontSize":12,"showComment":true,"commentPosition":"commentPosition","preeditForeground":"color","preeditBackground":"color","expandedBackground":"color",
+        "candidateBar":{"material":"panelMaterial","background":"color","foreground":"color","selectedForeground":"color","selectedBackground":"color","selectedBackgroundGradient":"colorList","selectedBackgroundGradientAngle":0,"labelSuffix":if preserve_local_text { "localText" } else { "text4" },"labelFontSize":12,"separatorColor":"color","commentColor":"color","fontScale":1,"commentFontSize":12,"showComment":true,"commentPosition":"commentPosition","preeditForeground":"color","preeditBackground":"color","expandedBackground":"color",
             "itemBackground":"color","borderColor":"color","selectedBorderColor":"color","selectedIndicatorColor":"color","labelColor":"color","selectedLabelColor":"color","selectedCommentColor":"color","borderWidth":0,"selectedBorderWidth":0,"cornerRadius":0,"paddingX":0,"inlineGap":0}});
     mobile["keyboard"]["keyRows"] = (0..8)
         .map(|row| (row.to_string(), colors.clone()))
@@ -316,6 +330,8 @@ fn validate_leaf(
             3.0
         } else if path == "common.cornerRadius" {
             f64::from(normalize_corner_radius(number.clamp(0.0, 28.0) as f32).ok()?)
+        } else if path == "mobile.keyboard.bubble.cornerRadius" {
+            number.clamp(0.0, crate::mobile_theme::MAX_BUBBLE_RADIUS)
         } else if path.starts_with("mobile.") {
             crate::mobile_theme::sanitize_mobile_number(path.rsplit('.').next()?, number)?
         } else {
@@ -340,6 +356,24 @@ fn validate_leaf(
             stops
                 .iter()
                 .map(|stop| validate_leaf(stop, &color, path, report))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array)
+        }
+        "shadowList" => {
+            let layers = value.as_array().filter(|layers| layers.len() <= 2)?;
+            layers
+                .iter()
+                .map(|layer| {
+                    let number = |key: &str, max| {
+                        let value = layer.get(key)?.as_f64()?;
+                        Some(value.clamp(0.0, f64::from(max)))
+                    };
+                    Some(json!({
+                        "color": validate_leaf(layer.get("color")?, &json!("color"), path, report)?,
+                        "offsetY": number("offsetY", crate::MAX_SHADOW_OFFSET)?,
+                        "blurRadius": number("blurRadius", crate::MAX_SHADOW_BLUR)?,
+                    }))
+                })
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Array)
         }
@@ -476,6 +510,10 @@ fn validate_leaf(
 
 fn sanitize_pc_number(path: &str, number: f64) -> Option<f64> {
     let (section, field) = path.split_once('.')?;
+    // An angle without its stops does not survive the resolver.
+    if field.ends_with("Angle") {
+        return crate::mobile_theme::sanitize_mobile_number(field, number);
+    }
     let number = number.clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
     let partial: PartialTheme = serde_json::from_value(json!({section:{field:number}})).ok()?;
     let mut theme = ResolvedImeTheme::schema_base(UiTheme::default());
@@ -833,6 +871,18 @@ pub fn compile_theme(source: &ThemeSource, base_theme_yaml: &str) -> Result<Stri
         && dark.candidate.selected_indicator_color.is_none()
     {
         dark_flat["candidate"]["selectedIndicatorColor"] = json!("transparent");
+    }
+    for (section, field, reset) in [
+        ("panel", "backgroundGradient", json!([])),
+        ("panel", "highlightColor", json!("transparent")),
+        ("panel", "shadowLayers", json!([])),
+        ("panel", "preeditPaddingX", json!(0)),
+        ("panel", "preeditMinHeight", json!(0)),
+        ("candidate", "selectedBackgroundGradient", json!([])),
+    ] {
+        if root[section].get(field).is_some() && dark_flat[section].get(field).is_none() {
+            dark_flat[section][field] = reset;
+        }
     }
     dark_flat["mobile"] = dark.mobile.clone();
     root["version"] = json!(THEME_SCHEMA_VERSION);
@@ -1224,6 +1274,78 @@ mod tests {
         assert_eq!(legacy.panel.padding_left, 2.0);
         assert_eq!(legacy.panel.padding_right, 22.0);
         assert_eq!(legacy.panel.padding_top, 8.0);
+    }
+
+    #[test]
+    fn surface_fields_round_trip_and_stay_in_their_appearance() {
+        let shadow = json!([{"color":"#1C306829","offsetY":12,"blurRadius":32},
+            {"color":"#1C306814","offsetY":2,"blurRadius":6}]);
+        let source = source(json!({"pc": {
+                "panel": {"backgroundGradient":["#FFFFFF","#F0F4FC"],"backgroundGradientAngle":180,
+                    "highlightColor":"#FFFFFF","shadowLayers":shadow,
+                    "preeditPaddingX":10,"preeditMinHeight":20.75},
+                "candidate": {"selectedBackgroundGradient":["#669AE142","#6E71E33D"],
+                    "selectedBackgroundGradientAngle":135}},
+            "mobile": {"keyboard": {"keyInsetX":1,"keyInsetY":2.5,"enterIcon":true,
+                    "keyStates":{"selected":{"backgroundGradient":["#111111","#222222"],"backgroundGradientAngle":90}},
+                    "bubble":{"width":57,"height":64,"gap":-6,"shadowLayers":shadow}},
+                "candidateBar": {"labelSuffix":"","labelFontSize":11,"separatorColor":"#D3D4D9"}},
+            "dark": {"pc": {"panel": {"highlightColor":"transparent"}}}}));
+        assert!(source.report.unknown.is_empty() && source.report.dropped.is_empty());
+        let compiled = compile_theme(&source, "").unwrap();
+        for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+            let theme = resolve_theme_source(&source, scheme);
+            let native = crate::resolve_compiled_theme_yaml(&compiled, scheme);
+            assert_eq!(crate::resolved_theme_json(&native).unwrap(), crate::resolved_theme_json(&theme).unwrap());
+            assert_eq!(theme.panel.background_gradient.len(), 2);
+            assert_eq!(theme.panel.shadow_layers.len(), 2);
+            assert_eq!(theme.panel.highlight_color.is_some(), scheme == EffectiveColorScheme::Light);
+            let mobile = &theme.mobile;
+            // The bar shows the selection of the desktop panel; the bubble takes the pressed key.
+            assert_eq!(mobile["candidateBar"]["selectedBackgroundGradientAngle"], 135.0);
+            assert_eq!(mobile["keyboard"]["keyStates"]["selected"]["backgroundGradientAngle"], 90.0);
+            let bubble = &mobile["keyboard"]["bubble"];
+            assert_eq!(bubble["background"], mobile["keyboard"]["key"]["pressedBackground"]);
+            assert_eq!(bubble["shadowLayers"][1]["blurRadius"], 6.0);
+        }
+    }
+
+    #[test]
+    fn a_light_only_surface_does_not_leak_into_dark() {
+        let source = source(json!({"light": {"pc": {
+            "panel": {"backgroundGradient":["#FFFFFF","#F0F4FC"],"highlightColor":"#FFFFFF",
+                "shadowLayers":[{"color":"#000000","offsetY":1,"blurRadius":2}],
+                "preeditPaddingX":10,"preeditMinHeight":20},
+            "candidate": {"selectedBackgroundGradient":["#669AE142","#6E71E33D"]}}}}));
+        let compiled = compile_theme(&source, "").unwrap();
+        let dark = crate::resolve_compiled_theme_yaml(&compiled, EffectiveColorScheme::Dark);
+        assert!(dark.panel.background_gradient.is_empty() && dark.panel.shadow_layers.is_empty());
+        assert!(dark.panel.highlight_color.is_none());
+        assert_eq!(dark.panel.preedit_padding_x.unwrap_or(0.0), 0.0);
+        assert_eq!(dark.panel.preedit_min_height.unwrap_or(0.0), 0.0);
+        assert!(dark.candidate.selected_background_gradient.is_empty());
+        // Two themes without the new fields share the shadow that every older theme has.
+        assert_eq!(crate::resolved_panel_shadow(true, &[]).unwrap().margin, 24.0);
+    }
+
+    #[test]
+    fn invalid_surface_fields_are_dropped_or_clamped_one_by_one() {
+        let layer = |offset: f64| json!({"color":"#000000","offsetY":offset,"blurRadius":2});
+        let source = source(json!({"pc": {
+            "panel": {"backgroundGradient":["#FFFFFF"],"shadowLayers":[layer(1.0), layer(1.0), layer(1.0)]},
+            "candidate": {"selectedBackgroundGradient":["#FFFFFF","blue"]}},
+            "mobile": {"keyboard": {"keyInsetX": 99, "bubble": {
+                "shadowLayers":[{"color":"#000000"}], "gap": 5, "cornerRadius": 99}}}}));
+        assert_eq!(source.report.dropped.len(), 4, "{:?}", source.report.dropped);
+        assert_eq!(
+            source.report.clamped,
+            ["mobile.keyboard.bubble.cornerRadius", "mobile.keyboard.keyInsetX"]
+        );
+        // Half of the largest bubble, more than a key may have.
+        let resolved = resolve_theme_source(&source, EffectiveColorScheme::Light);
+        assert_eq!(resolved.mobile["keyboard"]["bubble"]["cornerRadius"], 48.0);
+        let far = super::tests::source(json!({"pc":{"panel":{"shadowLayers":[layer(400.0)]}}}));
+        assert_eq!(far.value["pc"]["panel"]["shadowLayers"][0]["offsetY"], 16.0);
     }
 
     #[test]

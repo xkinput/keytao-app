@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
@@ -36,6 +37,68 @@ CustomPainter? themePreviewCandidateIndicator(Object? color, double paddingX) {
     paddingX,
   );
 }
+
+Color themePreviewColor(Map<String, dynamic> value) => Color.fromARGB(
+  value['alpha'] as int,
+  value['red'] as int,
+  value['green'] as int,
+  value['blue'] as int,
+);
+
+/// The gradient that a part of a theme has beside its solid [field]. Draw it
+/// instead of the color, whose alpha would dim it.
+Gradient? themePreviewGradient(
+  Map<String, dynamic> section, [
+  String field = 'background',
+]) {
+  final stops = section['${field}Gradient'];
+  if (stops is! List || stops.length < 2) return null;
+  final angle = (section['${field}GradientAngle'] as num?) ?? 180;
+  return _AngleGradient(angle.toDouble(), [
+    for (final stop in stops) themePreviewColor(stop as Map<String, dynamic>),
+  ]);
+}
+
+/// The angles of CSS: 180 runs down, 90 to the right. The length follows the
+/// box, so it is known only when the box is painted.
+class _AngleGradient extends LinearGradient {
+  const _AngleGradient(this.angle, List<Color> colors) : super(colors: colors);
+
+  final double angle;
+
+  @override
+  Shader createShader(Rect rect, {TextDirection? textDirection}) {
+    final turn = angle * math.pi / 180;
+    final way = Offset(math.sin(turn), -math.cos(turn));
+    final reach =
+        way * ((rect.width * way.dx).abs() + (rect.height * way.dy).abs()) / 2;
+    return ui.Gradient.linear(
+      rect.center - reach,
+      rect.center + reach,
+      colors,
+      [for (var i = 0; i < colors.length; i++) i / (colors.length - 1)],
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _AngleGradient && angle == other.angle && super == other;
+
+  @override
+  int get hashCode => Object.hash(super.hashCode, angle);
+}
+
+/// `shadowLayers` of a theme, or the one or two layers of a `shadowStyle`.
+List<BoxShadow> themePreviewShadows(Object? value) => [
+  for (final layer
+      in value is List ? value : [value, (value as Map?)?['contact']])
+    if (layer is Map<String, dynamic>)
+      BoxShadow(
+        color: themePreviewColor(layer['color'] as Map<String, dynamic>),
+        blurRadius: (layer['blurRadius'] as num).toDouble(),
+        offset: Offset(0, (layer['offsetY'] as num).toDouble()),
+      ),
+];
 
 class _CandidateIndicatorPainter extends CustomPainter {
   const _CandidateIndicatorPainter(this.color, this.paddingX);
@@ -175,6 +238,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.pressFxDemoNonce = 0,
     this.focusedPreviewKey,
     this.onFocusPreviewKey,
+    this.pressedKey,
   });
 
   final Map<String, dynamic> theme;
@@ -204,6 +268,9 @@ class MobileKeyboardPreview extends StatelessWidget {
   final int pressFxDemoNonce;
   final (int, int)? focusedPreviewKey;
   final void Function(int row, int col)? onFocusPreviewKey;
+
+  /// The value of a letter key that is shown pressed, with its bubble.
+  final String? pressedKey;
 
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
@@ -297,12 +364,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   Color _color(Map<String, dynamic> section, String key) =>
       _rgbaColor(section[key] as Map<String, dynamic>);
 
-  Color _rgbaColor(Map<String, dynamic> value) => Color.fromARGB(
-    value['alpha'] as int,
-    value['red'] as int,
-    value['green'] as int,
-    value['blue'] as int,
-  );
+  Color _rgbaColor(Map<String, dynamic> value) => themePreviewColor(value);
 
   ({List<BoxShadow> layers, bool legacy}) _keyShadows(
     Map<String, dynamic> style, {
@@ -352,19 +414,6 @@ class MobileKeyboardPreview extends StatelessWidget {
           extra == null &&
           highlight == null &&
           (!hasShadow || blur == 0 && dx == 0),
-    );
-  }
-
-  LinearGradient _linearGradient(List<Object?> stops, num deg, Size size) {
-    final angle = deg * math.pi / 180;
-    final dx = math.sin(angle);
-    final dy = -math.cos(angle);
-    final length = (size.width * dx).abs() + (size.height * dy).abs();
-    final end = Alignment(dx * length / size.width, dy * length / size.height);
-    return LinearGradient(
-      begin: -end,
-      end: end,
-      colors: stops.cast<Map<String, dynamic>>().map(_rgbaColor).toList(),
     );
   }
 
@@ -801,6 +850,80 @@ class MobileKeyboardPreview extends StatelessWidget {
       return child;
     }
 
+    bool isPressed(_PreviewKey spec) =>
+        spec == activePlainSample &&
+            path == 'mobile.keyboard.key.pressedBackground' ||
+        pressedKey != null && (spec.value ?? spec.label) == pressedKey;
+    final insetX = (keyboard['keyInsetX'] as num?)?.toDouble() ?? 0;
+    final insetY = (keyboard['keyInsetY'] as num?)?.toDouble() ?? 0;
+
+    String labelOf(_PreviewKey spec) {
+      final label = asciiMode && spec.asciiLabel != null
+          ? spec.asciiLabel!
+          : spec.label;
+      return shifted && RegExp(r'^[a-z]$').hasMatch(label)
+          ? label.toUpperCase()
+          : label;
+    }
+
+    // The same place and size as on the phone, over the bar where it has to be.
+    Widget bubble(_PreviewKey spec, Rect key) {
+      final style = {...baseKey, ...types['character'] as Map<String, dynamic>};
+      final own = keyboard['bubble'] as Map<String, dynamic>?;
+      double number(String name, double fallback) =>
+          (own?[name] as num?)?.toDouble() ?? fallback;
+      Color color(String name, String plain) =>
+          own?[name] == null ? _color(style, plain) : _color(own!, name);
+      double size(String name, double fallback) {
+        final value = number(name, 0);
+        return value > 0 ? value : fallback;
+      }
+
+      final w = size('width', math.max(48, key.width * 1.08));
+      final h = size('height', (key.height * 1.12).clamp(48, 64));
+      final borderColor = color('borderColor', 'borderColor');
+      final borderWidth = own == null
+          ? _metric(style, 'borderWidth')
+          : borderColor.a > 0
+          ? 1.0
+          : 0.0;
+      return Positioned(
+        left: (key.center.dx - w / 2).clamp(4, math.max(4, width - w - 4)),
+        top: math.max(
+          (own == null ? 4 : 2) - barHeight,
+          key.top - h - number('gap', -6),
+        ),
+        width: w,
+        height: h,
+        child: Container(
+          key: const ValueKey('keyboard-preview-bubble'),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: color('background', 'pressedBackground'),
+            gradient: own == null ? null : themePreviewGradient(own),
+            borderRadius: BorderRadius.circular(
+              number('cornerRadius', _metric(style, 'cornerRadius')),
+            ),
+            border: borderWidth > 0
+                ? Border.all(color: borderColor, width: borderWidth)
+                : null,
+            boxShadow: own == null
+                ? null
+                : themePreviewShadows(own['shadowLayers']),
+          ),
+          child: Text(
+            labelOf(spec),
+            textScaler: TextScaler.noScaling,
+            style: textStyle(
+              number('fontSize', 28 * _metric(style, 'fontScale')),
+              color('foreground', 'pressedForeground'),
+              _weight(style['fontWeight']),
+            ),
+          ),
+        ),
+      );
+    }
+
     Widget key(
       _PreviewKey spec, {
       required double width,
@@ -810,16 +933,10 @@ class MobileKeyboardPreview extends StatelessWidget {
       int? layerCol,
     }) {
       final effectiveHeight = heightOverride ?? keyHeight;
-      final action = asciiMode ? (spec.asciiAction ?? spec.action) : spec.action;
-      final baseLabel = asciiMode && spec.asciiLabel != null
-          ? spec.asciiLabel!
-          : spec.label;
-      final shiftedLabel =
-          shifted &&
-              baseLabel.length == 1 &&
-              RegExp(r'^[a-z]$').hasMatch(baseLabel)
-          ? baseLabel.toUpperCase()
-          : baseLabel;
+      final action = asciiMode
+          ? (spec.asciiAction ?? spec.action)
+          : spec.action;
+      final shiftedLabel = labelOf(spec);
       final function = const {
         'mode',
         'keyboardMode',
@@ -829,16 +946,15 @@ class MobileKeyboardPreview extends StatelessWidget {
       }.contains(action);
       final label = switch (action) {
         'space' when schemeName.isNotEmpty => schemeName,
-        'mode' => asciiMode
-            ? (theme['modeHint']['englishText'] as String? ?? 'En')
-            : (theme['modeHint']['chineseText'] as String? ?? shiftedLabel),
+        'mode' =>
+          asciiMode
+              ? (theme['modeHint']['englishText'] as String? ?? 'En')
+              : (theme['modeHint']['chineseText'] as String? ?? shiftedLabel),
         _ => shiftedLabel,
       };
       final activeMnemonic = showMnemonics ? spec.mnemonic : null;
       final groupStyle = resolveGroup(activeMnemonic?.group ?? spec.group);
-      final pressed =
-          spec == activePlainSample &&
-          path == 'mobile.keyboard.key.pressedBackground';
+      final pressed = isPressed(spec);
       final selected =
           spec == activePlainSample &&
           path == 'mobile.keyboard.keyStates.selected.background';
@@ -846,7 +962,10 @@ class MobileKeyboardPreview extends StatelessWidget {
           action == 'shift' &&
           (shifted || path == 'mobile.keyboard.keyStates.shiftOn.background');
       final icon = switch ((action, spec.icon)) {
-        ('enter', _) when spec.label == '↵' =>
+        ('enter', _)
+            when spec.label == '↵' ||
+                keyboard['enterIcon'] == true &&
+                    const {'换行', 'Return'}.contains(label) =>
           AppIcons.cornerDownLeft,
         ('backspace', 'label') || ('shift', 'label') => null,
         ('backspace', 'filled') => AppIcons.backspaceFilled,
@@ -896,11 +1015,7 @@ class MobileKeyboardPreview extends StatelessWidget {
               stops is List &&
               stops.length >= 2 &&
               stops.length <= 3
-          ? _linearGradient(
-              stops,
-              (style['backgroundGradientAngle'] as num?) ?? 180,
-              Size(width, effectiveHeight),
-            )
+          ? themePreviewGradient(style)
           : null;
       final foreground = pressed
           ? _color(style, 'pressedForeground')
@@ -908,8 +1023,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                 _color(style, 'foreground');
       Widget drawIcon(double size, Color color) =>
           action == 'shift' && (spec.icon == 'filled' || shiftOn)
-            ? Icon(AppIcons.arrowBigUpFilled, color: color, size: size)
-            : Icon(icon, color: color, size: size);
+          ? Icon(AppIcons.arrowBigUpFilled, color: color, size: size)
+          : Icon(icon, color: color, size: size);
       final groupHintColor = _parseHexColor(
         groupStyle?['hintForeground'] as String?,
       );
@@ -1014,7 +1129,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         'shift' when shiftOn => 'mobile.keyboard.keyStates.shiftOn.background',
         'backspace' || 'shift' when !spec.accent =>
           'mobile.keyboard.keyTypes.$action.background',
-        _ when pressed || selected => path,
+        _ when path.isNotEmpty && (pressed || selected) => path,
         _ => '${target}background',
       };
       final field = sample && path.startsWith(target)
@@ -1154,7 +1269,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                               child: Text(
                                 slots.topLeft!,
                                 textScaler: TextScaler.noScaling,
-                                style: textStyle(8.5, hintColor, FontWeight.w500),
+                                style: textStyle(
+                                  8.5,
+                                  hintColor,
+                                  FontWeight.w500,
+                                ),
                               ),
                             ),
                           ),
@@ -1182,7 +1301,11 @@ class MobileKeyboardPreview extends StatelessWidget {
                               child: Text(
                                 slots.topRight!,
                                 textScaler: TextScaler.noScaling,
-                                style: textStyle(8.5, hintColor, FontWeight.w500),
+                                style: textStyle(
+                                  8.5,
+                                  hintColor,
+                                  FontWeight.w500,
+                                ),
                               ),
                             ),
                           ),
@@ -1267,13 +1390,20 @@ class MobileKeyboardPreview extends StatelessWidget {
                   ),
                 ),
               ),
-              if (action == 'space' && spaceVoiceAvailable && !showCandidates &&
-                  !spec.hasLongPressBinding && width >= 72)
+              if (action == 'space' &&
+                  spaceVoiceAvailable &&
+                  !showCandidates &&
+                  !spec.hasLongPressBinding &&
+                  width >= 72)
                 Positioned.fill(
                   right: 8,
                   child: Align(
                     alignment: Alignment.centerRight,
-                    child: Icon(AppIcons.microphone, size: 14, color: hintColor),
+                    child: Icon(
+                      AppIcons.microphone,
+                      size: 14,
+                      color: hintColor,
+                    ),
                   ),
                 ),
               if (hint != null)
@@ -1300,7 +1430,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           : null;
       final highlightBorder = themePreviewBorder(
         field != null && !legend && !hintHighlighted ||
-            pressed ||
+            isPlainSample && pressed ||
             selected ||
             (action == 'backspace' || action == 'shift') &&
                 path == backgroundTarget ||
@@ -1379,11 +1509,27 @@ class MobileKeyboardPreview extends StatelessWidget {
           row.any((key) => key.action == 'shift' || key.action == 'backspace');
       return fillsWidth
           ? maximumRowWidth
-          : math.min(maximumRowWidth, referenceUnitWidth * rowWeight(row) + gapWidth);
+          : math.min(
+              maximumRowWidth,
+              referenceUnitWidth * rowWeight(row) + gapWidth,
+            );
     }
 
     double rowUnitWidth(List<_PreviewKey> row, double rowWidth) =>
         (rowWidth - horizontalGap * (row.length - 1)) / rowWeight(row);
+
+    Rect keyRect(List<_PreviewKey> row, int index, int column) {
+      final rowWidth = rowWidthFor(row, index);
+      final unit = rowUnitWidth(row, rowWidth);
+      return Rect.fromLTWH(
+        (width - rowWidth) / 2 +
+            unit * rowWeight(row.sublist(0, column)) +
+            horizontalGap * column,
+        rowStart + index * (keyHeight + verticalGap) + insetY,
+        unit * row[column].weight,
+        keyHeight,
+      );
+    }
 
     Widget keyRow(List<_PreviewKey> row, int index) {
       if (row.isEmpty) return SizedBox(height: keyHeight);
@@ -1394,12 +1540,19 @@ class MobileKeyboardPreview extends StatelessWidget {
         spacing: horizontalGap,
         children: [
           for (final (colIndex, spec) in row.indexed)
-            key(
-              spec,
-              width: unitWidth * spec.weight,
-              accentSample: sampleAccent && spec.label == '，',
-              layerRow: layerRow,
-              layerCol: layerRow == null ? null : colIndex,
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: insetX,
+                vertical: insetY,
+              ),
+              child: key(
+                spec,
+                width: unitWidth * spec.weight - 2 * insetX,
+                heightOverride: keyHeight - 2 * insetY,
+                accentSample: sampleAccent && spec.label == '，',
+                layerRow: layerRow,
+                layerCol: layerRow == null ? null : colIndex,
+              ),
             ),
         ],
       );
@@ -1412,6 +1565,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           height: configuredHeight,
           width: width,
           child: Stack(
+            clipBehavior: Clip.none,
             children: [
               for (final (index, row) in rows.indexed)
                 Positioned(
@@ -1420,11 +1574,15 @@ class MobileKeyboardPreview extends StatelessWidget {
                   top: rowStart + index * (keyHeight + verticalGap),
                   child: keyRow(row, index),
                 ),
+              for (final (index, row) in rows.indexed)
+                for (final (column, spec) in row.indexed)
+                  if (spec.stack.isEmpty && isPressed(spec))
+                    bubble(spec, keyRect(row, index, column)),
             ],
           ),
         );
       }
-      final positioned = <Widget>[];
+      final positioned = <Widget>[], raised = <Widget>[];
       var activeSpans = <({double weight, int remaining})>[];
       for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
         final row = rows[rowIndex];
@@ -1434,7 +1592,8 @@ class MobileKeyboardPreview extends StatelessWidget {
         final totalCount = spanCount + row.length;
         final totalWeight = spanWeight + rowWeight(row);
         final gapWidth = horizontalGap * math.max(0, totalCount - 1);
-        final unitWidth = (maximumRowWidth - gapWidth) / math.max(1, totalWeight);
+        final unitWidth =
+            (maximumRowWidth - gapWidth) / math.max(1, totalWeight);
         var x = outerInset;
         for (final span in activeSpans) {
           x += unitWidth * span.weight + horizontalGap;
@@ -1448,14 +1607,17 @@ class MobileKeyboardPreview extends StatelessWidget {
           final w = unitWidth * spec.weight;
           final spanRows = math.min(spec.rowSpan, rows.length - rowIndex);
           final h = keyHeight * spanRows + verticalGap * (spanRows - 1);
+          if (spec.stack.isEmpty && isPressed(spec)) {
+            raised.add(bubble(spec, Rect.fromLTWH(x, top + insetY, w, h)));
+          }
           positioned.add(
             Positioned(
-              left: x,
-              top: top,
+              left: x + insetX,
+              top: top + insetY,
               child: key(
                 spec,
-                width: w,
-                heightOverride: h,
+                width: w - 2 * insetX,
+                heightOverride: h - 2 * insetY,
                 accentSample: sampleAccent && spec.label == '，',
                 layerRow: layerRow,
                 layerCol: layerRow == null ? null : colIndex,
@@ -1472,7 +1634,10 @@ class MobileKeyboardPreview extends StatelessWidget {
       return SizedBox(
         width: width,
         height: configuredHeight,
-        child: Stack(children: positioned),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [...positioned, ...raised],
+        ),
       );
     }
 
@@ -1624,8 +1789,9 @@ class MobileKeyboardPreview extends StatelessWidget {
         description,
       );
       final label = styled(
-        '${index + 1}.',
-        14 * candidateScale,
+        '${index + 1}${candidateBar['labelSuffix'] ?? '.'}',
+        ((candidateBar['labelFontSize'] as num?)?.toDouble() ?? 14) *
+            candidateScale,
         'labelColor',
         'selectedLabelColor',
         candidateField == 'labelColor' && normalSample ||
@@ -1693,24 +1859,37 @@ class MobileKeyboardPreview extends StatelessWidget {
           : row;
     }
 
+    // A line in the middle of the gap, but not beside the selected candidate.
+    final separator = candidateBar['separatorColor'] as Map<String, dynamic>?;
+    Widget divided(int index, Widget child) => separator == null || index < 2
+        ? child
+        : Stack(
+            clipBehavior: Clip.none,
+            children: [
+              child,
+              Positioned(
+                left: -3.5,
+                top: (candidateHeight - 22) / 2,
+                width: 1,
+                height: 22,
+                child: ColoredBox(color: _rgbaColor(separator)),
+              ),
+            ],
+          );
+
+    final selectedGradient = themePreviewGradient(
+      candidateBar,
+      'selectedBackground',
+    );
     final background = _color(keyboard, 'background');
     final image = themePreviewImage(
       userRoot,
       keyboard['backgroundImage'],
       background,
     );
-    final stops = keyboard['backgroundGradient'];
-    LinearGradient? gradient;
-    if (image == null &&
-        candidateField != 'expandedBackground' &&
-        stops is List &&
-        stops.length >= 2) {
-      gradient = _linearGradient(
-        stops,
-        (keyboard['backgroundGradientAngle'] as num?) ?? 180,
-        Size(width, height),
-      );
-    }
+    final gradient = image == null && candidateField != 'expandedBackground'
+        ? themePreviewGradient(keyboard)
+        : null;
     final texture = candidateField == 'expandedBackground'
         ? null
         : keyboardTexturePainter(context, keyboard);
@@ -1768,99 +1947,113 @@ class MobileKeyboardPreview extends StatelessWidget {
                                 index < previewCandidates.length;
                                 index++
                               )
-                                edit(
-                                  CustomPaint(
-                                    foregroundPainter: index == 0
-                                        ? themePreviewCandidateIndicator(
-                                            candidateBar['selectedIndicatorColor'],
-                                            _metric(candidateBar, 'paddingX'),
-                                          )
-                                        : null,
-                                    child: Container(
-                                      key: ValueKey(
-                                        'mobile-candidate-preview-item-$index',
-                                      ),
-                                      height: candidateHeight,
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: _metric(
-                                          candidateBar,
-                                          'paddingX',
+                                divided(
+                                  index,
+                                  edit(
+                                    CustomPaint(
+                                      foregroundPainter: index == 0
+                                          ? themePreviewCandidateIndicator(
+                                              candidateBar['selectedIndicatorColor'],
+                                              _metric(candidateBar, 'paddingX'),
+                                            )
+                                          : null,
+                                      child: Container(
+                                        key: ValueKey(
+                                          'mobile-candidate-preview-item-$index',
                                         ),
-                                        vertical: alignStackedRow ? 3 : 0,
-                                      ),
-                                      decoration: _KeySurfaceDecoration(
-                                        color: _color(
-                                          candidateBar,
-                                          index == 0
-                                              ? 'selectedBackground'
-                                              : 'itemBackground',
+                                        height: candidateHeight,
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: _metric(
+                                            candidateBar,
+                                            'paddingX',
+                                          ),
+                                          vertical: alignStackedRow ? 3 : 0,
                                         ),
-                                        borderRadius: BorderRadius.circular(
-                                          _metric(candidateBar, 'cornerRadius'),
-                                        ),
-                                        shadows: index == 0
-                                            ? surfaceShadow
-                                            : null,
-                                      ),
-                                      foregroundDecoration: BoxDecoration(
-                                        border:
-                                            themePreviewBorder(
-                                              switch (candidateField) {
-                                                'itemBackground' ||
-                                                'borderColor' ||
-                                                'borderWidth' =>
-                                                  index == 1 ||
-                                                      previewCandidates
-                                                              .length ==
-                                                          1,
-                                                'selectedBackground' ||
-                                                'selectedBorderColor' ||
-                                                'selectedBorderWidth' ||
-                                                'cornerRadius' ||
-                                                'paddingX' ||
-                                                'inlineGap' ||
-                                                'commentPosition' => index == 0,
-                                                _ =>
-                                                  index == 0 &&
-                                                      path ==
-                                                          'common.accentColor',
-                                              },
-                                            ) ??
-                                            Border.all(
-                                              color: _color(
-                                                candidateBar,
-                                                index == 0
-                                                    ? 'selectedBorderColor'
-                                                    : 'borderColor',
-                                              ),
-                                              width: _metric(
-                                                candidateBar,
-                                                index == 0
-                                                    ? 'selectedBorderWidth'
-                                                    : 'borderWidth',
-                                              ),
-                                              style:
-                                                  _metric(
-                                                        candidateBar,
-                                                        index == 0
-                                                            ? 'selectedBorderWidth'
-                                                            : 'borderWidth',
-                                                      ) >
-                                                      0
-                                                  ? BorderStyle.solid
-                                                  : BorderStyle.none,
+                                        decoration: _KeySurfaceDecoration(
+                                          color:
+                                              index == 0 &&
+                                                  selectedGradient != null
+                                              ? null
+                                              : _color(
+                                                  candidateBar,
+                                                  index == 0
+                                                      ? 'selectedBackground'
+                                                      : 'itemBackground',
+                                                ),
+                                          gradient: index == 0
+                                              ? selectedGradient
+                                              : null,
+                                          borderRadius: BorderRadius.circular(
+                                            _metric(
+                                              candidateBar,
+                                              'cornerRadius',
                                             ),
-                                        borderRadius: BorderRadius.circular(
-                                          _metric(candidateBar, 'cornerRadius'),
+                                          ),
+                                          shadows: index == 0
+                                              ? surfaceShadow
+                                              : null,
                                         ),
+                                        foregroundDecoration: BoxDecoration(
+                                          border:
+                                              themePreviewBorder(
+                                                switch (candidateField) {
+                                                  'itemBackground' ||
+                                                  'borderColor' ||
+                                                  'borderWidth' =>
+                                                    index == 1 ||
+                                                        previewCandidates
+                                                                .length ==
+                                                            1,
+                                                  'selectedBackground' ||
+                                                  'selectedBorderColor' ||
+                                                  'selectedBorderWidth' ||
+                                                  'cornerRadius' ||
+                                                  'paddingX' ||
+                                                  'inlineGap' ||
+                                                  'commentPosition' =>
+                                                    index == 0,
+                                                  _ => index == 0 && path == 'common.accentColor',
+                                                },
+                                              ) ??
+                                              Border.all(
+                                                color: _color(
+                                                  candidateBar,
+                                                  index == 0
+                                                      ? 'selectedBorderColor'
+                                                      : 'borderColor',
+                                                ),
+                                                width: _metric(
+                                                  candidateBar,
+                                                  index == 0
+                                                      ? 'selectedBorderWidth'
+                                                      : 'borderWidth',
+                                                ),
+                                                style:
+                                                    _metric(
+                                                          candidateBar,
+                                                          index == 0
+                                                              ? 'selectedBorderWidth'
+                                                              : 'borderWidth',
+                                                        ) >
+                                                        0
+                                                    ? BorderStyle.solid
+                                                    : BorderStyle.none,
+                                              ),
+                                          borderRadius: BorderRadius.circular(
+                                            _metric(
+                                              candidateBar,
+                                              'cornerRadius',
+                                            ),
+                                          ),
+                                        ),
+                                        child: candidateContents(index),
                                       ),
-                                      child: candidateContents(index),
                                     ),
+                                    index == 0
+                                        ? '${candidatePath}selectedBackground'
+                                        : '${candidatePath}itemBackground',
+                                    '候选底色',
                                   ),
-                                  index == 0
-                                      ? '${candidatePath}selectedBackground'
-                                      : '${candidatePath}itemBackground',
-                                  '候选底色',
                                 ),
                             ],
                           ),
@@ -1939,27 +2132,30 @@ class MobileKeyboardPreview extends StatelessWidget {
                                   active: true,
                                 ),
                               );
-                              Widget buildTextChip(String text) => ConstrainedBox(
-                                constraints: const BoxConstraints(minWidth: 38),
-                                child: tile(
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
+                              Widget buildTextChip(String text) =>
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 38,
                                     ),
-                                    child: Text(
-                                      text,
-                                      maxLines: 1,
-                                      textScaler: TextScaler.noScaling,
-                                      style: textStyle(
-                                        12,
-                                        _color(toolbar, 'foreground'),
-                                        _weight(baseKey['fontWeight']),
+                                    child: tile(
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                        ),
+                                        child: Text(
+                                          text,
+                                          maxLines: 1,
+                                          textScaler: TextScaler.noScaling,
+                                          style: textStyle(
+                                            12,
+                                            _color(toolbar, 'foreground'),
+                                            _weight(baseKey['fontWeight']),
+                                          ),
+                                        ),
                                       ),
+                                      active: true,
                                     ),
-                                  ),
-                                  active: true,
-                                ),
-                              );
+                                  );
                               final rawCustom =
                                   (toolbarButtonsOverride != null &&
                                       toolbarButtonsOverride!.isNotEmpty)
@@ -1970,7 +2166,8 @@ class MobileKeyboardPreview extends StatelessWidget {
                                 for (final entry in rawCustom) {
                                   if (entry is! Map) continue;
                                   if (entry['enabled'] == false) continue;
-                                  final id = (entry['id'] as String?)?.trim() ?? '';
+                                  final id =
+                                      (entry['id'] as String?)?.trim() ?? '';
                                   if (id.isEmpty) continue;
                                   final label =
                                       (entry['label'] as String?)?.trim() ?? '';
@@ -2098,10 +2295,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                                 toolbarIcon(AppIcons.layoutSidebar, '布局'),
                                 if (Theme.of(context).platform ==
                                     TargetPlatform.android)
-                                  toolbarIcon(
-                                    AppIcons.pictureInPicture,
-                                    '悬浮',
-                                  ),
+                                  toolbarIcon(AppIcons.pictureInPicture, '悬浮'),
                               ];
                             }(),
                           ),
@@ -2148,10 +2342,7 @@ class MobileKeyboardPreview extends StatelessWidget {
             else
               buildRowsSurface(),
           ],
-        )
-            .withPressFx(fxActive)
-            .withKeyboardTexture(texture)
-            .withThemeBackground(image),
+        ).withPressFx(fxActive).withKeyboardTexture(texture).withThemeBackground(image),
       ),
       'mobile.keyboard.background',
       '键盘背景',

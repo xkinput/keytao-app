@@ -9,7 +9,7 @@ import '../ui/features/input/schema_selection.dart';
 import '../ui/features/library/dictionary_page.dart';
 import '../ui/features/library/quick_add.dart';
 import '../ui/menus.dart';
-import '../ui/onboarding.dart';
+import '../ui/features/onboarding/onboarding_page.dart';
 import '../ui/shell.dart';
 import '../ui/shell_frame.dart' show mayCloseWindow;
 import '../ui/theme.dart';

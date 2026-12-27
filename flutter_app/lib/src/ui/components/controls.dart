@@ -125,13 +125,6 @@ class Pressable extends StatelessWidget {
 
 enum PressState { idle, hovered, pressed, disabled }
 
-/// Android asks for 48 to touch; the control stays 44 to see. Controls that are
-/// always wider than 48 need the vertical part only.
-EdgeInsets touchSlop(BuildContext context) =>
-    context.platformVariant == FPlatformVariant.android
-    ? const EdgeInsets.all(2)
-    : EdgeInsets.zero;
-
 enum ButtonRank {
   /// The main action. At most one per section or card.
   primary,
@@ -280,48 +273,45 @@ class AppButton extends StatelessWidget {
       builder: (context, state) {
         final off = state == PressState.disabled && !busy;
         final ink = off ? palette.unselected : _buttonInk(palette, rank);
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(minHeight: tiny ? 24 : density.control),
-            padding: EdgeInsets.symmetric(
-              horizontal: tiny
-                  ? AppSpace.s8
-                  : density.isTouch
-                  ? AppSpace.s16
-                  : AppSpace.s12,
-            ),
-            decoration: _buttonLook(palette, rank, state, radius, busy: busy),
-            child: Row(
-              mainAxisSize: block ? MainAxisSize.max : MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              spacing: AppSpace.s8,
-              children: [
-                if (busy)
-                  Spinner(size: iconSize, color: ink)
-                else if (icon case final icon?)
-                  Icon(
-                    icon,
-                    size: iconSize,
-                    color: off ? ink : iconColor ?? ink,
-                  ),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: (tiny ? AppType.label : AppType.strong).copyWith(
-                      color: ink,
-                    ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(minHeight: tiny ? 24 : density.control),
+          padding: EdgeInsets.symmetric(
+            horizontal: tiny
+                ? AppSpace.s8
+                : density.isTouch
+                ? AppSpace.s16
+                : AppSpace.s12,
+          ),
+          decoration: _buttonLook(palette, rank, state, radius, busy: busy),
+          child: Row(
+            mainAxisSize: block ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            spacing: AppSpace.s8,
+            children: [
+              if (busy)
+                Spinner(size: iconSize, color: ink)
+              else if (icon case final icon?)
+                Icon(
+                  icon,
+                  size: iconSize,
+                  color: off ? ink : iconColor ?? ink,
+                ),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: (tiny ? AppType.label : AppType.strong).copyWith(
+                    color: ink,
                   ),
                 ),
-                if (iconEnd case final icon?)
-                  Icon(icon, size: iconSize, color: ink),
-              ],
-            ),
+              ),
+              if (iconEnd case final icon?)
+                Icon(icon, size: iconSize, color: ink),
+            ],
           ),
         );
       },
@@ -398,7 +388,8 @@ class AppIconButton extends StatelessWidget {
                 : toggled == true
                 ? palette.onAccentSoft
                 : color ??
-                      (rank == ButtonRank.ghost && state == PressState.idle
+                      (rank == ButtonRank.ghost &&
+                              (state == PressState.idle || busy)
                           ? palette.mutedControl
                           : _buttonInk(palette, rank));
             final button = AnimatedContainer(
@@ -419,17 +410,14 @@ class AppIconButton extends StatelessWidget {
                   ? Spinner(size: iconSize, color: ink)
                   : Icon(icon, size: iconSize, color: ink),
             );
-            return Padding(
-              padding: touchSlop(context),
-              child: badge == null
-                  ? button
-                  : Stack(
-                      children: [
-                        button,
-                        Positioned(top: 2, right: 2, child: badge!),
-                      ],
-                    ),
-            );
+            return badge == null
+                ? button
+                : Stack(
+                    children: [
+                      button,
+                      Positioned(top: 2, right: 2, child: badge!),
+                    ],
+                  );
           },
         ),
       ),
@@ -726,7 +714,6 @@ class Segmented<T extends Object> extends StatelessWidget {
               density.control,
               MediaQuery.textScalerOf(context).scale(20) + 12,
             ),
-            slop: touchSlop(context).top,
             full: full,
             position: index < 0 ? null : position,
             tray: AppDecoration(
@@ -753,14 +740,13 @@ class Segmented<T extends Object> extends StatelessWidget {
 class _SegmentTray extends MultiChildRenderObjectWidget {
   const _SegmentTray({
     required this.lineHeight,
-    required this.slop,
     required this.full,
     required this.position,
     required this.tray,
     required this.thumb,
     super.children,
   });
-  final double lineHeight, slop;
+  final double lineHeight;
   final bool full;
   final double? position;
   final AppDecoration tray, thumb;
@@ -788,9 +774,7 @@ class _RenderSegmentTray extends RenderBox
   set look(_SegmentTray value) {
     final old = _look;
     _look = value;
-    if (value.lineHeight != old.lineHeight ||
-        value.slop != old.slop ||
-        value.full != old.full) {
+    if (value.lineHeight != old.lineHeight || value.full != old.full) {
       markNeedsLayout();
     } else if (value.position != old.position ||
         value.tray != old.tray ||
@@ -816,8 +800,7 @@ class _RenderSegmentTray extends RenderBox
   static double _sum(List<double> names) =>
       _widths(names).reduce((a, b) => a + b);
 
-  /// A line with the space above and below it that also takes a finger.
-  double get _line => _look.lineHeight + 2 * _look.slop;
+  double get _line => _look.lineHeight;
 
   @override
   void setupParentData(RenderBox child) {
@@ -897,11 +880,7 @@ class _RenderSegmentTray extends RenderBox
       )
       ..dispose();
 
-    draw(
-      _look.tray,
-      EdgeInsets.symmetric(vertical: _look.slop)
-          .deflateRect(Offset.zero & size),
-    );
+    draw(_look.tray, Offset.zero & size);
     final segments = getChildrenAsList();
     if (_look.position case final value? when segments.isNotEmpty) {
       final position = value.clamp(-.1, segments.length - .9);
@@ -916,8 +895,7 @@ class _RenderSegmentTray extends RenderBox
       final rect = Rect.lerp(slot(from), slot(from + 1), position - from)!;
       draw(
         _look.thumb,
-        EdgeInsets.symmetric(vertical: AppSpace.s4 + _look.slop)
-            .deflateRect(rect),
+        const EdgeInsets.symmetric(vertical: AppSpace.s4).deflateRect(rect),
       );
     }
     defaultPaint(context, offset);

@@ -2,12 +2,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/ui/components/components.dart'
-    show AppButton, DialogPane, Pressable, showAppDialog;
+    show
+        AppButton,
+        ButtonRank,
+        DialogPane,
+        Pressable,
+        SectionHeader,
+        showAppDialog;
+import 'package:keytao/src/ui/components/masonry.dart' show MasonryLayout;
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
@@ -56,8 +62,11 @@ void main() {
 
   testWidgets('section labels are headings', (tester) async {
     final semantics = tester.ensureSemantics();
-    await _pump(tester, const EyebrowLabel('外观'));
-    expect(tester.getSemantics(find.text('外观')).headingLevel, 2);
+    await _pump(tester, const SectionHeader(title: '外观'));
+    expect(
+      tester.getSemantics(find.text('外观')).flagsCollection.isHeader,
+      isTrue,
+    );
     semantics.dispose();
   });
 
@@ -101,64 +110,7 @@ void main() {
     await _finish(tester);
   });
 
-  testWidgets(
-    'hairline grids reflow at cell widths and stay stacked on phone',
-    (tester) async {
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      for (final layout in [
-        (viewport: 1000.0, width: 639.0, min: 320.0, columns: 1),
-        (viewport: 1000.0, width: 640.0, min: 320.0, columns: 2),
-        (viewport: 1000.0, width: 960.0, min: 320.0, columns: 3),
-        (viewport: 1000.0, width: 879.0, min: 440.0, columns: 1),
-        (viewport: 1000.0, width: 880.0, min: 440.0, columns: 2),
-        (viewport: 700.0, width: 700.0, min: 320.0, columns: 1),
-        (viewport: 390.0, width: 390.0, min: 440.0, columns: 1),
-      ]) {
-        _setViewport(tester, layout.viewport);
-        await _pump(
-          tester,
-          SizedBox(
-            width: layout.width,
-            child: HairlineGridSection(
-              minCellWidth: layout.min,
-              children: [
-                for (var i = 0; i < 3; i++)
-                  HairlineGridCell(
-                    key: ValueKey('cell-$i'),
-                    child: const SizedBox(height: 24),
-                  ),
-              ],
-            ),
-          ),
-        );
-        final first = tester.getTopLeft(find.byKey(const ValueKey('cell-0')));
-        for (var i = 0; i < 3; i++) {
-          final cell = find.byKey(ValueKey('cell-$i'));
-          final position = tester.getTopLeft(cell);
-          expect(
-            tester.getSize(cell).width,
-            closeTo(layout.width / layout.columns, .01),
-          );
-          expect(
-            position.dx,
-            closeTo(
-              first.dx + (i % layout.columns) * layout.width / layout.columns,
-              .01,
-            ),
-          );
-          expect(
-            position.dy,
-            i < layout.columns ? first.dy : greaterThan(first.dy),
-          );
-        }
-        expect(tester.takeException(), isNull);
-      }
-      await _finish(tester);
-    },
-  );
-
-  testWidgets('hairline grids stack cells below the shorter column', (
+  testWidgets('masonry layouts stack cells below the shorter column', (
     tester,
   ) async {
     addTearDown(tester.view.resetPhysicalSize);
@@ -168,21 +120,12 @@ void main() {
       tester,
       const SizedBox(
         width: 640,
-        child: HairlineGridSection(
-          minCellWidth: 320,
+        child: MasonryLayout(
+          columns: 2,
           children: [
-            HairlineGridCell(
-              key: ValueKey('cell-0'),
-              child: SizedBox(height: 40),
-            ),
-            HairlineGridCell(
-              key: ValueKey('cell-1'),
-              child: SizedBox(height: 200),
-            ),
-            HairlineGridCell(
-              key: ValueKey('cell-2'),
-              child: SizedBox(height: 40),
-            ),
+            SizedBox(key: ValueKey('cell-0'), height: 40),
+            SizedBox(key: ValueKey('cell-1'), height: 200),
+            SizedBox(key: ValueKey('cell-2'), height: 40),
           ],
         ),
       ),
@@ -195,27 +138,28 @@ void main() {
     await _finish(tester);
   });
 
-  testWidgets('hairline grids align near-equal cells to a shared row top', (
+  testWidgets('masonry layouts align near-equal cells to a shared row top', (
     tester,
   ) async {
     await _pump(
       tester,
       SizedBox(
         width: 640,
-        child: HairlineGridSection(
-          columnCount: 2,
+        child: MasonryLayout(
+          columns: 2,
           children: [
-            for (final height in [40.0, 39.5, 40.0, 40.0])
-              HairlineGridCell(
-                padding: EdgeInsets.zero,
-                child: SizedBox(height: height),
+            for (var i = 0; i < 4; i++)
+              SizedBox(
+                key: ValueKey('cell-$i'),
+                height: const [40.0, 39.5, 40.0, 40.0][i],
               ),
           ],
         ),
       ),
     );
-    final finder = find.byType(HairlineGridCell);
-    final cells = [for (var i = 0; i < 4; i++) tester.getRect(finder.at(i))];
+    final cells = [
+      for (var i = 0; i < 4; i++) tester.getRect(find.byKey(ValueKey('cell-$i'))),
+    ];
     expect(cells[1].height, 39.5);
     expect(cells[2].top, 40);
     expect(cells[3].top, 40);
@@ -224,34 +168,31 @@ void main() {
     await _finish(tester);
   });
 
-  testWidgets('hairline grids align the last row hairlines', (tester) async {
+  testWidgets('masonry layouts align the last row hairlines', (tester) async {
     await _pump(
       tester,
-      const SizedBox(
-        width: 640,
-        child: HairlineGridSection(
-          columnCount: 2,
-          children: [
-            HairlineGridCell(
-              padding: EdgeInsets.zero,
-              child: SizedBox(height: 100),
-            ),
-            HairlineGridCell(
-              padding: EdgeInsets.zero,
-              child: SizedBox(height: 112),
-            ),
-          ],
+      Builder(
+        builder: (context) => SizedBox(
+          width: 640,
+          child: MasonryLayout(
+            columns: 2,
+            border: BorderSide(color: AppPalette.of(context).hairline),
+            children: const [
+              SizedBox(key: ValueKey('cell-0'), height: 100),
+              SizedBox(key: ValueKey('cell-1'), height: 112),
+            ],
+          ),
         ),
       ),
     );
     expect(
-      tester.renderObject(find.byType(HairlineGridSection)),
+      tester.renderObject(find.byType(MasonryLayout)),
       paints
         ..line(p1: const Offset(320, 0), p2: const Offset(320, 112))
         ..line(p1: const Offset(320, 112), p2: const Offset(640, 112))
         ..line(p1: const Offset(0, 112), p2: const Offset(320, 112)),
     );
-    expect(tester.getSize(find.byType(HairlineGridCell).first).height, 100);
+    expect(tester.getSize(find.byKey(const ValueKey('cell-0'))).height, 100);
     await _finish(tester);
   });
 
@@ -267,7 +208,7 @@ void main() {
       PaletteScope(
         palette: page.onTint,
         child: Builder(
-          builder: (context) => ActionButton(
+          builder: (context) => AppButton(
             'Open',
             onPress: () {
               result = showAppDialog<bool>(
@@ -316,7 +257,12 @@ void main() {
       final probe = GlobalKey();
       final home = Center(
         key: probe,
-        child: const ActionButton('使用中', success: true, icon: AppIcons.check),
+        child: AppButton(
+          '使用中',
+          rank: ButtonRank.primary,
+          icon: AppIcons.check,
+          onPress: () {},
+        ),
       );
       await tester.pumpWidget(
         KeyTaoTheme(platform: BridgePlatform.macOs, home: home),
@@ -330,21 +276,10 @@ void main() {
       expect(context.theme.colors.brightness, brightness);
       expect(context.theme.colors.background, palette.ground);
       expect(context.theme.colors.card, palette.surface);
-      final shape = tester
-          .widgetList<DecoratedBox>(
-            find.descendant(
-              of: find.byType(FButton),
-              matching: find.byType(DecoratedBox),
-            ),
-          )
-          .map((box) => box.decoration)
-          .whereType<ShapeDecoration>()
-          .singleWhere((decoration) => decoration.color != null);
-      final fill = shape.color!;
-      final textContext = tester.element(find.text('使用中'));
+      final label = tester.widget<Text>(find.text('使用中'));
       expect(
-        DefaultTextStyle.of(textContext).style.color,
-        ChromeAccent.readableOn(AppPalette.accent, fill),
+        label.style?.color,
+        ChromeAccent.foreground(AppPalette.accent),
       );
       await _finish(tester);
     });

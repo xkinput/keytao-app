@@ -51,6 +51,7 @@ abstract final class AppIcons {
   static const fileZip = IconData(0xed4e, fontFamily: _family);
   static const filter = IconData(0xeaa5, fontFamily: _family);
   static const folderOpen = IconData(0xfaf7, fontFamily: _family);
+  static const gift = IconData(0xeb68, fontFamily: _family);
   static const gitBranch = IconData(0xeab2, fontFamily: _family);
   static const gridDots = IconData(0xeaba, fontFamily: _family);
   static const gripHorizontal = IconData(0xec00, fontFamily: _family);
@@ -60,6 +61,7 @@ abstract final class AppIcons {
   static const infoCircle = IconData(0xeac5, fontFamily: _family);
   static const keyboard = IconData(0xebd6, fontFamily: _family);
   static const language = IconData(0xebbe, fontFamily: _family);
+  static const layoutGrid = IconData(0xedba, fontFamily: _family);
   static const layoutSidebar = IconData(0xeada, fontFamily: _family);
   static const listCheck = IconData(0xeb6a, fontFamily: _family);
   static const loader = IconData(0xeca3, fontFamily: _family);
@@ -79,9 +81,14 @@ abstract final class AppIcons {
   static const pictureInPicture = IconData(0xed35, fontFamily: _family);
   static const pin = IconData(0xec9c, fontFamily: _family);
   static const playerPlay = IconData(0xed46, fontFamily: _family);
+  static const playerStop = IconData(0xed4a, fontFamily: _family);
   static const plus = IconData(0xeb0b, fontFamily: _family);
   static const pointer = IconData(0xf265, fontFamily: _family);
+  static const receipt = IconData(0xedfd, fontFamily: _family);
   static const refresh = IconData(0xeb13, fontFamily: _family);
+  static const rowInsertBottom = IconData(0xeed0, fontFamily: _family);
+  static const rowInsertTop = IconData(0xeed1, fontFamily: _family);
+  static const rowRemove = IconData(0xfafe, fontFamily: _family);
   static const search = IconData(0xeb1c, fontFamily: _family);
   static const selector = IconData(0xeb1d, fontFamily: _family);
   static const settings = IconData(0xeb20, fontFamily: _family);

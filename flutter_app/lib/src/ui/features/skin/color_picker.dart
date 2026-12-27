@@ -57,84 +57,65 @@ class ThemeColorSwatch extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final color = value.isEmpty ? null : parseAccentColor(value);
-    return CustomPaint(
-      size: Size.square(size),
-      painter: _SwatchPainter(
-        color: color,
-        line: palette.controlBorder,
-        ring: selected ? palette.accentUi : null,
-      ),
-      child: SizedBox.square(
-        dimension: size,
-        child: icon == null || color == null
-            ? null
-            : Icon(
-                icon,
-                size: AppIconSize.small,
-                // White wherever it has a contrast of 3.
-                color: color.computeLuminance() > .3
-                    ? const Color(0xFF000000)
-                    : const Color(0xFFFFFFFF),
+    const clear = Color(0x00000000);
+    final line = palette.controlBorder;
+    final dot = Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: color == null
+          ? BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [clear, clear, line, line, clear, clear],
+                stops: const [0, .46, .46, .54, .54, 1],
               ),
-      ),
+              border: Border.all(color: line),
+            )
+          : AppDecoration(
+              color: color,
+              border: line,
+              radius: AppRadius.full,
+            ),
+      child: icon == null || color == null
+          ? null
+          : Icon(
+              icon,
+              size: AppIconSize.small,
+              // Matches KT.color.foreground (4.5:1 against white).
+              color: 1.05 / (color.computeLuminance() + 0.05) >= 4.5
+                  ? const Color(0xFFFFFFFF)
+                  : const Color(0xFF000000),
+            ),
+    );
+    if (!selected) return dot;
+    return CustomPaint(
+      foregroundPainter: _RingPainter(palette.accentUi),
+      child: dot,
     );
   }
 }
 
-class _SwatchPainter extends CustomPainter {
-  _SwatchPainter({required this.color, required this.line, this.ring});
-  final Color? color;
-  final Color line;
-  final Color? ring;
+class _RingPainter extends CustomPainter {
+  _RingPainter(this.ring);
+  final Color ring;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero), radius = size.width / 2;
-    final stroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..color = line;
-    canvas
-      ..save()
-      ..clipPath(Path()..addOval(Offset.zero & size));
-    if (color case final color?) {
-      if (color.a < 1) {
-        // What shows through a translucent colour.
-        const cell = 4.0;
-        canvas.drawColor(const Color(0xFFFFFFFF), BlendMode.srcOver);
-        for (var y = 0; y * cell < size.height; y++) {
-          for (var x = y % 2; x * cell < size.width; x += 2) {
-            canvas.drawRect(
-              Rect.fromLTWH(x * cell, y * cell, cell, cell),
-              Paint()..color = const Color(0xFFBDBDBD),
-            );
-          }
-        }
-      }
-      canvas.drawColor(color, BlendMode.srcOver);
-    } else {
-      canvas.drawLine(
-        size.bottomLeft(Offset.zero),
-        size.topRight(Offset.zero),
-        stroke..strokeWidth = 2,
-      );
-    }
-    canvas
-      ..restore()
-      ..drawCircle(center, radius - .5, stroke..strokeWidth = 1);
-    if (ring case final ring?) {
-      canvas.drawCircle(
-        center,
-        radius + 2,
-        stroke
-          ..strokeWidth = 2
-          ..color = ring,
-      );
-    }
+    canvas.drawCircle(
+      size.center(Offset.zero),
+      size.width / 2 + 2,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = ring,
+    );
   }
 
   @override
-  bool shouldRepaint(_SwatchPainter old) =>
-      old.color != color || old.line != line || old.ring != ring;
+  bool shouldRepaint(_RingPainter old) => old.ring != ring;
 }
 
 /// 主题色 of the input theme: ten colours and one of your own.
@@ -166,6 +147,8 @@ class AccentPicker extends StatelessWidget {
     }
     final saved = await (background
         ? controller.saveUi(backgroundColor: value)
+        : value.isEmpty
+        ? controller.resetAccentColor()
         : controller.saveUi(accentColor: value));
     if (!saved) onPreview?.call(_selected);
   }
@@ -181,10 +164,7 @@ class AccentPicker extends StatelessWidget {
       systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
       fontSize: settings.fontSize,
     );
-    final keyboard = theme['mobile']?['keyboard']?['background'];
-    final color =
-        (controller.isMobile ? keyboard : null) ??
-        theme['panel']['background'] as Map<String, dynamic>;
+    final color = theme['panel']['background'] as Map<String, dynamic>;
     return themeColorHex(
       Color.fromARGB(
         255,
@@ -283,58 +263,61 @@ class AccentPicker extends StatelessWidget {
       padding: EdgeInsets.only(left: inset),
       child: Text(_name, style: AppDensity.of(context).labelStyle),
     );
-    final reset = !background
-        ? null
-        : AppIconButton(
-            AppIcons.arrowBackUp,
-            label: '$_name：恢复默认',
-            onPress: canSave && chosen.isNotEmpty ? () => _save('') : null,
-          );
+    final hasOverride = background
+        ? chosen.isNotEmpty
+        : controller.uiSettings!.accentColorOverride != null;
+    final reset = AppIconButton(
+      AppIcons.arrowBackUp,
+      label: '$_name：恢复默认',
+      onPress: canSave && hasOverride ? () => _save('') : null,
+    );
     return Semantics(
       container: true,
       explicitChildNodes: true,
       label: _name,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          AppSpace.s16 - inset,
-          AppSpace.s4,
-          AppSpace.s8,
-          AppSpace.s4,
-        ),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            // All dots next to the name when they fit on one line.
-            if (box.maxWidth >= size * (presets.length + 2) + 120) {
-              return Row(
-                children: [
-                  Expanded(child: label),
-                  swatches,
-                  // The dots of both rows end at the same place.
-                  reset ?? SizedBox(width: AppDensity.of(context).control),
-                ],
-              );
-            }
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  height: math.max(
-                    AppDensity.of(context).control,
-                    MediaQuery.textScalerOf(context).scale(24),
-                  ),
-                  child: Row(
+      child: LayoutBuilder(
+        builder: (context, box) {
+          // All dots next to the name when they fit on one line.
+          final oneLine =
+              box.maxWidth - (AppSpace.s16 - inset + AppSpace.s8) >=
+              size * (presets.length + 2) + 120;
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              AppSpace.s16 - inset,
+              oneLine ? AppSpace.s4 : AppSpace.s8,
+              AppSpace.s8,
+              oneLine ? AppSpace.s4 : AppSpace.s8,
+            ),
+            child: oneLine
+                ? Row(
                     children: [
                       Expanded(child: label),
-                      ?reset,
+                      swatches,
+                      const SizedBox(width: AppSpace.s8),
+                      reset,
+                    ],
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        height: math.max(
+                          AppDensity.of(context).control,
+                          MediaQuery.textScalerOf(context).scale(24),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(child: label),
+                            reset,
+                          ],
+                        ),
+                      ),
+                      swatches,
                     ],
                   ),
-                ),
-                swatches,
-              ],
-            );
-          },
-        ),
+          );
+        },
       ),
     );
   }

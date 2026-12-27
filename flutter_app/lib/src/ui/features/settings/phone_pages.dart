@@ -27,6 +27,7 @@ class SettingsSubPage extends StatelessWidget {
     title: title,
     onBack: () => Navigator.pop(context),
     form: true,
+    gap: AppSpace.s24,
     sticky: sticky,
     children: [
       Column(
@@ -65,19 +66,7 @@ class InputPage extends StatelessWidget {
         SettingGroup(
           title: '候选',
           children: [
-            SegmentedTile<String>(
-              key: const ValueKey('mobile-choice-englishMode'),
-              label: AppStrings.englishMode,
-              description: c.englishModeHint,
-              value: _english(c),
-              options: const {
-                'ascii': 'ASCII',
-                'schema': AppStrings.englishSchema,
-              },
-              onChanged: fields.enabled && c.englishReady
-                  ? (value) => c.saveAndroid({'englishMode': value})
-                  : null,
-            ),
+            _englishTile(context, c, fields),
             SettingTile(
               label: '候选个数',
               enabled: countable,
@@ -120,6 +109,26 @@ class InputPage extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _englishTile(
+    BuildContext context,
+    AppController c,
+    KeyboardFields fields,
+  ) {
+    const options = {'ascii': 'ASCII', 'schema': AppStrings.englishSchema};
+    return SegmentedTile<String>(
+      key: const ValueKey('mobile-choice-englishMode'),
+      label: AppStrings.englishMode,
+      description: c.englishReady ? null : c.englishModeHint,
+      value: _english(c),
+      options: options,
+      disabled: c.englishReady ? const {} : const {'schema'},
+      onChanged: fields.enabled
+          ? (value) =>
+                c.englishReady ? c.saveAndroid({'englishMode': value}) : null
+          : null,
     );
   }
 }

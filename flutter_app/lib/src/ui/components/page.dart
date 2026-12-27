@@ -276,8 +276,6 @@ class _PageScaffoldState extends State<PageScaffold> {
     final palette = AppPalette.of(context), scrolled = _scrolled.value;
     final last = widget.actions.lastOrNull;
     final icon = last is AppIconButton || last is AppMenuButton;
-    // What a button is larger to touch than to see must not move anything.
-    final slop = touchSlop(context).left;
     return SizedBox(
       height: top + bar * shown + foot,
       child: GlassSurface(
@@ -289,15 +287,15 @@ class _PageScaffoldState extends State<PageScaffold> {
           child: Stack(
             children: [
               Positioned(
-                left: side - (widget.onBack == null ? 0 : AppSpace.s12 + slop),
-                right: side - (icon ? (phone ? AppSpace.s12 : 0) + slop : 0),
+                left: side - (widget.onBack == null ? 0 : AppSpace.s12),
+                right: side - (icon && phone ? AppSpace.s12 : 0),
                 bottom: foot,
                 height: bar,
                 child: Opacity(
                   // Behind the clock of a phone it must not be seen.
                   opacity: top > 0 ? shown : 1,
                   child: Row(
-                    spacing: AppSpace.s8 - slop,
+                    spacing: AppSpace.s8,
                     children: [
                       if (widget.onBack case final onBack?)
                         AppIconButton(
@@ -525,13 +523,24 @@ class _RenderColumns extends RenderFlex {
     markNeedsLayout();
   }
 
+  /// Loose enough that Flutter does not turn a column into a relayout boundary
+  /// (tight constraints stop `markNeedsLayout` from reaching this row when a
+  /// column grows or shrinks), yet bounded so height-filling content inside a
+  /// column still expands to match the tallest column.
+  static const _relayoutSlack = 0.01;
+
   @override
   void performLayout() {
     super.performLayout();
     if (!_equal) return;
     for (final child in getChildrenAsList()) {
       child.layout(
-        BoxConstraints.tight(Size(child.size.width, size.height)),
+        BoxConstraints(
+          minWidth: child.size.width,
+          maxWidth: child.size.width,
+          minHeight: size.height,
+          maxHeight: size.height + _relayoutSlack,
+        ),
         parentUsesSize: true,
       );
     }

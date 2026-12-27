@@ -177,7 +177,7 @@ MenuEntry repositoryEntry(AppController c, String url) =>
     MenuEntry('仓库地址', icon: AppIcons.externalLink, onPress: () => c.open(url));
 
 MenuEntry hideEntry(AppController c, String key) => MenuEntry(
-  c.isSchemeDeployed(key) ? '隐藏方案 · 已部署的方案不能隐藏' : '隐藏方案',
+  '隐藏方案',
   icon: AppIcons.eyeOff,
   onPress: c.canHideScheme(key)
       ? () async {

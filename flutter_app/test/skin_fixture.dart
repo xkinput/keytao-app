@@ -47,6 +47,8 @@ class SkinCore extends ShotCore {
   final themes = [
     for (final theme in _capture['themes'] as List) SkinTheme._preset(theme),
   ];
+
+  /// A theme without values of its own, so every field can be told apart.
   String current = 'keytao.default';
 
   /// The calls that change a theme, such as `apply keytao.calm`.
@@ -67,6 +69,17 @@ class SkinCore extends ShotCore {
 
   /// Whether an imported theme has the name of another one.
   bool conflict = false;
+
+  /// Sample import payload for screenshot tests.
+  String importId = 'my.import';
+  String importName = '海盐';
+  String? importBaseId;
+  String? importAccent;
+  int? importRadius;
+  String? importRenamedFrom;
+  List<String> importDropped = const [];
+  List<String> importClamped = const ['pc.panel.cornerRadius'];
+  List<String> importUnknown = const ['pc.panel.glow'];
 
   /// Set to keep the change of a theme waiting.
   Completer<void>? hold;
@@ -96,13 +109,17 @@ class SkinCore extends ShotCore {
   /// Adds a theme of the user and returns it.
   SkinTheme fork(SkinTheme from, {String? name}) {
     final id = 'my.${themes.length}';
+    final label = name ?? '${from.name}（副本）';
     final copy = SkinTheme(
       id,
-      name ?? '${from.name} 副本',
+      label,
       _copy(from.source)
         ..['meta']['id'] = id
-        ..['meta']['name'] = name ?? '${from.name} 副本',
-      from.looks,
+        ..['meta']['name'] = label,
+      {
+        for (final look in const ['light', 'dark'])
+          look: _copy(from.looks[look] as Map<String, dynamic>),
+      },
       builtIn: false,
     );
     themes.add(copy);
@@ -131,22 +148,51 @@ class SkinCore extends ShotCore {
       case #crateApiCorePreviewThemeImport:
         return Future.value(
           ThemeImportPreviewDto(
-            id: 'my.import',
-            name: '海盐',
+            id: importId,
+            name: importName,
             canOverwrite: conflict,
             conflict: conflict,
           ),
         );
       case #crateApiCoreImportTheme:
         return _call('import', () {
-          current = fork(theme, name: '海盐').id;
+          final base = importBaseId != null ? find(importBaseId!) : theme;
+          final created = fork(base, name: importName);
+          if (importAccent != null) {
+            for (final look in const ['base', 'light', 'dark']) {
+              _write(
+                created.source,
+                look,
+                'common.accentColor',
+                jsonEncode(importAccent),
+              );
+            }
+          }
+          if (importRadius != null) {
+            for (final look in const ['base', 'light', 'dark']) {
+              _write(
+                created.source,
+                look,
+                'common.cornerRadius',
+                jsonEncode(importRadius),
+              );
+              _write(
+                created.source,
+                look,
+                'pc.panel.cornerRadius',
+                jsonEncode(importRadius),
+              );
+            }
+          }
+          current = created.id;
           return ThemeImportResultDto(
-            id: current,
-            name: '海盐',
+            id: importRenamedFrom != null ? importId : current,
+            name: importName,
             disposition: 'imported',
-            dropped: const [],
-            clamped: const ['pc.panel.cornerRadius'],
-            unknown: const ['pc.panel.glow'],
+            renamedFrom: importRenamedFrom,
+            dropped: importDropped,
+            clamped: importClamped,
+            unknown: importUnknown,
             warnings: const [],
           );
         });
@@ -176,7 +222,77 @@ class SkinCore extends ShotCore {
           ),
         );
       case #crateApiCoreSetImeUiSettings:
-        return _call('settings', () => settings!);
+        return _call('settings', () {
+          final now = settings!;
+          final accent = args[#accentColor] as String?;
+          final bg = args[#backgroundColor] as String? ?? now.backgroundColor;
+          final radius = args[#cornerRadius] as double?;
+          final changedFields = args[#changedFields] as int?;
+          final bgChanged =
+              changedFields != null && (changedFields & 2) != 0;
+          final radiusChanged =
+              changedFields != null && (changedFields & 1) != 0;
+          if (accent != null || bgChanged || radiusChanged) {
+            if (theme.builtIn) current = fork(theme).id;
+            if (accent != null) {
+              for (final look in const ['base', 'light', 'dark']) {
+                _write(
+                  theme.source,
+                  look,
+                  'common.accentColor',
+                  jsonEncode(accent),
+                );
+              }
+            }
+            if (bgChanged) {
+              for (final look in const ['base', 'light', 'dark']) {
+                _write(
+                  theme.source,
+                  look,
+                  'common.backgroundColor',
+                  bg.isEmpty ? null : jsonEncode(bg),
+                );
+              }
+            }
+            if (radiusChanged) {
+              for (final look in const ['base', 'light', 'dark']) {
+                _write(
+                  theme.source,
+                  look,
+                  'common.cornerRadius',
+                  radius == null ? null : jsonEncode(radius),
+                );
+                _write(
+                  theme.source,
+                  look,
+                  'pc.panel.cornerRadius',
+                  radius == null ? null : jsonEncode(radius),
+                );
+              }
+            }
+          }
+          settings = ImeUiSettingsDto(
+            colorScheme:
+                args[#colorScheme] as UiColorSchemeDto? ?? now.colorScheme,
+            effectiveColorScheme: now.effectiveColorScheme,
+            orientation:
+                args[#orientation] as PanelOrientationDto? ?? now.orientation,
+            embeddedComposition: now.embeddedComposition,
+            hideCandidatePanel: now.hideCandidatePanel,
+            showTrayModeIndicator: now.showTrayModeIndicator,
+            effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
+            accentColor: accent ?? now.accentColor,
+            accentColorOverride: accent ?? _accentOverride(),
+            cornerRadius: radiusChanged ? radius : now.cornerRadius,
+            backgroundColor: bgChanged ? bg : now.backgroundColor,
+            fontSize: args[#fontSize] as double? ?? now.fontSize,
+            candidatePanelMaxWidth: now.candidatePanelMaxWidth,
+            themeExists: now.themeExists,
+            themePath: now.themePath,
+            message: now.message,
+          );
+          return currentUiSettings();
+        });
       case #crateApiCoreApplyTheme:
         final id = text(#id);
         return _call('apply $id', () {
@@ -200,34 +316,13 @@ class SkinCore extends ShotCore {
         final id = text(#id);
         return _call('delete $id', () {
           themes.removeWhere((theme) => theme.id == id);
-          if (current == id) current = 'keytao.default';
+          if (current == id) current = 'keytao.standard';
         });
       case #crateApiCoreGetImeUiSettings:
-        final now = settings!;
         // Never the same object, as from the core.
-        return Future.value(
-          ImeUiSettingsDto(
-            colorScheme: now.colorScheme,
-            effectiveColorScheme: now.effectiveColorScheme,
-            orientation: now.orientation,
-            embeddedComposition: now.embeddedComposition,
-            hideCandidatePanel: now.hideCandidatePanel,
-            showTrayModeIndicator: now.showTrayModeIndicator,
-            effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
-            // Of the theme, as the core says.
-            accentColor: switch (theme.looks['light']['ui']['accentColor']) {
-              null => now.accentColor,
-              final accent => _hex(accent).substring(0, 7).toUpperCase(),
-            },
-            cornerRadius: now.cornerRadius,
-            backgroundColor: now.backgroundColor,
-            fontSize: now.fontSize,
-            candidatePanelMaxWidth: now.candidatePanelMaxWidth,
-            themeExists: now.themeExists,
-            themePath: now.themePath,
-            message: now.message,
-          ),
-        );
+        return Future.value(currentUiSettings());
+      case #crateApiCoreSystemFontPath:
+        return Future<String?>.value(null);
       case #crateApiCoreGetThemeEditor:
         return Future.value(jsonEncode(editor()));
       case #crateApiCoreUpdateThemeEditor:
@@ -252,6 +347,50 @@ class SkinCore extends ShotCore {
 
   /// Set by the controller.
   ImeUiSettingsDto? settings;
+
+  String? _accentOverride() {
+    if (theme.builtIn &&
+        const {
+          'keytao.standard',
+          'keytao.system',
+          'keytao.material-you',
+        }.contains(theme.id)) {
+      return null;
+    }
+    final own =
+        (theme.source['common'] as Map?)?['accentColor'] as String? ??
+        (theme.source['light'] as Map?)?['common']?['accentColor'] as String?;
+    return own?.toUpperCase();
+  }
+
+  ImeUiSettingsDto currentUiSettings() {
+    final now = settings!;
+    final resolved = resolve(theme.source, false);
+    final accent = switch (resolved['ui']['accentColor']) {
+      null => now.accentColor,
+      final value => _hex(value).substring(0, 7).toUpperCase(),
+    };
+    final ownRadius =
+        ((theme.source['common'] as Map?)?['cornerRadius'] as num?)?.toDouble();
+    return ImeUiSettingsDto(
+      colorScheme: now.colorScheme,
+      effectiveColorScheme: now.effectiveColorScheme,
+      orientation: now.orientation,
+      embeddedComposition: now.embeddedComposition,
+      hideCandidatePanel: now.hideCandidatePanel,
+      showTrayModeIndicator: now.showTrayModeIndicator,
+      effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
+      accentColor: accent,
+      accentColorOverride: _accentOverride(),
+      cornerRadius: ownRadius ?? now.cornerRadius,
+      backgroundColor: now.backgroundColor,
+      fontSize: now.fontSize,
+      candidatePanelMaxWidth: now.candidatePanelMaxWidth,
+      themeExists: now.themeExists,
+      themePath: now.themePath,
+      message: now.message,
+    );
+  }
 
   Map<String, dynamic> editor() => {
     // A copy, as from the core.
@@ -310,6 +449,9 @@ class SkinCore extends ShotCore {
       apply({'mobile': layer['mobile']}, look);
       if (layer['common'] case {'accentColor': final String accent}) {
         look['ui']['accentColor'] = _rgba(accent);
+      }
+      if (layer['common'] case {'cornerRadius': final num radius}) {
+        look['panel']['cornerRadius'] = radius.toDouble();
       }
       if (layer['common'] case {'font': final Map font}) {
         look['font'] = <String, dynamic>{
@@ -434,6 +576,11 @@ class SkinController extends ShotController {
   }
   final SkinCore core;
 
+  void selectTheme(String id) {
+    activeThemeId = core.current = id;
+    uiSettings = core.currentUiSettings();
+  }
+
   @override
   final BridgeInfo info;
 
@@ -489,6 +636,19 @@ class SkinController extends ShotController {
 
   /// Set to make the editor fail to open.
   String? editorError;
+
+  /// Non-null while startup is still loading.
+  String? loadingStatus;
+
+  @override
+  String? get startupStatus => loadingStatus ?? super.startupStatus;
+
+  /// Optional list of fonts for the font picker.
+  List<SystemFontFamilyDto>? systemFonts;
+
+  @override
+  Future<List<SystemFontFamilyDto>> listSystemFontFamilies() async =>
+      systemFonts ?? await super.listSystemFontFamilies();
 
   @override
   Future<Map<String, dynamic>> getThemeEditor() async =>

@@ -107,7 +107,7 @@ class SystemFontCatalog {
         'path': path,
       });
     } on MissingPluginException {
-      return family;
+      return null;
     }
   }
 }
@@ -158,7 +158,7 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   /// what the title, the field and the button of the dialog leave.
   double _height(BuildContext context) {
     final media = MediaQuery.of(context);
-    final taken = AppDensity.of(context).isTouch ? 212 : 268;
+    final taken = AppDensity.of(context).isTouch ? 172 : 223;
     return math.max(
       160,
       media.size.height -
@@ -179,7 +179,9 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
       ringInside: true,
       onPress: () => Navigator.pop(context, family),
       builder: (context, state) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
+        padding: EdgeInsets.symmetric(
+          horizontal: AppDensity.of(context).isTouch ? AppSpace.s4 : 0,
+        ),
         decoration: AppDecoration(
           color: state == PressState.hovered || state == PressState.pressed
               ? palette.control
@@ -205,8 +207,8 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
             if (chosen)
               Icon(
                 AppIcons.check,
-                size: AppIconSize.normal,
-                color: palette.accentUi,
+                size: AppDensity.of(context).icon,
+                color: palette.muted,
               ),
           ],
         ),
@@ -218,7 +220,7 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   Widget build(BuildContext context) => Column(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s12,
+    spacing: AppSpace.s16,
     children: [
       AppSearchField(
         label: '搜索字体',

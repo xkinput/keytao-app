@@ -13,21 +13,6 @@ import 'scheme_view.dart';
 /// Easy English, 万象 and the other pinyin schemes, which have their own way
 /// of installing.
 Map<String, SchemeView Function(BuildContext)> addonViews(AppController c) => {
-  'easy_en': (context) => _view(
-    context,
-    c,
-    key: 'easy_en',
-    title: schemeDisplayName('easy_en'),
-    status: c.addon,
-    hasUpdate: c.addonHasUpdate,
-    latestVersion: c.addonLatestVersion,
-    installLabel: c.showAddonInstall ? c.addonButtonLabel : null,
-    install: c.canInstallAddon ? c.installAddon : null,
-    uninstall: () => c.canUninstallAddon ? c.uninstallAddon : null,
-    running: c.isManagingAddon,
-    percent: c.addonProgress?.percent,
-    error: c.addonError,
-  ),
   'wanxiang': (context) => _view(
     context,
     c,
@@ -61,6 +46,21 @@ Map<String, SchemeView Function(BuildContext)> addonViews(AppController c) => {
       percent: slot.progress?.percent,
       error: slot.error,
     ),
+  'easy_en': (context) => _view(
+    context,
+    c,
+    key: 'easy_en',
+    title: schemeDisplayName('easy_en'),
+    status: c.addon,
+    hasUpdate: c.addonHasUpdate,
+    latestVersion: c.addonLatestVersion,
+    installLabel: c.showAddonInstall ? c.addonButtonLabel : null,
+    install: c.canInstallAddon ? c.installAddon : null,
+    uninstall: () => c.canUninstallAddon ? c.uninstallAddon : null,
+    running: c.isManagingAddon,
+    percent: c.addonProgress?.percent,
+    error: c.addonError,
+  ),
 };
 
 Future<void> _installWanxiang(BuildContext context, AppController c) async {
@@ -164,7 +164,11 @@ SchemeView _view(
           busyAction(AppStrings.deploying)
         else if (installed && !inUse && !queued)
           (
-            label: isEnglish && c.prefersLibjd ? '切换至 Rime 使用' : '使用',
+            label: isEnglish && c.prefersLibjd
+                ? '切换至 Rime 使用'
+                : c.prefersLibjd && !c.usesImportedLibjd(key)
+                ? AppStrings.deploy
+                : '使用',
             icon: AppIcons.playerPlay,
             busy: false,
             onPress: c.busy ? null : () => c.switchPackage(key),

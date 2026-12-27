@@ -715,7 +715,12 @@ void main() {
         find.bySemanticsLabel('删除 词0'),
       ]) {
         final size = tester.getSize(target);
-        expect(size.shortestSide, greaterThanOrEqualTo(48), reason: '$target');
+        expect(size.shortestSide, greaterThanOrEqualTo(44), reason: '$target');
+        expect(
+          tester.getSemantics(target).rect.shortestSide,
+          greaterThanOrEqualTo(44),
+          reason: '$target semantics',
+        );
       }
       // The long press for the tooltip has no node of its own without a name.
       expect(

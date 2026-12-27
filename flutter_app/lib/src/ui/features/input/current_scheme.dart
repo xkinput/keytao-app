@@ -18,18 +18,30 @@ class CurrentSchemeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
+    final palette = AppPalette.of(context);
     final notes = _notes(context);
-    final engine = c.libjd?.available == true || c.prefersLibjd
-        ? Segmented<String>(
-            key: const ValueKey('current-engine-selector'),
-            label: '切换引擎，${c.prefersLibjd ? 'ime-jd' : 'Rime'}',
-            options: const {'rime': 'Rime', 'libjd_engine': 'ime-jd'},
-            value: c.inputEngine,
-            onChanged: c.busy || c.libjd?.available != true
-                ? null
-                : (engine) {
-                    if (engine != c.inputEngine) c.setInputEngine(engine);
-                  },
+    final going = c.busy || c.startupStatus != null;
+    final libjdReady = c.libjd?.available == true;
+    final engine = libjdReady || c.prefersLibjd
+        ? PaletteScope(
+            palette: AppPalette.resolve(palette.brightness, glass: false),
+            child: Segmented<String>(
+              key: const ValueKey('current-engine-selector'),
+              label: '切换引擎，${c.prefersLibjd ? 'ime-jd' : 'Rime'}',
+              options: const {'rime': 'Rime', 'libjd_engine': 'ime-jd'},
+              value: c.inputEngine,
+              disabled: libjdReady ? const {} : const {'libjd_engine'},
+              onChanged:
+                  // Rime stays within reach without a scheme or an ime-jd engine.
+                  going || (!c.activeSchemeDownloaded && !c.prefersLibjd)
+                  ? null
+                  : (engine) {
+                      if (engine != c.inputEngine &&
+                          (engine == 'rime' || libjdReady)) {
+                        c.setInputEngine(engine);
+                      }
+                    },
+            ),
           )
         : null;
     // With large text on a narrow phone it needs a line of its own.
@@ -39,9 +51,19 @@ class CurrentSchemeCard extends StatelessWidget {
     return AppCard(
       key: const ValueKey('workbench-current-card'),
       look: CardLook.hero,
-      title: '当前方案',
-      trailing: [if (!short) ?engine],
       children: [
+        Row(
+          spacing: AppSpace.s8,
+          children: [
+            Expanded(
+              child: Semantics(
+                header: true,
+                child: const Text('当前方案', style: AppType.strong),
+              ),
+            ),
+            if (!short) ?engine,
+          ],
+        ),
         if (short && engine != null)
           Align(alignment: AlignmentDirectional.centerStart, child: engine),
         if (WidthClass.of(context) >= WidthClass.medium)
@@ -73,7 +95,7 @@ class CurrentSchemeCard extends StatelessWidget {
               ActionBar(children: _buttons(context)),
             ],
           ),
-        for (final note in notes) _Part(child: note),
+        for (final note in notes) _Part(tight: note is _Offer, child: note),
       ],
     );
   }
@@ -82,8 +104,14 @@ class CurrentSchemeCard extends StatelessWidget {
     final c = controller;
     final locale = Localizations.localeOf(context);
     final installed = c.activeSchemeDownloaded;
+    final starting = c.startupStatus != null;
     final deploying = c.isDeploying || (c.busy && c.hasPackageDeployProgress);
-    final settingsOff = c.busyOutsideDeployment || c.rimeSyncLoading;
+    final deployingCurrent =
+        deploying &&
+        (c.deployingSchemeKey == null ||
+            c.deployingSchemeKey == c.activeSchemeKey);
+    final settingsOff =
+        c.busyOutsideDeployment || c.rimeSyncLoading || starting || !installed;
     return [
       if (c.info.platform == BridgePlatform.macOs) ...[
         AppButton(
@@ -93,7 +121,9 @@ class CurrentSchemeCard extends StatelessWidget {
           key: const ValueKey('rime-sync-button'),
           icon: AppIcons.refresh,
           busy: c.rimeSyncing,
-          onPress: c.busy || c.rimeSyncLoading ? null : c.syncRimeUserData,
+          onPress: c.busy || starting || c.rimeSyncLoading || !installed
+              ? null
+              : c.syncRimeUserData,
         ),
         AppIconButton(
           AppIcons.adjustmentsHorizontal,
@@ -107,16 +137,18 @@ class CurrentSchemeCard extends StatelessWidget {
           AppStrings.openDirectory,
           key: const ValueKey('input-open-directory-button'),
           icon: AppIcons.folderOpen,
-          onPress: c.busyOutsideDeployment ? null : c.openActiveSchemeDirectory,
+          onPress: c.busyOutsideDeployment || starting || !installed
+              ? null
+              : c.openActiveSchemeDirectory,
         ),
       AppButton(
-        deploying ? AppStrings.deploying : AppStrings.deploy,
+        deployingCurrent ? AppStrings.deploying : AppStrings.deploy,
         key: const ValueKey('input-deploy-button'),
         icon: AppIcons.playerPlay,
         rank: _deployNeeded(c) ? ButtonRank.primary : ButtonRank.secondary,
-        busy: deploying,
-        semanticsLabel: deploying ? null : c.deployTooltip,
-        onPress: !c.busy && installed ? c.deploy : null,
+        busy: deployingCurrent,
+        semanticsLabel: deployingCurrent ? null : c.deployTooltip,
+        onPress: !c.busy && !starting && installed ? c.deploy : null,
       ),
     ];
   }
@@ -132,12 +164,24 @@ class CurrentSchemeCard extends StatelessWidget {
   /// Everything that comes and goes below the name.
   List<Widget> _notes(BuildContext context) {
     final c = controller;
+    final ink = AppPalette.of(context).ink;
     final failure = c.startupError ?? c.migrationError;
     return [
       if (c.showsActiveDeploySteps)
         _DeploySteps(c)
       else if (c.startupStatus case final label?)
-        StatusLine(label, busy: true),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s8,
+          children: [
+            if (label != '正在读取本机配置')
+              const StatusLine(
+                '正在读取本机配置',
+                icon: AppIcons.circleCheck,
+              ),
+            StatusLine(label, busy: true),
+          ],
+        ),
       if (c.isImportingLibjd)
         AppProgress(
           label: c.installProgress?.message ?? c.progress,
@@ -148,7 +192,11 @@ class CurrentSchemeCard extends StatelessWidget {
         ),
       if (failure != null)
         _Offer(
-          text: StatusLine.error(failure),
+          text: StatusLine.error(
+            failure,
+            iconSize: AppIconSize.normal,
+            textColor: ink,
+          ),
           actions: [
             c.startupError != null
                 ? AppButton(
@@ -205,7 +253,7 @@ class CurrentSchemeCard extends StatelessWidget {
   }
 }
 
-/// The name, which is the menu of all schemas, with state, version and source.
+/// The name, which is the menu of all schemas, with state and version.
 class _Heading extends StatelessWidget {
   const _Heading(this.controller);
   final AppController controller;
@@ -216,7 +264,6 @@ class _Heading extends StatelessWidget {
     final palette = AppPalette.of(context);
     final package = c.installedPackageFor(c.activeSchemeKey);
     final version = _version(package);
-    final source = downloadSources[package?.source];
     final status = _status();
     final name =
         c.currentSchemaName ??
@@ -232,84 +279,179 @@ class _Heading extends StatelessWidget {
     final caption = name == null ? null : status;
     final syncError = c.rimeSyncError ?? c.rimeSyncSettings?.lastSyncError;
     final lastSync = c.rimeSyncSettings?.lastSyncAt.toInt() ?? 0;
-    final sync = c.info.platform == BridgePlatform.macOs && !c.rimeSyncing;
+    final sync =
+        c.activeSchemeDownloaded &&
+        c.info.platform == BridgePlatform.macOs &&
+        !c.rimeSyncing;
+    final wide = WidthClass.of(context) >= WidthClass.expanded;
+    final dot = caption == null
+        ? null
+        : DefaultTextStyle.merge(
+            style: TextStyle(color: palette.ink),
+            child: StatusDot(caption, tone: Tone.warning),
+          );
+    final hasMeta =
+        c.activeSchemeDownloaded &&
+        (caption != null ||
+            (version != null && version.isNotEmpty) ||
+            (sync && (syncError != null || lastSync != 0)));
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _nameMenu(title, caption),
-        DefaultTextStyle.merge(
-          style: AppType.body
-              .merge(AppType.tabular)
-              .copyWith(color: palette.muted),
-          child: Wrap(
-            spacing: AppSpace.s16,
-            children: [
-              if (caption != null) StatusDot(caption, tone: Tone.warning),
-              if (version != null && version.isNotEmpty)
-                Text(version.startsWith('v') ? version : 'v$version'),
-              if (source != null) Text('来自 $source'),
-              if (sync && syncError == null && lastSync != 0)
-                Text(
-                  AppStrings.syncLastAt(
-                    Localizations.localeOf(context),
-                    DateTime.fromMillisecondsSinceEpoch(lastSync),
-                  ),
+        _nameMenu(context, title, caption),
+        if (hasMeta)
+          DefaultTextStyle.merge(
+            style: AppType.body
+                .merge(AppType.tabular)
+                .copyWith(color: palette.muted),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (dot != null && !wide) dot,
+                Wrap(
+                  spacing: AppSpace.s16,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (dot != null && wide) dot,
+                    if (version != null && version.isNotEmpty)
+                      Text(version.startsWith('v') ? version : 'v$version'),
+                    if (sync && syncError != null)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: AppSpace.s8,
+                        children: [
+                          Icon(
+                            AppIcons.alertCircle,
+                            size: AppIconSize.small,
+                            color: palette.error,
+                          ),
+                          Flexible(
+                            child: SelectionArea(
+                              child: Text(
+                                syncError,
+                                style: TextStyle(color: palette.ink),
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    else if (sync && lastSync != 0)
+                      Text(
+                        AppStrings.syncLastAt(
+                          Localizations.localeOf(context),
+                          DateTime.fromMillisecondsSinceEpoch(lastSync),
+                        ),
+                      ),
+                  ],
                 ),
-            ],
+              ],
+            ),
           ),
-        ),
-        if (sync && syncError != null) StatusLine.error(syncError),
       ],
     );
   }
 
-  Widget _nameMenu(String title, String? caption) {
+  Widget _nameMenu(BuildContext context, String title, String? caption) {
     final c = controller;
     final choices = schemaChoices(c);
-    return AppMenu(
-      groups: [choices],
-      trigger:
-          (context, {required open, required toggle, required focusNode}) =>
-              Pressable(
-                key: const ValueKey('current-schema-selector'),
-                label: ['切换方案', title, ?caption].join('，'),
-                expanded: open,
-                focusNode: focusNode,
-                bounce: false,
-                onPress: c.busy || choices.isEmpty
-                    ? null
-                    : () {
-                        c.refreshSchemas();
-                        toggle();
-                      },
-                builder: (context, state) => ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: AppSpace.s8,
-                    children: [
-                      Flexible(
-                        child: Text(
-                          title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppType.display,
-                          strutStyle: AppType.displayStrut,
-                        ),
+    if (choices.isEmpty) {
+      return KeyedSubtree(
+        key: const ValueKey('current-schema-selector'),
+        child: Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: AppType.display,
+          strutStyle: AppType.displayStrut,
+        ),
+      );
+    }
+    Widget trigger(
+      BuildContext context, {
+      required bool open,
+      required VoidCallback onPress,
+      FocusNode? focusNode,
+    }) => Pressable(
+      key: const ValueKey('current-schema-selector'),
+      label: ['切换方案', title, ?caption].join('，'),
+      expanded: open,
+      focusNode: focusNode,
+      bounce: false,
+      onPress: c.busy || c.startupStatus != null ? null : onPress,
+      builder: (context, _) => ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: [
+            Flexible(
+              child: Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: AppType.display,
+                strutStyle: AppType.displayStrut,
+              ),
+            ),
+            Icon(
+              AppIcons.chevronDown,
+              size: AppIconSize.large,
+              color: AppPalette.of(context).ink,
+            ),
+          ],
+        ),
+      ),
+    );
+    final sheet =
+        AppDensity.of(context).isTouch &&
+        WidthClass.of(context) == WidthClass.compact;
+    if (sheet) {
+      return trigger(
+        context,
+        open: false,
+        onPress: () {
+          c.refreshSchemas();
+          showAppDialog<void>(
+            context,
+            builder: (sheetContext) => ListenableBuilder(
+              listenable: c,
+              builder: (_, _) => DialogPane(
+                title: '切换方案',
+                child: MenuLines(
+                  entries: [
+                    for (final choice in schemaChoices(c))
+                      MenuEntry(
+                        choice.label,
+                        checked: choice.checked,
+                        onPress: choice.onPress == null
+                            ? null
+                            : () {
+                                Navigator.pop(sheetContext);
+                                choice.onPress!();
+                              },
                       ),
-                      if (choices.isNotEmpty)
-                        Icon(
-                          AppIcons.chevronDown,
-                          size: AppIconSize.large,
-                          color: state == PressState.disabled
-                              ? AppPalette.of(context).unselected
-                              : AppPalette.of(context).ink,
-                        ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
+            ),
+          );
+        },
+      );
+    }
+    return AppMenu(
+      groups: [choices],
+      trigger: (context, {required open, required toggle, required focusNode}) =>
+          trigger(
+            context,
+            open: open,
+            focusNode: focusNode,
+            onPress: () {
+              c.refreshSchemas();
+              toggle();
+            },
+          ),
     );
   }
 
@@ -334,14 +476,17 @@ class _Heading extends StatelessWidget {
 
   String? _status() {
     final c = controller;
-    final deployment = c.packageDeployLabel(
-      c.deployingSchemeKey ?? c.activeSchemeKey,
-    );
+    final deployingCurrent =
+        c.deployingSchemeKey == null ||
+        c.deployingSchemeKey == c.activeSchemeKey;
+    final deployment = deployingCurrent
+        ? c.packageDeployLabel(c.deployingSchemeKey ?? c.activeSchemeKey)
+        : null;
     return switch (c) {
       _ when c.isImportingLibjd => '转换中',
       _ when deployment != null => deployment,
       _ when c.isSwitchingInput => '切换中',
-      _ when c.isDeploying => AppStrings.packageDeploying,
+      _ when c.isDeploying && deployingCurrent => AppStrings.packageDeploying,
       _ when c.startupError != null => '启动失败',
       _ when c.isUsingLibjd => null,
       _ when c.local == null => AppStrings.checking,
@@ -356,12 +501,13 @@ class _Heading extends StatelessWidget {
 
 /// A line above says that this belongs to the card, not to the name.
 class _Part extends StatelessWidget {
-  const _Part({required this.child});
+  const _Part({this.tight = false, required this.child});
+  final bool tight;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.only(top: AppSpace.s12),
+    padding: EdgeInsets.only(top: tight ? AppSpace.s4 : AppSpace.s12),
     decoration: BoxDecoration(
       border: Border(top: BorderSide(color: AppPalette.of(context).line)),
     ),
@@ -400,30 +546,36 @@ class _DeploySteps extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s8,
-    children: [
-      for (final step in controller.deploySteps)
-        switch (step.state) {
-          DeployStepState.ok => StatusLine(
-            step.message,
-            tone: Tone.success,
-            icon: AppIcons.circleCheck,
-          ),
-          DeployStepState.failed => StatusLine(
-            step.message,
-            tone: Tone.error,
-            icon: AppIcons.circleX,
-          ),
-          DeployStepState.neutral => StatusLine(
-            step.message,
-            icon: AppIcons.refresh,
-            busy:
-                controller.isDeploying &&
-                identical(step, controller.deploySteps.last),
-          ),
-        },
-    ],
-  );
+  Widget build(BuildContext context) {
+    final firstNeutral = controller.deploySteps.indexWhere(
+      (step) => step.state == DeployStepState.neutral,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s8,
+      children: [
+        for (final (index, step) in controller.deploySteps.indexed)
+          switch (step.state) {
+            DeployStepState.ok => StatusLine(
+              step.message,
+              tone: Tone.success,
+              icon: AppIcons.circleCheck,
+            ),
+            DeployStepState.failed => StatusLine(
+              step.message,
+              tone: Tone.error,
+              icon: AppIcons.circleX,
+              textColor: AppPalette.of(context).ink,
+            ),
+            DeployStepState.neutral => StatusLine(
+              step.message,
+              icon: index == firstNeutral
+                  ? AppIcons.refresh
+                  : AppIcons.clockHour4,
+              busy: controller.isDeploying && index == firstNeutral,
+            ),
+          },
+      ],
+    );
+  }
 }
