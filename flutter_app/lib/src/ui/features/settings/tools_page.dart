@@ -3,8 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
-import '../../mobile_toolbar_editor.dart';
-import 'keyboard_preview.dart' show previewSchemeName, savedPreviewTheme;
+import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'phone_pages.dart' show SettingsSubPage;
 import 'setting_fields.dart';
 import 'voice_section.dart';
@@ -19,33 +18,19 @@ class ToolsPage extends StatelessWidget {
   Widget build(BuildContext context) => SettingsSubPage(
     title: title,
     children: [
-      _toolbar(context),
+      SettingGroup(
+        children: [
+          SettingTile.action(
+            label: '候选工具栏',
+            value: '皮肤与键盘',
+            onPress: () => openSkin(controller, SkinTab.keyboard),
+          ),
+        ],
+      ),
       _clipboard(),
       VoiceSection(controller: controller),
     ],
   );
-
-  Widget _toolbar(BuildContext context) {
-    final c = controller;
-    return SettingGroup(
-      title: '候选工具栏',
-      children: [
-        SettingTile.action(
-          key: const ValueKey('mobile-toolbar-editor-button'),
-          label: '自定义工具栏',
-          description: mobileToolbarSummary(c.mobileToolbarButtons),
-          onPress: KeyboardFields(c).enabled
-              ? () => showMobileToolbarEditor(
-                  context,
-                  controller: c,
-                  previewTheme: savedPreviewTheme(context, c),
-                  schemeName: previewSchemeName(c),
-                )
-              : null,
-        ),
-      ],
-    );
-  }
 
   Widget _clipboard() {
     final fields = KeyboardFields(controller);
