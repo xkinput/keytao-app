@@ -616,6 +616,7 @@ void main() {
       expect(find.text('练习输入'), findsOneWidget);
 
       await tester.ensureVisible(find.text('AI 使用引导'));
+      await tester.pump();
       await tester.tap(find.text('AI 使用引导'));
       await tester.pumpAndSettle();
       expect(find.text('练习输入'), findsNothing);
@@ -970,14 +971,14 @@ void main() {
 
     // Switching to AI tab hides the global duplicate banner while keeping the tab indicator.
     controller.selectPage(AppPage.ai);
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsNothing);
     expect(find.byKey(const ValueKey('ai-quota-exhausted-indicator')), findsOneWidget);
     expect(find.text('本月 AI 额度已用完'), findsOneWidget);
 
     // Dismissing on another tab hides the banner for the session until quota recovers.
     controller.selectPage(AppPage.input);
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('ai-quota-exhausted-banner')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('ai-quota-banner-dismiss')));
     await tester.pumpAndSettle();

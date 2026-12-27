@@ -116,6 +116,7 @@ void main() {
     expect(recordButton, findsOneWidget);
 
     await tester.ensureVisible(recordButton);
+    await tester.pump();
     await tester.tap(recordButton);
     await tester.pumpAndSettle();
 
@@ -230,6 +231,7 @@ void main() {
       const ValueKey('switcher-hotkey-record-button'),
     );
     await tester.ensureVisible(recordButton);
+    await tester.pump();
     await tester.tap(recordButton);
     await tester.pumpAndSettle();
 

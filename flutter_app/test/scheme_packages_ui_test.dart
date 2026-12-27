@@ -20,8 +20,11 @@ import 'package:keytao/src/rust/api/core.dart'
         WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart'
+    show AppButton, AppProgress;
 import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/login.dart' show showAccountDialog;
+import 'package:keytao/src/ui/notices.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/package_schema_selection.dart'
     show showLocalImportSchemaSelection;
@@ -379,6 +382,7 @@ Future<void> _pumpLibraryPage(WidgetTester tester, AppController controller) =>
 Future<void> _openAddSchemes(WidgetTester tester) async {
   final button = find.byKey(const ValueKey('add-scheme-button'));
   await tester.ensureVisible(button);
+  await tester.pump();
   await tester.tap(button);
   await tester.pumpAndSettle();
 }
@@ -466,6 +470,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(attempts, 1);
       await tester.ensureVisible(retry);
+      await tester.pump();
       await tester.tap(retry);
       await tester.pumpAndSettle();
       expect(attempts, 2);
@@ -551,6 +556,7 @@ void main() {
       _size(tester, const Size(1100, 1200));
       Future<void> select(String key, Finder menu) async {
         await tester.ensureVisible(menu);
+        await tester.pump();
         await tester.tap(menu);
         await tester.pumpAndSettle();
         final item = find.widgetWithText(FItem, AppStrings.selectSchemas);
@@ -696,6 +702,7 @@ void main() {
         await _pumpLibraryPage(tester, c);
         final all = find.byKey(const ValueKey('scheme-tag-all'));
         await tester.ensureVisible(all);
+        await tester.pump();
         await tester.tap(all);
         await tester.pumpAndSettle();
         final addonCards = find.byWidgetPredicate(
@@ -738,6 +745,7 @@ void main() {
               matching: find.widgetWithText(ActionButton, label),
             );
             await tester.ensureVisible(install);
+            await tester.pump();
             await tester.tap(install);
             await tester.pump(const Duration(seconds: 1));
             expect(c.actions.last, '$name:true');
@@ -749,6 +757,7 @@ void main() {
                 matching: find.widgetWithText(ActionButton, '使用'),
               );
               await tester.ensureVisible(use);
+              await tester.pump();
               await tester.tap(use);
               await tester.pumpAndSettle();
               expect(c.actions.last, 'activate:easy_en');
@@ -758,6 +767,7 @@ void main() {
               matching: find.byIcon(AppIcons.dots),
             );
             await tester.ensureVisible(more);
+            await tester.pump();
             await tester.tap(more);
             await tester.pumpAndSettle();
             final export = find.widgetWithText(FItem, '导出方案 ZIP');
@@ -827,6 +837,7 @@ void main() {
     await _pumpInputPage(tester, c);
     final variants = find.byKey(const ValueKey('wanxiang-variant-title'));
     await tester.ensureVisible(variants);
+    await tester.pump();
     await tester.tap(variants);
     await tester.pumpAndSettle();
     final base = find.byKey(const ValueKey('wanxiang-variant-base'));
@@ -859,6 +870,7 @@ void main() {
         );
         expect(more, findsOneWidget);
         await tester.ensureVisible(more);
+        await tester.pump();
         c.actions.clear();
         await tester.tap(more);
         await tester.pumpAndSettle();
@@ -872,6 +884,7 @@ void main() {
         c.actions.clear();
         final heading = find.descendant(of: card, matching: find.text(title));
         await tester.ensureVisible(heading);
+        await tester.pump();
         await tester.tap(
           heading,
           kind: PointerDeviceKind.mouse,
@@ -1140,24 +1153,34 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byIcon(AppIcons.user), findsOneWidget);
+    final heading = find.text('输入工作台');
+    expect(heading, findsOneWidget);
     final input = find.descendant(
       of: find.byKey(const ValueKey('workbench-trial-input')),
       matching: find.byType(EditableText),
     );
     await tester.ensureVisible(input);
+    await tester.pump();
     await tester.showKeyboard(input);
     tester.view.viewInsets = const FakeViewPadding(bottom: 320);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.byIcon(AppIcons.user), findsNothing);
+    // The header gives its room to the field.
+    expect(heading, findsNothing);
     expect(tester.widget<EditableText>(input).focusNode.hasFocus, isTrue);
-    final viewport = tester.getRect(find.byKey(const PageStorageKey('ime')));
+    final viewport = tester.getRect(
+      find
+          .descendant(
+            of: find.byKey(const PageStorageKey('ime')),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     expect(viewport.height, greaterThan(0));
     expect(viewport.bottom, lessThanOrEqualTo(55));
     tester.view.resetViewInsets();
     await tester.pumpAndSettle();
-    expect(find.byIcon(AppIcons.user), findsOneWidget);
+    expect(heading, findsOneWidget);
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
@@ -1208,6 +1231,7 @@ void main() {
     );
     final inputFocus = tester.widget<EditableText>(input).focusNode;
     await tester.ensureVisible(input);
+    await tester.pump();
     await tester.showKeyboard(input);
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     addTearDown(tester.view.resetViewInsets);
@@ -1985,6 +2009,7 @@ void main() {
     expect(tag('mine'), findsNothing);
     expect(wubi, findsNothing);
     await tester.ensureVisible(tag('all'));
+    await tester.pump();
     await tester.tap(tag('all'));
     await tester.pumpAndSettle();
     expect(wubi, findsOneWidget);
@@ -2101,6 +2126,7 @@ void main() {
         await _pumpInputPage(tester, c);
         final all = find.byKey(const ValueKey('scheme-tag-all'));
         await tester.ensureVisible(all);
+        await tester.pump();
         await tester.tap(all);
         await tester.pumpAndSettle();
         final schemeShelf = find.byKey(const ValueKey('scheme-shelf'));
@@ -2169,6 +2195,7 @@ void main() {
             .controller!;
         final next = find.byKey(const ValueKey('scheme-next'));
         await tester.ensureVisible(next);
+        await tester.pump();
         await tester.tap(next);
         await tester.pumpAndSettle();
         expect(schemesScroll.offset, greaterThan(0));
@@ -2176,6 +2203,7 @@ void main() {
         final previousOffset = schemesScroll.offset;
         final nextModel = find.byKey(const ValueKey('model-next'));
         await tester.ensureVisible(nextModel);
+        await tester.pump();
         await tester.tap(nextModel);
         await tester.pumpAndSettle();
         expect(modelsScroll.offset, greaterThan(0));
@@ -2209,6 +2237,7 @@ void main() {
           matching: find.byIcon(AppIcons.dots),
         );
         await tester.ensureVisible(gitMenu);
+        await tester.pump();
         await tester.tap(gitMenu);
         await tester.pumpAndSettle();
         expect(find.widgetWithText(FItem, '配置 Git 来源'), findsOneWidget);
@@ -2301,6 +2330,7 @@ void main() {
       await _openAddSchemes(tester);
       final add = find.byKey(const ValueKey('add-local-scheme'));
       await tester.ensureVisible(add);
+      await tester.pump();
       await tester.tap(add);
       await tester.pumpAndSettle();
       expect(
@@ -2375,6 +2405,7 @@ void main() {
     expect(find.text('20261103'), findsNothing);
     expect(find.text('非顶'), findsNothing);
     await tester.ensureVisible(find.text('星猫键道·顶功'));
+    await tester.pump();
     await tester.tap(find.text('星猫键道·顶功'));
     await tester.pumpAndSettle();
     expect(find.text('顶功'), findsOneWidget);
@@ -2428,11 +2459,11 @@ void main() {
       final banner = find.byType(SchemeUpdateBanner);
       final update = find.descendant(
         of: banner,
-        matching: find.widgetWithText(ActionButton, '更新'),
+        matching: find.widgetWithText(AppButton, '更新'),
       );
       final close = find.descendant(
         of: banner,
-        matching: find.byIcon(AppIcons.x),
+        matching: find.bySemanticsLabel('关闭'),
       );
       expect(banner, findsOneWidget);
       expect(
@@ -2442,10 +2473,6 @@ void main() {
       expect(
         find.descendant(of: banner, matching: find.text('→ v2')),
         findsOneWidget,
-      );
-      expect(
-        find.descendant(of: banner, matching: find.byType(FBadge)),
-        findsNothing,
       );
       expect(
         find.descendant(
@@ -2460,14 +2487,11 @@ void main() {
       c.busy = true;
       c.rebuild();
       await tester.pumpAndSettle();
-      expect(tester.widget<ActionButton>(update).onPress, isNull);
-      final closeButton = find.ancestor(
-        of: close,
-        matching: find.byType(FButton),
-      );
-      expect(tester.widget<FButton>(closeButton).onPress, isNull);
+      expect(tester.widget<AppButton>(update).onPress, isNull);
+      // Nobody can close it while something runs.
+      expect(close, findsNothing);
 
-      // While updating this scheme: shows 更新中 + determinate progress bar + message + cancel.
+      // While updating this scheme: message, percent, progress bar, cancel.
       c.operation = OperationKind.install;
       c.installingSchemeKey = 'keytao';
       c.installProgress = const InstallProgressDto(
@@ -2477,49 +2501,37 @@ void main() {
       );
       c.rebuild();
       await tester.pump();
+      final progress = find.descendant(
+        of: banner,
+        matching: find.byType(AppProgress),
+      );
+      expect(update, findsNothing);
+      expect(tester.widget<AppProgress>(progress).value, .42);
+      for (final text in ['正在下载键道6', '42%']) {
+        expect(
+          find.descendant(of: banner, matching: find.text(text)),
+          findsOneWidget,
+        );
+      }
       expect(
         find.descendant(
           of: banner,
-          matching: find.widgetWithText(ActionButton, '更新中 42%'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: banner,
-          matching: find.byType(FDeterminateProgress),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: banner, matching: find.text('正在下载键道6 42%')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: banner,
-          matching: find.widgetWithText(ActionButton, '取消'),
+          matching: find.widgetWithText(AppButton, '取消'),
         ),
         findsOneWidget,
       );
 
-      // While deploying after download: shows 部署中… + progress bar + deploy status.
+      // While deploying after the download: status and an endless bar.
       c.operation = OperationKind.deploy;
       c.deployingSchemeKey = 'keytao';
       c.installProgress = null;
       c.progress = '正在部署方案…';
       c.rebuild();
       await tester.pump();
+      expect(tester.widget<AppProgress>(progress).value, isNull);
       expect(
-        find.descendant(
-          of: banner,
-          matching: find.widgetWithText(ActionButton, '部署中…'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: banner, matching: find.byType(FProgress)),
-        findsOneWidget,
+        find.descendant(of: banner, matching: find.byType(AppButton)),
+        findsNothing,
       );
       expect(
         find.descendant(of: banner, matching: find.text('正在部署方案…')),
@@ -2621,6 +2633,7 @@ void main() {
       ..createSync(recursive: true);
     final open = find.byKey(const ValueKey('input-open-directory-button'));
     await tester.ensureVisible(open);
+    await tester.pump();
     await tester.tap(open);
     await tester.pumpAndSettle();
     expect(c.actions, ['open:${target.path}']);
@@ -2634,6 +2647,8 @@ void main() {
           .onPress,
       isNull,
     );
+    await tester.ensureVisible(open);
+    await tester.pump();
     await tester.tap(open);
     await tester.pump(const Duration(milliseconds: 120));
     expect(c.actions, ['open:${target.path}', 'open:${target.path}']);

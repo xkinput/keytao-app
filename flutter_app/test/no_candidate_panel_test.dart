@@ -188,6 +188,7 @@ void main() {
         );
 
         await tester.ensureVisible(hidden);
+        await tester.pump();
         await tester.tap(hidden);
         await tester.pumpAndSettle();
 
@@ -218,6 +219,7 @@ void main() {
 
         final horizontal = find.text('横排');
         await tester.ensureVisible(horizontal);
+        await tester.pump();
         await tester.tap(horizontal);
         await tester.pumpAndSettle();
 
@@ -272,6 +274,7 @@ void main() {
 
       for (final size in <int?>[10, 1, null]) {
         await tester.ensureVisible(pageSize);
+        await tester.pump();
         await tester.tap(pageSize);
         await tester.pumpAndSettle();
         final options = find.byWidgetPredicate(
@@ -289,6 +292,7 @@ void main() {
           matching: find.text(size?.toString() ?? '跟随方案'),
         );
         await tester.ensureVisible(option);
+        await tester.pump();
         await tester.tap(option);
         await tester.pumpAndSettle();
         expect(controller.candidatePageSize, size);
@@ -296,6 +300,7 @@ void main() {
       expect(controller.savedPageSizes, [10, 1, null]);
 
       await tester.ensureVisible(toggle);
+      await tester.pump();
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(controller.savedEmbedded, [true]);
@@ -303,6 +308,7 @@ void main() {
 
       final hidden = find.descendant(of: skin, matching: find.text('隐藏'));
       await tester.ensureVisible(hidden);
+      await tester.pump();
       await tester.tap(hidden);
       await tester.pumpAndSettle();
       expect(controller.uiSettings!.hideCandidatePanel, isTrue);
@@ -310,11 +316,13 @@ void main() {
       expect(tester.widget<SwitchSetting>(embedded).onChanged, isNull);
       expect(pageSize, findsOneWidget);
       await tester.ensureVisible(toggle);
+      await tester.pump();
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(controller.savedEmbedded, [true]);
 
       await tester.ensureVisible(find.text('竖排'));
+      await tester.pump();
       await tester.tap(find.text('竖排'));
       await tester.pumpAndSettle();
       expect(controller.savedValues, [true]);
@@ -325,6 +333,7 @@ void main() {
       expect(tester.widget<SwitchSetting>(embedded).onChanged, isNotNull);
 
       await tester.ensureVisible(toggle);
+      await tester.pump();
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(controller.savedEmbedded, [true, false]);

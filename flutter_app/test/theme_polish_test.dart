@@ -105,7 +105,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets('Mobile header uses compact Star pill while desktop keeps GitHub Star', (
+  testWidgets('Mobile header uses a short Star button while desktop keeps GitHub Star', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 1;
@@ -126,7 +126,8 @@ void main() {
     expect(mobStar, findsOneWidget);
     expect(find.text('Star'), findsOneWidget);
     expect(find.text('GitHub Star'), findsNothing);
-    expect(tester.getSize(mobStar).height, lessThanOrEqualTo(36));
+    // Large enough for a finger, and inside the 56 of the header.
+    expect(tester.getSize(mobStar).height, inInclusiveRange(44, 56));
 
     tester.view.physicalSize = const Size(1000, 800);
     final pcController = ViewController(BridgePlatform.macOs);

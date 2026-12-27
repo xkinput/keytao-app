@@ -4,16 +4,17 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/app/uninstaller.dart';
 import 'package:keytao/src/platform/android_host.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/about_page.dart';
-import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/about/about_page.dart';
+import 'package:keytao/src/ui/features/about/uninstall.dart';
+import 'package:keytao/src/ui/notices.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
-import 'package:material_ui/material_ui.dart' show TextButton;
 
 class _AboutCore implements RustLibApi {
   _AboutCore({this.installError = '安装请求已取消'});
@@ -71,9 +72,19 @@ class _AboutCore implements RustLibApi {
 }
 
 class _AboutController extends AppController {
-  _AboutController({required super.info});
+  // Without it an update link opens in the browser of the test machine.
+  _AboutController({required super.info})
+    : super(
+        runDesktopOpen: (_, arguments) async {
+          _opened.add(arguments.last);
+          return ProcessResult(0, 0, '', '');
+        },
+      ) {
+    _opened.clear();
+  }
 
-  final openedUrls = <String>[];
+  static final _opened = <String>[];
+  List<String> get openedUrls => _opened;
 
   @override
   Future<bool> open(String value) async {
@@ -92,13 +103,44 @@ class _PlayHost extends AndroidHost {
   Future<void> openUrl(String url) async => openedUrls.add(url);
 }
 
+Future<void> _mount(WidgetTester tester, AppController controller) async {
+  await tester.pumpWidget(
+    KeyTaoTheme(
+      platform: controller.info.platform,
+      home: ListenableBuilder(
+        listenable: controller,
+        builder: (_, _) => AboutPage(controller: controller),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+final _dialog = find.byType(DialogPane);
+
+Finder _row(String label) => find
+    .byWidgetPredicate(
+      (widget) => widget is SettingTile && widget.label == label,
+    )
+    .first;
+
+Finder _button(String text, {Finder? of}) {
+  final button = find.widgetWithText(AppButton, text);
+  return of == null ? button : find.descendant(of: of, matching: button);
+}
+
+AppButton _read(WidgetTester tester, Finder button) =>
+    tester.widget<AppButton>(button);
+
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
 void main() {
-  testWidgets('About version rows report updates and open their repositories', (
-    tester,
-  ) async {
-    final core = _AboutCore();
-    RustLib.initMock(api: core);
-    addTearDown(RustLib.dispose);
+  testWidgets('About shows the versions and opens every link', (tester) async {
     final controller =
         _AboutController(
             info: const BridgeInfo(
@@ -107,91 +149,84 @@ void main() {
               userRoot: '/isolated/keytao',
             ),
           )
+          ..versions = const ComponentVersionsDto(
+            appVersion: '1',
+            librimeVersion: '1.14.0',
+            openccVersion: '1.1.9',
+            dataDir: '/isolated/keytao',
+          )
           ..libjd = const LibjdStatusDto(
             available: false,
             installedVersion: 'v0.14.0',
           );
     addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      KeyTaoTheme(
-        platform: controller.info.platform,
-        home: FScaffold(
-          child: ListenableBuilder(
-            listenable: controller,
-            builder: (_, _) => AboutPage(controller: controller),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await _mount(tester, controller);
     expect(find.text('KeyTao 输入法'), findsOneWidget);
+    expect(find.text('v1'), findsOneWidget);
     expect(find.text('KeyTao 是支持 librime 与 libjd 的跨平台输入法'), findsOneWidget);
-    expect(find.text('KeyTao IM 版本'), findsOneWidget);
-    expect(find.text('libjd-engine 版本'), findsOneWidget);
-    expect(find.text('v0.14.0'), findsOneWidget);
-    expect(find.text('Developer'), findsOneWidget);
-    expect(find.text('Rea'), findsOneWidget);
-    expect(
-      tester.getTopLeft(find.text('Developer')).dy,
-      lessThan(tester.getTopLeft(find.text('平台')).dy),
-    );
-    expect(find.text('GitHub'), findsNothing);
-    expect(find.text('键道目录'), findsNothing);
-    final uninstallButton = find.byKey(const ValueKey('uninstall-keytao'));
-    await tester.ensureVisible(uninstallButton);
-    expect(uninstallButton, findsOneWidget);
-    await tester.tap(uninstallButton);
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('uninstall-clear-user-data')),
-      findsOneWidget,
-    );
-    await tester.tap(find.byKey(const ValueKey('uninstall-clear-user-data')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('继续'));
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('uninstall-confirm-clear-data')),
-      findsOneWidget,
-    );
-    expect(find.text('永久删除并卸载'), findsOneWidget);
-    await tester.tap(find.text('返回'));
-    await tester.pumpAndSettle();
-
-    for (final name in ['KeyTao App', 'librime', 'libjd-engine', 'Rea']) {
-      final link = find.byWidgetPredicate(
-        (widget) =>
-            widget is Icon && widget.semanticLabel == '打开 $name 的 GitHub 首页',
+    for (final (name, value) in [
+      ('librime', '1.14.0'),
+      ('libjd-engine', 'v0.14.0'),
+      ('OpenCC', '1.1.9'),
+      ('Flutter', controller.aboutValues['Flutter']!),
+      ('平台', controller.aboutValues['平台']!),
+      ('开发者', 'Rea'),
+    ]) {
+      expect(
+        find.descendant(of: _row(name), matching: find.text(value)),
+        findsOneWidget,
+        reason: name,
       );
-      await tester.ensureVisible(link);
-      await tester.tap(link);
-      await tester.pump();
+    }
+
+    await _tap(tester, find.bySemanticsLabel('打开 KeyTao App 的 GitHub 首页'));
+    for (final name in [
+      'librime',
+      'libjd-engine',
+      '问题反馈',
+      '键道加词平台',
+      '开发者',
+      'KeyTao',
+      'keytao-app',
+      'keytao-next',
+      'keytao-bot',
+    ]) {
+      await _tap(tester, _row(name));
     }
     expect(controller.openedUrls, [
       'https://github.com/xkinput/keytao-app',
       'https://github.com/rime/librime',
       'https://github.com/hronro/ime-jd',
+      'https://github.com/xkinput/keytao-app/issues',
+      'https://keytao.rea.ink',
       'https://github.com/reaink',
+      'https://github.com/xkinput/KeyTao',
+      'https://github.com/xkinput/keytao-app',
+      'https://github.com/xkinput/keytao-next',
+      'https://github.com/xkinput/keytao-bot',
     ]);
-    expect(find.byIcon(AppIcons.brandGithubFilled), findsAtLeastNWidgets(1));
+  });
 
-    final updateButton = find.byKey(const ValueKey('check-app-update'));
-    await tester.ensureVisible(updateButton);
-    expect(
-      find.descendant(of: updateButton, matching: find.text('检查更新')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: updateButton,
-        matching: find.byIcon(AppIcons.refresh),
+  testWidgets('检查更新 says when there is none, why it failed, and opens a '
+      'found one', (tester) async {
+    final core = _AboutCore();
+    RustLib.initMock(api: core);
+    addTearDown(RustLib.dispose);
+    final controller = _AboutController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.macOs,
+        appVersion: '1',
+        userRoot: '/isolated/keytao',
       ),
-      findsOneWidget,
     );
-    await tester.tap(updateButton);
+    addTearDown(controller.dispose);
+    await _mount(tester, controller);
+    final check = find.byKey(const ValueKey('check-app-update'));
+    expect(_read(tester, check).label, '检查更新');
+    await tester.tap(check);
     await tester.pump();
     expect(controller.checkingAppUpdate, isTrue);
-    expect(find.byType(FCircularProgress), findsOneWidget);
+    expect(_read(tester, check).busy, isTrue);
     core.update.complete(
       const AppUpdateDto(
         currentVersion: '1',
@@ -201,11 +236,19 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(controller.checkingAppUpdate, isFalse);
+    expect(_read(tester, check).busy, isFalse);
     expect(controller.takePendingToast(), '已是最新版本');
-    expect(find.byType(FCircularProgress), findsNothing);
-    await tester.pump(const Duration(milliseconds: 300));
+    expect(_dialog, findsNothing);
 
+    core.update = Completer<AppUpdateDto>();
+    await tester.tap(check);
+    await tester.pump();
+    core.update.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(controller.takePendingToast(), contains('offline'));
+    expect(_dialog, findsNothing);
+
+    // Another channel looks for its own package at once.
     core.update = Completer<AppUpdateDto>()
       ..complete(
         const AppUpdateDto(
@@ -216,26 +259,23 @@ void main() {
           installMode: 'package',
         ),
       );
-    final channel = find.byWidgetPredicate((widget) => widget is FSelect<bool>);
-    await tester.ensureVisible(channel);
-    expect(find.text('正式版'), findsOneWidget);
-    await tester.tap(channel);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('测试版'));
-    await tester.pumpAndSettle();
-    expect(core.checkedChannels, [false, true]);
+    core.checkedChannels.clear();
+    await _tap(tester, find.bySemanticsLabel('测试版'));
+    expect(core.checkedChannels, [true]);
     expect(controller.appUpdatePrereleases, isTrue);
     expect(
       find.descendant(
-        of: find.byType(AppDialog),
-        matching: find.text('v2.0.0-alpha.1'),
+        of: _dialog,
+        matching: find.textContaining('v2.0.0-alpha.1'),
       ),
       findsOneWidget,
     );
+    await _tap(tester, _button('关闭', of: _dialog));
+    expect(_dialog, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('the update dialog closes and the page shows download progress', (
+  testWidgets('an update goes from the download to the installation', (
     tester,
   ) async {
     const installError =
@@ -269,24 +309,12 @@ void main() {
     );
     addTearDown(controller.dispose);
     await controller.connectEvents();
-    await tester.pumpWidget(
-      KeyTaoTheme(
-        platform: controller.info.platform,
-        home: FScaffold(
-          child: ListenableBuilder(
-            listenable: controller,
-            builder: (_, _) => AboutPage(controller: controller),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await _mount(tester, controller);
     expect(find.byKey(const ValueKey('uninstall-keytao')), findsNothing);
     final deploy = Completer<void>();
     final deployment = controller.run(() => deploy.future);
     await tester.pump();
     final check = find.byKey(const ValueKey('check-app-update'));
-    await tester.ensureVisible(check);
     await tester.tap(check);
     await tester.pump();
     core.update.complete(
@@ -299,14 +327,32 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final dialog = find.byType(AppDialog);
-    await tester.tap(find.descendant(of: dialog, matching: find.text('下载升级包')));
+    await tester.tap(_button('下载升级包', of: _dialog));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     expect(core.downloads, ['2']);
-    expect(dialog, findsNothing);
-    expect(find.text('正在下载升级包…'), findsOneWidget);
-    expect(find.text('安装并重启'), findsNothing);
+
+    // The dialog and the banner behind it follow the download.
+    Finder progress(Finder place) =>
+        find.descendant(of: place, matching: find.byType(AppProgress));
+    final banner = find.byType(AppUpdateBanner);
+    for (final place in [_dialog, banner]) {
+      expect(tester.widget<AppProgress>(progress(place)).value, isNull);
+      expect(
+        find.descendant(of: place, matching: find.text('正在下载升级包…')),
+        findsOneWidget,
+      );
+      expect(_button('安装并重启', of: place), findsNothing);
+    }
+    expect(_read(tester, check).onPress, isNull);
+    expect(
+      tester
+          .widget<Segmented<bool>>(
+            find.byKey(const ValueKey('app-update-channel')),
+          )
+          .onChanged,
+      isNull,
+    );
 
     core.events.add(
       const BridgeEvent(
@@ -319,28 +365,23 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('正在下载升级包 40%'), findsOneWidget);
-    expect(
-      tester
-          .widget<FDeterminateProgress>(find.byType(FDeterminateProgress))
-          .value,
-      .4,
-    );
+    for (final place in [_dialog, banner]) {
+      expect(tester.widget<AppProgress>(progress(place)).value, .4);
+      expect(
+        find.descendant(of: place, matching: find.text('40%')),
+        findsOneWidget,
+      );
+    }
     expect(controller.installProgress, isNull);
     core.download.complete(true);
     await tester.pumpAndSettle();
-    expect(find.byType(FDeterminateProgress), findsNothing);
-    expect(find.text('安装并重启'), findsOneWidget);
+    expect(find.byType(AppProgress), findsNothing);
 
-    final restart = find.text('安装并重启');
-    expect(
-      tester
-          .widget<ActionButton>(find.widgetWithText(ActionButton, '安装并重启'))
-          .primary,
-      isTrue,
-    );
-    expect(find.widgetWithText(TextButton, '打开升级包'), findsOneWidget);
-    await tester.ensureVisible(restart);
+    // Nothing replaces the App while it writes data.
+    final restart = _button('安装并重启', of: _dialog);
+    expect(_read(tester, restart).rank, ButtonRank.primary);
+    expect(_read(tester, restart).onPress, isNull);
+    expect(_button('打开升级包', of: _dialog), findsOneWidget);
     await tester.tap(restart);
     await tester.pumpAndSettle();
     expect(core.installerCalls, isEmpty);
@@ -348,23 +389,25 @@ void main() {
     expect(await deployment, isTrue);
     await tester.pumpAndSettle();
 
-    await tester.ensureVisible(restart);
     await tester.tap(restart);
     await tester.pumpAndSettle();
-    expect(find.text(installError), findsOneWidget);
-    final copy = find.text('复制错误详情');
-    await tester.ensureVisible(copy);
-    await tester.tap(copy);
+    expect(
+      find.descendant(of: _dialog, matching: find.text(installError)),
+      findsOneWidget,
+    );
+    expect(_button('重新下载升级包', of: _dialog), findsOneWidget);
+    await tester.tap(_button('复制错误详情', of: _dialog));
     await tester.pumpAndSettle();
     expect(clipboard, {'text': installError});
-    final open = find.text('打开升级包');
-    await tester.ensureVisible(open);
-    await tester.tap(open);
+    await tester.tap(_button('打开升级包', of: _dialog));
     await tester.pumpAndSettle();
     expect(core.installerCalls, [
       (version: '2', restart: true),
       (version: '2', restart: false),
     ]);
+    await _tap(tester, _button('关闭', of: _dialog));
+    expect(_dialog, findsNothing);
+    expect(banner, findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -457,13 +500,7 @@ void main() {
       expect(controller.appUpdateAction, AppUpdateAction.uninstallRequired);
       expect(controller.canDownloadAppUpdate, isFalse);
 
-      await tester.pumpWidget(
-        KeyTaoTheme(
-          platform: controller.info.platform,
-          home: FScaffold(child: AppUpdateBanner(controller: controller)),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _mount(tester, controller);
       expect(find.text('请先卸载当前版本后再安装'), findsOneWidget);
       expect(find.text('前往发布页手动下载'), findsOneWidget);
       expect(find.text('安装并重启'), findsNothing);
@@ -475,6 +512,103 @@ void main() {
       expect(core.installerCalls, isEmpty);
     },
   );
+
+  testWidgets('a macOS update that needs an uninstall leads to its question', (
+    tester,
+  ) async {
+    final core = _AboutCore();
+    RustLib.initMock(api: core);
+    addTearDown(RustLib.dispose);
+    final controller = _AboutController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.macOs,
+        appVersion: '2.4.0',
+        userRoot: '/isolated/keytao',
+      ),
+    );
+    addTearDown(controller.dispose);
+    core.update.complete(
+      const AppUpdateDto(
+        currentVersion: '2.4.0',
+        latestVersion: '6.0.0',
+        hasUpdate: true,
+        releaseUrl: 'https://example.com/releases/6',
+        installMode: 'uninstall_required',
+        tagName: 'exact-v6.0.0',
+        runtime: 'exact',
+        currentRuntime: 'flutter',
+        requiresUninstall: true,
+      ),
+    );
+    await _mount(tester, controller);
+    await tester.tap(find.byKey(const ValueKey('check-app-update')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: _dialog, matching: find.text('请先卸载当前版本后再安装')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _dialog, matching: find.text('Exact')),
+      findsOneWidget,
+    );
+    await tester.tap(_button('前往发布页手动下载', of: _dialog));
+    await tester.pumpAndSettle();
+    expect(controller.openedUrls, ['https://example.com/releases/6']);
+    expect(core.downloads, isEmpty);
+
+    await tester.tap(_button('先卸载当前版本', of: _dialog));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('uninstall-clear-user-data')),
+      findsOneWidget,
+    );
+    // Never 继续 here: this button removes the real App.
+    await tester.tap(_button('取消', of: _dialog));
+    await tester.pumpAndSettle();
+    expect(_dialog, findsNothing);
+  });
+
+  testWidgets('without a package for this system the update is a link', (
+    tester,
+  ) async {
+    final core = _AboutCore();
+    RustLib.initMock(api: core);
+    addTearDown(RustLib.dispose);
+    final controller = _AboutController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.windows,
+        appVersion: '1',
+        userRoot: '/isolated/keytao',
+      ),
+    );
+    addTearDown(controller.dispose);
+    core.update.complete(
+      const AppUpdateDto(
+        currentVersion: '1',
+        latestVersion: '2',
+        hasUpdate: true,
+        releaseUrl: 'https://example.com/releases/2',
+        installMode: 'package',
+      ),
+    );
+    await _mount(tester, controller);
+    final banner = find.byType(AppUpdateBanner);
+    expect(banner, findsNothing);
+    await controller.checkAppUpdateNow();
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: banner, matching: find.text('v2，当前 v1')),
+      findsOneWidget,
+    );
+    await tester.tap(_button('下载升级包', of: banner));
+    core.download.complete(false);
+    await tester.pumpAndSettle();
+    expect(_button('下载升级包', of: banner), findsNothing);
+    await tester.tap(_button('前往下载', of: banner));
+    await tester.pumpAndSettle();
+    expect(controller.openedUrls, ['https://example.com/releases/2']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'macOS restart install relaunches app while interactive fallback opens dmg',
@@ -504,8 +638,7 @@ void main() {
           currentVersion: '3.0.4-alpha.12',
           latestVersion: '3.0.4-alpha.13',
           hasUpdate: true,
-          releaseUrl:
-              'https://github.com/xkinput/keytao-app/releases/tag/v3.0.4-alpha.13',
+          releaseUrl: 'https://github.com/xkinput/keytao-app/releases/tag/v3.0.4-alpha.13',
           installMode: 'restart',
           tagName: 'v3.0.4-alpha.13',
           runtime: 'flutter',
@@ -544,4 +677,126 @@ void main() {
       expect(openedCommands, hasLength(1));
     },
   );
+
+  group('uninstall', () {
+    late AppController controller;
+    late List<String> calls;
+    Object? failure;
+
+    // The real ones would remove KeyTao from the machine of the test.
+    Future<BuildContext> open(WidgetTester tester) async {
+      failure = null;
+      calls = [];
+      controller = _AboutController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: '1',
+          userRoot: '/isolated/keytao',
+        ),
+      );
+      addTearDown(controller.dispose);
+      await _mount(tester, controller);
+      return tester.element(find.byType(AboutPage));
+    }
+
+    Future<void> ask(BuildContext context) => uninstallKeyTao(
+      context,
+      controller,
+      uninstall: ({required clearUserData}) async {
+        calls.add('uninstall clear=$clearUserData');
+        if (failure case final failure?) throw failure;
+      },
+      quit: () => calls.add('quit'),
+    );
+
+    final clear = find.byKey(const ValueKey('uninstall-clear-user-data'));
+    final sure = find.byKey(const ValueKey('uninstall-confirm-clear-data'));
+
+    testWidgets('the button of the page asks first', (tester) async {
+      await open(tester);
+      await _tap(tester, find.byKey(const ValueKey('uninstall-keytao')));
+      expect(clear, findsOneWidget);
+      // Never 继续 here: this button removes the real App.
+      await _tap(tester, _button('取消', of: _dialog));
+      expect(_dialog, findsNothing);
+      expect(controller.busy, isFalse);
+    });
+
+    testWidgets('one question keeps the data', (tester) async {
+      final done = ask(await open(tester));
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
+      await _tap(tester, _button('继续'));
+      expect(sure, findsNothing);
+      await done;
+      expect(calls, ['uninstall clear=false', 'quit']);
+    });
+
+    testWidgets('data goes only after a second question', (tester) async {
+      final done = ask(await open(tester));
+      await tester.pumpAndSettle();
+      await _tap(tester, clear);
+      await _tap(tester, _button('继续'));
+      expect(sure, findsOneWidget);
+      expect(_read(tester, _button('永久删除并卸载')).onPress, isNull);
+
+      // Back to the first question, with nothing chosen.
+      await _tap(tester, _button('返回'));
+      expect(sure, findsNothing);
+      expect(tester.widget<AppCheckbox>(clear).value, isFalse);
+      expect(calls, isEmpty);
+
+      await _tap(tester, clear);
+      await _tap(tester, _button('继续'));
+      await _tap(tester, sure);
+      await _tap(tester, _button('永久删除并卸载'));
+      await done;
+      expect(calls, ['uninstall clear=true', 'quit']);
+    });
+
+    testWidgets('a cancelled or failed one leaves the App open', (
+      tester,
+    ) async {
+      final context = await open(tester);
+      failure = const KeyTaoUninstallCancelled();
+      var done = ask(context);
+      await tester.pumpAndSettle();
+      await _tap(tester, _button('继续'));
+      await done;
+      expect(calls, ['uninstall clear=false']);
+      expect(controller.takePendingToast(), '已取消卸载');
+      expect(controller.unhandledError, isNull);
+
+      failure = StateError('no permission');
+      done = ask(context);
+      await tester.pumpAndSettle();
+      await _tap(tester, _button('继续'));
+      await done;
+      expect(calls, ['uninstall clear=false', 'uninstall clear=false']);
+      expect(controller.unhandledError, contains('no permission'));
+      expect(controller.busy, isFalse);
+    });
+
+    testWidgets('it waits for work in progress', (tester) async {
+      final context = await open(tester);
+      final work = Completer<void>();
+      final done = ask(context);
+      await tester.pumpAndSettle();
+      final running = controller.run(() => work.future);
+      await _tap(tester, _button('继续'));
+      await done;
+      expect(calls, isEmpty);
+      expect(controller.takePendingToast(), '请等待当前操作完成后再卸载');
+      await ask(context);
+      await tester.pumpAndSettle();
+      expect(_dialog, findsNothing);
+      expect(
+        _read(tester, find.byKey(const ValueKey('uninstall-keytao'))).onPress,
+        isNull,
+      );
+      work.complete();
+      await running;
+      await tester.pumpAndSettle();
+    });
+  });
 }

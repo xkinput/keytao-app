@@ -109,6 +109,7 @@ void main() {
       final reset = find.bySemanticsLabel('候选条最大宽度：恢复默认');
       expect(reset, findsOneWidget);
       await tester.ensureVisible(reset);
+      await tester.pump();
       await tester.tap(reset);
       await tester.pumpAndSettle();
 
@@ -172,6 +173,7 @@ void main() {
         AppStrings.voiceRequestPermission,
       );
       await tester.ensureVisible(permissionButton);
+      await tester.pump();
       await tester.tap(permissionButton);
       await tester.pumpAndSettle();
 
@@ -180,6 +182,7 @@ void main() {
         AppStrings.voiceChooseEngine,
       );
       await tester.ensureVisible(engineButton);
+      await tester.pump();
       await tester.tap(engineButton);
       await tester.pumpAndSettle();
       expect(find.text('Offline Speech'), findsOneWidget);
@@ -209,6 +212,7 @@ void main() {
       await tester.tap(find.text('跟随系统'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(modelButton);
+      await tester.pump();
       await tester.tap(modelButton);
       await tester.pumpAndSettle();
 
@@ -280,6 +284,7 @@ void main() {
         expect(tester.widget<ActionButton>(control).onPress, isNotNull);
       }
       await tester.ensureVisible(recheck);
+      await tester.pump();
       await tester.tap(recheck);
       await tester.pump();
       expect(calls, ['voiceInputStatus']);
@@ -288,6 +293,7 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(choose);
+      await tester.pump();
       await tester.tap(choose);
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FTile, 'Muse'));
@@ -297,6 +303,7 @@ void main() {
         'muse/muse.Recognizer',
       );
       await tester.ensureVisible(settings);
+      await tester.pump();
       await tester.tap(settings);
       await tester.pumpAndSettle();
       expect(calls, [

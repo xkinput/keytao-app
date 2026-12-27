@@ -423,11 +423,9 @@ void main() {
         _testApp(
           SizedBox(
             height: 1350,
-            child: SingleChildScrollView(
-              child: ListenableBuilder(
-                listenable: c,
-                builder: (_, _) => SkinPage(controller: c),
-              ),
+            child: ListenableBuilder(
+              listenable: c,
+              builder: (_, _) => SkinPage(controller: c),
             ),
           ),
         ),
@@ -504,11 +502,9 @@ void main() {
         _testApp(
           SizedBox(
             height: 920,
-            child: SingleChildScrollView(
-              child: ListenableBuilder(
-                listenable: c,
-                builder: (_, _) => SkinPage(controller: c),
-              ),
+            child: ListenableBuilder(
+              listenable: c,
+              builder: (_, _) => SkinPage(controller: c),
             ),
           ),
         ),

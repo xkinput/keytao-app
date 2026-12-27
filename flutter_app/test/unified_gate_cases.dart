@@ -131,15 +131,22 @@ void unifiedGateCases(BridgePlatform platform) {
             find.byType(AppShell),
             showShell ? findsOneWidget : findsNothing,
           );
-          final desktopNavigation = !c.isMobile && width >= 720;
+          // The width decides, on every platform: a sidebar or a bottom bar.
+          final sidebar = width >= 840;
           expect(
             find.byKey(const ValueKey('desktop-navigation')),
-            showShell && desktopNavigation ? findsOneWidget : findsNothing,
+            showShell && sidebar ? findsOneWidget : findsNothing,
           );
-          expect(
-            find.byType(FBottomNavigationBar),
-            showShell && !desktopNavigation ? findsOneWidget : findsNothing,
-          );
+          if (showShell) {
+            final navigation = tester.getRect(
+              find.byKey(const ValueKey('nav-ime')),
+            );
+            if (sidebar) {
+              expect(navigation.right, lessThanOrEqualTo(200));
+            } else {
+              expect(navigation.bottom, greaterThan(700));
+            }
+          }
           expect(
             find.byType(PlatformMenuBar),
             platform == BridgePlatform.macOs ? findsOneWidget : findsNothing,
@@ -209,7 +216,8 @@ void unifiedGateCases(BridgePlatform platform) {
               expect(scroll.position.pixels, greaterThan(0));
             }
             final nextTab = find.byKey(ValueKey('nav-${expectedPages[1].id}'));
-            if (c.isMobile && nextTab.hitTestable().evaluate().isEmpty) {
+            // The bar left with the scrolling.
+            if (nextTab.hitTestable().evaluate().isEmpty) {
               await tester.drag(input, const Offset(0, 80));
               await tester.pumpAndSettle();
             }
@@ -235,7 +243,18 @@ void unifiedGateCases(BridgePlatform platform) {
                   ),
                 );
               }
-              expect(find.text(AppStrings.appUpdate), findsOneWidget);
+              // Every page has the notice, also where it is scrolled away.
+              expect(
+                find.descendant(
+                  of: find.byKey(PageStorageKey(page.id)),
+                  matching: find.text(
+                    AppStrings.appUpdate,
+                    skipOffstage: false,
+                  ),
+                  skipOffstage: false,
+                ),
+                findsOneWidget,
+              );
               expect(tester.takeException(), isNull);
             }
             expect(scroll.position.pixels, offset);
@@ -314,8 +333,11 @@ void unifiedGateCases(BridgePlatform platform) {
           tester.platformDispatcher.platformBrightnessTestValue =
               Brightness.dark;
           await tester.pumpAndSettle();
-          final colors = FTheme.of(tester.element(find.byType(FScaffold)))
-              .colors;
+          final colors = FTheme.of(
+            tester.element(
+              find.byType(showShell ? AppShell : OnboardingPage),
+            ),
+          ).colors;
           expect(colors.brightness, Brightness.dark);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox.shrink());

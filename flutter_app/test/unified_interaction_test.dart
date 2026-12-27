@@ -239,6 +239,7 @@ void main() {
       expect(c.reduceMotion, isFalse);
       expect(effective(), isFalse);
       await tester.ensureVisible(toggle);
+      await tester.pump();
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(c.reduceMotion, isTrue);
@@ -278,6 +279,7 @@ void main() {
     );
     final mint = find.descendant(of: library, matching: find.text('薄荷'));
     await tester.ensureVisible(mint);
+    await tester.pump();
     await tester.tap(mint);
     await tester.pumpAndSettle();
     expect(api.current, 'mint');
@@ -302,6 +304,7 @@ void main() {
         matching: find.byIcon(AppIcons.dots),
       );
       await tester.ensureVisible(more);
+      await tester.pump();
       await tester.tap(more);
       await tester.pumpAndSettle();
       await tester.tap(find.text(AppStrings.changelog));
@@ -312,6 +315,7 @@ void main() {
       await tester.pumpAndSettle();
       final logs = find.descendant(of: find.byKey(const PageStorageKey('ime')), matching: find.text(AppStrings.operationLogCount(c.operationLogCount)));
       await tester.ensureVisible(logs);
+      await tester.pump();
       await tester.tap(logs);
       await tester.pumpAndSettle();
       expect(find.text(AppStrings.operationLogs), findsOneWidget);
@@ -337,6 +341,7 @@ void main() {
       matching: find.byIcon(AppIcons.colorPicker),
     );
     await tester.ensureVisible(picker);
+    await tester.pump();
     await tester.tap(picker);
     await tester.pumpAndSettle();
     final field = find.descendant(
