@@ -1322,7 +1322,6 @@ void main() {
       expect(cell(100), const Rect.fromLTWH(288, 76, 264, 100));
       expect(tester.getSize(find.byType(Masonry)).height, 176);
 
-<<<<<<< HEAD
       // With shortestFirst and gap 16: the first row reads left to right and
       // each further cell lands in the shortest column.
       await show(
@@ -1355,7 +1354,6 @@ void main() {
       expect(shelfCell('d').top, closeTo(116, .01));
       expect(shelfCell('e').left, closeTo(634.67, .01));
       expect(shelfCell('e').top, closeTo(116, .01));
-=======
       // Sums of fractions can end a little below the height of the one card.
       final uneven = [
         for (var height = 238.001; height < 239; height += .001)
@@ -1370,7 +1368,6 @@ void main() {
           moreOrLessEquals(height),
         );
       }
->>>>>>> feat/app-redesign
     });
   });
 
