@@ -146,6 +146,7 @@ class AppTextField extends StatefulWidget {
     this.lines = 1,
     this.expands = false,
     this.enabled = true,
+    this.clearWhenDisabled = false,
     this.readOnly = false,
     this.obscure = false,
     this.autocorrect = true,
@@ -177,7 +178,7 @@ class AppTextField extends StatefulWidget {
 
   /// As high as its parent, whatever is typed. In place of [lines].
   final bool expands;
-  final bool enabled, readOnly, obscure, autofocus;
+  final bool enabled, clearWhenDisabled, readOnly, obscure, autofocus;
 
   /// Whether a phone may correct the text and suggest words. Not for codes.
   final bool autocorrect;
@@ -254,7 +255,9 @@ class _AppTextFieldState extends State<AppTextField> {
           ),
           style: FTextFieldStyleDelta.delta(
             color: FVariants.all(
-              widget.enabled ? palette.fieldFill : const Color(0x00000000),
+              !widget.enabled && widget.clearWhenDisabled
+                  ? const Color(0x00000000)
+                  : palette.fieldFill,
             ),
             contentTextStyle: FVariants(
               text.copyWith(color: palette.ink),
