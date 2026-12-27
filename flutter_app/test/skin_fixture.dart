@@ -430,25 +430,99 @@ class SkinCore extends ShotCore {
     void apply(Object? change, Map<String, dynamic> look) {
       if (change is! Map) return;
       for (final MapEntry(:key, :value) in change.entries) {
-        final old = value is Map
-            ? look[key as String] ??= <String, dynamic>{}
-            : look[key];
-        if (value is Map && old is Map<String, dynamic> && old['red'] == null) {
-          apply(value, old);
+        final k = key as String;
+        if (value is Map) {
+          final existing = look[k];
+          if (existing is Map<String, dynamic> && existing['red'] == null) {
+            apply(value, existing);
+          } else {
+            final nested = <String, dynamic>{};
+            apply(value, nested);
+            look[k] = nested;
+          }
+        } else if (value is List) {
+          final resolved = [
+            for (final item in value)
+              if (item is String && item.startsWith('#'))
+                _rgba(item)
+              else if (item is Map)
+                () {
+                  final nested = <String, dynamic>{};
+                  apply(item, nested);
+                  return nested;
+                }()
+              else
+                item,
+          ];
+          look[k] = resolved;
+          if (k == 'backgroundGradient' &&
+              resolved.isNotEmpty &&
+              change['background'] == null) {
+            look['background'] = resolved.first;
+          }
+        } else if (value is String && value == 'transparent') {
+          look[k] = const {'red': 0, 'green': 0, 'blue': 0, 'alpha': 0};
         } else if (value is String && value.startsWith('#')) {
-          look[key] = _rgba(value);
+          look[k] = _rgba(value);
+          if (k == 'background' && change['backgroundGradient'] == null) {
+            look['backgroundGradient'] = const <Map<String, int>>[];
+          }
         } else if (value is num || value is String || value is bool) {
-          look[key as String] = value;
+          look[k] = value;
         }
       }
     }
 
+    final baseAccent = from.looks[dark ? 'dark' : 'light']['ui']['accentColor'];
     for (final layer in [source, source[dark ? 'dark' : 'light']]) {
       if (layer is! Map) continue;
       apply(layer['pc'], look);
       apply({'mobile': layer['mobile']}, look);
+      final keyTypes = (layer['mobile'] as Map?)?['keyboard']?['keyTypes'];
+      if (keyTypes is Map &&
+          keyTypes['function'] is Map &&
+          keyTypes['shift'] == null) {
+        final shift = look['mobile']['keyboard']['keyTypes']['shift'];
+        if (shift is Map<String, dynamic>) {
+          apply(keyTypes['function'], shift);
+        }
+      }
       if (layer['common'] case {'accentColor': final String accent}) {
-        look['ui']['accentColor'] = _rgba(accent);
+        final rgba = _rgba(accent);
+        look['ui']['accentColor'] = rgba;
+        final sameAsBase =
+            baseAccent is Map &&
+            baseAccent['red'] == rgba['red'] &&
+            baseAccent['green'] == rgba['green'] &&
+            baseAccent['blue'] == rgba['blue'];
+        if (!sameAsBase) {
+          Map<String, int> withBaseAlpha(Object? current) => {
+            ...rgba,
+            if (current is Map && current['alpha'] is int)
+              'alpha': current['alpha'] as int,
+          };
+          final cand = look['candidate'];
+          if (cand is Map<String, dynamic>) {
+            cand['selectedBackground'] = withBaseAlpha(
+              cand['selectedBackground'],
+            );
+            cand['selectedBackgroundGradient'] = const <Map<String, int>>[];
+          }
+          final bar = (look['mobile'] as Map?)?['candidateBar'];
+          if (bar is Map<String, dynamic>) {
+            bar['selectedBackground'] = withBaseAlpha(
+              bar['selectedBackground'],
+            );
+            bar['selectedBackgroundGradient'] = const <Map<String, int>>[];
+          }
+          final enter =
+              ((look['mobile'] as Map?)?['keyboard'] as Map?)?['keyTypes']
+                  ?['enter'];
+          if (enter is Map<String, dynamic> && enter['background'] != null) {
+            enter['background'] = rgba;
+            enter['backgroundGradient'] = const <Map<String, int>>[];
+          }
+        }
       }
       if (layer['common'] case {'cornerRadius': final num radius}) {
         look['panel']['cornerRadius'] = radius.toDouble();
