@@ -624,11 +624,19 @@ pub fn compare_user_words(
     if package.user_name.is_none() {
         return Ok(Vec::new());
     }
+    let create = is_active_scheme(core, scheme, root);
     let path = user_path(core, &package, root, false);
     let missing = path
         .as_ref()
         .is_ok_and(|path| matches!(path.try_exists(), Ok(false)));
     let entries = path.and_then(|path| {
+        if missing && !create {
+            return if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl") {
+                read_user_word_removals(root)
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let bytes = if missing {
             package.user_template()?.into_owned()
         } else {
@@ -642,7 +650,7 @@ pub fn compare_user_words(
         &dictionaries,
         entries.as_deref().unwrap_or_default(),
     )?;
-    let entries = if missing {
+    let entries = if missing && create {
         let path = user_path(core, &package, root, true)?;
         let current = user_entries(&fs::read(path)?, scheme, root)?;
         if entries.as_ref().ok() != Some(&current) {
@@ -829,6 +837,34 @@ fn fallback_dict(scheme: &str) -> Result<Option<&'static str>, CoreError> {
 }
 
 const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请稍后重试";
+
+fn lock_user_words(parent: &Path) -> Result<fs::File, CoreError> {
+    lock_user_words_with_timeout(parent, USER_WORDS_LOCK_TIMEOUT)
+}
+
+fn lock_user_words_with_timeout(
+    parent: &Path,
+    timeout: std::time::Duration,
+) -> Result<fs::File, CoreError> {
+    let lock_path = parent.join(USER_WORDS_LOCK_FILE);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match crate::package_fs::file_lease(&lock_path, false) {
+            Ok(lease) => return Ok(lease),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(CoreError::Other(USER_WORDS_LOCK_BUSY_MESSAGE.into()));
+                }
+                std::thread::sleep((deadline - now).min(USER_WORDS_LOCK_RETRY_STEP));
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+}
 
 #[cfg(any(target_os = "android", test))]
 fn ignore_android_fchmod_error(error: &std::io::Error) -> bool {
@@ -873,7 +909,7 @@ fn user_path(
     if create && !path.try_exists()? {
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent)?;
-        let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+        let _lease = lock_user_words(parent)?;
         if !path.try_exists()? {
             let bytes = package.user_template()?;
             Dictionary::parse(&bytes)?;
@@ -1241,6 +1277,7 @@ impl Dictionary {
 fn canonical_scheme(scheme: &str) -> &str {
     match scheme {
         "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
+        "xmjd-feiding" => "xmjd",
         _ => scheme,
     }
 }
@@ -1773,6 +1810,14 @@ pub(crate) fn delete_user_word_locked(
 ) -> Result<(), CoreError> {
     let package = package_data(state, core, scheme)?;
     let path = user_path(core, &package, root, false)?;
+    if !path.try_exists()? {
+        return Err(CoreError::Other("Stale user word; reload the list".into()));
+    }
+    let _lease = if let Some(parent) = path.parent() {
+        Some(lock_user_words(parent)?)
+    } else {
+        None
+    };
     let content = match fs::read(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1818,7 +1863,7 @@ fn append_quick_add_file(path: &Path, dict_name: &str, word: &str, code: &str) -
     if !path.try_exists()? {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
-            let _lease = crate::package_fs::file_lease(&parent.join(USER_WORDS_LOCK_FILE), true)?;
+            let _lease = lock_user_words(parent)?;
             if !path.try_exists()? {
                 let bytes = default_user_dict_bytes(dict_name);
                 Dictionary::parse(&bytes)?;
@@ -2326,6 +2371,8 @@ mod tests {
     fn header_only_main_dictionary_supports_comparison() {
         for scheme in ["xmjd", "xmjd-feiding"] {
             let (dir, core) = fixture();
+            core.update_state(|state| state.active_scheme = Some(scheme.into()))
+                .unwrap();
             package(
                 &core,
                 scheme,
@@ -2905,6 +2952,8 @@ mod tests {
     #[test]
     fn comparison_classifies_all_four_cases_and_two_column_imports() {
         let (dir, core) = fixture();
+        core.update_state(|state| state.active_scheme = Some("xmjd".into()))
+            .unwrap();
         package(
             &core,
             "xmjd",
@@ -3455,5 +3504,151 @@ mod tests {
         assert!(delete_err.contains("Stale user word"), "{delete_err}");
         assert!(!root.join("keytao.user.dict.yaml").exists());
         assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn delete_returns_lock_error_when_lock_held_and_succeeds_after_release() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path();
+        let dict_path = root.join("keytao.user.dict.yaml");
+        let initial = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n词1\tc1\n词2\tc2\n";
+        fs::write(&dict_path, initial).unwrap();
+        let words = list_user_words(&core, "keytao", root).unwrap();
+        let target = &words[0];
+
+        let held = crate::package_fs::file_lease(&root.join(USER_WORDS_LOCK_FILE), false).unwrap();
+        let started = std::time::Instant::now();
+        let err = delete_user_word(
+            &core,
+            "keytao",
+            root,
+            target.id,
+            &target.word,
+            &target.code,
+            target.weight.as_deref(),
+            target.remove,
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("词库正被其他程序使用，请稍后重试"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_secs(4)
+                && elapsed < std::time::Duration::from_secs(9),
+            "expected ~5s wait, got {elapsed:?}"
+        );
+        assert_eq!(fs::read_to_string(&dict_path).unwrap(), initial);
+
+        drop(held);
+        delete_user_word(
+            &core,
+            "keytao",
+            root,
+            target.id,
+            &target.word,
+            &target.code,
+            target.weight.as_deref(),
+            target.remove,
+        )
+        .unwrap();
+        let remaining = list_user_words(&core, "keytao", root).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].word, "词2");
+    }
+
+    #[test]
+    fn compare_user_words_creates_no_file_for_inactive_scheme() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[
+                (
+                    "keytao.extended.dict.yaml",
+                    "---\nname: keytao.extended\nimport_tables: [keytao.user, keytao.stock]\n...\n",
+                ),
+                (
+                    "keytao.stock.dict.yaml",
+                    "---\nname: keytao.stock\n...\n测试\tcs\n",
+                ),
+            ],
+        );
+        package(
+            &core,
+            "xmjd",
+            &[
+                (
+                    "xmjd6.dict.yaml",
+                    "---\nname: xmjd6\nimport_tables: [xmjd6.user, xmjd6.stock]\n...\n",
+                ),
+                (
+                    "xmjd6.stock.dict.yaml",
+                    "---\nname: xmjd6.stock\n...\n星词\txc\n",
+                ),
+            ],
+        );
+        let readonly_root = dir.path().join("readonly-compare");
+        fs::create_dir_all(&readonly_root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&readonly_root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(readonly_root.clone())
+        };
+
+        core.update_state(|state| state.active_scheme = Some("keytao".into()))
+            .unwrap();
+        assert!(
+            compare_user_words(&core, "xmjd", &readonly_root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!readonly_root.join("xmjd6.user.dict.yaml").exists());
+        assert!(!readonly_root.join(USER_WORDS_LOCK_FILE).exists());
+
+        // Active scheme still creates its user dictionary on purpose.
+        let active_root = dir.path().join("active-compare");
+        fs::create_dir_all(&active_root).unwrap();
+        assert!(
+            compare_user_words(&core, "keytao", &active_root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(active_root.join("keytao.user.dict.yaml").exists());
+    }
+
+    #[test]
+    fn lock_user_words_returns_non_wouldblock_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent = dir.path().join("does-not-exist");
+        let started = std::time::Instant::now();
+        let err = lock_user_words(&missing_parent).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "non-WouldBlock error should return immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, CoreError::Io(_)), "unexpected error: {err:?}");
     }
 }

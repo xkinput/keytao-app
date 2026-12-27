@@ -1500,30 +1500,82 @@ void main() {
   );
 
   testWidgets(
-    'closing the window waits at most 10s for a never-answering delete and keeps the word',
+    'two deletions queued, leave, lock released late writes both and ends busy cleanly',
     (tester) async {
       start(_words(3));
       useWideWindow(tester);
       await openInShell(tester);
 
-      // Core delete never completes.
-      core.deleteGate = Completer<void>();
+      final gate0 = Completer<void>();
+      core.deleteGate = gate0;
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      // Second deletion enqueues 词0 (now blocked on gate0) and puts 词1 in undo.
+      await tester.tap(find.bySemanticsLabel('删除 词1'));
+      await tester.pump();
+
+      bool? closed;
+      unawaited(mayCloseWindow(controller).then((value) => closed = value));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      expect(closed, isNull);
+      expect(controller.busy, isTrue);
+
+      // After 10 s leave proceeds, but pending marks stay until the queue drains.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(closed, isTrue);
+      expect(controller.busy, isTrue);
+
+      // Dispose the page while the lock is still held.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(controller.busy, isTrue);
+
+      // Lock released late: both deletions write in order, busy ends, no exception.
+      gate0.complete();
+      await tester.pumpAndSettle();
+      expect(core.deleted, ['词0', '词1']);
+      expect(core.words.map((w) => w.word), ['词2']);
+      expect(controller.busy, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'lock never released: leave times out, busy ends with error logged when core answers',
+    (tester) async {
+      start(_words(3));
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      final gate = Completer<void>();
+      core.deleteGate = gate;
       await tester.tap(find.bySemanticsLabel('删除 词0'));
       await tester.pump();
 
       bool? closed;
       unawaited(mayCloseWindow(controller).then((value) => closed = value));
       await tester.pump();
-      // Still waiting before 10 seconds.
-      await tester.pump(const Duration(seconds: 9));
-      expect(closed, isNull);
-
-      // After 10 seconds it times out, clears busy, closes, and keeps 词0.
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 11));
       await tester.pumpAndSettle();
       expect(closed, isTrue);
+      expect(controller.busy, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(controller.busy, isTrue);
+
+      // Core times out on the file lock and answers with the busy error.
+      gate.completeError(StateError('词库正被其他程序使用，请稍后重试'));
+      await tester.pumpAndSettle();
       expect(controller.busy, isFalse);
       expect(core.words.map((w) => w.word), ['词0', '词1', '词2']);
+      expect(
+        controller.operationLogs.any((l) => l.contains('词库正被其他程序使用，请稍后重试')),
+        isTrue,
+      );
+      expect(tester.takeException(), isNull);
     },
   );
 }
