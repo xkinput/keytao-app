@@ -275,7 +275,9 @@ class _PageScaffoldState extends State<PageScaffold> {
     final shown = 1 - _collapse.value;
     final palette = AppPalette.of(context), scrolled = _scrolled.value;
     final last = widget.actions.lastOrNull;
-    final flush = phone && (last is AppIconButton || last is AppMenuButton);
+    final icon = last is AppIconButton || last is AppMenuButton;
+    // What a button is larger to touch than to see must not move anything.
+    final slop = touchSlop(context).left;
     return SizedBox(
       height: top + bar * shown + foot,
       child: GlassSurface(
@@ -287,15 +289,15 @@ class _PageScaffoldState extends State<PageScaffold> {
           child: Stack(
             children: [
               Positioned(
-                left: side - (widget.onBack == null ? 0 : AppSpace.s12),
-                right: side - (flush ? AppSpace.s12 : 0),
+                left: side - (widget.onBack == null ? 0 : AppSpace.s12 + slop),
+                right: side - (icon ? (phone ? AppSpace.s12 : 0) + slop : 0),
                 bottom: foot,
                 height: bar,
                 child: Opacity(
                   // Behind the clock of a phone it must not be seen.
                   opacity: top > 0 ? shown : 1,
                   child: Row(
-                    spacing: AppSpace.s8,
+                    spacing: AppSpace.s8 - slop,
                     children: [
                       if (widget.onBack case final onBack?)
                         AppIconButton(

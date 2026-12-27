@@ -103,7 +103,7 @@ void main() => shots((s) async {
   }
 
   Future<_Shots> toolbar([void Function(_Shots c)? prepare]) async {
-    final c = _Shots(tablet);
+    final c = _Shots(s.platform);
     prepare?.call(c);
     await s.open(c, page: AppPage.skin);
     unawaited(showMobileToolbarEditor(context(), controller: c));

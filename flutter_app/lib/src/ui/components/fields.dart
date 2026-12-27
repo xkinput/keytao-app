@@ -470,7 +470,7 @@ class AppSelect<T extends Object> extends StatelessWidget {
         final off = state == PressState.disabled;
         final active = open || state == PressState.hovered;
         return Padding(
-          padding: touchSlop(context),
+          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
           child: AnimatedContainer(
             duration: AppMotion.of(context, AppMotion.fast),
             curve: AppMotion.ease,
@@ -622,7 +622,7 @@ class _AppSliderState extends State<AppSlider> {
                   child: SliderTheme(
                     data: SliderThemeData(
                       trackHeight: 4,
-                      trackShape: _SliderTrack(palette),
+                      trackShape: _SliderTrack(palette, touchSlop(context).top),
                       thumbShape: _SliderThumb(palette),
                       overlayShape: SliderComponentShape.noOverlay,
                       tickMarkShape: SliderTickMarkShape.noTickMark,
@@ -666,8 +666,12 @@ class _AppSliderState extends State<AppSlider> {
 const _thumbSize = 20.0;
 
 class _SliderTrack extends SliderTrackShape {
-  const _SliderTrack(this.palette);
+  const _SliderTrack(this.palette, this.slop);
   final AppPalette palette;
+
+  /// The touch area reaches this much further down than up, so that the track
+  /// keeps its distance to the label.
+  final double slop;
 
   /// Where the centre of the thumb can go.
   @override
@@ -679,7 +683,7 @@ class _SliderTrack extends SliderTrackShape {
     bool isDiscrete = false,
   }) => Rect.fromLTWH(
     offset.dx + _thumbSize / 2,
-    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2 - slop,
     parentBox.size.width - _thumbSize,
     sliderTheme.trackHeight!,
   );
