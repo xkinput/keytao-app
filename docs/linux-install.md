@@ -27,6 +27,12 @@ Fedora（使用 dnf 的系统）：
 sudo dnf install "./keytao-app-<version>-linux-x64.rpm"
 ```
 
+openSUSE（安装包未签名，需要加参数）：
+
+```bash
+sudo zypper install --allow-unsigned-rpm "./keytao-app-<version>-linux-x64.rpm"
+```
+
 安装后包含：
 
 - `keytao-app`：图形应用，安装、更新和部署方案，查看输入法状态。
