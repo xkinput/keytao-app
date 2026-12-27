@@ -6,7 +6,9 @@
 
 ## 内置主题
 
-「皮肤与键盘」的主题库提供 41 款固定内置主题，分为 20 款纯色、7 款图片和 14 款 DIY 设计主题。「外观」设为「自动」时，主题随系统切换日间和夜间配色。下表展示纯色类的 10 款，纯色类还包括系统主题、静简主题、磨砂玻璃和系统液态玻璃。
+「皮肤与键盘」的主题库提供 42 款固定内置主题，分为 21 款纯色、7 款图片和 14 款 DIY 设计主题。「外观」设为「自动」时，主题随系统切换日间和夜间配色。下表展示纯色类的 11 款，纯色类还包括系统主题、静简主题、磨砂玻璃和系统液态玻璃。
+
+**KeyTao 默认** · 没有选过主题时使用。旧的默认主题保留为「默认（旧版）」，选过它或在它上面改过外观的用户不受影响。[判断规则](../theme-spec.md#默认主题)
 
 **系统主题** · iOS、macOS、Android、Windows 11、GNOME 和 KDE Plasma 各一款，配色和形状取自该系统自带的键盘与候选框。选「系统默认」会自动使用当前系统的那一款。[使用说明](../theme-spec.md#系统默认)
 
@@ -16,11 +18,12 @@
 
 | 日夜对照 | 日夜对照 |
 | --- | --- |
-| **默认** · 蓝色高亮<br>[![默认主题日夜候选框与键盘](../images/themes/presets/keytao.default.webp)](../images/themes/presets/keytao.default.webp) | **Windows11（旧版）** · 紧凑横排<br>[![Windows11（旧版）主题日夜候选框与键盘](../images/themes/presets/keytao.windows11.webp)](../images/themes/presets/keytao.windows11.webp) |
-| **素简** · 青灰底色<br>[![素简日夜候选框与键盘](../images/themes/presets/keytao.minimal.webp)](../images/themes/presets/keytao.minimal.webp) | **青瓷** · 玉绿高亮<br>[![青瓷日夜候选框与键盘](../images/themes/presets/keytao.celadon.webp)](../images/themes/presets/keytao.celadon.webp) |
-| **铅字** · 蓝灰竖排<br>[![铅字日夜候选框与键盘](../images/themes/presets/keytao.letterpress.webp)](../images/themes/presets/keytao.letterpress.webp) | **极光** · 紫色高亮<br>[![极光日夜候选框与键盘](../images/themes/presets/keytao.aurora.webp)](../images/themes/presets/keytao.aurora.webp) |
-| **纸墨** · 暖褐竖排<br>[![纸墨日夜候选框与键盘](../images/themes/presets/keytao.paper-ink.webp)](../images/themes/presets/keytao.paper-ink.webp) | **夜航** · 海军蓝与琥珀色<br>[![夜航日夜候选框与键盘](../images/themes/presets/keytao.night-watch.webp)](../images/themes/presets/keytao.night-watch.webp) |
-| **海盐** · 海蓝圆角<br>[![海盐日夜候选框与键盘](../images/themes/presets/keytao.sea-salt.webp)](../images/themes/presets/keytao.sea-salt.webp) | **朱砂** · 绛红高亮<br>[![朱砂日夜候选框与键盘](../images/themes/presets/keytao.cinnabar.webp)](../images/themes/presets/keytao.cinnabar.webp) |
+| **KeyTao 默认** · 玻璃键帽，蓝紫渐变<br>[![KeyTao 默认日夜候选框与键盘](../images/themes/presets/keytao.standard.webp)](../images/themes/presets/keytao.standard.webp) | **默认（旧版）** · 蓝色高亮<br>[![默认（旧版）日夜候选框与键盘](../images/themes/presets/keytao.default.webp)](../images/themes/presets/keytao.default.webp) |
+| **Windows11（旧版）** · 紧凑横排<br>[![Windows11（旧版）主题日夜候选框与键盘](../images/themes/presets/keytao.windows11.webp)](../images/themes/presets/keytao.windows11.webp) | **素简** · 青灰底色<br>[![素简日夜候选框与键盘](../images/themes/presets/keytao.minimal.webp)](../images/themes/presets/keytao.minimal.webp) |
+| **青瓷** · 玉绿高亮<br>[![青瓷日夜候选框与键盘](../images/themes/presets/keytao.celadon.webp)](../images/themes/presets/keytao.celadon.webp) | **铅字** · 蓝灰竖排<br>[![铅字日夜候选框与键盘](../images/themes/presets/keytao.letterpress.webp)](../images/themes/presets/keytao.letterpress.webp) |
+| **极光** · 紫色高亮<br>[![极光日夜候选框与键盘](../images/themes/presets/keytao.aurora.webp)](../images/themes/presets/keytao.aurora.webp) | **纸墨** · 暖褐竖排<br>[![纸墨日夜候选框与键盘](../images/themes/presets/keytao.paper-ink.webp)](../images/themes/presets/keytao.paper-ink.webp) |
+| **夜航** · 海军蓝与琥珀色<br>[![夜航日夜候选框与键盘](../images/themes/presets/keytao.night-watch.webp)](../images/themes/presets/keytao.night-watch.webp) | **海盐** · 海蓝圆角<br>[![海盐日夜候选框与键盘](../images/themes/presets/keytao.sea-salt.webp)](../images/themes/presets/keytao.sea-salt.webp) |
+| **朱砂** · 绛红高亮<br>[![朱砂日夜候选框与键盘](../images/themes/presets/keytao.cinnabar.webp)](../images/themes/presets/keytao.cinnabar.webp) | |
 
 ## 内置背景主题
 
