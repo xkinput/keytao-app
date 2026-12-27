@@ -5,7 +5,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
-import 'controls.dart' show touchSlop;
+import 'controls.dart' show AppIconButton, touchSlop;
+import 'overlays.dart' show AppMenuButton;
 import 'status.dart' show LoadingPulse;
 import 'surface.dart';
 
@@ -92,48 +93,60 @@ class PreviewStage extends StatelessWidget {
     );
   }
 
+  /// Only square icon buttons keep horizontal touch slop on Android; wider
+  /// controls carry touch slop above and below only.
+  static bool _hasSideSlop(Widget control) =>
+      control is AppIconButton || control is AppMenuButton;
+
   Widget _content(BuildContext context) {
     final palette = AppPalette.of(context);
     final bar = showLabel || controls.isNotEmpty;
-    // Touch controls on Android add slop around their drawn box; absorb that
-    // slop into the margins so the bar and stage keep their prototype size.
-    final slop = controls.isEmpty ? 0.0 : touchSlop(context).top;
+    // Touch controls on Android add slop around their drawn box; absorb vertical
+    // slop into the bar margins and horizontal slop only beside icon controls
+    // so every drawn gap and stage height match iOS and the prototype.
+    final vSlop = controls.isEmpty ? 0.0 : touchSlop(context).top;
+    final hSlop = touchSlop(context).left;
+    final rightSlop = controls.isNotEmpty && _hasSideSlop(controls.last)
+        ? hSlop
+        : 0.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (bar)
           Container(
             constraints: BoxConstraints(
-              minHeight: AppDensity.of(context).control + 2 * slop,
+              minHeight: AppDensity.of(context).control + 2 * vSlop,
             ),
-            margin: EdgeInsets.only(top: AppSpace.s4 - slop),
+            margin: EdgeInsets.only(top: AppSpace.s4 - vSlop),
             padding: EdgeInsets.only(
               left: AppSpace.s12,
-              right: AppSpace.s4 - slop,
+              right: AppSpace.s4 - rightSlop,
             ),
             child: Row(
-              spacing: math.max(0, AppSpace.s4 - 2 * slop),
               children: [
                 Expanded(
                   child: showLabel
-                      ? Padding(
-                          padding: EdgeInsets.only(
-                            right: slop > 0 ? AppSpace.s4 : 0,
-                          ),
-                          child: ExcludeSemantics(
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppType.label.copyWith(
-                                color: palette.muted,
-                              ),
-                            ),
+                      ? ExcludeSemantics(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.label.copyWith(color: palette.muted),
                           ),
                         )
                       : const SizedBox.shrink(),
                 ),
-                ...controls,
+                for (var i = 0; i < controls.length; i++) ...[
+                  SizedBox(
+                    width: math.max(
+                      0,
+                      AppSpace.s4 -
+                          (i > 0 && _hasSideSlop(controls[i - 1]) ? hSlop : 0) -
+                          (_hasSideSlop(controls[i]) ? hSlop : 0),
+                    ),
+                  ),
+                  controls[i],
+                ],
               ],
             ),
           ),
@@ -141,7 +154,7 @@ class PreviewStage extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.fromLTRB(
               AppSpace.s8,
-              bar ? AppSpace.s4 - slop : AppSpace.s8,
+              bar ? AppSpace.s4 - vSlop : AppSpace.s8,
               AppSpace.s8,
               AppSpace.s8,
             ),
