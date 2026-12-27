@@ -304,6 +304,73 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
   });
 
+  testWidgets('Tab goes through the sidebar, then the page, and never below '
+      'it', (tester) async {
+    final controller = await _mount(
+      tester,
+      platform: BridgePlatform.macOs,
+      size: const Size(1000, 800),
+    );
+    Future<List<String>> tab(
+      int times, [
+      LogicalKeyboardKey key = LogicalKeyboardKey.tab,
+    ]) async {
+      final seen = <String>[];
+      for (var i = 0; i < times; i++) {
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+        final context = primaryFocus!.context!;
+        final at = context.findRenderObject()! as RenderBox;
+        final route = ModalRoute.of(context)!;
+        seen.add(
+          !route.isCurrent
+              ? 'below'
+              : at.localToGlobal(at.size.center(Offset.zero)).dx < 200
+              ? 'sidebar'
+              : 'page',
+        );
+      }
+      return seen;
+    }
+
+    /// Where the focus went, without repetitions.
+    List<String> places(List<String> seen) => [
+      for (final (i, place) in seen.indexed)
+        if (i == 0 || seen[i - 1] != place) place,
+    ];
+
+    expect(places(await tab(9)), ['sidebar', 'page']);
+    await _open(
+      tester,
+      controller,
+      (context) => PageScaffold(
+        title: 'A',
+        onBack: () => Navigator.maybePop(context),
+        children: [
+          for (var i = 0; i < 9; i++) AppButton('按钮 $i', onPress: () {}),
+        ],
+      ),
+    );
+    final seen = await tab(40);
+    expect(seen, isNot(contains('below')));
+    expect(seen, containsAll(['sidebar', 'page']));
+    // One side after the other, not line by line. A round has 18 stops.
+    expect(places(seen).length, inInclusiveRange(3, 6));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+    expect(await tab(40), isNot(contains('below')));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+    for (final arrow in [
+      LogicalKeyboardKey.arrowUp,
+      LogicalKeyboardKey.arrowLeft,
+      LogicalKeyboardKey.arrowDown,
+      LogicalKeyboardKey.arrowRight,
+    ]) {
+      expect(await tab(12, arrow), isNot(contains('below')));
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   group('unsaved work', () {
     Future<void> answer(WidgetTester tester, String label) async {
       expect(find.text('放弃修改？'), findsOneWidget);

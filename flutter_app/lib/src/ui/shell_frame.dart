@@ -293,24 +293,28 @@ class ShellFrame extends StatelessWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!compact) _SideNavigation(controller),
+              // Tab goes through one after the other, not line by line.
+              if (!compact)
+                FocusTraversalGroup(child: _SideNavigation(controller)),
               Expanded(
                 key: const ValueKey('shell-page'),
-                child: Stack(
-                  children: [
-                    MediaQuery(
-                      data: media.copyWith(
-                        padding: media.padding.copyWith(
-                          left: compact ? null : 0,
-                          bottom:
-                              safe + (collapse == null ? 0 : _bar + _barGap),
+                child: FocusTraversalGroup(
+                  child: Stack(
+                    children: [
+                      MediaQuery(
+                        data: media.copyWith(
+                          padding: media.padding.copyWith(
+                            left: compact ? null : 0,
+                            bottom:
+                                safe + (collapse == null ? 0 : _bar + _barGap),
+                          ),
                         ),
+                        child: child,
                       ),
-                      child: child,
-                    ),
-                    if (collapse != null && media.viewInsets.bottom == 0)
-                      _bottom(collapse, safe),
-                  ],
+                      if (collapse != null && media.viewInsets.bottom == 0)
+                        _bottom(collapse, safe),
+                    ],
+                  ),
                 ),
               ),
             ],

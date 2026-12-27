@@ -1,8 +1,8 @@
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
-/// Leaves [child] alone while a page lies over it: nothing in it is built,
-/// laid out or reached with the keyboard. It catches up when it shows again.
+/// Leaves [child] alone while a page lies over it: nothing in it is built or
+/// laid out. It catches up when it shows again.
 ///
 /// Flutter keeps building the pages below the top one, and lays out some of
 /// them. A change of the App would do that work for every open page, and the
@@ -12,20 +12,12 @@ class CoveredPage extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => _Covered(
     // The overlay of the Navigator turns it off below a page that covers all.
-    final covered = !TickerMode.valuesOf(context).enabled;
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      descendantsAreTraversable: !covered,
-      child: _Covered(
-        covered: covered,
-        // Builds in the layout, which does not take place while covered.
-        child: LayoutBuilder(builder: (context, _) => child),
-      ),
-    );
-  }
+    covered: !TickerMode.valuesOf(context).enabled,
+    // Builds in the layout, which does not take place while covered.
+    child: LayoutBuilder(builder: (context, _) => child),
+  );
 }
 
 class _Covered extends SingleChildRenderObjectWidget {
