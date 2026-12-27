@@ -623,6 +623,55 @@ void _voiceCases() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
+  testWidgets(
+    'android voice engine row is disabled when uninstalled or voice input is off',
+    (tester) async {
+      final c = _Controller(BridgePlatform.android)
+        ..voiceInput = const {
+          'enabled': true,
+          'ready': false,
+          'engineInstalled': false,
+          'engineSelected': false,
+          'permissionGranted': false,
+          'engines': <Object>[],
+        };
+      await _pump(tester, c);
+      await _open(tester, page);
+      expect(
+        tester.widget<SettingTile>(_tile(AppStrings.voiceEngine)).onPress,
+        isNull,
+      );
+      expect(find.text(AppStrings.voiceChooseModel), findsNothing);
+
+      c
+        ..voiceInput = const {
+          'enabled': false,
+          'ready': false,
+          'engineInstalled': true,
+          'engineSelected': true,
+          'selectedEngineName': 'Google 语音服务',
+          'hasModelSettings': true,
+          'permissionGranted': true,
+        }
+        ..notifyListeners();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<SettingTile>(_tile(AppStrings.voiceEngine)).onPress,
+        isNull,
+      );
+      expect(
+        tester.widget<SettingTile>(_tile(AppStrings.voicePermission)).enabled,
+        isFalse,
+      );
+      expect(
+        tester.widget<SettingTile>(_tile(AppStrings.voiceChooseModel)).onPress,
+        isNull,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
   testWidgets('narrow phone fits at text scale 2.0 with long names', (
     tester,
   ) async {
