@@ -348,7 +348,7 @@ public struct KeyTaoImeTheme: Codable {
 
     public struct Mobile: Codable {
         public struct Keyboard: Codable {
-            /// The bubble above a pressed key. A width or height of 0 follows the key.
+            /// The bubble above a pressed key. Without a width or height, or with 0, it follows the key.
             public struct Bubble: Codable {
                 public var background: KeyTaoThemeColor
                 public var backgroundGradient: [KeyTaoThemeColor]?
@@ -357,8 +357,8 @@ public struct KeyTaoImeTheme: Codable {
                 public var borderColor: KeyTaoThemeColor
                 public var cornerRadius: CGFloat
                 public var shadowLayers: [ShadowLayer]?
-                public var width: CGFloat
-                public var height: CGFloat
+                public var width: CGFloat?
+                public var height: CGFloat?
                 public var gap: CGFloat
                 public var fontSize: CGFloat
             }

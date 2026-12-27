@@ -193,4 +193,5 @@ jobs:
           bash crates/keytao-ios-ime/test-marked-text.sh
           bash crates/keytao-ios-ime/test-press-fx.sh
           bash crates/keytao-ios-ime/test-texture.sh
+          bash crates/keytao-ios-ime/test-theme.sh
           bash crates/keytao-ios-ime/test-keyboard-config.sh
