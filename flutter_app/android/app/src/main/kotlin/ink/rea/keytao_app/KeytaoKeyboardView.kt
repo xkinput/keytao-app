@@ -654,6 +654,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val highlightLayers = listOf(keyHighlight)
     private val highlightShadowLayers = listOf(keyHighlight, keyShadow)
     private val shadowBlurFilters = HashMap<Float, BlurMaskFilter>()
+    private var bubbleShadows = emptyList<ShadowLayer>()
+    private var bubbleShadowsOf: KeytaoBubble? = null
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
     }
@@ -2450,11 +2452,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             (candidateViewport.right - aiBadgeReserve).coerceAtLeast(candidateViewport.left),
             candidateViewport.bottom,
         )
+        val separator = theme.candidateSeparatorColor
+        var plainEnd = Float.NaN
         for (item in items) {
             val layout = candidateRects.firstOrNull { it.pageIndex == item.index } ?: continue
             val pressed = pressedInlineCandidate?.pageIndex == item.index &&
                 candidateTouchActive && !candidateDragging && !candidateLongPressConsumed
-            drawCandidateOption(canvas, item, layout.drawingRect, pressed, stacked)
+            val rect = layout.drawingRect
+            // A line in the middle of the gap, but not beside a candidate that is filled.
+            val plain = !item.selected && !pressed
+            if (separator != null && plain && !plainEnd.isNaN()) {
+                paint.style = Paint.Style.FILL
+                paint.color = separator.toArgb()
+                val x = (plainEnd + rect.left) / 2f
+                canvas.drawRect(x - dp(0.5f), rect.centerY() - dp(11f), x + dp(0.5f), rect.centerY() + dp(11f), paint)
+            }
+            plainEnd = if (plain) rect.right else Float.NaN
+            drawCandidateOption(canvas, item, rect, pressed, stacked)
         }
         canvas.restore()
         if (aiWorkingActive) {
@@ -3152,7 +3166,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return all.map { candidate ->
             CandidateDrawItem(
                 index = candidate.index,
-                label = "${candidate.index + 1}.",
+                label = theme.candidateLabel(candidate.index),
                 text = candidate.text,
                 comment = candidate.comment,
                 selected = candidate.index == selectedGlobalIndex,
@@ -3516,7 +3530,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun candidateLabelSizeSp(): Float {
-        val desired = 14f * config.candidateFontScale * theme.candidateFontScale
+        val desired = theme.candidateLabelFontSize * config.candidateFontScale * theme.candidateFontScale
         return min(desired, candidateFontHeightLimitSp() * 0.76f).coerceAtLeast(9f)
     }
 
@@ -3650,7 +3664,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (item.command != null || selected) drawSurfaceShadow(canvas, rect, pressed)
         paint.style = Paint.Style.FILL
         paint.color = (if (selected) theme.candidateSelectedBackground else theme.candidateBackground).toArgb()
-        canvas.drawRoundRect(rect, radius, radius, paint)
+        val gradient = theme.candidateSelectedGradient.takeIf { selected }
+        if (gradient != null) {
+            drawGradient(canvas, rect, radius, gradient.shader, gradient.angle)
+        } else {
+            canvas.drawRoundRect(rect, radius, radius, paint)
+        }
         val borderWidth = dp(if (selected) theme.candidateSelectedBorderWidthDp else theme.candidateBorderWidthDp)
         if (borderWidth > 0f) {
             paint.style = Paint.Style.STROKE
@@ -4197,7 +4216,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.drawRoundRect(statusRect, statusHeight / 2f, statusHeight / 2f, paint)
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = sp(panelBadgeTextSizeSp())
-        textPaint.color = if (item.selected) theme.candidateSelectedBackground.toArgb() else theme.commentColor.toArgb()
+        // Over the panel, because the selection may be translucent.
+        textPaint.color = if (item.selected) {
+            KeytaoColorMath.compositeOver(theme.candidateSelectedBackground.toRgba(), effectiveExpandedBackgroundRgba()).toArgb()
+        } else {
+            theme.commentColor.toArgb()
+        }
         canvas.drawText(
             item.statusLabel ?: if (item.selected) "ON" else "OFF",
             statusRect.centerX(),
@@ -5214,6 +5238,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
 
         val keyRect = fx?.rect?.apply { set(rect) } ?: RectF(rect)
+        keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
         val label = displayLabel(key)
         val command = actionForMode(key)
         if (pressProgress > 0f) {
@@ -5282,7 +5307,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val glyph = when (command.type) {
             KeyCommandTypes.SHIFT -> if (filled) "\uf6cf" else "\ueddd"
             KeyCommandTypes.BACKSPACE -> if (filled) "\uf7dc" else "\uea2d"
-            KeyCommandTypes.ENTER -> "\uea7c".takeIf { label == "↵" || label == "↩" || label == "⏎" }
+            // The names of actions, such as 发送, stay readable.
+            KeyCommandTypes.ENTER -> "\uea7c".takeIf {
+                label == "↵" || label == "↩" || label == "⏎" || theme.enterIcon && (label == "换行" || label == "Return")
+            }
             else -> null
         }
         val foreground = keyForegroundColor(style, pressProgress)
@@ -5513,6 +5541,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val itemPressProgress = if (pressedIndex == index) pressProgress else 0f
             val top = rect.top + stack.top(index)
             val keyRect = RectF(rect.left, top, rect.right, top + stack.itemHeight)
+            keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
             if (itemPressProgress > 0f) {
                 keyRect.offset(0f, dp(1f) * itemPressProgress)
             }
@@ -5555,13 +5584,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         paint.color = if (slot != null && tint != null) pressColorMix(tint, fill, slot.decay) else fill
         val gradient = style.backgroundGradientShader
         if (gradient != null && !swap && tint == null && !theme.hasLiquidMaterial) {
-            // CSS angle: stretch the unit vertical shader to 2L, then turn it from "to bottom" (180°).
-            val radians = Math.toRadians(style.backgroundGradientAngle.toDouble())
-            val half = (abs(rect.width() / 2f * sin(radians)) + abs(rect.height() / 2f * cos(radians))).toFloat()
-            keyGradientMatrix.setScale(2f * half, 2f * half)
-            keyGradientMatrix.postRotate(style.backgroundGradientAngle - 180f)
-            keyGradientMatrix.postTranslate(rect.centerX(), rect.centerY())
-            drawKeyShader(canvas, rect, radius, gradient, keyGradientMatrix)
+            drawGradient(canvas, rect, radius, gradient, style.backgroundGradientAngle)
         } else {
             canvas.drawRoundRect(rect, radius, radius, paint)
         }
@@ -5584,6 +5607,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         drawKeyOutline(canvas, rect, style, fx?.detailRect)
     }
 
+    /** CSS angle: stretch the unit vertical shader to 2L, then turn it from "to bottom" (180°). */
+    private fun drawGradient(canvas: Canvas, rect: RectF, radius: Float, shader: Shader, angle: Float) {
+        val radians = Math.toRadians(angle.toDouble())
+        val half = (abs(rect.width() / 2f * sin(radians)) + abs(rect.height() / 2f * cos(radians))).toFloat()
+        keyGradientMatrix.setScale(2f * half, 2f * half)
+        keyGradientMatrix.postRotate(angle - 180f)
+        keyGradientMatrix.postTranslate(rect.centerX(), rect.centerY())
+        drawKeyShader(canvas, rect, radius, shader, keyGradientMatrix)
+    }
+
     private fun drawKeyShader(
         canvas: Canvas,
         rect: RectF,
@@ -5604,7 +5637,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawShiftStateDecoration(canvas: Canvas, rect: RectF, style: KeytaoKeyStyle, scratch: RectF? = null) {
         val temporaryEnglish = isTemporaryEnglishActive()
         if (shiftState == KeyboardShiftState.OFF && !temporaryEnglish) return
-        paint.color = style.borderColor.toArgb()
+        // A theme without borders still has to show the lock.
+        paint.color = (if (style.borderColor.alpha > 0) style.borderColor else style.foreground).toArgb()
         if (shiftState == KeyboardShiftState.ONCE || (shiftState == KeyboardShiftState.OFF && temporaryEnglish)) {
             if (style.borderWidth > 0f) {
                 paint.style = Paint.Style.STROKE
@@ -5850,25 +5884,59 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawKeyPreview(canvas: Canvas, key: KeyRect, text: String) {
         val style = resolvedKeyStyle(key.spec)
+        val look = theme.bubble
         val margin = dp(keyPreviewMarginDp)
-        val bubbleWidth = max(dp(keyPreviewMinimumWidthDp), key.rect.width() * 1.08f)
-            .coerceAtMost((width.toFloat() - margin * 2f).coerceAtLeast(1f))
-        val bubbleHeight = (key.rect.height() * 1.12f)
-            .coerceIn(dp(keyPreviewMinimumHeightDp), dp(keyPreviewMaximumHeightDp))
+        val wantedWidth = look?.width?.takeIf { it > 0f }?.let(::dp)
+            ?: max(dp(keyPreviewMinimumWidthDp), key.rect.width() * 1.08f)
+        val bubbleWidth = wantedWidth.coerceAtMost((width.toFloat() - margin * 2f).coerceAtLeast(1f))
+        val bubbleHeight = look?.height?.takeIf { it > 0f }?.let(::dp)
+            ?: (key.rect.height() * 1.12f).coerceIn(dp(keyPreviewMinimumHeightDp), dp(keyPreviewMaximumHeightDp))
         val left = (key.rect.centerX() - bubbleWidth / 2f)
             .coerceIn(margin, width.toFloat() - margin - bubbleWidth)
-        val top = (key.rect.top - bubbleHeight + dp(keyPreviewKeyOverlapDp)).coerceAtLeast(margin)
+        val keyTop = key.rect.top + dp(theme.keyInsetYDp)
+        val top = (keyTop - bubbleHeight - dp(look?.gap ?: -keyPreviewKeyOverlapDp)).coerceAtLeast(margin)
         val bubble = RectF(left, top, left + bubbleWidth, top + bubbleHeight)
-        drawKeyShadow(canvas, bubble, style, pressAmount = 1f)
-        paint.style = Paint.Style.FILL
-        paint.color = style.pressedBackground.toArgb()
-        canvas.drawRoundRect(bubble, dp(style.cornerRadius), dp(style.cornerRadius), paint)
-        drawKeyOutline(canvas, bubble, style)
+        if (look == null) {
+            drawKeyShadow(canvas, bubble, style, pressAmount = 1f)
+            paint.style = Paint.Style.FILL
+            paint.color = style.pressedBackground.toArgb()
+            canvas.drawRoundRect(bubble, dp(style.cornerRadius), dp(style.cornerRadius), paint)
+            drawKeyOutline(canvas, bubble, style)
+        } else {
+            drawBubbleSurface(canvas, bubble, look)
+        }
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = sp(keyPreviewTextSizeSp * style.fontScale)
+        textPaint.textSize = sp(look?.fontSize ?: (keyPreviewTextSizeSp * style.fontScale))
         textPaint.typeface = style.typeface
-        textPaint.color = style.pressedForeground.toArgb()
+        textPaint.color = (look?.foreground ?: style.pressedForeground).toArgb()
         canvas.drawText(text, bubble.centerX(), bubble.centerY() + textBaselineOffset(textPaint), textPaint)
+    }
+
+    private fun drawBubbleSurface(canvas: Canvas, rect: RectF, look: KeytaoBubble) {
+        val radius = min(dp(look.cornerRadius), min(rect.width(), rect.height()) / 2f)
+        if (bubbleShadowsOf !== look) {
+            bubbleShadowsOf = look
+            // The first layer is on top, as in CSS. Older systems cannot blur them.
+            bubbleShadows = look.shadows.takeIf { Build.VERSION.SDK_INT >= 28 }.orEmpty().asReversed()
+                .map { (color, offsetY, blur) -> ShadowLayer(color.toArgb(), dp(offsetY), dp(blur)) }
+        }
+        drawShadowLayers(canvas, rect, radius, bubbleShadows)
+        paint.style = Paint.Style.FILL
+        paint.color = look.background.toArgb()
+        val gradient = look.gradient
+        if (gradient != null) {
+            drawGradient(canvas, rect, radius, gradient.shader, gradient.angle)
+        } else {
+            canvas.drawRoundRect(rect, radius, radius, paint)
+        }
+        if (look.borderColor.alpha == 0) return
+        val line = dp(1f)
+        shadowRect.set(rect)
+        shadowRect.inset(line / 2f, line / 2f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = line
+        paint.color = look.borderColor.toArgb()
+        canvas.drawRoundRect(shadowRect, radius, radius, paint)
     }
 
     private fun drawAlternatePanel(canvas: Canvas, panel: AlternatePanel) {
@@ -8523,7 +8591,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return state.candidatePanel.candidates.map { candidate ->
                 CandidateDrawItem(
                     index = candidate.index,
-                    label = candidate.label,
+                    label = theme.candidateLabel(candidate.label),
                     text = candidate.text,
                     comment = candidate.comment,
                     selected = candidate.selected,
