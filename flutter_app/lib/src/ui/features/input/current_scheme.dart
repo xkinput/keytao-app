@@ -6,7 +6,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../progress.dart' show showsActiveDeploySteps;
-import '../../rime_sync_dialog.dart';
+import '../library/rime_sync_dialog.dart';
 import 'package_orphans.dart';
 import 'schema_choices.dart';
 import 'status_line.dart';

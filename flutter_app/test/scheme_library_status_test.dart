@@ -8,7 +8,8 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
-import 'package:keytao/src/ui/settings.dart' show AccountCard;
+import 'package:keytao/src/ui/features/library/account_card.dart'
+    show AccountCard;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 

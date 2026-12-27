@@ -3,10 +3,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
-import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
-import '../../system_font_picker.dart';
 import '../../widgets.dart' show SchemaLogo;
+import '../skin/candidate_panel_preview.dart';
+import '../skin/system_font_picker.dart';
 
 /// 输入试打: a field to type in, and what the input method looks like.
 class TryOut extends StatefulWidget {

@@ -53,24 +53,6 @@ class KeyboardSection extends StatelessWidget {
   );
 }
 
-/// The switches and the reset for the old settings card, which goes when all
-/// pages are rebuilt.
-class KeyboardSwitches extends StatelessWidget {
-  const KeyboardSwitches({super.key, required this.controller});
-  final AppController controller;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s24,
-    children: [
-      _Switches(controller: controller),
-      _Reset(controller: controller),
-    ],
-  );
-}
-
 bool _settingsReady(AppController c) =>
     c.androidSettings != null && !c.busyOutsideDeployment;
 

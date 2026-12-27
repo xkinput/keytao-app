@@ -2,7 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 

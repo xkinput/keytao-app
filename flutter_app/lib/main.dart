@@ -10,9 +10,10 @@ import 'src/app/controller.dart';
 import 'src/rust/api/core.dart' as core;
 import 'src/rust/api/types.dart' show BridgeInfo, UiColorSchemeDto;
 import 'src/rust/frb_generated.dart';
-import 'src/ui/dictionary_editor.dart';
+import 'src/ui/features/library/dictionary_page.dart';
+import 'src/ui/features/library/quick_add.dart';
+import 'src/ui/features/library/word_window.dart';
 import 'src/ui/theme.dart';
-import 'src/ui/user_words.dart';
 import 'src/ui/widgets.dart';
 
 export 'src/app/bootstrap.dart' show hostPlatform;

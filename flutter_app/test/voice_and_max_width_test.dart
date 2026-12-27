@@ -3,7 +3,7 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart' show Pressable;
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';

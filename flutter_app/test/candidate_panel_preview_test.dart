@@ -15,7 +15,6 @@ import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/color_popover.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
-import 'package:keytao/src/ui/settings.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -134,34 +133,6 @@ void _narrowScreen(WidgetTester tester) {
   tester.view.physicalSize = const Size(400, 860);
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-}
-
-Future<void> _pumpSettings(
-  WidgetTester tester,
-  ViewController controller,
-) async {
-  _narrowScreen(tester);
-  addTearDown(controller.dispose);
-  await tester.pumpWidget(
-    KeyTaoTheme(
-      platform: controller.info.platform,
-      home: FScaffold(
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: ListenableBuilder(
-              listenable: controller,
-              builder: (_, _) => SettingsCard(
-                controller: controller,
-                hero: const SizedBox.shrink(),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-  await tester.pumpAndSettle();
 }
 
 Future<void> _pumpSkin(
@@ -526,23 +497,8 @@ void main() {
   ) async {
     _narrowScreen(tester);
     final controller = ViewController(BridgePlatform.android)
-      ..uiSettings = null
       ..candidatePageSize = 3;
-    addTearDown(controller.dispose);
-    await tester.pumpWidget(
-      KeyTaoTheme(
-        platform: BridgePlatform.android,
-        home: FScaffold(
-          child: SingleChildScrollView(
-            child: SettingsCard(
-              controller: controller,
-              hero: const SizedBox.shrink(),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     for (final key in 'qwertyuiopasdfghjkl⇧zxcvbnm⌫'.split('')) {
       expect(find.byKey(ValueKey('keyboard-preview-key-$key')), findsOneWidget);
     }
@@ -684,7 +640,7 @@ void main() {
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     final controller = _PreviewController(BridgePlatform.android)
       ..updateSettings(colorScheme: UiColorSchemeDto.auto);
-    await _pumpSettings(tester, controller);
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     final keyboard = find.byKey(const ValueKey('mobile-keyboard-preview'));
     Color? background() =>
         (tester.widget<Container>(keyboard).decoration as BoxDecoration).color;
@@ -711,7 +667,7 @@ void main() {
         ]
       }''',
     );
-    await _pumpSettings(tester, controller);
+    await _pumpSkin(tester, controller, size: const Size(400, 860));
     final wide = find.byKey(const ValueKey('keyboard-preview-key-宽'));
     final narrow = find.byKey(const ValueKey('keyboard-preview-key-窄'));
     void expectLayout() {

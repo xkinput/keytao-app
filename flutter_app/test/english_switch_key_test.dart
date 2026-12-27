@@ -4,8 +4,8 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/app/strings.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/features/settings/key_recorder.dart';
+import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/settings/switch_keys.dart';
-import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 

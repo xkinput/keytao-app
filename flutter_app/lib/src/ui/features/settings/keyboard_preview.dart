@@ -7,8 +7,8 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../../settings/android_settings.dart';
-import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
+import '../skin/candidate_panel_preview.dart';
 
 /// The saved input theme, as the previews draw it.
 Map<String, dynamic> savedPreviewTheme(BuildContext context, AppController c) {

@@ -7,9 +7,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'features/skin/theme_background_preview.dart';
 import 'keyboard_texture.dart';
 import 'theme.dart';
-import 'theme_background_preview.dart';
 
 part 'press_fx_preview.dart';
 

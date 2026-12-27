@@ -13,14 +13,15 @@ import 'ai_page.dart';
 import 'ai_subscription_dialog.dart';
 import 'components/components.dart';
 import 'features/about/about_page.dart';
-import 'input_page.dart';
-import 'keyboard_library.dart';
-import 'library_page.dart';
+import 'features/input/input_page.dart';
+import 'features/keyboard/recommended_keyboard_dialog.dart';
+import 'features/library/library_page.dart';
+import 'features/settings/settings_page.dart';
+import 'features/skin/skin_page.dart';
 import 'login.dart';
 import 'shell_cover.dart';
 import 'shell_frame.dart';
 import 'shell_page.dart';
-import 'skin_page.dart';
 
 export 'shell_frame.dart' show PageIcon;
 

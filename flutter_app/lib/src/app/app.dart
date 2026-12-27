@@ -5,14 +5,14 @@ import 'package:material_ui/material_ui.dart';
 import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import '../ui/components/components.dart' show showToast;
-import '../ui/dictionary_editor.dart';
+import '../ui/features/input/schema_selection.dart';
+import '../ui/features/library/dictionary_page.dart';
+import '../ui/features/library/quick_add.dart';
 import '../ui/menus.dart';
 import '../ui/onboarding.dart';
-import '../ui/package_schema_selection.dart';
 import '../ui/shell.dart';
 import '../ui/shell_frame.dart' show mayCloseWindow;
 import '../ui/theme.dart';
-import '../ui/user_words.dart';
 import 'controller.dart';
 import 'options.dart';
 

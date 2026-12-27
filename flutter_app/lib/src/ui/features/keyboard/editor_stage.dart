@@ -4,10 +4,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
-import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show focusRing;
 import '../../mobile_keyboard_preview.dart';
+import '../skin/candidate_panel_preview.dart';
 import 'keyboard_actions.dart';
 import 'keyboard_draft.dart';
 import 'keyboard_pictures.dart';

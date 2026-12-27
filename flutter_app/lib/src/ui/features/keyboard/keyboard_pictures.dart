@@ -3,9 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
-import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
+import '../skin/candidate_panel_preview.dart';
 
 /// The saved input theme for pictures of a keyboard. [dark] picks a side of
 /// it, otherwise the setting decides.
