@@ -807,4 +807,41 @@ class KeytaoAndroidImeConfigTest {
         assertEquals(KeyCommandTypes.INPUT, mKey.longPress?.type)
         assertEquals("=", mKey.longPress?.value)
     }
+
+    @Test
+    fun `bundled and default qwerty rows map a c x v long press to edit commands and keep symbol swipe up`() {
+        val configs = listOf(
+            "bundled" to KeytaoAndroidImeConfig.parse(
+                java.io.File("src/main/res/raw/keytao_android_ime.json").readText(),
+            ),
+            "defaultRows" to KeytaoAndroidImeConfig.parse("""{ "rows": [] }"""),
+        )
+        val expected = listOf(
+            Triple("a", "☑", "selectAll" to "@"),
+            Triple("x", "✂", "cut" to "/"),
+            Triple("c", "❐", "copy" to ":"),
+            Triple("v", "▣", "paste" to ";"),
+        )
+        for ((source, config) in configs) {
+            val keys = config.rows.flatten().associateBy { it.label }
+            for ((label, hint, cmds) in expected) {
+                val (verb, symbol) = cmds
+                val key = keys.getValue(label)
+                assertEquals("$source $label hint", hint, key.hint)
+                assertEquals("$source $label longPress", KeyCommand.edit(verb), key.longPress)
+                assertEquals("$source $label swipeUp", KeyCommand.input(symbol), key.swipeUp)
+            }
+            val aAlt = keys.getValue("a").asciiAlternates
+            assertEquals("$source a first asciiAlternate label", "全选", aAlt.first().label)
+            assertTrue("$source a first asciiAlternate explicit", aAlt.first().hasExplicitAction)
+            assertEquals("$source a first asciiAlternate action", KeyCommand.edit("selectAll"), aAlt.first().action)
+            assertEquals("$source a second asciiAlternate", "@", aAlt[1].value)
+
+            val cAlt = keys.getValue("c").asciiAlternates
+            assertEquals("$source c first asciiAlternate label", "复制", cAlt.first().label)
+            assertTrue("$source c first asciiAlternate explicit", cAlt.first().hasExplicitAction)
+            assertEquals("$source c first asciiAlternate action", KeyCommand.edit("copy"), cAlt.first().action)
+            assertEquals("$source c second asciiAlternate", ":", cAlt[1].value)
+        }
+    }
 }
