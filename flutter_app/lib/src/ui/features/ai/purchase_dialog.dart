@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart' show PlatformException;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -394,80 +393,19 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     try {
       final result = await _store!.purchase(product);
       timer.cancel();
-      final status = result['status'];
-      final code = result['code'];
-      if (status == 'error' && (code == 7 || code == '7')) {
+      if (result.isAlreadyOwned) {
         triggerRestoreForAlreadyOwned = true;
       } else {
-        switch (status) {
-          case 'purchased':
-            flight.deliver(
-              c,
-              AiBillingOutcome(
-                accountId: startAccount,
-                tone: Tone.accent,
-                message: '订阅已同步。',
-                isToast: true,
-              ),
-            );
-          case 'pending':
-            flight.deliver(
-              c,
-              AiBillingOutcome(
-                accountId: startAccount,
-                tone: Tone.accent,
-                message: '购买等待确认。',
-              ),
-            );
-          case 'cancelled':
-            flight.deliver(
-              c,
-              AiBillingOutcome(
-                accountId: startAccount,
-                tone: Tone.accent,
-                message: '购买已取消。',
-              ),
-            );
-          default:
-            flight.deliver(
-              c,
-              AiBillingOutcome(
-                accountId: startAccount,
-                tone: Tone.error,
-                message: '应用商店购买失败，请重试。',
-              ),
-            );
-        }
+        flight.deliver(c, storePurchaseOutcome(startAccount, result));
       }
     } catch (error) {
       timer.cancel();
-      if (error is PlatformException && error.code == 'storekit_unverified') {
-        flight.deliver(
-          c,
-          AiBillingOutcome(
-            accountId: startAccount,
-            tone: Tone.error,
-            message: 'App Store 本地验签未通过，暂无法确认该笔交易，请稍后重试或点击「恢复购买」。',
-          ),
-        );
-        return;
-      }
-      final raw = errorText(error);
-      final isAccountSwitch = raw.contains('账号已切换，请恢复购买');
-      final hasOrder =
-          startAccount != null &&
-          c.unverifiedStoreOrdersFor(startAccount).isNotEmpty;
-      final message =
-          !hasOrder || isAccountSwitch || raw.contains('恢复购买')
-          ? raw
-          : '$raw 如已完成扣款，请点击「恢复购买」或稍后刷新额度。';
       flight.deliver(
         c,
         AiBillingOutcome(
           accountId: startAccount,
           tone: Tone.error,
-          message: message,
-          isAccountSwitch: isAccountSwitch,
+          message: errorText(error),
         ),
       );
     } finally {
