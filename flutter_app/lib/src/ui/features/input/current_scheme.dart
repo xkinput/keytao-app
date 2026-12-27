@@ -28,13 +28,8 @@ class CurrentSchemeCard extends StatelessWidget {
     final c = controller;
     final buttons = _buttons(context);
     final notes = _notes(context);
-    return AppCard(
-      key: const ValueKey('workbench-current-card'),
-      look: CardLook.hero,
-      title: '当前方案',
-      trailing: [
-        if (c.libjd?.available == true || c.prefersLibjd)
-          Segmented<String>(
+    final engine = c.libjd?.available == true || c.prefersLibjd
+        ? Segmented<String>(
             key: const ValueKey('current-engine-selector'),
             label: '切换引擎，${c.prefersLibjd ? 'ime-jd' : 'Rime'}',
             options: const {'rime': 'Rime', 'libjd_engine': 'ime-jd'},
@@ -44,10 +39,21 @@ class CurrentSchemeCard extends StatelessWidget {
                 : (engine) {
                     if (engine != c.inputEngine) c.setInputEngine(engine);
                   },
-          ),
-      ],
+          )
+        : null;
+    // With large text on a narrow phone it needs a line of its own.
+    final short =
+        MediaQuery.sizeOf(context).width <
+        MediaQuery.textScalerOf(context).scale(240);
+    return AppCard(
+      key: const ValueKey('workbench-current-card'),
+      look: CardLook.hero,
+      title: '当前方案',
+      trailing: [if (!short) ?engine],
       actions: beside ? buttons : const [],
       children: [
+        if (short && engine != null)
+          Align(alignment: AlignmentDirectional.centerStart, child: engine),
         if (beside)
           _Heading(c)
         else
