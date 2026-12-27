@@ -1827,4 +1827,403 @@ void main() {
     await tester.pumpAndSettle();
     expect(await answer, isFalse);
   });
+
+  testWidgets('equal columns re-measure when a column grows and shrinks', (
+    tester,
+  ) async {
+    window(tester, const Size(1200, 900));
+    var extra = 0.0;
+    late StateSetter change;
+    final text = TextEditingController();
+    addTearDown(text.dispose);
+    await show(
+      tester,
+      SizedBox(
+        width: 936,
+        child: SingleChildScrollView(
+          child: PageColumns(
+            flex: const [7, 5],
+            equal: true,
+            children: [
+              StatefulBuilder(
+                builder: (context, setState) {
+                  change = setState;
+                  return AppCard(children: [SizedBox(height: 120 + extra)]);
+                },
+              ),
+              LayoutBuilder(
+                builder: (context, constraints) => AppCard(
+                  children: [
+                    SizedBox(
+                      height: constraints.hasBoundedHeight
+                          ? constraints.maxHeight - AppSpace.s32 - 2
+                          : 80,
+                      child: AppTextField(
+                        label: '试打',
+                        hideLabel: true,
+                        expands: true,
+                        controller: text,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    List<double> heights() => [
+      for (final card in find.byType(AppCard).evaluate()) card.size!.height,
+    ];
+    final initial = heights();
+    expect(initial.last, closeTo(initial.first, .02));
+    expect(
+      tester.getSize(find.byType(AppTextField)).height,
+      closeTo(initial.first - AppSpace.s32 - 2, .02),
+    );
+
+    change(() => extra = 140);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    final grown = heights();
+    expect(grown.first, closeTo(initial.first + 140, .02));
+    expect(grown.last, closeTo(grown.first, .02));
+    expect(
+      tester.getSize(find.byType(AppTextField)).height,
+      closeTo(grown.first - AppSpace.s32 - 2, .02),
+    );
+
+    change(() => extra = 0);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    final shrunk = heights();
+    expect(shrunk.first, closeTo(initial.first, .02));
+    expect(shrunk.last, closeTo(shrunk.first, .02));
+  });
+
+  testWidgets('multiline placeholder sits at top edge and disabled is clear', (
+    tester,
+  ) async {
+    for (final (platform, expectedSingleTop) in const [
+      (BridgePlatform.macOs, 6.0),
+      (BridgePlatform.ios, 10.0),
+      (BridgePlatform.android, 12.0),
+    ]) {
+      final single = TextEditingController();
+      final multi = TextEditingController();
+      final disabled = TextEditingController();
+      addTearDown(single.dispose);
+      addTearDown(multi.dispose);
+      addTearDown(disabled.dispose);
+      await show(
+        tester,
+        platform: platform,
+        SizedBox(
+          width: 320,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s12,
+            children: [
+              AppTextField(
+                label: '单行',
+                hideLabel: true,
+                placeholder: '单行提示',
+                controller: single,
+              ),
+              AppTextField(
+                label: '多行',
+                hideLabel: true,
+                lines: 2,
+                placeholder: '多行提示',
+                controller: multi,
+              ),
+              AppTextField(
+                label: '禁用',
+                hideLabel: true,
+                lines: 2,
+                placeholder: '禁用提示',
+                enabled: false,
+                controller: disabled,
+              ),
+            ],
+          ),
+        ),
+      );
+      final singleBox = tester.getRect(find.byType(FTextField).at(0));
+      final singleHint = tester.getRect(find.text('单行提示'));
+      expect(
+        singleHint.top - singleBox.top,
+        closeTo(expectedSingleTop, .5),
+        reason: 'single-line on $platform',
+      );
+      final multiBox = tester.getRect(find.byType(FTextField).at(1));
+      final multiHint = tester.getRect(find.text('多行提示'));
+      expect(multiBox.height, 80, reason: 'multiline min height on $platform');
+      expect(
+        multiHint.top - multiBox.top,
+        closeTo(AppSpace.s8 + 1, .5),
+        reason: 'multiline on $platform',
+      );
+      final disabledDec = tester
+          .widget<TextField>(find.byType(TextField).at(2))
+          .decoration!;
+      expect(disabledDec.fillColor, const Color(0x00000000));
+      final disabledBorder = (disabledDec.border! as WidgetStateInputBorder)
+          .resolve({WidgetState.disabled});
+      expect(
+        disabledBorder.borderSide.color,
+        AppPalette.of(tester.element(find.byType(TextField).at(2))).line,
+      );
+    }
+  });
+
+  testWidgets('android preview stage keeps content height with play button', (
+    tester,
+  ) async {
+    Future<({Rect stage, Rect dots, Rect icon, Size button})> measure(
+      BridgePlatform platform,
+    ) async {
+      await show(
+        tester,
+        platform: platform,
+        SizedBox(
+          width: 358,
+          child: PreviewStage.keyboard(
+            label: '边输边译',
+            controls: [
+              AppIconButton(
+                AppIcons.playerPlay,
+                label: '播放下一步',
+                onPress: () {},
+              ),
+            ],
+            child: const SizedBox(width: 390, height: 268),
+          ),
+        ),
+      );
+      return (
+        stage: tester.getRect(find.byType(PreviewStage)),
+        dots: tester.getRect(
+          find.byWidgetPredicate(
+            (w) => w is CustomPaint && w.painter is StageDots,
+          ),
+        ),
+        icon: tester.getRect(find.byIcon(AppIcons.playerPlay)),
+        button: tester.getSize(find.byType(AppIconButton)),
+      );
+    }
+
+    final ios = await measure(BridgePlatform.ios);
+    final android = await measure(BridgePlatform.android);
+    expect(android.button, const Size(48, 48));
+    expect(android.dots.top - android.stage.top, ios.dots.top - ios.stage.top);
+    expect(android.dots.height, ios.dots.height);
+    expect(android.dots.height, 242);
+    expect(
+      android.icon.topLeft - android.stage.topLeft,
+      ios.icon.topLeft - ios.stage.topLeft,
+    );
+  });
+
+  testWidgets('non-sticky preview stage uses page muted colour in both modes', (
+    tester,
+  ) async {
+    for (final (scheme, expected) in const [
+      (UiColorSchemeDto.light, Color(0xFF4C5469)),
+      (UiColorSchemeDto.dark, Color(0xFFA5AFC8)),
+    ]) {
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          scheme: scheme,
+          home: AmbientGround(
+            child: Center(
+              child: SizedBox(
+                width: 536,
+                child: PreviewStage.candidate(
+                  label: '云端联想与续写',
+                  controls: [
+                    AppIconButton(
+                      AppIcons.playerPlay,
+                      label: '播放下一步',
+                      onPress: () {},
+                    ),
+                  ],
+                  child: const SizedBox(width: 200, height: 80),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(tester.widget<Text>(find.text('云端联想与续写')).style!.color, expected);
+      expect(
+        tester.widget<Icon>(find.byIcon(AppIcons.playerPlay)).color,
+        expected,
+      );
+    }
+  });
+
+  testWidgets('dialog pane supports optional subtitle and close button', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    // Desktop dialog: subtitle 4 px below title, close button top right.
+    window(tester, const Size(1200, 820));
+    var closed = 0;
+    late BuildContext host;
+    await show(
+      tester,
+      Builder(
+        builder: (context) {
+          host = context;
+          return const SizedBox();
+        },
+      ),
+    );
+    var open = showAppDialog<void>(
+      host,
+      large: true,
+      builder: (context) => DialogPane(
+        title: 'KeyTao AI 订阅',
+        subtitle: '查看当前计划、剩余额度与升级选项。',
+        onClose: () {
+          closed++;
+          Navigator.pop(context);
+        },
+        child: const Text('正文'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final dialog = tester.getRect(find.byType(DialogPane));
+    final title = tester.getRect(find.text('KeyTao AI 订阅'));
+    final subtitle = tester.getRect(find.text('查看当前计划、剩余额度与升级选项。'));
+    final closeBtn = tester.getRect(find.byType(AppIconButton));
+    expect(subtitle.top - title.bottom, closeTo(AppSpace.s4, .5));
+    expect(closeBtn.top - dialog.top, closeTo(20, .5));
+    expect(dialog.right - closeBtn.right, closeTo(18, .5));
+    final closeSemantics = find.descendant(
+      of: find.byType(DialogPane),
+      matching: find.bySemanticsLabel('关闭'),
+    );
+    expect(
+      tester.getSemantics(closeSemantics),
+      isSemantics(label: '关闭', isButton: true, hasTapAction: true),
+    );
+    await tester.tap(closeSemantics);
+    await tester.pumpAndSettle();
+    await open;
+    expect(closed, 1);
+
+    // Escape still closes the dialog as today.
+    open = showAppDialog<void>(
+      host,
+      builder: (context) => DialogPane(
+        title: '标题',
+        onClose: () => Navigator.pop(context),
+        child: const Text('正文'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await open;
+    expect(find.byType(DialogPane), findsNothing);
+
+    // Android sheet: 48 px touch target, visual box at top 14 / right 4.
+    window(tester, const Size(390, 844));
+    await show(
+      tester,
+      platform: BridgePlatform.android,
+      Builder(
+        builder: (context) {
+          host = context;
+          return const SizedBox();
+        },
+      ),
+    );
+    open = showAppDialog<void>(
+      host,
+      builder: (context) => DialogPane(
+        title: 'KeyTao AI 订阅',
+        subtitle: '查看当前计划、剩余额度与升级选项。',
+        onClose: () => Navigator.pop(context),
+        child: const Text('正文'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final sheet = tester.getRect(find.byType(DialogPane));
+    final sheetTitle = tester.getRect(find.text('KeyTao AI 订阅'));
+    final sheetSubtitle = tester.getRect(find.text('查看当前计划、剩余额度与升级选项。'));
+    final sheetClose = tester.getRect(find.byType(AppIconButton));
+    final sheetIcon = tester.getRect(find.byIcon(AppIcons.x));
+    expect(sheetSubtitle.top - sheetTitle.bottom, closeTo(AppSpace.s4, .5));
+    expect(sheetClose.size, const Size(48, 48));
+    expect(sheetIcon.top - sheet.top, closeTo(26, .5));
+    expect(sheet.right - sheetIcon.right, closeTo(16, .5));
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    Navigator.pop(host);
+    await tester.pumpAndSettle();
+    await open;
+    handle.dispose();
+  });
+
+  testWidgets('AppDecoration paints inset 1 px ring inside border', (
+    tester,
+  ) async {
+    const ring = Color(0xFF3B73D9);
+    const border = Color(0xFF3B73D9);
+    const a = AppDecoration(
+      color: Color(0xFFFFFFFF),
+      border: border,
+      insetRing: ring,
+      radius: AppRadius.md,
+    );
+    const b = AppDecoration(
+      color: Color(0xFFFFFFFF),
+      border: border,
+      radius: AppRadius.md,
+    );
+    expect(a, isNot(b));
+    expect(a.padding, const EdgeInsets.all(1));
+    expect(a.lerpTo(b, .5)?.insetRing, Color.lerp(ring, null, .5));
+
+    await show(
+      tester,
+      const SizedBox(
+        width: 120,
+        height: 80,
+        child: DecoratedBox(decoration: a),
+      ),
+    );
+    final box = find.byWidgetPredicate(
+      (w) => w is DecoratedBox && w.decoration == a,
+    );
+    final outer = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(0, 0, 120, 80),
+      const Radius.circular(AppRadius.md),
+    );
+    final inner = outer.deflate(1);
+    final ringInner = inner.deflate(1);
+    expect(
+      box,
+      paints
+        ..drrect(outer: inner, inner: ringInner, color: ring)
+        ..drrect(outer: outer, inner: inner, color: border),
+    );
+  });
+
+  test('new AppIcons glyphs use Tabler code points', () {
+    expect(AppIcons.playerStop.codePoint, 0xed4a);
+    expect(AppIcons.gift.codePoint, 0xeb68);
+    expect(AppIcons.receipt.codePoint, 0xedfd);
+    for (final icon in const [
+      AppIcons.playerStop,
+      AppIcons.gift,
+      AppIcons.receipt,
+    ]) {
+      expect(icon.fontFamily, 'KeyTaoIcons');
+    }
+  });
 }
