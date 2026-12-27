@@ -63,10 +63,8 @@ class StoreOrderBook {
     for (final e in _entries.values)
       if (e.isOpen) e,
   ];
-  Set<String> get openIds => {
-    for (final e in _entries.values)
-      if (e.isOpen) e.id,
-  };
+  int countState(StoreOrderState state) =>
+      _entries.values.where((e) => e.state == state).length;
 
   StoreOrderEntry add(
     String id, {
@@ -77,8 +75,9 @@ class StoreOrderBook {
     bool foreign = false,
   }) {
     if (alias != null && !_entries.containsKey(id)) {
-      final bare = _entries.remove(alias);
-      if (bare != null) {
+      final bare = _entries[alias];
+      if (bare != null && bare.isOpen) {
+        _entries.remove(alias);
         bare.id = id;
         _entries[id] = bare;
         final worker = _workers.remove(alias);
@@ -132,10 +131,19 @@ class StoreOrderBook {
     });
   }
 
-  Future<void> runAllOpen({required Duration stepTimeout}) => Future.wait([
-    for (final e in _entries.values)
-      if (e.isOpen) runOrder(e.id, stepTimeout: stepTimeout),
-  ]);
+  Future<void> runAllOpen({required Duration stepTimeout}) async {
+    final tried = <StoreOrderEntry>{};
+    while (!_disposed) {
+      final batch = [
+        for (final e in List.of(_entries.values))
+          if (e.isOpen && tried.add(e)) e,
+      ];
+      if (batch.isEmpty) return;
+      await Future.wait([
+        for (final e in batch) runOrder(e.id, stepTimeout: stepTimeout),
+      ]);
+    }
+  }
 
   Future<StoreOrderState> _work(StoreOrderEntry entry, Duration limit) async {
     if (!_disposed && entry.state == StoreOrderState.seen) {

@@ -130,7 +130,7 @@ abstract class StoreBillingService extends BillingService {
   final MethodChannel channel;
   final String accountKey, accountArgument, productKey;
   final _books = <Object, StoreOrderBook>{};
-  final _speakers = <Object, Set<String>>{};
+  final _speakers = <Object, Object>{};
   final _refreshes = <Object, Future<void>>{};
   final _restoreNotices = StreamController<StoreRestoreNotice>.broadcast();
   final _timers = <Timer>{};
@@ -412,6 +412,9 @@ abstract class StoreBillingService extends BillingService {
   Future<int> restorePurchases() async =>
       (await restorePurchasesDetailed()).restored;
 
+  @visibleForTesting
+  StoreOrderBook? bookForTesting(Object accountId) => _books[accountId];
+
   Future<StoreRestoreReport> restorePurchasesDetailed({Duration? timeout}) async {
     final account = controller.accountUser?.id;
     if (account == null) throw StateError('请先登录。');
@@ -425,7 +428,7 @@ abstract class StoreBillingService extends BillingService {
     }
 
     final book = _bookFor(owner.accountId);
-    final speaker = book.openIds;
+    final speaker = Object();
     _speakers[owner.accountId] = speaker;
     final limit = timeout ?? storeBillingRestoreTimeout;
 
@@ -433,12 +436,9 @@ abstract class StoreBillingService extends BillingService {
       if (_disposed) {
         return const StoreRestoreReport(restored: 0, failed: 0, foreign: 0);
       }
-      final returnedIds = <String>{};
       for (final raw in rawPurchases) {
-        final entry = _addOrder(Map<String, dynamic>.from(raw), owner: owner);
-        if (entry != null) returnedIds.add(entry.id);
+        _addOrder(Map<String, dynamic>.from(raw), owner: owner);
       }
-      _speakers[owner.accountId]?.addAll(returnedIds);
       if (controller.accountUser?.id != owner.accountId) {
         throw StateError('账号已切换，请重试。');
       }
@@ -446,23 +446,17 @@ abstract class StoreBillingService extends BillingService {
       if (_disposed) {
         return const StoreRestoreReport(restored: 0, failed: 0, foreign: 0);
       }
-      final isSpeaker = identical(_speakers[owner.accountId], speaker);
       if (controller.accountUser?.id == owner.accountId) {
         await _refreshes.remove(owner.accountId);
       }
       final open = book.openOrders;
-      final considered = isSpeaker ? speaker : {...speaker, ...returnedIds};
       final report = StoreRestoreReport(
-        restored: considered
-            .where((id) => book[id]?.state == StoreOrderState.finished)
-            .length,
+        restored: book.countState(StoreOrderState.finished),
         failed: open.length,
-        foreign: returnedIds
-            .where((id) => book[id]?.state == StoreOrderState.foreign)
-            .length,
+        foreign: book.countState(StoreOrderState.foreign),
         lastError: open.isEmpty ? null : open.last.lastError,
       );
-      if (isSpeaker &&
+      if (identical(_speakers[owner.accountId], speaker) &&
           !_disposed &&
           controller.accountUser?.id == owner.accountId &&
           !_restoreNotices.isClosed) {

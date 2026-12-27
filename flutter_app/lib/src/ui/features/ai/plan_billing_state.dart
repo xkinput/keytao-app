@@ -199,42 +199,37 @@ AiBillingOutcome storePurchaseOutcome(
   ),
 };
 
-AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport report) {
-  if (report.restored > 0 && report.failed == 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.accent,
-      message: '购买已恢复。',
-      isToast: true,
-    );
-  }
-  if (report.restored > 0 && report.failed > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.error,
-      message: '已恢复 ${report.restored} 笔订单，另有 ${report.failed} 笔验证失败，请稍后重试恢复购买。',
-    );
-  }
-  if (report.failed > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.error,
-      message: '有 ${report.failed} 笔订单验证失败，请稍后重试恢复购买。',
-    );
-  }
-  if (report.foreign > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.accent,
-      message: '这些订单属于其他账号，请登录购买时的账号后恢复。',
-    );
-  }
-  return AiBillingOutcome(
-    accountId: account,
-    tone: Tone.accent,
-    message: '没有可恢复的购买。',
-  );
-}
+AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport r) =>
+    r.failed > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.error,
+            message: '有 ${r.failed} 笔订单验证失败，请稍后重试恢复购买。',
+          )
+        : r.foreign > 0 && r.restored > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。',
+          )
+        : r.foreign > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '这些订单属于其他账号，请登录购买时的账号后恢复。',
+          )
+        : r.restored > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '购买已恢复。',
+            isToast: true,
+          )
+        : AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '没有可恢复的购买。',
+          );
 
 Future<void> runAiStoreRestore(AppController controller) async {
   final store = controller.billingService;
