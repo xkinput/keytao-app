@@ -202,39 +202,65 @@ class _Picture extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         spacing: AppSpace.s4,
         children: [
-          Container(
-            height: 48,
-            decoration: BoxDecoration(
-              color: palette.control,
-              borderRadius: corner,
-            ),
-            foregroundDecoration: BoxDecoration(
-              borderRadius: corner,
-              border: Border.all(
-                color: chosen
-                    ? palette.accentUi
-                    : state == PressState.hovered
-                    ? palette.controlBorder
-                    : palette.line,
-                width: chosen ? 2 : 1,
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Container(
+                height: 48,
+                decoration: BoxDecoration(
+                  color: palette.control,
+                  borderRadius: corner,
+                  border: image == null
+                      ? Border.all(
+                          color: state == PressState.hovered
+                              ? palette.controlBorder
+                              : palette.line,
+                        )
+                      : null,
+                ),
+                foregroundDecoration: image == null
+                    ? null
+                    : BoxDecoration(
+                        borderRadius: corner,
+                        border: Border.all(
+                          color: state == PressState.hovered
+                              ? palette.controlBorder
+                              : palette.line,
+                        ),
+                      ),
+                clipBehavior: Clip.antiAlias,
+                width: double.infinity,
+                child: switch (image) {
+                  null => Icon(
+                    AppIcons.x,
+                    size: AppIconSize.small,
+                    color: palette.ink,
+                  ),
+                  final image => Image(
+                    // A tile does not need the whole picture in memory.
+                    image: ResizeImage(image, width: 320),
+                    fit: BoxFit.cover,
+                    excludeFromSemantics: true,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                },
               ),
-            ),
-            clipBehavior: Clip.antiAlias,
-            width: double.infinity,
-            child: switch (image) {
-              null => Icon(
-                AppIcons.x,
-                size: AppIconSize.small,
-                color: palette.ink,
-              ),
-              final image => Image(
-                // A tile does not need the whole picture in memory.
-                image: ResizeImage(image, width: 320),
-                fit: BoxFit.cover,
-                excludeFromSemantics: true,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
-              ),
-            },
+              if (chosen)
+                Positioned(
+                  left: -3,
+                  right: -3,
+                  top: -3,
+                  bottom: -3,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(AppRadius.sm + 3),
+                        border: Border.all(color: palette.accentUi, width: 2),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
           Text(
             name,
