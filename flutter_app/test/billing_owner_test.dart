@@ -9,6 +9,8 @@ import 'package:keytao/src/billing/billing_service.dart'
     show
         BillingChannel,
         StoreBillingService,
+        StoreOrderBook,
+        StoreOrderState,
         StorePurchaseResult,
         StorePurchaseStatus,
         StoreRestoreReport,
@@ -711,6 +713,15 @@ void main() {
       expect(reportB.foreign, 1);
 
       // Direction 2: A starts slow verify on a fresh legacy order, B switches in and restores while A is in flight -> B must NOT get restored=1.
+      c.billingService.dispose();
+      c.dispose();
+      final c2 = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      final store2 = c2.billingService as StoreBillingService;
+      core.currentAccountId = () => c2.accountUser?.id ?? 0;
       legacyOrder = {
         'status': 'purchased',
         'productId': 'apple.pro_monthly',
@@ -729,14 +740,14 @@ void main() {
         throw StateError('交易与当前账号不匹配');
       };
 
-      final restoreA2 = store.restorePurchasesDetailed();
+      final restoreA2 = store2.restorePurchasesDetailed();
       await tester.pump();
 
-      c.accountUser = const AccountUserDto(id: 2);
-      c.aiEntitlement = AiEntitlementState(_entitlementJson(2));
-      c.notifyListeners();
+      c2.accountUser = const AccountUserDto(id: 2);
+      c2.aiEntitlement = AiEntitlementState(_entitlementJson(2));
+      c2.notifyListeners();
 
-      final restoreB2 = store.restorePurchasesDetailed();
+      final restoreB2 = store2.restorePurchasesDetailed();
       await tester.pump();
       verifyA.complete();
       final reportB2 = await restoreB2;
@@ -746,7 +757,8 @@ void main() {
       expect(reportB2.foreign, 1);
       expect(reportA2.restored, 1);
       expect(credited['jws-legacy-shared-2'], 1);
-      c.billingService.dispose();
+      c2.billingService.dispose();
+      c2.dispose();
     },
   );
 
@@ -1542,6 +1554,11 @@ void main() {
               final otherOwnedBefore = storeOrders.values
                   .where((o) => o.owner == other)
                   .length;
+              final otherFinishedBefore =
+                  store
+                      .bookForTesting(other)
+                      ?.countState(StoreOrderState.finished) ??
+                  0;
               storeOrders[id] = order;
               final firstIsOther = rng.nextBool();
               final firstAcct = firstIsOther ? other : owner;
@@ -1603,10 +1620,11 @@ void main() {
               if ((ownerReport != null &&
                       (credited[id] != owner || ownerReport.restored == 0)) ||
                   (otherReport != null &&
-                      otherReport.restored > otherOwnedBefore)) {
+                      otherReport.restored >
+                          otherFinishedBefore + otherOwnedBefore)) {
                 record(
                   'F4_legacy_verifying_collision',
-                  'run=$run step=$step firstIsOther=$firstIsOther credited=${credited[id]} ownerRestored=${ownerReport?.restored} otherRestored=${otherReport?.restored} otherOwnedBefore=$otherOwnedBefore',
+                  'run=$run step=$step firstIsOther=$firstIsOther credited=${credited[id]} ownerRestored=${ownerReport?.restored} otherRestored=${otherReport?.restored} otherFinishedBefore=$otherFinishedBefore otherOwnedBefore=$otherOwnedBefore',
                 );
               }
 
@@ -4379,7 +4397,7 @@ void main() {
                 }
               }
 
-            case 8: // Rule 2 step: Google Play token without orderId, then with orderId -> 1 credit, nothing left open
+            case 8: // Rule 4 step: open Google Play bare token adopted when orderId arrives -> 1 credit, nothing left open
               if (!isIos && c.accountUser != null) {
                 final acct = c.accountUser!.id;
                 final id = 'r$run-adopt-${++orderSeq}';
@@ -4395,13 +4413,19 @@ void main() {
                 totalPaidOrders++;
 
                 final prevRecovery = recoveryMode;
+                final prevOnVerify = core.onVerifyGoogle;
                 recoveryMode = true;
                 c.aiEntitlement = AiEntitlementState(_entitlementJson(acct));
                 c.notifyListeners();
-                // First restore sees token without orderId -> credits once & finishes.
+                // First restore sees bare token while server transiently fails -> stays open under bare token.
+                core.onVerifyGoogle = (tok, prod, plan, caller) async {
+                  if (tok == id) throw StateError('transient 503');
+                  await handleVerify(tok, caller);
+                };
                 await runAiStoreRestore(c);
                 await tester.pump();
-                // Same payment arrives again WITH orderId -> must be adopted as same entry (0 extra credits, nothing left open).
+                core.onVerifyGoogle = prevOnVerify;
+                // Same open payment arrives WITH orderId -> adopted in place -> 1 credit, nothing left open.
                 storeOrders[id] = (
                   owner: acct,
                   product: 'google.pro_monthly',
@@ -4493,6 +4517,1070 @@ void main() {
         'violations=$violations samples=$samples',
       );
       expect(totalViolations, 0, reason: 'violations=$violations samples=$samples');
+    },
+  );
+
+  testWidgets(
+    'R2_D1: finished sub plus failing new order emits failure count without claiming restored',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      final sub1 = {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-sub-1',
+        'signedTransaction': 'jws-sub-1',
+        'accountToken': _tokenFor(1, apple: true),
+      };
+      final newOrder = {
+        'status': 'purchased',
+        'productId': 'apple.lite_monthly',
+        'transactionId': 'tx-new-2',
+        'signedTransaction': 'jws-new-2',
+        'accountToken': _tokenFor(1, apple: true),
+      };
+      var buyStep = 0;
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'purchase':
+            buyStep++;
+            return buyStep == 1 ? sub1 : newOrder;
+          case 'restorePurchases':
+            return [sub1, newOrder];
+          case 'finishTransaction':
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      core.onVerifyApple = (jws, _, _) async {
+        if (jws == 'jws-new-2') throw StateError('backend 503');
+      };
+
+      final store = c.billingService as StoreBillingService;
+      expect(
+        (await store.purchase('apple.pro_monthly')).status,
+        StorePurchaseStatus.verified,
+      );
+      expect(
+        (await store.purchase('apple.lite_monthly')).status,
+        StorePurchaseStatus.paidUnverified,
+      );
+
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+      await runAiStoreRestore(c);
+      await tester.pump();
+
+      expect(
+        messages,
+        ['有 1 笔订单验证失败，请稍后重试恢复购买。'],
+        reason: 'already-finished sub1 caused false partial restore; messages=$messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_D2: finished sub plus foreign order emits combined rule-3 message instead of plain 购买已恢复',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const google = MethodChannel('keytao/billing/google');
+      final sub1 = {
+        'status': 'purchased',
+        'productId': 'google.pro_monthly',
+        'productType': 'subs',
+        'purchaseToken': 'ptok-sub-1',
+        'orderId': 'GPA.1000-0001',
+        'accountToken': _tokenFor(1, apple: false),
+      };
+      final foreignOrder = {
+        'status': 'purchased',
+        'productId': 'google.lite_monthly',
+        'productType': 'subs',
+        'purchaseToken': 'ptok-foreign-2',
+        'orderId': 'GPA.2000-0001',
+        'accountToken': _tokenFor(2, apple: false),
+      };
+      messenger.setMockMethodCallHandler(google, (call) async {
+        switch (call.method) {
+          case 'purchase':
+            return sub1;
+          case 'restorePurchases':
+            return [sub1, foreignOrder];
+          case 'acknowledgePurchase':
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(google, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.googlePlay,
+        platform: BridgePlatform.android,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+
+      final store = c.billingService as StoreBillingService;
+      expect(
+        (await store.purchase('google.pro_monthly')).status,
+        StorePurchaseStatus.verified,
+      );
+
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+      await runAiStoreRestore(c);
+      await tester.pump();
+
+      expect(
+        messages,
+        ['购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。'],
+        reason: 'finished sub + foreign order must mention both; messages=$messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_C3A: transactionUpdated fails then empty restore succeeds must not say 没有可恢复的购买',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      final restoreGate = Completer<List<Map<String, dynamic>>>();
+      final finished = <String>[];
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'startUpdates':
+            return null;
+          case 'restorePurchases':
+            return restoreGate.future;
+          case 'finishTransaction':
+            finished.add('${(call.arguments as Map)['transactionId']}');
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+
+      var verifyCalls = 0;
+      core.onVerifyApple = (_, _, _) async {
+        verifyCalls++;
+        if (verifyCalls == 1) throw StateError('transient 503');
+      };
+
+      c.billingService.listenForUpdates();
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+
+      final restoreFut = runAiStoreRestore(c);
+      await tester.pump();
+
+      await _sendTransactionUpdate(messenger, 'keytao/billing/apple', {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-mid',
+        'signedTransaction': 'jws-mid',
+        'accountToken': _tokenFor(1, apple: true),
+      });
+      await tester.pump();
+      expect(c.hasUnverifiedStoreOrders, isTrue);
+
+      restoreGate.complete(const []);
+      await restoreFut;
+      await tester.pump();
+
+      expect(finished, ['tx-mid']);
+      expect(c.hasUnverifiedStoreOrders, isFalse);
+      expect(
+        messages,
+        ['购买已恢复。'],
+        reason: 'restore verified & finished tx-mid but emitted $messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_C3B: transactionUpdated arriving during restore runAllOpen is waited for and reports no false failure',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      final tx1 = {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-1',
+        'signedTransaction': 'jws-1',
+        'accountToken': _tokenFor(1, apple: true),
+      };
+      final tx2 = {
+        'status': 'purchased',
+        'productId': 'apple.lite_monthly',
+        'transactionId': 'tx-2',
+        'signedTransaction': 'jws-2',
+        'accountToken': _tokenFor(1, apple: true),
+      };
+      final finished = <String>[];
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'startUpdates':
+            return null;
+          case 'restorePurchases':
+            return [tx1];
+          case 'finishTransaction':
+            finished.add('${(call.arguments as Map)['transactionId']}');
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+
+      final v1Gate = Completer<void>();
+      final v2Gate = Completer<void>();
+      core.onVerifyApple = (jws, _, _) {
+        if (jws == 'jws-1') return v1Gate.future;
+        return v2Gate.future;
+      };
+
+      c.billingService.listenForUpdates();
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+
+      final restoreFut = runAiStoreRestore(c);
+      await tester.pump();
+
+      unawaited(_sendTransactionUpdate(messenger, 'keytao/billing/apple', tx2));
+      await tester.pump();
+
+      v1Gate.complete();
+      await tester.pump();
+
+      v2Gate.complete();
+      await restoreFut;
+      await tester.pump();
+
+      expect(finished, containsAll(['tx-1', 'tx-2']));
+      expect(
+        messages,
+        ['购买已恢复。'],
+        reason: 'tx-2 never failed yet restore reported $messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_C3C: overlapping restore 1 late foreign while restore 2 empty emits foreign message',
+    (tester) async {
+      final prevBuy = aiBillingPurchaseTimeout;
+      final prevRes = storeBillingRestoreTimeout;
+      aiBillingPurchaseTimeout = const Duration(milliseconds: 40);
+      storeBillingRestoreTimeout = const Duration(milliseconds: 40);
+      addTearDown(() {
+        aiBillingPurchaseTimeout = prevBuy;
+        storeBillingRestoreTimeout = prevRes;
+      });
+
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      final r1Gate = Completer<List<Map<String, dynamic>>>();
+      final r2Gate = Completer<List<Map<String, dynamic>>>();
+      var rCalls = 0;
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        if (call.method == 'restorePurchases') {
+          rCalls++;
+          return rCalls == 1 ? r1Gate.future : r2Gate.future;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+
+      unawaited(runAiStoreRestore(c));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+      messages.clear();
+
+      final r2Fut = runAiStoreRestore(c);
+      await tester.pump();
+
+      r1Gate.complete([
+        {
+          'status': 'purchased',
+          'productId': 'apple.pro_monthly',
+          'transactionId': 'tx-foreign-late',
+          'signedTransaction': 'jws-foreign-late',
+          'accountToken': _tokenFor(2, apple: true),
+        },
+      ]);
+      await tester.pump();
+
+      r2Gate.complete(const []);
+      await r2Fut;
+      await tester.pump();
+
+      expect(
+        messages,
+        ['这些订单属于其他账号，请登录购买时的账号后恢复。'],
+        reason: 'late foreign from restore 1 must be reflected from book; messages=$messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_A1: open bare token adopted via transactionUpdated during restore still emits 购买已恢复',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const google = MethodChannel('keytao/billing/google');
+      final vGate = Completer<void>();
+      var failFirst = true;
+      var ackCalls = 0;
+      messenger.setMockMethodCallHandler(google, (call) async {
+        switch (call.method) {
+          case 'startUpdates':
+            return null;
+          case 'purchase':
+            return {
+              'status': 'purchased',
+              'productId': 'google.pro_monthly',
+              'purchaseToken': 'ptok-bare',
+              'accountToken': _tokenFor(1, apple: false),
+            };
+          case 'restorePurchases':
+            return const <Map<String, dynamic>>[];
+          case 'acknowledgePurchase':
+            ackCalls++;
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(google, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.googlePlay,
+        platform: BridgePlatform.android,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      core.onVerifyGoogle = (_, _, _, _) async {
+        if (failFirst) throw StateError('offline');
+        await vGate.future;
+      };
+
+      c.billingService.listenForUpdates();
+      final store = c.billingService as StoreBillingService;
+      expect(
+        (await store.purchase('google.pro_monthly')).status,
+        StorePurchaseStatus.paidUnverified,
+      );
+      failFirst = false;
+
+      final messages = <String>[];
+      aiBillingFlightOf(c).onDialogOutcome = (o) {
+        messages.add(o.message);
+        return true;
+      };
+
+      final restoreFut = runAiStoreRestore(c);
+      await tester.pump();
+
+      unawaited(
+        _sendTransactionUpdate(messenger, 'keytao/billing/google', {
+          'status': 'purchased',
+          'productId': 'google.pro_monthly',
+          'purchaseToken': 'ptok-bare',
+          'orderId': 'GPA.1',
+          'accountToken': _tokenFor(1, apple: false),
+        }),
+      );
+      await tester.pump();
+
+      vGate.complete();
+      await restoreFut;
+      await tester.pump();
+
+      expect(ackCalls, 1);
+      expect(c.hasUnverifiedStoreOrders, isFalse);
+      expect(
+        messages,
+        ['购买已恢复。'],
+        reason: 'open bare token adopted during restore must still say 购买已恢复。; messages=$messages',
+      );
+    },
+  );
+
+  testWidgets(
+    'R2_WALK_360: 360 runs (both stores) active subs, interleaved updates, overlapping restores, rule-3 message truth',
+    (tester) async {
+      final prevBuy = aiBillingPurchaseTimeout;
+      final prevEnt = aiEntitlementFetchTimeout;
+      final prevRes = storeBillingRestoreTimeout;
+      aiBillingPurchaseTimeout = const Duration(milliseconds: 40);
+      aiEntitlementFetchTimeout = const Duration(milliseconds: 25);
+      storeBillingRestoreTimeout = const Duration(milliseconds: 40);
+      addTearDown(() {
+        aiBillingPurchaseTimeout = prevBuy;
+        aiEntitlementFetchTimeout = prevEnt;
+        storeBillingRestoreTimeout = prevRes;
+      });
+
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final violations = <String, int>{
+        'wrong_account': 0,
+        'double_credit_same_session': 0,
+        'stuck_button': 0,
+        'paid_order_vanished': 0,
+        'false_nothing_to_restore': 0,
+        'false_restored_count_from_earlier_finished_sub': 0,
+        'false_success_hiding_foreign': 0,
+        'rule3_message_mismatch': 0,
+        'trapped_paid_order_after_recovery': 0,
+      };
+      String rule3MessageFor(StoreOrderBook? book) {
+        final failed = book?.openOrders.length ?? 0;
+        final finished = book?.countState(StoreOrderState.finished) ?? 0;
+        final foreign = book?.countState(StoreOrderState.foreign) ?? 0;
+        if (failed > 0) return '有 $failed 笔订单验证失败，请稍后重试恢复购买。';
+        if (foreign > 0 && finished > 0) {
+          return '购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。';
+        }
+        if (foreign > 0) return '这些订单属于其他账号，请登录购买时的账号后恢复。';
+        if (finished > 0) return '购买已恢复。';
+        return '没有可恢复的购买。';
+      }
+      bool isBookRestoreMessage(String msg) =>
+          msg == '购买已恢复。' ||
+          msg == '没有可恢复的购买。' ||
+          msg == '这些订单属于其他账号，请登录购买时的账号后恢复。' ||
+          msg == '购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。' ||
+          (msg.startsWith('有 ') && msg.endsWith('笔订单验证失败，请稍后重试恢复购买。')) ||
+          msg.startsWith('已恢复 ');
+      final samples = <String>[];
+      void record(String kind, String detail) {
+        violations[kind] = (violations[kind] ?? 0) + 1;
+        if (samples.length < 20) samples.add('[$kind] $detail');
+      }
+
+      var totalSteps = 0;
+      var totalPaidOrders = 0;
+      var totalRenewals = 0;
+      var totalUpdatesPushed = 0;
+
+      for (var run = 0; run < 360; run++) {
+        final isIos = run < 180;
+        final rng = Random(20261228 + run * 6151);
+        final channelName =
+            isIos ? 'keytao/billing/apple' : 'keytao/billing/google';
+        final billingChannel =
+            isIos ? BillingChannel.appStore : BillingChannel.googlePlay;
+        final platform = isIos ? BridgePlatform.ios : BridgePlatform.android;
+        final prefix = isIos ? 'apple' : 'google';
+        final idKey = isIos ? 'transactionId' : 'purchaseToken';
+        final finishMethod =
+            isIos ? 'finishTransaction' : 'acknowledgePurchase';
+
+        final unfinished = <String, ({
+          int owner,
+          String product,
+          String? token,
+          int period,
+          String? googleOrderId,
+          bool isSub,
+        })>{};
+        final activeFinishedSubs = <String, ({
+          int owner,
+          String product,
+          String? token,
+          int period,
+          String? googleOrderId,
+        })>{};
+        final creditedPeriod = <String, int>{};
+        final creditedOwner = <String, int>{};
+        final verifiedInSession = <String>{};
+        final tempMismatch = <String>{};
+        final finishedInThisStep = <String>{};
+        var sessionId = 0;
+        var orderSeq = 0;
+        var recoveryMode = false;
+
+        final openFetchGates = <Completer<void>>[];
+        final openRestoreGates = <Completer<List<Map<String, dynamic>>>>[];
+        final openVerifyGates = <Completer<void>>[];
+        final openFinishGates = <Completer<void>>[];
+
+        var c = _OwnerTestController(
+          channel: billingChannel,
+          platform: platform,
+          initialAccount: 1,
+          loadEntitlement: rng.nextBool(),
+        );
+        final messages = <String>[];
+        void bindFlight() {
+          aiBillingFlightOf(c).onDialogOutcome = (o) {
+            messages.add(o.message);
+            if (isBookRestoreMessage(o.message) && o.accountId != null) {
+              final book = (c.billingService as StoreBillingService)
+                  .bookForTesting(o.accountId!);
+              final expected = rule3MessageFor(book);
+              if (o.message != expected) {
+                record(
+                  'rule3_message_mismatch',
+                  'run=$run acct=${o.accountId} got="${o.message}" expected="$expected"',
+                );
+              }
+            }
+            return true;
+          };
+        }
+
+        bindFlight();
+        c.billingService.listenForUpdates();
+        core.currentAccountId = () => c.accountUser?.id ?? 0;
+
+        core.onFetchWait = (_) async {
+          if (recoveryMode) return;
+          final r = rng.nextInt(8);
+          if (r == 0) {
+            final g = Completer<void>();
+            openFetchGates.add(g);
+            await g.future;
+          } else if (r == 1) {
+            throw StateError('fetch 503');
+          }
+        };
+
+        Future<void> handleVerify(String orderId, int? callerAcct) async {
+          final startedAtSession = sessionId;
+          final u = unfinished[orderId];
+          final f = activeFinishedSubs[orderId];
+          final expectedOwner = u?.owner ?? f?.owner ?? creditedOwner[orderId];
+          final period = u?.period ?? f?.period ?? creditedPeriod[orderId] ?? 1;
+          final sessionKey = '$orderId#$period';
+          final alreadyYes = verifiedInSession.contains(sessionKey);
+
+          if (!recoveryMode && rng.nextInt(5) == 0) {
+            final g = Completer<void>();
+            openVerifyGates.add(g);
+            await g.future;
+          }
+          if (expectedOwner == null) throw StateError('order missing');
+          if (callerAcct != expectedOwner) {
+            throw StateError('交易与当前账号不匹配');
+          }
+          if (!recoveryMode && tempMismatch.remove(orderId)) {
+            throw StateError('交易与当前账号不匹配');
+          }
+          if (!recoveryMode && rng.nextInt(4) == 0) {
+            throw StateError('verify 503');
+          }
+          if (alreadyYes && startedAtSession == sessionId) {
+            record(
+              'double_credit_same_session',
+              'run=$run order=$sessionKey re-verified in same session',
+            );
+          }
+          if (creditedOwner.containsKey(orderId) &&
+              creditedOwner[orderId] != expectedOwner) {
+            record(
+              'wrong_account',
+              'run=$run order=$orderId credited to ${creditedOwner[orderId]} vs $expectedOwner',
+            );
+          }
+          creditedOwner[orderId] = expectedOwner;
+          creditedPeriod[orderId] = period;
+          if (startedAtSession == sessionId) {
+            verifiedInSession.add(sessionKey);
+          }
+        }
+
+        core.onVerifyApple = (jws, plan, acct) =>
+            handleVerify(jws.replaceFirst('jws-', ''), acct);
+        core.onVerifyGoogle = (tok, prod, plan, acct) =>
+            handleVerify(tok, acct);
+
+        Map<String, dynamic> payloadFor(
+          String id, {
+          required String product,
+          required String? token,
+          required String? googleOrderId,
+        }) => {
+          'status': 'purchased',
+          'productId': product,
+          idKey: id,
+          if (isIos) 'signedTransaction': 'jws-$id',
+          if (!isIos && googleOrderId != null) 'orderId': googleOrderId,
+          'accountToken': ?token,
+        };
+
+        List<Map<String, dynamic>> currentStoreSnapshot() => [
+          for (final e in unfinished.entries)
+            payloadFor(
+              e.key,
+              product: e.value.product,
+              token: e.value.token,
+              googleOrderId: e.value.googleOrderId,
+            ),
+          for (final e in activeFinishedSubs.entries)
+            if (!unfinished.containsKey(e.key))
+              payloadFor(
+                e.key,
+                product: e.value.product,
+                token: e.value.token,
+                googleOrderId: e.value.googleOrderId,
+              ),
+        ];
+
+        final paidByPurchase = <int, Set<String>>{1: {}, 2: {}};
+        bool hasOpenForToken(Set<String> openIds, String id) =>
+            openIds.any((k) => k == id || k.startsWith('$id:'));
+
+        final ch = MethodChannel(channelName);
+        messenger.setMockMethodCallHandler(ch, (call) async {
+          switch (call.method) {
+            case 'startUpdates':
+              return null;
+            case 'purchase':
+              final acct = c.accountUser?.id ?? 1;
+              final id = 'r$run-p${++orderSeq}';
+              final isSub = rng.nextBool();
+              final o = (
+                owner: acct,
+                product: '$prefix.pro_monthly',
+                token: rng.nextInt(5) == 0 ? null : _tokenFor(acct, apple: isIos),
+                period: 1,
+                googleOrderId: isIos ? null : 'GPA.$id..1',
+                isSub: isSub,
+              );
+              unfinished[id] = o;
+              paidByPurchase[acct]!.add(id);
+              totalPaidOrders++;
+              return payloadFor(
+                id,
+                product: o.product,
+                token: o.token,
+                googleOrderId: o.googleOrderId,
+              );
+            case 'restorePurchases':
+              if (!recoveryMode && rng.nextInt(4) == 0) {
+                final g = Completer<List<Map<String, dynamic>>>();
+                openRestoreGates.add(g);
+                return g.future;
+              }
+              final all = currentStoreSnapshot();
+              if (!recoveryMode && all.isNotEmpty) {
+                final mode = rng.nextInt(5);
+                if (mode == 0) return const <Map<String, dynamic>>[];
+                if (mode == 1 && all.length > 1) return [all.first];
+              }
+              return all;
+            case 'finishTransaction':
+            case 'acknowledgePurchase':
+              if (call.method != finishMethod) return null;
+              final id = (call.arguments as Map)[idKey] as String;
+              if (!recoveryMode && rng.nextInt(6) == 0) {
+                final g = Completer<void>();
+                openFinishGates.add(g);
+                await g.future;
+              }
+              final removed = unfinished.remove(id);
+              if (removed != null) {
+                finishedInThisStep.add(id);
+                if (removed.isSub) {
+                  activeFinishedSubs[id] = (
+                    owner: removed.owner,
+                    product: removed.product,
+                    token: removed.token,
+                    period: removed.period,
+                    googleOrderId: removed.googleOrderId,
+                  );
+                }
+              }
+              return null;
+            default:
+              return null;
+          }
+        });
+
+        for (var step = 0; step < 20; step++) {
+          totalSteps++;
+          finishedInThisStep.clear();
+          final op = rng.nextInt(10);
+          switch (op) {
+            case 0:
+              final acct = c.accountUser?.id;
+              if (acct != null) {
+                final store = c.billingService as StoreBillingService;
+                final fut = store.purchase('$prefix.pro_monthly');
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 100));
+                await tester.pump();
+                await fut;
+              }
+
+            case 1:
+              final acct = c.accountUser?.id;
+              if (acct != null) {
+                messages.clear();
+                final uncreditedOwnBefore = paidByPurchase[acct]!
+                    .where((id) =>
+                        unfinished.containsKey(id) &&
+                        (creditedPeriod[id] ?? 0) < unfinished[id]!.period)
+                    .toSet();
+                final openBeforeIds = c
+                    .unverifiedStoreOrdersFor(acct)
+                    .map((o) => o.orderId)
+                    .toSet();
+
+                unawaited(runAiStoreRestore(c));
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 60));
+                await tester.pump(const Duration(milliseconds: 60));
+                await tester.pump(const Duration(milliseconds: 60));
+                await tester.pump();
+
+                final flight = aiBillingFlightOf(c);
+                if (flight.restoreInFlight ||
+                    flight.action == AiBillingAction.restore) {
+                  record('stuck_button', 'run=$run step=$step restore stuck');
+                }
+                if (c.accountUser?.id == acct) {
+                  final openAfterIds = c
+                      .unverifiedStoreOrdersFor(acct)
+                      .map((o) => o.orderId)
+                      .toSet();
+                  for (final id in uncreditedOwnBefore) {
+                    if (hasOpenForToken(openBeforeIds, id) &&
+                        unfinished.containsKey(id) &&
+                        (creditedPeriod[id] ?? 0) < unfinished[id]!.period &&
+                        !hasOpenForToken(openAfterIds, id)) {
+                      record(
+                        'paid_order_vanished',
+                        'run=$run step=$step acct=$acct order=$id msgs=$messages',
+                      );
+                    }
+                  }
+                  final book = (c.billingService as StoreBillingService)
+                      .bookForTesting(acct);
+                  final hadForeignInBook =
+                      (book?.countState(StoreOrderState.foreign) ?? 0) > 0;
+                  if (finishedInThisStep.isEmpty &&
+                      openAfterIds.isNotEmpty &&
+                      messages.any((m) => m.startsWith('已恢复 '))) {
+                    record(
+                      'false_restored_count_from_earlier_finished_sub',
+                      'run=$run step=$step acct=$acct msgs=$messages',
+                    );
+                  }
+                  if (finishedInThisStep.isEmpty &&
+                      hadForeignInBook &&
+                      openAfterIds.isEmpty &&
+                      messages.contains('购买已恢复。')) {
+                    record(
+                      'false_success_hiding_foreign',
+                      'run=$run step=$step acct=$acct msgs=$messages',
+                    );
+                  }
+                  if (finishedInThisStep.isNotEmpty &&
+                      messages.contains('没有可恢复的购买。')) {
+                    record(
+                      'false_nothing_to_restore',
+                      'run=$run step=$step acct=$acct finished=$finishedInThisStep msgs=$messages',
+                    );
+                  }
+                }
+              }
+
+            case 2:
+              final acct = c.accountUser?.id;
+              if (acct != null) {
+                final id = 'r$run-u${++orderSeq}';
+                final o = (
+                  owner: acct,
+                  product: '$prefix.lite_monthly',
+                  token: _tokenFor(acct, apple: isIos),
+                  period: 1,
+                  googleOrderId: isIos ? null : 'GPA.$id..1',
+                  isSub: false,
+                );
+                unfinished[id] = o;
+                paidByPurchase[acct]!.add(id);
+                totalPaidOrders++;
+                totalUpdatesPushed++;
+                unawaited(
+                  _sendTransactionUpdate(
+                    messenger,
+                    channelName,
+                    payloadFor(
+                      id,
+                      product: o.product,
+                      token: o.token,
+                      googleOrderId: o.googleOrderId,
+                    ),
+                  ),
+                );
+                await tester.pump();
+              }
+
+            case 3:
+              if (!isIos && activeFinishedSubs.isNotEmpty) {
+                final existingId = activeFinishedSubs.keys.first;
+                if (!unfinished.containsKey(existingId)) {
+                  final prev = activeFinishedSubs[existingId]!;
+                  final nextPeriod = prev.period + 1;
+                  unfinished[existingId] = (
+                    owner: prev.owner,
+                    product: prev.product,
+                    token: prev.token,
+                    period: nextPeriod,
+                    googleOrderId: 'GPA.$existingId..$nextPeriod',
+                    isSub: true,
+                  );
+                  totalRenewals++;
+                  totalPaidOrders++;
+                }
+              }
+
+            case 4:
+              final target = [1, 2, null][rng.nextInt(3)];
+              c.directSwitch(target, clearEntitlement: rng.nextBool());
+              await tester.pump();
+
+            case 5:
+              if (openFetchGates.isNotEmpty) {
+                final g = openFetchGates.removeAt(0);
+                if (!g.isCompleted) {
+                  if (rng.nextBool()) {
+                    g.complete();
+                  } else {
+                    g.completeError(StateError('late fetch fail'));
+                  }
+                }
+              }
+              if (openRestoreGates.isNotEmpty) {
+                final g = openRestoreGates.removeAt(0);
+                if (!g.isCompleted) g.complete(currentStoreSnapshot());
+              }
+              if (openVerifyGates.isNotEmpty) {
+                final g = openVerifyGates.removeAt(0);
+                if (!g.isCompleted) g.complete();
+              }
+              if (openFinishGates.isNotEmpty) {
+                final g = openFinishGates.removeAt(0);
+                if (!g.isCompleted) g.complete();
+              }
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 60));
+
+            case 6:
+              final acct = c.accountUser?.id;
+              if (acct != null) {
+                final id = 'r$run-leg${++orderSeq}';
+                unfinished[id] = (
+                  owner: acct,
+                  product: '$prefix.pro_monthly',
+                  token: null,
+                  period: 1,
+                  googleOrderId: isIos ? null : 'GPA.$id..1',
+                  isSub: false,
+                );
+                tempMismatch.add(id);
+                totalPaidOrders++;
+              }
+
+            case 7:
+              final other = (c.accountUser?.id ?? 1) == 1 ? 2 : 1;
+              final id = 'r$run-for${++orderSeq}';
+              unfinished[id] = (
+                owner: other,
+                product: '$prefix.lite_monthly',
+                token: _tokenFor(other, apple: isIos),
+                period: 1,
+                googleOrderId: isIos ? null : 'GPA.$id..1',
+                isSub: false,
+              );
+              totalPaidOrders++;
+
+            case 8:
+              sessionId++;
+              verifiedInSession.clear();
+              c.billingService.dispose();
+              c.dispose();
+              c = _OwnerTestController(
+                channel: billingChannel,
+                platform: platform,
+                initialAccount: rng.nextBool() ? 1 : 2,
+                loadEntitlement: rng.nextBool(),
+              );
+              bindFlight();
+              c.billingService.listenForUpdates();
+              core.currentAccountId = () => c.accountUser?.id ?? 0;
+              await tester.pump();
+
+            case 9:
+              if (c.accountUser != null) {
+                unawaited(runAiTrialClaim(c));
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 60));
+                await tester.pump();
+                final flight = aiBillingFlightOf(c);
+                if (c.claimingAiTrial || flight.action != null) {
+                  record('stuck_button', 'run=$run step=$step trial stuck');
+                }
+              }
+          }
+        }
+
+        recoveryMode = true;
+        tempMismatch.clear();
+        for (final g in openFetchGates) {
+          if (!g.isCompleted) g.complete();
+        }
+        for (final g in openRestoreGates) {
+          if (!g.isCompleted) g.complete(currentStoreSnapshot());
+        }
+        for (final g in openVerifyGates) {
+          if (!g.isCompleted) g.complete();
+        }
+        for (final g in openFinishGates) {
+          if (!g.isCompleted) g.complete();
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        for (final acct in [1, 2]) {
+          c.accountUser = AccountUserDto(id: acct);
+          c.aiEntitlement = AiEntitlementState(_entitlementJson(acct));
+          c.notifyListeners();
+          await tester.pump();
+          unawaited(runAiStoreRestore(c));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 60));
+          await tester.pump(const Duration(milliseconds: 60));
+          await tester.pump();
+        }
+
+        for (final remaining in unfinished.entries) {
+          record(
+            'trapped_paid_order_after_recovery',
+            'run=$run order=${remaining.key} owner=${remaining.value.owner} period=${remaining.value.period}',
+          );
+        }
+
+        c.billingService.dispose();
+        c.dispose();
+        messenger.setMockMethodCallHandler(ch, null);
+      }
+
+      final totalViolations = violations.values.fold<int>(0, (a, b) => a + b);
+      // ignore: avoid_print
+      print(
+        'R2_WALK_360 runs=360 steps=$totalSteps paidOrders=$totalPaidOrders '
+        'renewals=$totalRenewals updates=$totalUpdatesPushed '
+        'totalViolations=$totalViolations violations=$violations samples=$samples',
+      );
+      expect(
+        totalViolations,
+        0,
+        reason: 'violations=$violations samples=$samples',
+      );
     },
   );
 }

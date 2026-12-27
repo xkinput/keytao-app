@@ -2613,7 +2613,10 @@ void main() {
     purchaseWait.complete({'status': 'error', 'code': 7});
     await tester.pumpAndSettle();
     expect(c.hasUnverifiedStoreOrders, isFalse);
-    expect(find.text('这些订单属于其他账号，请登录购买时的账号后恢复。'), findsOneWidget);
+    expect(
+      find.text('购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。'),
+      findsOneWidget,
+    );
     await _closeDialog(tester);
   });
 
@@ -3041,7 +3044,7 @@ void main() {
     expect(finished, ['tx-pro']);
     expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite']);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
-    expect(find.text('已恢复 1 笔订单，另有 1 笔验证失败，请稍后重试恢复购买。'), findsOneWidget);
+    expect(find.text('有 1 笔订单验证失败，请稍后重试恢复购买。'), findsOneWidget);
     await _closeDialog(tester);
   });
 

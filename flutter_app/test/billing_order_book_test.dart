@@ -290,12 +290,14 @@ void main() {
     expect(finishCalls, 1);
   });
 
-  test('alias adoption merges bare token into token:orderId once and allows later renewal', () async {
+  test('alias adoption takes over an open bare token into token:orderId once and allows later renewal', () async {
     var verifyCalls = 0;
     var finishCalls = 0;
+    var failFirst = true;
     final book = StoreOrderBook(
       verify: (_) async {
         verifyCalls++;
+        if (failFirst) throw StateError('503');
         return OrderVerifyResult.verified;
       },
       finish: (_) async {
@@ -303,24 +305,26 @@ void main() {
       },
     );
 
-    // 1) Bare token arrives first and finishes.
+    // 1) Bare token arrives first and stays open after a transient failure.
     book.add('ptok-1', productId: 'p1', payload: {'purchaseToken': 'ptok-1'});
-    expect(await book.runOrder('ptok-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.finished);
+    expect(await book.runOrder('ptok-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.seen);
     expect(verifyCalls, 1);
-    expect(finishCalls, 1);
+    expect(book.hasOpenOrders, isTrue);
 
-    // 2) Same payment arrives with orderId -> adopted as the existing finished entry (no 2nd verify).
+    // 2) Same open payment arrives with orderId -> adopted as the existing open entry -> 1 finish, nothing left open.
+    failFirst = false;
     final adopted = book.add(
       'ptok-1:GPA.1',
       alias: 'ptok-1',
       productId: 'p1',
       payload: {'purchaseToken': 'ptok-1', 'orderId': 'GPA.1'},
     );
-    expect(adopted.state, StoreOrderState.finished);
+    expect(adopted.state, StoreOrderState.seen);
     expect(book['ptok-1'], isNull);
-    expect(book['ptok-1:GPA.1']?.state, StoreOrderState.finished);
     await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
-    expect(verifyCalls, 1);
+    expect(book['ptok-1:GPA.1']?.state, StoreOrderState.finished);
+    expect(verifyCalls, 2);
+    expect(finishCalls, 1);
     expect(book.hasOpenOrders, isFalse);
 
     // 3) Renewal with same token and new orderId -> distinct order, verified & finished.
@@ -332,7 +336,7 @@ void main() {
     );
     expect(renewal.state, StoreOrderState.seen);
     await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
-    expect(verifyCalls, 2);
+    expect(verifyCalls, 3);
     expect(finishCalls, 2);
     expect(book['ptok-1:GPA.1..0']?.state, StoreOrderState.finished);
   });
@@ -373,5 +377,58 @@ void main() {
     expect(await book.runOrder('leg-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.finished);
     expect(verifyCalls, 2);
     expect(finishCalls, 1);
+  });
+
+  test('R2_E1: runAllOpen while add mutates entries must not throw ConcurrentModificationError', () async {
+    late StoreOrderBook book;
+    var injected = false;
+    book = StoreOrderBook(
+      verify: (entry) async {
+        if (!injected) {
+          injected = true;
+          book.add('o-new', productId: 'p2', payload: {'id': 'o-new'});
+        }
+        return OrderVerifyResult.verified;
+      },
+      finish: (_) async {},
+    );
+
+    book.add('o1', productId: 'p1', payload: {'id': 'o1'});
+    book.add('o2', productId: 'p1', payload: {'id': 'o2'});
+
+    await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
+    expect(book['o1']!.state, StoreOrderState.finished);
+    expect(book['o2']!.state, StoreOrderState.finished);
+    expect(book['o-new']!.state, StoreOrderState.finished);
+  });
+
+  test('R2_A2: finished bare token stays finished; renewal with orderId enters as new order and verifies', () async {
+    var verifyCalls = 0;
+    final book = StoreOrderBook(
+      verify: (_) async {
+        verifyCalls++;
+        return OrderVerifyResult.verified;
+      },
+      finish: (_) async {},
+    );
+
+    book.add('ptok-1', productId: 'p1', payload: {'purchaseToken': 'ptok-1'});
+    expect(
+      await book.runOrder('ptok-1', stepTimeout: const Duration(seconds: 5)),
+      StoreOrderState.finished,
+    );
+    expect(verifyCalls, 1);
+
+    final p2 = book.add(
+      'ptok-1:GPA.2',
+      alias: 'ptok-1',
+      productId: 'p1',
+      payload: {'purchaseToken': 'ptok-1', 'orderId': 'GPA.2'},
+    );
+    expect(p2.state, StoreOrderState.seen);
+    await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
+    expect(verifyCalls, 2);
+    expect(book['ptok-1']!.state, StoreOrderState.finished);
+    expect(book['ptok-1:GPA.2']!.state, StoreOrderState.finished);
   });
 }
