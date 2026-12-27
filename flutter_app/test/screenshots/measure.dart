@@ -398,6 +398,15 @@ class _Paper extends PaintingContext {
       border: look.border,
       shadows: [
         for (final shadow in look.shadows) _shadow(shadow),
+        if (look.insetRing case final ring? when ring.a > 0)
+          {
+            'x': 0,
+            'y': 0,
+            'blur': 0,
+            'spread': 1,
+            'color': _tone(ring),
+            'inset': true,
+          },
         if (look.highlight case final light? when light.a > 0)
           {
             'x': 0,
