@@ -6,37 +6,44 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/breakpoints.dart';
 
-/// Cards of different heights in as many columns as fit. They read down the
-/// first column, then down the next one.
+/// Cards of different heights in as many columns as fit. By default they read
+/// down the first column, then down the next one; with [shortestFirst] each
+/// card goes to the shortest column so the first row reads left to right.
 class Masonry extends StatelessWidget {
   const Masonry({
     super.key,
     this.minColumnWidth = 240,
     this.maxColumns = 4,
+    this.gap,
+    this.shortestFirst = false,
     required this.children,
   });
   final double minColumnWidth;
   final int maxColumns;
+  final double? gap;
+  final bool shortestFirst;
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
-    final gap = WidthClass.of(context).gutter;
+    final gap = this.gap ?? WidthClass.of(context).gutter;
     return LayoutBuilder(
       builder: (context, constraints) => MasonryLayout(
         columns: ((constraints.maxWidth + gap) / (minColumnWidth + gap))
             .floor()
             .clamp(1, maxColumns),
         gap: gap,
+        shortestFirst: shortestFirst,
         children: children,
       ),
     );
   }
 }
 
-/// Cells in columns. With a [gap] they keep their order and the columns are as
-/// even as that allows. With none the next cell goes to the shortest column,
-/// and a [border] can part them.
+/// Cells in columns. By default with a [gap] they keep their order and the
+/// columns are as even as that allows; with [shortestFirst] (the default when
+/// [gap] is 0) the next cell goes to the shortest column, and a [border] can
+/// part them.
 class MasonryLayout extends MultiChildRenderObjectWidget {
   const MasonryLayout({
     super.key,
@@ -44,21 +51,23 @@ class MasonryLayout extends MultiChildRenderObjectWidget {
     this.columnSizing = const FlexColumnWidth(),
     this.border = BorderSide.none,
     this.gap = 0,
+    bool? shortestFirst,
     required super.children,
-  });
+  }) : shortestFirst = shortestFirst ?? gap == 0;
 
   final int columns;
   final TableColumnWidth columnSizing;
   final BorderSide border;
   final double gap;
+  final bool shortestFirst;
 
   @override
   RenderMasonry createRenderObject(BuildContext context) =>
-      RenderMasonry(columns, columnSizing, border, gap);
+      RenderMasonry(columns, columnSizing, border, gap, shortestFirst);
 
   @override
   void updateRenderObject(BuildContext context, RenderMasonry renderObject) =>
-      renderObject.update(columns, columnSizing, border, gap);
+      renderObject.update(columns, columnSizing, border, gap, shortestFirst);
 }
 
 /// A cell that grows to the height of its row.
@@ -87,7 +96,13 @@ class RenderMasonry extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _MasonryParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _MasonryParentData> {
-  RenderMasonry(this._columns, this._columnSizing, this._border, this._gap);
+  RenderMasonry(
+    this._columns,
+    this._columnSizing,
+    this._border,
+    this._gap,
+    this._shortestFirst,
+  );
 
   static const _slotTolerance = 16.0;
 
@@ -95,6 +110,7 @@ class RenderMasonry extends RenderBox
   TableColumnWidth _columnSizing;
   BorderSide _border;
   double _gap;
+  bool _shortestFirst;
   late double _columnWidth;
   late List<double> _bottoms;
 
@@ -103,11 +119,16 @@ class RenderMasonry extends RenderBox
     TableColumnWidth columnSizing,
     BorderSide border,
     double gap,
+    bool shortestFirst,
   ) {
-    if (_columns != columns || _columnSizing != columnSizing || _gap != gap) {
+    if (_columns != columns ||
+        _columnSizing != columnSizing ||
+        _gap != gap ||
+        _shortestFirst != shortestFirst) {
       _columns = columns;
       _columnSizing = columnSizing;
       _gap = gap;
+      _shortestFirst = shortestFirst;
       markNeedsLayout();
     }
     if (_border != border) {
@@ -136,7 +157,30 @@ class RenderMasonry extends RenderBox
   /// Where cells with these [heights] go, and where each column ends.
   (List<(int column, double top)>, List<double> bottoms) _stack(
     List<double> heights,
-  ) => _gap > 0 ? _balanced(heights) : _shortestFirst(heights);
+  ) => !_shortestFirst
+      ? _balanced(heights)
+      : _gap > 0
+      ? _shortestFirstWithGap(heights)
+      : _shortestFirstJoined(heights);
+
+  (List<(int, double)>, List<double>) _shortestFirstWithGap(
+    List<double> heights,
+  ) {
+    final places = <(int, double)>[];
+    final bottoms = List<double>.filled(_columns, 0);
+    for (final height in heights) {
+      var best = 0;
+      for (var column = 1; column < _columns; column++) {
+        if (bottoms[column] + precisionErrorTolerance < bottoms[best]) {
+          best = column;
+        }
+      }
+      final top = bottoms[best] > 0 ? bottoms[best] + _gap : 0.0;
+      places.add((best, top));
+      bottoms[best] = top + height;
+    }
+    return (places, bottoms);
+  }
 
   (List<(int, double)>, List<double>) _balanced(List<double> heights) {
     // Every run of cells is a height that a column can have. The lowest one
@@ -167,7 +211,9 @@ class RenderMasonry extends RenderBox
     return (const [], List<double>.filled(_columns, 0));
   }
 
-  (List<(int, double)>, List<double>) _shortestFirst(List<double> heights) {
+  (List<(int, double)>, List<double>) _shortestFirstJoined(
+    List<double> heights,
+  ) {
     final places = <(int, double)>[];
     final bottoms = List<double>.filled(_columns, 0);
     for (final height in heights) {

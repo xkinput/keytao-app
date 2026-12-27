@@ -82,7 +82,13 @@ class _ModelShelfState extends State<ModelShelf> {
           key: const ValueKey('model-shelf'),
           child: touch
               ? SettingGroup(children: cards)
-              : Masonry(minColumnWidth: 280, maxColumns: 3, children: cards),
+              : Masonry(
+                  minColumnWidth: 280,
+                  maxColumns: 3,
+                  gap: AppSpace.s16,
+                  shortestFirst: true,
+                  children: cards,
+                ),
         ),
         if (c.wanxiangGrammarError case final error?)
           NoticeBanner(tone: Tone.error, title: error),

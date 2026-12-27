@@ -287,8 +287,13 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           for (var i = 0; i < 3; i++) const AppCard(children: [Skeleton()]),
         ]);
 
-  Widget _masonry(List<Widget> cards) =>
-      Masonry(minColumnWidth: 280, maxColumns: 3, children: cards);
+  Widget _masonry(List<Widget> cards) => Masonry(
+    minColumnWidth: 280,
+    maxColumns: 3,
+    gap: AppSpace.s16,
+    shortestFirst: true,
+    children: cards,
+  );
 
   ({List<Widget> cards, List<SchemeLibraryTag> tagOrder, Set<String> shown})
   _cards(List<BundledSchemeChoice> choices) {
