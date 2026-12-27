@@ -146,6 +146,7 @@ class AppTextField extends StatefulWidget {
     this.lines = 1,
     this.expands = false,
     this.enabled = true,
+    this.clearWhenDisabled = false,
     this.readOnly = false,
     this.obscure = false,
     this.autocorrect = true,
@@ -177,7 +178,7 @@ class AppTextField extends StatefulWidget {
 
   /// As high as its parent, whatever is typed. In place of [lines].
   final bool expands;
-  final bool enabled, readOnly, obscure, autofocus;
+  final bool enabled, clearWhenDisabled, readOnly, obscure, autofocus;
 
   /// Whether a phone may correct the text and suggest words. Not for codes.
   final bool autocorrect;
@@ -253,7 +254,11 @@ class _AppTextFieldState extends State<AppTextField> {
             onChange: _changed,
           ),
           style: FTextFieldStyleDelta.delta(
-            color: FVariants.all(palette.fieldFill),
+            color: FVariants.all(
+              !widget.enabled && widget.clearWhenDisabled
+                  ? const Color(0x00000000)
+                  : palette.fieldFill,
+            ),
             contentTextStyle: FVariants(
               text.copyWith(color: palette.ink),
               variants: {
@@ -301,7 +306,7 @@ class _AppTextFieldState extends State<AppTextField> {
                 ),
           suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
           expands: expands,
-          textAlignVertical: expands ? TextAlignVertical.top : null,
+          textAlignVertical: multiline ? TextAlignVertical.top : null,
           minLines: multiline && !expands ? lines : null,
           maxLines: expands
               ? null
@@ -381,7 +386,8 @@ class AppSearchField extends StatelessWidget {
 }
 
 /// One of many: a menu with a pointer, a bottom sheet on a phone.
-class AppSelect<T extends Object> extends StatelessWidget {
+class AppSelect<T extends Object> extends StatelessWidget
+    implements SlopControl {
   const AppSelect({
     super.key,
     required this.label,
@@ -403,6 +409,9 @@ class AppSelect<T extends Object> extends StatelessWidget {
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
+
+  @override
+  bool get horizontalSlop => false;
 
   List<MenuEntry> _entries(void Function(T) onPick) => [
     for (final MapEntry(:key, value: text) in options.entries)

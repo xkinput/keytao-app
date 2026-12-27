@@ -117,6 +117,7 @@ class SettingTile extends StatelessWidget {
     super.key,
     this.label,
     this.description,
+    this.enabled = true,
     required Widget this.below,
   }) : icon = null,
        leading = null,
@@ -126,8 +127,7 @@ class SettingTile extends StatelessWidget {
        chevron = false,
        endIcon = null,
        danger = false,
-       expanded = null,
-       enabled = true;
+       expanded = null;
 
   final String? label;
   final String? description;
@@ -170,20 +170,26 @@ class SettingTile extends StatelessWidget {
     final density = AppDensity.of(context);
     if (below case final below?) {
       final slop = touchSlop(context).top;
+      final vertical = description != null && density.isTouch
+          ? AppSpace.s12
+          : AppSpace.s8;
       return Padding(
         // The touch area of the control reaches into the space around it. A
         // slider has all of it below.
         padding: EdgeInsets.fromLTRB(
           AppSpace.s16,
-          AppSpace.s8,
+          vertical,
           AppSpace.s16,
-          AppSpace.s8 - (label == null ? 2 * slop : slop),
+          vertical - (label == null ? 2 * slop : slop),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: AppSpace.s8 - slop,
-          children: [if (label != null) _text(context, off: false), below],
+          children: [
+            if (label != null) _text(context, off: !enabled),
+            below,
+          ],
         ),
       );
     }
@@ -324,12 +330,16 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
     this.description,
     required this.options,
     required this.value,
+    this.disabled = const {},
     required this.onChanged,
   });
   final String label;
   final String? description;
   final Map<T, String> options;
   final T? value;
+
+  /// Options that cannot be chosen now.
+  final Set<T> disabled;
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
@@ -346,6 +356,7 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
         full: !beside,
         options: options,
         value: value,
+        disabled: disabled,
         onChanged: onChanged,
       );
       return beside
@@ -364,6 +375,7 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
           : SettingTile.stacked(
               label: label,
               description: description,
+              enabled: onChanged != null,
               below: segmented,
             );
     },

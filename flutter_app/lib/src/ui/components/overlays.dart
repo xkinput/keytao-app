@@ -49,11 +49,14 @@ typedef MenuTrigger = Widget Function(
 
 /// A menu below the widget that [trigger] builds. [groups] are separated by a
 /// line; put danger last.
-class AppMenu extends StatefulWidget {
+class AppMenu extends StatefulWidget implements SlopControl {
   const AppMenu({super.key, required this.groups, required this.trigger});
 
   final List<List<MenuEntry>> groups;
   final MenuTrigger trigger;
+
+  @override
+  bool get horizontalSlop => false;
 
   @override
   State<AppMenu> createState() => _AppMenuState();
@@ -345,7 +348,7 @@ class _MenuLine extends StatelessWidget {
 }
 
 /// The "…" button with a menu.
-class AppMenuButton extends StatelessWidget {
+class AppMenuButton extends StatelessWidget implements SlopControl {
   const AppMenuButton({
     super.key,
     required this.label,
@@ -360,6 +363,9 @@ class AppMenuButton extends StatelessWidget {
   final IconData icon;
   final ButtonRank rank;
   final bool small;
+
+  @override
+  bool get horizontalSlop => true;
 
   @override
   Widget build(BuildContext context) => AppMenu(
@@ -519,16 +525,29 @@ Future<T?> showAppDialog<T>(
   );
 }
 
-/// Title, scrolling content and actions of a dialog or sheet.
+/// Title, optional subtitle, scrolling content and actions of a dialog or sheet.
 class DialogPane extends StatelessWidget {
   const DialogPane({
     super.key,
     required this.title,
+    this.subtitle,
+    this.onClose,
     this.actions = const [],
     required this.child,
   });
 
   final String title;
+
+  /// Shown 4 px below [title] at the top of the scrolling body.
+  final String? subtitle;
+
+  /// Shows a close button at the top right when set.
+  ///
+  /// When the enclosing route blocks popping (such as a [PopScope] with
+  /// `canPop: false` for unsaved work), pressing the button asks through
+  /// [Navigator.maybePop] instead of calling [onClose], matching Escape and
+  /// the modal barrier.
+  final VoidCallback? onClose;
 
   /// Cancel first, the main action last.
   final List<Widget> actions;
@@ -537,73 +556,92 @@ class DialogPane extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
     final scope = _PaneScope.of(context);
     final kind = scope.kind, alert = scope.alert;
     final dialog = kind == _PaneKind.dialog;
     final side = dialog ? AppSpace.s24 : AppSpace.s16;
-    return Semantics(
-      role: alert ? SemanticsRole.alertDialog : SemanticsRole.dialog,
-      scopesRoute: true,
-      namesRoute: true,
-      explicitChildNodes: true,
-      label: title,
-      child: DefaultTextStyle.merge(
-        style: AppType.body.copyWith(color: palette.ink),
-        child: Column(
-          mainAxisSize: kind == _PaneKind.page
-              ? MainAxisSize.max
-              : MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (kind == _PaneKind.sheet)
-              Center(
-                child: Container(
-                  width: 32,
-                  height: 4,
-                  margin: const EdgeInsets.only(top: AppSpace.s8),
-                  decoration: AppDecoration(
-                    color: palette.controlBorder,
-                    radius: AppRadius.full,
+    final headerTop = dialog ? AppSpace.s24 : AppSpace.s12;
+    Widget titleWidget = Semantics(
+      header: true,
+      child: Text(title, style: AppType.title),
+    );
+    if (onClose != null) {
+      titleWidget = Padding(
+        padding: const EdgeInsets.only(
+          right: AppIconSize.normal + AppSpace.s12,
+        ),
+        child: titleWidget,
+      );
+    }
+    Widget content = Column(
+      mainAxisSize: kind == _PaneKind.page
+          ? MainAxisSize.max
+          : MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (kind == _PaneKind.sheet)
+          Center(
+            child: Container(
+              width: 32,
+              height: 4,
+              margin: const EdgeInsets.only(top: AppSpace.s8),
+              decoration: AppDecoration(
+                color: palette.controlBorder,
+                radius: AppRadius.full,
+              ),
+            ),
+          ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            side,
+            headerTop,
+            side,
+            subtitle == null ? AppSpace.s8 : AppSpace.s4,
+          ),
+          child: titleWidget,
+        ),
+        Flexible(
+          fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
+              subtitle == null ? AppSpace.s4 : 0,
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
+              alert && dialog ? AppSpace.s8 : AppSpace.s24,
+            ),
+            child: subtitle == null
+                ? child
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s16,
+                    children: [
+                      Text(
+                        subtitle!,
+                        style: AppType.body.copyWith(color: palette.muted),
+                      ),
+                      child,
+                    ],
                   ),
-                ),
-              ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                side,
-                dialog ? AppSpace.s24 : AppSpace.s12,
-                side,
-                AppSpace.s8,
-              ),
-              child: Semantics(
-                header: true,
-                child: Text(title, style: AppType.title),
-              ),
-            ),
-            Flexible(
-              fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(
-                  side - (child is MenuLines ? AppSpace.s8 : 0),
-                  AppSpace.s4,
-                  side - (child is MenuLines ? AppSpace.s8 : 0),
-                  alert && dialog ? AppSpace.s8 : AppSpace.s24,
-                ),
-                child: child,
-              ),
-            ),
-            if (actions.isNotEmpty)
-              ToastDock(
+          ),
+        ),
+        if (actions.isNotEmpty)
+          Builder(
+            builder: (context) {
+              final actionSlop = rowSlop(context, actions);
+              return ToastDock(
                 child: Container(
                   padding: dialog
                       ? EdgeInsets.symmetric(
                           horizontal: AppSpace.s24,
-                          vertical: AppSpace.s16 - touchSlop(context).top,
+                          vertical: AppSpace.s16 - actionSlop,
                         )
                       : EdgeInsets.fromLTRB(
                           AppSpace.s16,
-                          AppSpace.s12 - touchSlop(context).top,
+                          AppSpace.s12 - actionSlop,
                           AppSpace.s16,
-                          AppSpace.s16 - touchSlop(context).top,
+                          AppSpace.s16 - actionSlop,
                         ),
                   decoration: BoxDecoration(
                     border: alert
@@ -615,11 +653,52 @@ class DialogPane extends StatelessWidget {
                           alignment: WrapAlignment.end,
                           children: actions,
                         )
-                      : _SheetActions(children: actions),
+                      : _SheetActions(
+                          runSpacing: math.max(0, AppSpace.s8 - 2 * actionSlop),
+                          children: actions,
+                        ),
                 ),
-              ),
-          ],
-        ),
+              );
+            },
+          ),
+      ],
+    );
+    if (onClose case final close?) {
+      final slop = touchSlop(context).top;
+      final titleCenter =
+          (kind == _PaneKind.sheet ? AppSpace.s8 + 4 : 0) + headerTop + 12;
+      content = Stack(
+        children: [
+          content,
+          Positioned(
+            top: titleCenter - density.control / 2 - slop,
+            right: side - (density.control - AppIconSize.normal) / 2 - slop,
+            child: AppIconButton(
+              AppIcons.x,
+              label: '关闭',
+              onPress: () {
+                final route = ModalRoute.of(context);
+                if (route != null &&
+                    route.popDisposition != RoutePopDisposition.pop) {
+                  unawaited(Navigator.maybePop(context));
+                  return;
+                }
+                close();
+              },
+            ),
+          ),
+        ],
+      );
+    }
+    return Semantics(
+      role: alert ? SemanticsRole.alertDialog : SemanticsRole.dialog,
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: title,
+      child: DefaultTextStyle.merge(
+        style: AppType.body.copyWith(color: palette.ink),
+        child: content,
       ),
     );
   }
@@ -629,8 +708,8 @@ class DialogPane extends StatelessWidget {
 /// and every line is filled. They are equally wide unless one needs more for
 /// its text.
 class _SheetActions extends Wrap {
-  const _SheetActions({required super.children})
-    : super(spacing: AppSpace.s8, runSpacing: AppSpace.s8);
+  const _SheetActions({super.runSpacing = AppSpace.s8, required super.children})
+    : super(spacing: AppSpace.s8);
 
   @override
   RenderWrap createRenderObject(BuildContext context) => _RenderSheetActions(
