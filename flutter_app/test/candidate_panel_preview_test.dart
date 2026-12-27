@@ -825,6 +825,39 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
   }
 
+  testWidgets(
+    'editor preview uses prototype sample without synthetic 注释 on empty comments',
+    (tester) async {
+      final controller = _PreviewController();
+      final theme = controller.resolveCandidatePanelPreview(
+        colorScheme: UiColorSchemeDto.light,
+        accentColor: '#3B73D9',
+        fontSize: 17,
+        systemDark: false,
+      );
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: CandidatePanelPreview(
+              theme: theme,
+              editorPreview: true,
+              showPreedit: true,
+              candidateCount: 3,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('只能'), findsOneWidget);
+      expect(find.text('~a'), findsOneWidget);
+      expect(find.text('支持'), findsOneWidget);
+      expect(find.text('~i'), findsOneWidget);
+      expect(find.text('这'), findsOneWidget);
+      expect(find.text('注释'), findsNothing);
+    },
+  );
+
   for (final width in [400.0, 1440.0]) {
     testWidgets(
       'macOS skin preview follows color selection and Auto at width $width',
