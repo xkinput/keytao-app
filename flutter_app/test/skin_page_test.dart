@@ -121,6 +121,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(app.core.current, other.theme.id);
       expect(app.uiSettings!.accentColor, isNot('#3B73D9'));
+      final radius =
+          app.core.resolve(
+                app.core.theme.source,
+                false,
+              )['panel']['cornerRadius']
+              as num;
+      expect(
+        tester
+            .widget<AppSlider>(find.widgetWithText(AppSlider, '圆角').first)
+            .value,
+        radius.round(),
+      );
 
       expect(places(), before);
       final second = await shoot();
