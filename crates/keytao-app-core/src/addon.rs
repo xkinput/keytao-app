@@ -525,7 +525,7 @@ where
                 if !existed {
                     let mut cleanup = InstallReceipt::new(&root)?;
                     cleanup.attach_store(core, id)?;
-                    cleanup.uninstall_isolated(core, id, host).await?;
+                    cleanup.rollback_isolated(core, id, host).await?;
                     cleanup.finish()?;
                 }
                 return Err(restore_english_hosts(core, host, error).await);
@@ -823,6 +823,10 @@ mod tests {
         let status = addon_schema_uninstall(&host.core, EASY_EN_ADDON_ID.into(), &host).await.unwrap();
         assert!(!status.installed && !status.english_available);
         assert_eq!(keytao_core::RuntimeDirs::active_package_key(root), None);
+        let usage: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(".keytao-library-usage.json")).unwrap())
+                .unwrap();
+        assert_eq!(usage["schemes"][EASY_EN_ADDON_ID], serde_json::json!(1));
 
         let primary = "builtin/keytao";
         host.deploy_package(primary).await.unwrap();
@@ -838,6 +842,13 @@ mod tests {
         ensure_easy_english_deployed(&host.core, &host).await.unwrap();
         assert!(deployed_english_schema_available(root));
         assert_eq!(keytao_core::RuntimeDirs::active_package_key(root).as_deref(), Some(primary));
+        std::fs::remove_file(root.join(".keytao-library-usage.json")).unwrap();
+        let status = addon_schema_uninstall(&host.core, EASY_EN_ADDON_ID.into(), &host).await.unwrap();
+        assert!(!status.installed && !status.english_available);
+        let usage: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(".keytao-library-usage.json")).unwrap())
+                .unwrap();
+        assert_eq!(usage["schemes"][EASY_EN_ADDON_ID], serde_json::json!(0));
     }
 
     #[cfg(target_os = "macos")]

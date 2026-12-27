@@ -1000,4 +1000,61 @@ async fn failed_replacement_leaves_active_package_and_learning_available() {
         fs::read(root.join("runtime/keytao/keytao.userdb/words")).unwrap(),
         b"learned content"
     );
+    assert!(
+        !root.join(".keytao-library-usage.json").exists(),
+        "failed removal must not record library usage"
+    );
+}
+
+#[tokio::test]
+async fn removal_records_library_usage_entry_and_tolerates_broken_usage_file() {
+    let (_directory, host) = fixture();
+    let root = host.user_root().unwrap();
+    let usage_path = root.join(".keytao-library-usage.json");
+    let archive = archive_from_files(&[(
+        "xmjd6.schema.yaml".into(),
+        b"schema: {schema_id: xmjd6}\n".to_vec(),
+    )])
+    .unwrap();
+    for key in ["xmjd-feiding", "txjx", "local-rime-wubi86"] {
+        store_cloud_archive(
+            &host.core,
+            key,
+            Some("v1"),
+            "official",
+            None,
+            &archive,
+            &root,
+        )
+        .unwrap();
+    }
+    fs::write(
+        &usage_path,
+        serde_json::json!({"schemes": {"txjx": 4}, "models": {}}).to_string(),
+    )
+    .unwrap();
+
+    // Never-used package gets count 0; previously-used package preserves its count.
+    remove_scheme_package(&host.core, "xmjd-feiding", &host)
+        .await
+        .unwrap();
+    remove_scheme_package(&host.core, "txjx", &host)
+        .await
+        .unwrap();
+    remove_scheme_package(&host.core, "local-rime-wubi86", &host)
+        .await
+        .unwrap();
+
+    let usage: serde_json::Value =
+        serde_json::from_slice(&fs::read(&usage_path).unwrap()).unwrap();
+    assert_eq!(usage["schemes"]["xmjd-feiding"], serde_json::json!(0));
+    assert_eq!(usage["schemes"]["txjx"], serde_json::json!(4));
+    assert_eq!(usage["schemes"]["local-rime-wubi86"], serde_json::json!(0));
+
+    // A broken usage file must never prevent removal from succeeding.
+    fs::write(&usage_path, b"{not-json").unwrap();
+    remove_scheme_package(&host.core, "keytao", &host)
+        .await
+        .unwrap();
+    assert!(!host.core.state().installed_packages.contains_key("keytao"));
 }
