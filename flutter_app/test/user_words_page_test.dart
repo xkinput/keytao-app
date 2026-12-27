@@ -51,8 +51,9 @@ class _WordsCore implements RustLibApi {
           ),
         );
       case #crateApiCoreDeleteUserWord:
-        if (deleteFailure case final failure?)
+        if (deleteFailure case final failure?) {
           return Future<void>.error(failure);
+        }
         deleted.add(named[#expectedWord] as String);
         words = [
           for (final word in words)

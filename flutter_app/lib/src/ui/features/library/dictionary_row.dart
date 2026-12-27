@@ -195,14 +195,15 @@ class DictionaryRow extends StatelessWidget {
                         Row(
                           spacing: AppSpace.s8,
                           children: [
-                            Expanded(child: code),
-                            Flexible(
-                              flex: 2,
+                            Expanded(flex: 2, child: code),
+                            Expanded(
+                              flex: 3,
                               child: Text(
                                 [
                                   row.table,
                                   if (row.weight.isNotEmpty) '权重 ${row.weight}',
                                 ].join(' · '),
+                                textAlign: TextAlign.end,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: AppType.caption.copyWith(

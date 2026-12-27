@@ -144,7 +144,12 @@ class _UserWordsPageState extends _UserWordsLogic {
       final list = SliverMainAxisGroup(
         slivers: [
           SliverToBoxAdapter(child: _tools(context, view)),
-          _list(context, view),
+          // Nothing was read: only the message above and 重试.
+          if (_error == null ||
+              _loading ||
+              _entries.isNotEmpty ||
+              _search.text.isNotEmpty)
+            _list(context, view),
         ],
       );
       final page = PageScaffold(

@@ -2,7 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// A window with the 加词平台 card beside the list.
+/// A window of [size]; the default has room for the 加词平台 card.
 void useWideWindow(WidgetTester tester, [Size size = const Size(1200, 900)]) {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;

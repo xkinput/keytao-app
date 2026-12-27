@@ -181,7 +181,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
       bar: _pager(),
       child: PageScaffold(
         title: 'Rime 词库',
-        onBack: _saving ? null : () => Navigator.maybePop(context),
+        onBack: () => Navigator.maybePop(context),
         actions: [
           if (!c.isMobile)
             AppIconButton(
@@ -208,7 +208,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
         sliver: SliverMainAxisGroup(
           slivers: [
             SliverToBoxAdapter(child: _tools(context)),
-            _results(),
+            if (_page != null || _loading) _results(),
           ],
         ),
       ),
