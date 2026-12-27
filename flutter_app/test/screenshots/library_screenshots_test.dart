@@ -69,6 +69,7 @@ class _Core extends ShotCore {
   Completer<void>? wordsGate;
   Object? wordsFailure, dictionaryFailure;
   bool codes = true;
+  Completer<void>? planGate;
   String typed = '';
 
   Future<T> _answer<T>(T value, Object? failure) async {
@@ -194,8 +195,8 @@ class _Core extends ShotCore {
           }),
         );
       case #crateApiCorePlanLearningSentence:
-        return Future.value(
-          jsonEncode({
+        return (planGate?.future ?? Future<void>.value()).then(
+          (_) => jsonEncode({
             'schemaId': 'keytao',
             'schemaName': '键道6',
             'segments': [
@@ -212,6 +213,34 @@ class _Core extends ShotCore {
             ],
           }),
         );
+      case #crateApiCoreAccountPrepareSubmission:
+        final entry = {'word': '灰度发布', 'code': 'hdfb'};
+        return Future.value(
+          jsonEncode({
+            'account_id': 1,
+            'items': [
+              entry,
+              {'word': '生椰拿铁', 'code': 'eynt'},
+            ],
+            'already_pending': <Object>[],
+            'already_published': <Object>[],
+            'order_weights': {'灰度发布': 101},
+            'conflicts': [
+              {
+                'word': '情绪价值',
+                'code': 'qxjf',
+                'message': '词条「情绪价值」在编码「qxjf」的组合已存在',
+              },
+            ],
+            'warnings': [
+              {...entry, 'message': '编码「hdfb」已被词条「后缀」占用，将创建重码'},
+            ],
+          }),
+        );
+      case #crateApiCoreEditDictionary:
+        return Future<void>.value();
+      case #crateApiCoreDraftDictionaryContribution:
+        return Future.value(jsonEncode({'message': '已加入公共词库草稿'}));
       case #crateApiCoreLearningResetSession || #crateApiCoreLearningProcessKey:
         final key = named[#keycode] as int?;
         typed = key == null
@@ -271,6 +300,17 @@ class _Controller extends ShotController {
       AccountBadgeDto(key: 'admin', name: '管理员'),
     ],
   );
+
+  /// Another program holds the files.
+  @override
+  Future<bool> deployActivePackage({
+    String? schemeKey,
+    String? dictionaryPackage,
+    String? dictionarySchema,
+  }) async {
+    error = '词典文件正被占用';
+    return false;
+  }
 
   /// Stops halfway.
   @override
@@ -388,18 +428,32 @@ Future<void> _userWords(Shots s) async {
 
   await open(signedIn: false);
   await s.shoot('library-words');
+  await s.shootFull('library-words-full');
+  s.scroll.jumpTo(0);
   await s.tap(find.text('添加'));
   await s.shoot('library-words-add');
+  await s.tap(find.textContaining(RegExp(r'^(添加并部署|保存)$')));
+  await s.shoot('library-words-errors');
+  await s.tap(find.textContaining('批量添加').last);
+  await s.tester.enterText(
+    find.byKey(const ValueKey('batch')),
+    '锁空秩序\tdsg\n一行没有编码',
+  );
+  await s.shoot('library-words-batch');
   await _escape(s);
+  await s.tap(find.text('放弃'));
   await s.tap(_row('词库同步'));
   await s.shoot('library-words-edit');
 
   await open();
   await s.shoot('library-words-signed-in');
+  await s.tap(find.textContaining('检测并提交'));
+  await s.shoot('library-words-submit');
+  await _escape(s);
   await s.tap(find.bySemanticsLabel('选择 语法模型'));
   await s.tap(find.bySemanticsLabel('选择 葱油拌面'));
   await s.tap(find.bySemanticsLabel('删除 生椰拿铁'));
-  await s.shoot('library-words-selection');
+  await s.shoot('library-words-ticked');
   await s.tester.pump(const Duration(seconds: 5));
   s.scroll.jumpTo(0);
   await s.settle();
@@ -448,6 +502,7 @@ Future<void> _dictionary(Shots s) async {
 
   await open(signedIn: false);
   await s.shoot('library-dict');
+  await s.shootFull('library-dict-full');
   await open();
   await s.shoot('library-dict-signed-in');
   await s.tap(find.bySemanticsLabel('同步与草稿 (1)').first);
@@ -458,10 +513,18 @@ Future<void> _dictionary(Shots s) async {
   await s.shoot('library-dict-same');
   await s.tap(_row('不敢想'));
   await s.shoot('library-dict-editor');
+  await s.tap(find.text('还原此编码'));
+  await s.shoot('library-dict-restore');
+  await _escape(s);
   await s.tap(find.bySemanticsLabel('编辑 不敢想'));
   await s.shoot('library-dict-editor-menu');
   await s.tap(find.text('修改编码'));
   await s.shoot('library-dict-recode');
+  await _escape(s);
+  await s.tap(find.bySemanticsLabel('编辑 不高兴'));
+  await s.tap(find.text('置顶'));
+  await s.tap(find.text('保存并部署'));
+  await s.shoot('library-dict-failed');
 
   await open();
   await s.tester.enterText(find.byType(EditableText), '没有');
@@ -487,11 +550,17 @@ Future<void> _learning(Shots s) async {
   await s.tap(key('y'));
   await s.tap(key('e'));
   await s.shoot('library-learning-typing');
+  await s.shootFull('library-learning-full');
   await s.tap(find.text('自定义'));
   await s.shoot('library-learning-custom');
   _core.codes = false;
   await open();
   await s.shoot('library-learning-no-codes');
+  _core.planGate = Completer();
+  await open();
+  await s.shoot('library-learning-loading');
+  _core.planGate!.complete();
+  await s.settle();
 }
 
 void main() {

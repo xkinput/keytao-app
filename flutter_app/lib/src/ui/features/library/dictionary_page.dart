@@ -176,6 +176,11 @@ class _DictionaryEditorState extends _DictionaryLogic {
   Widget _browser(BuildContext context) {
     final deploy = _needsDeploy ? '重试部署' : '重新部署词库';
     final compact = WidthClass.of(context) == WidthClass.compact;
+    // A phone has room for the words of one action.
+    final room =
+        compact &&
+        MediaQuery.sizeOf(context).width >= 360 &&
+        MediaQuery.textScalerOf(context).scale(1) <= 1.2;
     final rank = _needsDeploy ? ButtonRank.primary : null;
     return PageWithBar(
       bar: _pager(),
@@ -189,8 +194,9 @@ class _DictionaryEditorState extends _DictionaryLogic {
               label: '打开方案词典目录',
               onPress: () => c.openSchemeDirectory(_package),
             ),
-          if (_keytao) _account(context, compact),
-          if (compact)
+          if (_keytao)
+            _account(context, compact: compact, words: room && !_needsDeploy),
+          if (compact && !(room && _needsDeploy))
             AppIconButton(
               AppIcons.refresh,
               label: deploy,
@@ -200,7 +206,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
           else
             AppButton(
               deploy,
-              icon: AppIcons.refresh,
+              icon: compact ? null : AppIcons.refresh,
               rank: rank ?? ButtonRank.secondary,
               onPress: _ready ? _redeploy : null,
             ),
@@ -216,7 +222,11 @@ class _DictionaryEditorState extends _DictionaryLogic {
   }
 
   /// Signing in, or what the account does with the changes.
-  Widget _account(BuildContext context, bool compact) {
+  Widget _account(
+    BuildContext context, {
+    required bool compact,
+    required bool words,
+  }) {
     final signedIn = _drafts.account != null;
     final drafts = _drafts.drafts.length;
     final label = !signedIn
@@ -239,6 +249,7 @@ class _DictionaryEditorState extends _DictionaryLogic {
         ? null
         : () => unawaited(showAccountDialog(context, c));
     if (!compact) return AppButton(label, icon: icon, onPress: onPress);
+    if (words && !signedIn) return AppButton(label, onPress: onPress);
     return AppIconButton(
       icon,
       label: label,
