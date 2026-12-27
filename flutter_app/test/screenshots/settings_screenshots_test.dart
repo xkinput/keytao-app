@@ -488,6 +488,7 @@ Future<void> _phone(Shots s) async {
     );
     await s.tap(_switch('floatingPortraitEnabled'));
     await s.shoot('settings-$name-display-portrait');
+    await open('display');
     await s.tap(_switch('floatingLandscapeEnabled'));
     await s.shoot('settings-$name-display-landscape-full');
     await s.tap(_switch('floatingLandscapeEnabled'));
