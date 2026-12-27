@@ -116,13 +116,17 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         builder: (context, bundled) => Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s32,
           children: [
-            _library(context, bundled),
+            LayoutBuilder(
+              builder: (context, box) =>
+                  _library(context, bundled, box.maxWidth),
+            ),
             if (_c.startupStatus == null &&
                 _c.startupError == null &&
-                _c.showModelLibrary)
+                _c.showModelLibrary) ...[
+              const SizedBox(height: AppSpace.s32),
               ModelShelf(controller: _c, packageKeys: _modelPackages),
+            ],
           ],
         ),
       );
@@ -155,6 +159,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
   Widget _library(
     BuildContext context,
     AsyncSnapshot<List<BundledSchemeChoice>> bundled,
+    double width,
   ) {
     final c = _c;
     final waiting =
@@ -169,11 +174,13 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         !c.isManagingLibjd &&
         (waiting || target == null || !shown.contains(target));
     final errors = {c.installError, c.packageError, _addError}.nonNulls;
-    final toolbar = _toolbar(touch);
-    // With very large text the buttons need a line of their own.
-    final beside =
-        MediaQuery.sizeOf(context).width >=
-        MediaQuery.textScalerOf(context).scale(touch ? 210 : 300);
+    final scaler = MediaQuery.textScalerOf(context);
+    // Leaves the title its line on a narrow phone or with large text.
+    final toolbar = _toolbar(
+      touch,
+      short: width < scaler.scale(touch ? 348 : 408),
+    );
+    final beside = width >= scaler.scale(touch ? 178 : 268);
     return PageSection(
       title: '方案库',
       trailing: beside ? toolbar : const [],
@@ -228,13 +235,9 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     );
   }
 
-  List<Widget> _toolbar(bool touch) {
+  List<Widget> _toolbar(bool touch, {required bool short}) {
     final c = _c;
     final source = downloadSources[c.source] ?? c.source;
-    // Leaves the title its line on a narrow phone or with large text.
-    final short =
-        MediaQuery.sizeOf(context).width <
-        MediaQuery.textScalerOf(context).scale(touch ? 380 : 440);
     return [
       MenuButton(
         short ? source : '来源 · $source',
