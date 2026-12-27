@@ -5182,7 +5182,7 @@ class AppController extends ChangeNotifier {
   bool _pendingWebBillingSync = false;
   DateTime? _lastAiResumeRefreshAt;
   bool _claimingAiTrial = false;
-  Future<void>? _claimAiTrialFlight;
+  Future<bool>? _claimAiTrialFlight;
   VoidCallback? _claimAiTrialCancel;
 
   bool get pendingWebBillingSync => _pendingWebBillingSync;
@@ -5195,24 +5195,6 @@ class AppController extends ChangeNotifier {
       unverifiedStoreOrdersFor(accountUser?.id).isNotEmpty;
 
   void notifyStoreOrdersChanged() => _changed();
-
-  void markUnverifiedStoreOrder(
-    Object? accountId, {
-    required String orderId,
-    required String productId,
-  }) {
-    if (accountId == null || orderId.isEmpty) return;
-    billingService.markOpenOrder(
-      accountId,
-      orderId: orderId,
-      productId: productId,
-    );
-  }
-
-  void clearUnverifiedStoreOrder(Object? accountId, String orderId) {
-    if (accountId == null || orderId.isEmpty) return;
-    billingService.clearOpenOrder(accountId, orderId);
-  }
 
   void markPendingWebBillingSync() {
     _pendingWebBillingSync = true;
@@ -5359,15 +5341,15 @@ class AppController extends ChangeNotifier {
     return _awaitLatestAiRefresh(accountId, flight);
   }
 
-  Future<void> claimAiTrial() {
+  Future<bool> claimAiTrial() {
     if (_claimAiTrialFlight case final active?) return active;
     final accountId = accountUser?.id;
     final limit = aiEntitlementFetchTimeout;
-    final done = Completer<void>();
-    late final Future<void> flight;
+    final done = Completer<bool>();
+    late final Future<bool> flight;
     late final Timer timer;
 
-    void settle([Object? error, StackTrace? stack]) {
+    void settle({bool claimed = false, Object? error, StackTrace? stack}) {
       if (done.isCompleted) return;
       timer.cancel();
       _claimingAiTrial = false;
@@ -5376,14 +5358,14 @@ class AppController extends ChangeNotifier {
         _claimAiTrialCancel = null;
       }
       _changed();
-      error != null ? done.completeError(error, stack) : done.complete();
+      error != null ? done.completeError(error, stack) : done.complete(claimed);
     }
 
     _claimingAiTrial = true;
     flight = done.future;
     _claimAiTrialFlight = flight;
     _claimAiTrialCancel = settle;
-    timer = Timer(limit, () => settle(TimeoutException('开启免费试用超时，请稍后重试。', limit)));
+    timer = Timer(limit, () => settle(error: TimeoutException('开启免费试用超时，请稍后重试。', limit)));
     _changed();
 
     unawaited(
@@ -5392,7 +5374,10 @@ class AppController extends ChangeNotifier {
         if (!_disposed && accountUser?.id == accountId) {
           await refreshAiEntitlement();
         }
-      }).then((_) => settle(), onError: settle),
+      }).then(
+        (_) => settle(claimed: !_disposed && accountUser?.id == accountId),
+        onError: (Object e, StackTrace s) => settle(error: e, stack: s),
+      ),
     );
     return flight;
   }

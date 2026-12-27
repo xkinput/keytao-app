@@ -129,7 +129,7 @@ Future<void> runAiTrialClaim(
       if (account != controller.accountUser?.id) return;
       if (controller.aiEntitlement case final e? when !e.canClaimTrial) return;
     }
-    await controller.claimAiTrial();
+    if (!await controller.claimAiTrial()) return;
     if (account != controller.accountUser?.id) return;
     flight.deliver(
       controller,

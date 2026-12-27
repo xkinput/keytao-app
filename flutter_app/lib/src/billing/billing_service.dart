@@ -92,12 +92,6 @@ abstract class BillingService {
   Future<Map<String, String>> loadProducts(List<String> ids);
   Future<int> restorePurchases();
   List<UnverifiedStoreOrder> openOrdersFor(Object? accountId) => const [];
-  void markOpenOrder(
-    Object accountId, {
-    required String orderId,
-    required String productId,
-  }) {}
-  void clearOpenOrder(Object accountId, String orderId) {}
   void listenForUpdates() {}
   void dispose() {}
 }
@@ -136,7 +130,7 @@ abstract class StoreBillingService extends BillingService {
   final MethodChannel channel;
   final String accountKey, accountArgument, productKey;
   final _books = <Object, StoreOrderBook>{};
-  final _speakers = <Object, Object>{};
+  final _speakers = <Object, Set<String>>{};
   final _refreshes = <Object, Future<void>>{};
   final _restoreNotices = StreamController<StoreRestoreNotice>.broadcast();
   final _timers = <Timer>{};
@@ -153,7 +147,7 @@ abstract class StoreBillingService extends BillingService {
     () => StoreOrderBook(
       canVerify: () => !_disposed && controller.accountUser?.id == accountId,
       verify: (entry) => _verifyOrder(accountId, entry),
-      finish: (entry) => finalizeInStore(entry.payload!),
+      finish: (entry) => finalizeInStore(entry.payload),
       onVerified: (_) {
         if (!_disposed && controller.accountUser?.id == accountId) {
           _refreshes[accountId] = controller.refreshAiEntitlement();
@@ -174,20 +168,6 @@ abstract class StoreBillingService extends BillingService {
       for (final e in book.openOrders)
         UnverifiedStoreOrder(orderId: e.id, productId: e.productId),
     ]);
-  }
-
-  @override
-  void markOpenOrder(
-    Object accountId, {
-    required String orderId,
-    required String productId,
-  }) {
-    if (orderId.isNotEmpty) _bookFor(accountId).add(orderId, productId: productId);
-  }
-
-  @override
-  void clearOpenOrder(Object accountId, String orderId) {
-    if (orderId.isNotEmpty) _books[accountId]?.remove(orderId);
   }
 
   _StoreOwner? _ownerFromLoaded(Object accountId) {
@@ -222,19 +202,23 @@ abstract class StoreBillingService extends BillingService {
         token.toLowerCase() != owner.token.toLowerCase();
   }
 
+  String? orderKeyOf(Map<String, dynamic> purchase);
+  String? orderAliasOf(Map<String, dynamic> purchase) => null;
+
   StoreOrderEntry? _addOrder(
     Map<String, dynamic> purchase, {
     required _StoreOwner owner,
     String fallbackProductId = '',
   }) {
-    final id = purchase['transactionId'] ?? purchase['purchaseToken'];
-    if (id is! String || id.isEmpty) return null;
+    final id = orderKeyOf(purchase);
+    if (id == null) return null;
     final productId = purchase['productId'] as String? ?? fallbackProductId;
     return _bookFor(owner.accountId).add(
       id,
       productId: productId,
       planSlug: owner.planSlugs[productId] ?? '',
       payload: purchase,
+      alias: orderAliasOf(purchase),
       foreign: _isForeignToken(purchase, owner),
     );
   }
@@ -243,7 +227,7 @@ abstract class StoreBillingService extends BillingService {
     Object accountId,
     StoreOrderEntry entry,
   ) async {
-    final purchase = entry.payload!;
+    final purchase = entry.payload;
     final plan = _ownerFromLoaded(accountId)?.planSlugs[entry.productId] ??
         entry.planSlug;
     try {
@@ -441,10 +425,8 @@ abstract class StoreBillingService extends BillingService {
     }
 
     final book = _bookFor(owner.accountId);
-    final speaker = Object();
+    final speaker = book.openIds;
     _speakers[owner.accountId] = speaker;
-    final finishedBefore = book.finishedIds;
-    final openBefore = book.openIds;
     final limit = timeout ?? storeBillingRestoreTimeout;
 
     Future<StoreRestoreReport> finishFrom(List<Map> rawPurchases) async {
@@ -456,6 +438,7 @@ abstract class StoreBillingService extends BillingService {
         final entry = _addOrder(Map<String, dynamic>.from(raw), owner: owner);
         if (entry != null) returnedIds.add(entry.id);
       }
+      _speakers[owner.accountId]?.addAll(returnedIds);
       if (controller.accountUser?.id != owner.accountId) {
         throw StateError('账号已切换，请重试。');
       }
@@ -465,12 +448,14 @@ abstract class StoreBillingService extends BillingService {
       }
       final isSpeaker = identical(_speakers[owner.accountId], speaker);
       if (controller.accountUser?.id == owner.accountId) {
-        if (isSpeaker) book.dropMissing(openBefore, returnedIds);
         await _refreshes.remove(owner.accountId);
       }
       final open = book.openOrders;
+      final considered = isSpeaker ? speaker : {...speaker, ...returnedIds};
       final report = StoreRestoreReport(
-        restored: book.finishedIds.difference(finishedBefore).length,
+        restored: considered
+            .where((id) => book[id]?.state == StoreOrderState.finished)
+            .length,
         failed: open.length,
         foreign: returnedIds
             .where((id) => book[id]?.state == StoreOrderState.foreign)
@@ -538,6 +523,12 @@ class AppleStoreKitBillingService extends StoreBillingService {
       );
 
   @override
+  String? orderKeyOf(Map<String, dynamic> purchase) {
+    final id = purchase['transactionId'];
+    return id is String && id.isNotEmpty ? id : null;
+  }
+
+  @override
   Future<void> verifyOnServer(Map<String, dynamic> purchase, String plan) =>
       controller.verifyApplePurchase(purchase['signedTransaction'] as String, plan);
 
@@ -557,6 +548,21 @@ class GooglePlayBillingService extends StoreBillingService {
         'obfuscatedAccountId',
         'googleProductId',
       );
+
+  @override
+  String? orderKeyOf(Map<String, dynamic> purchase) {
+    final token = purchase['purchaseToken'];
+    if (token is! String || token.isEmpty) return null;
+    final orderId = purchase['orderId'];
+    return orderId is String && orderId.isNotEmpty ? '$token:$orderId' : token;
+  }
+
+  @override
+  String? orderAliasOf(Map<String, dynamic> purchase) =>
+      switch ((purchase['purchaseToken'], purchase['orderId'])) {
+        (final String t, final String o) when t.isNotEmpty && o.isNotEmpty => t,
+        _ => null,
+      };
 
   @override
   Future<void> verifyOnServer(Map<String, dynamic> purchase, String plan) =>

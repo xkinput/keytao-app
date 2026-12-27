@@ -15,26 +15,24 @@ class StoreOrderEntry {
     required this.id,
     required this.productId,
     required this.state,
+    required this.payload,
     this.planSlug = '',
-    this.payload,
     this.lastError,
   });
 
-  final String id;
-  String productId, planSlug;
+  String id, productId, planSlug;
   StoreOrderState state;
-  Map<String, dynamic>? payload;
+  Map<String, dynamic> payload;
   String? lastError;
 
   bool get isOpen =>
       state == StoreOrderState.seen || state == StoreOrderState.verified;
-  bool get isTerminal =>
-      state == StoreOrderState.finished || state == StoreOrderState.foreign;
 }
 
 /// Per-account store order book (plain Dart, no widgets, no channels).
-/// States move forward only: `seen -> verified -> finished`, or `foreign`.
-/// One worker per order, one bounded step at a time; no order waits for another.
+/// `finished` is terminal; `foreign` from server reopens on a non-foreign add;
+/// server `verified` always wins over `foreign`. One worker per order, one
+/// bounded step at a time; no order waits for another.
 class StoreOrderBook {
   StoreOrderBook({
     required this.verify,
@@ -69,29 +67,41 @@ class StoreOrderBook {
     for (final e in _entries.values)
       if (e.isOpen) e.id,
   };
-  Set<String> get finishedIds => {
-    for (final e in _entries.values)
-      if (e.state == StoreOrderState.finished) e.id,
-  };
 
   StoreOrderEntry add(
     String id, {
     required String productId,
     String planSlug = '',
-    Map<String, dynamic>? payload,
+    required Map<String, dynamic> payload,
+    String? alias,
     bool foreign = false,
   }) {
+    if (alias != null && !_entries.containsKey(id)) {
+      final bare = _entries.remove(alias);
+      if (bare != null) {
+        bare.id = id;
+        _entries[id] = bare;
+        final worker = _workers.remove(alias);
+        if (worker != null) _workers[id] = worker;
+      }
+    }
     final existing = _entries[id];
     if (existing != null) {
-      if (existing.isTerminal) return existing;
-      if (foreign && existing.state == StoreOrderState.seen) {
+      if (existing.state == StoreOrderState.finished) return existing;
+      if (existing.state == StoreOrderState.foreign) {
+        if (foreign) return existing;
+        existing
+          ..state = StoreOrderState.seen
+          ..lastError = null;
+        onChanged?.call();
+      } else if (foreign && existing.state == StoreOrderState.seen) {
         existing
           ..state = StoreOrderState.foreign
           ..lastError = null;
         onChanged?.call();
         return existing;
       }
-      if (payload != null) existing.payload = payload;
+      existing.payload = payload;
       if (productId.isNotEmpty) existing.productId = productId;
       if (planSlug.isNotEmpty) existing.planSlug = planSlug;
       return existing;
@@ -108,28 +118,9 @@ class StoreOrderBook {
     return entry;
   }
 
-  bool remove(String id) {
-    final removed = _entries.remove(id);
-    if (removed == null) return false;
-    if (removed.isOpen) onChanged?.call();
-    return true;
-  }
-
-  void dropMissing(Set<String> openBefore, Set<String> returnedIds) {
-    var changed = false;
-    for (final id in openBefore) {
-      if (returnedIds.contains(id) || _workers.containsKey(id)) continue;
-      if (_entries[id]?.state == StoreOrderState.seen) {
-        _entries.remove(id);
-        changed = true;
-      }
-    }
-    if (changed) onChanged?.call();
-  }
-
   Future<StoreOrderState> runOrder(String id, {required Duration stepTimeout}) {
     final entry = _entries[id];
-    if (_disposed || entry == null || entry.isTerminal || entry.payload == null) {
+    if (_disposed || entry == null || !entry.isOpen) {
       return Future<StoreOrderState>.value(entry?.state ?? StoreOrderState.seen);
     }
     final active = _workers[id];
@@ -137,13 +128,13 @@ class StoreOrderBook {
     final worker = _work(entry, stepTimeout);
     _workers[id] = worker;
     return worker.whenComplete(() {
-      if (identical(_workers[id], worker)) _workers.remove(id);
+      if (identical(_workers[entry.id], worker)) _workers.remove(entry.id);
     });
   }
 
   Future<void> runAllOpen({required Duration stepTimeout}) => Future.wait([
     for (final e in _entries.values)
-      if (e.isOpen && e.payload != null) runOrder(e.id, stepTimeout: stepTimeout),
+      if (e.isOpen) runOrder(e.id, stepTimeout: stepTimeout),
   ]);
 
   Future<StoreOrderState> _work(StoreOrderEntry entry, Duration limit) async {
@@ -154,18 +145,25 @@ class StoreOrderBook {
         '验证超时，请稍后重试恢复购买。',
         () => verify(entry),
         (res, late) {
-          if (_disposed || entry.state != StoreOrderState.seen) return;
-          entry
-            ..state = res == OrderVerifyResult.verified
-                ? StoreOrderState.verified
-                : StoreOrderState.foreign
-            ..lastError = null;
-          onChanged?.call();
-          if (entry.state == StoreOrderState.verified) {
+          if (_disposed) return;
+          if (res == OrderVerifyResult.verified) {
+            if (entry.state == StoreOrderState.verified ||
+                entry.state == StoreOrderState.finished) {
+              return;
+            }
+            entry
+              ..state = StoreOrderState.verified
+              ..lastError = null;
+            onChanged?.call();
             onVerified?.call(entry);
             if (late && !_workers.containsKey(entry.id)) {
               unawaited(runOrder(entry.id, stepTimeout: limit));
             }
+          } else if (entry.state == StoreOrderState.seen) {
+            entry
+              ..state = StoreOrderState.foreign
+              ..lastError = null;
+            onChanged?.call();
           }
         },
         (msg) {
