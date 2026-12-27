@@ -556,6 +556,56 @@ void main() {
   );
 
   testWidgets(
+    'orphan dialog formats controller operation logs without parsing dates',
+    (tester) async {
+      final c = _OrphanController();
+      c.operationLogs
+        ..clear()
+        ..addAll(const [
+          '[21:38:02] [DEPLOY] 键道6 部署完成',
+          '2026-12-26 21:38 [DEPLOY] 旧格式行',
+        ]);
+      addTearDown(c.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: Builder(
+            builder: (context) => FScaffold(
+              child: AppButton(
+                '打开清理',
+                onPress: () => showPackageOrphans(context, c),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开清理'));
+      await tester.pumpAndSettle();
+
+      List<String> spansOf(String substring) {
+        final widget = tester
+            .widgetList<Text>(find.byType(Text))
+            .singleWhere(
+              (text) =>
+                  (text.textSpan?.toPlainText() ?? '').contains(substring),
+            );
+        final root = widget.textSpan! as TextSpan;
+        return [for (final child in root.children ?? const []) child.toPlainText()];
+      }
+
+      expect(spansOf('键道6 部署完成'), ['21:38', ' [DEPLOY] 键道6 部署完成']);
+      expect(spansOf('旧格式行'), ['2026-12-26 21:38 [DEPLOY] 旧格式行']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'live migration stays on the workbench and backup actions live in cleanup',
     (tester) async {
       final root = Directory.systemTemp.createTempSync('keytao-migration-ui-');
