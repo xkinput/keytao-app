@@ -23,7 +23,7 @@ class _TransferController extends ViewController {
     if (previewFailure case final failure?) throw failure;
     return {
       'sha256': 'confirmed-digest',
-      'archive_size': 100,
+      'archive_size': 100 * 1024,
       'files': ['keytao.schema.yaml', 'keytao.dict.yaml'],
     };
   }
@@ -40,12 +40,12 @@ class _TransferController extends ViewController {
     return completion.future;
   }
 
-  void emitProgress(String direction, int bytes, {String key = 'keytao'}) {
+  void emitProgress(String direction, int kilobytes, {String key = 'keytao'}) {
     cloudTransferProgress = CloudTransferProgressDto(
       direction: direction,
       schemeKey: key,
-      bytesTransferred: BigInt.from(bytes),
-      totalBytes: BigInt.from(100),
+      bytesTransferred: BigInt.from(kilobytes * 1024),
+      totalBytes: BigInt.from(100 * 1024),
     );
     notifyListeners();
   }
@@ -68,7 +68,7 @@ Future<void> _open(
               controller,
               schemeKey: 'keytao',
               packageId: download ? '21' : null,
-              totalBytes: 100,
+              totalBytes: 100 * 1024,
             ),
           ),
         ),
@@ -98,7 +98,7 @@ void main() {
     expect(find.text('关闭'), findsNothing);
     c.emitProgress('upload', 50);
     await tester.pump();
-    expect(find.text('50 B / 100 B'), findsOneWidget);
+    expect(find.text('50.0 KB / 100.0 KB'), findsOneWidget);
     expect(find.text('50%'), findsOneWidget);
     await tester.tapAt(const Offset(5, 5));
     await tester.pump();
@@ -108,7 +108,7 @@ void main() {
     c.completion.complete(true);
     await tester.pump();
     expect(find.text('上传成功'), findsOneWidget);
-    expect(find.text('100 B / 100 B'), findsOneWidget);
+    expect(find.text('100.0 KB / 100.0 KB'), findsOneWidget);
     expect(find.text('100%'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 701));
     await tester.pumpAndSettle();
@@ -142,7 +142,7 @@ void main() {
     expect(find.text('确认上传'), findsNothing);
     c.emitProgress('download', 25);
     await tester.pump();
-    expect(find.text('25 B / 100 B'), findsOneWidget);
+    expect(find.text('25.0 KB / 100.0 KB'), findsOneWidget);
     expect(find.text('25%'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pump();
