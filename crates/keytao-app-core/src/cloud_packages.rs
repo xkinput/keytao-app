@@ -79,9 +79,15 @@ pub struct CloudPackage {
     pub validation: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UploadPreviewFile {
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Serialize)]
 pub struct UploadPreview {
-    pub files: Vec<String>,
+    pub files: Vec<UploadPreviewFile>,
     pub total_size: u64,
     pub archive_size: u64,
     pub sha256: String,
@@ -261,7 +267,15 @@ pub fn preview(core: &Core, scheme_key: &str, root: &Path) -> Result<UploadPrevi
     let prepared = prepare(core, scheme_key, root)?;
     Ok(UploadPreview {
         archive_size: prepared.bundle.bytes.len() as u64,
-        files: prepared.bundle.files,
+        files: prepared
+            .bundle
+            .file_entries
+            .into_iter()
+            .map(|entry| UploadPreviewFile {
+                name: entry.name,
+                size: entry.size,
+            })
+            .collect(),
         total_size: prepared.bundle.total_size,
         sha256: prepared.bundle.sha256,
         validation: validation(),

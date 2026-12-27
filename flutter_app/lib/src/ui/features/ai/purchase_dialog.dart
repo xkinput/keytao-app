@@ -1336,11 +1336,10 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
                     spacing: AppSpace.s4,
                     children: [
                       Text(knownPrice, style: priceStyle),
-                      if (store == null)
-                        Text(
-                          '/${widget.yearly ? '年' : '月'}',
-                          style: unitStyle,
-                        ),
+                      Text(
+                        '/${widget.yearly ? '年' : '月'}',
+                        style: unitStyle,
+                      ),
                       if (saveLabel != null)
                         Text(
                           saveLabel,
@@ -1417,14 +1416,12 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
                                   AppSpace.s8);
                     final priceWidth = knownPrice != null
                         ? _measureText(context, knownPrice, priceStyle) +
-                              (store == null
-                                  ? AppSpace.s4 +
-                                        _measureText(
-                                          context,
-                                          '/${widget.yearly ? '年' : '月'}',
-                                          unitStyle,
-                                        )
-                                  : 0) +
+                              AppSpace.s4 +
+                              _measureText(
+                                context,
+                                '/${widget.yearly ? '年' : '月'}',
+                                unitStyle,
+                              ) +
                               (saveLabel == null
                                   ? 0
                                   : AppSpace.s4 +

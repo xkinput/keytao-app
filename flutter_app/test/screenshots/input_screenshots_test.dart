@@ -36,7 +36,7 @@ final _sync = RimeSyncSettingsDto(
   syncDir: '',
   effectiveSyncDir: '~/Library/Rime/sync',
   defaultSyncDir: '~/Library/Rime/sync',
-  packageSyncDir: '',
+  packageSyncDir: '~/Library/Rime/sync',
   lastSyncAt: BigInt.from(
     DateTime(2026, 12, 26, 21, 40).millisecondsSinceEpoch,
   ),
@@ -293,11 +293,11 @@ class _Controller extends ShotController {
     'archive_size': 4 * 1024 * 1024,
     'sha256': 'demo',
     'files': [
-      'keytao.schema.yaml',
-      'keytao.dict.yaml',
-      'keytao.phrases.dict.yaml',
-      'keytao.single.dict.yaml',
-      'opencc/emoji.json',
+      {'name': 'keytao.schema.yaml', 'size': (9.8 * 1024).round()},
+      {'name': 'keytao.dict.yaml', 'size': (1.1 * 1024).round()},
+      {'name': 'keytao.phrases.dict.yaml', 'size': (3.6 * 1024 * 1024).round()},
+      {'name': 'keytao.single.dict.yaml', 'size': (412.5 * 1024).round()},
+      {'name': 'opencc/emoji.json', 'size': (1.4 * 1024).round()},
     ],
   };
   @override

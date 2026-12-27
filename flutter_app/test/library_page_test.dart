@@ -242,29 +242,30 @@ void main() {
     await close(tester);
   });
 
-  testWidgets('only the scheme in use is read, once the page is looked at', (
+  testWidgets('all installed schemes are read once the page is looked at', (
     tester,
   ) async {
-    // Reading writes an empty user dictionary where a scheme has none.
     await open(tester, before: () => c.activePage = AppPage.input);
     expect(core.read, isEmpty);
     c.selectPage(AppPage.library);
     await tester.pumpAndSettle();
-    expect(core.read, ['keytao']);
+    expect(core.read, ['keytao', 'xmjd']);
     expect(find.text('11 条'), findsOneWidget);
+    expect(find.text('1 条'), findsOneWidget);
 
     await press(tester, find.text('查看自造词'));
     core.read.clear();
     c.markUserWordsChanged('keytao', autoDeploy: false);
     await tester.pumpAndSettle();
     core.words['keytao'] = const [];
+    core.words['xmjd'] = const [];
     c.markUserWordsChanged('keytao', autoDeploy: false);
     await tester.pumpAndSettle();
     final byWordsPage = core.read.length;
     await back(tester);
-    expect(core.read, hasLength(byWordsPage + 1));
-    expect(core.read.toSet(), {'keytao'});
-    expect(find.text('0 条'), findsOneWidget);
+    expect(core.read, hasLength(byWordsPage + 2));
+    expect(core.read.sublist(byWordsPage), ['keytao', 'xmjd']);
+    expect(find.text('0 条'), findsNWidgets(2));
     await close(tester);
   });
 

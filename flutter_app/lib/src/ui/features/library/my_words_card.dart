@@ -14,6 +14,7 @@ class MyWordsCard extends StatelessWidget {
     required this.controller,
     required this.count,
     required this.words,
+    this.otherCounts = const {},
     required this.onOpen,
     required this.onEdit,
   });
@@ -24,6 +25,9 @@ class MyWordsCard extends StatelessWidget {
 
   /// The first [shown] of them.
   final List<UserWordDto> words;
+
+  /// Counts of the other installed schemes.
+  final Map<String, int> otherCounts;
   final ValueChanged<String>? onOpen;
   final ValueChanged<UserWordDto>? onEdit;
 
@@ -158,6 +162,9 @@ class MyWordsCard extends StatelessWidget {
                     children: [
                       SettingTile.action(
                         label: c.packageDisplayName(scheme),
+                        value: otherCounts[scheme] == null
+                            ? null
+                            : '${otherCounts[scheme]} 条',
                         onPress: open == null ? null : () => open(scheme),
                       ),
                       if (index > 0)

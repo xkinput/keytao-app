@@ -2870,7 +2870,8 @@ void main() {
     expect(find.textContaining('当前可继续使用单次额度包'), findsNothing);
     await _closeDialog(tester);
 
-    // (b) Stalled 恢复购买 releases other buttons after 45s timeout while locking restore.
+    // (b) Stalled 恢复购买 releases both restoreInFlight and other buttons after timeout,
+    // and still processes a late store answer when it arrives.
     final prevTimeout = aiBillingPurchaseTimeout;
     aiBillingPurchaseTimeout = const Duration(milliseconds: 50);
     addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
@@ -2912,7 +2913,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 80));
     await tester.pumpAndSettle();
     expect(find.textContaining('应用商店响应较慢'), findsOneWidget);
-    expect(tester.widget<AppButton>(restoreBtn).onPress, isNull);
+    expect(tester.widget<AppButton>(restoreBtn).onPress, isNotNull);
     expect(tester.widget<AppButton>(buyBtn).onPress, isNotNull);
 
     stalledRestore.complete([

@@ -10,10 +10,12 @@ void main() => shots((s) async {
     bool signedIn = false,
     double? height,
   }) async {
+    final c = ShotController(s.platform);
+    if (signedIn) c.signIn();
     await s.open(
-      ShotController(s.platform),
+      c,
       height: height,
-      home: ComponentGallery(signedIn: signedIn),
+      home: ComponentGallery(controller: c, signedIn: signedIn),
     );
     return s.tester.state(find.byType(ComponentGallery));
   }

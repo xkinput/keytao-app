@@ -12,7 +12,6 @@ void showRimeSyncDialog(BuildContext context, AppController controller) {
   controller.refreshRimeSyncSettings();
   showAppDialog<void>(
     context,
-    large: true,
     builder: (_) => ListenableBuilder(
       listenable: controller,
       builder: (_, _) => _RimeSyncDialog(controller: controller),
@@ -133,7 +132,11 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
       child: DialogPane(
         title: AppStrings.rimeSync(locale),
         actions: [
-          AppButton(AppStrings.close, onPress: () => EditGuard.close(context)),
+          AppButton(
+            AppStrings.close,
+            rank: ButtonRank.ghost,
+            onPress: () => EditGuard.close(context),
+          ),
           AppButton(
             AppStrings.syncSave(locale),
             onPress: enabled && _hasChanges ? _save : null,
@@ -144,7 +147,6 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
                 : AppStrings.syncNow(locale),
             key: const ValueKey('rime-sync-now'),
             rank: ButtonRank.primary,
-            icon: AppIcons.refresh,
             busy: c.rimeSyncing,
             onPress: enabled && !c.busy ? _sync : null,
           ),
@@ -152,13 +154,20 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s24,
+          spacing: AppSpace.s16,
           children: [
             _field(
               folder,
               isDefault:
                   _installationId.text == settings?.installationId &&
                   _generatedId.hasMatch(_installationId.text),
+              reset: AppButton(
+                reset,
+                rank: ButtonRank.ghost,
+                small: true,
+                semanticsLabel: '$reset $folder',
+                onPress: enabled ? c.regenerateRimeInstallationId : null,
+              ),
               field: AppTextField(
                 key: const ValueKey('rime-sync-installation-id'),
                 label: folder,
@@ -168,19 +177,24 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
                 onChanged: (_) => setState(() {}),
                 onSubmitted: _submit,
               ),
-              buttons: [
-                AppButton(
-                  reset,
-                  semanticsLabel: '$reset $folder',
-                  onPress: enabled ? c.regenerateRimeInstallationId : null,
-                ),
-              ],
             ),
             _field(
               path,
               isDefault:
                   settings?.syncDir == '' &&
                   _syncDir.text == settings?.defaultSyncDir,
+              reset: AppButton(
+                reset,
+                rank: ButtonRank.ghost,
+                small: true,
+                semanticsLabel: '$reset $path',
+                onPress: enabled
+                    ? () => _apply(
+                        () => c.resetRimeSyncDirectory(settings.installationId),
+                        resetIdDraft: false,
+                      )
+                    : null,
+              ),
               field: AppTextField(
                 key: const ValueKey('rime-sync-directory'),
                 label: path,
@@ -189,11 +203,9 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
                 enabled: enabled,
                 onChanged: (_) => setState(() {}),
                 onSubmitted: _submit,
-              ),
-              buttons: [
-                AppButton(
-                  AppStrings.syncChoose(locale),
-                  semanticsLabel: '${AppStrings.syncChoose(locale)} $path',
+                trailing: AppIconButton(
+                  AppIcons.folderOpen,
+                  label: '${AppStrings.syncChoose(locale)} $path',
                   onPress: enabled
                       ? () => _apply(
                           () =>
@@ -202,19 +214,32 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
                         )
                       : null,
                 ),
-                AppButton(
-                  reset,
-                  semanticsLabel: '$reset $path',
-                  onPress: enabled
-                      ? () => _apply(
-                          () =>
-                              c.resetRimeSyncDirectory(settings.installationId),
-                          resetIdDraft: false,
+              ),
+            ),
+            Row(
+              spacing: AppSpace.s8,
+              children: [
+                Expanded(
+                  child:
+                      !c.rimeSyncLoading &&
+                          !c.rimeSyncing &&
+                          lastSyncError == null &&
+                          lastSyncAt != 0
+                      ? Text(
+                          AppStrings.syncLastAt(
+                            locale,
+                            DateTime.fromMillisecondsSinceEpoch(lastSyncAt),
+                          ),
+                          style: AppType.body
+                              .merge(AppType.tabular)
+                              .copyWith(color: AppPalette.of(context).muted),
                         )
-                      : null,
+                      : const SizedBox.shrink(),
                 ),
                 AppButton(
                   AppStrings.syncOpen(locale),
+                  rank: ButtonRank.ghost,
+                  icon: AppIcons.externalLink,
                   semanticsLabel: '${AppStrings.syncOpen(locale)} $path',
                   onPress: enabled && settings.packageSyncDir.isNotEmpty
                       ? () => _open(locale)
@@ -227,17 +252,7 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
                 label: c.rimeSyncing ? AppStrings.syncing(locale) : '正在读取',
               )
             else if (lastSyncError != null && lastSyncError != c.rimeSyncError)
-              NoticeBanner(tone: Tone.error, title: lastSyncError)
-            else if (lastSyncError == null && lastSyncAt != 0)
-              Text(
-                AppStrings.syncLastAt(
-                  locale,
-                  DateTime.fromMillisecondsSinceEpoch(lastSyncAt),
-                ),
-                style: AppType.body
-                    .merge(AppType.tabular)
-                    .copyWith(color: AppPalette.of(context).muted),
-              ),
+              NoticeBanner(tone: Tone.error, title: lastSyncError),
             if (c.rimeSyncError case final error?)
               NoticeBanner(tone: Tone.error, title: error),
           ],
@@ -249,42 +264,40 @@ class _RimeSyncDialogState extends State<_RimeSyncDialog> {
   Widget _field(
     String label, {
     required bool isDefault,
+    required Widget reset,
     required Widget field,
-    required List<Widget> buttons,
   }) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s8,
+    spacing: AppSpace.s4,
     children: [
       Row(
         spacing: AppSpace.s8,
         children: [
-          Flexible(
-            child: ExcludeSemantics(
-              child: Text(
-                label,
-                style: AppType.label.copyWith(
-                  color: AppPalette.of(context).muted,
+          Expanded(
+            child: Row(
+              spacing: AppSpace.s8,
+              children: [
+                Flexible(
+                  child: ExcludeSemantics(
+                    child: Text(
+                      label,
+                      style: AppType.label.copyWith(
+                        color: AppPalette.of(context).muted,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+                if (isDefault)
+                  StatusBadge(
+                    AppStrings.syncDefault(Localizations.localeOf(context)),
+                  ),
+              ],
             ),
           ),
-          if (isDefault)
-            StatusBadge(
-              AppStrings.syncDefault(Localizations.localeOf(context)),
-            ),
+          reset,
         ],
       ),
-      if (WidthClass.of(context) == WidthClass.compact) ...[
-        field,
-        ActionBar(children: buttons),
-      ] else
-        Row(
-          spacing: AppSpace.s8,
-          children: [
-            Expanded(child: field),
-            ...buttons,
-          ],
-        ),
+      field,
     ],
   );
 }

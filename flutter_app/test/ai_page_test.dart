@@ -492,11 +492,20 @@ void main() {
       expect(find.text('1,200 词'), findsOneWidget);
       expect(find.text('Tab 15 · 空格 3 · 点选 2'), findsOneWidget);
 
-      // Phone also shows AI 贡献占比.
+      // Phone also shows AI 贡献占比 and keeps cached adoption stats while offline.
       final phone = _AiTestController(platform: BridgePlatform.ios)
         ..setEntitlement(extra: {'adoption': adoption});
       await _pumpPage(tester, phone, size: const Size(390, 1400));
       expect(find.text('AI 贡献占比'), findsOneWidget);
+      expect(find.text('14.0%'), findsOneWidget);
+
+      phone
+        ..aiEntitlement = null
+        ..aiEntitlementError = '无法连接 AI 服务，请检查网络后重试。'
+        ..notifyListeners();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('35.0%'), findsOneWidget);
+      expect(find.text('200 词'), findsOneWidget);
       expect(find.text('14.0%'), findsOneWidget);
     },
   );

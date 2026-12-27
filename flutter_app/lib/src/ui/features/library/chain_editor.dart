@@ -467,6 +467,7 @@ class _ChainEditorState extends State<ChainEditor> {
               words[index],
               selected: index == selected,
               sorted: !inserting && !_saving && words.length > 1,
+              wideRank: !inserting && !_saving && words.length > 1 || words.length >= 10,
             ),
           ),
       ],
@@ -479,15 +480,18 @@ class _ChainEditorState extends State<ChainEditor> {
     String word, {
     required bool selected,
     required bool sorted,
+    required bool wideRank,
   }) {
     final palette = AppPalette.of(context);
     return Row(
       spacing: AppSpace.s8,
       children: [
         SizedBox(
-          width: MediaQuery.textScalerOf(context).scale(sorted ? 24 : 12),
+          width: MediaQuery.textScalerOf(context).scale(wideRank ? 24 : 12),
           child: Text(
             '${index + 1}',
+            maxLines: 1,
+            softWrap: false,
             textAlign: TextAlign.center,
             style: AppType.body
                 .merge(AppType.tabular)
