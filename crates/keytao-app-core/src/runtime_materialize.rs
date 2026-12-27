@@ -1407,6 +1407,7 @@ fn prepare_runtime(
     runtime_overrides.retain(|path| user.contains_key(path));
     bundled_files.extend(generated.into_iter().map(|(path, bytes)| (path, RuntimeFile::Bytes(bytes))));
     let prepared = write_runtime(
+        control_root,
         &runtime,
         key,
         previous,
@@ -2223,7 +2224,15 @@ fn optional_sha256(path: &Path) -> Result<Option<String>, CoreError> {
     }
 }
 
+fn is_user_words_runtime_file(relative: &str) -> bool {
+    !relative.contains('/')
+        && (relative == crate::account::USER_DICTIONARY
+            || relative == crate::account::USER_WORD_REMOVALS
+            || relative.ends_with(".user.dict.yaml"))
+}
+
 fn write_runtime(
+    control_root: &Path,
     runtime: &Path,
     key: &str,
     previous: Manifest,
@@ -2333,12 +2342,12 @@ fn write_runtime(
         }
     }
     let pending_path = safe(runtime, PENDING)?;
-    let patch = Pending {
+    let mut patch = Pending {
         previous,
         next: manifest,
     };
     let manifest_path = safe(runtime, MANIFEST)?;
-    let manifest_bytes = serde_json::to_vec(&patch.next)?;
+    let mut manifest_bytes = serde_json::to_vec(&patch.next)?;
     if stage {
         if let Some(bytes) = read_optional(&pending_path)? {
             removals.push((pending_path, sha256_reader(bytes.as_slice())?));
@@ -2389,23 +2398,46 @@ fn write_runtime(
     } else {
         Some(tempfile::Builder::new().prefix(COPY_STAGE).rand_bytes(0).tempdir_in(runtime)?)
     };
-    let mut staged_writes = Vec::new();
+    let mut other_writes = Vec::new();
+    let mut user_word_writes = Vec::new();
     if let Some(copy_stage) = &copy_stage {
         for (index, (path, source, _)) in writes.into_iter().enumerate() {
             let staged = copy_stage.path().join(index.to_string());
             source.write_staged(&staged)?;
-            staged_writes.push((path, staged));
+            let relative = path
+                .strip_prefix(runtime)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_user_words_runtime_file(&relative) {
+                user_word_writes.push((path, staged, relative));
+            } else {
+                other_writes.push((path, staged, relative));
+            }
         }
     }
-    if !staged_writes.is_empty() || !removals.is_empty() {
-        write_file(&pending_path, &serde_json::to_vec(&patch)?)?;
-    }
-    for (path, staged) in staged_writes {
+    let mut other_removals = Vec::new();
+    let mut user_word_removals = Vec::new();
+    for (path, expected_hash) in removals {
         let relative = path
             .strip_prefix(runtime)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        if is_user_words_runtime_file(&relative) {
+            user_word_removals.push((path, expected_hash, relative));
+        } else {
+            other_removals.push((path, expected_hash));
+        }
+    }
+    if !other_writes.is_empty()
+        || !user_word_writes.is_empty()
+        || !other_removals.is_empty()
+        || !user_word_removals.is_empty()
+    {
+        write_file(&pending_path, &serde_json::to_vec(&patch)?)?;
+    }
+    for (path, staged, relative) in other_writes {
         if let Some(digest) = resets.get(&relative)
             && optional_sha256(&path)?.as_ref() != Some(digest)
         {
@@ -2416,7 +2448,7 @@ fn write_runtime(
         fs::create_dir_all(path.parent().unwrap())?;
         fs::rename(staged, path)?;
     }
-    for (path, _) in removals {
+    for (path, _) in other_removals {
         fs::remove_file(&path)?;
         let relative = path.strip_prefix(runtime).unwrap();
         if relative == Path::new("essay.txt") || relative.starts_with("opencc") {
@@ -2426,6 +2458,65 @@ fn write_runtime(
                 "runtime_common_file_removed",
                 path = path.display().to_string()
             );
+        }
+    }
+    if !user_word_writes.is_empty() || !user_word_removals.is_empty() {
+        // Lock only for user-word files in strict global order: control root -> runtime.
+        let _root_lock = crate::user_words::lock_user_words(control_root)?;
+        let _runtime_lock = if runtime != control_root {
+            Some(crate::user_words::lock_user_words(runtime)?)
+        } else {
+            None
+        };
+        let mut manifest_updated = false;
+        for (path, staged, relative) in user_word_writes {
+            if let Some(digest) = resets.get(&relative)
+                && optional_sha256(&path)?.as_ref() != Some(digest)
+            {
+                return Err(CoreError::Other(format!(
+                    "Modified runtime file: {relative}"
+                )));
+            }
+            let from_control = !patch.next.user_owned.contains_key(&relative)
+                && (relative == crate::account::USER_DICTIONARY
+                    || relative == crate::account::USER_WORD_REMOVALS
+                    || control_root.join(&relative).is_file());
+            if from_control {
+                let source_path = safe(control_root, &relative)?;
+                match fs::read(&source_path) {
+                    Ok(fresh) => {
+                        let fresh_digest = sha256_reader(fresh.as_slice())?;
+                        write_file(&staged, &fresh)?;
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        fs::rename(staged, &path)?;
+                        if let Some(slot) = patch.next.generated.get_mut(&relative) {
+                            *slot = fresh_digest.clone();
+                        }
+                        if let Some(slot) = patch.next.owned.get_mut(&relative) {
+                            *slot = fresh_digest;
+                        }
+                        manifest_updated = true;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        let _ = fs::remove_file(&staged);
+                        patch.next.generated.remove(&relative);
+                        patch.next.owned.remove(&relative);
+                        manifest_updated = true;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::rename(staged, &path)?;
+            }
+        }
+        for (path, expected_hash, _relative) in user_word_removals {
+            if optional_sha256(&path)?.as_deref() == Some(expected_hash.as_str()) {
+                fs::remove_file(&path)?;
+            }
+        }
+        if manifest_updated {
+            manifest_bytes = serde_json::to_vec(&patch.next)?;
         }
     }
     write_file(&manifest_path, &manifest_bytes)?;
@@ -3901,5 +3992,91 @@ speller:
         assert!(runtime.join("build/keytao-yjl.schema.yaml").is_file());
         assert!(runtime.join("build/keytao-luna.prism.bin").is_file());
         assert!(runtime.join("build/luna_pinyin.table.bin").is_file());
+    }
+
+    #[test]
+    fn publish_user_words_holds_root_and_runtime_locks_and_leaves_big_files_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bundled = root.join("bundled");
+        fs::create_dir_all(&bundled).unwrap();
+
+        let base_sources = || {
+            let mut sources = Files::new();
+            sources.insert(
+                "keytao.schema.yaml".into(),
+                b"schema:\n  schema_id: keytao\ntranslator:\n  dictionary: keytao.extended\n"
+                    .to_vec(),
+            );
+            sources.insert(
+                "keytao.extended.dict.yaml".into(),
+                b"---\nname: keytao.extended\nimport_tables:\n  - keytao.user\n...\n".to_vec(),
+            );
+            sources
+        };
+        let initial_dict = "---\nname: keytao.user\n...\n原词\tyc\n";
+        fs::write(root.join("keytao.user.dict.yaml"), initial_dict).unwrap();
+        materialize(root, &bundled, "keytao", base_sources(), None, None).unwrap();
+
+        let runtime = RuntimeDirs::isolated_user_data_dir(root, "keytao").unwrap();
+        assert_eq!(
+            fs::read_to_string(runtime.join("keytao.user.dict.yaml")).unwrap(),
+            initial_dict
+        );
+
+        // Non-user-word files must still publish without waiting on UserWordsLock.
+        let held_root =
+            crate::package_fs::file_lease(&root.join(crate::user_words::USER_WORDS_LOCK_FILE), false)
+                .unwrap();
+        let held_rt = crate::package_fs::file_lease(
+            &runtime.join(crate::user_words::USER_WORDS_LOCK_FILE),
+            false,
+        )
+        .unwrap();
+        let mut other_sources = base_sources();
+        other_sources.insert("big_table.txt".into(), b"big payload".to_vec());
+        let started = std::time::Instant::now();
+        materialize(root, &bundled, "keytao", other_sources.clone(), None, None).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "big/non-user-words file must not wait on UserWordsLock, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fs::read_to_string(runtime.join("big_table.txt")).unwrap(),
+            "big payload"
+        );
+
+        // When control root user dict changes while lock is held, publish must fail with busy error
+        // and leave runtime's user dict untouched.
+        let updated_dict = "---\nname: keytao.user\n...\n原词\tyc\n更新词\tgxc\n";
+        fs::write(root.join("keytao.user.dict.yaml"), updated_dict).unwrap();
+        let started = std::time::Instant::now();
+        let err = materialize(root, &bundled, "keytao", other_sources.clone(), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("词库正被其他程序使用，请稍后重试"),
+            "expected busy lock error, got {err}"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(4),
+            "expected ~5s lock wait, got {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fs::read_to_string(runtime.join("keytao.user.dict.yaml")).unwrap(),
+            initial_dict
+        );
+
+        drop(held_rt);
+        drop(held_root);
+
+        // After lock release, publish copies the latest root dict into runtime.
+        materialize(root, &bundled, "keytao", other_sources, None, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(runtime.join("keytao.user.dict.yaml")).unwrap(),
+            updated_dict
+        );
     }
 }

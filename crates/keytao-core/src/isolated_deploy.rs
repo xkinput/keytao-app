@@ -585,6 +585,14 @@ fn deploy_package(
     if !unchanged && input_signature(control_root, dirs, &mut hash_file)? != live_inputs {
         return Err("package inputs changed during deployment".into());
     }
+    // If staged edits touch a user dictionary or removals file, serialize the final
+    // hash check and publication with UserWordsLock on the runtime directory (never
+    // held during compilation).
+    let _user_words_lock = if edits.iter().any(|edit| is_user_words_file(&edit.relative)) {
+        Some(lock_user_words_bounded(user)?)
+    } else {
+        None
+    };
     for edit in &edits {
         if optional_file_sha256(&edit_path(user, &edit.relative)?)? != edit.previous_sha256 {
             return Err(format!(
@@ -599,6 +607,7 @@ fn deploy_package(
             edit.apply_staged(user, false)?;
             applied += 1;
         }
+        drop(_user_words_lock);
         if !skip {
             if versioned_build {
                 promote_versioned_build(&staged_dirs.staging_dir, user)?;
@@ -640,6 +649,98 @@ fn deploy_package(
         }
     }
     publish
+}
+
+const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
+const USER_WORDS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const USER_WORDS_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请稍后重试";
+
+fn is_user_words_file(relative: &Path) -> bool {
+    let mut components = relative.components();
+    let Some(std::path::Component::Normal(name)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == "keytao.user.dict.yaml"
+        || name == "keytao.user.remove.txt"
+        || name.ends_with(".user.dict.yaml")
+}
+
+fn is_busy_user_words_lock_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(32) {
+        return true;
+    }
+    false
+}
+
+fn lock_user_words_bounded(dir: &Path) -> Result<fs::File, String> {
+    let lock_path = dir.join(USER_WORDS_LOCK_FILE);
+    let deadline = std::time::Instant::now() + USER_WORDS_LOCK_TIMEOUT;
+    loop {
+        match open_and_try_lock_user_words(&lock_path) {
+            Ok(Some(file)) => return Ok(file),
+            Ok(None) => {
+                // Path inode changed while locking; retry within the same deadline.
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(USER_WORDS_LOCK_BUSY_MESSAGE.into());
+                }
+            }
+            Err(error) if is_busy_user_words_lock_error(&error) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(USER_WORDS_LOCK_BUSY_MESSAGE.into());
+                }
+                std::thread::sleep((deadline - now).min(USER_WORDS_LOCK_RETRY_STEP));
+            }
+            Err(error) => return Err(format!("lock {}: {error}", lock_path.display())),
+        }
+    }
+}
+
+fn open_and_try_lock_user_words(path: &Path) -> io::Result<Option<fs::File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        _ => return Err(io::Error::other("Invalid file lease")),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() || fd_meta.file_type().is_symlink() {
+        return Err(io::Error::other("Invalid file lease"));
+    }
+    crate::lock_file(&file, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(path) {
+            Ok(path_meta)
+                if path_meta.is_file()
+                    && !path_meta.file_type().is_symlink()
+                    && path_meta.dev() == fd_meta.dev()
+                    && path_meta.ino() == fd_meta.ino() => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(file))
 }
 
 struct InputEdit {
@@ -2067,6 +2168,88 @@ mod tests {
         assert_eq!(
             fs::read(broken.staging_dir.join("default.yaml")).unwrap(),
             b"replaced build"
+        );
+    }
+
+    #[test]
+    fn staged_deploy_respects_user_words_lock_when_edits_touch_user_dictionary() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let runtime = root.join("runtime").join("keytao");
+        let shared = root.join("shared");
+        fs::create_dir_all(runtime.join("build")).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("default.yaml"), b"schema_list: []\n").unwrap();
+
+        let initial = b"---\nname: keytao.user\n...\n\xe5\x8e\x9f\xe8\xaf\x8d\tyc\n";
+        let updated = b"---\nname: keytao.user\n...\n\xe6\x96\xb0\xe8\xaf\x8d\txc\n";
+        fs::write(runtime.join("keytao.user.dict.yaml"), initial).unwrap();
+        let prev_sha = optional_file_sha256(&runtime.join("keytao.user.dict.yaml")).unwrap();
+
+        let stage_name = ".keytao-inputs-locktest";
+        let stage_dir = runtime.join(stage_name);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("keytao.user.dict.yaml"), updated).unwrap();
+        let mut plan = BTreeMap::new();
+        plan.insert(
+            PathBuf::from("keytao.user.dict.yaml"),
+            StagedInput {
+                previous_sha256: prev_sha,
+                replace: true,
+            },
+        );
+        fs::write(
+            stage_dir.join(STAGED_INPUTS_MANIFEST),
+            serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
+
+        let dirs = RuntimeDirs {
+            user_data_dir: runtime.clone(),
+            shared_data_dir: shared,
+            staging_dir: runtime.join("build"),
+            prebuilt_data_dir: runtime.join("build"),
+            active_package_key: Some("keytao".into()),
+        };
+
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(runtime.join(".keytao-user-words.lock"))
+            .unwrap();
+        crate::lock_file(&held, false).unwrap();
+
+        let err = deploy_package(root, &dirs, Some(stage_name), |staged| {
+            fs::create_dir_all(&staged.staging_dir).unwrap();
+            for output in [crate::DEPLOYED_FILE, "default.yaml", SCHEMA_RECEIPT] {
+                fs::write(staged.staging_dir.join(output), b"built").unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("词库正被其他程序使用，请稍后重试"),
+            "expected busy lock error, got {err}"
+        );
+        assert_eq!(
+            fs::read(runtime.join("keytao.user.dict.yaml")).unwrap(),
+            initial
+        );
+
+        drop(held);
+        let step = deploy_package(root, &dirs, Some(stage_name), |staged| {
+            fs::create_dir_all(&staged.staging_dir).unwrap();
+            for output in [crate::DEPLOYED_FILE, "default.yaml", SCHEMA_RECEIPT] {
+                fs::write(staged.staging_dir.join(output), b"built").unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(step, DeployStep::Done);
+        assert_eq!(
+            fs::read(runtime.join("keytao.user.dict.yaml")).unwrap(),
+            updated
         );
     }
 }
