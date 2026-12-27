@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
@@ -10,11 +12,20 @@ import 'scheme_view.dart';
 /// A package of the library: a full card with a pointer, a compact card on
 /// touch whose sheet holds the remaining actions and details.
 class SchemeCard extends StatelessWidget {
-  const SchemeCard({super.key, required this.controller, required this.view});
+  const SchemeCard({
+    super.key,
+    required this.controller,
+    required this.view,
+    this.singleColumn = false,
+  });
   final AppController controller;
 
   /// Reads the state again while the menu lies open as a sheet.
   final SchemeView Function(BuildContext context) view;
+
+  /// True when the touch library fits only one column, so compact cards only
+  /// reserve one line of name instead of aligning rows to two lines.
+  final bool singleColumn;
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +41,7 @@ class SchemeCard extends StatelessWidget {
           ? _SchemeCompactCard(
               controller: controller,
               view: view,
+              singleColumn: singleColumn,
               onOpenSheet: openSheet,
             )
           : _SchemeBox(controller: controller, view: view, more: more),
@@ -59,7 +71,7 @@ class _SchemeBox extends StatelessWidget {
             child: _Title(
               view: view,
               below: [
-                if (view.caption(full: true) case final text?) _Caption(text),
+                if (view.caption(full: true) != null) _AdaptiveCaption(view),
               ],
             ),
           ),
@@ -240,11 +252,13 @@ class _SchemeCompactCard extends StatelessWidget {
   const _SchemeCompactCard({
     required this.controller,
     required this.view,
+    this.singleColumn = false,
     this.onOpenSheet,
   });
 
   final AppController controller;
   final SchemeView view;
+  final bool singleColumn;
   final VoidCallback? onOpenSheet;
 
   @override
@@ -255,9 +269,15 @@ class _SchemeCompactCard extends StatelessWidget {
     final subline = _sublineOf(palette, controller, view);
     final action = view.actions.lastOrNull;
     final scaler = MediaQuery.textScalerOf(context);
-    // Room for two lines of name and one line below; grows with text scale.
-    final minHeight =
-        16 + scaler.scale(15) * (19 / 15) * 2 + scaler.scale(12) * (16 / 12);
+    // Multi-column rows reserve two lines of name so every row aligns; a single
+    // column reserves one line of name plus the subline, still >= 44 + padding.
+    final nameLines = singleColumn ? 1 : 2;
+    final minHeight = math.max(
+      singleColumn ? 44.0 + 16 : 0.0,
+      16 +
+          scaler.scale(15) * (19 / 15) * nameLines +
+          scaler.scale(12) * (16 / 12),
+    );
 
     Widget content = LayoutBuilder(
       builder: (context, box) {
@@ -650,6 +670,32 @@ class VariantMenu extends StatelessWidget {
                   ),
                 ),
               ),
+    );
+  }
+}
+
+class _AdaptiveCaption extends StatelessWidget {
+  const _AdaptiveCaption(this.view);
+  final SchemeView view;
+
+  @override
+  Widget build(BuildContext context) {
+    final full = view.caption(full: true);
+    if (full == null) return const SizedBox.shrink();
+    final short = view.caption(full: false);
+    if (short == null || short == full) return _Caption(full);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final style = DefaultTextStyle.of(context).style
+            .merge(AppType.caption)
+            .merge(AppType.tabular);
+        final width = TextPainter.computeMaxIntrinsicWidth(
+          text: TextSpan(text: full, style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+        );
+        return _Caption(width <= constraints.maxWidth ? full : short);
+      },
     );
   }
 }

@@ -350,7 +350,55 @@ void main() {
           );
           expect(rp.didExceedMaxLines, isFalse, reason: '$name cut at $width');
         }
+        // At 1200 both versions fit; at 1440 (4 cols) falls back to new version cleanly, never cut.
+        final captionFinder = find.descendant(
+          of: moran,
+          matching: find.textContaining('2026.12.21'),
+        );
+        expect(captionFinder, findsOneWidget, reason: 'moran caption at $width');
+        final captionRp = tester.renderObject<RenderParagraph>(
+          find.descendant(of: captionFinder, matching: find.byType(RichText)),
+        );
+        expect(captionRp.didExceedMaxLines, isFalse, reason: 'moran caption cut at $width');
+        if (width == 1440.0) {
+          expect(
+            find.descendant(of: moran, matching: find.text('2026.12.21')),
+            findsOneWidget,
+          );
+        } else if (width == 1200.0) {
+          expect(
+            find.descendant(of: moran, matching: find.text('2026.11.02 → 2026.12.21')),
+            findsOneWidget,
+          );
+        }
       }
+    });
+
+    testWidgets('single column on large text uses one-line min height (>= 44 + padding)', (
+      tester,
+    ) async {
+      final c = _LiveController(BridgePlatform.ios)
+        ..installedPackages = const [
+          InstalledPackageDto(
+            schemeKey: 'keytao',
+            version: '2026.09.26',
+            active: true,
+            hasPackageZip: true,
+          ),
+          InstalledPackageDto(
+            schemeKey: 'txjx',
+            version: '2026.12.02',
+            active: false,
+            hasPackageZip: true,
+          ),
+        ];
+      addTearDown(c.dispose);
+      await _pumpShell(tester, c, size: const Size(390, 844), textScale: 1.3);
+      expect(_columnCount(tester), 1);
+      final keytaoH = tester.getSize(find.byKey(const ValueKey('shelf-scheme-keytao'))).height;
+      // One line of 15/19 + one line of 12/16 at 1.3x + 16 pad = 61.5 (>= 60, < 86.2).
+      expect(keytaoH, greaterThanOrEqualTo(60));
+      expect(keytaoH, lessThan(70));
     });
   });
 
