@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
@@ -41,7 +42,10 @@ Future<void> settle(WidgetTester tester) async {
 Finder menuLine(String label) => find.descendant(
   of: find.byWidgetPredicate(
     (widget) =>
-        widget is Pressable && widget.label == label ||
+        widget is Pressable &&
+            widget.label == label &&
+            (widget.role == SemanticsRole.menuItem ||
+                widget.role == SemanticsRole.menuItemRadio) ||
         widget is SettingTile && widget.label == label,
   ),
   matching: find.text(label),
@@ -52,6 +56,13 @@ bool menuLineEnabled(WidgetTester tester, String label) => tester
       find.ancestor(of: menuLine(label), matching: find.byType(Pressable)),
     )
     .any((line) => line.onPress != null);
+
+/// Of a line that shows a choice, in a menu.
+bool menuLineChecked(WidgetTester tester, String label) => tester
+    .widgetList<Pressable>(
+      find.ancestor(of: menuLine(label), matching: find.byType(Pressable)),
+    )
+    .any((line) => line.checked == true);
 
 Future<void> tapMenuLine(WidgetTester tester, String label) async {
   await tester.ensureVisible(menuLine(label));
@@ -74,3 +85,11 @@ Future<void> answer(WidgetTester tester, String label) async {
 /// One option of a [Segmented], which keeps room for its bold label with a
 /// second text.
 Finder segment(String label) => find.text(label).last;
+
+/// Turns the filter of the library off.
+Future<void> showAllSchemes(WidgetTester tester) async {
+  await tester.ensureVisible(find.byKey(const ValueKey('scheme-source')));
+  await settle(tester);
+  await tester.tap(segment('全部'));
+  await settle(tester);
+}

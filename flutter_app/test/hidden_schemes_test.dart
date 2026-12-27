@@ -460,7 +460,6 @@ void main() {
 
     Finder card(String key) => find.byKey(ValueKey('shelf-scheme-$key'));
     const bundledKey = 'local-bundled-luna-pinyin';
-    final wubi = card('local-rime-wubi86');
     final bundled = card(bundledKey);
     List<String> order() => [
       for (final card in tester.widgetList<SchemeCard>(find.byType(SchemeCard)))

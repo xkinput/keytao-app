@@ -228,7 +228,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     // Leaves the title its line on a narrow phone or with large text.
     final short =
         MediaQuery.sizeOf(context).width <
-        MediaQuery.textScalerOf(context).scale(touch ? 360 : 440);
+        MediaQuery.textScalerOf(context).scale(touch ? 380 : 440);
     return [
       MenuButton(
         short ? source : '来源 · $source',
