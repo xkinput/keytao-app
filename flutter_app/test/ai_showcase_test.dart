@@ -758,8 +758,11 @@ void main() {
           matching: find.byType(ClipRRect),
         )
         .first;
-    expect(tester.getSize(loadingClip).width, closeTo(40.0, 0.5));
-    expect(tester.getSize(loadingClip).height, closeTo(40.0, 0.5));
+    final loadingCard = find
+        .ancestor(of: loadingClip, matching: find.byType(Container))
+        .first;
+    expect(tester.getSize(loadingCard).width, closeTo(40.0, 0.5));
+    expect(tester.getSize(loadingCard).height, closeTo(40.0, 0.5));
 
     // Desktop candidate chips inherit 16/24.
     await tester.tap(find.byKey(const ValueKey('demo-step-desktop-predict-2')));
@@ -768,7 +771,9 @@ void main() {
     expect(chipWidget.style!.fontSize, 16.0);
     expect(chipWidget.style!.height, closeTo(24 / 16, 0.001));
 
-    // Desktop assistant: mark is 21 px high; second row sits right below header.
+    // Desktop assistant: mark is tight around its text (19 px high inside a
+    // 48 px editor, never stretching or wrapping the caret); second row sits
+    // right below header.
     await tester.tap(
       find.byKey(const ValueKey('ai-feature-card-desktop-assistant')),
     );
@@ -778,10 +783,18 @@ void main() {
     );
     await tester.pumpAndSettle();
     final markText = find.text('明天开会改到下午三点');
-    final markBox = find
+    final markStack = find
+        .ancestor(of: markText, matching: find.byType(Stack))
+        .first;
+    final markHighlight = find
+        .descendant(of: markStack, matching: find.byType(ColoredBox))
+        .first;
+    expect(tester.getSize(markHighlight).height, closeTo(19.0, 0.5));
+    expect(tester.getSize(markHighlight).width, lessThan(220.0));
+    final editorContainer = find
         .ancestor(of: markText, matching: find.byType(Container))
         .first;
-    expect(tester.getSize(markBox).height, closeTo(21.0, 0.5));
+    expect(tester.getSize(editorContainer).height, closeTo(48.0, 0.5));
 
     final assistHeaderRect = tester.getRect(find.text('AI 润色与翻译 · 正式'));
     final assistResultWidget = tester.widget<Text>(
@@ -817,12 +830,14 @@ void main() {
 
     final phoneBox = find
         .ancestor(
-          of: find.text('明天下午三点开会'),
+          of: find.textContaining('明天下午三点开会'),
           matching: find.byType(Stack),
         )
         .first;
     final phoneRect = tester.getRect(phoneBox);
     expect(phoneRect.width / phoneRect.height, closeTo(390 / 386, 0.01));
+    expect(phoneRect.width, closeTo(244.5, 2.0));
+    expect(phoneRect.height, closeTo(242.0, 2.0));
 
     // Phone feature 2 step 2: status text sits at top of the sheet card.
     await tester.tap(
@@ -901,14 +916,11 @@ void main() {
       final firstFeature = find.byKey(
         const ValueKey('ai-feature-card-desktop-predict'),
       );
-      final featureFocus = tester
-          .widget<Focus>(
-            find
-                .descendant(of: firstFeature, matching: find.byType(Focus))
-                .first,
-          )
-          .focusNode!;
-      featureFocus.requestFocus();
+      Focus.of(
+        tester.element(
+          find.descendant(of: firstFeature, matching: find.byType(Text)).first,
+        ),
+      ).requestFocus();
       await tester.pump();
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
@@ -920,12 +932,11 @@ void main() {
       final lastStep = find.byKey(
         const ValueKey('demo-step-desktop-correction-3'),
       );
-      final stepFocus = tester
-          .widget<Focus>(
-            find.descendant(of: lastStep, matching: find.byType(Focus)).first,
-          )
-          .focusNode!;
-      stepFocus.requestFocus();
+      Focus.of(
+        tester.element(
+          find.descendant(of: lastStep, matching: find.byType(Text)).first,
+        ),
+      ).requestFocus();
       await tester.pump();
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
       await tester.pumpAndSettle();

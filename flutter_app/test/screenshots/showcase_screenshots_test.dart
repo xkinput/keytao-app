@@ -10,12 +10,20 @@ import 'shots.dart';
 void main() => shots((s) async {
   Future<void> openShowcase({BridgePlatform? platform}) async {
     final c = ShotController(platform ?? s.platform);
+    final navWidth = s.size.width >= 1000
+        ? 200.0
+        : s.size.width >= 600
+        ? 72.0
+        : 0.0;
     await s.open(
       c,
       home: AmbientGround(
-        child: PageScaffold(
-          title: 'AI 智能服务',
-          children: [AiFeatureShowcase(controller: c)],
+        child: Padding(
+          padding: EdgeInsets.only(left: navWidth),
+          child: PageScaffold(
+            title: 'AI 智能服务',
+            children: [AiFeatureShowcase(controller: c)],
+          ),
         ),
       ),
     );
@@ -28,8 +36,16 @@ void main() => shots((s) async {
     await s.tap(find.byKey(ValueKey('ai-feature-card-${feature.id}')));
     for (var step = 0; step < feature.stepLabels.length; step++) {
       await s.tap(find.byKey(ValueKey('demo-step-${feature.id}-$step')));
-      await s.shoot('showcase-f${f + 1}-s${step + 1}');
+      await s.shootFull('showcase-f${f + 1}-s${step + 1}');
     }
+  }
+
+  if (s.size.width == 700) {
+    await openShowcase(platform: BridgePlatform.ios);
+    await s.tap(
+      find.byKey(const ValueKey('demo-step-mobile-live-translate-2')),
+    );
+    await s.shootFull('showcase-phone-f1-s3');
   }
 
   if (!s.phone && s.size.width >= 1200) {
@@ -41,7 +57,7 @@ void main() => shots((s) async {
       await s.tap(
         find.byKey(ValueKey('demo-step-desktop-assistant-$step')),
       );
-      await s.shoot('showcase-win-f4-s${step + 1}');
+      await s.shootFull('showcase-win-f4-s${step + 1}');
     }
   }
 });
