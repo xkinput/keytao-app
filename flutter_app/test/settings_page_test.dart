@@ -8,6 +8,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/keyboard/toolbar_editor.dart';
 import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -285,6 +286,8 @@ void main() {
     await _open(tester, '系统与应用');
     final reset = find.byKey(const ValueKey('settings-reset-keyboard'));
     await _tap(tester, reset);
+    expect(find.text('恢复移动端键盘默认设置？'), findsOneWidget);
+    expect(find.textContaining('候选工具栏、按键音效、自制键盘和常用短语会保留'), findsOneWidget);
     await _tap(tester, find.text('取消'));
     expect(c.calls, isEmpty);
     await _tap(tester, reset);
@@ -292,6 +295,44 @@ void main() {
     expect(c.calls, ['reset']);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('macOS key recorders name Option key in help and error text', (
+    tester,
+  ) async {
+    final c = _Controller(BridgePlatform.macOs);
+    await _pump(tester, c, size: const Size(1200, 900));
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('switcher-hotkey-record-button')),
+    );
+    expect(find.textContaining('Option+`'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(
+      find.text('请使用 Ctrl / Option 组合键、Shift+空格 或功能键 F1–F12'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Alt'), findsNothing);
+    await _tap(tester, find.text('取消'));
+
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('english-switch-key-record-button')),
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(
+      find.text('请轻按单个修饰键，或使用 Ctrl / Option 组合键、Shift+空格、F1–F12'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Alt'), findsNothing);
+    await _tap(tester, find.text('取消'));
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   _voiceCases();
   _sizeCases();
@@ -497,6 +538,116 @@ void _voiceCases() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
+
+  for (final (platform, target) in [
+    (BridgePlatform.ios, TargetPlatform.iOS),
+    (BridgePlatform.android, TargetPlatform.android),
+  ]) {
+    testWidgets('${platform.name} toolbar row opens editor directly', (
+      tester,
+    ) async {
+      final c = _Controller(platform);
+      await _pump(tester, c);
+      await _open(tester, page);
+      expect(find.text('皮肤与键盘'), findsNothing);
+      expect(find.text('自定义工具栏'), findsOneWidget);
+      expect(find.text('方案、中英、AI、选择、剪贴板、表情、布局'), findsOneWidget);
+      await _tap(tester, find.text('自定义工具栏'));
+      expect(find.byType(MobileToolbarEditorPage), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: TargetPlatformVariant.only(target));
+  }
+
+  testWidgets(
+    'windows card hides engine while checking and shows unregistered on repair failure',
+    (tester) async {
+      final c = _Controller(BridgePlatform.windows)..windowsIme = null;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 900);
+      addTearDown(tester.view.reset);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: c.info.platform,
+          home: ListenableBuilder(
+            listenable: c,
+            builder: (_, _) => InputSettingsPage(controller: c),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text(AppStrings.checkingRegistration), findsOneWidget);
+      expect(find.text(AppStrings.algorithmEngine), findsNothing);
+
+      c
+        ..windowsIme = const WindowsImeStatusDto(
+          packaged: true,
+          registered: false,
+          registeredDll: false,
+          profileEnabled: false,
+          registrationBusy: false,
+          registrationState: 'repair_failed',
+          runtimeDir: r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+          profileStatus: '',
+          message: '',
+        )
+        ..notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text(AppStrings.repairFailed), findsOneWidget);
+      expect(find.text(AppStrings.notRegistered), findsOneWidget);
+      expect(find.text(AppStrings.algorithmEngine), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'android voice permission row omits chevron and still requests permission',
+    (tester) async {
+      final c = _Controller(BridgePlatform.android)
+        ..voiceInput = const {
+          'enabled': true,
+          'ready': false,
+          'engineInstalled': true,
+          'engineSelected': false,
+          'permissionGranted': false,
+        };
+      await _pump(tester, c);
+      await _open(tester, page);
+      final row = _tile(AppStrings.voicePermission);
+      expect(tester.widget<SettingTile>(row).chevron, isFalse);
+      await _tap(tester, row);
+      expect(c.calls, ['requestPermission']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets('narrow phone fits at text scale 2.0 with long names', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    const longName = '超长自定义语音识别与按键方案测试名称三十个字超长自定义语音名';
+    final c = _Controller(BridgePlatform.android)
+      ..voiceInput = const {
+        'enabled': true,
+        'ready': true,
+        'engineInstalled': true,
+        'engineSelected': true,
+        'selectedEngineName': longName,
+        'permissionGranted': true,
+      };
+    await _pump(tester, c, size: const Size(320, 900));
+    expect(tester.takeException(), isNull);
+    for (final sub in _pages) {
+      await _open(tester, sub);
+      expect(tester.takeException(), isNull, reason: sub);
+      Navigator.of(tester.element(find.byType(PageScaffold).last)).pop();
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 }
 
 /// Every page in every width, with the text of the system at 1 and 1.5.

@@ -144,6 +144,7 @@ class VoiceSection extends StatelessWidget {
               SettingTile.action(
                 label: AppStrings.voicePermission,
                 value: AppStrings.voicePermissionMissing,
+                chevron: false,
                 onPress: busy ? null : c.requestVoicePermission,
               ),
             if (installed)

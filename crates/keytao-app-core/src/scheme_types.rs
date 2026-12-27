@@ -1,37 +1,18 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct DownloadUrls {
-    pub macos: Option<String>,
-    pub windows: Option<String>,
-    pub linux: Option<String>,
-    pub android: Option<String>,
-    pub ios: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct PlatformRelease {
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_url: Option<String>,
-    pub download_urls: DownloadUrls,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
     pub name: String,
     pub published_at: String,
     pub body: String,
-    pub github: Option<PlatformRelease>,
-    pub gitee: Option<PlatformRelease>,
+    pub download_url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemeReleaseInfo {
     pub scheme: String,
-    pub source_type: Option<String>,
     pub label: String,
     pub version: String,
     pub name: String,

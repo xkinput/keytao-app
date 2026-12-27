@@ -33,10 +33,7 @@ pub(crate) fn strip_legacy_custom(content: &str) -> String {
         .filter(|line| line.trim_end_matches(['\r', '\n']) != marker)
         .collect()
 }
-const COMMITS_ATOM: &str = "https://github.com/BlindingDark/rime-easy-en/commits/master.atom";
 const BRANCH_SOURCE: &str = "https://github.com/BlindingDark/rime-easy-en/tree/master";
-const BRANCH_ARCHIVE: &str =
-    "https://codeload.github.com/BlindingDark/rime-easy-en/zip/refs/heads/master";
 // Ownership fingerprints for the former bundled package, not download pins.
 const LEGACY_FILES: &[(&str, &str)] = &[
     (
@@ -145,75 +142,6 @@ pub(crate) fn is_package_file(path: &str) -> bool {
         || addon_schema_source_files(EASY_EN_ADDON_ID)
             .iter()
             .any(|(_, relative)| relative == path)
-}
-
-fn package_from_commit(sha: &str) -> Result<RemotePackage, String> {
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("English 上游版本无效".into());
-    }
-    Ok(RemotePackage {
-        version: sha[..12].into(),
-        source: format!("https://github.com/BlindingDark/rime-easy-en/commit/{sha}"),
-        download_url: format!("https://codeload.github.com/BlindingDark/rime-easy-en/zip/{sha}"),
-        download_bytes: None,
-    })
-}
-
-fn commit_sha_from_atom(feed: &str) -> Result<&str, String> {
-    let entry = feed
-        .split_once("<entry>")
-        .and_then(|(_, rest)| rest.split_once("</entry>"))
-        .map(|(entry, _)| entry)
-        .ok_or("English 上游提交信息无效")?;
-    let id = entry
-        .split_once("<id>")
-        .and_then(|(_, rest)| rest.split_once("</id>"))
-        .and_then(|(id, _)| id.trim().split_once("Grit::Commit/"))
-        .map(|(_, sha)| sha);
-    let link = entry.split("<link").skip(1).find_map(|link| {
-        let tag = link.split_once('>')?.0;
-        let href = tag.split_once("href=")?.1;
-        let quote = href.chars().next()?;
-        if !matches!(quote, '\'' | '"') {
-            return None;
-        }
-        href[1..]
-            .split(quote)
-            .next()?
-            .split_once("/commit/")
-            .map(|(_, sha)| sha)
-    });
-    [id, link]
-        .into_iter()
-        .flatten()
-        .find(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "English 上游版本无效".into())
-}
-
-async fn latest_package() -> Result<RemotePackage, String> {
-    if let Some(package) = crate::cdn::addon_package(EASY_EN_ADDON_ID).await {
-        return Ok(package);
-    }
-    let feed = wanxiang::github_text(COMMITS_ATOM).await?;
-    package_from_commit(commit_sha_from_atom(&feed)?)
-}
-
-fn package_for_install(latest: Result<RemotePackage, String>) -> RemotePackage {
-    let mut package = latest.unwrap_or_else(|error| {
-        tracing::warn!(%error, "English version lookup failed; installing the default branch");
-        RemotePackage {
-            version: String::new(),
-            source: BRANCH_SOURCE.into(),
-            download_url: BRANCH_ARCHIVE.into(),
-            download_bytes: None,
-        }
-    });
-    package.download_url = BRANCH_ARCHIVE.into();
-    package
-}
-
-pub async fn latest_version() -> Result<String, String> {
-    Ok(latest_package().await?.version)
 }
 
 pub fn validate_addon_schema_id(id: &str) -> Result<&str, String> {
@@ -450,9 +378,9 @@ async fn install_package(
     if let Some(bytes) = receipt.manifest_bytes(MANIFEST)? {
         parse_manifest(&bytes)?;
     }
-    let package = package_for_install(latest_package().await);
+    let package = crate::cdn::addon_package(EASY_EN_ADDON_ID).await?;
     let archive = receipt.work.join("download.zip");
-    wanxiang::download(&package, &archive, &progress).await?;
+    wanxiang::download(&package.file, &archive, &progress, wanxiang::MAX_DOWNLOAD_BYTES).await?;
     tokio::task::spawn_blocking(move || {
         let mut receipt = receipt;
         commit_package(&mut receipt, &archive, &package)?;
@@ -776,6 +704,14 @@ mod tests {
         archive.finish().unwrap();
     }
 
+    fn package_from_commit(sha: &str) -> RemotePackage {
+        RemotePackage {
+            version: sha[..12].into(),
+            source: format!("https://github.com/BlindingDark/rime-easy-en/commit/{sha}"),
+            file: Default::default(),
+        }
+    }
+
     fn commit_fixture_receipt(
         mut receipt: InstallReceipt,
         sha: char,
@@ -784,7 +720,7 @@ mod tests {
         let archive = receipt.work.join("fixture.zip");
         fixture_archive(&archive, content, &[]);
         let sha = sha.to_string().repeat(40);
-        let package = package_from_commit(&sha).unwrap();
+        let package = package_from_commit(&sha);
         commit_package(&mut receipt, &archive, &package).unwrap();
         receipt
     }
@@ -807,7 +743,7 @@ mod tests {
             zip.write_all(content.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
-        let package = package_from_commit(&version.to_string().repeat(40)).unwrap();
+        let package = package_from_commit(&version.to_string().repeat(40));
         commit_package(&mut receipt, &archive, &package).unwrap();
         receipt
     }
@@ -1297,55 +1233,13 @@ mod tests {
     }
 
     #[test]
-    fn metadata_requires_a_full_hex_commit_and_pins_the_archive_to_it() {
-        for sha in ["", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
-            assert!(package_from_commit(sha).is_err());
-        }
-        let sha = "a".repeat(40);
-        let package = package_from_commit(&sha).unwrap();
-        assert!(package.download_url.ends_with(&sha));
-        assert_eq!(package.version, sha[..12]);
-    }
-
-    #[test]
-    fn atom_uses_the_first_entry_commit_id_or_link() {
-        let first = "a".repeat(40);
-        let second = "b".repeat(40);
-        let feed = format!(
-            "<feed><id>feed-id</id><entry><id>tag:github.com,2008:Grit::Commit/{first}</id></entry><entry><id>Grit::Commit/{second}</id></entry></feed>"
-        );
-        assert_eq!(commit_sha_from_atom(&feed).unwrap(), first);
-        for quote in ['\'', '"'] {
-            let feed = format!(
-                "<feed><entry><link href={quote}https://github.com/BlindingDark/rime-easy-en/commit/{first}{quote}/></entry></feed>"
-            );
-            assert_eq!(commit_sha_from_atom(&feed).unwrap(), first);
-        }
-    }
-
-    #[test]
-    fn atom_rejects_missing_invalid_or_later_entry_commits() {
-        for sha in ["", "short", &"g".repeat(40), &"a".repeat(41)] {
-            let feed = format!("<feed><entry><id>Grit::Commit/{sha}</id></entry></feed>");
-            assert!(commit_sha_from_atom(&feed).is_err());
-        }
-        assert!(commit_sha_from_atom("<feed/>").is_err());
-        assert!(commit_sha_from_atom(&format!(
-            "<feed><entry><id>invalid</id></entry><entry><id>Grit::Commit/{}</id></entry></feed>",
-            "a".repeat(40)
-        )).is_err());
-    }
-
-    #[test]
-    fn install_uses_master_and_survives_a_failed_version_lookup() {
-        let known = package_for_install(package_from_commit(&"a".repeat(40)));
-        assert_eq!(known.download_url, BRANCH_ARCHIVE);
-        assert_eq!(known.version, "aaaaaaaaaaaa");
-
-        let package = package_for_install(Err("version lookup unavailable".into()));
-        assert_eq!(package.download_url, BRANCH_ARCHIVE);
-        assert_eq!(package.source, BRANCH_SOURCE);
-        assert!(package.version.is_empty());
+    fn an_installation_without_a_recorded_version_stays_installed() {
+        // An App up to 3.0.4 stored no version when its lookup failed.
+        let package = RemotePackage {
+            version: String::new(),
+            source: BRANCH_SOURCE.into(),
+            file: Default::default(),
+        };
         let root = TestRoot::new();
         std::fs::remove_file(root.path().join("default.custom.yaml")).unwrap();
         let host = crate::scheme_host::tests::AddonHost::new(root.path());

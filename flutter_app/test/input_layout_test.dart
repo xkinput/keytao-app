@@ -146,6 +146,7 @@ class _Controller extends ViewController {
     installedPackages = const [
       InstalledPackageDto(
         schemeKey: 'keytao',
+        source: 'gitee',
         version: '2026.09.26',
         active: true,
         hasPackageZip: true,
@@ -287,6 +288,7 @@ void main() {
         expect(_cut(tester), isEmpty);
         await showAllSchemes(tester);
         expect(tester.takeException(), isNull, reason: 'all schemes');
+        expect(find.textContaining(RegExp('来自|来源|Gitee')), findsNothing);
 
         c.update(() {
           c.busy = true;

@@ -158,6 +158,10 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     "https://api.github.com/repos/CNMan/rime-data/commits/master": { sha: otherSha },
     "https://api.github.com/repos/rime/rime-double-pinyin/commits/master": { sha: otherSha },
     "https://api.github.com/repos/rime/rime-pinyin-simp/commits/master": { sha: otherSha },
+    "https://api.github.com/repos/xkinput/KeyTao/contents/rime/logo.ico": { sha: otherSha },
+    "https://api.github.com/repos/hugh7007/xmjd6-rere/contents/xmjd6.ico": { sha: otherSha },
+    "https://api.github.com/repos/wzxmer/rime-txjx/contents/tian.ico": { sha: otherSha },
+    "https://api.github.com/repos/pingshunhuangalex/rime-keydo/contents/rime/logo.ico": { sha: otherSha },
   }
 
   const mockFetch = async url => {
@@ -209,6 +213,24 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   )
   assert.ok(storage.objects.has(SCHEMES_MANIFEST_KEY))
 
+  // The App has no other source, so the manifest must have every entry that it asks for.
+  const rust = name =>
+    fs.readFileSync(new URL(`../crates/keytao-app-core/src/${name}.rs`, import.meta.url), "utf8")
+  const constant = (name, start) => {
+    const source = rust(name)
+    const from = source.indexOf(start)
+    assert.ok(from >= 0, `${start} in ${name}.rs`)
+    return source.slice(from, source.indexOf("];", from))
+  }
+  const strings = (text, pattern) => [...text.matchAll(pattern)].map(match => match[1])
+  const logos = strings(constant("package_logos", "const BUILT_IN_LOGOS"), /"(https:[^"]+)"/g)
+  const repos = strings(constant("git_import", "const RECOMMENDED_SCHEMES"), /repo: "([^"]+)"/g)
+  const keys = strings(constant("scheme", "const BUILTIN_SCHEMES"), /"([^"]+)"/g)
+  assert.deepEqual([logos.length, repos.length, keys.length], [5, 4, 6])
+  for (const url of logos) assert.ok(first.mirrors[url]?.sha256, url)
+  for (const repo of repos) assert.ok(first.git[repo]?.sha256, repo)
+  for (const key of keys) assert.ok(first.schemes[key]?.sha256, key)
+
   const firstDownloads = downloads
   const firstPuts = storage.putFileCalls
   assert.ok(firstDownloads > 20)
@@ -225,7 +247,7 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
   assert.equal(storage.putFileCalls, firstPuts)
   assert.ok(RERANKER_PINS["metasequoia-25m"].expectedSize === 25_480_184)
 
-  // Third run when xkinput/KeyTao advances to v1.4.3 must upload v1.4.3 and automatically delete v1.4.2 blob
+  // Third run when xkinput/KeyTao advances to v1.4.3 while another upstream fails
   apiResponses["https://api.github.com/repos/xkinput/KeyTao/releases/latest"] = {
     tag_name: "v1.4.3",
     name: "KeyTao v1.4.3",
@@ -240,7 +262,11 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
       },
     ],
   }
+  delete apiResponses["https://api.github.com/repos/hugh7007/xmjd6-rere/releases/latest"]
+  delete apiResponses["https://api.github.com/repos/wzxmer/rime-txjx/contents/tian.ico"]
+  const warnings = []
   const third = await syncSchemesCdn({
+    logger: { warn: message => warnings.push(message) },
     storage,
     includeModels: false,
     fetchImpl: mockFetch,
@@ -248,9 +274,36 @@ test("syncs schemes, addons (verifying Mint ZIP comment), git templates, and ski
     now: () => "2026-12-27T12:00:00Z",
   })
   assert.equal(third.schemes.keytao.version, "v1.4.3")
-  assert.ok(storage.objects.has("schemes/packages/schemes/keytao/v1.4.3/keytao-v1.4.3.zip"))
-  assert.ok(
-    !storage.objects.has("schemes/packages/schemes/keytao/v1.4.2/keytao-v1.4.2.zip"),
-    "superseded v1.4.2 archive was automatically pruned from R2"
+  assert.equal(warnings.length, 3)
+  assert.deepEqual(third.schemes.xmjd, first.schemes.xmjd)
+  assert.deepEqual(third.schemes["xmjd-feiding"], first.schemes["xmjd-feiding"])
+  const txjxLogo = logos.find(url => url.includes("rime-txjx"))
+  assert.deepEqual(third.mirrors[txjxLogo], first.mirrors[txjxLogo])
+
+  // Clients may still hold the second manifest, so its files stay for one more run.
+  const oldKey = "schemes/packages/schemes/keytao/v1.4.2/keytao-v1.4.2.zip"
+  const newKey = "schemes/packages/schemes/keytao/v1.4.3/keytao-v1.4.3.zip"
+  assert.ok(storage.objects.has(newKey))
+  assert.ok(storage.objects.has(oldKey))
+  await syncSchemesCdn({
+    storage,
+    includeModels: false,
+    fetchImpl: mockFetch,
+    downloadImpl: mockDownload,
+    logger: { warn() {} },
+  })
+  assert.ok(storage.objects.has(newKey))
+  assert.ok(!storage.objects.has(oldKey))
+  assert.ok(storage.objects.has(first.schemes.xmjd.key), "a preserved entry keeps its file")
+
+  // Without the previous manifest its entries would be lost, so nothing is written.
+  const before = storage.objects.get(SCHEMES_MANIFEST_KEY)
+  storage.getJson = async () => {
+    throw new Error("R2 getJson failed: 503")
+  }
+  await assert.rejects(
+    syncSchemesCdn({ storage, fetchImpl: mockFetch, downloadImpl: mockDownload }),
+    /503/
   )
+  assert.equal(storage.objects.get(SCHEMES_MANIFEST_KEY), before)
 })

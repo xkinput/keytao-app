@@ -47,7 +47,6 @@ class _Controller extends ShotController {
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
-        source: 'gitee',
         version: '2026.09.26',
         active: true,
         hasPackageZip: true,
@@ -104,7 +103,7 @@ class _Controller extends ShotController {
       name: '2026.09.26',
       publishedAt: '',
       body: _news,
-      gitee: latestRelease!.gitee,
+      downloadUrl: latestRelease!.downloadUrl,
     );
     addon = const AddonStatusDto(
       installed: false,

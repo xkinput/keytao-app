@@ -49,13 +49,13 @@ void main() {
       await tester.pumpAndSettle();
 
       final ready = state.enabled && state.fullAccess == true;
+      const iosFullAccess = '请为 KeyTao 开启“允许完全访问”，键盘才能使用主 App 中的方案和主题。';
       final visible = {
         if (!state.enabled) ...[
           AppStrings.iosAddKeyboard,
           AppStrings.iosChooseKeyboard,
         ] else if (!ready) ...[
-          AppStrings.iosEnableFullAccess,
-          AppStrings.iosFullAccessDescription,
+          iosFullAccess,
           AppStrings.iosKeyboardStatusRefresh,
         ] else ...[
           AppStrings.iosKeyboardReady,
@@ -69,8 +69,7 @@ void main() {
       for (final text in [
         AppStrings.iosAddKeyboard,
         AppStrings.iosChooseKeyboard,
-        AppStrings.iosEnableFullAccess,
-        AppStrings.iosFullAccessDescription,
+        iosFullAccess,
         AppStrings.iosKeyboardStatusRefresh,
         AppStrings.iosKeyboardReady,
         AppStrings.iosGlobe,
@@ -108,7 +107,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('setup-fullAccess')), findsOneWidget);
-    expect(find.text(AppStrings.testInput), findsOneWidget);
+    expect(find.text(AppStrings.testInput), findsNothing);
     for (final (step, done) in [
       (SetupStep.enable, true),
       (SetupStep.fullAccess, false),

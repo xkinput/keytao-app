@@ -24,6 +24,7 @@ Future<String?> showEnglishSwitchKeyDialog(
           '${isMacOs ? '' : '、Caps Lock'}），'
           '或按下组合键（如 Ctrl+Space、$alt+Space、F2）。',
       current: currentKey,
+      byScheme: formatSchemaEnglishSwitchKeys(schemaKeys, isMacOs: isMacOs),
       isMacOs: isMacOs,
       single: true,
       label: (key) =>
@@ -48,6 +49,7 @@ Future<String?> showSwitcherHotkeyDialog(
           '按下功能键（如 F4、F8）或组合键（如 Ctrl+`、Ctrl+Shift+`、$alt+`），'
           '或点击「禁用」释放快捷键。',
       current: currentKey,
+      byScheme: formatSchemaSwitcherHotkeys(schemaKeys, isMacOs: isMacOs),
       isMacOs: isMacOs,
       single: false,
       label: (key) =>
@@ -66,6 +68,7 @@ class _KeyRecorder extends StatefulWidget {
     required this.title,
     required this.help,
     required this.current,
+    this.byScheme,
     required this.isMacOs,
     required this.single,
     required this.label,
@@ -74,6 +77,7 @@ class _KeyRecorder extends StatefulWidget {
   final String title;
   final String help;
   final String current;
+  final String? byScheme;
   final bool isMacOs;
 
   /// Takes a modifier alone, and cannot be switched off.
@@ -150,12 +154,13 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     if (!down) return KeyEventResult.handled;
 
     _pendingModifier = null;
+    final altName = widget.isMacOs ? 'Option' : 'Alt';
     final token = rimeKeyTokenForLogicalKey(key);
     if (token == null) {
       _refuse(
         widget.single
-            ? '暂不支持该按键，请改用修饰键或 Ctrl / Alt 组合键'
-            : '暂不支持该按键，请使用功能键或 Ctrl / Alt 组合键',
+            ? '暂不支持该按键，请改用修饰键或 Ctrl / $altName 组合键'
+            : '暂不支持该按键，请使用功能键或 Ctrl / $altName 组合键',
       );
       return KeyEventResult.handled;
     }
@@ -165,8 +170,8 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     if (!ctrl && !alt && !isShiftSafe && !isFunctionKey) {
       _refuse(
         widget.single
-            ? '请轻按单个修饰键，或使用 Ctrl / Alt 组合键、Shift+空格、F1–F12'
-            : '请使用 Ctrl / Alt 组合键、Shift+空格 或功能键 F1–F12',
+            ? '请轻按单个修饰键，或使用 Ctrl / $altName 组合键、Shift+空格、F1–F12'
+            : '请使用 Ctrl / $altName 组合键、Shift+空格 或功能键 F1–F12',
       );
       return KeyEventResult.handled;
     }
@@ -245,9 +250,9 @@ class _KeyRecorderState extends State<_KeyRecorder> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
         children: [
           Text(widget.help),
+          const SizedBox(height: AppSpace.s16),
           Focus(
             focusNode: _focus,
             autofocus: true,
@@ -265,6 +270,7 @@ class _KeyRecorderState extends State<_KeyRecorder> {
               ),
             ),
           ),
+          const SizedBox(height: AppSpace.s8),
           Semantics(
             liveRegion: true,
             child: Text(
@@ -279,11 +285,14 @@ class _KeyRecorderState extends State<_KeyRecorder> {
 
   Widget _capture(AppPalette palette) {
     final captured = _pendingModifier == null ? _captured : null;
+    final current = widget.current == 'schema'
+        ? (widget.byScheme ?? '跟随方案')
+        : widget.label(widget.current);
     final text = _pendingModifier != null
         ? '松开以确认 ${widget.label(_pendingModifier!)}'
         : captured != null
         ? widget.label(captured)
-        : '等待按键…（当前：${widget.label(widget.current)}）';
+        : '等待按键…（当前：$current）';
     return Semantics(
       container: true,
       liveRegion: true,
@@ -332,7 +341,7 @@ class _KeyRecorderState extends State<_KeyRecorder> {
           child: Center(
             widthFactor: 1,
             heightFactor: 1,
-            child: Text(key, style: AppType.large),
+            child: Text(key, style: AppType.title),
           ),
         ),
       ],

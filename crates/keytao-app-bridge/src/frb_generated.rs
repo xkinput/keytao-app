@@ -1924,14 +1924,12 @@ fn wire__crate__api__core__download_scheme_package_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_scheme_key = <String>::sse_decode(&mut deserializer);
-            let api_source = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
                     (move || async move {
                         let output_ok =
-                            crate::api::core::download_scheme_package(api_scheme_key, api_source)
-                                .await?;
+                            crate::api::core::download_scheme_package(api_scheme_key).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -8743,24 +8741,6 @@ impl SseDecode for crate::api::core::DictionaryRowDto {
     }
 }
 
-impl SseDecode for crate::api::types::DownloadUrlsDto {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_macos = <Option<String>>::sse_decode(deserializer);
-        let mut var_windows = <Option<String>>::sse_decode(deserializer);
-        let mut var_linux = <Option<String>>::sse_decode(deserializer);
-        let mut var_android = <Option<String>>::sse_decode(deserializer);
-        let mut var_ios = <Option<String>>::sse_decode(deserializer);
-        return crate::api::types::DownloadUrlsDto {
-            macos: var_macos,
-            windows: var_windows,
-            linux: var_linux,
-            android: var_android,
-            ios: var_ios,
-        };
-    }
-}
-
 impl SseDecode for crate::api::types::EffectiveColorSchemeDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -10011,19 +9991,6 @@ impl SseDecode for Option<crate::api::core::LuaActionDto> {
     }
 }
 
-impl SseDecode for Option<crate::api::types::PlatformReleaseDto> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        if (<bool>::sse_decode(deserializer)) {
-            return Some(<crate::api::types::PlatformReleaseDto>::sse_decode(
-                deserializer,
-            ));
-        } else {
-            return None;
-        }
-    }
-}
-
 impl SseDecode for Option<u32> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -10208,20 +10175,6 @@ impl SseDecode for crate::api::types::PanelOrientationDto {
     }
 }
 
-impl SseDecode for crate::api::types::PlatformReleaseDto {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_version = <String>::sse_decode(deserializer);
-        let mut var_downloadUrl = <Option<String>>::sse_decode(deserializer);
-        let mut var_downloadUrls = <crate::api::types::DownloadUrlsDto>::sse_decode(deserializer);
-        return crate::api::types::PlatformReleaseDto {
-            version: var_version,
-            download_url: var_downloadUrl,
-            download_urls: var_downloadUrls,
-        };
-    }
-}
-
 impl SseDecode for (String, i32) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -10320,17 +10273,13 @@ impl SseDecode for crate::api::types::ReleaseInfoDto {
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_publishedAt = <String>::sse_decode(deserializer);
         let mut var_body = <String>::sse_decode(deserializer);
-        let mut var_github =
-            <Option<crate::api::types::PlatformReleaseDto>>::sse_decode(deserializer);
-        let mut var_gitee =
-            <Option<crate::api::types::PlatformReleaseDto>>::sse_decode(deserializer);
+        let mut var_downloadUrl = <String>::sse_decode(deserializer);
         return crate::api::types::ReleaseInfoDto {
             version: var_version,
             name: var_name,
             published_at: var_publishedAt,
             body: var_body,
-            github: var_github,
-            gitee: var_gitee,
+            download_url: var_downloadUrl,
         };
     }
 }
@@ -10448,7 +10397,6 @@ impl SseDecode for crate::api::types::SchemeReleaseDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_scheme = <String>::sse_decode(deserializer);
-        let mut var_sourceType = <Option<String>>::sse_decode(deserializer);
         let mut var_label = <String>::sse_decode(deserializer);
         let mut var_version = <String>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
@@ -10457,7 +10405,6 @@ impl SseDecode for crate::api::types::SchemeReleaseDto {
         let mut var_assetName = <String>::sse_decode(deserializer);
         return crate::api::types::SchemeReleaseDto {
             scheme: var_scheme,
-            source_type: var_sourceType,
             label: var_label,
             version: var_version,
             name: var_name,
@@ -12103,30 +12050,6 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::core::DictionaryRowDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::api::types::DownloadUrlsDto {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.macos.into_into_dart().into_dart(),
-            self.windows.into_into_dart().into_dart(),
-            self.linux.into_into_dart().into_dart(),
-            self.android.into_into_dart().into_dart(),
-            self.ios.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::api::types::DownloadUrlsDto
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::api::types::DownloadUrlsDto>
-    for crate::api::types::DownloadUrlsDto
-{
-    fn into_into_dart(self) -> crate::api::types::DownloadUrlsDto {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::EffectiveColorSchemeDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -12884,28 +12807,6 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::PanelOrientationDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::api::types::PlatformReleaseDto {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.version.into_into_dart().into_dart(),
-            self.download_url.into_into_dart().into_dart(),
-            self.download_urls.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::api::types::PlatformReleaseDto
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::api::types::PlatformReleaseDto>
-    for crate::api::types::PlatformReleaseDto
-{
-    fn into_into_dart(self) -> crate::api::types::PlatformReleaseDto {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::ReleaseInfoDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -12913,8 +12814,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::ReleaseInfoDto {
             self.name.into_into_dart().into_dart(),
             self.published_at.into_into_dart().into_dart(),
             self.body.into_into_dart().into_dart(),
-            self.github.into_into_dart().into_dart(),
-            self.gitee.into_into_dart().into_dart(),
+            self.download_url.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -13091,7 +12991,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::SchemeReleaseDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.scheme.into_into_dart().into_dart(),
-            self.source_type.into_into_dart().into_dart(),
             self.label.into_into_dart().into_dart(),
             self.version.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
@@ -14050,17 +13949,6 @@ impl SseEncode for crate::api::core::DictionaryRowDto {
     }
 }
 
-impl SseEncode for crate::api::types::DownloadUrlsDto {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <Option<String>>::sse_encode(self.macos, serializer);
-        <Option<String>>::sse_encode(self.windows, serializer);
-        <Option<String>>::sse_encode(self.linux, serializer);
-        <Option<String>>::sse_encode(self.android, serializer);
-        <Option<String>>::sse_encode(self.ios, serializer);
-    }
-}
-
 impl SseEncode for crate::api::types::EffectiveColorSchemeDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -14975,16 +14863,6 @@ impl SseEncode for Option<crate::api::core::LuaActionDto> {
     }
 }
 
-impl SseEncode for Option<crate::api::types::PlatformReleaseDto> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <bool>::sse_encode(self.is_some(), serializer);
-        if let Some(value) = self {
-            <crate::api::types::PlatformReleaseDto>::sse_encode(value, serializer);
-        }
-    }
-}
-
 impl SseEncode for Option<u32> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15133,15 +15011,6 @@ impl SseEncode for crate::api::types::PanelOrientationDto {
     }
 }
 
-impl SseEncode for crate::api::types::PlatformReleaseDto {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <String>::sse_encode(self.version, serializer);
-        <Option<String>>::sse_encode(self.download_url, serializer);
-        <crate::api::types::DownloadUrlsDto>::sse_encode(self.download_urls, serializer);
-    }
-}
-
 impl SseEncode for (String, i32) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15231,8 +15100,7 @@ impl SseEncode for crate::api::types::ReleaseInfoDto {
         <String>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.published_at, serializer);
         <String>::sse_encode(self.body, serializer);
-        <Option<crate::api::types::PlatformReleaseDto>>::sse_encode(self.github, serializer);
-        <Option<crate::api::types::PlatformReleaseDto>>::sse_encode(self.gitee, serializer);
+        <String>::sse_encode(self.download_url, serializer);
     }
 }
 
@@ -15316,7 +15184,6 @@ impl SseEncode for crate::api::types::SchemeReleaseDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.scheme, serializer);
-        <Option<String>>::sse_encode(self.source_type, serializer);
         <String>::sse_encode(self.label, serializer);
         <String>::sse_encode(self.version, serializer);
         <String>::sse_encode(self.name, serializer);

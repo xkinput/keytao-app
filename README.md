@@ -69,6 +69,8 @@ KeyTao 是 macOS、Windows、Linux、Android 和 iOS 的系统输入法。用 [R
 - Android：安装 APK；首次打开会先进入系统输入法启用/切换引导，KeyTao 启用并选中后进入主界面。
 - iOS / iPadOS：IPA 未签名，签名与安装见 [docs/ios-install.md](docs/ios-install.md)。
 
+App 内置的方案、附加方案、模型和推荐的 Git 方案，以及 App 升级包，都只从 KeyTao 的 CDN `https://dl.keytao.rea.ink` 检查和下载，并按清单校验 SHA-256。用户自行填写的仓库直接访问原地址。
+
 ## 使用
 
 - 使用 **Rime** 时，在 App 中安装方案，再点击“部署”，由 librime 编译并加载配置。
@@ -234,8 +236,10 @@ Android 构建需要 Zig 0.17 和 Android NDK。三种 ABI 的 libjd-engine 均�
 
 1. `node scripts/sync-version.mjs --set <version>`，同步更新 `Cargo.toml` 和 `flutter_app/pubspec.yaml`，然后提交。
 2. 可选预跑：在分支上手动触发 Release 工作流（`workflow_dispatch`），构建全部平台并运行 `build-nix`，不创建 Release。
-3. 撰写本版更新说明，按平台列出用户可见的新功能、修复和兼容性变化。推送 tag `v<version>` 后，在构建完成前用 `gh release create v<version> --draft --verify-tag --notes-file <file>` 保存说明。`release.yml` 会复用该草稿，上传产物后公开发布，带预发布后缀的版本标记为 prerelease。CI 上传产物后会自动在说明末尾添加按系统下载表。
+3. 撰写本版更新说明，按平台列出用户可见的新功能、修复和兼容性变化。推送 tag `v<version>` 后，在构建完成前用 `gh release create v<version> --draft --verify-tag --notes-file <file>` 保存说明。`release.yml` 会复用该草稿，上传产物并复制到 CDN 后公开发布，带预发布后缀的版本标记为 prerelease；复制到 CDN 失败时版本保持草稿，修复后重跑失败的任务即可。CI 上传产物后会自动在说明末尾添加按系统下载表。
 4. Release 附件全部上传后，`release.yml` 自动执行 `scripts/update-nix-release.sh <version>`，更新 `flake.nix` 中的版本与哈希、检查 flake，并将变更提交到 `main`。
+
+`.github/workflows/sync-cdn.yml` 每 4 小时把上游的方案和附加方案同步到 CDN，每周三、六另外同步模型并补齐 App 安装包。某个上游失败时保留它原来的条目，其他条目照常更新。急需时可以手动触发。
 
 `update-nix-release.sh` 用 `nix store prefetch-file` 获取 x64 / arm64 两份 deb 的 SHA-256，全部成功后才更新 `flake.nix` 的版本与哈希；它不更新 `flake.lock`。如需手动恢复同步，可在已安装 Nix 和 Python 3 的环境执行该脚本，再检查并提交 `flake.nix`。`build-nix` 只在 `workflow_dispatch` 时运行，构建 `flake.nix` 固定的已发布 deb 并执行 `nix flake check --no-build`。
 
@@ -251,4 +255,4 @@ Android 构建需要 Zig 0.17 和 Android NDK。三种 ABI 的 libjd-engine 均�
 本项目以 [MIT](LICENSE) 许可证发布。第三方组件：
 
 - librime：BSD-3-Clause，见 [crates/librime-sys/LICENSE-librime](crates/librime-sys/LICENSE-librime)。
-- Easy English 由 Patrick 与 BlindingDark 开发。KeyTao 从上游获取方案和词典，支持检查和手动更新，并通过 `easy_en.custom.yaml` 关闭外部分词器。[上游仓库](https://github.com/BlindingDark/rime-easy-en) · [LGPL-3.0 许可证](https://github.com/BlindingDark/rime-easy-en/blob/master/LICENSE)
+- Easy English 由 Patrick 与 BlindingDark 开发。KeyTao 通过 CDN 分发上游的方案和词典，支持检查和手动更新，并通过 `easy_en.custom.yaml` 关闭外部分词器。[上游仓库](https://github.com/BlindingDark/rime-easy-en) · [LGPL-3.0 许可证](https://github.com/BlindingDark/rime-easy-en/blob/master/LICENSE)

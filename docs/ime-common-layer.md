@@ -73,7 +73,7 @@ Easy English（`easy_en`）是独立的 Rime 方案。安装器从上游提取�
 
 从中文方案临时切换英文时，默认使用已就绪的英文词库，词库不可用时使用 ASCII 直接输入。用户显式选择的 ASCII 优先于默认行为。直接从方案库启用 Easy English 则会切换活动方案，两种入口可分别用于中英混输和持续英文输入。
 
-可选的 `wanxiang` 使用同一平台用户目录和部署入口。App 通过 HTTPS 下载 [amzxyz/rime-wanxiang](https://github.com/amzxyz/rime-wanxiang) 最新 release 的 `rime-wanxiang-base.zip` 并校验归档内容，只安装万象主词库、全拼拼写规则和基于 Rime 内建组件的基础方案，不包含 Lua 扩展或独立语法模型。词表放在 `wanxiang-dicts/`，避免覆盖其他方案的 `dicts/`。安装清单记录版本和文件 hash；部署失败回滚源文件与方案列表，卸载保留个人修改、custom 和学习词库。Windows、macOS、Linux、Android、iOS 共用 Rust 安装器，平台保留各自部署流程。附加方案页面显示已安装版本；检查上游版本后可手动更新，检查失败不影响页面和已有方案。
+可选的 `wanxiang` 使用同一平台用户目录和部署入口。App 从 KeyTao 的 CDN 下载 [amzxyz/rime-wanxiang](https://github.com/amzxyz/rime-wanxiang) 最新 release 的 `rime-wanxiang-base.zip`，校验 SHA-256 和归档内容，只安装万象主词库、全拼拼写规则和基于 Rime 内建组件的基础方案，不包含 Lua 扩展或独立语法模型。词表放在 `wanxiang-dicts/`，避免覆盖其他方案的 `dicts/`。安装清单记录版本和文件 hash；部署失败回滚源文件与方案列表，卸载保留个人修改、custom 和学习词库。Windows、macOS、Linux、Android、iOS 共用 Rust 安装器，平台保留各自部署流程。附加方案页面显示已安装版本；检查 CDN 上的版本后可手动更新，检查失败不影响页面和已有方案。
 
 桌面“英文模式”与移动端一样可选择 ASCII 或 English 词库。桌面偏好保存到 `keytao-ime.json` 的 `englishMode` 字段，修改后使用现有 reload stamp 通知输入法。`ImeRuntimeSession::set_english_mode()` 在词库模式切换 schema，并保存/恢复中文方案和选项；`ImeState::is_english_mode()` 用于中英指示，原始 `ascii_mode` 仍只表示透传，英文候选方案保持它为 false。移动端已有的 schema 切换继续使用原始 ASCII API。
 

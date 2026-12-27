@@ -173,13 +173,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         !c.isManagingLibjd &&
         (waiting || target == null || !shown.contains(target));
     final errors = {c.installError, c.packageError, _addError}.nonNulls;
-    final scaler = MediaQuery.textScalerOf(context);
-    // Leaves the title its line on a narrow phone or with large text.
-    final toolbar = _toolbar(
-      touch,
-      short: width < scaler.scale(touch ? 348 : 408),
-    );
-    final beside = width >= scaler.scale(touch ? 196 : 268);
+    final toolbar = _toolbar(touch);
+    // Leaves the title its line with large text.
+    final beside =
+        width >= MediaQuery.textScalerOf(context).scale(touch ? 132 : 208);
     return PageSection(
       title: '方案库',
       trailing: beside ? toolbar : const [],
@@ -234,36 +231,9 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     );
   }
 
-  List<Widget> _toolbar(bool touch, {required bool short}) {
+  List<Widget> _toolbar(bool touch) {
     final c = _c;
-    final source = downloadSources[c.source] ?? c.source;
     return [
-      AppMenu(
-        key: const ValueKey('scheme-source'),
-        trigger:
-            (context, {required open, required toggle, required focusNode}) =>
-                AppButton(
-                  short ? source : '来源 · $source',
-                  semanticsLabel: '下载来源，$source',
-                  rank: ButtonRank.ghost,
-                  iconEnd: AppIcons.chevronDown,
-                  focusNode: focusNode,
-                  expanded: open,
-                  onPress: c.busyOutsideDeployment ? null : toggle,
-                ),
-        groups: [
-          [
-            for (final entry in downloadSources.entries)
-              MenuEntry(
-                entry.value,
-                checked: c.source == entry.key,
-                onPress: c.busyOutsideDeployment
-                    ? null
-                    : () => c.selectSource(entry.key),
-              ),
-          ],
-        ],
-      ),
       AppIconButton(
         AppIcons.refresh,
         key: const ValueKey('scheme-update-button'),

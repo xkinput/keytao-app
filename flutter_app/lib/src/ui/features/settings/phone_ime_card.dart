@@ -46,7 +46,6 @@ class IosImeCard extends StatelessWidget {
       actions: [
         AppButton(
           AppStrings.openSystemSettings,
-          icon: AppIcons.settings,
           rank: ButtonRank.primary,
           onPress: c.busyOutsideDeployment ? null : c.openInputMethodSettings,
         ),
@@ -55,10 +54,7 @@ class IosImeCard extends StatelessWidget {
         NumberedSteps(
           c.iosKeyboardEnabled
               ? const [
-                  (
-                    AppStrings.iosEnableFullAccess,
-                    AppStrings.iosFullAccessDescription,
-                  ),
+                  ('请为 KeyTao 开启“允许完全访问”，键盘才能使用主 App 中的方案和主题。', null),
                   (AppStrings.iosKeyboardStatusRefresh, null),
                 ]
               : const [
@@ -266,7 +262,7 @@ class _Step extends StatelessWidget {
           Icon(
             done ? AppIcons.circleCheck : AppIcons.circle,
             size: AppIconSize.normal,
-            color: done ? palette.success : palette.muted,
+            color: done ? palette.success : palette.mutedControl,
           ),
           Expanded(child: Text(label, style: AppType.body)),
           Text(
@@ -292,6 +288,7 @@ class _Tick extends StatelessWidget {
       alignment: Alignment.center,
       decoration: AppDecoration(
         color: palette.successBackground,
+        highlight: palette.highlight,
         radius: AppRadius.md,
       ),
       child: Icon(

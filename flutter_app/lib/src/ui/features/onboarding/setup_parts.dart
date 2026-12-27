@@ -21,16 +21,17 @@ class SetupBrand extends StatelessWidget {
     final name = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(AppStrings.title, style: stacked ? AppType.page : AppType.title),
+        Text(
+          AppStrings.title,
+          style: stacked ? AppType.page : AppType.pagePhone,
+        ),
         Text(
           c.isIos
               ? AppStrings.iosOnboarding
               : c.isAndroid
               ? AppStrings.androidOnboarding
               : 'KeyTao ${c.info.appVersion}',
-          style: (stacked ? AppType.body : AppType.caption).copyWith(
-            color: AppPalette.of(context).muted,
-          ),
+          style: AppType.body.copyWith(color: AppPalette.of(context).muted),
         ),
       ],
     );
@@ -93,9 +94,9 @@ class SetupDot extends StatelessWidget {
       decoration: done
           ? AppDecoration(color: palette.successBackground, radius: 16)
           : current
-          ? const AppDecoration(
+          ? AppDecoration(
               gradient: AppPalette.accentFill,
-              highlight: AppPalette.accentLight,
+              highlight: palette.highlight,
               radius: 16,
             )
           : AppDecoration(
@@ -160,6 +161,129 @@ class SetupProgress extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Surface box for onboarding step details (radius 12, rows with 12 side padding).
+class SetupBox extends StatelessWidget {
+  const SetupBox({super.key, required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      decoration: AppDecoration(
+        color: palette.surfaceFill,
+        border: palette.line,
+        highlight: palette.highlight,
+        radius: AppRadius.md,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(
+          AppRadius.md - AppDecoration.borderWidth,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final (index, child) in children.indexed)
+              index == 0
+                  ? child
+                  : Stack(
+                      children: [
+                        child,
+                        Positioned(
+                          left: AppSpace.s16,
+                          right: AppSpace.s16,
+                          top: 0,
+                          height: 1,
+                          child: ColoredBox(color: palette.line),
+                        ),
+                      ],
+                    ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One row inside [SetupBox], matching `.onb-box .k-row` (12 px horizontal padding).
+class SetupRow extends StatelessWidget {
+  const SetupRow({
+    super.key,
+    required this.label,
+    this.description,
+    this.leading,
+    this.control,
+    this.below,
+  });
+
+  final String label;
+  final String? description;
+  final Widget? leading;
+  final Widget? control;
+  final Widget? below;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final text = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: density.labelStyle.copyWith(color: palette.ink)),
+        if (description case final desc? when desc.isNotEmpty)
+          Text(
+            desc,
+            style: AppType.caption.copyWith(color: palette.mutedControl),
+          ),
+      ],
+    );
+    if (below case final below?) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s12,
+          vertical: AppSpace.s8,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s8,
+          children: [text, below],
+        ),
+      );
+    }
+    final tall = description != null && description!.isNotEmpty;
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: tall ? density.rowTall : density.row,
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: AppSpace.s12,
+          vertical: tall ? AppSpace.s8 : AppSpace.s4,
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Row(
+            spacing: AppSpace.s12,
+            children: [
+              ?leading,
+              Expanded(child: text),
+              if (control case final control?)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: constraints.maxWidth * .7,
+                  ),
+                  child: control,
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

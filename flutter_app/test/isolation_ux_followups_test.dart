@@ -106,7 +106,6 @@ class _FollowupsCore extends FakeCore {
   @override
   Future<void> crateApiCoreDownloadSchemePackage({
     required String schemeKey,
-    required String source,
   }) async {
     calls.add('downloadSchemePackage:$schemeKey');
     await _storeDownloadedPackage(schemeKey);

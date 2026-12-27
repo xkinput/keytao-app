@@ -45,14 +45,7 @@ const packageRelease = ReleaseInfoDto(
   name: 'Release',
   publishedAt: '',
   body: '',
-  github: PlatformReleaseDto(
-    version: 'new',
-    downloadUrls: DownloadUrlsDto(android: 'offline-gh', macos: 'offline-gh'),
-  ),
-  gitee: PlatformReleaseDto(
-    version: 'older',
-    downloadUrls: DownloadUrlsDto(android: 'offline-ge', macos: 'offline-ge'),
-  ),
+  downloadUrl: 'offline-keytao',
 );
 
 class PackageCore extends FakeCore {
@@ -60,7 +53,6 @@ class PackageCore extends FakeCore {
   List<SchemeUpdateDto> updates = [xmjdUpdate];
   ReleaseInfoDto latestReleaseResponse = packageRelease;
   final dismissed = <String, String>{};
-  final downloadedSources = <String>[];
   String? currentPackage;
   Completer<void>? activationGate;
   Completer<void>? addonDeployGate;
@@ -203,10 +195,8 @@ class PackageCore extends FakeCore {
   @override
   Future<void> crateApiCoreDownloadSchemePackage({
     required String schemeKey,
-    required String source,
   }) async {
     calls.add('packageDownload:$schemeKey');
-    downloadedSources.add(source);
     replacePackage(schemeKey, version: '20261104');
   }
 
@@ -368,7 +358,6 @@ void main() {
     expect(await controller.updateSchemePackage('xmjd'), isFalse);
 
     expect(core.calls, ['permission', 'permissionSettings']);
-    expect(core.downloadedSources, isEmpty);
     expect(core.local, same(activeLocal));
     expect(controller.installedPackageFor('keytao')!.active, isTrue);
     expect(controller.installedPackageFor('xmjd')!.version, '20261101');
@@ -514,7 +503,6 @@ void main() {
     );
     controller.dispose();
     controller = create();
-    controller.selectSource('github');
     await controller.refreshSchemeUpdates();
       expect(await controller.downloadSchemePackage('xmjd'), isTrue);
 
@@ -522,7 +510,6 @@ void main() {
       core.calls,
       containsAllInOrder(['packageDownload:xmjd', 'switch:xmjd']),
     );
-    expect(core.downloadedSources, ['github']);
     expect(controller.installedPackageFor('xmjd')!.hasPackageZip, isTrue);
     expect(controller.installedPackageFor('xmjd')!.active, isTrue);
     expect(controller.installedPackageFor('keytao')!.active, isFalse);
@@ -991,69 +978,29 @@ void main() {
     },
   );
 
-  test(
-    'fresh keytao install falls back to available mirror when preferred source is unavailable',
-    () async {
-      core.packages = [xmjdPackage];
-      core.delayReleases = false;
-      const giteeUrl =
-          'https://gitee.com/xkinput/KeyTao/releases/download/v1.4.3/keytao-v1.4.3.zip';
-      core.latestReleaseResponse = const ReleaseInfoDto(
-        version: 'v1.4.3',
-        name: 'KeyTao v1.4.3',
-        publishedAt: '',
-        body: '',
-        github: null,
-        gitee: PlatformReleaseDto(
-          version: 'v1.4.3',
-          downloadUrl: giteeUrl,
-          downloadUrls: DownloadUrlsDto(),
-        ),
-      );
+  test('fresh keytao install downloads the published release', () async {
+    core.packages = [xmjdPackage];
+    core.delayReleases = false;
+    const url = 'https://dl.keytao.rea.ink/schemes/keytao-v1.4.3.zip';
+    core.latestReleaseResponse = const ReleaseInfoDto(
+      version: 'v1.4.3',
+      name: 'KeyTao v1.4.3',
+      publishedAt: '',
+      body: '',
+      downloadUrl: url,
+    );
+    expect(await controller.refreshRelease(), isTrue);
+    expect(controller.releaseVersion, 'v1.4.3');
+    expect(controller.downloadUrl, url);
+    expect(controller.canInstall, isTrue);
 
-      controller.selectSource('github');
-      expect(await controller.refreshRelease(), isTrue);
-      expect(controller.releaseVersion, 'v1.4.3');
-      expect(controller.downloadUrl, giteeUrl);
-      expect(controller.canInstall, isTrue);
-
-      expect(await controller.installSchemePackage('keytao'), isTrue);
-      expect(controller.error, isNull);
-      expect(controller.source, 'github');
-      expect(core.calls, contains('install:$giteeUrl'));
-
-      // Symmetric fallback: gitee unavailable while github has a package.
-      core.calls.clear();
-      const githubUrl =
-          'https://github.com/xkinput/KeyTao/releases/download/v1.4.3/keytao-v1.4.3.zip';
-      core.latestReleaseResponse = const ReleaseInfoDto(
-        version: 'v1.4.3',
-        name: 'KeyTao v1.4.3',
-        publishedAt: '',
-        body: '',
-        github: PlatformReleaseDto(
-          version: 'v1.4.3',
-          downloadUrl: githubUrl,
-          downloadUrls: DownloadUrlsDto(),
-        ),
-        gitee: null,
-      );
-
-      controller.selectSource('gitee');
-      expect(await controller.refreshRelease(), isTrue);
-      expect(controller.releaseVersion, 'v1.4.3');
-      expect(controller.downloadUrl, githubUrl);
-      expect(controller.canInstall, isTrue);
-
-      expect(await controller.installSchemePackage('keytao'), isTrue);
-      expect(controller.error, isNull);
-      expect(controller.source, 'gitee');
-      expect(core.calls, contains('install:$githubUrl'));
-    },
-  );
+    expect(await controller.installSchemePackage('keytao'), isTrue);
+    expect(controller.error, isNull);
+    expect(core.calls, contains('install:$url'));
+  });
 
   test(
-    'keytao install reports actionable error when no mirror has a package for this platform',
+    'keytao install reports an actionable error without a package',
     () async {
       core.packages = [xmjdPackage];
       core.delayReleases = false;
@@ -1062,16 +1009,12 @@ void main() {
         name: 'KeyTao v1.4.3',
         publishedAt: '',
         body: '',
-        github: null,
-        gitee: PlatformReleaseDto(
-          version: 'v1.4.3',
-          downloadUrls: DownloadUrlsDto(windows: 'https://example.com/win.zip'),
-        ),
+        downloadUrl: '',
       );
-
-      controller.selectSource('github');
       expect(await controller.installSchemePackage('keytao'), isFalse);
-      expect(controller.error, contains('缺少适用于此平台的方案安装包'));
+      expect(controller.error, contains('方案安装包暂时不可用，请稍后重试'));
+      expect(controller.canInstall, isFalse);
+      expect(core.calls.where((call) => call.startsWith('install:')), isEmpty);
     },
   );
 }
