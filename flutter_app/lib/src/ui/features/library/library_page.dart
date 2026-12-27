@@ -31,10 +31,16 @@ class LibraryPage extends StatefulWidget {
 }
 
 class _LibraryPageState extends State<LibraryPage> {
-  /// The words of a scheme, without those that hide a word of it. Null while
-  /// nobody knows them.
-  ({String scheme, int count, List<UserWordDto> first})? _words;
-  (int, String)? _loaded;
+  /// The words of the active scheme and the counts of every other installed
+  /// scheme, without those that hide a word. Null while nobody knows them.
+  ({
+    String scheme,
+    int count,
+    List<UserWordDto> first,
+    Map<String, int> others,
+  })?
+  _words;
+  (int, String, String)? _loaded;
   bool _inFront = false;
 
   AppController get c => widget.controller;
@@ -56,23 +62,42 @@ class _LibraryPageState extends State<LibraryPage> {
     unawaited(_load());
   }
 
-  /// The bridge writes an empty user dictionary where there is none. So only
-  /// the scheme in use is read, and only when the user looks at this page.
   Future<void> _load() async {
     final scheme = c.activeSchemeKey;
-    final key = (c.userWordsRevision, scheme);
+    final others = [
+      for (final package in c.installedPackages)
+        if (package.schemeKey != scheme) package.schemeKey,
+    ];
+    final key = (c.userWordsRevision, scheme, others.join(','));
     if (!_inFront || c.activePage != AppPage.library || !_ready) return;
     if (key == _loaded) return;
     _loaded = key;
-    ({String scheme, int count, List<UserWordDto> first})? words;
+    ({
+      String scheme,
+      int count,
+      List<UserWordDto> first,
+      Map<String, int> others,
+    })?
+    words;
     try {
       final all = (await core.listUserWords(schemeKey: scheme))
           .where((word) => !word.remove)
           .toList();
+      final otherCounts = <String, int>{};
+      for (final other in others) {
+        try {
+          otherCounts[other] = (await core.listUserWords(
+            schemeKey: other,
+          )).where((word) => !word.remove).length;
+        } catch (_) {
+          // Leave unknown schemes without a number.
+        }
+      }
       words = (
         scheme: scheme,
         count: all.length,
         first: all.take(MyWordsCard.shown).toList(),
+        others: otherCounts,
       );
     } catch (_) {
       // The page of the words tells what is wrong. Here no number is shown.
@@ -105,6 +130,7 @@ class _LibraryPageState extends State<LibraryPage> {
       controller: c,
       count: known?.count,
       words: known?.first ?? const [],
+      otherCounts: known?.others ?? const {},
       onOpen: _ready
           ? (scheme) => openUserWords(context, c, schemeKey: scheme)
           : null,

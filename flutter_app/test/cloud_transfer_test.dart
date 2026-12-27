@@ -24,7 +24,10 @@ class _TransferController extends ViewController {
     return {
       'sha256': 'confirmed-digest',
       'archive_size': 100 * 1024,
-      'files': ['keytao.schema.yaml', 'keytao.dict.yaml'],
+      'files': [
+        {'name': 'keytao.schema.yaml', 'size': 10035},
+        {'name': 'keytao.dict.yaml', 'size': 1126},
+      ],
     };
   }
 
@@ -88,7 +91,11 @@ void main() {
     addTearDown(c.dispose);
     await _open(tester, c);
     expect(find.text('确认上传'), findsOneWidget);
-    expect(find.textContaining('2 个文件'), findsOneWidget);
+    expect(find.text('2 个文件 · 100.0 KB'), findsOneWidget);
+    expect(find.text('keytao.schema.yaml'), findsOneWidget);
+    expect(find.text('9.8 KB'), findsOneWidget);
+    expect(find.text('keytao.dict.yaml'), findsOneWidget);
+    expect(find.text('1.1 KB'), findsOneWidget);
     final dialog = tester.element(find.byType(DialogPane));
     await tester.tap(find.text('确认上传'));
     await tester.pump();

@@ -354,7 +354,7 @@ class _Controller extends ShotController {
     cloudTransferProgress = CloudTransferProgressDto(
       direction: 'download',
       schemeKey: id,
-      bytesTransferred: BigInt.from(8000000),
+      bytesTransferred: BigInt.from(1929380),
       totalBytes: BigInt.from(19293798),
     );
     notifyListeners();

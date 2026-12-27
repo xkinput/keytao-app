@@ -184,7 +184,7 @@ void main() {
         {field: value},
       ]);
     }
-    expect(byKey('mobile-toolbar-editor-button'), findsOneWidget);
+    expect(byKey('mobile-toolbar-editor-button'), findsNothing);
 
     c.settings.clear();
     await press(tester, byKey('mobile-keyboard-reset'));

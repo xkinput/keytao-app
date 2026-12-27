@@ -17,11 +17,20 @@ typedef PinnedColumn = ({int flex, Widget? pinned, Widget? body});
 /// page, also next to a longer column. Slivers cannot do that: a pinned header
 /// leaves with its own group.
 class PinnedColumns extends StatefulWidget {
-  const PinnedColumns({super.key, required this.columns, this.glass = true});
+  const PinnedColumns({
+    super.key,
+    required this.columns,
+    this.glass = true,
+    this.grid = false,
+  });
   final List<PinnedColumn> columns;
 
   /// Whether pinned previews use the glass stage treatment.
   final bool glass;
+
+  /// Uses 12-column CSS grid shares (`(width + gutter) * flex / parts - gutter`)
+  /// instead of `fr` shares (`(width - gutter * (n - 1)) * flex / parts`).
+  final bool grid;
 
   @override
   State<PinnedColumns> createState() => _PinnedColumnsState();
@@ -88,6 +97,7 @@ class _PinnedColumnsState extends State<PinnedColumns> {
         key: _render,
         flex: [for (final column in widget.columns) column.flex],
         gutter: WidthClass.of(context).gutter,
+        grid: widget.grid,
         header: pinned ? MediaQuery.paddingOf(context).top + 72 : null,
         children: [
           for (final (slot, child) in children.indexed)
@@ -110,11 +120,13 @@ class _PinnedColumns
     super.key,
     required this.flex,
     required this.gutter,
+    required this.grid,
     required this.header,
     required this.children,
   });
   final List<int> flex;
   final double gutter;
+  final bool grid;
   final double? header;
   final List<Widget?> children;
 
@@ -172,8 +184,10 @@ class _RenderPinnedColumns extends RenderSliver
     var left = 0.0, height = 0.0;
     final available = width - gutter * (_count - 1);
     for (var column = 0; column < _count; column++) {
-      // Matches CSS grid-template-columns: <flex>fr with gap: gutter.
-      final own = available * _widget.flex[column] / parts;
+      // Matches CSS grid-template-columns: <flex>fr (or 12-col span when grid).
+      final own = _widget.grid
+          ? (width + gutter) * _widget.flex[column] / parts - gutter
+          : available * _widget.flex[column] / parts;
       _left[column] = left;
       left += own + gutter;
       for (final slot in [column * 2, column * 2 + 1]) {

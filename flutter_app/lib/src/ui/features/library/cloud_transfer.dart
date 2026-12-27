@@ -122,10 +122,22 @@ class _CloudPackageTransferDialogState
     }
   }
 
+  List<({String name, int? size})>? _parseFiles(Object? raw) {
+    if (raw is! List) return null;
+    return [
+      for (final item in raw)
+        if (item is Map)
+          (name: '${item['name'] ?? ''}', size: (item['size'] as num?)?.toInt())
+        else if (item is String)
+          (name: item, size: null),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.controller,
     builder: (context, _) {
+      final palette = AppPalette.of(context);
       final progress = widget.controller.cloudTransferProgress;
       final matching =
           progress?.direction == (_upload ? 'upload' : 'download') &&
@@ -144,9 +156,14 @@ class _CloudPackageTransferDialogState
       final name = widget.controller.packageDisplayName(widget.schemeKey);
       final muted = AppType.body
           .merge(AppType.tabular)
-          .copyWith(color: AppPalette.of(context).muted);
+          .copyWith(color: palette.muted);
+      final mono = codeStyle(
+        context,
+        AppType.caption.copyWith(height: 20 / 12, color: palette.ink),
+      );
+      final monoMuted = mono.copyWith(color: palette.muted);
       final canClose = !_loading && !_transferring && !_succeeded;
-      final files = (_preview?['files'] as List?)?.cast<String>();
+      final files = _parseFiles(_preview?['files']);
       return EditGuard(
         dirty: false,
         locked: !canClose,
@@ -163,7 +180,7 @@ class _CloudPackageTransferDialogState
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s8,
+            spacing: AppSpace.s16,
             children: [
               if (_loading) AppProgress(label: name),
               if (_error case final error?)
@@ -173,28 +190,65 @@ class _CloudPackageTransferDialogState
                   tone: Tone.success,
                   title: _upload ? '上传成功' : '下载成功',
                 ),
-              if (_transferring || _succeeded) ...[
-                // Rounded down: 100% means done.
-                AppProgress(
-                  label: name,
-                  value: (fraction * 100).floorToDouble() / 100,
+              if (_transferring || _succeeded)
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s8,
+                  children: [
+                    // Rounded down: 100% means done.
+                    AppProgress(
+                      label: name,
+                      value: (fraction * 100).floorToDouble() / 100,
+                    ),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        '${formatLogBytes(sent)} / ${formatLogBytes(total)}',
+                        style: muted,
+                      ),
+                    ),
+                  ],
                 ),
-                Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    '${formatLogBytes(sent)} / ${formatLogBytes(total)}',
-                    style: muted,
+              if (canClose && _error == null && files != null) ...[
+                Text(
+                  '${files.length} 个文件 · ${formatLogBytes(total)}',
+                  style: AppType.body
+                      .merge(AppType.tabular)
+                      .copyWith(color: palette.ink),
+                ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: SingleChildScrollView(
+                    child: SelectionArea(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final file in files)
+                            Row(
+                              spacing: AppSpace.s8,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    file.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: mono,
+                                  ),
+                                ),
+                                if (file.size case final size?)
+                                  Text(
+                                    formatLogBytes(BigInt.from(size)),
+                                    style: monoMuted,
+                                  ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-              ],
-              if (canClose && _error == null && files != null) ...[
-                Text(name, style: AppType.strong),
-                Text(
-                  '${files.length} 个文件 · '
-                  '${(total.toDouble() / (1024 * 1024)).toStringAsFixed(2)} MB',
-                  style: muted,
-                ),
-                SelectionArea(child: Text(files.join('\n'))),
               ],
             ],
           ),

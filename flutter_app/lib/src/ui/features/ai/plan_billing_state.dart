@@ -8,7 +8,8 @@ import '../../../billing/billing_service.dart'
         StoreBillingService,
         StorePurchaseResult,
         StorePurchaseStatus,
-        StoreRestoreReport;
+        StoreRestoreReport,
+        StoreRestoreTimeoutException;
 import '../../components/components.dart';
 
 enum AiBillingAction { trial, buy, restore, web, redeem }
@@ -39,17 +40,24 @@ class AiBillingOutcome {
 
 /// Controller-scoped in-flight billing state shared by the AI plan card,
 /// 我的, and the purchase window.
-class AiBillingFlight {
+class AiBillingFlight implements Listenable {
   static final _signedOutKey = Object();
 
   AiBillingAction? action;
   final Set<String> activeProducts = {};
   bool restoreInFlight = false;
+  int _restoreRunId = 0;
   final Map<Object, AiBillingOutcome> _pending = {};
   final Set<VoidCallback> listeners = {};
   bool Function(AiBillingOutcome)? onDialogOutcome;
   final List<bool Function(AiBillingOutcome)> cardHandlers = [];
   VoidCallback? onRedeemSuccess;
+
+  @override
+  void addListener(VoidCallback listener) => listeners.add(listener);
+
+  @override
+  void removeListener(VoidCallback listener) => listeners.remove(listener);
 
   Object _key(Object? accountId) => accountId ?? _signedOutKey;
 
@@ -230,13 +238,17 @@ Future<void> runAiStoreRestore(AppController controller) async {
       controller.claimingAiTrial) {
     return;
   }
+  final runId = ++flight._restoreRunId;
   flight.action = AiBillingAction.restore;
   flight.restoreInFlight = true;
   flight.notify();
   var timedOut = false;
   final timer = Timer(aiBillingPurchaseTimeout, () {
     timedOut = true;
-    if (flight.action == AiBillingAction.restore) flight.action = null;
+    if (flight._restoreRunId == runId) {
+      flight.restoreInFlight = false;
+      if (flight.action == AiBillingAction.restore) flight.action = null;
+    }
     flight.deliver(
       controller,
       AiBillingOutcome(
@@ -248,22 +260,43 @@ Future<void> runAiStoreRestore(AppController controller) async {
     flight.notify();
   });
   try {
-    final report = await store.restorePurchasesDetailed();
-    flight.deliver(controller, _restoreOutcome(account, report));
-  } catch (error) {
-    flight.deliver(
-      controller,
-      AiBillingOutcome(
-        accountId: account,
-        tone: Tone.error,
-        message: errorText(error),
-      ),
+    final report = await store.restorePurchasesDetailed(
+      timeout: aiBillingPurchaseTimeout,
+      onLateReport: (lateReport) {
+        flight.deliver(controller, _restoreOutcome(account, lateReport));
+      },
     );
+    flight.deliver(controller, _restoreOutcome(account, report));
+  } on StoreRestoreTimeoutException catch (error) {
+    if (!timedOut) {
+      timedOut = true;
+      flight.deliver(
+        controller,
+        AiBillingOutcome(
+          accountId: account,
+          tone: Tone.accent,
+          message: error.message ?? '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
+        ),
+      );
+    }
+  } catch (error) {
+    if (!timedOut || flight._restoreRunId == runId) {
+      flight.deliver(
+        controller,
+        AiBillingOutcome(
+          accountId: account,
+          tone: Tone.error,
+          message: errorText(error),
+        ),
+      );
+    }
   } finally {
     timer.cancel();
-    flight.restoreInFlight = false;
-    if (!timedOut && flight.action == AiBillingAction.restore) {
-      flight.action = null;
+    if (flight._restoreRunId == runId) {
+      flight.restoreInFlight = false;
+      if (flight.action == AiBillingAction.restore) {
+        flight.action = null;
+      }
     }
     flight.notify();
   }

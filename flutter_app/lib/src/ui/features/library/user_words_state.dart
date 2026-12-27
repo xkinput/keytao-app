@@ -75,7 +75,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     unawaited(_flushPendingDeletes());
     _stockDebounce?.cancel();
     if (_usedStockCache && _pendingStockRequests == 0) {
-      unawaited(core.releaseUserWordsStockCache());
+      try {
+        unawaited(core.releaseUserWordsStockCache());
+      } catch (_) {}
     }
     _search.dispose();
     super.dispose();
@@ -410,7 +412,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
       if (changed == true) _controllerChanged();
       if (changed == false) {
         await _load();
-        if (mounted) setState(() => _error = '词条已变更，已刷新');
+        if (mounted && _loadError == null) {
+          setState(() => _error = '词条已变更，已刷新');
+        }
       }
       return;
     }
@@ -464,10 +468,23 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
         _pendingCount(scheme) > 0,
       );
 
+  static const _leaveFlushTimeout = Duration(seconds: 10);
+
   Future<bool> _leave() async {
     _leaving = true;
     try {
-      return await _flushPendingDeletes();
+      return await _flushPendingDeletes().timeout(
+        _leaveFlushTimeout,
+        onTimeout: () {
+          for (final item in List.of(_writeQueue)) {
+            widget.controller.setUserWordDeletePending(item.scheme, false);
+          }
+          if (_undoable case final item?) {
+            widget.controller.setUserWordDeletePending(item.scheme, false);
+          }
+          return true;
+        },
+      );
     } finally {
       if (!_disposed && mounted) _leaving = false;
     }
@@ -517,7 +534,23 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
 
   void _startDrain() {
     if (_drainFuture != null || _writeQueue.isEmpty) return;
-    _drainFuture = _drainLoop();
+    final done = Completer<bool>();
+    final future = done.future;
+    _drainFuture = future;
+    unawaited(
+      _drainLoop().then(
+        (ok) {
+          if (identical(_drainFuture, future)) _drainFuture = null;
+          done.complete(ok);
+          if (_writeQueue.isNotEmpty) _startDrain();
+        },
+        onError: (Object _, StackTrace _) {
+          if (identical(_drainFuture, future)) _drainFuture = null;
+          done.complete(false);
+          if (_writeQueue.isNotEmpty) _startDrain();
+        },
+      ),
+    );
   }
 
   Future<bool> _flushPendingDeletes() async {
@@ -531,53 +564,52 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<bool> _drainLoop() async {
+    // Yield once so a synchronous bridge error inside dispose() neither
+    // mutates listeners during finalizeTree nor races _drainFuture setup.
+    await Future<void>.value();
     final c = widget.controller;
     var allSucceeded = true;
     var wroteForCurrentScheme = false;
     String? lastFailure;
-    try {
-      while (_writeQueue.isNotEmpty) {
-        final item = _writeQueue.first;
-        String? failureMessage;
-        try {
-          await core.deleteUserWord(
-            schemeKey: item.scheme,
-            id: item.entry.id,
-            expectedWord: item.entry.word,
-            expectedCode: item.entry.code,
-            expectedWeight: item.entry.weight,
-            expectedRemove: item.entry.remove,
-          );
-          c.markUserWordsChanged(item.scheme);
-          if (item.scheme == _scheme) wroteForCurrentScheme = true;
-        } catch (failure) {
-          allSucceeded = false;
-          final message = errorText(failure);
-          failureMessage = message.contains('Stale user word')
-              ? '词条已变更，已刷新'
-              : message;
-          lastFailure = failureMessage;
-          c.error = failureMessage;
-          c.addOperationLogs(['[ERROR] $failureMessage']);
-          if (item.scheme == _scheme) wroteForCurrentScheme = true;
-        } finally {
-          _writeQueue.removeAt(0);
-          _syncSchemePending(item.scheme);
-        }
-        if (!_disposed && mounted) {
-          setState(() {
-            if (failureMessage == null && item.scheme == _scheme) {
-              _entries = [
-                for (final row in _entries)
-                  if (row.entry != item.entry) row,
-              ];
-            }
-            if (failureMessage != null) _error = failureMessage;
-          });
-        }
+    while (_writeQueue.isNotEmpty) {
+      final item = _writeQueue.first;
+      String? failureMessage;
+      try {
+        await core.deleteUserWord(
+          schemeKey: item.scheme,
+          id: item.entry.id,
+          expectedWord: item.entry.word,
+          expectedCode: item.entry.code,
+          expectedWeight: item.entry.weight,
+          expectedRemove: item.entry.remove,
+        );
+        c.markUserWordsChanged(item.scheme);
+        if (item.scheme == _scheme) wroteForCurrentScheme = true;
+      } catch (failure) {
+        allSucceeded = false;
+        final message = errorText(failure);
+        failureMessage = message.contains('Stale user word')
+            ? '词条已变更，已刷新'
+            : message;
+        lastFailure = failureMessage;
+        c.error = failureMessage;
+        c.addOperationLogs(['[ERROR] $failureMessage']);
+        if (item.scheme == _scheme) wroteForCurrentScheme = true;
+      } finally {
+        _writeQueue.removeAt(0);
+        _syncSchemePending(item.scheme);
       }
-    } finally {
-      _drainFuture = null;
+      if (!_disposed && mounted) {
+        setState(() {
+          if (failureMessage == null && item.scheme == _scheme) {
+            _entries = [
+              for (final row in _entries)
+                if (row.entry != item.entry) row,
+            ];
+          }
+          if (failureMessage != null) _error = failureMessage;
+        });
+      }
     }
     if (!_disposed && mounted) {
       if (_undoable != null || _writeQueue.isNotEmpty) {
@@ -586,12 +618,11 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
           wroteForCurrentScheme) {
         _needsReloadAfterDeletes = false;
         await _load();
-        if (!_disposed && mounted && lastFailure != null) {
+        if (!_disposed && mounted && lastFailure != null && _loadError == null) {
           setState(() => _error = lastFailure);
         }
       }
     }
-    if (_writeQueue.isNotEmpty) _startDrain();
     return allSucceeded;
   }
 

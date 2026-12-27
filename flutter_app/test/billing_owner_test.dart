@@ -11,12 +11,17 @@ import 'package:keytao/src/billing/billing_service.dart'
         StoreBillingService,
         StorePurchaseResult,
         StorePurchaseStatus,
-        StoreRestoreReport;
+        StoreRestoreReport,
+        storeBillingRestoreTimeout;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart' show RustLib, RustLibApi;
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/ai/plan_billing_state.dart'
-    show aiBillingPurchaseTimeout, storePurchaseOutcome;
+    show
+        aiBillingFlightOf,
+        aiBillingPurchaseTimeout,
+        runAiStoreRestore,
+        storePurchaseOutcome;
 import 'package:keytao/src/ui/features/ai/plans.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -992,11 +997,19 @@ void main() {
   );
 
   testWidgets(
-    'random walk: 320 runs (160 iOS + 160 Play) covering null/slow/failing entitlement, direct switches, legacy orders, slow verify',
+    'random walk: 320 runs (160 iOS + 160 Play) covering null/slow/failing/never-answering/late entitlement & store restore, superseded refresh, direct switches, legacy orders, slow verify',
     (tester) async {
       final prevTimeout = aiBillingPurchaseTimeout;
-      aiBillingPurchaseTimeout = const Duration(seconds: 30);
-      addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
+      final prevEntTimeout = aiEntitlementFetchTimeout;
+      final prevRestoreTimeout = storeBillingRestoreTimeout;
+      aiBillingPurchaseTimeout = const Duration(milliseconds: 50);
+      aiEntitlementFetchTimeout = const Duration(milliseconds: 30);
+      storeBillingRestoreTimeout = const Duration(milliseconds: 50);
+      addTearDown(() {
+        aiBillingPurchaseTimeout = prevTimeout;
+        aiEntitlementFetchTimeout = prevEntTimeout;
+        storeBillingRestoreTimeout = prevRestoreTimeout;
+      });
 
       final core = _BillingMockCore();
       RustLib.initMock(api: core);
@@ -1008,6 +1021,10 @@ void main() {
         'F2_false_foreign_on_null_or_own': 0,
         'F3_delayed_hidden_after_aba': 0,
         'F4_legacy_verifying_collision': 0,
+        'hung_flight': 0,
+        'unknown_corrupted': 0,
+        'late_order_dropped': 0,
+        'superseded_wait_failed': 0,
         'double_credit': 0,
         'wrong_account': 0,
         'finish_before_verify': 0,
@@ -1022,6 +1039,9 @@ void main() {
       }
 
       var totalSteps = 0;
+      var neverAnswerEvents = 0;
+      var lateAnswerEvents = 0;
+      var supersededEvents = 0;
 
       for (var run = 0; run < 320; run++) {
         final isIos = run < 160;
@@ -1125,6 +1145,7 @@ void main() {
         };
 
         Completer<Map<String, dynamic>>? activePurchase;
+        Completer<List<Map<String, dynamic>>>? nextRestoreGate;
         final ch = MethodChannel(channelName);
         messenger.setMockMethodCallHandler(ch, (call) async {
           switch (call.method) {
@@ -1150,6 +1171,10 @@ void main() {
               activePurchase = Completer<Map<String, dynamic>>();
               return activePurchase!.future;
             case 'restorePurchases':
+              if (nextRestoreGate case final gate?) {
+                nextRestoreGate = null;
+                return gate.future;
+              }
               return [
                 for (final e in storeOrders.entries) makePayload(e.key, e.value),
               ];
@@ -1207,10 +1232,10 @@ void main() {
           }
         }
 
-        // Run 20 steps per walk.
-        for (var step = 0; step < 20; step++) {
+        // Run 24 steps per walk.
+        for (var step = 0; step < 24; step++) {
           totalSteps++;
-          final op = rng.nextInt(9);
+          final op = rng.nextInt(12);
           switch (op) {
             case 0: // Direct account switch (no sign-out) or sign-out, optionally keeping/clearing entitlement
               final target = [1, 2, null][rng.nextInt(3)];
@@ -1573,6 +1598,185 @@ void main() {
                   }
                 }
               }
+
+            case 9: // Never-answering or late-answering entitlement during runAiStoreRestore
+              if (c.accountUser != null) {
+                final acct = c.accountUser!.id;
+                final flight = aiBillingFlightOf(c);
+                final prevOnFetch = core.onFetchWait;
+                final hungFetch = Completer<void>();
+                c.directSwitch(acct, clearEntitlement: true);
+                final unverifiedBefore = c
+                    .unverifiedStoreOrdersFor(acct)
+                    .map((o) => o.orderId)
+                    .toSet();
+                core.failFetch = false;
+                core.onFetchWait = (_) => hungFetch.future;
+                neverAnswerEvents++;
+
+                unawaited(runAiStoreRestore(c));
+                await tester.pump(const Duration(milliseconds: 80));
+                await tester.pump();
+
+                if (flight.restoreInFlight || flight.action != null) {
+                  record(
+                    'hung_flight',
+                    'run=$run step=$step hung entitlement left restoreInFlight=${flight.restoreInFlight} action=${flight.action}',
+                  );
+                }
+                if (c.aiEntitlementFor(acct) != null) {
+                  record(
+                    'unknown_corrupted',
+                    'run=$run step=$step timed-out entitlement became non-null',
+                  );
+                }
+                final unverifiedAfter = c
+                    .unverifiedStoreOrdersFor(acct)
+                    .map((o) => o.orderId)
+                    .toSet();
+                if (!unverifiedAfter.containsAll(unverifiedBefore)) {
+                  record(
+                    'unknown_corrupted',
+                    'run=$run step=$step hung entitlement cleared unverified orders',
+                  );
+                }
+                core.onFetchWait = prevOnFetch;
+
+                // 50% late answer after timeout (optionally after switching away).
+                if (rng.nextBool()) {
+                  lateAnswerEvents++;
+                  final switchedAway = rng.nextBool();
+                  if (switchedAway) {
+                    c.directSwitch(acct == 1 ? 2 : 1, clearEntitlement: true);
+                  }
+                  hungFetch.complete();
+                  await tester.pump();
+                  await drainPending();
+                  if (switchedAway && c.aiEntitlementFor(acct == 1 ? 2 : 1) != null) {
+                    record(
+                      'wrong_account',
+                      'run=$run step=$step late entitlement for $acct wrote into switched account',
+                    );
+                  }
+                }
+              }
+
+            case 10: // Never-answering or late-answering store restorePurchases
+              if (c.accountUser != null) {
+                final acct = c.accountUser!.id;
+                final flight = aiBillingFlightOf(c);
+                core.failFetch = false;
+                c.aiEntitlement = AiEntitlementState(_entitlementJson(acct));
+                c.notifyListeners();
+
+                final id = 'late-$run-${++orderSeq}';
+                final order = (
+                  owner: acct,
+                  product: '$productPrefix.pro_monthly',
+                  token: _tokenFor(acct, apple: isIos),
+                  legacy: false,
+                );
+                storeOrders[id] = order;
+                final gate = Completer<List<Map<String, dynamic>>>();
+                nextRestoreGate = gate;
+                neverAnswerEvents++;
+
+                unawaited(runAiStoreRestore(c));
+                await tester.pump(const Duration(milliseconds: 80));
+                await tester.pump();
+
+                if (flight.restoreInFlight || flight.action != null) {
+                  record(
+                    'hung_flight',
+                    'run=$run step=$step hung store restore left restoreInFlight=${flight.restoreInFlight} action=${flight.action}',
+                  );
+                }
+
+                if (rng.nextBool()) {
+                  lateAnswerEvents++;
+                  final switchMode = rng.nextInt(3); // 0=stay, 1=other, 2=null
+                  if (switchMode == 1) {
+                    c.directSwitch(acct == 1 ? 2 : 1, clearEntitlement: true);
+                  } else if (switchMode == 2) {
+                    c.directSwitch(null, clearEntitlement: true);
+                  }
+                  currentVerifyFail = rng.nextBool();
+                  allowSlow = false;
+                  gate.complete([
+                    for (final e in storeOrders.entries)
+                      makePayload(e.key, e.value),
+                  ]);
+                  await tester.pump();
+                  await drainPending();
+                  allowSlow = true;
+
+                  final wasCredited = credited[id] == acct;
+                  final wasMarked = c
+                      .unverifiedStoreOrdersFor(acct)
+                      .any((o) => o.orderId == id);
+                  if (!wasCredited && !wasMarked) {
+                    record(
+                      'late_order_dropped',
+                      'run=$run step=$step late restore order $id for acct=$acct neither credited nor marked (switchMode=$switchMode)',
+                    );
+                  }
+                  final other = acct == 1 ? 2 : 1;
+                  if (c
+                      .unverifiedStoreOrdersFor(other)
+                      .any((o) => o.orderId == id)) {
+                    record(
+                      'wrong_account',
+                      'run=$run step=$step late restore order $id marked under $other',
+                    );
+                  }
+                }
+              }
+
+            case 11: // Superseded refreshAiEntitlement while ensureAiEntitlementLoaded waits
+              if (c.accountUser != null) {
+                final acct = c.accountUser!.id;
+                final prevOnFetch = core.onFetchWait;
+                c.directSwitch(acct, clearEntitlement: true);
+                core.failFetch = false;
+                final g1 = Completer<void>();
+                final g2 = Completer<void>();
+                var calls = 0;
+                core.onFetchWait = (_) {
+                  calls++;
+                  if (calls == 1) return g1.future;
+                  if (calls == 2) return g2.future;
+                  return Future<void>.value();
+                };
+                supersededEvents++;
+
+                unawaited(c.refreshAiEntitlement());
+                await tester.pump();
+                var ensureSettled = false;
+                unawaited(
+                  c.ensureAiEntitlementLoaded().then((_) => ensureSettled = true),
+                );
+                await tester.pump();
+                unawaited(c.refreshAiEntitlement());
+                await tester.pump();
+
+                if (rng.nextBool()) {
+                  // Flight 1 returns early before Flight 2.
+                  g1.complete();
+                  await tester.pump();
+                }
+                // Flight 2 succeeds (while Flight 1 may still be hanging!).
+                g2.complete();
+                await tester.pump();
+                await tester.pump();
+
+                if (!ensureSettled || c.aiEntitlementFor(acct) == null) {
+                  record(
+                    'superseded_wait_failed',
+                    'run=$run step=$step settled=$ensureSettled entLoaded=${c.aiEntitlementFor(acct) != null}',
+                  );
+                }
+                core.onFetchWait = prevOnFetch;
+              }
           }
         }
 
@@ -1581,13 +1785,14 @@ void main() {
           activePurchase!.complete({'status': 'cancelled'});
         }
         store.dispose();
+        c.dispose();
         messenger.setMockMethodCallHandler(ch, null);
       }
 
       final totalViolations = violations.values.fold<int>(0, (a, b) => a + b);
       // ignore: avoid_print
       print(
-        'WALK_SUMMARY runs=320 steps=$totalSteps totalViolations=$totalViolations breakdown=$violations samples=$sampleViolations',
+        'WALK_SUMMARY runs=320 steps=$totalSteps neverAnswer=$neverAnswerEvents lateAnswer=$lateAnswerEvents superseded=$supersededEvents totalViolations=$totalViolations breakdown=$violations samples=$sampleViolations',
       );
       expect(
         totalViolations,
@@ -1653,4 +1858,522 @@ void main() {
       '应用商店购买失败，请重试。',
     );
   });
+
+  testWidgets(
+    'round2 regression 1a: never-answering entitlement ends flight, keeps unknown unknown, and re-enables 恢复购买 for all accounts',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      var restoreNativeCalls = 0;
+      final finished = <String>[];
+      final storeOrders = <Map<String, dynamic>>[
+        {
+          'status': 'purchased',
+          'productId': 'apple.pro_monthly',
+          'transactionId': 'tx-hung-ent',
+          'signedTransaction': 'jws-hung-ent',
+          'accountToken': _tokenFor(1, apple: true),
+        },
+      ];
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'loadProducts':
+            return const [
+              {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+            ];
+          case 'restorePurchases':
+            restoreNativeCalls++;
+            return List<Map<String, dynamic>>.from(storeOrders);
+          case 'finishTransaction':
+            final id = (call.arguments as Map)['transactionId'] as String;
+            finished.add(id);
+            storeOrders.removeWhere((o) => o['transactionId'] == id);
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+        loadEntitlement: false,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      final credited = <String, int>{};
+      core.onVerifyApple = (jws, plan, acct) async {
+        credited[jws] = acct!;
+      };
+      // First entitlement fetch hangs forever.
+      var hangFirstFetch = true;
+      core.onFetchWait = (_) {
+        if (hangFirstFetch) return Completer<void>().future;
+        return Future<void>.value();
+      };
+      c.markUnverifiedStoreOrder(
+        1,
+        orderId: 'tx-hung-ent',
+        productId: 'apple.pro_monthly',
+      );
+
+      await _pumpApp(tester, c);
+      final host = tester.element(find.byType(Scaffold).first);
+      unawaited(showAiSubscriptionDialog(host, c));
+      await _drainUi(tester);
+
+      final dialogRestoreButtons = find.descendant(
+        of: find.byType(DialogPane),
+        matching: find.ancestor(
+          of: find.text('恢复购买'),
+          matching: find.byType(AppButton),
+        ),
+      );
+      expect(dialogRestoreButtons, findsNWidgets(2));
+      await tester.tap(dialogRestoreButtons.first);
+      // Advance past both entitlement timeout (15s) and restore timeout (45s).
+      await tester.pump(const Duration(seconds: 20));
+      await tester.pump(const Duration(seconds: 30));
+      await _drainUi(tester);
+
+      // Unknown stayed unknown: store was not called, order still unverified, entitlement still null.
+      expect(restoreNativeCalls, 0);
+      expect(c.aiEntitlement, isNull);
+      expect(
+        c.unverifiedStoreOrdersFor(1).map((o) => o.orderId),
+        ['tx-hung-ent'],
+      );
+      expect(find.textContaining('其他账号'), findsNothing);
+      // Both 恢复购买 buttons (banner and dialog footer) must be enabled again!
+      for (final btn in tester.widgetList<AppButton>(dialogRestoreButtons)) {
+        expect(btn.onPress, isNotNull);
+      }
+
+      // Also enabled after switching to another account B.
+      c.accountUser = const AccountUserDto(id: 2);
+      c.aiEntitlement = AiEntitlementState(_entitlementJson(2));
+      c.notifyListeners();
+      await _drainUi(tester);
+      final footerRestoreB = find.descendant(
+        of: find.byType(DialogPane),
+        matching: find.ancestor(
+          of: find.text('恢复购买'),
+          matching: find.byType(AppButton),
+        ),
+      );
+      expect(tester.widget<AppButton>(footerRestoreB.first).onPress, isNotNull);
+
+      // Switch back to A (still null entitlement), network recovers -> next tap starts a fresh fetch and restores!
+      c.directSwitch(1, clearEntitlement: true);
+      hangFirstFetch = false;
+      final fetchesBeforeRetry = core.fetchCalls;
+      await _drainUi(tester);
+      await tester.tap(dialogRestoreButtons.first);
+      await _drainUi(tester, pumps: 12);
+
+      expect(core.fetchCalls, greaterThan(fetchesBeforeRetry));
+      expect(restoreNativeCalls, 1);
+      expect(credited['jws-hung-ent'], 1);
+      expect(finished, ['tx-hung-ent']);
+      expect(c.hasUnverifiedStoreOrders, isFalse);
+
+      // Direct service calls (restorePurchasesDetailed and purchase) also settle instead of hanging.
+      c.directSwitch(1, clearEntitlement: true);
+      hangFirstFetch = true;
+      final store = c.billingService as StoreBillingService;
+      Object? directRestoreErr;
+      var directRestoreSettled = false;
+      unawaited(
+        store.restorePurchasesDetailed().then(
+          (_) => directRestoreSettled = true,
+          onError: (Object e) {
+            directRestoreErr = e;
+            directRestoreSettled = true;
+          },
+        ),
+      );
+      await tester.pump(const Duration(seconds: 20));
+      await _drainUi(tester);
+      expect(directRestoreSettled, isTrue);
+      expect(directRestoreErr, isNotNull);
+
+      StorePurchaseResult? directPurchaseResult;
+      unawaited(
+        store.purchase('apple.pro_monthly').then((r) => directPurchaseResult = r),
+      );
+      await tester.pump(const Duration(seconds: 20));
+      await _drainUi(tester);
+      expect(directPurchaseResult, isNotNull);
+      expect(directPurchaseResult!.status, StorePurchaseStatus.error);
+
+      await _closeDialogs(tester);
+    },
+  );
+
+  testWidgets(
+    'round2 regression 1b: never-answering store restore ends restoreInFlight without dropping orders; payment sheet has no timeout',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      var restoreNativeCalls = 0;
+      final finished = <String>[];
+      final storeOrders = <Map<String, dynamic>>[
+        {
+          'status': 'purchased',
+          'productId': 'apple.pro_monthly',
+          'transactionId': 'tx-hung-store',
+          'signedTransaction': 'jws-hung-store',
+          'accountToken': _tokenFor(1, apple: true),
+        },
+      ];
+      Completer<Map<String, dynamic>>? purchaseSheet;
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'loadProducts':
+            return const [
+              {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+            ];
+          case 'restorePurchases':
+            restoreNativeCalls++;
+            if (restoreNativeCalls == 1) {
+              // First restore call to the store never answers.
+              return Completer<List<Map<String, dynamic>>>().future;
+            }
+            return List<Map<String, dynamic>>.from(storeOrders);
+          case 'purchase':
+            purchaseSheet = Completer<Map<String, dynamic>>();
+            return purchaseSheet!.future;
+          case 'finishTransaction':
+            final id = (call.arguments as Map)['transactionId'] as String;
+            finished.add(id);
+            storeOrders.removeWhere((o) => o['transactionId'] == id);
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      final credited = <String, int>{};
+      core.onVerifyApple = (jws, plan, acct) async {
+        credited[jws] = acct!;
+      };
+      c.markUnverifiedStoreOrder(
+        1,
+        orderId: 'tx-hung-store',
+        productId: 'apple.pro_monthly',
+      );
+
+      await _pumpApp(tester, c);
+      final host = tester.element(find.byType(Scaffold).first);
+      unawaited(showAiSubscriptionDialog(host, c));
+      await _drainUi(tester);
+
+      final dialogRestoreButtons = find.descendant(
+        of: find.byType(DialogPane),
+        matching: find.ancestor(
+          of: find.text('恢复购买'),
+          matching: find.byType(AppButton),
+        ),
+      );
+      await tester.tap(dialogRestoreButtons.first);
+      await tester.pump(const Duration(seconds: 50));
+      await _drainUi(tester);
+
+      // restoreInFlight must end: both 恢复购买 buttons enabled, order still marked unverified.
+      expect(restoreNativeCalls, 1);
+      expect(
+        c.unverifiedStoreOrdersFor(1).map((o) => o.orderId),
+        ['tx-hung-store'],
+      );
+      for (final btn in tester.widgetList<AppButton>(dialogRestoreButtons)) {
+        expect(btn.onPress, isNotNull);
+      }
+
+      // Second tap starts a new restore and succeeds.
+      await tester.tap(dialogRestoreButtons.first);
+      await _drainUi(tester, pumps: 12);
+      expect(restoreNativeCalls, 2);
+      expect(credited['jws-hung-store'], 1);
+      expect(finished, ['tx-hung-store']);
+      expect(c.hasUnverifiedStoreOrders, isFalse);
+
+      // Payment sheet itself has NO timeout: waiting 10 minutes still completes cleanly.
+      final store = c.billingService as StoreBillingService;
+      StorePurchaseResult? longSheetResult;
+      unawaited(
+        store
+            .purchase('apple.pro_monthly')
+            .then((r) => longSheetResult = r),
+      );
+      await _drainUi(tester);
+      expect(purchaseSheet, isNotNull);
+      await tester.pump(const Duration(minutes: 10));
+      expect(longSheetResult, isNull);
+      purchaseSheet!.complete({
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-slow-user',
+        'signedTransaction': 'jws-slow-user',
+        'accountToken': _tokenFor(1, apple: true),
+      });
+      await _drainUi(tester, pumps: 12);
+      expect(longSheetResult?.status, StorePurchaseStatus.verified);
+      expect(credited['jws-slow-user'], 1);
+      expect(finished, contains('tx-slow-user'));
+
+      await _closeDialogs(tester);
+    },
+  );
+
+  testWidgets(
+    'round2 regression 1c: late store restore answer is still processed for the account it belongs to',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      var lateRestore = Completer<List<Map<String, dynamic>>>();
+      final finished = <String>[];
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'loadProducts':
+            return const [
+              {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+            ];
+          case 'restorePurchases':
+            return lateRestore.future;
+          case 'finishTransaction':
+            finished.add('${(call.arguments as Map)['transactionId']}');
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      final credited = <String, int>{};
+      core.onVerifyApple = (jws, plan, acct) async {
+        credited[jws] = acct!;
+      };
+
+      // (1) Same account A: restore times out (re-enabling 恢复购买), then store answers late -> verified & finished.
+      c.markUnverifiedStoreOrder(
+        1,
+        orderId: 'tx-late-same',
+        productId: 'apple.pro_monthly',
+      );
+      await _pumpApp(tester, c);
+      final host = tester.element(find.byType(Scaffold).first);
+      unawaited(showAiSubscriptionDialog(host, c));
+      await _drainUi(tester);
+
+      final restoreBtns = find.descendant(
+        of: find.byType(DialogPane),
+        matching: find.ancestor(
+          of: find.text('恢复购买'),
+          matching: find.byType(AppButton),
+        ),
+      );
+      await tester.tap(restoreBtns.first);
+      await tester.pump(const Duration(seconds: 50));
+      await _drainUi(tester);
+      expect(tester.widget<AppButton>(restoreBtns.first).onPress, isNotNull);
+      expect(c.hasUnverifiedStoreOrders, isTrue);
+
+      lateRestore.complete([
+        {
+          'status': 'purchased',
+          'productId': 'apple.pro_monthly',
+          'transactionId': 'tx-late-same',
+          'signedTransaction': 'jws-late-same',
+          'accountToken': _tokenFor(1, apple: true),
+        },
+      ]);
+      await _drainUi(tester, pumps: 12);
+      expect(credited['jws-late-same'], 1);
+      expect(finished, ['tx-late-same']);
+      expect(c.hasUnverifiedStoreOrders, isFalse);
+
+      // (2) Account switched A -> B after timeout, before late store answer arrives:
+      //     A's order is marked unverified for A (never dropped, never credited to B, never finished).
+      lateRestore = Completer<List<Map<String, dynamic>>>();
+      final store = c.billingService as StoreBillingService;
+      Object? timeoutErr;
+      unawaited(
+        store.restorePurchasesDetailed().then(
+          (_) {},
+          onError: (Object e) => timeoutErr = e,
+        ),
+      );
+      await tester.pump(const Duration(seconds: 50));
+      await _drainUi(tester);
+      expect(timeoutErr, isNotNull);
+
+      c.accountUser = const AccountUserDto(id: 2);
+      c.aiEntitlement = AiEntitlementState(_entitlementJson(2));
+      c.notifyListeners();
+      await _drainUi(tester);
+
+      lateRestore.complete([
+        {
+          'status': 'purchased',
+          'productId': 'apple.pro_monthly',
+          'transactionId': 'tx-late-switched-A',
+          'signedTransaction': 'jws-late-switched-A',
+          'accountToken': _tokenFor(1, apple: true),
+        },
+      ]);
+      await _drainUi(tester, pumps: 12);
+      expect(
+        c.unverifiedStoreOrdersFor(1).map((o) => o.orderId),
+        contains('tx-late-switched-A'),
+      );
+      expect(c.unverifiedStoreOrdersFor(2), isEmpty);
+      expect(credited.containsKey('jws-late-switched-A'), isFalse);
+      expect(finished, isNot(contains('tx-late-switched-A')));
+
+      await _closeDialogs(tester);
+    },
+  );
+
+  testWidgets(
+    'round2 regression 2 (finding 3): ensureAiEntitlementLoaded waits for newest refresh of same account when superseded',
+    (tester) async {
+      final core = _BillingMockCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const apple = MethodChannel('keytao/billing/apple');
+      final finished = <String>[];
+      messenger.setMockMethodCallHandler(apple, (call) async {
+        switch (call.method) {
+          case 'restorePurchases':
+            return [
+              {
+                'status': 'purchased',
+                'productId': 'apple.pro_monthly',
+                'transactionId': 'tx-superseded',
+                'signedTransaction': 'jws-superseded',
+                'accountToken': _tokenFor(1, apple: true),
+              },
+            ];
+          case 'finishTransaction':
+            finished.add('${(call.arguments as Map)['transactionId']}');
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+      final c = _OwnerTestController(
+        channel: BillingChannel.appStore,
+        platform: BridgePlatform.ios,
+        initialAccount: 1,
+        loadEntitlement: false,
+      );
+      addTearDown(() {
+        c.billingService.dispose();
+        c.dispose();
+      });
+      core.currentAccountId = () => c.accountUser?.id ?? 0;
+      final credited = <String, int>{};
+      core.onVerifyApple = (jws, plan, acct) async {
+        credited[jws] = acct!;
+      };
+
+      final fetchGates = <Completer<void>>[];
+      var gatedFetches = 2;
+      core.onFetchWait = (_) {
+        if (fetchGates.length < gatedFetches) {
+          final gate = Completer<void>();
+          fetchGates.add(gate);
+          return gate.future;
+        }
+        return Future<void>.value();
+      };
+
+      // (a) Flight 1 starts -> restore joins Flight 1 -> Flight 2 supersedes Flight 1 -> Flight 1 finishes BEFORE Flight 2 -> Flight 2 succeeds.
+      unawaited(c.refreshAiEntitlement());
+      await tester.pump();
+      expect(fetchGates.length, 1);
+
+      final store = c.billingService as StoreBillingService;
+      final restoreFuture = store.restorePurchasesDetailed();
+      await tester.pump();
+
+      unawaited(c.refreshAiEntitlement());
+      await tester.pump();
+      expect(fetchGates.length, 2);
+
+      // Flight 1 returns first (superseded); Flight 2 returns second (succeeds).
+      fetchGates[0].complete();
+      await tester.pump();
+      fetchGates[1].complete();
+      final report = await restoreFuture;
+
+      expect(report.restored, 1);
+      expect(credited['jws-superseded'], 1);
+      expect(finished, ['tx-superseded']);
+
+      // (b) Flight 1 hangs forever -> ensureAiEntitlementLoaded joins it -> Flight 2 starts and succeeds -> resolves immediately without waiting for timeout.
+      c.directSwitch(1, clearEntitlement: true);
+      fetchGates.clear();
+      gatedFetches = 2;
+      unawaited(c.refreshAiEntitlement());
+      await tester.pump();
+      expect(fetchGates.length, 1);
+
+      var ensureDone = false;
+      unawaited(c.ensureAiEntitlementLoaded().then((_) => ensureDone = true));
+      await tester.pump();
+
+      unawaited(c.refreshAiEntitlement());
+      await tester.pump();
+      expect(fetchGates.length, 2);
+      fetchGates[1].complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(ensureDone, isTrue);
+      expect(c.aiEntitlementFor(1), isNotNull);
+    },
+  );
 }

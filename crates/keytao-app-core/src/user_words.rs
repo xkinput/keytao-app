@@ -1238,12 +1238,27 @@ impl Dictionary {
     }
 }
 
+fn canonical_scheme(scheme: &str) -> &str {
+    match scheme {
+        "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
+        _ => scheme,
+    }
+}
+
+fn is_active_scheme(core: &Core, scheme: &str, root: &Path) -> bool {
+    let active = keytao_core::RuntimeDirs::active_package_key(root)
+        .or_else(|| core.state().active_scheme);
+    let active = active.as_deref().unwrap_or("keytao");
+    canonical_scheme(active) == canonical_scheme(scheme)
+}
+
 pub fn list_user_words(core: &Core, scheme: &str, root: &Path) -> Result<Vec<UserWord>, CoreError> {
     let mut state = core
         .user_words
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    read_user_words_locked(core, &mut state, scheme, root).map(|(_, entries)| entries)
+    let create = is_active_scheme(core, scheme, root);
+    read_user_words_locked_opt(core, &mut state, scheme, root, create).map(|(_, entries)| entries)
 }
 
 pub(crate) fn read_user_words_locked(
@@ -1252,11 +1267,34 @@ pub(crate) fn read_user_words_locked(
     scheme: &str,
     root: &Path,
 ) -> Result<(Vec<u8>, Vec<UserWord>), CoreError> {
+    read_user_words_locked_opt(core, state, scheme, root, true)
+}
+
+fn read_user_words_locked_opt(
+    core: &Core,
+    state: &mut UserWordsState,
+    scheme: &str,
+    root: &Path,
+    create: bool,
+) -> Result<(Vec<u8>, Vec<UserWord>), CoreError> {
     let package = package_data(state, core, scheme)?;
     if package.user_name.is_none() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let content = fs::read(user_path(core, &package, root, true)?)?;
+    let path = user_path(core, &package, root, create)?;
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+            let entries = if matches!(scheme, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl")
+            {
+                read_user_word_removals(root)?
+            } else {
+                Vec::new()
+            };
+            return Ok((Vec::new(), entries));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
     let entries = user_entries(&content, scheme, root)?;
     Ok((content, entries))
 }
@@ -1663,8 +1701,15 @@ pub fn update_user_word(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let package = package_data(&mut state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
-    let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
+    let path = user_path(core, &package, root, false)?;
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Other("Stale user word; reload the list".into()));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let mut dictionary = Dictionary::parse(&content)?;
     let line = resolve_user_word_line(
         &dictionary,
         id,
@@ -1727,8 +1772,15 @@ pub(crate) fn delete_user_word_locked(
     expected_remove: bool,
 ) -> Result<(), CoreError> {
     let package = package_data(state, core, scheme)?;
-    let path = user_path(core, &package, root, true)?;
-    let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
+    let path = user_path(core, &package, root, false)?;
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Other("Stale user word; reload the list".into()));
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let mut dictionary = Dictionary::parse(&content)?;
     let line = resolve_user_word_line(
         &dictionary,
         id,
@@ -3298,5 +3350,110 @@ mod tests {
         assert!(!ignore_android_fchmod_error(&std::io::Error::from(
             std::io::ErrorKind::InvalidInput
         )));
+    }
+
+    #[test]
+    fn list_user_words_creates_no_file_in_read_only_folder() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "xmjd",
+            &[(
+                "xmjd6.extended.dict.yaml",
+                "---\nname: xmjd6.extended\nimport_tables: [xmjd6.user]\n...\n",
+            )],
+        );
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("readonly-root");
+        fs::create_dir_all(&root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(root.clone())
+        };
+
+        core.update_state(|state| state.active_scheme = Some("keytao".into()))
+            .unwrap();
+        assert!(list_user_words(&core, "xmjd", &root).unwrap().is_empty());
+        assert!(!root.join("xmjd6.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+
+        core.update_state(|state| state.active_scheme = Some("xmjd".into()))
+            .unwrap();
+        assert!(list_user_words(&core, "keytao", &root).unwrap().is_empty());
+        assert!(!root.join("keytao.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn update_and_delete_create_no_file_when_missing() {
+        let (dir, core) = fixture();
+        package(
+            &core,
+            "keytao",
+            &[(
+                "keytao.extended.dict.yaml",
+                "---\nname: keytao.extended\nimport_tables: [keytao.user]\n...\n",
+            )],
+        );
+        let root = dir.path().join("readonly-missing");
+        fs::create_dir_all(&root).unwrap();
+
+        #[cfg(unix)]
+        struct RestoreMode(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreMode(root.clone())
+        };
+
+        let update_err = update_user_word(
+            &core,
+            "keytao",
+            &root,
+            0,
+            "词1",
+            "c1",
+            None,
+            false,
+            "词2",
+            "c2",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(update_err.contains("Stale user word"), "{update_err}");
+        let delete_err = delete_user_word(&core, "keytao", &root, 0, "词1", "c1", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(delete_err.contains("Stale user word"), "{delete_err}");
+        assert!(!root.join("keytao.user.dict.yaml").exists());
+        assert!(!root.join(USER_WORDS_LOCK_FILE).exists());
     }
 }
