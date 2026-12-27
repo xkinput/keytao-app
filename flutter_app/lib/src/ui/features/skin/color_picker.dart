@@ -97,7 +97,7 @@ class _SwatchPainter extends CustomPainter {
       ..save()
       ..clipPath(Path()..addOval(Offset.zero & size));
     if (color case final color?) {
-      if (color.a < 1) {
+      if (color.a > 0 && color.a < 1) {
         // What shows through a translucent colour.
         const cell = 4.0;
         canvas.drawColor(const Color(0xFFFFFFFF), BlendMode.srcOver);
@@ -110,7 +110,7 @@ class _SwatchPainter extends CustomPainter {
           }
         }
       }
-      canvas.drawColor(color, BlendMode.srcOver);
+      if (color.a > 0) canvas.drawColor(color, BlendMode.srcOver);
     } else {
       canvas.drawLine(
         size.bottomLeft(Offset.zero),

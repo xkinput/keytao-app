@@ -449,14 +449,11 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   /// As in [PageSection], but a long name of a theme does not make it higher:
   /// the cards below would move when a theme is applied.
   Widget _header(BuildContext context) {
-    final page = widget.quickSwitch;
     final name = Text(
       _current?.name ?? ' ',
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: page
-          ? AppType.caption.copyWith(color: AppPalette.of(context).muted)
-          : AppType.title,
+      style: AppType.caption.copyWith(color: AppPalette.of(context).muted),
     );
     return Row(
       spacing: AppSpace.s8,
@@ -465,12 +462,11 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // A dialog has its own title.
               Semantics(
                 header: true,
-                child: page ? const Text('输入主题', style: AppType.title) : name,
+                child: const Text('输入主题', style: AppType.title),
               ),
-              if (page) name,
+              name,
             ],
           ),
         ),

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart' show Slider;
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
@@ -423,6 +424,42 @@ Future<void> _states(_Skin skin) async {
 Future<void> _editor(_Skin skin) async {
   final s = skin.s, tester = skin.tester;
   Future<void> other() => skin.text(s.phone ? 'PC' : '移动端');
+  Future<void> pickColor(String label, String hex) async {
+    await skin.tap(find.text(label));
+    final input = find.descendant(
+      of: find.byKey(const ValueKey('theme-color-popup')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(input, hex);
+    await s.settle();
+    await skin.text('应用');
+  }
+
+  Future<void> pickStop(String label, String hex) async {
+    await skin.press(label);
+    final input = find.descendant(
+      of: find.byKey(const ValueKey('theme-color-popup')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(input, hex);
+    await s.settle();
+    await skin.text('应用');
+  }
+
+  Future<void> editBothModes(Future<void> Function(bool dark) body) async {
+    await body(false);
+    if (!skin.wide) {
+      s.scroll.jumpTo(0);
+      await s.settle();
+    }
+    await skin.text('深色');
+    await body(true);
+    if (!skin.wide) {
+      s.scroll.jumpTo(0);
+      await s.settle();
+    }
+    await skin.text('浅色');
+  }
 
   await skin.editor();
   await s.shoot('skin-theme-editor');
@@ -437,14 +474,38 @@ Future<void> _editor(_Skin skin) async {
 
   if (!s.phone) await other();
   await skin.category('功能键');
-  await s.shoot('skin-editor-colours');
-  await skin.category('背景与纹理');
-  await skin.text('双色');
-  await skin.press('键盘纹理');
-  await skin.text('点阵');
+  await editBothModes((dark) async {
+    await pickColor('功能键底色', dark ? '#1F4F48' : '#CFE7E2');
+    await pickColor('回车底色', '#0F9F8F');
+  });
   s.scroll.jumpTo(0);
+  await s.settle();
+  await s.shoot('skin-editor-colours');
+
+  await skin.editor();
+  if (!s.phone) await other();
+  await skin.category('背景与纹理');
+  await editBothModes((dark) async {
+    await skin.text('双色');
+    await pickStop('键盘渐变 1', dark ? '#2A1C30' : '#FDF1E6');
+    await pickStop('键盘渐变 2', dark ? '#141B33' : '#F8DCE4');
+    final slider = find.descendant(
+      of: sliderOf('键盘渐变方向'),
+      matching: find.byType(Slider),
+    );
+    await tester.ensureVisible(slider);
+    await s.settle();
+    final box = tester.getRect(slider);
+    await tester.tapAt(Offset(box.left + box.width * (160 / 360), box.center.dy));
+    await s.settle();
+    await skin.press('键盘纹理');
+    await skin.text('点阵');
+  });
+  s.scroll.jumpTo(0);
+  await s.settle();
   await s.shoot('skin-editor-background');
   await s.shootFull('skin-editor-background-full');
+
   await skin.editor();
   if (!s.phone) await other();
   await skin.category('动效与特效');
@@ -459,8 +520,9 @@ Future<void> _editor(_Skin skin) async {
   await skin.editor();
   if (s.phone) await other();
   await skin.category('面板');
-  await skin.press('面板阴影');
+  await editBothModes((_) => pickColor('面板边框', '#0F9F8F'));
   s.scroll.jumpTo(0);
+  await s.settle();
   await s.shoot('skin-editor-panel');
   await skin.editor();
   if (s.phone) await other();
@@ -470,19 +532,45 @@ Future<void> _editor(_Skin skin) async {
   await s.shoot('skin-editor-candidate');
   await skin.category('翻页按钮');
   await s.shoot('skin-editor-paging');
+
+  await skin.editor();
   await tester.enterText(find.byType(EditableText), '圆角');
+  await s.settle();
   await s.shoot('skin-editor-search');
   await tester.enterText(find.byType(EditableText), '透明度调节');
+  await s.settle();
   await s.shoot('skin-editor-nothing');
 
   await skin.editor();
-  await skin.category(s.phone ? '全局与按键' : '全局与布局');
+  if (!s.phone) await other();
+  final enterKey = find.byWidgetPredicate(
+    (widget) =>
+        widget.key is ValueKey<String> &&
+        const {
+          'keyboard-preview-key-换行',
+          'keyboard-preview-key-发送',
+          'keyboard-preview-key-↵',
+        }.contains((widget.key! as ValueKey<String>).value),
+  );
+  final enterBox = tester.getRect(enterKey.last);
+  await tester.tapAt(enterBox.topLeft + const Offset(4, 4));
+  await s.settle();
+  await s.shoot('skin-editor-pick');
+
+  await skin.editor();
+  if (!s.phone) await other();
+  await skin.category('全局与按键');
+  await pickColor('强调色', '#DB2777');
   await skin.tap(find.text('强调色'));
   await s.shoot('skin-editor-colour');
 
   await skin.editor(setUp: (app) => app.core.failing = 'update');
-  await skin.category(s.phone ? '候选栏' : '面板');
-  await skin.press(s.phone ? '显示注释' : '面板阴影');
+  await skin.category(s.phone ? '全局与按键' : '面板');
+  if (s.phone) {
+    await pickColor('强调色', '#16A34A');
+  } else {
+    await skin.press('面板阴影');
+  }
   await skin.text('保存');
   await s.shoot('skin-editor-refused');
   await skin.press('返回');
@@ -494,6 +582,6 @@ Future<void> _editor(_Skin skin) async {
   await skin.text('切换主题');
   await s.shoot('skin-editor-library');
 
-  await skin.editor(setUp: (app) => app.editorError = '主题文件第 12 行格式不正确');
+  await skin.editor(setUp: (app) => app.editorError = 'theme.yaml 第 12 行格式不正确');
   await s.shoot('skin-editor-fail');
 }

@@ -187,8 +187,7 @@ class _ColorPaneState extends State<_ColorPane> {
     if (text == 'transparent') {
       _color = _color.withAlpha(0);
     } else {
-      final next = HSVColor.fromColor(parseAccentColor(text));
-      _color = text.length == 9 ? next : next.withAlpha(_color.alpha);
+      _color = HSVColor.fromColor(parseAccentColor(text));
     }
     widget.onPreview?.call(_hex);
   }
@@ -524,7 +523,7 @@ class _ColorSliderState extends State<_ColorSlider> {
               focused: _focus.hasFocus,
               style: focusRing(context, AppRadius.sm),
               child: SizedBox(
-                height: density.isTouch ? 44 : 24,
+                height: density.isTouch ? 44 : 32,
                 child: SliderTheme(
                   data: SliderThemeData(
                     trackHeight: 4,
@@ -552,10 +551,26 @@ class _ColorSliderState extends State<_ColorSlider> {
   }
 }
 
-class _ColorTrack extends SliderTrackShape with BaseSliderTrackShape {
+class _ColorTrack extends SliderTrackShape {
   _ColorTrack(this.colors, this.line);
   final List<Color> colors;
   final Color line;
+
+  static const _thumb = 20.0;
+
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) => Rect.fromLTWH(
+    offset.dx + _thumb / 2,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
+    parentBox.size.width - _thumb,
+    sliderTheme.trackHeight!,
+  );
 
   @override
   void paint(
@@ -575,13 +590,14 @@ class _ColorTrack extends SliderTrackShape with BaseSliderTrackShape {
       offset: offset,
       sliderTheme: sliderTheme,
     );
+    final rect = Rect.fromLTRB(
+      offset.dx,
+      thumb.top,
+      offset.dx + parentBox.size.width,
+      thumb.bottom,
+    );
     final shape = RRect.fromRectAndRadius(
-      Rect.fromLTRB(
-        offset.dx,
-        thumb.top,
-        offset.dx + parentBox.size.width,
-        thumb.bottom,
-      ),
+      rect,
       const Radius.circular(AppRadius.full),
     );
     if (colors.any((color) => color.a < 1)) {
@@ -589,7 +605,7 @@ class _ColorTrack extends SliderTrackShape with BaseSliderTrackShape {
     }
     context.canvas.drawRRect(
       shape,
-      Paint()..shader = LinearGradient(colors: colors).createShader(thumb),
+      Paint()..shader = LinearGradient(colors: colors).createShader(rect),
     );
   }
 }
