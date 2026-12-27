@@ -33,7 +33,7 @@ class InputPage extends StatelessWidget {
       children: [
         CurrentSchemeCard(controller: c),
         if (c.userWordsReport != null || c.userWordsReportError != null)
-          UserWordsNotice(controller: c),
+          UserWordsNotice(controller: c, includeScheme: true),
         TryOut(controller: c),
         // After a failed start only what is installed can be opened from here.
         if (c.startupError == null || c.installedPackages.isNotEmpty)

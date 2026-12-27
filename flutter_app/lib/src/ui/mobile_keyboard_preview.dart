@@ -1935,127 +1935,149 @@ class MobileKeyboardPreview extends StatelessWidget {
                     spacing: 6,
                     children: [
                       Expanded(
-                        child: UnconstrainedBox(
-                          alignment: AlignmentDirectional.centerStart,
-                          constrainedAxis: Axis.vertical,
-                          clipBehavior: Clip.hardEdge,
-                          child: Row(
-                            spacing: 6,
-                            children: [
-                              for (
-                                var index = 0;
-                                index < previewCandidates.length;
-                                index++
-                              )
-                                divided(
-                                  index,
-                                  edit(
-                                    CustomPaint(
-                                      foregroundPainter: index == 0
-                                          ? themePreviewCandidateIndicator(
-                                              candidateBar['selectedIndicatorColor'],
-                                              _metric(candidateBar, 'paddingX'),
-                                            )
-                                          : null,
-                                      child: Container(
-                                        key: ValueKey(
-                                          'mobile-candidate-preview-item-$index',
-                                        ),
-                                        height: candidateHeight,
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: _metric(
-                                            candidateBar,
-                                            'paddingX',
-                                          ),
-                                          vertical: alignStackedRow ? 3 : 0,
-                                        ),
-                                        decoration: _KeySurfaceDecoration(
-                                          color:
-                                              index == 0 &&
-                                                  selectedGradient != null
-                                              ? null
-                                              : _color(
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: (bounds) {
+                            const fadeWidth = 18.0;
+                            final fadeStart = bounds.width <= fadeWidth
+                                ? 0.0
+                                : (bounds.width - fadeWidth) / bounds.width;
+                            return LinearGradient(
+                              begin: Alignment.centerLeft,
+                              end: Alignment.centerRight,
+                              colors: const [
+                                Color(0xFF000000),
+                                Color(0xFF000000),
+                                Color(0x00000000),
+                              ],
+                              stops: [0.0, fadeStart, 1.0],
+                            ).createShader(bounds);
+                          },
+                          child: UnconstrainedBox(
+                            alignment: AlignmentDirectional.centerStart,
+                            constrainedAxis: Axis.vertical,
+                            clipBehavior: Clip.hardEdge,
+                            child: Row(
+                              spacing: 6,
+                              children: [
+                                for (
+                                  var index = 0;
+                                  index < previewCandidates.length;
+                                  index++
+                                )
+                                  divided(
+                                    index,
+                                    edit(
+                                      CustomPaint(
+                                        foregroundPainter: index == 0
+                                            ? themePreviewCandidateIndicator(
+                                                candidateBar['selectedIndicatorColor'],
+                                                _metric(
                                                   candidateBar,
-                                                  index == 0
-                                                      ? 'selectedBackground'
-                                                      : 'itemBackground',
+                                                  'paddingX',
                                                 ),
-                                          gradient: index == 0
-                                              ? selectedGradient
-                                              : null,
-                                          borderRadius: BorderRadius.circular(
-                                            _metric(
+                                              )
+                                            : null,
+                                        child: Container(
+                                          key: ValueKey(
+                                            'mobile-candidate-preview-item-$index',
+                                          ),
+                                          height: candidateHeight,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: _metric(
                                               candidateBar,
-                                              'cornerRadius',
+                                              'paddingX',
                                             ),
+                                            vertical: alignStackedRow ? 3 : 0,
                                           ),
-                                          shadows: index == 0
-                                              ? surfaceShadow
-                                              : null,
-                                        ),
-                                        foregroundDecoration: BoxDecoration(
-                                          border:
-                                              themePreviewBorder(
-                                                switch (candidateField) {
-                                                  'itemBackground' ||
-                                                  'borderColor' ||
-                                                  'borderWidth' =>
-                                                    index == 1 ||
-                                                        previewCandidates
-                                                                .length ==
-                                                            1,
-                                                  'selectedBackground' ||
-                                                  'selectedBorderColor' ||
-                                                  'selectedBorderWidth' ||
-                                                  'cornerRadius' ||
-                                                  'paddingX' ||
-                                                  'inlineGap' ||
-                                                  'commentPosition' =>
-                                                    index == 0,
-                                                  _ => index == 0 && path == 'common.accentColor',
-                                                },
-                                              ) ??
-                                              Border.all(
-                                                color: _color(
-                                                  candidateBar,
-                                                  index == 0
-                                                      ? 'selectedBorderColor'
-                                                      : 'borderColor',
-                                                ),
-                                                width: _metric(
-                                                  candidateBar,
-                                                  index == 0
-                                                      ? 'selectedBorderWidth'
-                                                      : 'borderWidth',
-                                                ),
-                                                style:
-                                                    _metric(
-                                                          candidateBar,
-                                                          index == 0
-                                                              ? 'selectedBorderWidth'
-                                                              : 'borderWidth',
-                                                        ) >
-                                                        0
-                                                    ? BorderStyle.solid
-                                                    : BorderStyle.none,
+                                          decoration: _KeySurfaceDecoration(
+                                            color:
+                                                index == 0 &&
+                                                    selectedGradient != null
+                                                ? null
+                                                : _color(
+                                                    candidateBar,
+                                                    index == 0
+                                                        ? 'selectedBackground'
+                                                        : 'itemBackground',
+                                                  ),
+                                            gradient: index == 0
+                                                ? selectedGradient
+                                                : null,
+                                            borderRadius: BorderRadius.circular(
+                                              _metric(
+                                                candidateBar,
+                                                'cornerRadius',
                                               ),
-                                          borderRadius: BorderRadius.circular(
-                                            _metric(
-                                              candidateBar,
-                                              'cornerRadius',
+                                            ),
+                                            shadows: index == 0
+                                                ? surfaceShadow
+                                                : null,
+                                          ),
+                                          foregroundDecoration: BoxDecoration(
+                                            border:
+                                                themePreviewBorder(
+                                                  switch (candidateField) {
+                                                    'itemBackground' ||
+                                                    'borderColor' ||
+                                                    'borderWidth' =>
+                                                      index == 1 ||
+                                                          previewCandidates
+                                                                  .length ==
+                                                              1,
+                                                    'selectedBackground' ||
+                                                    'selectedBorderColor' ||
+                                                    'selectedBorderWidth' ||
+                                                    'cornerRadius' ||
+                                                    'paddingX' ||
+                                                    'inlineGap' ||
+                                                    'commentPosition' =>
+                                                      index == 0,
+                                                    _ => index == 0 && path == 'common.accentColor',
+                                                  },
+                                                ) ??
+                                                Border.all(
+                                                  color: _color(
+                                                    candidateBar,
+                                                    index == 0
+                                                        ? 'selectedBorderColor'
+                                                        : 'borderColor',
+                                                  ),
+                                                  width: _metric(
+                                                    candidateBar,
+                                                    index == 0
+                                                        ? 'selectedBorderWidth'
+                                                        : 'borderWidth',
+                                                  ),
+                                                  style:
+                                                      _metric(
+                                                            candidateBar,
+                                                            index == 0
+                                                                ? 'selectedBorderWidth'
+                                                                : 'borderWidth',
+                                                          ) >
+                                                          0
+                                                      ? BorderStyle.solid
+                                                      : BorderStyle.none,
+                                                ),
+                                            borderRadius: BorderRadius.circular(
+                                              _metric(
+                                                candidateBar,
+                                                'cornerRadius',
+                                              ),
                                             ),
                                           ),
+                                          child: candidateContents(index),
                                         ),
-                                        child: candidateContents(index),
                                       ),
+                                      index == 0
+                                          ? '${candidatePath}selectedBackground'
+                                          : '${candidatePath}itemBackground',
+                                      '候选底色',
                                     ),
-                                    index == 0
-                                        ? '${candidatePath}selectedBackground'
-                                        : '${candidatePath}itemBackground',
-                                    '候选底色',
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
