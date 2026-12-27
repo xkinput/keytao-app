@@ -303,7 +303,9 @@ class _Note extends StatelessWidget {
       Expanded(
         child: Semantics(
           liveRegion: true,
-          child: Text(text, style: AppType.body.copyWith(color: color)),
+          child: SelectionArea(
+            child: Text(text, style: AppType.body.copyWith(color: color)),
+          ),
         ),
       ),
     ],

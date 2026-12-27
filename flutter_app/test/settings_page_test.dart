@@ -258,6 +258,25 @@ void main() {
     );
   }
 
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.linux]) {
+    testWidgets('${platform.name} lets the text of its card be copied', (
+      tester,
+    ) async {
+      final c = _Controller(platform);
+      await _pump(tester, c, size: const Size(1000, 900));
+      final text = platform == BridgePlatform.macOs
+          ? c.macosIme!.appPath!
+          : c.linuxIme!.command;
+      expect(
+        find.ancestor(
+          of: find.text(text),
+          matching: find.byType(SelectionArea),
+        ),
+        findsOneWidget,
+      );
+    });
+  }
+
   testWidgets('keyboard defaults come back only after a confirmation', (
     tester,
   ) async {

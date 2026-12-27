@@ -180,7 +180,13 @@ void main() {
     c.pending!.complete();
     c.pending = null;
     await tester.pumpAndSettle();
-    expect(find.text('用户名或密码错误。'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('用户名或密码错误。'),
+        matching: find.byType(SelectionArea),
+      ),
+      findsOneWidget,
+    );
 
     await tester.enterText(find.byType(TextField).last, 'right');
     await tester.testTextInput.receiveAction(TextInputAction.done);

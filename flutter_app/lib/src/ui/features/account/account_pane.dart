@@ -86,7 +86,9 @@ class AccountPane extends StatelessWidget {
             ],
           ),
           if (c.accountError case final error?)
-            NoticeBanner(tone: Tone.error, title: error),
+            SelectionArea(
+              child: NoticeBanner(tone: Tone.error, title: error),
+            ),
           AiCurrentPlanCard(controller: c, showUsage: true),
           _Stats(key: ValueKey(user.id), controller: c),
         ],

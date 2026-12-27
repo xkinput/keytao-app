@@ -187,27 +187,30 @@ class _ImeCard extends StatelessWidget {
   final List<String> errors;
   final List<Widget> children;
 
+  // Paths, the command and messages can be copied.
   @override
-  Widget build(BuildContext context) => AppCard(
-    look: CardLook.hero,
-    leading: const IconTile.icon(AppIcons.keyboard),
-    title: title,
-    description: description,
-    trailing: [
-      ?status,
-      if (onRecheck != null)
-        AppIconButton(
-          AppIcons.refresh,
-          label: AppStrings.recheck,
-          busy: rechecking,
-          onPress: rechecking ? null : onRecheck,
-        ),
-    ],
-    children: [
-      ...children,
-      for (final error in errors) _Message(error, error: true),
-      _EngineRow(controller),
-    ],
+  Widget build(BuildContext context) => SelectionArea(
+    child: AppCard(
+      look: CardLook.hero,
+      leading: const IconTile.icon(AppIcons.keyboard),
+      title: title,
+      description: description,
+      trailing: [
+        ?status,
+        if (onRecheck != null)
+          AppIconButton(
+            AppIcons.refresh,
+            label: AppStrings.recheck,
+            busy: rechecking,
+            onPress: rechecking ? null : onRecheck,
+          ),
+      ],
+      children: [
+        ...children,
+        for (final error in errors) _Message(error, error: true),
+        _EngineRow(controller),
+      ],
+    ),
   );
 }
 
@@ -380,32 +383,30 @@ class _Paths extends StatelessWidget {
       decoration: BoxDecoration(
         border: Border(top: BorderSide(color: palette.line)),
       ),
-      child: SelectionArea(
-        child: Table(
-          columnWidths: const {0: IntrinsicColumnWidth(), 1: FlexColumnWidth()},
-          children: [
-            for (final (index, MapEntry(key: name, value: path))
-                in paths.entries.indexed)
-              TableRow(
-                children: [
-                  Padding(
-                    padding: EdgeInsets.only(
-                      top: index == 0 ? 0 : AppSpace.s4,
-                      right: AppSpace.s12,
-                    ),
-                    child: Text(
-                      name,
-                      style: AppType.body.copyWith(color: palette.muted),
-                    ),
+      child: Table(
+        columnWidths: const {0: IntrinsicColumnWidth(), 1: FlexColumnWidth()},
+        children: [
+          for (final (index, MapEntry(key: name, value: path))
+              in paths.entries.indexed)
+            TableRow(
+              children: [
+                Padding(
+                  padding: EdgeInsets.only(
+                    top: index == 0 ? 0 : AppSpace.s4,
+                    right: AppSpace.s12,
                   ),
-                  Padding(
-                    padding: EdgeInsets.only(top: index == 0 ? 0 : AppSpace.s4),
-                    child: Text(path, style: AppType.body),
+                  child: Text(
+                    name,
+                    style: AppType.body.copyWith(color: palette.muted),
                   ),
-                ],
-              ),
-          ],
-        ),
+                ),
+                Padding(
+                  padding: EdgeInsets.only(top: index == 0 ? 0 : AppSpace.s4),
+                  child: Text(path, style: AppType.body),
+                ),
+              ],
+            ),
+        ],
       ),
     );
   }

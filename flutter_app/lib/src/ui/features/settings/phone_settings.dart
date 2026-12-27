@@ -123,7 +123,11 @@ class PhoneSettings extends StatelessWidget {
           children: [
             SettingTile.action(
               key: const ValueKey('settings-about'),
-              leading: const IconTile.icon(AppIcons.infoCircle),
+              // As high as the rows with a second line.
+              leading: const Padding(
+                padding: EdgeInsets.symmetric(vertical: AppSpace.s8),
+                child: IconTile.icon(AppIcons.infoCircle),
+              ),
               label: '关于 KeyTao',
               value: 'v${c.info.appVersion}',
               onPress: () => openAbout(context, c),
