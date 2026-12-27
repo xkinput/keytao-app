@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -293,10 +294,22 @@ class _DictionaryEditorState extends _DictionaryLogic {
               : SizedBox(width: 200, child: select),
       ],
     );
-    final search = AppSearchField(
-      label: '搜索词语或编码',
-      controller: _search,
-      onChanged: (_) => _searchChanged(),
+    // The field itself does not report Enter.
+    final search = Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.enter) {
+          _searchNow();
+        }
+        return KeyEventResult.ignored;
+      },
+      child: AppSearchField(
+        label: '搜索词语或编码',
+        controller: _search,
+        onChanged: (_) => _searchChanged(),
+      ),
     );
     final filters = [
       AppSelect<String>(

@@ -8,6 +8,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/color_picker.dart';
 import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart' show DialogPane;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/theme_library.dart';
 import 'package:keytao/src/ui/widgets.dart';
@@ -403,13 +404,13 @@ void main() {
     final c = _EditingController(BridgePlatform.android)
       ..activePage = AppPage.library;
     await _pump(tester, c, const Size(400, 860));
-    final row = find.widgetWithText(SettingRow, AppStrings.phrases);
+    final row = find.text(AppStrings.phrases);
     await tester.ensureVisible(row);
     await tester.pumpAndSettle();
-    await tester.tap(find.descendant(of: row, matching: find.text('编辑')));
+    await tester.tap(row);
     await tester.pumpAndSettle();
     final field = find.descendant(
-      of: find.byType(FDialog),
+      of: find.byType(DialogPane),
       matching: find.byType(EditableText),
     );
     await tester.enterText(field, '自定义');
@@ -419,7 +420,7 @@ void main() {
         .widget<ReorderableListView>(find.byType(ReorderableListView))
         .onReorderItem!(5, 0);
     await tester.pumpAndSettle();
-    await tester.tap(find.bySemanticsLabel('移除短语').first);
+    await tester.tap(find.bySemanticsLabel('移除短语，自定义'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -430,7 +431,7 @@ void main() {
       '稍等',
       '我在路上',
     ]);
-    expect(find.byType(FDialog), findsNothing);
+    expect(find.byType(DialogPane), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));

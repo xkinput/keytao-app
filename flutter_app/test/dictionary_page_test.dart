@@ -216,6 +216,22 @@ void main() {
     });
   }
 
+  testWidgets('Enter searches at once', (tester) async {
+    start();
+    useWideWindow(tester);
+    await open(tester);
+    final before = core.queries.length;
+    await tester.enterText(find.byType(EditableText), 'c4');
+    await tester.pump();
+    expect(core.queries, hasLength(before));
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(core.queries.skip(before), [(query: 'c4', offset: 0, table: null)]);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(core.queries, hasLength(before + 1));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('a changed order outlives its page and is still written', (
     tester,
   ) async {

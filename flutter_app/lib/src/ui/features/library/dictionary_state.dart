@@ -189,6 +189,13 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
     _debounce = Timer(const Duration(milliseconds: 250), () => _load(0));
   }
 
+  /// Enter does not wait, unless it only ends what an input method composes.
+  void _searchNow() {
+    if (_schema == null || _search.value.composing.isValid) return;
+    _debounce?.cancel();
+    _load(0);
+  }
+
   void _selectSchema(String id) {
     _debounce?.cancel();
     setState(() {
