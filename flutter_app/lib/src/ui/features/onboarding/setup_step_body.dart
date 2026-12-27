@@ -6,9 +6,9 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../about/logs_page.dart';
-import '../settings/desktop_settings.dart' show DeployStepTile;
+import '../../components/controls.dart' show touchSlop;
 import 'scheme_picker.dart';
+import 'setup_parts.dart';
 
 String setupStepTitle(SetupStep step) =>
     step == SetupStep.storage ? AppStrings.grantStorage : step.title;
@@ -41,84 +41,152 @@ class SetupStepBody extends StatelessWidget {
         if (step == SetupStep.install) c.installError,
       ],
     };
+    final slop = c.isMobile ? touchSlop(context).top : 0.0;
+    final deployRows = _deployRows(context, c);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s16,
       children: [
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s4,
-          children: [for (final line in _guide) Text(line)],
-        ),
-        if (step == SetupStep.component)
-          SettingGroup(
-            children: [
-              SettingTile(
-                label: SetupStep.component.title,
-                description:
-                    (_done ? c.macosIme?.appPath : c.macosIme?.message) ??
-                    (_done ? null : '未检测到 KeyTao 输入法组件'),
-                control: StatusDot(
-                  _done ? '已安装' : '未安装',
-                  tone: _done ? Tone.success : Tone.warning,
-                ),
-              ),
-            ],
-          ),
-        if (step == SetupStep.fullAccess && c.iosKeyboardEnabled && !_done)
-          _KeyboardProbe(c),
-        if (step == SetupStep.install) SetupSchemePicker(controller: c),
-        for (final message in messages)
-          if (message?.isNotEmpty == true)
-            Text(
-              message!,
-              style: AppType.body.copyWith(color: AppPalette.of(context).muted),
-            ),
-        for (final error in errors)
-          if (error?.isNotEmpty == true)
-            SelectionArea(
-              child: NoticeBanner(tone: Tone.error, title: error!),
-            ),
-        if (c.checkingStorage || _works && c.isInstalling)
-          AppProgress(
-            label:
-                c.installProgress?.message ??
-                (c.progress.isEmpty ? c.installButtonTitle : c.progress),
-            value: c.installProgress == null
-                ? c.installFraction
-                : c.installProgress!.percent / 100,
-          ),
-        if (_works && c.deploySteps.isNotEmpty)
-          SettingGroup(
-            children: [
-              for (final step in c.deploySteps)
-                DeployStepTile(
-                  step,
-                  running:
-                      step.state == DeployStepState.neutral &&
-                      c.isDeploying &&
-                      identical(step, c.deploySteps.last),
-                ),
-            ],
-          ),
-        ActionBar(
+          spacing: AppSpace.s16,
           children: [
-            ?_action,
-            AppButton(
-              AppStrings.recheck,
-              icon: AppIcons.refresh,
-              onPress: c.busy ? null : c.refreshState,
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s4,
+              children: [for (final line in _guide) Text(line)],
             ),
-            if (_works && c.operationLogCount > 0)
-              AppButton(
-                AppStrings.operationLogCount(c.operationLogCount),
-                rank: ButtonRank.ghost,
-                onPress: () => _openLogs(context),
+            if (step == SetupStep.component)
+              SetupBox(
+                children: [
+                  SetupRow(
+                    label: SetupStep.component.title,
+                    description:
+                        (_done ? c.macosIme?.appPath : c.macosIme?.message) ??
+                        (_done ? null : '未检测到 KeyTao 输入法组件'),
+                    control: StatusDot(
+                      _done ? '已安装' : '未安装',
+                      tone: _done ? Tone.success : Tone.warning,
+                    ),
+                  ),
+                ],
               ),
+            if (step == SetupStep.install) SetupSchemePicker(controller: c),
+            for (final message in messages)
+              if (message?.isNotEmpty == true)
+                Text(
+                  message!,
+                  style: AppType.body.copyWith(
+                    color: AppPalette.of(context).muted,
+                  ),
+                ),
+            for (final error in errors)
+              if (error?.isNotEmpty == true)
+                SelectionArea(
+                  child: NoticeBanner(
+                    tone: Tone.error,
+                    title: error!,
+                    actions: [
+                      if (step == SetupStep.install && !c.canInstallDuringSetup)
+                        AppButton(
+                          '重试',
+                          icon: AppIcons.refresh,
+                          onPress: c.releaseLoading ? null : c.refreshRelease,
+                        ),
+                    ],
+                  ),
+                ),
+            if (c.checkingStorage || _works && c.isInstalling)
+              AppProgress(
+                label:
+                    c.installProgress?.message ??
+                    (c.progress.isEmpty ? c.installButtonTitle : c.progress),
+                value: c.installProgress == null
+                    ? c.installFraction
+                    : c.installProgress!.percent / 100,
+              ),
+            if (deployRows.isNotEmpty) SetupBox(children: deployRows),
           ],
         ),
+        if (_hasActions) ...[
+          SizedBox(height: AppSpace.s16 - slop),
+          ActionBar(
+            children: [
+              ?_action,
+              if (c.isMobile || step == SetupStep.component)
+                AppButton(
+                  AppStrings.recheck,
+                  icon: AppIcons.refresh,
+                  onPress: c.busy ? null : c.refreshState,
+                ),
+              if (_works && c.operationLogCount > 0)
+                AppButton(
+                  AppStrings.operationLogCount(c.operationLogCount),
+                  rank: ButtonRank.ghost,
+                  onPress: () => _openLogs(context),
+                ),
+            ],
+          ),
+        ],
       ],
     );
+  }
+
+  bool get _hasActions =>
+      _action != null ||
+      controller.isMobile ||
+      step == SetupStep.component ||
+      (_works && controller.operationLogCount > 0);
+
+  List<Widget> _deployRows(BuildContext context, AppController c) {
+    if (!_works) return const [];
+    final palette = AppPalette.of(context);
+    if (c.deploySteps.isNotEmpty) {
+      return [
+        for (final item in c.deploySteps)
+          SetupRow(
+            label: item.message,
+            leading:
+                item.state == DeployStepState.neutral &&
+                    c.isDeploying &&
+                    identical(item, c.deploySteps.last)
+                ? const Spinner(size: AppIconSize.normal)
+                : Icon(
+                    switch (item.state) {
+                      DeployStepState.ok => AppIcons.circleCheck,
+                      DeployStepState.failed => AppIcons.circleX,
+                      DeployStepState.neutral => AppIcons.circle,
+                    },
+                    size: AppIconSize.normal,
+                    color: switch (item.state) {
+                      DeployStepState.ok => palette.success,
+                      DeployStepState.failed => palette.error,
+                      DeployStepState.neutral => palette.muted,
+                    },
+                  ),
+          ),
+      ];
+    }
+    if (step != SetupStep.deploy) return const [];
+    final names = <String>[
+      if (c.installedPackages.isNotEmpty)
+        for (final pkg in c.installedPackages) schemeDisplayName(pkg.schemeKey)
+      else if (c.local?.schemas.isNotEmpty == true)
+        schemes[c.schemeFamily] ?? schemeDisplayName(c.local!.schemas.first),
+      if (c.addon?.installed == true) 'Easy English',
+    ];
+    final seen = <String>{};
+    return [
+      for (final name in names)
+        if (seen.add(name))
+          SetupRow(
+            label: name,
+            leading: Icon(
+              _done ? AppIcons.circleCheck : AppIcons.circle,
+              size: AppIconSize.normal,
+              color: _done ? palette.success : palette.muted,
+            ),
+          ),
+    ];
   }
 
   List<String> get _guide => switch (step) {
@@ -177,7 +245,9 @@ class SetupStepBody extends StatelessWidget {
         onPress: c.busy ? null : () => c.open('$repositoryUrl/releases'),
       ),
       SetupStep.install => button(
-        c.installButtonTitle,
+        c.isInstalling && c.installProgress?.stage == 'download'
+            ? '下载中…'
+            : c.installButtonTitle,
         icon: AppIcons.download,
         busy: c.isInstalling,
         onPress: c.canInstallDuringSetup ? c.install : null,
@@ -192,80 +262,57 @@ class SetupStepBody extends StatelessWidget {
     };
   }
 
-  /// The page of the shell, without the navigation that is not there yet.
+  /// Opens the operation logs dialog above onboarding.
   void _openLogs(BuildContext context) {
     final c = controller;
-    if (c.bridgeReady) c.refreshLogs();
     unawaited(
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => ListenableBuilder(
-            listenable: c,
-            builder: (_, _) => AmbientGround(
-              child: LogsPage(controller: c, source: LogSource.operation),
-            ),
-          ),
-        ),
+      showAppDialog<void>(
+        context,
+        builder: (context) {
+          final palette = AppPalette.of(context);
+          final entries = c.operationLogs;
+          return DialogPane(
+            title: AppStrings.operationLogs,
+            actions: [
+              AppButton(
+                AppStrings.close,
+                onPress: () => Navigator.pop(context),
+              ),
+            ],
+            child: entries.isEmpty
+                ? Text(
+                    AppStrings.noLogs,
+                    style: AppType.body.copyWith(color: palette.muted),
+                  )
+                : SelectionArea(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: AppSpace.s8,
+                      children: [
+                        for (final line in entries)
+                          Text(
+                            line,
+                            style: AppType.body
+                                .merge(AppType.tabular)
+                                .copyWith(
+                                  color:
+                                      line.contains('ERROR') ||
+                                          line.contains('失败')
+                                      ? palette.error
+                                      : line.contains('部署完成')
+                                      ? palette.success
+                                      : palette.ink,
+                                ),
+                          ),
+                      ],
+                    ),
+                  ),
+          );
+        },
       ),
     );
   }
-}
-
-/// iOS reports the full access of the keyboard only once it is typed with.
-class _KeyboardProbe extends StatefulWidget {
-  const _KeyboardProbe(this.controller);
-  final AppController controller;
-
-  @override
-  State<_KeyboardProbe> createState() => _KeyboardProbeState();
-}
-
-class _KeyboardProbeState extends State<_KeyboardProbe> {
-  final _text = TextEditingController();
-  Timer? _timer;
-  bool _checking = false;
-
-  void _onFocus(bool focused) {
-    _timer?.cancel();
-    if (!focused) return;
-    _timer = Timer.periodic(const Duration(milliseconds: 500), (_) => _check());
-  }
-
-  Future<void> _check() async {
-    if (_checking) return;
-    _checking = true;
-    try {
-      await widget.controller.refreshIosKeyboardStatus();
-    } finally {
-      _checking = false;
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    _text.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s8,
-    children: [
-      const Text(AppStrings.iosGlobe),
-      Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        onFocusChange: _onFocus,
-        child: AppTextField(
-          label: AppStrings.testInput,
-          controller: _text,
-          onSubmitted: (_) => _check(),
-        ),
-      ),
-    ],
-  );
 }
 
 class _Ready extends StatelessWidget {

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../widgets.dart' show AppSystemBars;
 import 'setup_parts.dart';
 import 'setup_step_body.dart';
@@ -29,7 +30,6 @@ class OnboardingPage extends StatefulWidget {
 class _OnboardingPageState extends State<OnboardingPage>
     with WidgetsBindingObserver {
   int _index = 0;
-  bool _completionAttempted = false;
   bool _finished = false;
   bool _retargetPending = false;
   Set<SetupStep> _detectedSteps = {};
@@ -60,7 +60,6 @@ class _OnboardingPageState extends State<OnboardingPage>
       },
     );
     widget.controller.setWindowTitle(_steps[_index].title);
-    _checkCompletion();
   }
 
   @override
@@ -77,11 +76,9 @@ class _OnboardingPageState extends State<OnboardingPage>
       _index = _initialIndex;
       _detectedSteps = _steps.where(_done).toSet();
       _retargetPending = widget.controller.busy;
-      _completionAttempted = false;
       _finished = false;
       widget.controller.setWindowTitle(_steps[_index].title);
     }
-    _checkCompletion();
   }
 
   void _onControllerChanged() {
@@ -95,7 +92,6 @@ class _OnboardingPageState extends State<OnboardingPage>
     } else if (!c.isMobile && _retargetPending) {
       _retargetWhenIdle();
     }
-    _checkCompletion();
   }
 
   void _retargetWhenIdle() {
@@ -105,26 +101,6 @@ class _OnboardingPageState extends State<OnboardingPage>
       if (!mounted || !_retargetPending || widget.controller.busy) return;
       _retargetPending = false;
       _move(_initialIndex);
-    });
-    WidgetsBinding.instance.ensureVisualUpdate();
-  }
-
-  void _checkCompletion() {
-    final c = widget.controller;
-    if (!c.isMobile || _finished || c.busy) return;
-    if (!c.setupReady) {
-      _completionAttempted = false;
-      return;
-    }
-    if (_completionAttempted) return;
-    _completionAttempted = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _finished || c != widget.controller) return;
-      if (c.busy || !c.setupReady) {
-        _completionAttempted = false;
-        return;
-      }
-      _finish();
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
@@ -251,11 +227,11 @@ class _OnboardingPageState extends State<OnboardingPage>
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(
+          padding: EdgeInsets.fromLTRB(
             AppSpace.s16,
-            AppSpace.s8,
+            AppSpace.s8 - touchSlop(context).top,
             AppSpace.s16,
-            AppSpace.s16,
+            AppSpace.s16 - touchSlop(context).top,
           ),
           child: Row(
             spacing: AppSpace.s8,
@@ -303,9 +279,9 @@ class _OnboardingPageState extends State<OnboardingPage>
             if (open)
               Padding(
                 key: _open,
-                padding: const EdgeInsets.only(
+                padding: EdgeInsets.only(
                   left: AppSpace.s48,
-                  bottom: AppSpace.s16,
+                  bottom: AppSpace.s16 - touchSlop(context).top,
                 ),
                 child: _body(),
               ),
@@ -319,8 +295,12 @@ class _OnboardingPageState extends State<OnboardingPage>
             bottom: -12,
             width: 2,
             child: Builder(
-              builder: (context) =>
-                  ColoredBox(color: AppPalette.of(context).line),
+              builder: (context) => DecoratedBox(
+                decoration: AppDecoration(
+                  color: AppPalette.of(context).line,
+                  radius: AppRadius.full,
+                ),
+              ),
             ),
           ),
       ],
@@ -376,7 +356,9 @@ class _OnboardingPageState extends State<OnboardingPage>
                     Container(
                       constraints: BoxConstraints(
                         // The steps at the left grow with the text.
-                        minHeight: MediaQuery.textScalerOf(context).scale(480),
+                        minHeight:
+                            MediaQuery.textScalerOf(context).scale(480) -
+                            2 * AppDecoration.borderWidth,
                       ),
                       padding: EdgeInsets.fromLTRB(
                         side + inset,
@@ -437,6 +419,7 @@ class _OnboardingPageState extends State<OnboardingPage>
       decoration: AppDecoration(
         color: palette.heroGround,
         glows: palette.heroGlows,
+        highlight: palette.highlight,
       ),
       child: PaletteScope(
         palette: palette.onTint,
