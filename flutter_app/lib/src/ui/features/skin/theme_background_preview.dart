@@ -76,7 +76,7 @@ Widget? themePreviewPanelBackdrop(
           image ??
               DecoratedBox(
                 decoration: BoxDecoration(
-                  color: background,
+                  color: gradient == null ? background : null,
                   gradient: gradient,
                 ),
               ),

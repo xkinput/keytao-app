@@ -385,9 +385,15 @@ class _HalfPainter extends CustomPainter {
     Rect rect,
     Map<String, dynamic> section, [
     String field = 'background',
-  ]) => Paint()
-    ..color = _rgba(section[field])
-    ..shader = themePreviewGradient(section, field)?.createShader(rect);
+  ]) {
+    final gradient = themePreviewGradient(section, field);
+    // The alpha of the color would dim the gradient.
+    return Paint()
+      ..color = gradient == null
+          ? _rgba(section[field])
+          : const Color(0xFF000000)
+      ..shader = gradient?.createShader(rect);
+  }
 
   static FontWeight _weight(Object? name) => switch (name) {
     'ultralight' || 'thin' || 'light' => FontWeight.w300,

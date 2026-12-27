@@ -44,7 +44,8 @@ Color themePreviewColor(Map<String, dynamic> value) => Color.fromARGB(
   value['blue'] as int,
 );
 
-/// The gradient that a part of a theme has beside its solid [field].
+/// The gradient that a part of a theme has beside its solid [field]. Draw it
+/// instead of the color, whose alpha would dim it.
 Gradient? themePreviewGradient(
   Map<String, dynamic> section, [
   String field = 'background',
@@ -1127,7 +1128,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         'shift' when shiftOn => 'mobile.keyboard.keyStates.shiftOn.background',
         'backspace' || 'shift' when !spec.accent =>
           'mobile.keyboard.keyTypes.$action.background',
-        _ when pressed || selected => path,
+        _ when path.isNotEmpty && (pressed || selected) => path,
         _ => '${target}background',
       };
       final field = sample && path.startsWith(target)
@@ -1428,7 +1429,7 @@ class MobileKeyboardPreview extends StatelessWidget {
           : null;
       final highlightBorder = themePreviewBorder(
         field != null && !legend && !hintHighlighted ||
-            pressed ||
+            isPlainSample && pressed ||
             selected ||
             (action == 'backspace' || action == 'shift') &&
                 path == backgroundTarget ||
@@ -1875,6 +1876,10 @@ class MobileKeyboardPreview extends StatelessWidget {
             ],
           );
 
+    final selectedGradient = themePreviewGradient(
+      candidateBar,
+      'selectedBackground',
+    );
     final background = _color(keyboard, 'background');
     final image = themePreviewImage(
       userRoot,
@@ -1964,17 +1969,18 @@ class MobileKeyboardPreview extends StatelessWidget {
                                           vertical: alignStackedRow ? 3 : 0,
                                         ),
                                         decoration: _KeySurfaceDecoration(
-                                          color: _color(
-                                            candidateBar,
-                                            index == 0
-                                                ? 'selectedBackground'
-                                                : 'itemBackground',
-                                          ),
-                                          gradient: index == 0
-                                              ? themePreviewGradient(
+                                          color:
+                                              index == 0 &&
+                                                  selectedGradient != null
+                                              ? null
+                                              : _color(
                                                   candidateBar,
-                                                  'selectedBackground',
-                                                )
+                                                  index == 0
+                                                      ? 'selectedBackground'
+                                                      : 'itemBackground',
+                                                ),
+                                          gradient: index == 0
+                                              ? selectedGradient
                                               : null,
                                           borderRadius: BorderRadius.circular(
                                             _metric(

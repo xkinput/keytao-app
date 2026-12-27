@@ -206,12 +206,13 @@ class ModeHintBadge extends StatelessWidget {
     Color color(String key) => _rgbaColor(hint[key] as Map<String, dynamic>);
     final size = metric('fontSize');
     final background = color('background');
+    final gradient = themePreviewGradient(hint);
     final image = themePreviewPanelBackdrop(
       userRoot,
       theme['panel']['backgroundImage'],
       background,
       theme['panel']['material'],
-      gradient: themePreviewGradient(hint),
+      gradient: gradient,
       fit: BoxFit.none,
     );
     final shadow = hint['shadowStyle'] as Map<String, dynamic>?;
@@ -232,8 +233,8 @@ class ModeHintBadge extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: image == null ? background : null,
-        gradient: image == null ? themePreviewGradient(hint) : null,
+        color: image == null && gradient == null ? background : null,
+        gradient: image == null ? gradient : null,
         borderRadius: radius,
         boxShadow: hint['shadow'] == true ? themePreviewShadows(shadow) : null,
       ),
@@ -490,14 +491,16 @@ class CandidatePanelPreview extends StatelessWidget {
     final font = theme['font'] as Map<String, dynamic>;
     final panel = theme['panel'] as Map<String, dynamic>;
     final background = _color(panel, 'background');
+    final gradient = themePreviewGradient(panel);
     final image = themePreviewPanelBackdrop(
       userRoot,
       panel['backgroundImage'],
       background,
       panel['material'],
-      gradient: themePreviewGradient(panel),
+      gradient: gradient,
     );
     final option = theme['candidate'] as Map<String, dynamic>;
+    final selectedGradient = themePreviewGradient(option, 'selectedBackground');
     final navigation = theme['navigation'] as Map<String, dynamic>;
     Widget edit(String path, Widget child) =>
         themePreviewEditTarget(child, path, onEditField);
@@ -665,7 +668,7 @@ class CandidatePanelPreview extends StatelessWidget {
       final labelStyle = style(
         _metric(font, 'labelSize'),
         _color(option, selected ? 'selectedLabelColor' : 'labelColor'),
-        FontWeight.w600,
+        FontWeight.w400,
       );
       final textStyle = style(
         fontSize,
@@ -804,17 +807,17 @@ class CandidatePanelPreview extends StatelessWidget {
                     minHeight: _metric(option, 'minHeight'),
                   ),
                   decoration: BoxDecoration(
-                    color: _color(
-                      option,
-                      selected
-                          ? 'selectedBackground'
-                          : editorPreview && index == 1
-                          ? 'hoverBackground'
-                          : 'background',
-                    ),
-                    gradient: selected
-                        ? themePreviewGradient(option, 'selectedBackground')
-                        : null,
+                    color: selected && selectedGradient != null
+                        ? null
+                        : _color(
+                            option,
+                            selected
+                                ? 'selectedBackground'
+                                : editorPreview && index == 1
+                                ? 'hoverBackground'
+                                : 'background',
+                          ),
+                    gradient: selected ? selectedGradient : null,
                     borderRadius: BorderRadius.circular(
                       _metric(option, 'cornerRadius'),
                     ),
@@ -1011,10 +1014,10 @@ class CandidatePanelPreview extends StatelessWidget {
                   ),
                   clipBehavior: Clip.antiAlias,
                   decoration: BoxDecoration(
-                    color: image == null ? background : null,
-                    gradient: image == null
-                        ? themePreviewGradient(panel)
+                    color: image == null && gradient == null
+                        ? background
                         : null,
+                    gradient: image == null ? gradient : null,
                     boxShadow: editorPreview
                         ? themePreviewShadows(panel['shadowStyle'])
                         : null,
