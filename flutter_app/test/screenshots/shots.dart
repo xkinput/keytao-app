@@ -175,6 +175,8 @@ class ShotController extends ViewController {
     androidSettings = patchAndroidSettings(androidSettings!, const {
       'englishMode': 'schema',
       'keySoundEnabled': false,
+      'keyboardHeightDp': 238,
+      'candidateBarHeightDp': 50,
     });
     desktopSchemaEnglishSwitchKeys = const ['Shift_L'];
     desktopSchemaSwitcherHotkeys = const ['Control+grave'];
