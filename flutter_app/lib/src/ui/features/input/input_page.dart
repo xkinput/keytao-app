@@ -25,10 +25,8 @@ class InputPage extends StatelessWidget {
     final wide = WidthClass.of(context) >= WidthClass.expanded;
     // The keyboard of a tablet cannot be read in a narrow card.
     final beside = wide && !c.isMobile;
-    final cards = [
-      CurrentSchemeCard(controller: c, beside: beside),
-      TryOutCard(controller: c, beside: beside),
-    ];
+    final hero = CurrentSchemeCard(controller: c, beside: beside);
+    final tryOut = TryOut(controller: c, beside: beside);
     final more = [
       if (SchemaSwitchesSection.shown(c)) SchemaSwitchesSection(controller: c),
       _tools(context),
@@ -38,17 +36,20 @@ class InputPage extends StatelessWidget {
       page: AppPage.input,
       children: [
         if (beside)
-          PageColumns(flex: const [7, 5], equal: true, children: cards)
+          PageColumns(equal: true, children: [hero, tryOut])
         else
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s16,
-            children: cards,
-          ),
+          hero,
         if (c.userWordsReport != null || c.userWordsReportError != null)
           UserWordsNotice(controller: c),
+        if (!beside) tryOut,
         if (c.startupError == null) SchemeLibrarySections(controller: c),
-        if (wide) PageColumns(children: more) else ...more,
+        if (wide)
+          PageColumns(
+            // Alone, it stays where it is once the switches are known.
+            children: [...more, if (more.length == 1) const SizedBox.shrink()],
+          )
+        else
+          ...more,
       ],
     );
   }

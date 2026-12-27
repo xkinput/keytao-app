@@ -9,18 +9,18 @@ import '../../system_font_picker.dart';
 import '../../widgets.dart' show SchemaLogo;
 
 /// 输入试打: a field to type in, and what the input method looks like.
-class TryOutCard extends StatefulWidget {
-  const TryOutCard({super.key, required this.controller, this.beside = false});
+class TryOut extends StatefulWidget {
+  const TryOut({super.key, required this.controller, this.beside = false});
   final AppController controller;
 
   /// Next to 当前方案, which a high field would only stretch.
   final bool beside;
 
   @override
-  State<TryOutCard> createState() => _TryOutCardState();
+  State<TryOut> createState() => _TryOutState();
 }
 
-class _TryOutCardState extends State<TryOutCard> {
+class _TryOutState extends State<TryOut> {
   final _text = TextEditingController();
 
   @override
@@ -31,21 +31,23 @@ class _TryOutCardState extends State<TryOutCard> {
 
   @override
   Widget build(BuildContext context) {
-    return AppCard(
-      key: const ValueKey('workbench-trial-card'),
-      title: '输入试打',
-      children: [
-        AppTextField(
-          key: const ValueKey('workbench-trial-input'),
-          label: '输入试打',
-          hideLabel: true,
-          placeholder: AppStrings.testInput,
-          lines: widget.beside || AppDensity.of(context).isTouch ? 1 : 3,
-          controller: _text,
-        ),
-        ?_stage(context),
-      ],
-    );
+    const key = ValueKey('workbench-trial-card');
+    const title = '输入试打';
+    final children = [
+      AppTextField(
+        key: const ValueKey('workbench-trial-input'),
+        label: title,
+        hideLabel: true,
+        placeholder: AppStrings.testInput,
+        lines: widget.beside || AppDensity.of(context).isTouch ? 1 : 3,
+        controller: _text,
+      ),
+      ?_stage(context),
+    ];
+    // Stacked, the stage gets the full width of the page.
+    return widget.beside
+        ? AppCard(key: key, title: title, children: children)
+        : PageSection(key: key, title: title, children: children);
   }
 
   Widget? _stage(BuildContext context) {
@@ -78,7 +80,7 @@ class _TryOutCardState extends State<TryOutCard> {
     return PreviewStage.candidate(
       key: key,
       controls: [
-        Flexible(
+        Expanded(
           child: Padding(
             padding: const EdgeInsets.only(right: AppSpace.s8),
             child: Text(
@@ -89,6 +91,7 @@ class _TryOutCardState extends State<TryOutCard> {
                     : '${c.candidatePageSize} 个',
                 '${settings.fontSize.round()} 号',
               ].join(' · '),
+              textAlign: TextAlign.end,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppType.caption

@@ -154,7 +154,6 @@ void showLocalImport(
             '去选择',
             key: sourceKey,
             rank: ButtonRank.primary,
-            icon: AppIcons.folderOpen,
             onPress: () => start(dialog),
           )
         else
@@ -162,7 +161,6 @@ void showLocalImport(
             '去选择',
             key: sourceKey,
             rank: ButtonRank.primary,
-            icon: AppIcons.folderOpen,
             groups: [
               [
                 MenuEntry(

@@ -63,7 +63,7 @@ class _SchemeBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => AppCard(
-    look: view.inUse ? CardLook.selected : CardLook.plain,
+    look: view.current ? CardLook.selected : CardLook.plain,
     children: [
       Row(
         children: [
@@ -138,7 +138,7 @@ class _SchemeLine extends StatelessWidget {
             _content(context, wide: lineHasRoom(context, box)),
       ),
     );
-    if (!view.inUse) return line;
+    if (!view.current) return line;
     final palette = AppPalette.of(context);
     return DecoratedBox(
       decoration: AppDecoration(gradient: palette.softFill),

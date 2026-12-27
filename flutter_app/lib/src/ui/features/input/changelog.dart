@@ -7,15 +7,10 @@ import '../../components/components.dart';
 void showChangelog(BuildContext context, AppController c, String body) {
   showAppDialog<void>(
     context,
-    large: true,
     builder: (context) => DialogPane(
       title: c.changelogTitle!,
       actions: [
-        AppButton(
-          AppStrings.close,
-          rank: ButtonRank.primary,
-          onPress: () => Navigator.pop(context),
-        ),
+        AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
       ],
       child: SelectableText(
         body,

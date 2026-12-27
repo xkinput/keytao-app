@@ -77,13 +77,6 @@ class CurrentSchemeCard extends StatelessWidget {
     final locale = Localizations.localeOf(context);
     final installed = c.activeSchemeDownloaded;
     final deploying = c.isDeploying || (c.busy && c.hasPackageDeployProgress);
-    final needed =
-        installed &&
-        c.local != null &&
-        !c.isUsingLibjd &&
-        (c.prefersLibjd ||
-            c.local!.deployed != true ||
-            c.packageDeployError(c.activeSchemeKey) != null);
     final settingsOff = c.busyOutsideDeployment || c.rimeSyncLoading;
     return [
       if (c.info.platform == BridgePlatform.macOs) ...[
@@ -114,13 +107,21 @@ class CurrentSchemeCard extends StatelessWidget {
         deploying ? AppStrings.deploying : AppStrings.deploy,
         key: const ValueKey('input-deploy-button'),
         icon: AppIcons.playerPlay,
-        rank: needed ? ButtonRank.primary : ButtonRank.secondary,
+        rank: _deployNeeded(c) ? ButtonRank.primary : ButtonRank.secondary,
         busy: deploying,
         semanticsLabel: deploying ? null : c.deployTooltip,
         onPress: !c.busy && installed ? c.deploy : null,
       ),
     ];
   }
+
+  static bool _deployNeeded(AppController c) =>
+      c.activeSchemeDownloaded &&
+      c.local != null &&
+      !c.isUsingLibjd &&
+      (c.prefersLibjd ||
+          c.local!.deployed != true ||
+          c.packageDeployError(c.activeSchemeKey) != null);
 
   /// Everything that comes and goes below the name.
   List<Widget> _notes(BuildContext context) {
@@ -153,6 +154,9 @@ class CurrentSchemeCard extends StatelessWidget {
                 : AppButton(
                     '重试迁移',
                     icon: AppIcons.refresh,
+                    rank: _deployNeeded(c)
+                        ? ButtonRank.secondary
+                        : ButtonRank.primary,
                     onPress: c.busy ? null : c.retryPackageMigration,
                   ),
           ],
@@ -331,6 +335,7 @@ class _Heading extends StatelessWidget {
       _ when deployment != null => deployment,
       _ when c.isSwitchingInput => '切换中',
       _ when c.isDeploying => AppStrings.packageDeploying,
+      _ when c.startupError != null => '启动失败',
       _ when c.isUsingLibjd => null,
       _ when c.local == null => AppStrings.checking,
       _ when !c.activeSchemeDownloaded => AppStrings.schemeMissing,

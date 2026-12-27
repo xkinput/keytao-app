@@ -141,6 +141,7 @@ SchemeView packageView(
         : isLocal
         ? '本地'
         : null,
+    current: active || inUse,
     inUse: inUse,
     actions: actions,
     badges: [

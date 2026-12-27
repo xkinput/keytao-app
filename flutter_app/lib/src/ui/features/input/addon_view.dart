@@ -143,6 +143,7 @@ SchemeView _view(
         : null,
     version: version,
     nextVersion: hasUpdate ? latestVersion : null,
+    current: isolated?.active == true || inUse,
     inUse: inUse,
     actions: [
       if (running) ...[
