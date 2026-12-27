@@ -264,7 +264,7 @@ class _PhoneMetaLine extends MultiChildRenderObjectWidget {
 
   @override
   _RenderPhoneMetaLine createRenderObject(BuildContext context) =>
-      _RenderPhoneMetaLine(gap: gap);
+      _RenderPhoneMetaLine(gap);
 
   @override
   void updateRenderObject(
@@ -279,7 +279,7 @@ class _RenderPhoneMetaLine extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _MetaParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _MetaParentData> {
-  _RenderPhoneMetaLine({required double gap}) : _gap = gap;
+  _RenderPhoneMetaLine(this._gap);
 
   double _gap;
   set gap(double value) {

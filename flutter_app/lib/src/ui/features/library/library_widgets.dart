@@ -462,7 +462,7 @@ class _SliverStickyFooter
 
   @override
   _RenderSliverStickyFooter createRenderObject(BuildContext context) =>
-      _RenderSliverStickyFooter(topGap: topGap, bottomInset: bottomInset);
+      _RenderSliverStickyFooter(topGap, bottomInset);
 
   @override
   void updateRenderObject(
@@ -481,11 +481,7 @@ class _RenderSliverStickyFooter extends RenderSliver
     with
         RenderSliverHelpers,
         SlottedContainerRenderObjectMixin<_FooterSlot, RenderObject> {
-  _RenderSliverStickyFooter({
-    required double topGap,
-    required double bottomInset,
-  }) : _topGap = topGap,
-       _bottomInset = bottomInset;
+  _RenderSliverStickyFooter(this._topGap, this._bottomInset);
 
   double _topGap;
   set topGap(double value) {

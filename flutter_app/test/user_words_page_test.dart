@@ -1211,8 +1211,8 @@ void main() {
               final safeIdx = list.indexWhere(
                 (w) =>
                     (undoable == null ||
-                        undoable!.scheme != currentScheme ||
-                        undoable!.entry.word != w.word) &&
+                        undoable.scheme != currentScheme ||
+                        undoable.entry.word != w.word) &&
                     !queued.any(
                       (q) =>
                           q.scheme == currentScheme &&
