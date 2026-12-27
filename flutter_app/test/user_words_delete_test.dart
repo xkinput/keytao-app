@@ -177,6 +177,8 @@ void main() {
       #id: _entry.id,
       #expectedWord: _entry.word,
       #expectedCode: _entry.code,
+      #expectedWeight: _entry.weight,
+      #expectedRemove: _entry.remove,
     });
     expect(controller.busy, isFalse);
   });

@@ -43,6 +43,9 @@ class _DictionaryCore extends FakeCore {
       const PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: true),
   ];
 
+  String rowTable = 'keytao.phrase';
+  String rowWeight = '100';
+
   @override
   Future<DictionaryPageDto> crateApiCoreBrowseDictionary({
     required String package,
@@ -64,15 +67,15 @@ class _DictionaryCore extends FakeCore {
             DictionaryRowDto(
               word: word,
               code: code,
-              weight: '100',
-              table: 'keytao.phrase',
+              weight: rowWeight,
+              table: rowTable,
               overridden: word == '词1',
             ),
     ];
     return DictionaryPageDto(
       rows: rows.skip(offset).take(limit).toList(),
       total: rows.length,
-      tables: const ['keytao.phrase'],
+      tables: [rowTable],
     );
   }
 
@@ -520,4 +523,91 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('确认同步删除'), findsOneWidget);
   });
+
+  for (final (platform, inset) in [
+    (BridgePlatform.android, 48.0),
+    (BridgePlatform.ios, 34.0),
+  ]) {
+    testWidgets(
+      'finding 5: phone pager stays above ${platform.name} $inset bottom bar',
+      (tester) async {
+        start(platform: platform);
+        useWideWindow(tester, const Size(390, 844));
+        tester.view.padding = FakeViewPadding(bottom: inset);
+        addTearDown(tester.view.resetPadding);
+        await open(tester);
+
+        final prev = tester.getRect(find.bySemanticsLabel('上一页'));
+        final next = tester.getRect(find.bySemanticsLabel('下一页'));
+        expect(prev.bottom, lessThanOrEqualTo(844 - inset));
+        expect(next.bottom, lessThanOrEqualTo(844 - inset));
+      },
+    );
+  }
+
+  testWidgets(
+    'finding 7: phone chain editor keeps disabled back arrow and stable title while saving',
+    (tester) async {
+      start(platform: BridgePlatform.android);
+      useWideWindow(tester, const Size(390, 844));
+      await open(tester);
+
+      await tester.tap(find.text('词0'));
+      await tester.pumpAndSettle();
+      final titleFinder = find.text('同码词条 · c0');
+      final backFinder = find.bySemanticsLabel('返回').last;
+      final beforeTitle = tester.getRect(titleFinder);
+
+      await tester.tap(find.bySemanticsLabel('编辑 词1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('置顶'));
+      await tester.pumpAndSettle();
+
+      core.editGate = Completer<void>();
+      await tester.tap(find.text('保存并部署'));
+      await tester.pump();
+
+      expect(backFinder, findsOneWidget);
+      final afterTitle = tester.getRect(titleFinder);
+      expect(afterTitle.left, closeTo(beforeTitle.left, 0.5));
+      expect(afterTitle.top, closeTo(beforeTitle.top, 0.5));
+
+      // Back arrow is disabled while saving.
+      await tester.tap(backFinder);
+      await tester.pump();
+      expect(titleFinder, findsOneWidget);
+
+      core.editGate!.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  for (final (width, source, weight, scale) in [
+    (320.0, 'keytao.phrase.extended.user', '9999999', 1.0),
+    (320.0, 'keytao.phrase.extended.user', '99999999', 1.0),
+    (360.0, 'keytao.phrase.extended.custom.super.long.dict', '1234567890', 1.0),
+    (390.0, 'keytao.phrase.extended.custom.super.long.dict', '1234567890', 1.0),
+    (320.0, 'keytao.phrase.extended.custom.super.long.dict', '1234567890', 1.5),
+    (320.0, 'keytao.phrase.extended.custom.super.long.dict', '1234567890', 2.0),
+  ]) {
+    testWidgets(
+      'finding 8: phone row at $width scale $scale keeps word and code visible without overflow',
+      (tester) async {
+        start(platform: BridgePlatform.android);
+        core
+          ..rowTable = source
+          ..rowWeight = weight;
+        useWideWindow(tester, Size(width, 844));
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await open(tester);
+
+        expect(tester.takeException(), isNull);
+        final wordBox = tester.getRect(find.text('词0'));
+        final codeBox = tester.getRect(find.text('c0').first);
+        expect(wordBox.width, greaterThan(16));
+        expect(codeBox.width, greaterThanOrEqualTo(14));
+      },
+    );
+  }
 }

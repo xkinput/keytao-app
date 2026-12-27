@@ -20,13 +20,18 @@ import 'words_fixture.dart';
 class _WordsCore implements RustLibApi {
   _WordsCore(this.words);
   List<UserWordDto> words;
+  final Map<String, List<UserWordDto>>? byScheme = null;
+  final Map<String, List<UserWordDto>> schemeWords = {};
   final deleted = <String>[];
   final deletedEntries = <UserWordDto>[];
+  final deletedSchemes = <String>[];
   final updated = <String>[];
+  final updatedEntries = <UserWordDto>[];
   final confirmed = <Object?>[];
   final submitted = <String>[];
   Completer<void>? saveGate, deleteGate;
   Object? deleteFailure, listFailure, compareFailure;
+  bool failListOnce = false;
 
   /// Whether public drafts are allowed. Null: nobody asks for it.
   bool? contributes;
@@ -40,10 +45,21 @@ class _WordsCore implements RustLibApi {
   List<UserWordDto> stock = const [];
   int stockSearches = 0;
 
+  List<UserWordDto> _store(String scheme) =>
+      schemeWords.isEmpty ? words : schemeWords.putIfAbsent(scheme, () => []);
+
+  void _setStore(String scheme, List<UserWordDto> next) {
+    if (schemeWords.isEmpty) {
+      words = next;
+    } else {
+      schemeWords[scheme] = next;
+    }
+  }
+
   /// As in the Rust core: new objects on every call, and the id of a word is
   /// its line.
-  List<UserWordDto> _read() => [
-    for (final (line, word) in words.indexed)
+  List<UserWordDto> _read([String scheme = 'keytao']) => [
+    for (final (line, word) in _store(scheme).indexed)
       UserWordDto(
         id: line,
         word: word.word,
@@ -54,15 +70,26 @@ class _WordsCore implements RustLibApi {
   ];
 
   /// Null for a word that is not in its line any more.
-  int? _line(Map<Symbol, dynamic> named) => _read().indexed
-      .where(
-        (row) =>
-            row.$2.id == named[#id] &&
-            row.$2.word == named[#expectedWord] &&
-            row.$2.code == named[#expectedCode],
-      )
-      .firstOrNull
-      ?.$1;
+  int? _line(Map<Symbol, dynamic> named) {
+    final scheme = (named[#schemeKey] as String?) ?? 'keytao';
+    final hasFull = named.containsKey(#expectedWeight);
+    final entries = _read(scheme);
+    bool fits(UserWordDto row) =>
+        row.word == named[#expectedWord] &&
+        row.code == named[#expectedCode] &&
+        (!hasFull ||
+            (row.weight == named[#expectedWeight] &&
+                row.remove == named[#expectedRemove]));
+    final id = named[#id] as int;
+    if (id >= 0 && id < entries.length && fits(entries[id])) return id;
+    if (!hasFull) return null;
+    int? best;
+    for (final (line, row) in entries.indexed) {
+      if (!fits(row)) continue;
+      if (best == null || (line - id).abs() < (best - id).abs()) best = line;
+    }
+    return best;
+  }
 
   static final _stale = StateError('Stale user word; reload the list');
 
@@ -71,16 +98,20 @@ class _WordsCore implements RustLibApi {
     final named = invocation.namedArguments;
     switch (invocation.memberName) {
       case #crateApiCoreListUserWords:
+        if (failListOnce) {
+          failListOnce = false;
+          return Future<List<UserWordDto>>.error(StateError('list failed once'));
+        }
         if (listFailure case final failure?) {
           return Future<List<UserWordDto>>.error(failure);
         }
-        return Future.value(_read());
+        return Future.value(_read(named[#schemeKey] as String));
       case #crateApiCoreCompareUserWords:
         if (compareFailure case final failure?) {
           return Future<List<UserWordComparisonDto>>.error(failure);
         }
         return Future.value([
-          for (final word in _read())
+          for (final word in _read(named[#schemeKey] as String))
             UserWordComparisonDto(
               entry: word,
               status: 'none',
@@ -89,9 +120,16 @@ class _WordsCore implements RustLibApi {
             ),
         ]);
       case #crateApiCoreLookupUserWord:
+        final store = _store(named[#schemeKey] as String);
         return Future.value(
           UserWordComparisonDto(
-            entry: words.first,
+            entry: store.isNotEmpty
+                ? store.first
+                : UserWordDto(
+                    id: 0,
+                    word: named[#word] as String,
+                    code: named[#code] as String,
+                  ),
             status: 'none',
             words: const [],
             codes: const [],
@@ -101,20 +139,35 @@ class _WordsCore implements RustLibApi {
         if (deleteFailure case final failure?) {
           return Future<void>.error(failure);
         }
+        final scheme = named[#schemeKey] as String;
         final line = _line(named);
         if (line == null) return Future<void>.error(_stale);
+        final list = _store(scheme);
         deleted.add(named[#expectedWord] as String);
-        deletedEntries.add(words[line]);
-        words = [...words]..removeAt(line);
+        deletedEntries.add(list[line]);
+        deletedSchemes.add(scheme);
+        _setStore(scheme, [...list]..removeAt(line));
         return deleteGate?.future ?? Future<void>.value();
       case #crateApiCoreSearchStockWords:
         stockSearches++;
         return Future.value(stock);
       case #crateApiCoreUpdateUserWord:
-        if (_line(named) == null) {
+        final scheme = named[#schemeKey] as String;
+        final line = _line(named);
+        if (line == null) {
           return Future<UserWordMutationDto>.error(_stale);
         }
+        final list = [..._store(scheme)];
         updated.add(named[#word] as String);
+        updatedEntries.add(list[line]);
+        list[line] = UserWordDto(
+          id: line,
+          word: named[#word] as String,
+          code: named[#code] as String,
+          weight: named[#weight] as String?,
+          remove: list[line].remove,
+        );
+        _setStore(scheme, list);
         return (saveGate?.future ?? Future<void>.value()).then(
           (_) => const UserWordMutationDto(alreadyExists: false),
         );
@@ -875,4 +928,138 @@ void main() {
     expect(controller.takePendingToast(), '提交内容已变化，请重新提交');
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'finding 1: sync removing an earlier line while undo waits deletes the chosen weight',
+    (tester) async {
+      start(const [
+        UserWordDto(id: 0, word: '词0', code: 'c0'),
+        UserWordDto(id: 1, word: '重词', code: 'cc', weight: '100'),
+        UserWordDto(id: 2, word: '重词', code: 'cc', weight: '200'),
+      ]);
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      // Delete 重词/100; while undo waits, sync removes 词0 so line ids shift.
+      await tester.tap(find.bySemanticsLabel('删除 重词').first);
+      await tester.pump();
+      core.words = [...core.words]..removeAt(0);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(core.words.map((w) => (w.word, w.weight)), [('重词', '200')]);
+      expect(core.deletedEntries.map((w) => w.weight), ['100']);
+      expect(controller.busy, isFalse);
+    },
+  );
+
+  testWidgets(
+    'finding 2: failed reload after delete still deletes or edits the chosen weight',
+    (tester) async {
+      start(const [
+        UserWordDto(id: 0, word: '词0', code: 'c0'),
+        UserWordDto(id: 1, word: '重词', code: 'cc', weight: '100'),
+        UserWordDto(id: 2, word: '重词', code: 'cc', weight: '200'),
+      ]);
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      core.failListOnce = true;
+
+      // Within 4 s, edit 重词/100 even though reload after 词0 fails once.
+      await tester.tap(find.bySemanticsLabel(RegExp('^重词，')).first);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText).at(1), '改后');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+
+      expect(core.words.map((w) => (w.word, w.weight)), [
+        ('改后', '100'),
+        ('重词', '200'),
+      ]);
+      expect(controller.busy, isFalse);
+    },
+  );
+
+  testWidgets(
+    'finding 3: deleting during a slow write then switching schemes writes to the original scheme',
+    (tester) async {
+      start(const []);
+      core.schemeWords['keytao'] = const [
+        UserWordDto(id: 0, word: '词0', code: 'c0'),
+        UserWordDto(id: 1, word: '共词', code: 'gc'),
+      ];
+      core.schemeWords['xmjd'] = const [
+        UserWordDto(id: 0, word: '占位', code: 'zw'),
+        UserWordDto(id: 1, word: '共词', code: 'gc'),
+      ];
+      controller.installedPackages = const [
+        InstalledPackageDto(
+          schemeKey: 'keytao',
+          active: true,
+          hasPackageZip: true,
+          source: 'official',
+        ),
+        InstalledPackageDto(
+          schemeKey: 'xmjd',
+          active: false,
+          hasPackageZip: true,
+        ),
+      ];
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      // Start deletion 1 and hold its write open.
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      core.deleteGate = Completer<void>();
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+
+      // While deletion 1 is writing, delete 共词 and switch to xmjd.
+      await tester.tap(find.bySemanticsLabel('删除 共词'));
+      await tester.pump();
+      await pick(tester, '方案', '星猫键道 · 顶功');
+      await tester.pump();
+
+      core.deleteGate!.complete();
+      await tester.pumpAndSettle();
+
+      expect(core.schemeWords['keytao'], isEmpty);
+      expect(core.schemeWords['xmjd']!.map((w) => w.word), ['占位', '共词']);
+      expect(controller.busy, isFalse);
+    },
+  );
+
+  testWidgets(
+    'finding 4: deleting two more words during a slow write commits all three in order',
+    (tester) async {
+      start(_words(4));
+      useWideWindow(tester);
+      await openInShell(tester);
+
+      await tester.tap(find.bySemanticsLabel('删除 词0'));
+      await tester.pump();
+      core.deleteGate = Completer<void>();
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+
+      // While 词0 is writing, delete 词1 then 词2.
+      await tester.tap(find.bySemanticsLabel('删除 词1'));
+      await tester.pump();
+      await tester.tap(find.bySemanticsLabel('删除 词2'));
+      await tester.pump();
+
+      core.deleteGate!.complete();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      expect(core.deleted, ['词0', '词1', '词2']);
+      expect(core.words.map((w) => w.word), ['词3']);
+      expect(controller.busy, isFalse);
+    },
+  );
 }

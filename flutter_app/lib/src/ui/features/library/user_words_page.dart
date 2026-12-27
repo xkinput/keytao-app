@@ -70,7 +70,7 @@ class _UserWordsPageState extends _UserWordsLogic {
         c.busyWithoutPendingUserWordDeletes ||
         _saving ||
         _confirmingSync ||
-        _deleteCommit != null;
+        _switching;
     final blocked = editingBlocked || _loading;
     final query = _search.text.toLowerCase();
     final removed = {
@@ -121,7 +121,7 @@ class _UserWordsPageState extends _UserWordsLogic {
           c.busyWithoutPendingUserWordDeletes && c.busyOutsideDeployment ||
           _saving ||
           _confirmingSync ||
-          _deleteCommit != null,
+          _switching,
       blocked: blocked,
       cloudBlocked:
           blocked || _opening || _pendingLoading || c.syncingDictionary,
@@ -284,7 +284,7 @@ class _UserWordsPageState extends _UserWordsLogic {
                     // Writing a deletion reads the list again.
                     onPress: _pendingDelete == null
                         ? _load
-                        : _commitPendingDelete,
+                        : _flushPendingDeletes,
                   ),
               ],
             ),
@@ -351,7 +351,7 @@ class _UserWordsPageState extends _UserWordsLogic {
       return DeletedWordRow(
         word: entry.word,
         columns: columns,
-        onUndo: _deleteCommit == null ? _undoDelete : null,
+        onUndo: _isUndoableRow(row) ? _undoDelete : null,
       );
     }
     final key = wordKey(entry.word, entry.code, entry.remove);

@@ -307,7 +307,12 @@ class _WordEditorState extends State<WordEditor> {
           }
         });
         if (!saved || batchResult == null) {
-          throw StateError(widget.controller.error ?? '批量添加失败');
+          throw StateError(
+            widget.controller.error ??
+                (widget.controller.busy
+                    ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
+                    : '批量添加失败'),
+          );
         }
         final result = batchResult!;
         if (result.addedCount == BigInt.zero) {
@@ -350,6 +355,8 @@ class _WordEditorState extends State<WordEditor> {
                   id: entry.id,
                   expectedWord: entry.word,
                   expectedCode: entry.code,
+                  expectedWeight: entry.weight,
+                  expectedRemove: entry.remove,
                   word: _word.text,
                   code: _code.text,
                   weight: entry.weight,
@@ -357,7 +364,14 @@ class _WordEditorState extends State<WordEditor> {
           if (!result!.alreadyExists) widget.onChanged();
         });
         if (!saved) {
-          throw StateError(widget.controller.error ?? '保存失败');
+          throw StateError(
+            widget.controller.error ??
+                (widget.controller.busy
+                    ? (entry == null
+                          ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
+                          : '当前正在部署或执行其他操作，修改尚未保存，请稍后重试。')
+                    : '保存失败'),
+          );
         }
         if (result!.alreadyExists) {
           if (mounted) setState(() => _error = '已存在');
@@ -405,11 +419,18 @@ class _WordEditorState extends State<WordEditor> {
       return;
     }
     if (!_runtimeWordsPrepared) {
-      await core.prepareQuickAddDeploy(
-        packageKey: widget.packageKey,
-        words: saved.entries,
-      );
-      _runtimeWordsPrepared = true;
+      try {
+        await core.prepareQuickAddDeploy(
+          packageKey: widget.packageKey,
+          words: saved.entries,
+        );
+        _runtimeWordsPrepared = true;
+      } catch (failure) {
+        if (mounted) {
+          setState(() => _error = '词条已保存到本地，部署准备失败：${errorText(failure)}');
+        }
+        return;
+      }
     }
     final deployed = await controller.deployActivePackage(
       schemeKey: widget.schemeKey,

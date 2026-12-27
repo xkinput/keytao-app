@@ -1553,6 +1553,8 @@ fn wire__crate__api__core__delete_user_word_impl(
             let api_id = <u32>::sse_decode(&mut deserializer);
             let api_expected_word = <String>::sse_decode(&mut deserializer);
             let api_expected_code = <String>::sse_decode(&mut deserializer);
+            let api_expected_weight = <Option<String>>::sse_decode(&mut deserializer);
+            let api_expected_remove = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
@@ -1562,6 +1564,8 @@ fn wire__crate__api__core__delete_user_word_impl(
                             api_id,
                             api_expected_word,
                             api_expected_code,
+                            api_expected_weight,
+                            api_expected_remove,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -7538,6 +7542,8 @@ fn wire__crate__api__core__update_user_word_impl(
             let api_id = <u32>::sse_decode(&mut deserializer);
             let api_expected_word = <String>::sse_decode(&mut deserializer);
             let api_expected_code = <String>::sse_decode(&mut deserializer);
+            let api_expected_weight = <Option<String>>::sse_decode(&mut deserializer);
+            let api_expected_remove = <bool>::sse_decode(&mut deserializer);
             let api_word = <String>::sse_decode(&mut deserializer);
             let api_code = <String>::sse_decode(&mut deserializer);
             let api_weight = <Option<String>>::sse_decode(&mut deserializer);
@@ -7550,6 +7556,8 @@ fn wire__crate__api__core__update_user_word_impl(
                             api_id,
                             api_expected_word,
                             api_expected_code,
+                            api_expected_weight,
+                            api_expected_remove,
                             api_word,
                             api_code,
                             api_weight,
