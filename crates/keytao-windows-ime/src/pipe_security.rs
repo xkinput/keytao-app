@@ -7,7 +7,7 @@ use windows::{
         Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL},
         Security::{
             Authorization::ConvertSidToStringSidW, GetTokenInformation, RevertToSelf,
-            TokenIsAppContainer, TokenUser, TOKEN_QUERY, TOKEN_USER,
+            TokenIsAppContainer, TokenSessionId, TokenUser, TOKEN_QUERY, TOKEN_USER,
         },
         System::{
             Pipes::ImpersonateNamedPipeClient,
@@ -66,16 +66,17 @@ pub fn pipe_client_identity(pipe: HANDLE, pid: u32) -> Result<Identity, String> 
         }
     }
 
-    let session_id = process_session_id(pid)?;
     unsafe { ImpersonateNamedPipeClient(pipe) }
         .map_err(|error| format!("identify pipe client: {error}"))?;
     let _revert = RevertGuard;
     let mut token = HANDLE::default();
     // Query as the server even when the pipe supplied an identification-level token.
+    // Reading TokenSessionId from this token avoids OpenProcess(pid), which
+    // kernel anti-cheat callbacks (ObRegisterCallbacks) and protected processes deny.
     unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }
         .map_err(|error| format!("open pipe client token: {error}"))?;
     let token = OwnedHandle(token);
-    token_identity(token.0, session_id)
+    token_identity(token.0, pid)
 }
 
 pub fn process_image(process: HANDLE) -> windows::core::Result<PathBuf> {
@@ -155,7 +156,7 @@ fn identity(process: HANDLE, pid: u32) -> Result<Identity, String> {
     let mut token = HANDLE::default();
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(|e| e.to_string())?;
     let token = OwnedHandle(token);
-    token_identity(token.0, process_session_id(pid)?)
+    token_identity(token.0, pid)
 }
 
 fn process_session_id(pid: u32) -> Result<u32, String> {
@@ -164,8 +165,26 @@ fn process_session_id(pid: u32) -> Result<u32, String> {
     Ok(session_id)
 }
 
-fn token_identity(token: HANDLE, session_id: u32) -> Result<Identity, String> {
+unsafe fn token_session_id(token: HANDLE) -> Result<u32, String> {
+    let mut session_id = 0u32;
+    let mut size = 0u32;
+    GetTokenInformation(
+        token,
+        TokenSessionId,
+        Some((&mut session_id as *mut u32).cast()),
+        std::mem::size_of::<u32>() as u32,
+        &mut size,
+    )
+    .map_err(|e| format!("read token session id: {e}"))?;
+    Ok(session_id)
+}
+
+fn token_identity(token: HANDLE, pid: u32) -> Result<Identity, String> {
     unsafe {
+        let session_id = match token_session_id(token) {
+            Ok(session_id) => session_id,
+            Err(_) => process_session_id(pid)?,
+        };
         let mut size = 0;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
         if size == 0 {

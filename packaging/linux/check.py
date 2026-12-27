@@ -4,6 +4,7 @@ import configparser
 import hashlib
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -94,7 +95,13 @@ def fixtures():
         assert setting in cmake, setting
     runner = (PROJECT / 'flutter_app/linux/runner/my_application.cc').read_text()
     assert 'gdk_set_program_class("keytao-app")' in runner
-    assert 'gtk_window_set_title(window, "KeyTao")' in runner
+    assert (
+        'gtk_window_set_title(window, "KeyTao")' in runner
+        or (
+            re.search(r'\btitle\s*=\s*(?:[^;]*:\s*)?"KeyTao";', runner)
+            and 'gtk_window_set_title(window, title)' in runner
+        )
+    )
     assert 'gtk_window_set_icon_name(window, "keytao-app")' in runner
     with tempfile.TemporaryDirectory(prefix='keytao-linux-check-') as directory:
         temp = Path(directory)

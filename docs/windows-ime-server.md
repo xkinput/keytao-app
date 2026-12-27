@@ -82,8 +82,8 @@ Shift 释放今天会连续调两次 engine（press + `RIME_RELEASE_MASK`，key_
 ### 2.4 认证
 
 server 对每个连接做以下检查：
-1. 用 `GetNamedPipeClientProcessId` 拿到客户端 PID，再用 `ProcessIdToSessionId` 确认它和 server 在同一个会话，否则断开。
-2. 先读完整 Hello，再用 `ImpersonateNamedPipeClient` / `OpenThreadToken(TOKEN_QUERY, OpenAsSelf=TRUE)` 查询连接 token 的 user SID 和 `TokenIsAppContainer`，随后通过 guard 恢复 server 身份；任何身份读取失败均拒绝连接。这样 medium server 无需打开 elevated App 的进程 token。App、DLL 和替换 server 打开 pipe 时均指定 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，只授权身份查询。桌面和 AC 连接都走 server 内唯一的 runtime 和桌面 userdb（见 2.10）。
+1. 用 `GetNamedPipeClientProcessId` 拿到客户端 PID（仅用于日志与特权请求校验）；会话校验优先通过模拟连接后的客户端 token（`TokenSessionId`）读取，避免对受反作弊（如 `ObRegisterCallbacks`）或高特权保护的游戏宿主调用 `OpenProcess` / `ProcessIdToSessionId` 而被拒绝，仅在 token 查询失败时回退到 `ProcessIdToSessionId`。
+2. 先读完整 Hello，再用 `ImpersonateNamedPipeClient` / `OpenThreadToken(TOKEN_QUERY, OpenAsSelf=TRUE)` 查询连接 token 的 user SID、`TokenSessionId` 和 `TokenIsAppContainer`，随后通过 guard 恢复 server 身份；任何身份读取失败均拒绝连接。这样 medium server 无需打开 elevated App 或受保护游戏宿主的进程句柄。App、DLL 和替换 server 打开 pipe 时均指定 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，只授权身份查询。桌面和 AC 连接都走 server 内唯一的 runtime 和桌面 userdb（见 2.10）。
 3. 每个连接独占一个 `ImeRuntimeSession`，不同连接之间不共享 preedit 或候选。
 
 有效首帧的认证、会话或版本拒绝均返回同 seq 的 `HelloErr(reason)`，不再静默关闭；损坏或未完成的首帧无法保证回复。恢复身份失败会终止 server，避免以客户端身份继续工作。
@@ -92,7 +92,7 @@ Identification token 的 `TokenIsAppContainer=0` 不单独作为特权授权依�
 
 client 对 server 做以下检查：
 - 用 `GetNamedPipeServerProcessId` 拿到 server PID，`QueryFullProcessImageNameW` 取 exe 路径，要求在安装目录 `%ProgramFiles%\KeyTao\` 下。
-- AC 宿主仅在进程查询被拒绝时，改查 pipe owner SID 是否等于当前用户 SID；其它失败拒绝连接。日志记录采用的校验。
+- 当宿主进程（包括 AppContainer 或受限/沙箱/反作弊保护进程）在查询服务端 PID、打开服务端进程或读取映像路径时遇到 `ERROR_ACCESS_DENIED`，改查 pipe owner SID 是否等于当前用户 SID；其它失败拒绝连接。日志区分记录采用的校验（`exe_path` / `pipe_owner_sid` / `pipe_owner_sid_access_denied`）。
 - 签名校验暂不做，见开放问题。
 
 剩余风险：同用户进程本来就能注入按键、读剪贴板，这个威胁模型和今天进程内 engine 一样。上面的校验只防跨会话、跨用户访问和伪造 server。

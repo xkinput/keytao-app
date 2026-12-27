@@ -301,6 +301,10 @@ impl CandidateUiManager {
         self.host_allows_window && self.data.borrow().shown
     }
 
+    pub(crate) fn host_allows_window(&self) -> Option<bool> {
+        self.ui_element_id.map(|_| self.host_allows_window)
+    }
+
     pub(crate) fn end(&mut self) {
         if let (Some(manager), Some(element_id)) = (&self.ui_element_mgr, self.ui_element_id) {
             unsafe {

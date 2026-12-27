@@ -135,12 +135,16 @@ fn fixture() -> (CandidateUiManager, ITfThreadMgr, Rc<Host>, ImeState) {
 #[test]
 fn uiless_host_receives_candidates_and_updates_without_tip_window() {
     let (mut manager, thread, host, mut state) = fixture();
+    assert_eq!(manager.host_allows_window(), None);
     assert!(!manager.update(Some(&thread), None, &state, false));
+    assert_eq!(manager.host_allows_window(), Some(false));
     assert_eq!(*host.snapshots.borrow(), vec![vec!["你"]]);
     state.candidates[0].text = "拟".into();
     assert!(!manager.update(Some(&thread), None, &state, false));
+    assert_eq!(manager.host_allows_window(), Some(false));
     assert_eq!(host.snapshots.borrow().last().unwrap(), &vec!["拟"]);
     assert!(!manager.update(Some(&thread), None, &ImeState::empty(), false));
+    assert_eq!(manager.host_allows_window(), None);
     assert_eq!(host.ended.get(), 1);
     assert!(host.element.borrow().is_none());
 }
@@ -150,10 +154,12 @@ fn uiless_activation_still_honors_hosts_explicit_permission_to_draw() {
     let (mut manager, thread, host, state) = fixture();
     host.show_own_window.set(true);
     assert!(manager.update(Some(&thread), None, &state, false));
+    assert_eq!(manager.host_allows_window(), Some(true));
     unsafe {
         host.element.borrow().as_ref().unwrap().Show(false).unwrap();
     }
     assert!(!manager.update(Some(&thread), None, &state, false));
+    assert_eq!(manager.host_allows_window(), Some(true));
 }
 
 #[test]

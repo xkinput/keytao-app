@@ -109,18 +109,7 @@ fn main() {
 
 fn link_ios_static_dependencies(lib_dir: &str) {
     let lib_dir = PathBuf::from(lib_dir);
-    for lib in [
-        "boost_filesystem",
-        "boost_regex",
-        "boost_system",
-        "boost_atomic",
-        "spdlog",
-        "glog",
-        "leveldb",
-        "marisa",
-        "opencc",
-        "yaml-cpp",
-    ] {
+    for lib in ["leveldb", "marisa", "opencc", "yaml-cpp"] {
         if lib_dir.join(format!("lib{lib}.a")).is_file() {
             println!("cargo:rustc-link-lib=static={lib}");
         }

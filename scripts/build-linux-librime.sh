@@ -16,7 +16,7 @@ DEPS_PREFIX="$WORK_DIR/deps"
 
 git clone --depth 1 --branch "$LIBRIME_VERSION" https://github.com/rime/librime.git "$SOURCE_DIR"
 git -C "$SOURCE_DIR" submodule update --init --depth 1 \
-  deps/spdlog deps/leveldb deps/marisa-trie deps/opencc deps/yaml-cpp
+  deps/leveldb deps/marisa-trie deps/opencc deps/yaml-cpp
 
 checkout_plugin_revision() {
   local repository="$1" revision="$2" destination="$3"

@@ -2091,7 +2091,52 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         if st.pending_window_update.is_none() {
             st.pending_window_update = Some(update);
         }
+        return;
     }
+    // If the host just denied our candidate window via BeginUIElement(pbShow=FALSE)
+    // during a non-embedded frame, immediately resync the active preedit into a
+    // TSF composition (without replaying any already-committed text).
+    if !update.embedded
+        && !update.reposition_only
+        && window_update_is_current(shared_state, &update, generation)
+    {
+        let resync = {
+            let st = shared_state.borrow();
+            let hide_candidate_panel = with_current_theme(|theme| theme.ui.hide_candidate_panel);
+            if host_is_uiless(&st)
+                && st.composition.is_none()
+                && st.pending_ime_apply.is_none()
+                && st.client_id != 0
+            {
+                st.ime_state
+                    .as_ref()
+                    .filter(|ime| !composition_text(ime, hide_candidate_panel).0.is_empty())
+                    .map(|ime| (st.client_id, uiless_embedded_resync_state(ime)))
+            } else {
+                None
+            }
+        };
+        if let Some((client_id, ime_state)) = resync {
+            let _ = apply_ime_state(
+                &update.context,
+                client_id,
+                shared_state,
+                ime_state,
+                false,
+                true,
+                None,
+            );
+        }
+    }
+}
+
+fn uiless_embedded_resync_state(state: &ImeState) -> ImeState {
+    let mut resync = state.clone();
+    resync.committed = None;
+    resync.delete_before = 0;
+    resync.replace_original = None;
+    resync.switch_hint = None;
+    resync
 }
 
 fn finish_panel_anchor(ec: u32, anchor: Option<PanelAnchor>, client_id: u32, state: &SharedState) {
@@ -2149,9 +2194,8 @@ fn apply_ime_state(
             host_is_uiless(&st),
         )
     };
-    // `BeginUIElement(pbShow=FALSE)` is only known after this apply. If UIless
-    // coverage expands, cache CandidateUiManager::host_allows_window in
-    // TsfState and include it in this effective-mode decision.
+    // `host_is_uiless` includes hosts that omit TF_TMAE/TF_TMF_UIELEMENTENABLEDONLY
+    // and deny self-drawn windows via BeginUIElement(pbShow=FALSE).
     let embedded = embedded_composition() || uiless;
     {
         let mut st = shared_state.borrow_mut();
@@ -4659,6 +4703,26 @@ mod tests {
             &state_with_preedit("ni"),
             &state_with_preedit("ni")
         ));
+    }
+
+    #[test]
+    fn uiless_embedded_resync_strips_commit_and_replacement_fields() {
+        let state = ImeState {
+            preedit: "ni".into(),
+            cursor: 2,
+            committed: Some("已上屏".into()),
+            delete_before: 3,
+            replace_original: Some("原文".into()),
+            switch_hint: Some("中".into()),
+            ..ImeState::empty()
+        };
+        let resync = super::uiless_embedded_resync_state(&state);
+        assert_eq!(resync.preedit, "ni");
+        assert_eq!(resync.cursor, 2);
+        assert_eq!(resync.committed, None);
+        assert_eq!(resync.delete_before, 0);
+        assert_eq!(resync.replace_original, None);
+        assert_eq!(resync.switch_hint, None);
     }
 }
 

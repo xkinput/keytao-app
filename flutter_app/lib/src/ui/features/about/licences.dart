@@ -109,8 +109,6 @@ bundledLicences = [
         'marisa-trie-LICENSE',
       ], 'marisa-trie · BSD-2-Clause OR LGPL-2.1-or-later'),
       _read(['yaml-cpp-LICENSE'], 'yaml-cpp · MIT'),
-      _read(['spdlog-LICENSE'], 'spdlog · MIT'),
-      _read(['fmt-LICENSE'], 'fmt · MIT'),
     ]),
   ),
   (

@@ -863,25 +863,29 @@ fn apply_generation_response(
     }
 }
 
+fn should_fallback_to_pipe_owner(error_code: i32) -> bool {
+    error_code == ERROR_ACCESS_DENIED.to_hresult().0
+}
+
 fn verify_server_image(
     pipe: HANDLE,
     identity: &crate::pipe_security::Identity,
 ) -> Result<(), RequestError> {
     let mut process_id = 0;
-    unsafe { GetNamedPipeServerProcessId(pipe, &mut process_id) }
-        .map_err(|error| {
-            RequestError::verification(
-                format!("read engine server process ID: {error}"),
-                error.code().0,
-            )
-        })?;
+    if let Err(error) = unsafe { GetNamedPipeServerProcessId(pipe, &mut process_id) } {
+        if should_fallback_to_pipe_owner(error.code().0) {
+            return verify_pipe_owner(pipe, identity);
+        }
+        return Err(RequestError::verification(
+            format!("read engine server process ID: {error}"),
+            error.code().0,
+        ));
+    }
     let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
     {
         Ok(process) => OwnedHandle(process),
-        Err(error)
-            if identity.is_appcontainer && error.code() == ERROR_ACCESS_DENIED.to_hresult() =>
-        {
-            return verify_pipe_owner(pipe, &identity.sid);
+        Err(error) if should_fallback_to_pipe_owner(error.code().0) => {
+            return verify_pipe_owner(pipe, identity);
         }
         Err(error) => {
             return Err(RequestError::verification(
@@ -892,10 +896,8 @@ fn verify_server_image(
     };
     let image = match process_image(process.0) {
         Ok(image) => image,
-        Err(error)
-            if identity.is_appcontainer && error.code() == ERROR_ACCESS_DENIED.to_hresult() =>
-        {
-            return verify_pipe_owner(pipe, &identity.sid);
+        Err(error) if should_fallback_to_pipe_owner(error.code().0) => {
+            return verify_pipe_owner(pipe, identity);
         }
         Err(error) => {
             return Err(RequestError::verification(
@@ -919,7 +921,10 @@ fn verify_server_image(
     Ok(())
 }
 
-fn verify_pipe_owner(pipe: HANDLE, user_sid: &str) -> Result<(), RequestError> {
+fn verify_pipe_owner(
+    pipe: HANDLE,
+    identity: &crate::pipe_security::Identity,
+) -> Result<(), RequestError> {
     let mut owner = PSID::default();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -958,10 +963,14 @@ fn verify_pipe_owner(pipe: HANDLE, user_sid: &str) -> Result<(), RequestError> {
     })();
     unsafe { LocalFree(HLOCAL(descriptor.0)) };
     let owner = owner_sid?;
-    if owner != user_sid {
+    if owner != identity.sid {
         return Err(format!("engine pipe owner {owner} does not match the client user").into());
     }
-    log_server_verification("pipe_owner_sid");
+    log_server_verification(if identity.is_appcontainer {
+        "pipe_owner_sid"
+    } else {
+        "pipe_owner_sid_access_denied"
+    });
     Ok(())
 }
 
@@ -1327,6 +1336,24 @@ mod tests {
         let engine = engine();
         apply_generation_response(&engine.shared, 0, Ok(Response::Generation(1)));
         assert!(engine.reload_needed());
+    }
+
+    #[test]
+    fn access_denied_falls_back_to_pipe_owner_verification_only() {
+        assert!(should_fallback_to_pipe_owner(
+            ERROR_ACCESS_DENIED.to_hresult().0
+        ));
+        assert!(!should_fallback_to_pipe_owner(
+            windows::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+                .to_hresult()
+                .0
+        ));
+        assert!(!should_fallback_to_pipe_owner(
+            windows::Win32::Foundation::ERROR_BROKEN_PIPE
+                .to_hresult()
+                .0
+        ));
+        assert!(!should_fallback_to_pipe_owner(0));
     }
 
     #[test]
