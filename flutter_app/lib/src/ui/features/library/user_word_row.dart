@@ -164,8 +164,9 @@ class UserWordRow extends StatelessWidget {
                 margin: const EdgeInsets.only(right: AppSpace.s8),
                 alignment: AlignmentDirectional.centerEnd,
                 // As high as the line, not as the list.
-                height: _height(context, columns) - AppSpace.s2,
-                child: action,
+                height: _height(context, columns),
+                // The tooltip of a button takes a long press on its own node.
+                child: MergeSemantics(child: action),
               ),
             ],
           ),

@@ -178,7 +178,7 @@ class _UserWordsPageState extends _UserWordsLogic {
                   SliverCrossAxisExpanded(flex: 1, sliver: list),
                   SliverConstrainedCrossAxis(
                     maxExtent: 296 + gutter,
-                    sliver: PinnedHeaderSliver(
+                    sliver: SliverBeside(
                       child: Padding(
                         padding: EdgeInsets.only(left: gutter),
                         child: _platform(context, view),

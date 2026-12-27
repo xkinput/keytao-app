@@ -467,6 +467,20 @@ Future<void> _userWords(Shots s) async {
   await s.tester.enterText(find.byType(EditableText), '没有');
   await s.shoot('library-words-none');
 
+  final few = _core.userWords;
+  _core.userWords = [
+    for (var i = 0; i < 60; i++)
+      UserWordDto(
+        id: i,
+        word: '${few[i % few.length].word}${i ~/ few.length + 1}',
+        code: few[i % few.length].code,
+      ),
+  ];
+  await open();
+  s.scroll.jumpTo(400);
+  await s.shoot('library-words-scrolled');
+  _core.userWords = few;
+
   final c = await open();
   c.pendingDictionarySync = UserDictionarySyncDto(
     fileName: 'keytao',

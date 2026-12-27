@@ -7,6 +7,7 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart' show AppCard;
 import 'package:keytao/src/ui/features/library/user_word_row.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -496,6 +497,83 @@ void main() {
     expect(find.textContaining('磁盘已满'), findsOneWidget);
     expect(find.text('重试'), findsNothing);
   });
+
+  for (final scale in [1.0, 1.5]) {
+    testWidgets('加词平台 stays whole below the header at text size $scale', (
+      tester,
+    ) async {
+      start(_words(60));
+      useWideWindow(tester, const Size(1200, 820));
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await openInShell(tester);
+      final card = find.ancestor(
+        of: find.text('加词平台'),
+        matching: find.byType(AppCard),
+      );
+      final place = tester.getRect(card);
+      // The header is 72 high.
+      expect(place.top, 80);
+      final position = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byType(CustomScrollView),
+                  matching: find.byWidgetPredicate(
+                    (widget) =>
+                        widget is Scrollable && widget.axis == Axis.vertical,
+                  ),
+                )
+                .first,
+          )
+          .position;
+      expect(position.maxScrollExtent, greaterThan(1000));
+      for (final offset in [
+        4.0,
+        40.0,
+        100.0,
+        700.0,
+        position.maxScrollExtent,
+      ]) {
+        position.jumpTo(offset);
+        await tester.pump();
+        expect(tester.getRect(card), place, reason: 'scrolled by $offset');
+        expect(find.bySemanticsLabel('打开加词平台').hitTestable(), findsOneWidget);
+      }
+      await tester.tap(find.text('检测并提交（60）'));
+      await tester.pumpAndSettle();
+      expect(core.prepared.single, hasLength(60));
+    });
+  }
+
+  for (final width in [390.0, 1000.0]) {
+    testWidgets('all of a row can be touched and has a name at '
+        '${width.toInt()}', (tester) async {
+      final semantics = tester.ensureSemantics();
+      start(_words(5), platform: BridgePlatform.android);
+      useWideWindow(tester, Size(width, 844));
+      await openInShell(tester);
+      for (final target in [
+        find.bySemanticsLabel('选择 词0'),
+        find.bySemanticsLabel(RegExp('^词0，')).first,
+        find.bySemanticsLabel('删除 词0'),
+      ]) {
+        final size = tester.getSize(target);
+        expect(size.shortestSide, greaterThanOrEqualTo(48), reason: '$target');
+      }
+      // The long press for the tooltip has no node of its own without a name.
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('删除 词0')),
+        isSemantics(
+          label: '删除 词0',
+          isButton: true,
+          hasTapAction: true,
+          hasLongPressAction: true,
+        ),
+      );
+      semantics.dispose();
+    });
+  }
 
   testWidgets('leaving through the navigation writes a pending deletion', (
     tester,

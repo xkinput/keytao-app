@@ -1,10 +1,12 @@
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../theme.dart' show appFontFallback;
 
 /// [style] for the keys of an input code.
@@ -162,7 +164,7 @@ class TickBox extends StatelessWidget {
   /// The box itself; the area to press is larger.
   static const box = 20.0;
   static double sizeOf(BuildContext context) =>
-      AppDensity.of(context).isTouch ? 44 : 32;
+      AppDensity.of(context).control + touchSlop(context).horizontal;
 
   @override
   Widget build(BuildContext context) {
@@ -259,6 +261,55 @@ class SliverCardLine extends StatelessWidget {
       ),
       child: line,
     );
+  }
+}
+
+/// Stays in view beside a long list in a [SliverCrossAxisGroup], as far below
+/// the header of the page as at first. That group forgets how far a
+/// [PinnedHeaderSliver] is moved out of the way of the header.
+class SliverBeside extends SingleChildRenderObjectWidget {
+  const SliverBeside({super.key, required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSliverBeside();
+}
+
+class _RenderSliverBeside extends RenderSliverSingleBoxAdapter {
+  double _top = 0;
+
+  @override
+  double childMainAxisPosition(RenderBox child) => _top;
+
+  @override
+  void performLayout() {
+    final child = this.child!;
+    child.layout(constraints.asBoxConstraints(), parentUsesSize: true);
+    final height = child.size.height;
+    final room = constraints.remainingPaintExtent;
+    // How far this part would have moved up without being held.
+    final moved =
+        constraints.precedingScrollExtent -
+        (constraints.viewportMainAxisExtent - room);
+    _top = moved.clamp(0.0, constraints.overlap + AppSpace.s8);
+    (child.parentData! as SliverPhysicalParentData).paintOffset = Offset(
+      0,
+      _top,
+    );
+    geometry = SliverGeometry(
+      scrollExtent: height,
+      paintExtent: math.min(_top + height, room),
+      layoutExtent: (height - constraints.scrollOffset).clamp(0.0, room),
+      maxPaintExtent: _top + height,
+      hasVisualOverflow: true,
+    );
+  }
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    // Held in place, it is no part of what scrolls.
+    if (_top > 0) config.addTagForChildren(RenderViewport.excludeFromScrolling);
   }
 }
 
