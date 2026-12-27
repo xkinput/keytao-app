@@ -25,6 +25,11 @@ String themeHex(Object? color) => switch (color) {
   _ => '',
 };
 
+const _editableGradients = {
+  'mobile.keyboard.backgroundGradient',
+  'mobile.keyboard.key.backgroundGradient',
+};
+
 /// Writes [value] into the light or dark layer of [source], as the core does.
 /// Null takes the value out of this layer and out of the common one, with the
 /// parts that are empty then: an empty part is not the same as none.
@@ -40,6 +45,18 @@ void editThemeSource(Json source, String target, String path, Object? value) {
     layer = (layer[name] ??= <String, dynamic>{}) as Json;
   }
   layer[names.last] = value;
+  // A solid color picked over a gradient without a control of its own replaces
+  // it, matching `crates/keytao-theme/src/editor.rs` (`edit_theme_source_field`).
+  final gradient = '${path}Gradient';
+  bool hasStops(Object? root) {
+    final stops = jsonAt(root, gradient);
+    return stops is List && stops.isNotEmpty;
+  }
+
+  if (!_editableGradients.contains(gradient) &&
+      (hasStops(source[target]) || hasStops(source))) {
+    layer['${names.last}Gradient'] = const <String>[];
+  }
 }
 
 void _remove(Json layer, List<String> names) {
