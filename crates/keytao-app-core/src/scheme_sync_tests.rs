@@ -153,6 +153,17 @@ fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
 }
 
 #[test]
+fn profile_does_not_carry_the_untouched_default_of_an_earlier_version() {
+    let ui = |accent: Value| {
+        json!({"ime_ui": {"theme_id": "my.current", "color_scheme": "auto",
+            "accent_color": accent, "corner_radius": null, "background_color": ""}})
+    };
+    let theme_id = |input| sanitize_profile_settings(&input)["ime_ui"]["theme_id"].clone();
+    assert_eq!(theme_id(ui(Value::Null)), Value::Null);
+    assert_eq!(theme_id(ui(json!("#D87A32"))), "my.current");
+}
+
+#[test]
 fn clipboard_sync_preserves_explicit_values_and_clamps_limits() {
     let settings = json!({"android": {
         "clipboard_history_enabled": false,

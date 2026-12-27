@@ -351,6 +351,16 @@ fn sanitize_profile_settings(input: &Value) -> Value {
         settings.remove("custom_git_schemes");
         settings.remove("scheme_library");
     }
+    // The id that an earlier version gave to an untouched default is nobody's choice. Another
+    // device would show the old default for it.
+    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut) {
+        let own = |key: &str| ui.get(key).is_some_and(|value| !value.is_null() && value != "");
+        if ui.get("theme_id").is_some_and(|id| id == keytao_theme::theme_store::CURRENT_THEME_ID)
+            && !["accent_color", "corner_radius", "background_color"].into_iter().any(own)
+        {
+            ui.remove("theme_id");
+        }
+    }
     // 系统默认 takes its style from each device. Values of another system would edit it there.
     if let Some(ui) = settings
         .get_mut("ime_ui")

@@ -17,7 +17,7 @@ use std::{
 use freetype::{bitmap::PixelMode, face::LoadFlag, ffi, Face, Library};
 use keytao_core::ImeState;
 use keytao_theme::{
-    resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition,
+    resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition, PanelShadow,
     PanelOrientation, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
 };
 use tiny_skia::*;
@@ -26,7 +26,9 @@ use tiny_skia::*;
 mod ai_sparkle;
 #[path = "../../keytao-theme/src/panel_background.rs"]
 mod panel_background;
-use panel_background::{draw_rounded_rect, PanelBackground};
+use panel_background::{
+    draw_finished_rect, draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
+};
 
 use crate::panel_hit::{fit_candidate_widths, layout, PanelGeometry, PanelHitAreas, PanelRect};
 use x11rb::{
@@ -1041,16 +1043,22 @@ impl PanelRenderer {
     }
 
     pub fn candidate_shadow_inset(&self) -> i32 {
-        self.shadow_inset(self.theme_resolver.current().panel.shadow)
+        let theme = self.theme_resolver.current();
+        self.shadow_inset(&theme, theme.panel.shadow)
     }
 
     pub fn hint_shadow_inset(&self) -> i32 {
-        self.shadow_inset(self.theme_resolver.current().mode_hint.shadow)
+        let theme = self.theme_resolver.current();
+        self.shadow_inset(&theme, theme.mode_hint.shadow)
     }
 
-    fn shadow_inset(&self, enabled: bool) -> i32 {
-        resolved_panel_shadow(enabled && self.supports_alpha)
+    fn shadow_inset(&self, theme: &keytao_theme::ResolvedImeTheme, enabled: bool) -> i32 {
+        self.shadow(theme, enabled)
             .map_or(0, |shadow| self.s(shadow.margin).ceil() as i32)
+    }
+
+    fn shadow(&self, theme: &keytao_theme::ResolvedImeTheme, enabled: bool) -> Option<PanelShadow> {
+        resolved_panel_shadow(enabled && self.supports_alpha, &theme.panel.shadow_layers)
     }
 
     pub fn render_wayland(
@@ -1213,6 +1221,7 @@ impl PanelRenderer {
                 self.s(theme.panel.border_width),
                 None,
                 theme.panel.material,
+                Finish::panel(&theme, self.s(1.0)),
             );
             let icon_size = self.s(18.0).min(single_option_height * 0.72);
             ai_sparkle::draw_ai_sparkle(
@@ -1226,7 +1235,7 @@ impl PanelRenderer {
             let (pm, _) = with_panel_shadow(
                 pm,
                 pill_h as f32 * 0.5,
-                allow_shadow && theme.panel.shadow && self.supports_alpha,
+                self.shadow(&theme, allow_shadow && theme.panel.shadow),
                 self.scale,
             );
             let (buffer_width, buffer_height) = (pm.width(), pm.height());
@@ -1375,7 +1384,7 @@ impl PanelRenderer {
             nav_count as f32 * nav_button + nav_count.saturating_sub(1) as f32 * panel_gap
         };
         let shadow_inset = if allow_shadow {
-            self.shadow_inset(theme.panel.shadow) as f32
+            self.shadow_inset(&theme, theme.panel.shadow) as f32
         } else {
             0.0
         };
@@ -1512,6 +1521,7 @@ impl PanelRenderer {
             self.s(theme.panel.border_width),
             None,
             theme.panel.material,
+            Finish::panel(&theme, self.s(1.0)),
         );
 
         let mut y = panel_pad_top;
@@ -1686,7 +1696,7 @@ impl PanelRenderer {
         let (pm, inset) = with_panel_shadow(
             pm,
             self.s(theme.panel.corner_radius),
-            allow_shadow && theme.panel.shadow && self.supports_alpha,
+            self.shadow(&theme, allow_shadow && theme.panel.shadow),
             self.scale,
         );
         let (buffer_width, buffer_height) = (pm.width(), pm.height());
@@ -1767,6 +1777,7 @@ impl PanelRenderer {
             self.s(theme.mode_hint.border_width),
             Some(self.s(1.0)),
             theme.panel.material,
+            Finish::mode_hint(theme, self.s(1.0)),
         );
 
         let x = (width as f32 - text_width) * 0.5 - left;
@@ -1788,7 +1799,7 @@ impl PanelRenderer {
         let (pm, _) = with_panel_shadow(
             pm,
             self.s(theme.mode_hint.corner_radius),
-            allow_shadow && theme.mode_hint.shadow && self.supports_alpha,
+            self.shadow(theme, allow_shadow && theme.mode_hint.shadow),
             self.scale,
         );
         let (width, hint_height) = (pm.width(), pm.height());
@@ -1836,7 +1847,12 @@ impl PanelRenderer {
         } else {
             candidate_theme.border_color
         };
-        draw_rounded_rect(
+        let finish = if candidate.selected {
+            Finish::selection(theme)
+        } else {
+            Finish::default()
+        };
+        draw_finished_rect(
             pm,
             x,
             y,
@@ -1846,6 +1862,7 @@ impl PanelRenderer {
             background,
             border,
             self.s(candidate_theme.border_width),
+            finish,
         );
 
         let option_pad_x = self.s(candidate_theme.padding_x);
@@ -2399,43 +2416,17 @@ fn bgra(color: RgbaColor) -> [u8; 4] {
     [color.blue, color.green, color.red, color.alpha]
 }
 
-fn with_panel_shadow(body: Pixmap, radius: f32, enabled: bool, scale: f32) -> (Pixmap, f32) {
-    let Some(shadow) = resolved_panel_shadow(enabled) else {
+fn with_panel_shadow(
+    body: Pixmap,
+    radius: f32,
+    shadow: Option<PanelShadow>,
+    scale: f32,
+) -> (Pixmap, f32) {
+    let Some((mut result, inset)) = shadow.and_then(|shadow| {
+        shadow_backdrop(body.width(), body.height(), radius, &shadow, scale)
+    }) else {
         return (body, 0.0);
     };
-    let inset = (shadow.margin * scale).ceil() as u32;
-    let Some(mut result) = Pixmap::new(body.width() + inset * 2, body.height() + inset * 2) else {
-        return (body, 0.0);
-    };
-    let half_width = body.width() as f32 * 0.5;
-    let half_height = body.height() as f32 * 0.5;
-    let radius = radius.min(half_width).min(half_height);
-    let sigma = shadow.blur_radius * scale * 0.5;
-    let width = result.width() as usize;
-    for (index, pixel) in result.data_mut().chunks_exact_mut(4).enumerate() {
-        let dx =
-            ((index % width) as f32 + 0.5 - inset as f32 - half_width).abs() - half_width + radius;
-        let y = (index / width) as f32 + 0.5 - inset as f32 - half_height;
-        let body_y = y.abs() - half_height + radius;
-        // The shadow is exterior chrome and must not tint a translucent panel.
-        if dx.max(0.0).hypot(body_y.max(0.0)) + dx.max(body_y).min(0.0) <= radius {
-            continue;
-        }
-        let dy = (y - shadow.offset_y * scale).abs() - half_height + radius;
-        let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
-        let coverage = if distance <= 0.0 {
-            1.0
-        } else {
-            (-0.5 * (distance / sigma).powi(2)).exp()
-        };
-        let alpha = shadow.color.alpha as f32 * coverage / 255.0;
-        pixel.copy_from_slice(&[
-            (shadow.color.red as f32 * alpha).round() as u8,
-            (shadow.color.green as f32 * alpha).round() as u8,
-            (shadow.color.blue as f32 * alpha).round() as u8,
-            (255.0 * alpha).round() as u8,
-        ]);
-    }
     result.draw_pixmap(
         inset as i32,
         inset as i32,

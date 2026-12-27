@@ -174,7 +174,9 @@ fn ime_ui_settings_from_paths(
                 })
             )
         })
-        .map(color_to_hex);
+        .map(color_to_hex)
+        // The default look brings its own accent; a profile must not carry it to another theme.
+        .filter(|accent| accent != keytao_theme::theme_store::DEFAULT_ACCENT);
     Ok(ImeUiSettings {
         color_scheme: theme.ui.color_scheme,
         effective_color_scheme: theme.ui.effective_color_scheme,

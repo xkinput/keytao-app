@@ -8,6 +8,7 @@
 //! Mobile layout and geometry live in [`mobile_layout`], resolved separately
 //! from `keyboard.yaml`; v3 theme sources compile to backward-compatible v2.
 
+mod default_look;
 pub mod editor;
 pub mod font_resolution;
 pub mod keyboard_store;
@@ -46,6 +47,9 @@ pub const MAX_CANDIDATE_FONT_SIZE: f32 = 36.0;
 pub const MIN_CANDIDATE_PANEL_MAX_WIDTH: f32 = 240.0;
 pub const MAX_CANDIDATE_PANEL_MAX_WIDTH: f32 = 2400.0;
 pub const DEFAULT_CANDIDATE_PANEL_MAX_WIDTH: f32 = 640.0;
+// The shadow of a panel is part of its window, so its size stays bounded.
+const MAX_SHADOW_OFFSET: f32 = 16.0;
+const MAX_SHADOW_BLUR: f32 = 32.0;
 const IME_UI_RADIUS_CHANGED: u8 = 1;
 const IME_UI_BACKGROUND_CHANGED: u8 = 2;
 const IME_UI_ORIENTATION_CHANGED: u8 = 4;
@@ -268,21 +272,49 @@ pub fn preedit_caret_color(text_color: RgbaColor) -> RgbaColor {
     with_alpha(text_color, (text_color.alpha as f32 * 0.35).round() as u8)
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+/// One drop shadow. `blur_radius` has the CSS meaning, two standard deviations.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowLayer {
+    pub color: RgbaColor,
+    pub offset_y: f32,
+    pub blur_radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelShadow {
     pub color: RgbaColor,
     pub offset_y: f32,
     pub blur_radius: f32,
     pub margin: f32,
+    /// The second, closer shadow of the theme.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<ShadowLayer>,
+    /// Set by the theme, so it fades like a CSS shadow. The shared one is denser at the edge.
+    #[serde(skip)]
+    pub themed: bool,
 }
 
-pub fn resolved_panel_shadow(enabled: bool) -> Option<PanelShadow> {
-    enabled.then_some(PanelShadow {
+/// The shadow of the panel or the mode hint: the layers of the theme, else the shared one.
+pub fn resolved_panel_shadow(enabled: bool, layers: &[ShadowLayer]) -> Option<PanelShadow> {
+    let shared = [ShadowLayer {
         color: rgba(0, 0, 0, 40),
         offset_y: 8.0,
         blur_radius: 16.0,
-        margin: 24.0,
+    }];
+    let themed = !layers.is_empty();
+    let layers = if themed { layers } else { &shared };
+    enabled.then(|| PanelShadow {
+        color: layers[0].color,
+        offset_y: layers[0].offset_y,
+        blur_radius: layers[0].blur_radius,
+        margin: layers
+            .iter()
+            .map(|layer| layer.offset_y.abs() + layer.blur_radius)
+            .fold(0.0, f32::max),
+        contact: layers.get(1).copied(),
+        themed,
     })
 }
 
@@ -386,6 +418,14 @@ pub struct PanelTheme {
     pub background: RgbaColor,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_image: Option<String>,
+    /// Two or three stops over `background`, or empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub background_gradient: Vec<RgbaColor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_gradient_angle: Option<f32>,
+    /// A light line along the top edge, inside the border.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<RgbaColor>,
     #[serde(skip_serializing_if = "PanelMaterial::is_flat")]
     pub material: PanelMaterial,
     pub border_color: RgbaColor,
@@ -406,6 +446,9 @@ pub struct PanelTheme {
     pub max_height: f32,
     pub screen_margin: f32,
     pub shadow: bool,
+    /// At most two, the widest first. Empty for the shared shadow.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shadow_layers: Vec<ShadowLayer>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -416,6 +459,10 @@ pub struct CandidateTheme {
     pub pressed_background: RgbaColor,
     pub pressed_foreground: RgbaColor,
     pub selected_background: RgbaColor,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected_background_gradient: Vec<RgbaColor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_background_gradient_angle: Option<f32>,
     pub foreground: RgbaColor,
     pub selected_foreground: RgbaColor,
     pub label_color: RgbaColor,
@@ -826,11 +873,7 @@ pub fn resolve_candidate_panel_preview_from_paths(
     let font_size = normalize_candidate_font_size(font_size)?;
     let corner_radius = corner_radius.map(normalize_corner_radius).transpose()?;
     let background_color = normalize_background_color(background_color)?;
-    if let Some(source) = user_theme_path
-        .map(theme_store::read_current_theme_source)
-        .transpose()?
-        .flatten()
-    {
+    if let Some(source) = theme_store::drawn_theme_source(user_theme_path)? {
         let current = resolve_theme_from_paths(default_theme_path, user_theme_path);
         let current_accent = current
             .ui
@@ -888,13 +931,20 @@ fn resolve_theme_with_pending_settings(
     system_scheme: EffectiveColorScheme,
     pending_settings: Option<PartialTheme>,
 ) -> ResolvedImeTheme {
-    let overlays = [default_theme_path, user_theme_path]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| fs::read_to_string(path).ok())
-        .filter_map(|content| source::parse_compilation_base_yaml(&content).ok())
-        .map(|(value, _)| value);
-    resolve_runtime_theme(overlays, system_scheme, pending_settings)
+    let [bundled, user] = [default_theme_path, user_theme_path].map(|path| {
+        let content = fs::read_to_string(path?).ok()?;
+        source::parse_compilation_base_yaml(&content).ok().map(|(value, _)| value)
+    });
+    // Only a bundled file that somebody changed is a choice.
+    let base = serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML).ok();
+    if pending_settings.is_none() && (bundled.is_none() || bundled == base) {
+        let user = user.as_ref().map_or(Ok(serde_json::json!({})), serde_json::to_value);
+        let unchosen = user.ok().and_then(|user| theme_store::unchosen_theme(user_theme_path, &user));
+        if let Some(unchosen) = unchosen.and_then(|theme| serde_yaml::to_value(theme).ok()) {
+            return resolve_runtime_theme([unchosen], system_scheme, None);
+        }
+    }
+    resolve_runtime_theme(bundled.into_iter().chain(user), system_scheme, pending_settings)
 }
 
 fn resolve_runtime_theme(
@@ -1087,6 +1137,7 @@ fn resolve_legacy_partials(
     }
     if let Some(background) = ui.background_color {
         theme.panel.background = with_alpha(background, theme.panel.background.alpha);
+        theme.panel.background_gradient.clear();
         let alternate_scheme = match ui.effective_color_scheme {
             EffectiveColorScheme::Light => EffectiveColorScheme::Dark,
             EffectiveColorScheme::Dark => EffectiveColorScheme::Light,
@@ -1102,6 +1153,10 @@ fn resolve_legacy_partials(
             theme.candidate.pressed_background = alternate.candidate.pressed_background;
             theme.candidate.pressed_foreground = alternate.candidate.pressed_foreground;
             theme.candidate.selected_background = alternate.candidate.selected_background;
+            theme.candidate.selected_background_gradient =
+                alternate.candidate.selected_background_gradient;
+            theme.candidate.selected_background_gradient_angle =
+                alternate.candidate.selected_background_gradient_angle;
             theme.candidate.foreground = alternate.candidate.foreground;
             theme.candidate.selected_foreground = alternate.candidate.selected_foreground;
             theme.candidate.label_color = alternate.candidate.label_color;
@@ -1146,10 +1201,16 @@ pub fn resolved_renderer_theme_json(theme: &ResolvedImeTheme) -> Result<String, 
     let mut resolved: serde_json::Value = serde_json::from_str(&resolved_theme_json(theme)?)?;
     resolved["candidate"]["preeditCaretColor"] =
         serde_json::to_value(preedit_caret_color(theme.candidate.foreground))?;
-    resolved["panel"]["shadowStyle"] =
-        serde_json::to_value(resolved_panel_shadow(theme.panel.shadow))?;
-    resolved["modeHint"]["shadowStyle"] =
-        serde_json::to_value(resolved_panel_shadow(theme.mode_hint.shadow))?;
+    let shadow = |enabled| resolved_panel_shadow(enabled, &theme.panel.shadow_layers);
+    resolved["panel"]["shadowStyle"] = serde_json::to_value(shadow(theme.panel.shadow))?;
+    resolved["modeHint"]["shadowStyle"] = serde_json::to_value(shadow(theme.mode_hint.shadow))?;
+    if theme.mode_hint_follows_panel() {
+        for field in ["backgroundGradient", "backgroundGradientAngle", "highlightColor"] {
+            if let Some(value) = resolved["panel"].get(field).cloned() {
+                resolved["modeHint"][field] = value;
+            }
+        }
+    }
     resolved["modeHint"]["textOutlineColor"] =
         serde_json::to_value(theme.mode_hint_outline_color())?;
     serde_json::to_string(&resolved)
@@ -1176,6 +1237,9 @@ impl ResolvedImeTheme {
             panel: PanelTheme {
                 orientation: PanelOrientation::Horizontal,
                 background_image: None,
+                background_gradient: Vec::new(),
+                background_gradient_angle: None,
+                highlight_color: None,
                 material: PanelMaterial::Flat,
                 background: rgba(0xF8, 0xFA, 0xFF, 0xF2),
                 border_color: rgba(0xB8, 0xC3, 0xD0, 0xFF),
@@ -1195,6 +1259,7 @@ impl ResolvedImeTheme {
                 max_height: 460.0,
                 screen_margin: 8.0,
                 shadow: true,
+                shadow_layers: Vec::new(),
             },
             candidate: CandidateTheme {
                 background: rgba(0, 0, 0, 0),
@@ -1202,6 +1267,8 @@ impl ResolvedImeTheme {
                 pressed_background: rgba(0xD4, 0xE7, 0xFF, 0xFF),
                 pressed_foreground: rgba(0x14, 0x23, 0x3B, 0xFF),
                 selected_background: rgba(0xE6, 0xF0, 0xFF, 0xFF),
+                selected_background_gradient: Vec::new(),
+                selected_background_gradient_angle: None,
                 foreground: rgba(0x26, 0x34, 0x42, 0xFF),
                 selected_foreground: rgba(0x24, 0x32, 0x41, 0xFF),
                 label_color: rgba(0x7F, 0x8D, 0x9C, 0xFF),
@@ -1329,6 +1396,11 @@ impl ResolvedImeTheme {
         }
     }
 
+    /// A mode hint in the color of the panel also takes its gradient and top light.
+    pub fn mode_hint_follows_panel(&self) -> bool {
+        self.mode_hint.background == self.panel.background
+    }
+
     pub fn mode_hint_outline_color(&self) -> RgbaColor {
         self.mode_hint.text_outline_color.unwrap_or_else(|| {
             if relative_luminance(self.mode_hint.foreground) >= 0.18 {
@@ -1385,6 +1457,7 @@ impl ResolvedImeTheme {
         self.candidate.selected_border_color = opaque(accent);
         self.candidate.selected_background =
             with_alpha(mix_color(panel_background, accent, selected_weight), 0xff);
+        self.candidate.selected_background_gradient.clear();
         self.candidate.pressed_background =
             with_alpha(mix_color(panel_background, accent, pressed_weight), 0xff);
         self.candidate.hover_background =
@@ -1426,6 +1499,28 @@ impl ResolvedImeTheme {
             0.0,
             32.0,
         );
+        for (stops, angle) in [
+            (
+                &mut self.panel.background_gradient,
+                &mut self.panel.background_gradient_angle,
+            ),
+            (
+                &mut self.candidate.selected_background_gradient,
+                &mut self.candidate.selected_background_gradient_angle,
+            ),
+        ] {
+            if !matches!(stops.len(), 2 | 3) {
+                stops.clear();
+            }
+            *angle = angle
+                .filter(|_| !stops.is_empty())
+                .map(|angle| clamp(angle, 0.0, 360.0));
+        }
+        self.panel.shadow_layers.truncate(2);
+        for layer in &mut self.panel.shadow_layers {
+            layer.offset_y = clamp(layer.offset_y, 0.0, MAX_SHADOW_OFFSET);
+            layer.blur_radius = clamp(layer.blur_radius, 0.0, MAX_SHADOW_BLUR);
+        }
         self.panel.gap = clamp(self.panel.gap, 0.0, 24.0);
         self.panel.preedit_gap = clamp(self.panel.preedit_gap, 0.0, 48.0);
         self.panel.min_width = clamp(self.panel.min_width, 0.0, 480.0);
@@ -1452,9 +1547,10 @@ impl ResolvedImeTheme {
     }
 }
 
+/// The base below every theme file, not the look of a KeyTao without one.
 impl Default for ResolvedImeTheme {
     fn default() -> Self {
-        resolve_theme_with_pending_settings(None, None, EffectiveColorScheme::Light, None)
+        resolve_runtime_theme([], EffectiveColorScheme::Light, None)
     }
 }
 
@@ -1547,6 +1643,10 @@ struct PartialPanelTheme {
     material: Option<PanelMaterial>,
     #[serde(default, deserialize_with = "optional_color")]
     background: Option<RgbaColor>,
+    background_gradient: Option<Vec<RgbaColor>>,
+    background_gradient_angle: Option<f32>,
+    #[serde(default, deserialize_with = "optional_color")]
+    highlight_color: Option<RgbaColor>,
     #[serde(default, deserialize_with = "optional_color")]
     border_color: Option<RgbaColor>,
     border_width: Option<f32>,
@@ -1564,6 +1664,7 @@ struct PartialPanelTheme {
     max_height: Option<f32>,
     screen_margin: Option<f32>,
     shadow: Option<bool>,
+    shadow_layers: Option<Vec<ShadowLayer>>,
 }
 
 #[derive(Default, Clone, Deserialize)]
@@ -1579,6 +1680,8 @@ struct PartialCandidateTheme {
     pressed_foreground: Option<RgbaColor>,
     #[serde(default, deserialize_with = "optional_color")]
     selected_background: Option<RgbaColor>,
+    selected_background_gradient: Option<Vec<RgbaColor>>,
+    selected_background_gradient_angle: Option<f32>,
     #[serde(default, deserialize_with = "optional_color")]
     foreground: Option<RgbaColor>,
     #[serde(default, deserialize_with = "optional_color")]
@@ -1708,6 +1811,14 @@ impl PanelTheme {
         assign(&mut self.material, partial.material);
         assign(&mut self.orientation, partial.orientation);
         assign(&mut self.background, partial.background);
+        assign(&mut self.background_gradient, partial.background_gradient);
+        assign(
+            &mut self.background_gradient_angle,
+            partial.background_gradient_angle.map(Some),
+        );
+        if let Some(color) = partial.highlight_color {
+            self.highlight_color = (color.alpha > 0).then_some(color);
+        }
         assign(&mut self.border_color, partial.border_color);
         assign(&mut self.border_width, partial.border_width);
         assign(&mut self.corner_radius, partial.corner_radius);
@@ -1730,6 +1841,7 @@ impl PanelTheme {
         assign(&mut self.max_height, partial.max_height);
         assign(&mut self.screen_margin, partial.screen_margin);
         assign(&mut self.shadow, partial.shadow);
+        assign(&mut self.shadow_layers, partial.shadow_layers);
     }
 }
 
@@ -1755,6 +1867,14 @@ impl CandidateTheme {
         assign(&mut self.pressed_background, partial.pressed_background);
         assign(&mut self.pressed_foreground, partial.pressed_foreground);
         assign(&mut self.selected_background, partial.selected_background);
+        assign(
+            &mut self.selected_background_gradient,
+            partial.selected_background_gradient,
+        );
+        assign(
+            &mut self.selected_background_gradient_angle,
+            partial.selected_background_gradient_angle.map(Some),
+        );
         assign(&mut self.foreground, partial.foreground);
         assign(&mut self.selected_foreground, partial.selected_foreground);
         assign(&mut self.label_color, partial.label_color);
@@ -2260,7 +2380,7 @@ mod tests {
                 rgba(0xee, 0xf3, 0xf7, 0xff),
             ),
         ] {
-            let theme = resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            let theme = resolve_compiled_theme_yaml("", scheme);
             assert_eq!(theme.ui.corner_radius, None);
             assert_eq!(theme.ui.background_color, None);
             assert_eq!(theme.panel.background, background);
@@ -2359,22 +2479,16 @@ mod tests {
             contrast_ratio(rgba(0, 0, 0, 255), rgba(255, 255, 255, 255)),
             21.0
         );
+        let path = writer_test_theme_path("preset-backgrounds");
         for background in backgrounds {
             for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
-                let theme = resolve_theme_with_pending_settings(
-                    None,
-                    None,
-                    scheme,
-                    Some(
-                        serde_yaml::from_str(&format!(
-                            "ui:\n  backgroundColor: '{background}'\n  accentColor: '#3B73D9'\n"
-                        ))
-                        .unwrap(),
-                    ),
-                );
+                let yaml =
+                    format!("ui:\n  backgroundColor: '{background}'\n  accentColor: '#3B73D9'\n");
+                fs::write(&path, yaml).unwrap();
+                let theme = resolve_theme_from_paths_with_system_scheme(None, Some(&path), scheme);
                 let preview = resolve_candidate_panel_preview_from_paths(
                     None,
-                    None,
+                    Some(&path),
                     scheme,
                     UiColorScheme::Auto,
                     "#3B73D9",
@@ -2405,10 +2519,11 @@ mod tests {
                 } else {
                     EffectiveColorScheme::Light
                 };
-                let expected = resolve_theme_from_paths_with_system_scheme(None, None, text_scheme);
+                let expected = resolve_compiled_theme_yaml("", text_scheme);
                 assert_eq!(theme.candidate.foreground, expected.candidate.foreground);
             }
         }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -2698,7 +2813,7 @@ mod tests {
 
     #[test]
     fn default_theme_yaml_resolves() {
-        let theme = resolve_theme_from_paths(None, None);
+        let theme = ResolvedImeTheme::default();
         assert_eq!(theme.version, THEME_SCHEMA_VERSION);
         assert_eq!(theme.ui.color_scheme, UiColorScheme::Auto);
         assert!(theme.ui.embedded_composition);
@@ -2858,7 +2973,7 @@ mod tests {
         assert_eq!(theme.candidate.padding_x, 17.0);
         assert_eq!(theme.candidate.label_color, rgba(0xab, 0xcd, 0xef, 0xff));
         let default =
-            resolve_theme_from_paths_with_system_scheme(None, None, EffectiveColorScheme::Dark);
+            resolve_compiled_theme_yaml("", EffectiveColorScheme::Dark);
         assert_eq!(theme.candidate.inline_gap, default.candidate.inline_gap);
 
         let compiled = resolve_compiled_theme_yaml(
@@ -3177,7 +3292,7 @@ mod tests {
                 rgba(0xff, 0xff, 0xff, 0xff),
             ),
         ] {
-            let mut theme = resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            let mut theme = resolve_compiled_theme_yaml("", scheme);
             theme.ui.accent_color = Some(rgba(0x12, 0x34, 0x56, 0xff));
             theme.apply_accent_color(rgba(0x12, 0x34, 0x56, 0xff));
 
