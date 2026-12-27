@@ -399,6 +399,12 @@ class _KeyboardCard extends StatelessWidget {
     if (!beside) {
       final badges = tags.isEmpty
           ? null
+          : innerWidth >= scaler.scale(230)
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s4,
+              children: tags,
+            )
           : Wrap(spacing: AppSpace.s4, runSpacing: AppSpace.s4, children: tags);
       body = Column(
         mainAxisSize: MainAxisSize.min,
