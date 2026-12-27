@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
@@ -79,10 +78,7 @@ class SetupStepBody extends StatelessWidget {
               children: [
                 for (final line in _guide)
                   step == SetupStep.storage
-                      ? _PlainCopyText(
-                          display: _breakPath(line),
-                          plain: line,
-                        )
+                      ? _PlainCopyText(display: _breakPath(line), plain: line)
                       : Text(line),
               ],
             ),
@@ -337,42 +333,18 @@ class SetupStepBody extends StatelessWidget {
 }
 
 /// Renders [display] for layout while preserving [plain] for semantics and copy.
-class _PlainCopyText extends StatefulWidget {
+class _PlainCopyText extends StatelessWidget {
   const _PlainCopyText({required this.display, required this.plain});
   final String display;
   final String plain;
 
   @override
-  State<_PlainCopyText> createState() => _PlainCopyTextState();
-}
-
-class _PlainCopyTextState extends State<_PlainCopyText> {
-  final _delegate = _PlainCopyDelegate();
-
-  @override
-  void dispose() {
-    _delegate.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final text = Text(widget.display, semanticsLabel: widget.plain);
+    final text = Text(display, semanticsLabel: plain);
     if (SelectionContainer.maybeOf(context) == null) return text;
-    return SelectionContainer(delegate: _delegate, child: text);
-  }
-}
-
-class _PlainCopyDelegate extends MultiSelectableSelectionContainerDelegate {
-  @override
-  void ensureChildUpdated(Selectable selectable) {}
-
-  @override
-  SelectedContent? getSelectedContent() {
-    final content = super.getSelectedContent();
-    if (content == null) return null;
-    return SelectedContent(
-      plainText: content.plainText.replaceAll(_invisibleBreaks, ''),
+    return _CopyEdit(
+      edit: (text) => text.replaceAll(_invisibleBreaks, ''),
+      child: text,
     );
   }
 }
@@ -437,6 +409,44 @@ class _KeyboardProbeState extends State<_KeyboardProbe> {
   );
 }
 
+/// Changes the text copied from [child].
+class _CopyEdit extends StatefulWidget {
+  const _CopyEdit({required this.edit, required this.child});
+  final String Function(String text) edit;
+  final Widget child;
+
+  @override
+  State<_CopyEdit> createState() => _CopyEditState();
+}
+
+class _CopyEditState extends State<_CopyEdit> {
+  late final _delegate = _CopyEditDelegate((text) => widget.edit(text));
+
+  @override
+  void dispose() {
+    _delegate.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      SelectionContainer(delegate: _delegate, child: widget.child);
+}
+
+class _CopyEditDelegate extends MultiSelectableSelectionContainerDelegate {
+  _CopyEditDelegate(this.edit);
+  final String Function(String text) edit;
+
+  @override
+  void ensureChildUpdated(Selectable selectable) {}
+
+  @override
+  SelectedContent? getSelectedContent() {
+    final text = super.getSelectedContent()?.plainText ?? '';
+    return text.isEmpty ? null : SelectedContent(plainText: edit(text));
+  }
+}
+
 class _OperationLogsDialog extends StatefulWidget {
   const _OperationLogsDialog({required this.controller});
   final AppController controller;
@@ -446,35 +456,28 @@ class _OperationLogsDialog extends StatefulWidget {
 }
 
 class _OperationLogsDialogState extends State<_OperationLogsDialog> {
-  static const _eagerLimit = 12;
   final _scroll = ScrollController();
   final _tailKey = GlobalKey();
+
+  /// The lines before it grow upwards from the scroll offset 0, the others
+  /// down from there: new ones move nothing while the user reads older ones.
   late int _anchor = widget.controller.operationLogs.length;
-  int _lastCount = 0;
 
   @override
   void initState() {
     super.initState();
-    _lastCount = widget.controller.operationLogs.length;
     widget.controller.addListener(_onLogsChanged);
   }
 
   void _onLogsChanged() {
     final count = widget.controller.operationLogs.length;
-    final atBottom =
-        !_scroll.hasClients ||
-        _scroll.position.pixels >= _scroll.position.maxScrollExtent - 2;
-    if (count < _anchor) _anchor = count;
-    if (_lastCount <= _eagerLimit && count > _eagerLimit) _anchor = count;
-    final grew = count > _lastCount;
-    _lastCount = count;
-    setState(() {});
-    if (grew && atBottom && count > _eagerLimit) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_scroll.hasClients) return;
-        _scroll.jumpTo(_scroll.position.maxScrollExtent);
-      });
-    }
+    final position = _scroll.hasClients ? _scroll.position : null;
+    final atEnd =
+        position == null || position.pixels >= position.maxScrollExtent - 2;
+    setState(() {
+      if (atEnd || count < _anchor) _anchor = count;
+    });
+    if (atEnd && position != null && position.pixels != 0) _scroll.jumpTo(0);
   }
 
   @override
@@ -484,16 +487,75 @@ class _OperationLogsDialogState extends State<_OperationLogsDialog> {
     super.dispose();
   }
 
-  Widget _line(AppPalette palette, String text) => Text(
-    text,
-    style: AppType.body.merge(AppType.tabular).copyWith(
-      color: text.contains('ERROR') || text.contains('失败')
-          ? palette.error
-          : text.contains('部署完成')
-          ? palette.success
-          : palette.ink,
+  /// What the rest of the dialog leaves, so that only the lines scroll.
+  double _maxHeight(BuildContext context) =>
+      (MediaQuery.sizeOf(context).height -
+              160 -
+              MediaQuery.textScalerOf(context).scale(60))
+          .clamp(80.0, 360.0);
+
+  /// The height of all lines, at most [max]. Measures no more than that.
+  double _height(BuildContext context, double width, double max) {
+    final defaults = DefaultTextStyle.of(context);
+    var style = defaults.style.merge(_lineStyle);
+    if (MediaQuery.boldTextOf(context)) {
+      style = style.copyWith(fontWeight: FontWeight.bold);
+    }
+    var height = -AppSpace.s8;
+    for (final line in widget.controller.operationLogs.reversed) {
+      final painter = TextPainter(
+        text: TextSpan(text: line, style: style),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        textHeightBehavior: defaults.textHeightBehavior,
+        locale: Localizations.maybeLocaleOf(context),
+      )..layout(maxWidth: width);
+      height += painter.height + AppSpace.s8;
+      painter.dispose();
+      if (height >= max) return max;
+    }
+    return height;
+  }
+
+  static final _lineStyle = AppType.body.merge(AppType.tabular);
+
+  Widget _line(AppPalette palette, int index, String text) => Padding(
+    key: ValueKey(index),
+    padding: EdgeInsets.only(top: index == 0 ? 0 : AppSpace.s8),
+    child: _CopyEdit(
+      edit: (text) => '$text\n',
+      child: Text(
+        text,
+        style: _lineStyle.copyWith(
+          color: text.contains('ERROR') || text.contains('失败')
+              ? palette.error
+              : text.contains('部署完成')
+              ? palette.success
+              : palette.ink,
+        ),
+      ),
     ),
   );
+
+  /// The lines before the anchor, the newest first, or those after it.
+  Widget _lines({Key? key, required bool before}) {
+    final palette = AppPalette.of(context);
+    final entries = widget.controller.operationLogs;
+    final count = before ? _anchor : entries.length - _anchor;
+    return SliverList.builder(
+      key: key,
+      itemCount: count,
+      findChildIndexCallback: (key) {
+        final line = (key as ValueKey<int>).value;
+        final index = before ? _anchor - 1 - line : line - _anchor;
+        return index >= 0 && index < count ? index : null;
+      },
+      itemBuilder: (context, index) {
+        final line = before ? _anchor - 1 - index : _anchor + index;
+        return _line(palette, line, entries[line]);
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -505,53 +567,24 @@ class _OperationLogsDialogState extends State<_OperationLogsDialog> {
         AppStrings.noLogs,
         style: AppType.body.copyWith(color: palette.muted),
       );
-    } else if (entries.length <= _eagerLimit) {
-      body = SelectionArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s8,
-          children: [for (final line in entries) _line(palette, line)],
-        ),
-      );
     } else {
-      final anchor = _anchor.clamp(0, entries.length);
-      final tail = entries.length - anchor;
-      final height = math.min(MediaQuery.sizeOf(context).height * 0.5, 360.0);
-      body = SizedBox(
-        height: height,
-        child: SelectionArea(
-          child: CustomScrollView(
-            controller: _scroll,
-            anchor: 1.0,
-            center: _tailKey,
-            slivers: [
-              SliverList.builder(
-                itemCount: anchor,
-                itemBuilder: (context, index) {
-                  final i = anchor - 1 - index;
-                  return Padding(
-                    padding: EdgeInsets.only(
-                      bottom: i == entries.length - 1 ? 0 : AppSpace.s8,
-                    ),
-                    child: _line(palette, entries[i]),
-                  );
-                },
+      final max = _maxHeight(context);
+      body = LayoutBuilder(
+        builder: (context, constraints) => SizedBox(
+          height: _height(context, constraints.maxWidth, max),
+          child: SelectionArea(
+            child: _CopyEdit(
+              edit: (text) => text.substring(0, text.length - 1),
+              child: CustomScrollView(
+                controller: _scroll,
+                anchor: 1,
+                center: _tailKey,
+                slivers: [
+                  _lines(before: true),
+                  _lines(key: _tailKey, before: false),
+                ],
               ),
-              SliverList.builder(
-                key: _tailKey,
-                itemCount: tail,
-                itemBuilder: (context, index) {
-                  final i = anchor + index;
-                  return Padding(
-                    padding: EdgeInsets.only(
-                      bottom: i == entries.length - 1 ? 0 : AppSpace.s8,
-                    ),
-                    child: _line(palette, entries[i]),
-                  );
-                },
-              ),
-            ],
+            ),
           ),
         ),
       );
