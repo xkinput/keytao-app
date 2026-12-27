@@ -31,8 +31,7 @@ fn fixture_package() -> RemotePackage {
     RemotePackage {
         version: VERSION.into(),
         source: SOURCE_URL.into(),
-        download_url: "https://example.invalid/package.zip".into(),
-        download_bytes: None,
+        file: Default::default(),
     }
 }
 
@@ -89,27 +88,16 @@ fn grammar_fixture(receipt: &InstallReceipt) -> (PathBuf, RemotePackage) {
     let package = RemotePackage {
         version: "LTS@fixture".into(),
         source: "fixture".into(),
-        download_url: "fixture".into(),
-        download_bytes: Some(fs::metadata(&path).unwrap().len()),
+        file: crate::cdn::CdnFile {
+            size: Some(fs::metadata(&path).unwrap().len()),
+            ..Default::default()
+        },
     };
     (path, package)
 }
 
 #[test]
-fn grammar_release_metadata_and_disk_space_are_validated_without_network() {
-    let json =
-        r#"{"assets":[{"name":"wanxiang-lts-zh-hans.gram","size":25,"updated_at":"fixture"}]}"#;
-    let spec = crate::grammar_models::find_spec(GRAMMAR_LANGUAGE).unwrap();
-    let package = crate::grammar_models::release_asset_package(json, spec).unwrap();
-    assert_eq!(package.download_bytes, Some(25));
-    assert_eq!(package.version, "LTS@fixture");
-    assert_eq!(package.download_url, spec.download_url);
-    for json in [
-        "{}",
-        r#"{"assets":[{"name":"wanxiang-lts-zh-hans.gram","size":0}]}"#,
-    ] {
-        assert!(crate::grammar_models::release_asset_package(json, spec).is_err());
-    }
+fn grammar_download_requires_free_disk_space() {
     assert!(verify_disk_space(25 + 64 * 1024 * 1024, 25).is_ok());
     assert!(
         verify_disk_space(24 + 64 * 1024 * 1024, 25)
@@ -166,7 +154,7 @@ async fn grammar_stream_cancel_removes_partial_download_without_network() {
 }
 
 #[test]
-fn download_requires_complete_bounded_bytes_without_pinning_a_release_hash() {
+fn download_requires_complete_bounded_bytes() {
     assert!(verify_download(42, Some(42)).is_ok());
     assert!(verify_download(42, None).is_ok());
     for size in [0, 41, 43, MAX_DOWNLOAD_BYTES + 1] {
@@ -177,58 +165,13 @@ fn download_requires_complete_bounded_bytes_without_pinning_a_release_hash() {
 }
 
 #[test]
-fn latest_release_redirect_preserves_upstream_tag_and_selects_base_asset() {
-    for location in [
-        "https://github.com/amzxyz/rime-wanxiang/releases/tag/v99.1",
-        "/amzxyz/rime-wanxiang/releases/tag/v99.1",
+fn unknown_variants_fail_closed() {
+    for variant in [
+        "base", "pure", "lite", "flypy", "hanxin", "moqi", "shouyou", "shyplus", "tiger", "wubi",
+        "wx", "zrm",
     ] {
-        let tag = release_tag_from_location(location).unwrap();
-        let package = release_package(&tag, "base").unwrap();
-        assert_eq!(package.version, "v99.1");
-        assert_eq!(
-            package.source,
-            "https://github.com/amzxyz/rime-wanxiang/releases/tag/v99.1"
-        );
-        assert_eq!(
-            package.download_url,
-            "https://github.com/amzxyz/rime-wanxiang/releases/download/v99.1/rime-wanxiang-base.zip"
-        );
-        assert_eq!(package.download_bytes, None);
+        assert!(variant_source(variant).is_ok(), "{variant}");
     }
-}
-
-#[test]
-fn variants_map_to_official_release_assets() {
-    for (variant, asset) in [
-        ("base", "rime-wanxiang-base.zip"),
-        ("pure", "rime-wanxiang-pure.zip"),
-        ("lite", "rime-wanxiang-lite.zip"),
-        ("flypy", "rime-wanxiang-flypy-fuzhu.zip"),
-        ("hanxin", "rime-wanxiang-hanxin-fuzhu.zip"),
-        ("moqi", "rime-wanxiang-moqi-fuzhu.zip"),
-        ("shouyou", "rime-wanxiang-shouyou-fuzhu.zip"),
-        ("shyplus", "rime-wanxiang-shyplus-fuzhu.zip"),
-        ("tiger", "rime-wanxiang-tiger-fuzhu.zip"),
-        ("wubi", "rime-wanxiang-wubi-fuzhu.zip"),
-        ("wx", "rime-wanxiang-wx-fuzhu.zip"),
-        ("zrm", "rime-wanxiang-zrm-fuzhu.zip"),
-    ] {
-        assert_eq!(variant_asset(variant).unwrap(), asset);
-        let package = release_package("v99.1", variant).unwrap();
-        assert_eq!(
-            package.download_url,
-            format!("https://github.com/amzxyz/rime-wanxiang/releases/download/v99.1/{asset}")
-        );
-        let fallback = package_for_install(Err("offline".into()), variant).unwrap();
-        assert_eq!(
-            fallback.download_url,
-            format!("{RELEASE_LATEST}/download/{asset}")
-        );
-    }
-}
-
-#[test]
-fn unknown_variants_fail_closed_for_assets_profiles_and_fallbacks() {
     for variant in [
         "",
         "BASE",
@@ -239,43 +182,8 @@ fn unknown_variants_fail_closed_for_assets_profiles_and_fallbacks() {
         "nightly",
         "基础版",
     ] {
-        assert!(variant_asset(variant).is_err(), "accepted {variant}");
         assert!(variant_source(variant).is_err(), "accepted {variant}");
-        assert!(release_package("v99.1", variant).is_err());
-        assert!(package_for_install(Err("offline".into()), variant).is_err());
-        assert!(package_for_install(Ok(fixture_package()), variant).is_err());
     }
-}
-
-#[test]
-fn latest_release_redirect_rejects_missing_tags_and_unexpected_targets() {
-    for location in [
-        "",
-        "https://github.com/amzxyz/rime-wanxiang/releases/tag/",
-        "https://github.com/amzxyz/rime-wanxiang/releases/tag/v1/extra",
-        "https://github.com/other/repository/releases/tag/v1",
-        "https://example.invalid/amzxyz/rime-wanxiang/releases/tag/v1",
-        "http://github.com/amzxyz/rime-wanxiang/releases/tag/v1",
-        "https://user@github.com/amzxyz/rime-wanxiang/releases/tag/v1",
-        "https://github.com/amzxyz/rime-wanxiang/releases/tag/v1?query=1",
-        "https://github.com/amzxyz/rime-wanxiang/releases/tag/v1#fragment",
-    ] {
-        assert!(
-            release_tag_from_location(location).is_err(),
-            "accepted {location}"
-        );
-    }
-}
-
-#[test]
-fn install_survives_a_failed_version_lookup() {
-    let package = package_for_install(Err("version lookup unavailable".into()), "base").unwrap();
-    assert!(package.version.is_empty());
-    assert_eq!(package.source, RELEASE_LATEST);
-    assert_eq!(
-        package.download_url,
-        "https://github.com/amzxyz/rime-wanxiang/releases/latest/download/rime-wanxiang-base.zip"
-    );
 }
 
 struct TestRoot {
@@ -559,7 +467,8 @@ fn isolated_upstream_status_keeps_the_release_version() {
 
 #[test]
 fn isolated_upstream_status_reserves_the_empty_version_for_portable_installs() {
-    let package = package_for_install(Err("version lookup unavailable".into()), "base").unwrap();
+    // An App up to 3.0.4 stored no version when its lookup failed.
+    let package = RemotePackage { version: String::new(), ..fixture_package() };
     assert!(!isolated_upstream_fixture_version(&package).is_empty());
 }
 

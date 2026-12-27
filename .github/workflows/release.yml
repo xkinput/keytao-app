@@ -575,15 +575,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Shared with sync-cdn.yml: both rewrite the CDN index and prune files that it does not list.
     concurrency:
-      group: publish-release-${{ github.ref }}
+      group: sync-keytao-public-cdn
       cancel-in-progress: false
     outputs:
       release-id: ${{ steps.create.outputs.result }}
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: scripts/release-download-table.mjs
+          sparse-checkout: |
+            scripts/release-download-table.mjs
+            scripts/sync-release-cdn.mjs
+            scripts/lib/r2-storage.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -638,6 +642,17 @@ jobs:
           node scripts/release-download-table.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$VERSION" dist/release-upload "$notes_dir/current.md" > "$notes_dir/updated.md"
           gh release edit "$GITHUB_REF_NAME" --notes-file "$notes_dir/updated.md"
 
+      # The App downloads updates only from the CDN, so without this copy nothing is published.
+      - name: Upload release assets to the CDN and refresh its index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
+        run: node scripts/sync-release-cdn.mjs --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --assets-dir dist/release-upload --sync-index
+
       - name: Publish release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -679,42 +694,3 @@ jobs:
           git add flake.nix
           git commit -m "build(nix): pin KeyTao release $VERSION"
           git push origin HEAD:main
-
-  sync-cdn-release:
-    needs: [prepare, create-release]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    concurrency:
-      group: sync-cdn-release
-      cancel-in-progress: false
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            scripts/sync-release-cdn.mjs
-            scripts/lib/r2-storage.mjs
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist/release-upload
-          merge-multiple: true
-
-      - name: Upload release assets and refresh CDN index
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
-          CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
-        run: node scripts/sync-release-cdn.mjs --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --assets-dir dist/release-upload --sync-index --skip-if-unconfigured

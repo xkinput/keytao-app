@@ -8,8 +8,7 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'setup_parts.dart';
 
-/// The scheme that the first launch installs, where it comes from and its
-/// version.
+/// The scheme that the first launch installs and its version.
 class SetupSchemePicker extends StatelessWidget {
   const SetupSchemePicker({super.key, required this.controller});
   final AppController controller;
@@ -18,7 +17,6 @@ class SetupSchemePicker extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final editable = !c.busyOutsideDeployment;
-    final sources = c.sourceVersions;
     // Empty until the release is known.
     final file = c.selectedSchemeAsset;
     return Column(
@@ -66,19 +64,6 @@ class SetupSchemePicker extends StatelessWidget {
                 value: c.scheme,
                 onChanged: editable ? c.selectScheme : null,
               ),
-            // Gitee is the usual source: it alone leaves nothing to choose.
-            if (c.scheme == 'keytao' &&
-                (sources.length > 1 || sources.containsKey('github')))
-              _segmentedRow(
-                label: '下载来源',
-                options: {
-                  for (final MapEntry(key: id, value: version)
-                      in sources.entries)
-                    id: '${downloadSources[id]} $version',
-                },
-                value: c.source,
-                onChanged: editable ? c.selectSource : null,
-              ),
             _version(context, file, editable: editable),
           ],
         ),
@@ -107,7 +92,7 @@ class SetupSchemePicker extends StatelessWidget {
     }
     return latest ??
         (family == 'keytao'
-            ? c.sourceVersions[c.source] ?? c.latestRelease?.version ?? '—'
+            ? c.latestRelease?.version ?? '—'
             : schemeAssets[family]!);
   }
 

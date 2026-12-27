@@ -182,9 +182,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LuaActionDto dco_decode_box_autoadd_lua_action_dto(dynamic raw);
 
   @protected
-  PlatformReleaseDto dco_decode_box_autoadd_platform_release_dto(dynamic raw);
-
-  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
@@ -264,9 +261,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DictionaryRowDto dco_decode_dictionary_row_dto(dynamic raw);
-
-  @protected
-  DownloadUrlsDto dco_decode_download_urls_dto(dynamic raw);
 
   @protected
   EffectiveColorSchemeDto dco_decode_effective_color_scheme_dto(dynamic raw);
@@ -553,11 +547,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LuaActionDto? dco_decode_opt_box_autoadd_lua_action_dto(dynamic raw);
 
   @protected
-  PlatformReleaseDto? dco_decode_opt_box_autoadd_platform_release_dto(
-    dynamic raw,
-  );
-
-  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
@@ -606,9 +595,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PanelOrientationDto dco_decode_panel_orientation_dto(dynamic raw);
-
-  @protected
-  PlatformReleaseDto dco_decode_platform_release_dto(dynamic raw);
 
   @protected
   (String, int) dco_decode_record_string_i_32(dynamic raw);
@@ -925,11 +911,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  PlatformReleaseDto sse_decode_box_autoadd_platform_release_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
@@ -1023,9 +1004,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DictionaryRowDto sse_decode_dictionary_row_dto(SseDeserializer deserializer);
-
-  @protected
-  DownloadUrlsDto sse_decode_download_urls_dto(SseDeserializer deserializer);
 
   @protected
   EffectiveColorSchemeDto sse_decode_effective_color_scheme_dto(
@@ -1398,11 +1376,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  PlatformReleaseDto? sse_decode_opt_box_autoadd_platform_release_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
@@ -1459,11 +1432,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PanelOrientationDto sse_decode_panel_orientation_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  PlatformReleaseDto sse_decode_platform_release_dto(
     SseDeserializer deserializer,
   );
 
@@ -1877,12 +1845,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_platform_release_dto(
-    PlatformReleaseDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
@@ -1999,12 +1961,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_dictionary_row_dto(
     DictionaryRowDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_download_urls_dto(
-    DownloadUrlsDto self,
     SseSerializer serializer,
   );
 
@@ -2462,12 +2418,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_platform_release_dto(
-    PlatformReleaseDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
@@ -2536,12 +2486,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_panel_orientation_dto(
     PanelOrientationDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_platform_release_dto(
-    PlatformReleaseDto self,
     SseSerializer serializer,
   );
 

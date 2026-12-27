@@ -92,9 +92,7 @@ const schemeAssets = {
   'keydo': 'nightly zip',
   'snow_jiandao': 'snow-pinyin.zip',
 };
-const defaultDownloadSource = 'gitee';
 const repositoryUrl = 'https://github.com/xkinput/keytao-app';
-const downloadSources = {'github': 'GitHub', 'gitee': 'Gitee'};
 const orientations = {
   PanelOrientationDto.horizontal: '横排',
   PanelOrientationDto.vertical: '竖排',

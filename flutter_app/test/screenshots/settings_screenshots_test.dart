@@ -136,17 +136,12 @@ class _Account extends ShotController {
 class _Setup extends ShotController {
   _Setup(super.platform) {
     const version = '2026.12.20';
-    latestRelease = ReleaseInfoDto(
+    latestRelease = const ReleaseInfoDto(
       version: version,
       name: version,
       publishedAt: version,
       body: '- 新增 128 个词条\n- 修正 6 处编码\n- 调整重码顺序',
-      gitee: PlatformReleaseDto(
-        version: version,
-        downloadUrls: DownloadUrlsDto(
-          macos: 'https://dl.keytao.rea.ink/keytao-mac.zip',
-        ),
-      ),
+      downloadUrl: 'https://dl.keytao.rea.ink/keytao-mac.zip',
     );
   }
 

@@ -39,6 +39,17 @@ export const RECOMMENDED_GIT_REPOS = [
   { repoUrl: "https://github.com/rime/rime-pinyin-simp", owner: "rime", repo: "rime-pinyin-simp", branch: "master" },
 ]
 
+// Icons that the App shows for built-in schemes before they are installed (package_logos.rs)
+const SCHEME_LOGOS = [
+  { repo: "xkinput/KeyTao", file: "rime/logo.ico" },
+  { repo: "hugh7007/xmjd6-rere", file: "xmjd6.ico" },
+  { repo: "wzxmer/rime-txjx", file: "tian.ico" },
+  { repo: "pingshunhuangalex/rime-keydo", file: "rime/logo.ico" },
+].map(logo => ({
+  ...logo,
+  upstreamUrl: `https://raw.githubusercontent.com/${logo.repo}/HEAD/${logo.file}`,
+}))
+
 export const RERANKER_PINS = {
   "metasequoia-4m": {
     version: "model-v1",
@@ -269,6 +280,7 @@ export async function syncSchemesCdn({
   const standaloneDepUrls = [
     "https://github.com/amzxyz/rime-wanxiang/releases/download/v17.0.0/rime-wanxiang-base.zip",
     "https://codeload.github.com/rime/rime-stroke/zip/refs/heads/master",
+    ...SCHEME_LOGOS.map(logo => logo.upstreamUrl),
   ]
   for (const depUrl of standaloneDepUrls) {
     if (prevMirrors[depUrl]) {
@@ -430,6 +442,30 @@ export async function syncSchemesCdn({
       nextManifest.schemes.keydo = entry
       registerMirror(asset.browser_download_url, entry)
     })
+
+    for (const { repo, file, upstreamUrl } of SCHEME_LOGOS) {
+      await runStep(`logo:${repo}`, async () => {
+        const info = await fetchJson(
+          fetchImpl,
+          `https://api.github.com/repos/${repo}/contents/${file}`,
+          ghHeaders
+        )
+        const sha = String(info.sha || "").trim().toLowerCase()
+        if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid blob SHA for ${repo}/${file}`)
+        const version = sha.slice(0, 12)
+        const blob = await ensureMirroredBlob({
+          storage,
+          cdnBaseUrl,
+          key: `schemes/packages/logos/${sanitizeSegment(repo)}/${version}/${path.basename(file)}`,
+          upstreamUrl,
+          previousEntry: prevMirrors[upstreamUrl],
+          tempDir,
+          downloadImpl,
+          expectedSize: Number(info.size) || null,
+        })
+        registerMirror(upstreamUrl, { ...blob, version })
+      })
+    }
 
     // =========================================================================
     // 2. Built-in Addons (Wanxiang 12 variants, Rime Ice, Frost, Mint, LSSP, EasyEn + LSSP deps)
@@ -951,17 +987,14 @@ export async function syncSchemesCdn({
   })
 
   if (pruneOldBlobs && typeof storage.deleteObject === "function") {
-    const activeKeys = collectManifestKeys(nextManifest)
-    const candidateKeys = collectManifestKeys(previous)
-    if (typeof storage.listKeys === "function") {
-      for (const key of await storage.listKeys("schemes/packages/")) {
-        candidateKeys.add(key)
-      }
-    }
-    for (const candidate of candidateKeys) {
-      if (!activeKeys.has(candidate) && candidate.startsWith("schemes/packages/")) {
-        await storage.deleteObject(candidate)
-      }
+    // Clients and edges cache the previous manifest for some minutes, and there is no other
+    // source, so its files stay until the next run.
+    const activeKeys = new Set([
+      ...collectManifestKeys(nextManifest),
+      ...collectManifestKeys(previous),
+    ])
+    for (const key of await storage.listKeys("schemes/packages/")) {
+      if (!activeKeys.has(key)) await storage.deleteObject(key)
     }
   }
 
@@ -969,14 +1002,10 @@ export async function syncSchemesCdn({
 }
 
 function parseCliArgs(argv) {
-  const options = {
-    includeModels: true,
-    skipIfUnconfigured: false,
-  }
+  const options = { includeModels: true }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--skip-models") options.includeModels = false
-    else if (arg === "--skip-if-unconfigured") options.skipIfUnconfigured = true
     else throw new Error(`Unknown argument: ${arg}`)
   }
   return options
@@ -986,10 +1015,6 @@ async function main() {
   const args = parseCliArgs(process.argv.slice(2))
   const config = resolveR2Config(process.env)
   if (!config.configured) {
-    if (args.skipIfUnconfigured) {
-      console.log("::notice::Skipping CDN scheme sync because R2 credentials are not configured.")
-      return
-    }
     throw new Error(
       "R2 credentials are not configured (set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)"
     )
@@ -999,6 +1024,7 @@ async function main() {
   const manifest = await syncSchemesCdn({
     storage,
     includeModels: args.includeModels,
+    logger: { warn: message => console.log(`::warning::${message}`) },
   })
   console.log(
     `Synced ${Object.keys(manifest.schemes).length} schemes, ${Object.keys(manifest.addons).length} addons, ${Object.keys(manifest.models).length} models, ${Object.keys(manifest.git).length} git repos to ${config.cdnBaseUrl}/${SCHEMES_MANIFEST_KEY}`
