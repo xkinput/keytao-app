@@ -156,6 +156,24 @@ class AiEntitlementState {
       (active ? monthlyPredictRemaining : 0) + bonusPredict;
   int get totalAvailableTransform =>
       (active ? monthlyTransformRemaining : 0) + bonusTransform;
+  bool get canUsePredict => unlimited || todayAvailablePredict > 0;
+  bool get canUseTransform => unlimited || todayAvailableTransform > 0;
+  AiSubscriptionEntryReason get transformBlockReason {
+    if (canUseTransform) return AiSubscriptionEntryReason.general;
+    if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
+    if (expired) {
+      return data['trialExpired'] == false
+          ? AiSubscriptionEntryReason.subscriptionRequired
+          : AiSubscriptionEntryReason.trialExpired;
+    }
+    if (!active) return AiSubscriptionEntryReason.subscriptionRequired;
+    if (monthlyTransformRemaining <= 0) {
+      return trial
+          ? AiSubscriptionEntryReason.trialExhausted
+          : AiSubscriptionEntryReason.monthlyQuotaExceeded;
+    }
+    return AiSubscriptionEntryReason.dailyQuotaExceeded;
+  }
   AiSubscriptionEntryReason get exhaustionReason {
     if (unlimited) return AiSubscriptionEntryReason.general;
     if (trialExpired) return AiSubscriptionEntryReason.trialExpired;
@@ -660,6 +678,13 @@ class AppController extends ChangeNotifier {
     if (cleaned.isEmpty || cleaned.runes.length > 500) {
       return const AiTransformOutcome(error: '请输入 1–500 个字符。');
     }
+    final blocked = aiTransformBlockedNotice;
+    if (blocked != null) {
+      return AiTransformOutcome(
+        error: '${blocked.title}：${blocked.detail}',
+        subscriptionReason: blocked.reason,
+      );
+    }
     final token = await _readAuthTokenFromStateFile();
     if (token == null) {
       return const AiTransformOutcome(error: '请先登录 KeyTao 账号后再使用 AI 润色与翻译。');
@@ -721,6 +746,7 @@ class AppController extends ChangeNotifier {
         return const AiTransformOutcome(error: '登录已过期，请重新登录 KeyTao 账号。');
       }
       final reason = switch (code) {
+        'TRIAL_AVAILABLE' => AiSubscriptionEntryReason.subscriptionRequired,
         'TRIAL_EXHAUSTED' => AiSubscriptionEntryReason.trialExhausted,
         'TRIAL_EXPIRED' => AiSubscriptionEntryReason.trialExpired,
         'SUBSCRIPTION_REQUIRED' => AiSubscriptionEntryReason.subscriptionRequired,
@@ -728,6 +754,9 @@ class AppController extends ChangeNotifier {
         'MONTHLY_QUOTA_EXCEEDED' => AiSubscriptionEntryReason.monthlyQuotaExceeded,
         _ => null,
       };
+      if (reason != null) {
+        unawaited(refreshAiEntitlement());
+      }
       return AiTransformOutcome(
         error: (message?.isNotEmpty == true)
             ? message
@@ -5096,6 +5125,53 @@ class AppController extends ChangeNotifier {
         actionLabel: '前往订阅',
       ),
       AiSubscriptionEntryReason.general => null,
+    };
+  }
+
+  AiQuotaNotice? get aiTransformBlockedNotice {
+    if (accountUser == null) return null;
+    final entitlement = aiEntitlement;
+    if (entitlement == null || entitlement.canUseTransform) return null;
+    if (entitlement.canClaimTrial && !entitlement.active) {
+      return AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.general,
+        title: '尚未开启 AI 用量',
+        detail: '领取 ${entitlement.trialDays} 天免费试用或购买额度方案后即可使用（用完即停，不自动续费）。',
+        actionLabel: '前往领取试用',
+      );
+    }
+    return switch (entitlement.transformBlockReason) {
+      AiSubscriptionEntryReason.trialExhausted => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExhausted,
+        title: '免费试用润色额度已用完',
+        detail: '免费额度用完即停，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.trialExpired => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.trialExpired,
+        title: '3 天免费体验已结束',
+        detail: '体验到期即停，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.dailyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.dailyQuotaExceeded,
+        title: '今日润色与翻译额度已用完',
+        detail: '今日额度用完即停，明日 00:00 重置，或升级/购买方案后继续使用。',
+        actionLabel: '升级额度',
+      ),
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.monthlyQuotaExceeded,
+        title: '本月润色与翻译额度已用完',
+        detail: '当月额度用完即停，升级或购买方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
+      AiSubscriptionEntryReason.subscriptionRequired ||
+      AiSubscriptionEntryReason.general => const AiQuotaNotice(
+        reason: AiSubscriptionEntryReason.subscriptionRequired,
+        title: '当前无可用润色与翻译额度',
+        detail: '免费或已购用量已用完/已到期，购买额度方案后即可继续使用。',
+        actionLabel: '购买方案',
+      ),
     };
   }
 
