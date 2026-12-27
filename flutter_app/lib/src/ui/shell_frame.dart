@@ -1,0 +1,668 @@
+import 'dart:math' as math;
+
+import 'package:flutter/semantics.dart';
+import 'package:forui/forui.dart' show FBuildContext, FTooltip;
+import 'package:material_ui/material_ui.dart';
+
+import '../app/controller.dart';
+import '../app/options.dart';
+import '../rust/api/types.dart';
+import 'app_icons.dart';
+import 'components/components.dart';
+import 'features/about/logs_page.dart';
+import 'login.dart';
+import 'menus.dart';
+import 'widgets.dart';
+
+extension PageIcon on AppPage {
+  String get heading => switch (this) {
+    AppPage.input => '输入工作台',
+    AppPage.skin => '皮肤与键盘',
+    AppPage.ai => 'AI 智能服务',
+    AppPage.about => '关于 KeyTao',
+    _ => title,
+  };
+
+  /// Below an icon there is room for two characters.
+  String get short => switch (this) {
+    AppPage.library => '词库',
+    AppPage.ai => 'AI',
+    AppPage.settings => '设置',
+    _ => title,
+  };
+
+  IconData get icon => switch (this) {
+    AppPage.input => AppIcons.keyboard,
+    AppPage.scheme => AppIcons.download,
+    AppPage.settings => AppIcons.settings,
+    AppPage.skin => AppIcons.palette,
+    AppPage.library => AppIcons.books,
+    AppPage.ai || AppPage.about => AppIcons.infoCircle,
+  };
+}
+
+/// Shows [page], also from a page that lies above the main ones.
+void goToPage(AppController controller, AppPage page) {
+  closeSubPages(controller);
+  controller.selectPage(page);
+}
+
+/// Opens a page above the main ones: 日志, 全部开源许可 and on a phone 关于.
+/// [builder] returns a page with a back button.
+Future<void> openSubPage(
+  BuildContext context,
+  AppController controller,
+  WidgetBuilder builder,
+) => Navigator.of(context).push(_SubPageRoute(controller, builder));
+
+/// Takes away what [openSubPage] opened, and nothing else: a dialog above
+/// stays.
+void closeSubPages(AppController controller) {
+  for (final route in _SubPageRoute.open.toList()) {
+    // A route that is being popped is still open for a moment.
+    if (route.app != controller || !route.isActive) continue;
+    if (route.isCurrent) {
+      route.navigator!.pop();
+    } else {
+      route.navigator!.removeRoute(route);
+    }
+  }
+}
+
+class _SubPageRoute extends PageRoute<void>
+    with MaterialRouteTransitionMixin<void> {
+  _SubPageRoute(this.app, this.builder);
+  final AppController app;
+  final WidgetBuilder builder;
+
+  /// From the bottom to the top.
+  static final open = <_SubPageRoute>[];
+
+  @override
+  void install() {
+    super.install();
+    open.add(this);
+  }
+
+  @override
+  void dispose() {
+    open.remove(this);
+    super.dispose();
+  }
+
+  /// A phone moves the page in. Next to a sidebar only its content changes,
+  /// so nothing may move.
+  bool get _moves =>
+      !AppMotion.reduced(navigator!.context) &&
+      WidthClass.of(navigator!.context) == WidthClass.compact;
+
+  @override
+  Duration get transitionDuration =>
+      _moves ? super.transitionDuration : Duration.zero;
+  @override
+  Duration get reverseTransitionDuration =>
+      _moves ? super.reverseTransitionDuration : Duration.zero;
+
+  @override
+  bool get maintainState => true;
+
+  @override
+  Widget buildContent(BuildContext context) {
+    final page = ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => ShellFrame(
+        controller: app,
+        child: Builder(builder: builder),
+      ),
+    );
+    // The shortcuts of the main pages end at their route. The macOS menu bar
+    // belongs to the App.
+    return app.info.platform == BridgePlatform.macOs
+        ? page
+        : AppMenus(platform: app.info.platform, controller: app, child: page);
+  }
+}
+
+/// What surrounds a page: the light ground and the navigation, as a sidebar,
+/// a rail or a floating bar after the width of the window.
+class ShellFrame extends StatelessWidget {
+  const ShellFrame({
+    super.key,
+    required this.controller,
+    this.collapse,
+    required this.child,
+  });
+  final AppController controller;
+
+  /// Moves the bottom bar away while a phone page scrolls down. Null above
+  /// the main pages: a phone shows no bar there.
+  final ValueNotifier<double>? collapse;
+  final Widget child;
+
+  static const _bar = 64.0, _barGap = AppSpace.s12;
+
+  @override
+  Widget build(BuildContext context) {
+    final compact = WidthClass.of(context) == WidthClass.compact;
+    final media = MediaQuery.of(context);
+    final safe = media.viewPadding.bottom;
+    final collapse = compact ? this.collapse : null;
+    return AppSystemBars(
+      child: IconTheme(
+        data: context.theme.style.iconStyle,
+        child: AmbientGround(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!compact) _SideNavigation(controller),
+              Expanded(
+                key: const ValueKey('shell-page'),
+                child: Stack(
+                  children: [
+                    MediaQuery(
+                      data: media.copyWith(
+                        padding: media.padding.copyWith(
+                          left: compact ? null : 0,
+                          bottom:
+                              safe + (collapse == null ? 0 : _bar + _barGap),
+                        ),
+                      ),
+                      child: child,
+                    ),
+                    if (collapse != null && media.viewInsets.bottom == 0)
+                      _bottom(collapse, safe),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottom(ValueNotifier<double> collapse, double safe) => Positioned(
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 112 + safe,
+    child: ValueListenableBuilder(
+      valueListenable: collapse,
+      builder: (context, away, bar) => Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Opacity(
+                opacity: 1 - away,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: AppPalette.of(context).fade,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: AppSpace.s16,
+            right: AppSpace.s16,
+            bottom: safe + _barGap - (96 + safe) * away,
+            height: _bar,
+            child: ExcludeSemantics(excluding: away == 1, child: bar!),
+          ),
+        ],
+      ),
+      // The keyboard focus brings the bar back.
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (inside) {
+          if (inside) collapse.value = 0;
+        },
+        child: ToastDock(
+          child: Builder(
+            builder: (context) => GlassSurface(
+              radius: AppRadius.xl,
+              border: AppPalette.of(context).edge,
+              raised: true,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: AppSpace.s4),
+                child: _NavigationItems(controller, _NavigationLook.bar),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+enum _NavigationLook { bar, rail, sidebar }
+
+class _SideNavigation extends StatelessWidget {
+  const _SideNavigation(this.controller);
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final wide = WidthClass.of(context) >= WidthClass.expanded;
+    // Only the ground lies behind it: a plain translucent fill is enough.
+    return Container(
+      width: (wide ? 200 : 72) + MediaQuery.paddingOf(context).left,
+      decoration: BoxDecoration(
+        color: palette.surfaceFill,
+        border: Border(right: BorderSide(color: palette.line)),
+      ),
+      child: SafeArea(
+        right: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: ListView(
+                primary: false,
+                padding: EdgeInsets.zero,
+                children: [
+                  SizedBox(
+                    height: 72,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: wide ? AppSpace.s24 : 0,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: wide
+                            ? MainAxisAlignment.start
+                            : MainAxisAlignment.center,
+                        spacing: AppSpace.s8,
+                        children: [
+                          Image.asset(
+                            logoAsset,
+                            width: 32,
+                            height: 32,
+                            filterQuality: FilterQuality.medium,
+                            excludeFromSemantics: true,
+                          ),
+                          if (wide)
+                            const Flexible(
+                              child: Text(
+                                'KeyTao',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppType.title,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: wide ? AppSpace.s12 : AppSpace.s8,
+                    ),
+                    child: _NavigationItems(
+                      controller,
+                      wide ? _NavigationLook.sidebar : _NavigationLook.rail,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: wide ? AppSpace.s12 : AppSpace.s4,
+                vertical: AppSpace.s12,
+              ),
+              child: Column(
+                crossAxisAlignment: wide
+                    ? CrossAxisAlignment.stretch
+                    : CrossAxisAlignment.center,
+                spacing: AppSpace.s4,
+                children: [_logs(context, wide), _account(context, wide)],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _logs(BuildContext context, bool wide) {
+    final label = AppStrings.operationLogCount(controller.operationLogCount);
+    return _FootButton(
+      key: const ValueKey('open-logs'),
+      icon: AppIcons.fileDescription,
+      label: label,
+      text: wide ? label : null,
+      onPress: () => openLogs(context, controller),
+    );
+  }
+
+  Widget _account(BuildContext context, bool wide) {
+    final user = controller.accountUser;
+    return _FootButton(
+      icon: AppIcons.user,
+      label: accountLabel(controller),
+      text: wide
+          ? controller.accountName ?? (user == null ? '账号' : '我的')
+          : null,
+      badge: user != null || wide ? null : const AccountAiDot(),
+      onPress: controller.bridgeReady
+          ? () => showAccountDialog(context, controller)
+          : null,
+      trailing: user == null
+          ? const StatusBadge(
+              'AI',
+              key: ValueKey('account-ai-badge'),
+              tone: Tone.accent,
+              leading: AiSparkleIcon(size: 12),
+            )
+          : AccountBadges.hasIcons(user)
+          ? AccountBadges(user: user, showLevel: false, iconSize: 14)
+          : null,
+    );
+  }
+}
+
+/// The name of every button that opens the account.
+String accountLabel(AppController controller) =>
+    controller.accountUser == null ? '注册登录体验 AI 功能与云端同步' : '我的';
+
+/// Tells people without an account what it is good for.
+class AccountAiDot extends StatelessWidget {
+  const AccountAiDot() : super(key: const ValueKey('account-ai-badge'));
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      width: 16,
+      height: 16,
+      alignment: Alignment.center,
+      decoration: AppDecoration(
+        gradient: palette.softFill,
+        radius: AppRadius.full,
+      ),
+      child: AiSparkleIcon(size: 12, color: palette.onAccentSoft),
+    );
+  }
+}
+
+/// 日志 and 账号 below the navigation: a line in the sidebar, an icon in the
+/// rail.
+class _FootButton extends StatelessWidget {
+  const _FootButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.text,
+    this.badge,
+    this.trailing,
+    required this.onPress,
+  });
+  final IconData icon;
+  final String label;
+
+  /// Null in the rail.
+  final String? text;
+  final Widget? badge, trailing;
+  final VoidCallback? onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final size = math.max(40.0, density.control);
+    return FTooltip(
+      tipBuilder: (context, _) => Text(label),
+      child: Pressable(
+        label: label,
+        radius: density.controlRadius,
+        onPress: onPress,
+        builder: (context, state) {
+          final ink = state == PressState.disabled
+              ? palette.unselected
+              : state == PressState.idle
+              ? palette.muted
+              : palette.ink;
+          final symbol = Icon(icon, size: AppIconSize.normal, color: ink);
+          return Container(
+            width: text == null ? size : null,
+            height: size,
+            decoration: AppDecoration(
+              color: switch (state) {
+                PressState.hovered => palette.hover,
+                PressState.pressed => palette.control,
+                _ => null,
+              },
+              radius: density.controlRadius,
+            ),
+            child: text == null
+                ? Stack(
+                    children: [
+                      Center(child: symbol),
+                      if (badge case final badge?)
+                        Positioned(top: 2, right: 2, child: badge),
+                    ],
+                  )
+                : Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpace.s12,
+                    ),
+                    child: Row(
+                      spacing: AppSpace.s12,
+                      children: [
+                        symbol,
+                        Expanded(
+                          child: Text(
+                            text!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.body.copyWith(color: ink),
+                          ),
+                        ),
+                        ?trailing,
+                      ],
+                    ),
+                  ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The main pages, with one mark that travels to the chosen one.
+class _NavigationItems extends StatelessWidget {
+  const _NavigationItems(this.controller, this.look);
+  final AppController controller;
+  final _NavigationLook look;
+
+  /// Height of an item below another one.
+  double get _height => look == _NavigationLook.rail ? 56 : 40;
+  double get _radius => switch (look) {
+    _NavigationLook.bar => AppRadius.lg,
+    _NavigationLook.rail => AppRadius.md,
+    _NavigationLook.sidebar => AppRadius.sm,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = controller.visiblePages;
+    final active = pages.indexOf(controller.activePage);
+    final bar = look == _NavigationLook.bar;
+    final items = [
+      for (final page in pages)
+        KeyedSubtree(
+          key: ValueKey('nav-${page.id}'),
+          child: _item(context, page),
+        ),
+    ];
+    return Semantics(
+      key: bar ? null : const ValueKey('desktop-navigation'),
+      container: true,
+      explicitChildNodes: true,
+      role: SemanticsRole.tabBar,
+      label: '主导航',
+      // The bars have a fixed size: larger text would be cut off.
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.3,
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final width = box.maxWidth / pages.length;
+            return Stack(
+              children: [
+                if (active >= 0)
+                  AnimatedPositioned(
+                    duration: AppMotion.of(context, AppMotion.mid),
+                    curve: AppMotion.settle,
+                    left: bar ? width * (active + .5) - 28 : 0,
+                    width: bar ? 56 : box.maxWidth,
+                    top: bar ? 6 : active * (_height + AppSpace.s4),
+                    height: bar ? 32 : _height,
+                    child: _mark(context),
+                  ),
+                if (bar)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [for (final item in items) Expanded(child: item)],
+                  )
+                else
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s4,
+                    children: items,
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _mark(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final bar = look == _NavigationLook.bar;
+    return DecoratedBox(
+      decoration: AppDecoration(
+        gradient: palette.softFill,
+        highlight: palette.highlight,
+        radius: bar ? AppRadius.full : _radius,
+      ),
+      child: look != _NavigationLook.sidebar
+          ? null
+          : const Align(
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                width: 4,
+                height: 16,
+                child: DecoratedBox(
+                  decoration: AppDecoration(
+                    gradient: AppPalette.accentFill,
+                    radius: AppRadius.full,
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
+
+  /// What the dot on the icon of [page] stands for.
+  String? _note(AppPage page) => switch (page) {
+    AppPage.input when controller.hasSchemeUpdates => AppStrings.checkUpdate,
+    AppPage.ai => controller.aiQuotaNotice?.title,
+    _ => null,
+  };
+
+  Widget _item(BuildContext context, AppPage page) {
+    final palette = AppPalette.of(context);
+    final on = controller.activePage == page;
+    final note = _note(page);
+    final sidebar = look == _NavigationLook.sidebar;
+    return Pressable(
+      label: [page.heading, ?note].join('，'),
+      button: false,
+      role: SemanticsRole.tab,
+      selected: on,
+      radius: _radius,
+      ringInside: true,
+      bounce: false,
+      onPress: () {
+        FocusScope.of(context).unfocus();
+        goToPage(controller, page);
+      },
+      builder: (context, state) {
+        final hovered = !on && state != PressState.idle;
+        final ink = on || hovered ? palette.ink : palette.muted;
+        final color = on ? palette.accentUi : ink;
+        final size = look == _NavigationLook.bar
+            ? AppIconSize.large
+            : AppIconSize.normal;
+        final symbol = Stack(
+          clipBehavior: Clip.none,
+          children: [
+            page == AppPage.ai
+                ? AiSparkleIcon(size: size, color: color)
+                : Icon(page.icon, size: size, color: color),
+            if (note != null)
+              Positioned(
+                top: -2,
+                right: -4,
+                child: Container(
+                  key: ValueKey(
+                    page == AppPage.ai
+                        ? 'ai-quota-exhausted-indicator'
+                        : 'scheme-update-indicator',
+                  ),
+                  width: 8,
+                  height: 8,
+                  decoration: AppDecoration(
+                    color: page == AppPage.ai
+                        ? palette.warning
+                        : palette.accentUi,
+                    radius: AppRadius.full,
+                  ),
+                ),
+              ),
+          ],
+        );
+        final text = Text(
+          sidebar ? page.heading : page.short,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: (sidebar ? AppType.body : AppType.caption).copyWith(
+            color: ink,
+            fontWeight: on ? FontWeight.w600 : null,
+          ),
+        );
+        return Container(
+          height: look == _NavigationLook.bar ? null : _height,
+          padding: sidebar
+              ? const EdgeInsets.symmetric(horizontal: AppSpace.s12)
+              : null,
+          decoration: AppDecoration(
+            color: hovered && look != _NavigationLook.bar
+                ? palette.hover
+                : null,
+            radius: _radius,
+          ),
+          child: sidebar
+              ? Row(
+                  spacing: AppSpace.s12,
+                  children: [
+                    symbol,
+                    Expanded(child: text),
+                  ],
+                )
+              : Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  spacing: AppSpace.s4,
+                  children: [symbol, text],
+                ),
+        );
+      },
+    );
+  }
+}

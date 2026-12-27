@@ -218,11 +218,6 @@ abstract final class AppStrings {
   static const recheck = '重新检测';
   static const runtimeLogs = '运行日志';
   static const structuredRuntimeLogs = '结构化运行日志';
-  static const imeLogs = 'keytao-ime (系统服务进程)';
-  static const appLogs = 'keytao-app (当前界面进程)';
-  static const logsEnabled = '已开启';
-  static const logsDisabled = '已关闭';
-  static const readingLogSettings = '读取设置中';
   static const logLevel = '级别';
   static const readLogSettingsFailure = '读取日志设置失败';
   static const readRuntimeLogFailure = '读取运行日志失败';
@@ -238,9 +233,6 @@ abstract final class AppStrings {
   static const openLogDirectory = '打开日志目录';
   static const copyPath = '复制路径';
   static const clear = '清空';
-  static const keytaoVersion = 'KeyTao IM 版本';
-  static const librimeVersion = 'librime 版本';
-  static const openccVersion = 'OpenCC 版本';
   static const platform = '平台';
   static const easyEnglishRemoved = '[ADDON] Easy English 已卸载';
   static const wanxiangInstalled = '[ADDON] 万象拼音已安装并部署';

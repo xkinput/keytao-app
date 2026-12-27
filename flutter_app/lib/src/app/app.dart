@@ -1,9 +1,7 @@
-import 'dart:async';
-
-import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../rust/api/types.dart';
+import '../ui/components/components.dart' show showToast;
 import '../ui/dictionary_editor.dart';
 import '../ui/menus.dart';
 import '../ui/onboarding.dart';
@@ -132,9 +130,7 @@ class _AppActionPresenter extends StatefulWidget {
 }
 
 class _AppActionPresenterState extends State<_AppActionPresenter> {
-  static const _toastDuration = Duration(seconds: 4);
   bool _luaActionDialogOpen = false;
-  final Set<Timer> _toastTimers = {};
 
   @override
   void initState() {
@@ -155,10 +151,6 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
 
   @override
   void dispose() {
-    for (final timer in _toastTimers) {
-      timer.cancel();
-    }
-    _toastTimers.clear();
     widget.controller.removeListener(_onChanged);
     super.dispose();
   }
@@ -173,36 +165,7 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       if (c.takePendingToast() case final message?) {
-        final toaster = FToaster.of(context);
-        if (toaster.mounted) {
-          var dismissed = false;
-          Timer? fallbackTimer;
-          late final FToasterEntry entry;
-          entry = toaster.show(
-            duration: _toastDuration,
-            onDismiss: () {
-              dismissed = true;
-              fallbackTimer?.cancel();
-              _toastTimers.remove(fallbackTimer);
-            },
-            builder: (_, toastEntry) => GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                if (!dismissed) toastEntry.dismiss();
-              },
-              child: FToast(title: Text(message)),
-            ),
-          );
-          if (MediaQuery.accessibleNavigationOf(context) ||
-              WidgetsBinding.instance.platformDispatcher.accessibilityFeatures
-                  .accessibleNavigation) {
-            fallbackTimer = Timer(_toastDuration, () {
-              _toastTimers.remove(fallbackTimer);
-              if (mounted && !dismissed) entry.dismiss();
-            });
-            _toastTimers.add(fallbackTimer);
-          }
-        }
+        showToast(context, message);
       }
       if (c.takePendingSchemaSelectionPrompt() case final prompt?) {
         await showPackageSchemaSelection(

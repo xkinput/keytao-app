@@ -4,8 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../app/controller.dart';
 import '../app/options.dart';
 import '../rust/api/types.dart';
-import 'about_page.dart';
 import 'english_switch_key_picker.dart';
+import 'features/about/about_page.dart' show openAbout;
 import 'learning_page.dart';
 import 'package_orphans.dart';
 import 'app_icons.dart';
@@ -125,33 +125,7 @@ class InputSettingsPage extends StatelessWidget {
           child: FButton.raw(
             key: const ValueKey('settings-about'),
             variant: FButtonVariant.ghost,
-            onPress: () {
-              controller.refreshLogs();
-              Navigator.of(context).push<void>(
-                MaterialPageRoute(
-                  builder: (routeContext) => FScaffold(
-                    childPad: false,
-                    header: SafeArea(
-                      bottom: false,
-                      child: FHeader.nested(
-                        title: const Text('关于 KeyTao'),
-                        prefixes: [
-                          FHeaderAction.back(
-                            key: const ValueKey('about-back'),
-                            onPress: () => Navigator.of(routeContext).pop(),
-                            semanticsLabel: '返回',
-                          ),
-                        ],
-                      ),
-                    ),
-                    child: ListenableBuilder(
-                      listenable: controller,
-                      builder: (_, _) => AboutPage(controller: controller),
-                    ),
-                  ),
-                ),
-              );
-            },
+            onPress: () => openAbout(context, controller),
             child: const Row(
               spacing: 10,
               children: [
