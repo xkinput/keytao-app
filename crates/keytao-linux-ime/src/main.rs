@@ -460,6 +460,27 @@ fn install_reload_watcher(
     true
 }
 
+fn format_version(librime: Option<&str>) -> String {
+    let librime = librime
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("unknown");
+    format!(
+        "keytao-ime {}\nlibrime {librime}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_librime_version() -> Option<String> {
+    keytao_core::librime_runtime_version()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn runtime_librime_version() -> Option<String> {
+    None
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     if std::env::args_os()
@@ -491,8 +512,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version") {
-        println!("keytao-ime {}", env!("CARGO_PKG_VERSION"));
-        println!("librime {}", env!("RIME_VERSION"));
+        println!("{}", format_version(runtime_librime_version().as_deref()));
         return;
     }
 
@@ -1016,6 +1036,46 @@ async fn claim_dbus_single_instance() -> DbusInstanceOutcome {
                 .unwrap_or_else(|_| format!("{other:?}"));
             DbusInstanceOutcome::AlreadyOwned(owner)
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::format_version;
+
+    #[test]
+    fn version_output_prints_loaded_librime_or_unknown() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            format_version(Some("1.19.0")),
+            format!("keytao-ime {pkg}\nlibrime 1.19.0")
+        );
+        assert_eq!(
+            format_version(Some(" 1.19.0\n")),
+            format!("keytao-ime {pkg}\nlibrime 1.19.0")
+        );
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                format_version(missing),
+                format!("keytao-ime {pkg}\nlibrime unknown")
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_librime_version_reads_loaded_library() {
+        let version = super::runtime_librime_version()
+            .expect("loaded librime must report a version before setup");
+        assert!(!version.trim().is_empty());
+        assert_eq!(
+            format_version(Some(&version)),
+            format!(
+                "keytao-ime {}\nlibrime {}",
+                env!("CARGO_PKG_VERSION"),
+                version.trim()
+            )
+        );
     }
 }
 
