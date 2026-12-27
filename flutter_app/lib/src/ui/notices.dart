@@ -11,17 +11,30 @@ import 'components/components.dart';
 /// Everything that is waiting for the user, above the content of every main
 /// page.
 class PageNotices extends StatelessWidget {
-  const PageNotices({super.key, required this.controller, this.quota = true});
+  const PageNotices({
+    super.key,
+    required this.controller,
+    this.quota = true,
+    this.updates = true,
+  });
   final AppController controller;
 
   /// Off where the page itself deals with the AI quota.
   final bool quota;
 
+  /// Off on a page above another one, which shows them already.
+  final bool updates;
+
   /// Whether there is anything to show: a page leaves no gap for nothing.
-  static bool any(AppController c, {required bool quota}) =>
+  static bool any(
+    AppController c, {
+    required bool quota,
+    required bool updates,
+  }) =>
       quota && c.showGlobalAiQuotaBanner ||
-      c.appUpdate?.hasUpdate == true ||
-      c.visibleSchemeUpdates.isNotEmpty ||
+      updates &&
+          (c.appUpdate?.hasUpdate == true ||
+              c.visibleSchemeUpdates.isNotEmpty) ||
       _error(c) != null;
 
   /// macOS shows it in a dialog.
@@ -39,10 +52,12 @@ class PageNotices extends StatelessWidget {
           controller: controller,
           notice: controller.aiQuotaNotice!,
         ),
-      if (controller.appUpdate?.hasUpdate == true)
-        AppUpdateBanner(controller: controller),
-      for (final update in controller.visibleSchemeUpdates)
-        SchemeUpdateBanner(controller: controller, update: update),
+      if (updates) ...[
+        if (controller.appUpdate?.hasUpdate == true)
+          AppUpdateBanner(controller: controller),
+        for (final update in controller.visibleSchemeUpdates)
+          SchemeUpdateBanner(controller: controller, update: update),
+      ],
       if (_error(controller) case final error?)
         NoticeBanner(
           tone: Tone.error,
@@ -173,13 +188,15 @@ class AppUpdateView {
     );
   }
 
-  /// The main action first. In a [dialog] it is the primary one.
+  /// The main action first. In a [dialog] it is the primary one. A banner
+  /// waits for the scheme that is updating.
   List<Widget> actions({bool dialog = false}) {
     if (controller.appUpdateBusy) return const [];
     final action = controller.appUpdateAction;
     final restart = action == AppUpdateAction.restart;
-    final run = controller.canRunAppUpdate;
-    final download = controller.canDownloadAppUpdate;
+    final ready = dialog || controller.installingSchemeKey == null;
+    final run = ready && controller.canRunAppUpdate;
+    final download = ready && controller.canDownloadAppUpdate;
     final (label, icon) = switch (action) {
       AppUpdateAction.download => (
         AppStrings.downloadAppUpdatePackage(_locale),
@@ -234,10 +251,14 @@ class AppUpdateView {
           AppStrings.copyAppUpdateError(_locale),
           icon: dialog ? null : AppIcons.copy,
           rank: dialog ? ButtonRank.secondary : ButtonRank.ghost,
-          onPress: () async {
-            await Clipboard.setData(ClipboardData(text: error));
-            controller.showToast(AppStrings.appUpdateErrorCopied(_locale));
-          },
+          onPress: !ready
+              ? null
+              : () async {
+                  await Clipboard.setData(ClipboardData(text: error));
+                  controller.showToast(
+                    AppStrings.appUpdateErrorCopied(_locale),
+                  );
+                },
         ),
       ],
     ];
@@ -286,6 +307,8 @@ class SchemeUpdateBanner extends StatelessWidget {
         : null;
     final installing = deploying == null && c.installingSchemeKey == key;
     final converting = installing && c.isImportingLibjd;
+    final loadingApp =
+        c.appUpdateBusy && c.appUpdateAction == AppUpdateAction.download;
     final percent = installing
         ? c.installProgress?.percent.clamp(0, 100)
         : null;
@@ -315,7 +338,9 @@ class SchemeUpdateBanner extends StatelessWidget {
         if (deploying == null && !installing)
           AppButton(
             AppStrings.update,
-            onPress: c.busy ? null : () => c.updateSchemePackage(key),
+            onPress: c.busy || loadingApp
+                ? null
+                : () => c.updateSchemePackage(key),
           )
         else if (installing && !converting && c.canCancelDownload)
           AppButton(

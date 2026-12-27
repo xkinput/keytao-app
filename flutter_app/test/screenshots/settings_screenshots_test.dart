@@ -406,11 +406,29 @@ Future<void> _settings(Shots s) async {
   await shoot(BridgePlatform.macOs, 'settings');
   await shoot(BridgePlatform.windows, 'settings-windows');
   await shoot(BridgePlatform.linux, 'settings-linux');
-  await shoot(BridgePlatform.macOs, 'settings-macos-missing', (c) {
+  await shoot(
+    BridgePlatform.macOs,
+    'settings-macos-pending',
+    (c) => c.local = const LocalSchemaDto(
+      installed: true,
+      deployed: false,
+      schemas: ['keytao'],
+    ),
+  );
+  await shoot(BridgePlatform.macOs, 'settings-macos-none', (c) {
     c
-      ..macosIme = const MacosImeStatusDto(installed: false, message: '')
-      ..macosImeError = '未找到 KeyTao.app，请重新安装';
+      ..installedPackages = []
+      ..local = const LocalSchemaDto(
+        installed: false,
+        deployed: false,
+        schemas: [],
+      );
   });
+  await shoot(
+    BridgePlatform.macOs,
+    'settings-macos-missing',
+    (c) => c.macosIme = const MacosImeStatusDto(installed: false, message: ''),
+  );
   await shoot(
     BridgePlatform.windows,
     'settings-windows-partial',
@@ -421,12 +439,34 @@ Future<void> _settings(Shots s) async {
       ..windowsIme = ShotController.windowsImeOf('repair_failed')
       ..windowsImeError = '注册 KeyTao TSF 失败：拒绝访问 (0x80070005)';
   });
+  await shoot(
+    BridgePlatform.windows,
+    'settings-windows-missing',
+    (c) => c.windowsIme = const WindowsImeStatusDto(
+      packaged: false,
+      registered: false,
+      registeredDll: false,
+      profileEnabled: false,
+      registrationBusy: false,
+      registrationState: 'missing_runtime',
+      profileStatus: '',
+      message: '',
+    ),
+  );
   await shoot(BridgePlatform.windows, 'settings-windows-checking', (c) {
     c.windowsIme = null;
   });
   await shoot(BridgePlatform.linux, 'settings-linux-stopped', (c) {
     c
-      ..linuxIme = null
+      ..linuxIme = const LinuxImeStatusDto(
+        kdeSession: true,
+        kdeConfigured: false,
+        running: false,
+        command: '/usr/bin/keytao-ime',
+        kdeNativeProcesses: 0,
+        fallbackProcesses: 0,
+        message: '',
+      )
       ..linuxImeError = 'keytao-ime 未在运行';
   });
   await shoot(BridgePlatform.macOs, 'settings-busy', (c) => c.busy = true);
@@ -537,6 +577,20 @@ Future<void> _phone(Shots s) async {
         ..ime = {'enabled': true, 'selected': false, 'canShowPicker': true},
     );
     await s.shoot('settings-android-pending');
+    for (final (state, on) in const [('off', false), ('files', true)]) {
+      await open(
+        null,
+        fresh()
+          ..ime = {'enabled': on, 'selected': on, 'canShowPicker': on}
+          ..storage = {
+            'granted': false,
+            'writable': false,
+            'canOpenSettings': true,
+            'path': '/storage/emulated/0/rime',
+          },
+      );
+      await s.shoot('settings-android-$state');
+    }
     await open('tools');
     await s.tap(find.text('当前语音引擎'));
     await s.shoot('settings-android-engine');
@@ -552,5 +606,20 @@ Future<void> _phone(Shots s) async {
         },
     );
     await s.shoot('settings-android-voice');
+    const google = {
+      'engineSelected': true,
+      'selectedEngineName': 'Google 语音服务',
+      'hasModelSettings': true,
+    };
+    for (final MapEntry(key: state, value: status) in const {
+      'none': {'engineInstalled': false, 'engines': <Object>[]},
+      'gone': {'selectionInvalid': true, 'permissionGranted': true},
+      'mic': google,
+      'denied': {...google, 'permissionPermanentlyDenied': true},
+      'ready': {...google, 'permissionGranted': true, 'ready': true},
+    }.entries) {
+      await open('tools', fresh()..voiceInput = {..._voice, ...status});
+      await s.shoot('settings-android-voice-$state');
+    }
   }
 }

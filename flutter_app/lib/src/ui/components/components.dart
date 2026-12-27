@@ -7,6 +7,7 @@ export '../theme/tokens.dart';
 export 'controls.dart'
     hide AndroidTouchScope, TouchSemantics, TouchTarget, focusRing, touchSlop;
 export 'fields.dart' hide paintBar;
+export 'logo.dart' show AppLogo;
 export 'masonry.dart' show Masonry;
 export 'overlays.dart' hide MenuTrigger, ToastHost;
 export 'page.dart';

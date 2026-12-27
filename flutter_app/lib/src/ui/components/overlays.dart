@@ -68,6 +68,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   );
   final _start = FocusNode(debugLabel: 'AppMenu first entry');
   double _width = 0, _room = double.infinity;
+  var _place = const _MenuPlace();
 
   @override
   void dispose() {
@@ -81,9 +82,12 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   void _toggle() {
     final trigger = _trigger.rect;
     _width = trigger.width;
+    // Of the window: the page around the button has taken its padding.
+    final window = MediaQueryData.fromView(View.of(context));
+    _place = _MenuPlace(window.viewPadding);
     _room = math.max(
-      _MenuPlace.above(trigger),
-      _MenuPlace.below(MediaQuery.sizeOf(context), trigger),
+      _place.above(trigger),
+      _place.below(MediaQuery.sizeOf(context), trigger),
     );
     unawaited(_popover.toggle());
     if (!_popover.status.isForwardOrCompleted) return;
@@ -124,7 +128,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
       menuAnchor: AlignmentDirectional.topStart,
       childAnchor: AlignmentDirectional.bottomStart,
       maxHeight: _room,
-      overflow: const _MenuPlace(),
+      overflow: _place,
       focusNode: _scope,
       childFocusNode: _trigger,
       divider: FItemDivider.none,
@@ -152,15 +156,17 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
 }
 
 /// Below its button and level with its left edge. Above it where only that has
-/// the room, and level with the right edge near the side of the window.
+/// the room, and level with the right edge near the side of the window. The
+/// [bars] of the system stay free.
 class _MenuPlace implements FPortalOverflow {
-  const _MenuPlace();
+  const _MenuPlace([this.bars = EdgeInsets.zero]);
+  final EdgeInsets bars;
 
   static const _gap = AppSpace.s4, _edge = AppSpace.s8;
 
-  static double above(Rect button) => button.top - _gap - _edge;
-  static double below(Size view, Rect button) =>
-      view.height - button.bottom - _gap - _edge;
+  double above(Rect button) => button.top - bars.top - _gap - _edge;
+  double below(Size view, Rect button) =>
+      view.height - bars.bottom - button.bottom - _gap - _edge;
 
   @override
   Offset call(Size view, FPortalChildRect child, FPortalRect portal) {
