@@ -75,6 +75,14 @@ class SchemeView {
         : nextVersion!;
     return text.isEmpty ? null : text;
   }
+
+  /// Version when known, else origin, for the single line below a compact card.
+  String? get compactCaption {
+    final version = this.version?.trim() ?? '';
+    if (version.isNotEmpty) return version;
+    final origin = this.origin?.trim() ?? '';
+    return origin.isEmpty ? null : origin;
+  }
 }
 
 const SchemeBadge inUseBadge = (

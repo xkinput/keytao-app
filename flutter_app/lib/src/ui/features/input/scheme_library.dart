@@ -202,16 +202,14 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         KeyedSubtree(
           key: const ValueKey('scheme-shelf'),
           child: waiting
-              ? _skeleton(touch)
+              ? _skeleton(context, touch)
               : cards.isEmpty
               ? const AppCard(
                   children: [
                     EmptyState(icon: AppIcons.filter, title: '没有符合筛选条件的方案'),
                   ],
                 )
-              : touch
-              ? SettingGroup(children: cards)
-              : _masonry(cards),
+              : _masonry(context, cards, touch: touch),
         ),
         if (bundled.hasError && bundled.connectionState == ConnectionState.done)
           NoticeBanner(
@@ -284,19 +282,36 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     );
   }
 
-  Widget _skeleton(bool touch) => touch
+  Widget _skeleton(BuildContext context, bool touch) => touch
       ? const AppCard(children: [Skeleton(lines: 6)])
-      : _masonry([
+      : _masonry(context, [
           for (var i = 0; i < 3; i++) const AppCard(children: [Skeleton()]),
-        ]);
+        ], touch: false);
 
-  Widget _masonry(List<Widget> cards) => Masonry(
-    minColumnWidth: 280,
-    maxColumns: 3,
-    gap: AppSpace.s16,
-    shortestFirst: true,
-    children: cards,
-  );
+  Widget _masonry(
+    BuildContext context,
+    List<Widget> cards, {
+    required bool touch,
+  }) {
+    if (touch) {
+      final compact = WidthClass.of(context) == WidthClass.compact;
+      final scale = MediaQuery.textScalerOf(context).scale(1);
+      return Masonry(
+        minColumnWidth: (compact ? 152 : 200) * scale,
+        maxColumns: compact ? 2 : 4,
+        gap: compact ? 10 : AppSpace.s16,
+        shortestFirst: true,
+        children: cards,
+      );
+    }
+    return Masonry(
+      minColumnWidth: 258,
+      maxColumns: 4,
+      gap: AppSpace.s16,
+      shortestFirst: true,
+      children: cards,
+    );
+  }
 
   ({List<Widget> cards, List<SchemeLibraryTag> tagOrder, Set<String> shown})
   _cards(List<BundledSchemeChoice> choices) {
