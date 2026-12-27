@@ -193,10 +193,14 @@ class _UserWordsPageState extends _UserWordsLogic {
           _selected.isNotEmpty &&
           MediaQuery.sizeOf(context).width <
               MediaQuery.textScalerOf(context).scale(360);
-      return PageWithBar(
-        bar: submit && !side ? _bar(view, stacked: stacked) : null,
-        lines: stacked ? 2 : 1,
-        child: page,
+      return LeaveGuard(
+        dirty: () => _hasPendingDelete,
+        ask: _leave,
+        child: PageWithBar(
+          bar: submit && !side ? _bar(view, stacked: stacked) : null,
+          lines: stacked ? 2 : 1,
+          child: page,
+        ),
       );
     },
   );
@@ -316,12 +320,13 @@ class _UserWordsPageState extends _UserWordsLogic {
               key: index < head
                   ? null
                   : ValueKey((
+                      rows[index - head].status == 'stock',
+                      rows[index - head].entry.id,
                       wordKey(
                         rows[index - head].entry.word,
                         rows[index - head].entry.code,
                         rows[index - head].entry.remove,
                       ),
-                      rows[index - head].status == 'stock',
                     )),
               first: index == 0,
               last: index == rows.length + head - 1,

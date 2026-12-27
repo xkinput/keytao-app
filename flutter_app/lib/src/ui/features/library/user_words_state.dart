@@ -36,6 +36,8 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   UserWordDto? _pendingDelete;
   Future<bool>? _deleteCommit;
   Timer? _deleteTimer;
+  bool _leaving = false;
+  bool _disposed = false;
 
   /// Whether 自动创建公共词库草稿 is on. Null while nobody knows.
   bool? _contributes;
@@ -57,6 +59,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
 
   @override
   void dispose() {
+    _disposed = true;
     widget.controller.removeListener(_controllerChanged);
     widget.controller.userWordsPageScheme = _previousPageScheme;
     unawaited(_commitPendingDelete());
@@ -363,11 +366,13 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<void> _openEditor(UserWordDto? entry) async {
-    if (!await _commitPendingDelete() || !mounted) return;
     final scheme = _scheme;
     if (entry != null) {
-      entry = _current(entry);
+      final target = await _resolveAfterCommit(entry);
+      if (target == null || !mounted) return;
+      entry = target;
     } else {
+      if (!await _commitPendingDelete() || !mounted) return;
       final controller = widget.controller;
       final package = _wordPackage;
       final schema =
@@ -411,29 +416,59 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     }
   }
 
-  /// Whether [row] waits for its undo. By name: the deletion before it read the
-  /// list again, with new objects.
+  /// Whether [row] waits for its undo. Exact match so sibling rows with the
+  /// same word and code (for example, another weight) stay untouched.
   bool _isPendingDelete(UserWordComparisonDto row) => switch (_pendingDelete) {
-    final word? => row.status != 'stock' && _sameWord(row.entry, word),
+    final word? => row.status != 'stock' && row.entry == word,
     null => false,
   };
 
-  bool _sameWord(UserWordDto a, UserWordDto b) =>
-      wordKey(a.word, a.code, a.remove) == wordKey(b.word, b.code, b.remove);
+  bool _sameEntry(UserWordDto a, UserWordDto b) =>
+      a.word == b.word &&
+      a.code == b.code &&
+      a.weight == b.weight &&
+      a.remove == b.remove;
 
-  /// [word] as the list has it now. The id of a word is its line, and a
-  /// deletion moves the lines below it.
-  UserWordDto _current(UserWordDto word) {
-    final found = [
+  /// Commits any pending deletion and locates [entry] in the reloaded list by
+  /// its exact fields and occurrence order, refusing to guess if the list
+  /// changed unexpectedly.
+  Future<UserWordDto?> _resolveAfterCommit(UserWordDto entry) async {
+    final previous = _pendingDelete;
+    if (previous == null) {
+      if (!await _commitPendingDelete() || !mounted || _leaving) return null;
+      return _entries.any((row) => row.entry == entry) ? entry : null;
+    }
+    final sameBefore = [
       for (final row in _entries)
-        if (_sameWord(row.entry, word)) row.entry,
+        if (_sameEntry(row.entry, entry) && row.entry != previous) row.entry,
     ];
-    return found.contains(word) ? word : found.firstOrNull ?? word;
+    final rank = sameBefore.indexOf(entry);
+    if (rank < 0) return null;
+    if (!await _commitPendingDelete() || !mounted || _leaving) return null;
+    final sameAfter = [
+      for (final row in _entries)
+        if (_sameEntry(row.entry, entry)) row.entry,
+    ];
+    if (sameAfter.length != sameBefore.length) {
+      setState(() => _error = '词条已变更，已刷新');
+      return null;
+    }
+    return sameAfter[rank];
+  }
+
+  bool get _hasPendingDelete => _pendingDelete != null || _deleteCommit != null;
+
+  Future<bool> _leave() async {
+    _leaving = true;
+    final ok = await _commitPendingDelete();
+    if (!ok && mounted && !_disposed) _leaving = false;
+    return ok;
   }
 
   Future<void> _delete(UserWordDto entry) async {
-    if (!await _commitPendingDelete() || !mounted) return;
-    setState(() => _pendingDelete = entry);
+    final target = await _resolveAfterCommit(entry);
+    if (target == null || !mounted || _leaving) return;
+    setState(() => _pendingDelete = target);
     widget.controller.setUserWordDeletePending(_scheme, true);
     _deleteTimer = Timer(
       const Duration(seconds: 4),
@@ -449,9 +484,10 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<bool> _commitPendingDelete() {
+    if (_deleteCommit case final commit?) return commit;
     final entry = _pendingDelete;
     if (entry == null) return Future.value(true);
-    return _deleteCommit ??= _persistDelete(_current(entry), _scheme);
+    return _deleteCommit = _persistDelete(entry, _scheme);
   }
 
   Future<bool> _persistDelete(UserWordDto entry, String scheme) async {
@@ -478,7 +514,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
       c.setUserWordDeletePending(scheme, false);
     }
     _pendingDelete = null;
-    if (mounted) {
+    if (!_disposed && mounted) {
       setState(() {
         if (failureMessage == null) {
           _entries = [
@@ -487,8 +523,10 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
           ];
         }
       });
-      await _load();
-      if (mounted && failureMessage != null) {
+      if (!_leaving || failureMessage != null) {
+        await _load();
+      }
+      if (!_disposed && mounted && failureMessage != null) {
         setState(() => _error = failureMessage);
       }
     }

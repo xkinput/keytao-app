@@ -21,10 +21,11 @@ class _WordsCore implements RustLibApi {
   _WordsCore(this.words);
   List<UserWordDto> words;
   final deleted = <String>[];
+  final deletedEntries = <UserWordDto>[];
   final updated = <String>[];
   final confirmed = <Object?>[];
   final submitted = <String>[];
-  Completer<void>? saveGate;
+  Completer<void>? saveGate, deleteGate;
   Object? deleteFailure, listFailure, compareFailure;
 
   /// Whether public drafts are allowed. Null: nobody asks for it.
@@ -43,19 +44,22 @@ class _WordsCore implements RustLibApi {
   /// its line.
   List<UserWordDto> _read() => [
     for (final (line, word) in words.indexed)
-      UserWordDto(id: line, word: word.word, code: word.code),
+      UserWordDto(
+        id: line,
+        word: word.word,
+        code: word.code,
+        weight: word.weight,
+        remove: word.remove,
+      ),
   ];
 
   /// Null for a word that is not in its line any more.
   int? _line(Map<Symbol, dynamic> named) => _read().indexed
       .where(
         (row) =>
-            row.$2 ==
-            UserWordDto(
-              id: named[#id] as int,
-              word: named[#expectedWord] as String,
-              code: named[#expectedCode] as String,
-            ),
+            row.$2.id == named[#id] &&
+            row.$2.word == named[#expectedWord] &&
+            row.$2.code == named[#expectedCode],
       )
       .firstOrNull
       ?.$1;
@@ -100,8 +104,9 @@ class _WordsCore implements RustLibApi {
         final line = _line(named);
         if (line == null) return Future<void>.error(_stale);
         deleted.add(named[#expectedWord] as String);
+        deletedEntries.add(words[line]);
         words = [...words]..removeAt(line);
-        return Future<void>.value();
+        return deleteGate?.future ?? Future<void>.value();
       case #crateApiCoreSearchStockWords:
         stockSearches++;
         return Future.value(stock);
@@ -414,6 +419,85 @@ void main() {
       expect(core.updated, ['改过的词']);
       expect(find.text('词条已变更，已刷新'), findsNothing);
     });
+
+    testWidgets(
+      'deleting the second of two equal words with different weights keeps the first',
+      (tester) async {
+        start(const [
+          UserWordDto(id: 0, word: '词0', code: 'c0'),
+          UserWordDto(id: 1, word: '重词', code: 'cc', weight: '100'),
+          UserWordDto(id: 2, word: '重词', code: 'cc', weight: '200'),
+        ]);
+        useWideWindow(tester);
+        await openInShell(tester);
+        await tester.tap(find.bySemanticsLabel('删除 词0'));
+        await pumpAWhile(tester);
+        await tester.tap(find.bySemanticsLabel('删除 重词').last);
+        await pumpAWhile(tester);
+
+        expect(find.text('已删除 重词'), findsOneWidget);
+        expect(find.text('重词'), findsOneWidget);
+
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+
+        expect(core.deletedEntries.map((e) => (e.word, e.weight)).toList(), [
+          ('词0', null),
+          ('重词', '200'),
+        ]);
+        expect(core.words.map((e) => (e.word, e.weight)).toList(), [
+          ('重词', '100'),
+        ]);
+      },
+    );
+
+    testWidgets(
+      'closing the window during an undo waits for the pending deletion',
+      (tester) async {
+        start(_words(3));
+        core.deleteGate = Completer<void>();
+        useWideWindow(tester);
+        await openInShell(tester);
+        await tester.tap(find.bySemanticsLabel('删除 词1'));
+        await tester.pump();
+        expect(core.deleted, isEmpty);
+
+        var closed = false;
+        final closing = mayCloseWindow(controller).then((ok) {
+          closed = true;
+          return ok;
+        });
+        await tester.pump();
+
+        expect(core.deleted, ['词1']);
+        expect(closed, isFalse);
+
+        core.deleteGate!.complete();
+        await tester.pumpAndSettle();
+
+        expect(await closing, isTrue);
+        expect(core.deleted, ['词1']);
+        expect(controller.busy, isFalse);
+        expect(find.text('自造词'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'closing the window after undoing does not delete the word',
+      (tester) async {
+        start(_words(3));
+        useWideWindow(tester);
+        await openInShell(tester);
+        await tester.tap(find.bySemanticsLabel('删除 词1'));
+        await tester.pump();
+        await tester.tap(find.text('撤销'));
+        await tester.pumpAndSettle();
+
+        expect(await mayCloseWindow(controller), isTrue);
+        await tester.pump(const Duration(seconds: 5));
+        expect(core.deleted, isEmpty);
+      },
+    );
   });
 
   testWidgets('a word of the scheme does not count as deleted', (tester) async {
