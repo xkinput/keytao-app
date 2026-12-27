@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1980,6 +1981,690 @@ void main() {
 
         await tester.pumpWidget(const SizedBox.shrink());
       }
+    },
+  );
+
+  // ---- Review round-3 regression tests (each seen failing on fbc3435a) ----
+
+  testWidgets(
+    'owed run starts after composition ends for live, option and link (R3-1)',
+    (tester) async {
+      // (a) Live ON: type 你好, open composition within 750 ms, cancel -> sends after 750 ms.
+      final c1 = _AiTestController(platform: BridgePlatform.windows);
+      await _pumpPage(tester, c1, size: const Size(1200, 1200));
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
+      await tester.pump(const Duration(milliseconds: 250));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.tap(input);
+      await tester.enterText(input, '你好');
+      await tester.pump(const Duration(milliseconds: 300));
+      final ed1 = _workbenchEditable(tester);
+      ed1.controller.value = const TextEditingValue(
+        text: '你好s',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      ed1.controller.value = const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(c1.transformCalls, hasLength(1));
+      expect(c1.transformCalls.single.text, '你好');
+      expect(find.text('结果：你好'), findsOneWidget);
+
+      // (b) Live ON: type hello, composition commits only a space -> sends hello.
+      await tester.enterText(input, 'hello');
+      await tester.pump(const Duration(milliseconds: 300));
+      ed1.controller.value = const TextEditingValue(
+        text: 'hello ',
+        selection: TextSelection.collapsed(offset: 6),
+        composing: TextRange(start: 5, end: 6),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      ed1.controller.value = const TextEditingValue(
+        text: 'hello ',
+        selection: TextSelection.collapsed(offset: 6),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(c1.transformCalls, hasLength(2));
+      expect(c1.transformCalls.last.text, 'hello');
+      await tester.pumpWidget(const SizedBox.shrink());
+
+      // (c) Live switched ON while composing, then composition cancelled -> sends after 750 ms.
+      final c2 = _AiTestController(platform: BridgePlatform.windows);
+      await _pumpPage(tester, c2, size: const Size(1200, 1200));
+      await tester.tap(input);
+      await tester.enterText(input, '测试');
+      await tester.pump();
+      final ed2 = _workbenchEditable(tester);
+      ed2.controller.value = const TextEditingValue(
+        text: '测试s',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c2.transformCalls, isEmpty);
+      ed2.controller.value = const TextEditingValue(
+        text: '测试',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(c2.transformCalls, hasLength(1));
+      expect(c2.transformCalls.single.text, '测试');
+      await tester.pumpWidget(const SizedBox.shrink());
+
+      // (d) Not live: answer shown, option changed while composing, then Esc -> sends at once.
+      final c3 = _AiTestController(platform: BridgePlatform.windows);
+      await _pumpPage(tester, c3, size: const Size(1200, 1200));
+      await tester.tap(input);
+      await tester.enterText(input, '你好');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c3.transformCalls, hasLength(1));
+
+      final ed3 = _workbenchEditable(tester);
+      ed3.controller.value = const TextEditingValue(
+        text: '你好s',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+      await tester.tap(find.text('正式').last);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c3.transformCalls, hasLength(1));
+
+      ed3.controller.value = const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c3.transformCalls, hasLength(2));
+      expect(c3.transformCalls.last.style, 'formal');
+      expect(c3.transformCalls.last.text, '你好');
+
+      // (e) Not live: link with live=0 while composing, then Esc -> sends at once.
+      ed3.controller.value = const TextEditingValue(
+        text: '你好s',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+      c3.handleLuaActionUrl('keytao://ime/ai-assistant?mode=translate&live=0');
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c3.transformCalls, hasLength(2));
+
+      ed3.controller.value = const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(c3.transformCalls, hasLength(3));
+      expect(c3.transformCalls.last.translate, isTrue);
+      expect(c3.transformCalls.last.text, '你好');
+    },
+  );
+
+  testWidgets(
+    'over 500 characters shows length error for live mode, option change and link (R3-2)',
+    (tester) async {
+      final controller = _AiTestController(platform: BridgePlatform.windows);
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+
+      // Live mode ON + 501 chars -> shows length error after debounce without sending.
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.enterText(input, 'a' * 501);
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(find.text('请输入 1–500 个字符。'), findsOneWidget);
+      expect(controller.transformCalls, isEmpty);
+
+      // Turn live mode OFF, switch 润色 -> 翻译 -> length error stays.
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.text('翻译').last);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('请输入 1–500 个字符。'), findsOneWidget);
+      expect(controller.transformCalls, isEmpty);
+
+      // Deep link with 501 chars -> shows length error without sending.
+      controller.handleLuaActionUrl('keytao://ime/ai-assistant?mode=polish&live=0');
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('请输入 1–500 个字符。'), findsOneWidget);
+      expect(controller.transformCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'counter stays left-aligned when action row wraps on Android 320..371 and iOS 320..362 (R3-3)',
+    (tester) async {
+      if (parity != null) {
+        await tester.runAsync(loadShotFonts);
+      }
+      for (final (platform, widths) in const [
+        (BridgePlatform.android, [320.0, 360.0, 371.0]),
+        (BridgePlatform.ios, [320.0, 360.0, 362.0]),
+      ]) {
+        for (final width in widths) {
+          final controller = _AiTestController(platform: platform);
+          await _pumpPage(
+            tester,
+            controller,
+            size: Size(width, 1200),
+            home: AmbientGround(
+              child: PageScaffold(
+                title: 'AI 智能服务',
+                children: [AiWorkbenchCard(controller: controller)],
+              ),
+            ),
+          );
+          await tester.enterText(
+            find.byKey(const ValueKey('ai-workbench-input')),
+            '十个汉字测试文本内容',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+          await tester.pump(const Duration(milliseconds: 250));
+
+          expect(tester.takeException(), isNull);
+          final cardRect = tester.getRect(
+            find.byKey(const ValueKey('ai-transform-workbench')),
+          );
+          final counterRect = tester.getRect(
+            find.byKey(const ValueKey('ai-workbench-counter')),
+          );
+          final submitRect = tester.getRect(
+            find.byKey(const ValueKey('ai-workbench-submit')),
+          );
+          expect(
+            counterRect.left,
+            closeTo(cardRect.left + 16, 2.0),
+            reason: 'counter jumped right at platform=$platform width=$width',
+          );
+          expect(
+            submitRect.right,
+            lessThanOrEqualTo(cardRect.right - 16 + 0.5),
+            reason: 'submit overflowed padding at platform=$platform width=$width',
+          );
+          expect(
+            submitRect.right,
+            greaterThanOrEqualTo(cardRect.right - 16 - 4.0),
+            reason: 'submit not right-aligned at platform=$platform width=$width',
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    '200 fixed-seed random walks of 15 events match the workbench state model',
+    (tester) async {
+      final walkId = ValueNotifier<int>(0);
+      addTearDown(walkId.dispose);
+
+      var controller = _AiTestController(platform: BridgePlatform.windows);
+      final pending = <({int id, Completer<AiTransformOutcome> completer, _TransformCall call})>[];
+      var nextReqSeq = 0;
+
+      void bindController(_AiTestController c) {
+        c.onTransform = (call) {
+          final completer = Completer<AiTransformOutcome>();
+          pending.add((id: ++nextReqSeq, completer: completer, call: call));
+          return completer.future;
+        };
+      }
+
+      bindController(controller);
+      tester.view.physicalSize = const Size(1200, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(1200, 1200),
+            disableAnimations: true,
+          ),
+          child: KeyTaoTheme(
+            platform: BridgePlatform.windows,
+            scheme: UiColorSchemeDto.light,
+            home: AmbientGround(
+              child: PageScaffold(
+                title: 'AI 智能服务',
+                children: [
+                  ValueListenableBuilder<int>(
+                    valueListenable: walkId,
+                    builder: (context, id, _) => ListenableBuilder(
+                      listenable: controller,
+                      builder: (context, _) => AiWorkbenchCard(
+                        key: ValueKey('walk-$id'),
+                        controller: controller,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      const samples = ['', '你好', '世界', '你好 ', 'hello'];
+      final over500 = 'x' * 501;
+
+      for (var seed = 1; seed <= 200; seed++) {
+        final rng = math.Random(seed);
+        pending.clear();
+        nextReqSeq = 0;
+        final oldController = controller;
+        controller = _AiTestController(platform: BridgePlatform.windows);
+        bindController(controller);
+        walkId.value = seed;
+        await tester.pump();
+        oldController.dispose();
+
+        // Reference state model for the workbench rules.
+        var mTranslate = false;
+        var mStyle = 'natural';
+        var mLive = false;
+        var mEnabled = true;
+        var mCommitted = '';
+        var mComposing = false;
+        var mFieldText = '';
+        int? mLiveRemainingMs;
+        String? mOwed; // null | 'live' | 'immediate'
+        var mActiveSeq = 0;
+        var mTotalReqs = 0;
+
+        ({String text, bool translate, String style})? mRunSig;
+        var mRunRunning = false;
+        String? mRunOutput;
+        String? mRunError;
+
+        bool mHasContent() =>
+            mRunRunning || mRunOutput != null || mRunError != null;
+        bool mHasResult() => mRunOutput != null;
+        ({String text, bool translate, String style}) mCurSig() => (
+          text: mCommitted,
+          translate: mTranslate,
+          style: mStyle,
+        );
+        void mOwe(String kind) {
+          if (mOwed == 'immediate') return;
+          mOwed = kind;
+        }
+
+        void mClearRun() {
+          mRunSig = null;
+          mRunRunning = false;
+          mRunOutput = null;
+          mRunError = null;
+        }
+
+        void mDropRun({bool clearOwed = true}) {
+          mLiveRemainingMs = null;
+          mActiveSeq = -1;
+          if (clearOwed) mOwed = null;
+          mClearRun();
+        }
+
+        void mSyncSig({bool clearOwed = true}) {
+          if (mRunSig != null && mRunSig != mCurSig()) {
+            mDropRun(clearOwed: clearOwed);
+          }
+        }
+
+        void mScheduleLive() {
+          mLiveRemainingMs = null;
+          final sig = mCurSig();
+          if (mRunSig == sig && (mRunRunning || mHasResult())) return;
+          mLiveRemainingMs = 750;
+        }
+
+        void mStart({
+          bool force = false,
+          bool commitComposing = false,
+          bool validateEmpty = false,
+          String? owedOnComposing,
+        }) {
+          mLiveRemainingMs = null;
+          if (!mEnabled) return;
+          if (mComposing) {
+            if (!commitComposing) {
+              if (owedOnComposing != null) {
+                final satisfied =
+                    mRunSig == mCurSig() && (mRunRunning || mHasResult());
+                if (!satisfied) mOwe(owedOnComposing);
+              }
+              return;
+            }
+            mComposing = false;
+            final trimmed = mFieldText.trim();
+            if (trimmed != mCommitted) {
+              mCommitted = trimmed;
+              mSyncSig(clearOwed: false);
+            }
+          }
+          mOwed = null;
+          final sig = mCurSig();
+          if (sig.text.isEmpty) {
+            if (!validateEmpty) return;
+            mActiveSeq = -1;
+            mRunSig = sig;
+            mRunRunning = false;
+            mRunOutput = null;
+            mRunError = '请输入需要处理的内容。';
+            return;
+          }
+          if (sig.text.runes.length > 500) {
+            mActiveSeq = -1;
+            mRunSig = sig;
+            mRunRunning = false;
+            mRunOutput = null;
+            mRunError = '请输入 1–500 个字符。';
+            return;
+          }
+          if (mRunSig == sig && (mRunRunning || (!force && mHasResult()))) {
+            return;
+          }
+          mTotalReqs++;
+          mActiveSeq = mTotalReqs;
+          mRunSig = sig;
+          mRunRunning = true;
+          mRunOutput = null;
+          mRunError = null;
+        }
+
+        void mAdvance(int ms) {
+          final rem = mLiveRemainingMs;
+          if (rem == null) return;
+          if (ms >= rem) {
+            mLiveRemainingMs = null;
+            if (mLive) mStart(owedOnComposing: 'live');
+          } else {
+            mLiveRemainingMs = rem - ms;
+          }
+        }
+
+        void mApplyText(String raw, {required bool composing}) {
+          mFieldText = raw;
+          mComposing = composing;
+          if (composing) {
+            if (mLiveRemainingMs != null) {
+              mLiveRemainingMs = null;
+              mOwe('live');
+            }
+            return;
+          }
+          final trimmed = raw.trim();
+          final changed = trimmed != mCommitted;
+          final owed = mOwed;
+          if (!changed && owed == null) return;
+          mOwed = null;
+          if (changed) {
+            mCommitted = trimmed;
+            mLiveRemainingMs = null;
+            mSyncSig(clearOwed: false);
+          }
+          if (mCommitted.isEmpty) {
+            mLiveRemainingMs = null;
+            return;
+          }
+          if (!mEnabled) return;
+          if (owed == 'immediate') {
+            mStart();
+            return;
+          }
+          if (mLive && (changed || owed == 'live')) {
+            mScheduleLive();
+          }
+        }
+
+        final trace = <String>[];
+        for (var step = 0; step < 15; step++) {
+          final action = rng.nextInt(12);
+          switch (action) {
+            case 0: // Edit committed text
+              if (!mEnabled) break;
+              final editable = _workbenchEditable(tester);
+              final raw = rng.nextInt(7) == 0
+                  ? over500
+                  : samples[rng.nextInt(samples.length)];
+              trace.add('edit(${raw.length > 10 ? "501" : raw})');
+              editable.controller.value = TextEditingValue(
+                text: raw,
+                selection: TextSelection.collapsed(offset: raw.length),
+              );
+              mApplyText(raw, composing: false);
+              await tester.pump();
+            case 1: // Open or update IME composition
+              if (!mEnabled) break;
+              final editable = _workbenchEditable(tester);
+              final base = mComposing ? mCommitted : mFieldText;
+              final suffix = rng.nextBool() ? 's' : ' ';
+              final raw = '$base$suffix';
+              trace.add('compose(${raw.length > 10 ? "501+$suffix" : raw})');
+              editable.controller.value = TextEditingValue(
+                text: raw,
+                selection: TextSelection.collapsed(offset: raw.length),
+                composing: TextRange(start: base.length, end: raw.length),
+              );
+              mApplyText(raw, composing: true);
+              await tester.pump();
+            case 2: // Cancel composition (Esc back to committed)
+              if (!mEnabled) break;
+              final editable = _workbenchEditable(tester);
+              if (mComposing) {
+                trace.add('esc($mCommitted)');
+                editable.controller.value = TextEditingValue(
+                  text: mCommitted,
+                  selection: TextSelection.collapsed(offset: mCommitted.length),
+                );
+                mApplyText(mCommitted, composing: false);
+                await tester.pump();
+                await tester.pump();
+              } else {
+                // Commit existing text with trailing space
+                final raw = '$mCommitted ';
+                trace.add('space($raw)');
+                editable.controller.value = TextEditingValue(
+                  text: raw,
+                  selection: TextSelection.collapsed(offset: raw.length),
+                );
+                mApplyText(raw, composing: false);
+                await tester.pump();
+              }
+            case 3: // Commit composition to same or new text
+              if (!mEnabled) break;
+              final editable = _workbenchEditable(tester);
+              final raw = rng.nextBool()
+                  ? mFieldText
+                  : samples[rng.nextInt(samples.length)];
+              trace.add('commit(${raw.length > 10 ? "501" : raw})');
+              editable.controller.value = TextEditingValue(
+                text: raw,
+                selection: TextSelection.collapsed(offset: raw.length),
+              );
+              mApplyText(raw, composing: false);
+              await tester.pump();
+            case 4: // Press submit button
+              trace.add('submit');
+              if (mEnabled && !mRunRunning) {
+                await tester.tap(
+                  find.byKey(const ValueKey('ai-workbench-submit')),
+                );
+                mStart(
+                  force: true,
+                  commitComposing: true,
+                  validateEmpty: true,
+                );
+                await tester.pump(const Duration(milliseconds: 150));
+                mAdvance(150);
+              }
+            case 5: // Press 停止
+              if (mRunRunning) {
+                trace.add('stop');
+                await tester.tap(
+                  find.byKey(const ValueKey('ai-workbench-stop')),
+                );
+                mDropRun();
+                await tester.pump(const Duration(milliseconds: 150));
+                mAdvance(150);
+              }
+            case 6: // Toggle live switch
+              trace.add('live(${!mLive})');
+              await tester.tap(
+                find.byKey(const ValueKey('ai-workbench-live-switch')),
+              );
+              mLive = !mLive;
+              if (!mLive) {
+                mLiveRemainingMs = null;
+                if (mOwed == 'live') mOwed = null;
+              } else {
+                mStart(owedOnComposing: 'live');
+              }
+              await tester.pump(const Duration(milliseconds: 150));
+              mAdvance(150);
+            case 7: // Switch style (when in polish mode)
+              if (!mTranslate) {
+                final next = mStyle == 'natural' ? 'formal' : 'natural';
+                trace.add('style($next)');
+                final shouldRun = mHasContent() || mLive;
+                await tester.tap(
+                  find.text(next == 'formal' ? '正式' : '自然').last,
+                );
+                mStyle = next;
+                mLiveRemainingMs = null;
+                mSyncSig(clearOwed: false);
+                if (shouldRun) mStart(owedOnComposing: 'immediate');
+                await tester.pump(const Duration(milliseconds: 150));
+                mAdvance(150);
+              }
+            case 8: // Switch mode
+              final next = !mTranslate;
+              trace.add('mode($next)');
+              final shouldRun = mHasContent() || mLive;
+              await tester.tap(find.text(next ? '翻译' : '润色').last);
+              mTranslate = next;
+              mLiveRemainingMs = null;
+              mSyncSig(clearOwed: false);
+              if (shouldRun) mStart(owedOnComposing: 'immediate');
+              await tester.pump(const Duration(milliseconds: 150));
+              mAdvance(150);
+            case 9: // Deep link
+              final nextT = rng.nextBool();
+              final nextL = rng.nextBool();
+              trace.add('link(t=$nextT,l=$nextL)');
+              controller.handleLuaActionUrl(
+                'keytao://ime/ai-assistant?mode=${nextT ? "translate" : "polish"}&live=${nextL ? 1 : 0}',
+              );
+              mLiveRemainingMs = null;
+              if (!nextL && mOwed == 'live') mOwed = null;
+              mTranslate = nextT;
+              mLive = nextL;
+              mSyncSig(clearOwed: false);
+              if (mEnabled) mStart(owedOnComposing: 'immediate');
+              await tester.pump();
+            case 10: // Wait 800 ms (live debounce)
+              trace.add('wait800');
+              await tester.pump(const Duration(milliseconds: 800));
+              mAdvance(800);
+            case 11: // Complete a pending network request (or toggle quota)
+              if (pending.isNotEmpty) {
+                final idx = rng.nextInt(pending.length);
+                final entry = pending.removeAt(idx);
+                final ok = rng.nextInt(4) != 0;
+                trace.add('resp(#${entry.id},ok=$ok)');
+                final ans = 'R:${entry.call.text}:${entry.call.translate}:${entry.call.style}';
+                entry.completer.complete(
+                  ok
+                      ? AiTransformOutcome(result: ans)
+                      : const AiTransformOutcome(error: '服务失败'),
+                );
+                if (entry.id == mActiveSeq) {
+                  mRunRunning = false;
+                  if (ok) {
+                    mRunOutput = ans;
+                    mRunError = null;
+                  } else {
+                    mRunOutput = null;
+                    mRunError = '服务失败';
+                  }
+                }
+                await tester.pump();
+                await tester.pump();
+              } else {
+                trace.add('quota(${!mEnabled})');
+                mEnabled = !mEnabled;
+                controller.setEntitlement(
+                  dailyTransform: mEnabled ? 20 : 0,
+                  monthlyTransform: mEnabled ? 200 : 0,
+                );
+                if (!mEnabled) {
+                  mLiveRemainingMs = null;
+                  mOwed = null;
+                  if (mComposing && mHasContent()) {
+                    // Disabling a mounted EditableText commits its open
+                    // composition on focus loss (microtask after pump).
+                    mApplyText(mFieldText, composing: false);
+                  }
+                }
+                await tester.pump();
+                await tester.pump();
+              }
+          }
+
+          final ctx = 'seed=$seed step=$step trace=$trace';
+          expect(controller.transformCalls.length, mTotalReqs, reason: ctx);
+          expect(
+            find.byKey(const ValueKey('ai-workbench-output-loading')),
+            mRunRunning ? findsOneWidget : findsNothing,
+            reason: ctx,
+          );
+          expect(
+            find.byKey(const ValueKey('ai-workbench-copy')),
+            !mRunRunning && mRunOutput != null ? findsOneWidget : findsNothing,
+            reason: ctx,
+          );
+          if (mRunOutput != null) {
+            expect(find.text(mRunOutput!), findsOneWidget, reason: ctx);
+          } else if (mRunError != null) {
+            expect(find.text(mRunError!), findsOneWidget, reason: ctx);
+          } else if (!mRunRunning) {
+            expect(
+              find.byKey(const ValueKey('ai-workbench-output')),
+              findsNothing,
+              reason: ctx,
+            );
+            expect(
+              find.byKey(const ValueKey('ai-workbench-output-error')),
+              findsNothing,
+              reason: ctx,
+            );
+          }
+        }
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      controller.dispose();
     },
   );
 }

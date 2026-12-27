@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,6 +17,8 @@ typedef _TransformSignature = ({
   String style,
   String targetLang,
 });
+
+enum _OwedRun { live, immediate }
 
 /// Single source of truth for the active or finished workbench run.
 class _WorkbenchRun {
@@ -90,6 +91,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   /// Trimmed committed text (held steady while an IME composition is open).
   String _committedText = '';
   _WorkbenchRun? _run;
+  _OwedRun? _owedRun;
   bool _copied = false;
   bool _lastReportedOutput = false;
 
@@ -151,6 +153,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     _inputController.removeListener(_onTextControllerChanged);
     widget.controller.removeListener(_onControllerChanged);
     _requestId++;
+    _owedRun = null;
     _liveDebounce?.cancel();
     _copiedTimer?.cancel();
     _inputController.dispose();
@@ -167,6 +170,11 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     });
   }
 
+  void _oweRun(_OwedRun kind) {
+    if (_owedRun == _OwedRun.immediate) return;
+    _owedRun = kind;
+  }
+
   void _setRun(_WorkbenchRun? next) {
     _copiedTimer?.cancel();
     setState(() {
@@ -176,17 +184,20 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     _reportOutputState();
   }
 
-  void _dropRun() {
+  void _dropRun({bool clearOwed = true}) {
     _liveDebounce?.cancel();
     _requestId++;
+    if (clearOwed) _owedRun = null;
     if (_run == null && !_copied) return;
     _setRun(null);
   }
 
   /// Drops any run whose signature no longer matches [_currentSignature].
-  void _syncRunSignature() {
+  void _syncRunSignature({bool clearOwed = true}) {
     final run = _run;
-    if (run != null && run.signature != _currentSignature) _dropRun();
+    if (run != null && run.signature != _currentSignature) {
+      _dropRun(clearOwed: clearOwed);
+    }
   }
 
   void _onControllerChanged() {
@@ -207,6 +218,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     if (_wasOnAiPage && !onAiPage) {
       _liveDebounce?.cancel();
       _copiedTimer?.cancel();
+      _owedRun = null;
       if (_loading) {
         _dropRun();
       } else {
@@ -216,7 +228,10 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     }
     _wasOnAiPage = onAiPage;
 
-    if (!_workbenchEnabled) _liveDebounce?.cancel();
+    if (!_workbenchEnabled) {
+      _liveDebounce?.cancel();
+      _owedRun = null;
+    }
     _syncLaunchRequest();
   }
 
@@ -227,53 +242,83 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     if (!mounted) return;
 
     _liveDebounce?.cancel();
+    if (!req.live && _owedRun == _OwedRun.live) _owedRun = null;
     setState(() {
       _translate = req.translate;
       _liveMode = req.live;
     });
-    _syncRunSignature();
+    _syncRunSignature(clearOwed: false);
 
     if (_workbenchEnabled) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _workbenchEnabled) _inputFocus.requestFocus();
       });
-      unawaited(_startTransform());
+      unawaited(_startTransform(owedOnComposing: _OwedRun.immediate));
     }
   }
 
-  void _onTextControllerChanged() {
-    if (!mounted) return;
-    final value = _inputController.value;
-    // Rule 1: while composing, keep committed signature and existing run steady.
-    if (value.composing.isValid) {
-      _liveDebounce?.cancel();
-      return;
-    }
-
-    final trimmed = value.text.trim();
-    if (trimmed == _committedText) return;
-
-    _committedText = trimmed;
+  void _scheduleLiveTransform() {
     _liveDebounce?.cancel();
-    _syncRunSignature();
-
-    if (_committedText.isEmpty || !_liveMode || !_workbenchEnabled) return;
     final run = _run;
     final sig = _currentSignature;
     if (run != null && run.signature == sig && (run.running || run.hasResult)) {
       return;
     }
     _liveDebounce = Timer(const Duration(milliseconds: 750), () {
-      if (mounted && _liveMode) unawaited(_startTransform());
+      if (mounted && _liveMode) {
+        unawaited(_startTransform(owedOnComposing: _OwedRun.live));
+      }
     });
+  }
+
+  void _onTextControllerChanged() {
+    if (!mounted) return;
+    final value = _inputController.value;
+    // Rule 1: while composing, keep committed signature and existing run steady,
+    // and remember if an opening composition cancelled a waiting live timer.
+    if (value.composing.isValid) {
+      if (_liveDebounce?.isActive == true) {
+        _liveDebounce?.cancel();
+        _oweRun(_OwedRun.live);
+      }
+      return;
+    }
+
+    final trimmed = value.text.trim();
+    final textChanged = trimmed != _committedText;
+    final owed = _owedRun;
+    if (!textChanged && owed == null) return;
+
+    _owedRun = null;
+    if (textChanged) {
+      _committedText = trimmed;
+      _liveDebounce?.cancel();
+      _syncRunSignature(clearOwed: false);
+    }
+
+    if (_committedText.isEmpty) {
+      _liveDebounce?.cancel();
+      return;
+    }
+    if (!_workbenchEnabled) return;
+
+    if (owed == _OwedRun.immediate) {
+      unawaited(_startTransform());
+      return;
+    }
+    if (_liveMode && (textChanged || owed == _OwedRun.live)) {
+      _scheduleLiveTransform();
+    }
   }
 
   void _onOptionChanged() {
     final shouldRun = _hasOutput || _liveMode;
     _liveDebounce?.cancel();
     setState(() {});
-    _syncRunSignature();
-    if (shouldRun) unawaited(_startTransform());
+    _syncRunSignature(clearOwed: false);
+    if (shouldRun) {
+      unawaited(_startTransform(owedOnComposing: _OwedRun.immediate));
+    }
   }
 
   /// Single entry point for button, Enter, live mode, option changes and links.
@@ -281,12 +326,23 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     bool force = false,
     bool commitComposing = false,
     bool validateEmpty = false,
+    _OwedRun? owedOnComposing,
   }) async {
     _liveDebounce?.cancel();
     if (!_workbenchEnabled) return;
 
     if (_inputController.value.composing.isValid) {
-      if (!commitComposing) return;
+      if (!commitComposing) {
+        if (owedOnComposing != null) {
+          final existing = _run;
+          final alreadySatisfied =
+              existing != null &&
+              existing.signature == _currentSignature &&
+              (existing.running || existing.hasResult);
+          if (!alreadySatisfied) _oweRun(owedOnComposing);
+        }
+        return;
+      }
       // Rule 4: commit shown text before sending so reverting later drops it.
       _inputController.value = _inputController.value.copyWith(
         composing: TextRange.empty,
@@ -294,16 +350,17 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       _liveDebounce?.cancel();
     }
 
+    _owedRun = null;
     final sig = _currentSignature;
-    if (sig.text.isEmpty || sig.text.runes.length > 500) {
+    if (sig.text.isEmpty) {
       if (!validateEmpty) return;
       _requestId++;
-      _setRun(
-        _WorkbenchRun.done(
-          sig,
-          error: sig.text.isEmpty ? '请输入需要处理的内容。' : '请输入 1–500 个字符。',
-        ),
-      );
+      _setRun(_WorkbenchRun.done(sig, error: '请输入需要处理的内容。'));
+      return;
+    }
+    if (sig.text.runes.length > 500) {
+      _requestId++;
+      _setRun(_WorkbenchRun.done(sig, error: '请输入 1–500 个字符。'));
       return;
     }
 
@@ -400,8 +457,9 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
         setState(() => _liveMode = next);
         if (!next) {
           _liveDebounce?.cancel();
+          if (_owedRun == _OwedRun.live) _owedRun = null;
         } else {
-          unawaited(_startTransform());
+          unawaited(_startTransform(owedOnComposing: _OwedRun.live));
         }
       },
     );
@@ -460,63 +518,58 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       (bare ? 2 : 4) * lineHeight + (AppSpace.s8 + 1) * 2,
     );
 
-    final header = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s12,
-      children: [
-        SectionHeader(
-          title: 'AI 润色与翻译工作台',
-          minHeight: 24,
-          trailing: compact
-              ? const []
-              : [
-                  ExcludeSemantics(
-                    child: Text(
-                      liveLabel,
-                      style: AppType.body.copyWith(color: palette.muted),
-                    ),
+    final headerAndTools = <Widget>[
+      SectionHeader(
+        title: 'AI 润色与翻译工作台',
+        minHeight: 24,
+        trailing: compact
+            ? const []
+            : [
+                ExcludeSemantics(
+                  child: Text(
+                    liveLabel,
+                    style: AppType.body.copyWith(color: palette.muted),
                   ),
-                  liveSwitch,
-                ],
-        ),
-        Wrap(
-          spacing: AppSpace.s8,
-          runSpacing: AppSpace.s8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [modeControl, optionControl],
-        ),
-        if (compact)
-          Row(
-            spacing: AppSpace.s8,
-            children: [
-              Expanded(
-                child: ExcludeSemantics(
-                  child: Text(liveLabel, style: density.labelStyle),
                 ),
+                liveSwitch,
+              ],
+      ),
+      Wrap(
+        spacing: AppSpace.s8,
+        runSpacing: AppSpace.s8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [modeControl, optionControl],
+      ),
+      if (compact)
+        Row(
+          spacing: AppSpace.s8,
+          children: [
+            Expanded(
+              child: ExcludeSemantics(
+                child: Text(liveLabel, style: density.labelStyle),
               ),
-              liveSwitch,
+            ),
+            liveSwitch,
+          ],
+        ),
+      if (blockedNotice != null)
+        Semantics(
+          liveRegion: true,
+          child: Column(
+            key: const ValueKey('ai-workbench-quota-blocked'),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s4,
+            children: [
+              Text(blockedNotice.title, style: AppType.strong),
+              Text(
+                blockedNotice.detail,
+                style: AppType.body.copyWith(color: palette.muted),
+              ),
             ],
           ),
-        if (blockedNotice != null)
-          Semantics(
-            liveRegion: true,
-            child: Column(
-              key: const ValueKey('ai-workbench-quota-blocked'),
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: AppSpace.s4,
-              children: [
-                Text(blockedNotice.title, style: AppType.strong),
-                Text(
-                  blockedNotice.detail,
-                  style: AppType.body.copyWith(color: palette.muted),
-                ),
-              ],
-            ),
-          ),
-      ],
-    );
+        ),
+    ];
 
     final field = KeyedSubtree(
       key: const ValueKey('ai-workbench-input'),
@@ -539,19 +592,11 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       ),
     );
 
-    final footer = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s12,
-      children: [
-        if (!bare && _hasOutput) _buildOutputBox(context),
-        _buildActionsRow(
-          context,
-          stopped: stopped,
-          bare: bare,
-          blockedNotice: blockedNotice,
-        ),
-      ],
+    final actionsRow = _buildActionsRow(
+      context,
+      stopped: stopped,
+      bare: bare,
+      blockedNotice: blockedNotice,
     );
 
     return Semantics(
@@ -565,10 +610,37 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
           highlight: palette.highlight,
           radius: AppRadius.lg,
         ),
-        child: _WorkbenchBody(
-          hasField: showField,
-          naturalFieldHeight: naturalFieldHeight,
-          children: [header, if (showField) field, footer],
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final bounded = constraints.hasBoundedHeight;
+            return Column(
+              mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s12,
+              children: [
+                ...headerAndTools,
+                if (showField)
+                  Flexible(
+                    flex: bounded ? 1 : 0,
+                    fit: FlexFit.tight,
+                    child: SizedBox(
+                      height: bounded ? null : naturalFieldHeight,
+                      child: field,
+                    ),
+                  ),
+                if (!bare && _hasOutput) _buildOutputBox(context),
+                if (!showField && bounded)
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: actionsRow,
+                    ),
+                  )
+                else
+                  actionsRow,
+              ],
+            );
+          },
         ),
       ),
     );
@@ -591,7 +663,10 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
         color: palette.error,
       );
       body = SelectionArea(
-        child: Text(run.error!, style: AppType.body.copyWith(color: palette.error)),
+        child: Text(
+          run.error!,
+          style: AppType.body.copyWith(color: palette.error),
+        ),
       );
     } else if (run.running) {
       leading = Spinner(size: AppIconSize.normal, color: palette.onAccentSoft);
@@ -707,140 +782,97 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
           ),
         ];
 
-        return OverflowBar(
-          alignment: bare ? MainAxisAlignment.end : MainAxisAlignment.spaceBetween,
+        final buttonGroup = Wrap(
           spacing: AppSpace.s8,
-          overflowSpacing: AppSpace.s8,
-          overflowAlignment: OverflowBarAlignment.end,
-          children: [
-            if (!bare) counter,
-            Wrap(
-              spacing: AppSpace.s8,
-              runSpacing: AppSpace.s8,
-              alignment: WrapAlignment.end,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: buttons,
-            ),
-          ],
+          runSpacing: AppSpace.s8,
+          alignment: WrapAlignment.end,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: buttons,
         );
+
+        if (bare) {
+          return Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: buttonGroup,
+          );
+        }
+        return _SpaceBetweenWrap(leading: counter, trailing: buttonGroup);
       },
     );
   }
 }
 
-/// Lays out `[header, ?field, footer]` in one unchanging tree across unbounded
-/// and bounded passes so `AppTextField(expands: true)` keeps its `EditableText`
-/// and active text input connection across resizes and equal-height columns.
-class _WorkbenchBody extends MultiChildRenderObjectWidget {
-  const _WorkbenchBody({
-    required this.hasField,
-    required this.naturalFieldHeight,
-    required super.children,
-  });
-
-  final bool hasField;
-  final double naturalFieldHeight;
+/// Keeps [leading] flush-left and [trailing] flush-right (`.ai-acts` with
+/// `margin-right: auto`): on one line when both fit, or [leading] at left on
+/// row 1 and [trailing] at right on row 2 when they break.
+class _SpaceBetweenWrap extends MultiChildRenderObjectWidget {
+  _SpaceBetweenWrap({required Widget leading, required Widget trailing})
+    : super(children: [leading, trailing]);
 
   @override
-  _RenderWorkbenchBody createRenderObject(BuildContext context) =>
-      _RenderWorkbenchBody(hasField, naturalFieldHeight);
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    _RenderWorkbenchBody renderObject,
-  ) {
-    renderObject
-      ..hasField = hasField
-      ..naturalFieldHeight = naturalFieldHeight;
-  }
+  _RenderSpaceBetweenWrap createRenderObject(BuildContext context) =>
+      _RenderSpaceBetweenWrap();
 }
 
-class _WorkbenchBodyParentData extends ContainerBoxParentData<RenderBox> {}
+class _SpaceBetweenWrapParentData extends ContainerBoxParentData<RenderBox> {}
 
-class _RenderWorkbenchBody extends RenderBox
+class _RenderSpaceBetweenWrap extends RenderBox
     with
-        ContainerRenderObjectMixin<RenderBox, _WorkbenchBodyParentData>,
-        RenderBoxContainerDefaultsMixin<RenderBox, _WorkbenchBodyParentData>,
-        DebugOverflowIndicatorMixin {
-  _RenderWorkbenchBody(this._hasField, this._naturalFieldHeight);
-
-  static const _gap = AppSpace.s12;
-
-  bool _hasField;
-  set hasField(bool value) {
-    if (value == _hasField) return;
-    _hasField = value;
-    markNeedsLayout();
-  }
-
-  double _naturalFieldHeight;
-  set naturalFieldHeight(double value) {
-    if (value == _naturalFieldHeight) return;
-    _naturalFieldHeight = value;
-    markNeedsLayout();
-  }
-
-  double _contentHeight = 0;
+        ContainerRenderObjectMixin<RenderBox, _SpaceBetweenWrapParentData>,
+        RenderBoxContainerDefaultsMixin<
+          RenderBox,
+          _SpaceBetweenWrapParentData
+        > {
+  static const _gap = AppSpace.s8;
 
   @override
   void setupParentData(RenderBox child) {
-    if (child.parentData is! _WorkbenchBodyParentData) {
-      child.parentData = _WorkbenchBodyParentData();
+    if (child.parentData is! _SpaceBetweenWrapParentData) {
+      child.parentData = _SpaceBetweenWrapParentData();
     }
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    final maxW = constraints.maxWidth;
+    final loose = BoxConstraints(maxWidth: maxW);
+    final l = firstChild!.getDryLayout(loose);
+    final t = lastChild!.getDryLayout(loose);
+    final h = l.width + _gap + t.width <= maxW
+        ? math.max(l.height, t.height)
+        : l.height + _gap + t.height;
+    return constraints.constrain(Size(maxW, h));
   }
 
   @override
   void performLayout() {
-    final header = firstChild;
-    final footer = lastChild;
-    if (header == null || footer == null) {
-      size = constraints.smallest;
-      _contentHeight = size.height;
-      return;
-    }
+    final leading = firstChild!;
+    final trailing = lastChild!;
+    final maxW = constraints.maxWidth;
+    final loose = BoxConstraints(maxWidth: maxW);
+    leading.layout(loose, parentUsesSize: true);
+    trailing.layout(loose, parentUsesSize: true);
 
-    final width = constraints.maxWidth;
-    final childWidth = BoxConstraints(minWidth: width, maxWidth: width);
-    header.layout(childWidth, parentUsesSize: true);
-    footer.layout(childWidth, parentUsesSize: true);
-
-    if (!_hasField) {
-      final naturalHeight = header.size.height + _gap + footer.size.height;
-      size = constraints.constrain(Size(width, naturalHeight));
-      _contentHeight = math.max(naturalHeight, size.height);
-      (header.parentData! as _WorkbenchBodyParentData).offset = Offset.zero;
-      (footer.parentData! as _WorkbenchBodyParentData).offset = Offset(
-        0,
-        math.max(header.size.height + _gap, size.height - footer.size.height),
+    final lData = leading.parentData! as _SpaceBetweenWrapParentData;
+    final tData = trailing.parentData! as _SpaceBetweenWrapParentData;
+    if (leading.size.width + _gap + trailing.size.width <= maxW) {
+      final h = math.max(leading.size.height, trailing.size.height);
+      lData.offset = Offset(0, (h - leading.size.height) / 2);
+      tData.offset = Offset(
+        maxW - trailing.size.width,
+        (h - trailing.size.height) / 2,
       );
-      return;
+      size = constraints.constrain(Size(maxW, h));
+    } else {
+      lData.offset = Offset.zero;
+      tData.offset = Offset(
+        maxW - trailing.size.width,
+        leading.size.height + _gap,
+      );
+      size = constraints.constrain(
+        Size(maxW, leading.size.height + _gap + trailing.size.height),
+      );
     }
-
-    final field = childAfter(header)!;
-    final overhead = header.size.height + _gap + _gap + footer.size.height;
-    final freeHeight = constraints.hasBoundedHeight
-        ? constraints.minHeight - overhead
-        : 0.0;
-    final fieldHeight = math.max(_naturalFieldHeight, freeHeight);
-
-    field.layout(
-      BoxConstraints.tightFor(width: width, height: fieldHeight),
-      parentUsesSize: true,
-    );
-
-    _contentHeight = overhead + fieldHeight;
-    size = constraints.constrain(Size(width, _contentHeight));
-
-    (header.parentData! as _WorkbenchBodyParentData).offset = Offset.zero;
-    (field.parentData! as _WorkbenchBodyParentData).offset = Offset(
-      0,
-      header.size.height + _gap,
-    );
-    (footer.parentData! as _WorkbenchBodyParentData).offset = Offset(
-      0,
-      header.size.height + _gap + fieldHeight + _gap,
-    );
   }
 
   @override
@@ -848,18 +880,6 @@ class _RenderWorkbenchBody extends RenderBox
       defaultHitTestChildren(result, position: position);
 
   @override
-  void paint(PaintingContext context, Offset offset) {
-    defaultPaint(context, offset);
-    assert(() {
-      if (_contentHeight - size.height > precisionErrorTolerance) {
-        paintOverflowIndicator(
-          context,
-          offset,
-          Offset.zero & size,
-          Rect.fromLTWH(0, 0, size.width, _contentHeight),
-        );
-      }
-      return true;
-    }());
-  }
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
 }
