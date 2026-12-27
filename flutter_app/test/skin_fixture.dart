@@ -1,0 +1,361 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/features/skin/editor/theme_fields.dart';
+
+import 'screenshots/shots.dart';
+
+/// Captured from the Rust core with an empty user directory: `exportTheme` of
+/// every preset, resolved for light and dark, and `getThemeEditor`.
+final _capture = jsonDecode(
+  utf8.decode(
+    gzip.decode(File('test/fixtures/themes.json.gz').readAsBytesSync()),
+  ),
+) as Map<String, dynamic>;
+
+Map<String, dynamic> _copy(Map<String, dynamic> value) =>
+    jsonDecode(jsonEncode(value)) as Map<String, dynamic>;
+
+class SkinTheme {
+  SkinTheme(this.id, this.name, this.source, this.looks, {this.builtIn = true});
+  factory SkinTheme._preset(Map<String, dynamic> theme) => SkinTheme(
+    theme['id'] as String,
+    theme['name'] as String,
+    theme['source'] as Map<String, dynamic>,
+    {
+      for (final look in const ['light', 'dark']) look: theme[look],
+    },
+  );
+  final String id;
+  String name;
+  final Map<String, dynamic> source;
+  final Map<String, dynamic> looks;
+  final bool builtIn;
+}
+
+/// The theme library of the core, in memory.
+class SkinCore extends ShotCore {
+  final themes = [
+    for (final theme in _capture['themes'] as List) SkinTheme._preset(theme),
+  ];
+  String current = 'keytao.default';
+
+  /// The calls that change a theme, such as `apply keytao.calm`.
+  final calls = <String>[];
+
+  /// Set to make the call with this name fail.
+  String? failing;
+
+  /// In place of the themes, such as one that never comes.
+  Future<List<ThemeSummaryDto>>? library;
+
+  /// Whether an imported theme has the name of another one.
+  bool conflict = false;
+
+  SkinTheme get theme => find(current);
+  SkinTheme find(String id) => themes.firstWhere((theme) => theme.id == id);
+
+  /// Adds a theme of the user and returns it.
+  SkinTheme fork(SkinTheme from, {String? name}) {
+    final id = 'my.${themes.length}';
+    final copy = SkinTheme(
+      id,
+      name ?? '${from.name} 副本',
+      _copy(from.source)..['meta']['id'] = id,
+      from.looks,
+      builtIn: false,
+    );
+    themes.add(copy);
+    return copy;
+  }
+
+  Future<T> _call<T>(String call, T Function() action) async {
+    calls.add(call);
+    if (call.split(' ').first == failing) throw StateError('写入失败');
+    return action();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    final args = invocation.namedArguments;
+    String text(Symbol name) => args[name] as String;
+    switch (invocation.memberName) {
+      case #crateApiCorePreviewThemeImport:
+        return Future.value(
+          ThemeImportPreviewDto(
+            id: 'my.import',
+            name: '海盐',
+            canOverwrite: conflict,
+            conflict: conflict,
+          ),
+        );
+      case #crateApiCoreImportTheme:
+        return _call('import', () {
+          current = fork(theme, name: '海盐').id;
+          return ThemeImportResultDto(
+            id: current,
+            name: '海盐',
+            disposition: 'imported',
+            dropped: const [],
+            clamped: const ['pc.panel.cornerRadius'],
+            unknown: const ['pc.panel.glow'],
+            warnings: const [],
+          );
+        });
+      case #crateApiCoreGetThemeLibrary:
+        if (library case final library?) return library;
+        return Future.value([
+          for (final theme in themes)
+            ThemeSummaryDto(
+              id: theme.id,
+              name: theme.name,
+              builtIn: theme.builtIn,
+              category: _category(theme),
+              current: theme.id == current,
+              light: _colors(theme.looks['light']),
+              dark: _colors(theme.looks['dark']),
+            ),
+        ]);
+      case #crateApiCoreExportTheme:
+        final theme = find(text(#id));
+        return Future.value(
+          ThemeExportDto(
+            id: theme.id,
+            fileName: '${theme.name}.json',
+            json: jsonEncode(theme.source),
+            shareString: 'keytao-theme:${theme.id}',
+            useFile: false,
+          ),
+        );
+      case #crateApiCoreApplyTheme:
+        final id = text(#id);
+        return _call('apply $id', () => current = id);
+      case #crateApiCoreDuplicateTheme:
+        final id = text(#id);
+        return _call('duplicate $id', () => fork(find(id)).id);
+      case #crateApiCoreRenameTheme:
+        final id = text(#id), name = text(#name);
+        return _call('rename $id $name', () {
+          find(id).name = name;
+        });
+      case #crateApiCoreDeleteTheme:
+        final id = text(#id);
+        return _call('delete $id', () {
+          themes.removeWhere((theme) => theme.id == id);
+          if (current == id) current = 'keytao.default';
+        });
+      case #crateApiCoreGetImeUiSettings:
+        return Future.value(settings);
+      case #crateApiCoreGetThemeEditor:
+        return Future.value(jsonEncode(editor()));
+      case #crateApiCoreUpdateThemeEditor:
+        final target = text(#target), path = text(#path);
+        final value = args[#valueJson] as String?;
+        return _call('update $target $path $value', () {
+          if (theme.builtIn) current = fork(theme).id;
+          _write(theme.source, target, path, value);
+          return jsonEncode(editor());
+        });
+      case #crateApiCoreResolveThemeEditorPreview:
+        return jsonEncode(
+          resolve(
+            jsonDecode(text(#sourceJson)) as Map<String, dynamic>,
+            args[#dark] as bool,
+          ),
+        );
+    }
+    return super.noSuchMethod(invocation);
+  }
+
+  /// Set by the controller.
+  ImeUiSettingsDto? settings;
+
+  Map<String, dynamic> editor() => {
+    'source': theme.source,
+    'resolvedLight': resolve(theme.source, false),
+    'resolvedDark': resolve(theme.source, true),
+    'colorScheme': 'auto',
+    'capabilities': phone
+        ? {
+            'platform': 'ios',
+            'supportedFields': [
+              for (final category in mobileThemeCategories)
+                for (final field in category.fields) ...field.paths,
+            ],
+          }
+        : _capture['editor']['capabilities'],
+  };
+
+  /// Captured on macOS, where the settings of a phone have no effect.
+  bool phone = false;
+
+  /// The captured look with the colours that [source] changes.
+  Map<String, dynamic> resolve(Map<String, dynamic> source, bool dark) {
+    final id = (source['meta'] as Map)['id'];
+    final from = themes.where((theme) => theme.id == id).firstOrNull ?? theme;
+    final look = _copy(from.looks[dark ? 'dark' : 'light']);
+    void apply(Object? change, Map<String, dynamic> look) {
+      if (change is! Map) return;
+      for (final MapEntry(:key, :value) in change.entries) {
+        final old = look[key];
+        if (value is Map && old is Map<String, dynamic> && old['red'] == null) {
+          apply(value, old);
+        } else if (value is String && value.startsWith('#')) {
+          look[key] = _rgba(value);
+        } else if (value is num || value is String || value is bool) {
+          look[key as String] = value;
+        }
+      }
+    }
+
+    for (final layer in [source, source[dark ? 'dark' : 'light']]) {
+      if (layer is! Map) continue;
+      apply(layer['pc'], look);
+      apply({'mobile': layer['mobile']}, look);
+      if (layer['common'] case {'accentColor': final String accent}) {
+        look['ui']['accentColor'] = _rgba(accent);
+      }
+      if (layer['common'] case {'font': final Map font}) {
+        look['font'] = {
+          ...look['font'] as Map,
+          ...font.cast<String, dynamic>(),
+          'effectiveFamily': font['family'],
+        };
+      }
+    }
+    return look;
+  }
+
+  static void _write(
+    Map<String, dynamic> source,
+    String target,
+    String path,
+    String? json,
+  ) {
+    final names = path.split('.');
+    void write(Map<String, dynamic> layer) {
+      for (final name in names.take(names.length - 1)) {
+        layer = (layer[name] ??= <String, dynamic>{}) as Map<String, dynamic>;
+      }
+      if (json == null) {
+        layer.remove(names.last);
+      } else {
+        layer[names.last] = jsonDecode(json);
+      }
+    }
+
+    if (target == 'base' || json == null) write(source);
+    if (target != 'base') {
+      write((source[target] ??= <String, dynamic>{}) as Map<String, dynamic>);
+    }
+  }
+
+  static String _category(SkinTheme theme) => !theme.builtIn
+      ? 'diy'
+      : theme.looks['light']['mobile']['keyboard']['backgroundImage'] != null
+      ? 'image'
+      : 'solid';
+
+  static Map<String, int> _rgba(String hex) {
+    final value = int.parse(hex.substring(1).padRight(8, 'F'), radix: 16);
+    return {
+      'red': value >> 24 & 255,
+      'green': value >> 16 & 255,
+      'blue': value >> 8 & 255,
+      'alpha': value & 255,
+    };
+  }
+
+  static String _hex(dynamic rgba) => [
+    '#',
+    for (final channel in const ['red', 'green', 'blue', 'alpha'])
+      (rgba[channel] as int).toRadixString(16).padLeft(2, '0'),
+  ].join();
+
+  static ThemePreviewColorsDto _colors(dynamic look) => ThemePreviewColorsDto(
+    background: _hex(look['mobile']['keyboard']['background']),
+    foreground: _hex(look['mobile']['keyboard']['key']['foreground']),
+    accent: _hex(look['mobile']['candidateBar']['selectedBackground']),
+  );
+}
+
+/// The App with [core] behind its theme pages.
+class SkinController extends ShotController {
+  SkinController(super.platform, this.core, {String userRoot = '/nowhere'})
+    : info = BridgeInfo(
+        platform: platform,
+        appVersion: '3.0.4',
+        userRoot: userRoot,
+      ) {
+    core
+      ..settings = uiSettings
+      ..phone = isMobile;
+    activeThemeId = core.current;
+  }
+  final SkinCore core;
+
+  @override
+  final BridgeInfo info;
+
+  @override
+  Set<String> hiddenThemePresets() => hidden;
+  final hidden = <String>{};
+
+  @override
+  Future<void> setThemePresetHidden(String id, {required bool hidden}) async {
+    hidden ? this.hidden.add(id) : this.hidden.remove(id);
+  }
+
+  @override
+  Map<String, dynamic> resolveCandidatePanelPreview({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    double? cornerRadius,
+    String backgroundColor = '',
+    required double fontSize,
+    required bool systemDark,
+  }) {
+    final dark =
+        colorScheme == UiColorSchemeDto.dark ||
+        colorScheme == UiColorSchemeDto.auto && systemDark;
+    final look = core.resolve(core.theme.source, dark);
+    look['font']['size'] = fontSize;
+    if (cornerRadius != null) {
+      look['panel']['cornerRadius'] = cornerRadius;
+      look['mobile']['keyboard']['key']['cornerRadius'] = cornerRadius / 2;
+    }
+    // Tests have no system font.
+    if (!isMobile) look['font']['effectiveFamily'] ??= 'packages/forui/Inter';
+    return look;
+  }
+
+  /// Whether Android gave access to the files.
+  bool files = true;
+
+  @override
+  bool get storageReady => files;
+
+  /// The desktop of Linux.
+  String? desktop;
+
+  @override
+  String? get xdgCurrentDesktop => desktop;
+
+  /// Set to make the editor fail to open.
+  String? editorError;
+
+  @override
+  Future<Map<String, dynamic>> getThemeEditor() async =>
+      editorError == null ? core.editor() : throw StateError(editorError!);
+
+  @override
+  Map<String, dynamic> resolveThemeEditorPreview({
+    required Map<String, dynamic> source,
+    required bool dark,
+  }) {
+    final look = core.resolve(source, dark);
+    look['font']['effectiveFamily'] ??= 'packages/forui/Inter';
+    return look;
+  }
+}
