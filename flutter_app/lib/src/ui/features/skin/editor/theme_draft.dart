@@ -15,7 +15,9 @@ import 'theme_view.dart';
 /// The core saves field by field and every write reloads the input method, so
 /// nothing is written before [save].
 class ThemeDraft extends ChangeNotifier {
-  ThemeDraft(this.controller) : mobile = controller.isMobile {
+  ThemeDraft(this.controller)
+    : mobile = controller.isMobile,
+      _revision = controller.themeLibraryRevision {
     final settings = _settings = controller.uiSettings;
     previewEmbedded = settings?.effectiveEmbeddedComposition ?? false;
     _storage = storageReady;
@@ -40,6 +42,7 @@ class ThemeDraft extends ChangeNotifier {
   Timer? _timer;
 
   ImeUiSettingsDto? _settings;
+  int _revision;
   bool _storage = false, _loading = false, _pending = false, _disposed = false;
   Future<void>? _saving;
   String _target = 'light';
@@ -298,8 +301,11 @@ class ThemeDraft extends ChangeNotifier {
 
   void _changed() {
     if (!identical(_settings, controller.uiSettings) ||
+        _revision != controller.themeLibraryRevision ||
         _storage != storageReady) {
       _settings = controller.uiSettings;
+      // A new name changes nothing else.
+      _revision = controller.themeLibraryRevision;
       _storage = storageReady;
       _pending = true;
     }

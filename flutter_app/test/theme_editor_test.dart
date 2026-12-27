@@ -658,6 +658,21 @@ void main() {
     expect(_dirty(tester), isFalse);
   });
 
+  testWidgets('the editor shows the new name of a theme', (tester) async {
+    final app = await _edit(
+      tester,
+      setUp: (app) =>
+          app.core.current = app.core.fork(app.core.theme, name: '海盐').id,
+    );
+    await _tap(tester, byLabel('主题，更多'));
+    await _tap(tester, byLabel('重命名'));
+    await tester.enterText(find.byType(EditableText).last, '晨雾');
+    await _tap(tester, find.widgetWithText(AppButton, '保存'));
+    expect(app.core.calls, ['rename ${app.core.current} 晨雾']);
+    expect(find.text('海盐'), findsNothing);
+    expect(find.text('晨雾'), findsWidgets);
+  });
+
   testWidgets(
     'vertical pagination sits top-right beside preedit when non-embedded, bottom when embedded, and respects 4 hide toggles',
     (tester) async {

@@ -67,7 +67,9 @@ class SkinCore extends ShotCore {
     final copy = SkinTheme(
       id,
       name ?? '${from.name} 副本',
-      _copy(from.source)..['meta']['id'] = id,
+      _copy(from.source)
+        ..['meta']['id'] = id
+        ..['meta']['name'] = name ?? '${from.name} 副本',
       from.looks,
       builtIn: false,
     );
@@ -149,7 +151,8 @@ class SkinCore extends ShotCore {
       case #crateApiCoreRenameTheme:
         final id = text(#id), name = text(#name);
         return _call('rename $id $name', () {
-          find(id).name = name;
+          final theme = find(id)..name = name;
+          theme.source['meta']['name'] = name;
         });
       case #crateApiCoreDeleteTheme:
         final id = text(#id);
@@ -204,7 +207,8 @@ class SkinCore extends ShotCore {
   ImeUiSettingsDto? settings;
 
   Map<String, dynamic> editor() => {
-    'source': theme.source,
+    // A copy, as from the core.
+    'source': _copy(theme.source),
     'resolvedLight': resolve(theme.source, false),
     'resolvedDark': resolve(theme.source, true),
     'colorScheme': 'auto',
