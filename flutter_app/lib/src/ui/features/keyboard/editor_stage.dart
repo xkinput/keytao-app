@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show focusRing, touchSlop;
+import '../../components/controls.dart' show focusRing;
 import '../../mobile_keyboard_preview.dart';
 import '../skin/candidate_panel_preview.dart';
 import 'keyboard_actions.dart';
@@ -326,43 +326,40 @@ class _LayerTrigger extends StatelessWidget {
       onPress: onPress,
       builder: (context, state) {
         final active = open || state == PressState.hovered;
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(minHeight: density.control),
-            padding: const EdgeInsets.only(
-              left: AppSpace.s12,
-              right: AppSpace.s8,
-            ),
-            decoration: AppDecoration(
-              color: active || state == PressState.pressed
-                  ? palette.controlHover
-                  : palette.control,
-              radius: density.controlRadius,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              spacing: AppSpace.s8,
-              children: [
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppType.body.copyWith(color: palette.ink),
-                  ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(minHeight: density.control),
+          padding: const EdgeInsets.only(
+            left: AppSpace.s12,
+            right: AppSpace.s8,
+          ),
+          decoration: AppDecoration(
+            color: active || state == PressState.pressed
+                ? palette.controlHover
+                : palette.control,
+            radius: density.controlRadius,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            spacing: AppSpace.s8,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppType.body.copyWith(color: palette.ink),
                 ),
-                Icon(
-                  AppIcons.chevronDown,
-                  size: AppIconSize.small,
-                  color: palette.mutedControl,
-                ),
-              ],
-            ),
+              ),
+              Icon(
+                AppIcons.chevronDown,
+                size: AppIconSize.small,
+                color: palette.mutedControl,
+              ),
+            ],
           ),
         );
       },

@@ -589,6 +589,9 @@ void main() {
 
   testWidgets('the raw text must be a layout', (tester) async {
     await _open(tester);
+    await _tab(tester, KeyTab.act);
+    await press(tester, byKey('key-command-action'));
+    expect(_select('action-type'), findsOneWidget);
     await press(tester, byKey('keyboard-more'));
     await press(tester, entry('原始 JSON'));
     for (final (text, error) in const [
@@ -605,6 +608,9 @@ void main() {
     );
     await pressText(tester, '应用到预览');
     expect(byKey('keyboard-json'), findsNothing);
+    // Applying raw JSON closes any open command or alternate row.
+    expect(_select('action-type'), findsNothing);
+    await _tab(tester, KeyTab.show);
     expect(_text(tester, 'key-label-input'), 'Z');
     expect(find.text('未保存'), findsOneWidget);
   });

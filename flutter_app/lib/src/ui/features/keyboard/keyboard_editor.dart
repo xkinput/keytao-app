@@ -198,7 +198,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       builder: (_) =>
           _JsonPane(const JsonEncoder.withIndent('  ').convert(_draft!.layout)),
     );
-    if (next != null && mounted) _edit(() => _draft!.replaceLayout(next));
+    if (next != null && mounted) _change(() => _draft!.replaceLayout(next));
   }
 
   // -------------------------------------------------------- keys and rows
@@ -282,27 +282,28 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     (
       id: 'row-above',
       label: '上加行',
-      icon: AppIcons.plus,
+      icon: AppIcons.rowInsertTop,
       run: () => _change(() => _draft!.insertRow(below: false)),
       can: () => true,
     ),
     (
       id: 'row-below',
       label: '下加行',
-      icon: AppIcons.plus,
+      icon: AppIcons.rowInsertBottom,
       run: () => _change(() => _draft!.insertRow(below: true)),
       can: () => true,
     ),
     (
       id: 'row-delete',
       label: '删本行',
-      icon: AppIcons.trash,
+      icon: AppIcons.rowRemove,
       run: _deleteRow,
       can: () => _draft!.canDeleteRow,
     ),
   ];
 
-  static bool _deletes(_Tool tool) => tool.icon == AppIcons.trash;
+  static bool _deletes(_Tool tool) =>
+      tool.icon == AppIcons.trash || tool.icon == AppIcons.rowRemove;
 
   /// Next to the name of the key, where there is no room for all of them.
   List<Widget> _smallTools({required bool phone}) {
@@ -530,7 +531,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
           extra: [
             MenuEntry(
               '全部键盘',
-              icon: AppIcons.keyboard,
+              icon: AppIcons.layoutGrid,
               onPress: _free ? _showLibrary : null,
             ),
             MenuEntry('原始 JSON', icon: AppIcons.code, onPress: _editJson),

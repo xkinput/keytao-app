@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,7 +5,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../mobile_keyboard_preview.dart';
 import '../../shell_frame.dart' show LeaveGuard, openSubPage;
 import 'editor_parts.dart';
@@ -366,7 +363,6 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
 
   Widget _row(BuildContext context, int index) {
     final palette = AppPalette.of(context);
-    final slop = touchSlop(context).left;
     final button = _buttons[index];
     final id = idOf(button), name = toolbarName(button);
     final open = _open == id;
@@ -377,8 +373,8 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
       children: [
         if (index > 0) Container(height: 1, color: palette.line),
         Padding(
-          padding: EdgeInsets.only(
-            left: math.max(0.0, AppSpace.s4 - slop),
+          padding: const EdgeInsets.only(
+            left: AppSpace.s4,
             right: AppSpace.s16,
           ),
           child: Row(
@@ -555,11 +551,10 @@ class _RowButton extends StatelessWidget {
       builder: (context, state) {
         final palette = AppPalette.of(context);
         final density = AppDensity.of(context);
-        final slop = touchSlop(context).left;
         return Container(
           constraints: BoxConstraints(minHeight: density.rowTall),
-          padding: EdgeInsets.fromLTRB(
-            math.max(0.0, AppSpace.s4 - slop),
+          padding: const EdgeInsets.fromLTRB(
+            AppSpace.s4,
             AppSpace.s4,
             AppSpace.s12,
             AppSpace.s4,

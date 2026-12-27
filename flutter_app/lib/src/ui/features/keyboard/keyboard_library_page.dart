@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -160,6 +163,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
             if (keyboards.isEmpty)
               for (var i = 0; i < 6; i++)
                 (width) => _KeyboardCard(
+                  key: ValueKey('keyboard-skeleton-$i'),
                   width: width,
                   picture: const _BlankPicture(),
                   title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
@@ -257,7 +261,9 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
 }
 
 /// Row-major grid matching `.kb-lib`: 1 column on phones (12 gap), 2 on
-/// medium, 3 on expanded (gutter gap), with equal row heights.
+/// medium, 3 on expanded (gutter gap), with equal row heights. Every card is
+/// a direct child so its [Key] keeps state (such as an open menu) across
+/// reorders.
 class _LibraryGrid extends StatelessWidget {
   const _LibraryGrid({required this.children});
   final List<Widget Function(double width)> children;
@@ -274,39 +280,98 @@ class _LibraryGrid extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, box) {
         final cellWidth = (box.maxWidth - gap * (columns - 1)) / columns;
-        if (columns == 1) {
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: gap,
-            children: [for (final build in children) build(cellWidth)],
-          );
-        }
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: gap,
-          children: [
-            for (var start = 0; start < children.length; start += columns)
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: gap,
-                  children: [
-                    for (var i = start; i < start + columns; i++)
-                      Expanded(
-                        child: i < children.length
-                            ? children[i](cellWidth)
-                            : const SizedBox.shrink(),
-                      ),
-                  ],
-                ),
-              ),
-          ],
+        return _RowGrid(
+          columns: columns,
+          gap: gap,
+          children: [for (final build in children) build(cellWidth)],
         );
       },
     );
   }
+}
+
+class _RowGrid extends MultiChildRenderObjectWidget {
+  const _RowGrid({
+    required this.columns,
+    required this.gap,
+    required super.children,
+  });
+  final int columns;
+  final double gap;
+
+  @override
+  _RenderRowGrid createRenderObject(BuildContext context) =>
+      _RenderRowGrid(columns, gap);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderRowGrid renderObject) =>
+      renderObject.update(columns, gap);
+}
+
+class _RowGridParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderRowGrid extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _RowGridParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _RowGridParentData> {
+  _RenderRowGrid(this._columns, this._gap);
+  int _columns;
+  double _gap;
+
+  void update(int columns, double gap) {
+    if (_columns == columns && _gap == gap) return;
+    _columns = columns;
+    _gap = gap;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _RowGridParentData) {
+      child.parentData = _RowGridParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final width = constraints.maxWidth;
+    final cellWidth = (width - _gap * (_columns - 1)) / _columns;
+    final children = getChildrenAsList();
+    var y = 0.0;
+    for (var start = 0; start < children.length; start += _columns) {
+      final end = math.min(start + _columns, children.length);
+      var rowHeight = 0.0;
+      for (var i = start; i < end; i++) {
+        children[i].layout(
+          BoxConstraints.tightFor(width: cellWidth),
+          parentUsesSize: true,
+        );
+        rowHeight = math.max(rowHeight, children[i].size.height);
+      }
+      for (var i = start; i < end; i++) {
+        if (children[i].size.height < rowHeight) {
+          children[i].layout(
+            BoxConstraints.tight(Size(cellWidth, rowHeight)),
+            parentUsesSize: true,
+          );
+        }
+        (children[i].parentData! as _RowGridParentData).offset = Offset(
+          (i - start) * (cellWidth + _gap),
+          y,
+        );
+      }
+      y += rowHeight + (end < children.length ? _gap : 0);
+    }
+    size = constraints.constrain(Size(width, y));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
 }
 
 /// The "…" menu of a keyboard. Built-in ones keep their name and stay.

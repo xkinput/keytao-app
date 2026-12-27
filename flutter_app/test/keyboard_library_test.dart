@@ -485,6 +485,31 @@ void main() {
       expect(find.text('已覆盖 自用键盘'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
     });
+
+    testWidgets('an open card menu stays with its card across grid reorders', (
+      tester,
+    ) async {
+      final c = KeyboardController(BridgePlatform.macOs);
+      c.keyboards = [
+        ...c.keyboards,
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.own',
+          name: '自用键盘',
+          builtIn: false,
+          current: false,
+        ),
+      ];
+      await openSections(tester, c, const Size(1200, 860));
+      await press(tester, byKey('keyboard-library-more-button'));
+      await press(tester, byKey('keyboard-more-my.own'));
+      expect(entry('重命名'), findsOneWidget);
+      // Reverse the list so my.own moves from row 2 col 0 to row 0 col 0.
+      c.keyboards = c.keyboards.reversed.toList();
+      c.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(entry('重命名'), findsOneWidget);
+    });
   });
 
   testWidgets('the shell offers the recommended keyboards with a preview', (
