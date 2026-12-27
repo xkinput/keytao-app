@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../components/fields.dart' show paintBar;
 import 'showcase_scenes.dart';
 import 'showcase_specs.dart';
@@ -603,7 +602,6 @@ class _StepFlowBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final density = AppDensity.of(context);
-    final slop = touchSlop(context);
     final activeFeature = features[activeFeatureIndex];
 
     Widget sizer(ShowcaseFeatureSpec feature) => ExcludeSemantics(
@@ -616,23 +614,20 @@ class _StepFlowBar extends StatelessWidget {
             children: [
               for (final stepLabel in feature.stepLabels)
                 Expanded(
-                  child: Padding(
-                    padding: slop,
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: density.control),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          vertical: AppSpace.s4,
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          spacing: AppSpace.s8,
-                          children: [
-                            const SizedBox(height: 4),
-                            Text(stepLabel, style: AppType.label),
-                          ],
-                        ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minHeight: density.control),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: AppSpace.s4,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        spacing: AppSpace.s8,
+                        children: [
+                          const SizedBox(height: 4),
+                          Text(stepLabel, style: AppType.label),
+                        ],
                       ),
                     ),
                   ),
@@ -745,40 +740,37 @@ class _StepRadioButtonState extends State<_StepRadioButton>
       builder: (context, state) {
         final hovered = state == PressState.hovered;
         final textColor = active || hovered ? palette.ink : palette.muted;
-        return Padding(
-          padding: touchSlop(context),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: density.control),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: AppSpace.s8,
-                children: [
-                  SizedBox(
-                    height: 4,
-                    child: active && widget.playing
-                        ? AnimatedBuilder(
-                            animation: widget.fillAnimation,
-                            builder: (_, _) => _StepTrackBar(
-                              palette: palette,
-                              progress: widget.fillAnimation.value,
-                            ),
-                          )
-                        : _StepTrackBar(
+        return ConstrainedBox(
+          constraints: BoxConstraints(minHeight: density.control),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                SizedBox(
+                  height: 4,
+                  child: active && widget.playing
+                      ? AnimatedBuilder(
+                          animation: widget.fillAnimation,
+                          builder: (_, _) => _StepTrackBar(
                             palette: palette,
-                            progress: widget.past || active ? 1.0 : 0.0,
+                            progress: widget.fillAnimation.value,
                           ),
+                        )
+                      : _StepTrackBar(
+                          palette: palette,
+                          progress: widget.past || active ? 1.0 : 0.0,
+                        ),
+                ),
+                Text(
+                  widget.label,
+                  style: (active ? AppType.label : AppType.caption).copyWith(
+                    color: textColor,
                   ),
-                  Text(
-                    widget.label,
-                    style: (active ? AppType.label : AppType.caption).copyWith(
-                      color: textColor,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         );

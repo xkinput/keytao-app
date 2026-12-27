@@ -2,7 +2,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import 'library_widgets.dart';
 
 bool hasConflict(UserWordComparisonDto comparison) =>
@@ -94,10 +93,9 @@ class UserWordRow extends StatelessWidget {
       overflow: TextOverflow.ellipsis,
       style: codeStyle(context).copyWith(color: palette.muted),
     );
-    final slop = touchSlop(context);
     final line = Padding(
       padding: EdgeInsets.fromLTRB(
-        selected == null ? _start(context, ticks) : AppSpace.s4 - slop.right,
+        selected == null ? _start(context, ticks) : AppSpace.s4,
         AppSpace.s4,
         AppSpace.s12,
         AppSpace.s4,
@@ -146,7 +144,7 @@ class UserWordRow extends StatelessWidget {
             children: [
               if (selected case final value?)
                 Padding(
-                  padding: EdgeInsets.only(left: AppSpace.s4 - slop.left),
+                  padding: const EdgeInsets.only(left: AppSpace.s4),
                   child: TickBox(
                     label: '选择 ${entry.word}',
                     value: value,
@@ -165,7 +163,7 @@ class UserWordRow extends StatelessWidget {
                 constraints: BoxConstraints(
                   minWidth: columns ? _actionWidth(context) : 0,
                 ),
-                margin: EdgeInsets.only(right: AppSpace.s4 - slop.right),
+                margin: const EdgeInsets.only(right: AppSpace.s4),
                 alignment: AlignmentDirectional.centerEnd,
                 // As high as the line, not as the list.
                 height: _height(context, columns),
