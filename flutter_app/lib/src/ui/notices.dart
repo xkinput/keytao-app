@@ -109,7 +109,7 @@ class AppUpdateView {
       controller.appUpdateAction == AppUpdateAction.uninstallRequired;
 
   /// Progress, the last error, or why the update cannot be installed.
-  Widget? details() {
+  Widget? details({double gap = 0}) {
     final progress = controller.appUpdateProgress;
     if (controller.appUpdateBusy) {
       return AppProgress(
@@ -133,7 +133,7 @@ class AppUpdateView {
       builder: (context) => Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s8,
+        spacing: gap,
         children: [
           if (_blocked) ...[
             Text(
@@ -255,18 +255,16 @@ class AppUpdateBanner extends StatelessWidget {
       title: AppStrings.appUpdate,
       description: view.version,
       actions: view.actions(),
-      child: _below(view.details()),
+      child: controller.appUpdateBusy ? _below(view.details()) : view.details(),
     );
   }
 }
 
-/// The progress or the reason, 8 below the text of a banner.
-Widget? _below(Widget? child) => child == null
-    ? null
-    : Padding(
-        padding: const EdgeInsets.only(top: AppSpace.s8),
-        child: child,
-      );
+/// The progress, 8 below the text of a banner.
+Widget _below(Widget? child) => Padding(
+  padding: const EdgeInsets.only(top: AppSpace.s8),
+  child: child,
+);
 
 class SchemeUpdateBanner extends StatelessWidget {
   const SchemeUpdateBanner({

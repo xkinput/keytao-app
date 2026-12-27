@@ -16,9 +16,47 @@ Future<LicencePart> _read(List<String> files, [String? heading]) async => (
   heading: heading,
   text: (await Future.wait([
     for (final file in files)
-      rootBundle.loadString('assets/licenses/$file.txt'),
+      rootBundle
+          .loadString('assets/licenses/$file.txt')
+          .then(
+            // The other files hold a fact per line.
+            (text) =>
+                file.endsWith('LICENSE') ? reflowLicence(text) : text.trim(),
+          ),
   ])).join('\n\n'),
 );
+
+/// [text] without the line breaks inside its paragraphs, which are meant for a
+/// terminal. A list item and the line after a short one (a name, a title) keep
+/// their own line; a centred title moves to the edge.
+@visibleForTesting
+String reflowLicence(String text) => [
+  for (final block
+      in text
+          .replaceAll('\r', '')
+          .trimRight()
+          .split(RegExp(r'\n(?:[ \t]*\n)+')))
+    _reflow(block),
+].join('\n\n').trimLeft();
+
+String _reflow(String block) {
+  final out = StringBuffer();
+  var last = '';
+  for (final line in block.split('\n')) {
+    final text = line.trim();
+    if (last.length < 45 || text.startsWith(RegExp('[-*] '))) {
+      final indent = line.length - line.trimLeft().length;
+      out
+        ..write(last.isEmpty ? '' : '\n')
+        ..write(' ' * (indent > 10 ? 0 : indent));
+    } else {
+      out.write(' ');
+    }
+    out.write(text);
+    last = text;
+  }
+  return out.toString();
+}
 
 /// Name, licence and text of what KeyTao ships beside Dart packages.
 final List<(String, String, Future<List<LicencePart>> Function())>

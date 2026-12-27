@@ -243,15 +243,15 @@ void unifiedGateCases(BridgePlatform platform) {
                   ),
                 );
               }
-              // Every page has the notice, also where it is scrolled away.
+              // Every page has the notice. The input page was scrolled above.
               expect(
                 find.descendant(
                   of: find.byKey(PageStorageKey(page.id)),
                   matching: find.text(
                     AppStrings.appUpdate,
-                    skipOffstage: false,
+                    skipOffstage: page != AppPage.input,
                   ),
-                  skipOffstage: false,
+                  skipOffstage: page != AppPage.input,
                 ),
                 findsOneWidget,
               );

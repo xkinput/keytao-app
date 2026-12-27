@@ -50,7 +50,7 @@ Future<void> checkForUpdates(BuildContext context, AppController c) async {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s12,
+            spacing: AppSpace.s16,
             children: [
               Row(
                 spacing: AppSpace.s12,
@@ -73,7 +73,7 @@ Future<void> checkForUpdates(BuildContext context, AppController c) async {
                   StatusBadge(view.runtime),
                 ],
               ),
-              ?view.details(),
+              ?view.details(gap: AppSpace.s16),
             ],
           ),
         );

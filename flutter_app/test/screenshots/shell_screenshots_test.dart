@@ -106,15 +106,25 @@ class _Controller extends ViewController {
       ]);
   }
 
-  AppUpdateDto update({bool uninstall = false}) => AppUpdateDto(
-    hasUpdate: true,
-    latestVersion: '3.1.0',
-    currentVersion: '3.0.4',
-    releaseUrl: 'https://example.invalid/release',
-    installMode: uninstall ? 'uninstall_required' : 'restart',
-    requiresUninstall: uninstall,
-    currentRuntime: uninstall ? 'exact' : 'flutter',
-  );
+  void findUpdates({bool uninstall = false}) {
+    appUpdate = AppUpdateDto(
+      hasUpdate: true,
+      latestVersion: '3.1.0',
+      currentVersion: '3.0.4',
+      releaseUrl: 'https://example.invalid/release',
+      installMode: uninstall ? 'uninstall_required' : 'restart',
+      requiresUninstall: uninstall,
+      currentRuntime: uninstall ? 'exact' : 'flutter',
+    );
+    schemeUpdates = const [
+      SchemeUpdateDto(
+        schemeKey: 'keytao',
+        installedVersion: '2026.09.26',
+        latestVersion: '2026.12.20',
+        hasUpdate: true,
+      ),
+    ];
+  }
 
   void useUpTrial() {
     const none = {'dailyPredict': 0, 'dailyTransform': 0};
@@ -250,14 +260,16 @@ void main() {
         await shoot('about-full');
 
         final check = find.byKey(const ValueKey('check-app-update'));
-        var c = await open(page: AppPage.about);
-        c.appUpdate = c.update();
+        await open(page: AppPage.about, change: (c) => c.findUpdates());
         await tester.tap(check);
         await shoot('about-update-dialog');
-        c = await open(page: AppPage.about);
-        c.appUpdate = c.update(uninstall: true);
-        await tester.tap(check);
+        await open(
+          page: AppPage.about,
+          change: (c) => c.findUpdates(uninstall: true),
+        );
         await shoot('about-uninstall-required');
+        await tester.tap(check);
+        await shoot('about-uninstall-required-dialog');
         if (!phone) {
           await open(page: AppPage.about);
           // Opens the question only. Never confirm it here.
@@ -266,7 +278,7 @@ void main() {
         }
 
         for (final (name, height) in [('logs', null), ('logs-full', 966.0)]) {
-          c = await open(height: height);
+          final c = await open(height: height);
           openLogs(tester.element(find.byType(PageScaffold).first), c);
           await shoot(name);
         }
@@ -281,15 +293,7 @@ void main() {
         await open(
           change: (c) => c
             ..useUpTrial()
-            ..appUpdate = c.update()
-            ..schemeUpdates = const [
-              SchemeUpdateDto(
-                schemeKey: 'keytao',
-                installedVersion: '2026.09.26',
-                latestVersion: '2026.12.20',
-                hasUpdate: true,
-              ),
-            ],
+            ..findUpdates(),
         );
         await shoot('shell-banners');
         for (final page in AppPage.values) {

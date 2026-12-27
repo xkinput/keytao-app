@@ -161,6 +161,19 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  test('a licence loses only the line breaks inside its paragraphs', () {
+    const name = 'Copyright (c) 2014, RIME Developers';
+    const line = 'Redistributions of source code must retain the above';
+    expect(
+      reflowLicence(
+        '${' ' * 20}$name\r\nAll rights reserved.\r\n\r\n'
+        '  * $line\r\n    copyright notice.\r\n  * $line\r\n    notice.\r\n',
+      ),
+      '$name\nAll rights reserved.\n\n'
+      '  * $line copyright notice.\n  * $line notice.',
+    );
+  });
+
   testWidgets('every shipped licence can be read', (tester) async {
     late BuildContext context;
     await _show(

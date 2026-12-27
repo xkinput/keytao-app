@@ -118,29 +118,31 @@ class _LogsPageState extends State<LogsPage> {
           // One or two lines: the same height for every log.
           minHeight: 44,
           trailing: [
-            if (!operation)
-              AppIconButton(
-                AppIcons.refresh,
-                label: AppStrings.refresh,
-                onPress: idle ? _c.refreshLogs : null,
-              ),
-            if (!operation && _c.isAndroid)
-              AppIconButton(
-                AppIcons.share,
-                label: AppStrings.share,
-                onPress: idle ? _c.shareLogs : null,
-              ),
-            // The core can clear the runtime log only.
-            if (operation || _source == LogSource.runtime)
-              AppIconButton(
-                AppIcons.trash,
-                label: operation
-                    ? AppStrings.clearOperationLogs
-                    : AppStrings.clear,
-                onPress: lines.isEmpty || !operation && !idle
-                    ? null
-                    : () => _clear(context, operation: operation),
-              ),
+            _flush([
+              if (!operation)
+                AppIconButton(
+                  AppIcons.refresh,
+                  label: AppStrings.refresh,
+                  onPress: idle ? _c.refreshLogs : null,
+                ),
+              if (!operation && _c.isAndroid)
+                AppIconButton(
+                  AppIcons.share,
+                  label: AppStrings.share,
+                  onPress: idle ? _c.shareLogs : null,
+                ),
+              // The core can clear the runtime log only.
+              if (operation || _source == LogSource.runtime)
+                AppIconButton(
+                  AppIcons.trash,
+                  label: operation
+                      ? AppStrings.clearOperationLogs
+                      : AppStrings.clear,
+                  onPress: lines.isEmpty || !operation && !idle
+                      ? null
+                      : () => _clear(context, operation: operation),
+                ),
+            ]),
           ],
         ),
         if (_c.logsLoading && !operation) const AppProgress(label: '正在读取日志'),
@@ -236,23 +238,20 @@ class _LogsPageState extends State<LogsPage> {
           SettingTile(
             label: AppStrings.directory,
             description: directory,
-            control: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                AppIconButton(
-                  AppIcons.copy,
-                  label: AppStrings.copyPath,
-                  onPress: _c.canEditLogs
-                      ? () => _tell(context, _c.copyLogDirectory)
-                      : null,
-                ),
-                AppIconButton(
-                  AppIcons.folderOpen,
-                  label: AppStrings.openLogDirectory,
-                  onPress: _c.canEditLogs ? _c.openLogDirectory : null,
-                ),
-              ],
-            ),
+            control: _flush([
+              AppIconButton(
+                AppIcons.copy,
+                label: AppStrings.copyPath,
+                onPress: _c.canEditLogs
+                    ? () => _tell(context, _c.copyLogDirectory)
+                    : null,
+              ),
+              AppIconButton(
+                AppIcons.folderOpen,
+                label: AppStrings.openLogDirectory,
+                onPress: _c.canEditLogs ? _c.openLogDirectory : null,
+              ),
+            ]),
           ),
         if (files.isEmpty && directory == null)
           const SettingTile(label: AppStrings.noLogs),
@@ -260,6 +259,12 @@ class _LogsPageState extends State<LogsPage> {
     );
   }
 }
+
+/// The symbols of the buttons end with the card, not their clear edges.
+Widget _flush(List<Widget> buttons) => Transform.translate(
+  offset: const Offset(AppSpace.s8, 0),
+  child: Row(mainAxisSize: MainAxisSize.min, children: buttons),
+);
 
 /// The lines of one log. Its lower edge can be dragged.
 class _LogView extends StatefulWidget {
@@ -349,7 +354,7 @@ class _LogViewState extends State<_LogView> {
           color: switch (operationLogKind(line)) {
             LogLineKind.error => palette.error,
             LogLineKind.warning => palette.warningText,
-            LogLineKind.deploy => palette.successForeground,
+            LogLineKind.deploy => palette.success,
             LogLineKind.merged => palette.accentText,
             LogLineKind.normal when line.contains('VERBOSE') => palette.muted,
             LogLineKind.normal => palette.ink,
