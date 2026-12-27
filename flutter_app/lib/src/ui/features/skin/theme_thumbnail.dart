@@ -9,6 +9,7 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../keyboard_texture.dart';
+import '../../mobile_keyboard_preview.dart' show themePreviewGradient;
 import 'theme_background_preview.dart';
 
 typedef ThemeLooks = ({Map<String, dynamic> light, Map<String, dynamic> dark});
@@ -195,15 +196,7 @@ class _HalfPainter extends CustomPainter {
         (look['font'] as Map?)?['effectiveFamily'] as String? ?? appFont;
     final area = Offset.zero & size;
     if (keyboard['backgroundImage'] == null) {
-      canvas.drawRect(
-        area,
-        _paint(
-          area,
-          keyboard['background'],
-          keyboard['backgroundGradient'],
-          keyboard['backgroundGradientAngle'],
-        ),
-      );
+      canvas.drawRect(area, _paint(area, keyboard));
     }
     texture?.paint(canvas, size);
 
@@ -214,7 +207,10 @@ class _HalfPainter extends CustomPainter {
       const Rect.fromLTWH(5, 4.5, 27, 17),
       Radius.circular(math.min(radius, 8.5)),
     );
-    canvas.drawRRect(chosen, Paint()..color = _rgba(bar['selectedBackground']));
+    canvas.drawRRect(
+      chosen,
+      _paint(chosen.outerRect, bar, 'selectedBackground'),
+    );
     final border = _number(bar, 'selectedBorderWidth') * .8;
     if (border > 0) {
       canvas.drawRRect(
@@ -343,15 +339,7 @@ class _HalfPainter extends CustomPainter {
       math.max(0, _number(style, 'shadowOffsetY')),
       _number(style, 'shadowBlur'),
     );
-    canvas.drawRRect(
-      shape,
-      _paint(
-        rect,
-        style['background'],
-        style['backgroundGradient'],
-        style['backgroundGradientAngle'],
-      ),
-    );
+    canvas.drawRRect(shape, _paint(rect, style));
     final border = _number(style, 'borderWidth') * .6;
     if (border > 0) {
       canvas.drawRRect(
@@ -393,24 +381,13 @@ class _HalfPainter extends CustomPainter {
   static double _number(Map<String, dynamic> style, String name) =>
       (style[name] as num?)?.toDouble() ?? 0;
 
-  static Paint _paint(Rect rect, Object? color, Object? stops, Object? angle) {
-    if (stops is! List || stops.length < 2) {
-      return Paint()..color = _rgba(color);
-    }
-    final turn = ((angle as num?) ?? 180) * math.pi / 180;
-    final way = Offset(math.sin(turn), -math.cos(turn));
-    final reach =
-        way * ((rect.width * way.dx).abs() + (rect.height * way.dy).abs()) / 2;
-    return Paint()
-      ..shader = LinearGradient(
-        begin: _place(rect, -reach),
-        end: _place(rect, reach),
-        colors: [for (final stop in stops) _rgba(stop)],
-      ).createShader(rect);
-  }
-
-  static Alignment _place(Rect rect, Offset way) =>
-      Alignment(way.dx * 2 / rect.width, way.dy * 2 / rect.height);
+  static Paint _paint(
+    Rect rect,
+    Map<String, dynamic> section, [
+    String field = 'background',
+  ]) => Paint()
+    ..color = _rgba(section[field])
+    ..shader = themePreviewGradient(section, field)?.createShader(rect);
 
   static FontWeight _weight(Object? name) => switch (name) {
     'ultralight' || 'thin' || 'light' => FontWeight.w300,

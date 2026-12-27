@@ -129,7 +129,11 @@ class _SkinPageState extends State<SkinPage> {
         page: AppPage.skin,
         sticky: c.isMobile
             ? _phoneStage(loading)
-            : SkinSwitchedStage(values: _values, loading: loading),
+            : SkinSwitchedStage(
+                values: _values,
+                loading: loading,
+                bubble: _bubble,
+              ),
         children: [
           _stack([...pane, if (tab == SkinTab.theme) ...style]),
         ],
@@ -170,9 +174,12 @@ class _SkinPageState extends State<SkinPage> {
     children: children,
   );
 
+  /// The switch of the bubble is on the tab of the keyboard.
+  bool get _bubble => _tab(_controller).value == SkinTab.keyboard;
+
   Widget _phoneStage(bool loading) => PreviewStage.keyboard(
     loading: loading,
-    child: loading ? null : SkinKeyboard(values: _values),
+    child: loading ? null : SkinKeyboard(values: _values, bubble: _bubble),
   );
 
   Widget _keyboardStage(bool loading) {
@@ -193,7 +200,9 @@ class _SkinPageState extends State<SkinPage> {
           ),
         ),
       ],
-      child: loading ? null : SkinKeyboard(values: _values, scheme: _scheme),
+      child: loading
+          ? null
+          : SkinKeyboard(values: _values, scheme: _scheme, bubble: _bubble),
     );
   }
 

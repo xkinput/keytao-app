@@ -67,7 +67,7 @@ class _Skin {
     BridgePlatform? platform,
   }) async {
     RustLib.dispose();
-    final core = SkinCore();
+    final core = SkinCore()..current = 'keytao.standard';
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
     setUp?.call(app);
