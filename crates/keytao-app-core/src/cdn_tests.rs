@@ -393,6 +393,24 @@ async fn a_retry_after_a_failure_installs_from_the_cdn() {
                 .unwrap();
             assert!(!updates[0].has_update, "{key}");
         }
+        // App 3.0.4 stored a mark of the archive when GitHub did not name the commit.
+        core.update_state(|state| {
+            let package = state
+                .installed_packages
+                .get_mut("local-rime-wubi86")
+                .unwrap();
+            package.version = Some("archive-0123456789ab".into());
+        })
+        .unwrap();
+        for only in [None, Some("local-rime-wubi86")] {
+            let updates = crate::packages::check_scheme_updates(core, only)
+                .await
+                .unwrap();
+            let update = updates
+                .iter()
+                .find(|update| update.scheme_key == "local-rime-wubi86");
+            assert!(update.is_some_and(|update| update.has_update), "{only:?}");
+        }
         let (path, model) =
             crate::grammar_models::download_spec_model(core, &root, spec, &mut cancel)
                 .await

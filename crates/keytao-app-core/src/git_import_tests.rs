@@ -70,7 +70,7 @@ fn recommended_scheme_keeps_its_lookup_files_without_enabling_them() {
 /// A repository that the user enters stays direct, also when it is a recommended one.
 #[test]
 fn only_a_recommended_scheme_without_changes_comes_from_the_cdn() {
-    let on_cdn = |change: fn(&mut GitSchemeConfig)| {
+    let from_cdn = |change: fn(&mut GitSchemeConfig)| {
         let mut config = GitSchemeConfig {
             repo_url: "https://github.com/rime/rime-wubi".into(),
             mode: GitSchemeMode::Branch,
@@ -80,14 +80,14 @@ fn only_a_recommended_scheme_without_changes_comes_from_the_cdn() {
         };
         change(&mut config);
         let (config, _) = normalize_config(config).unwrap();
-        recommendation(&config).is_some_and(|entry| entry.on_cdn(&config))
+        on_cdn(&config)
     };
-    assert!(on_cdn(|_| {}));
-    assert!(!on_cdn(|config| config.schema_id = None));
-    assert!(!on_cdn(|config| config.schema_id = Some("wubi_pinyin".into())));
-    assert!(!on_cdn(|config| config.branch = Some("dev".into())));
-    assert!(!on_cdn(|config| config.mode = GitSchemeMode::Release));
-    assert!(!on_cdn(|config| config.repo_url = "https://github.com/me/rime-wubi".into()));
+    assert!(from_cdn(|_| {}));
+    assert!(!from_cdn(|config| config.schema_id = None));
+    assert!(!from_cdn(|config| config.schema_id = Some("wubi_pinyin".into())));
+    assert!(!from_cdn(|config| config.branch = Some("dev".into())));
+    assert!(!from_cdn(|config| config.mode = GitSchemeMode::Release));
+    assert!(!from_cdn(|config| config.repo_url = "https://github.com/me/rime-wubi".into()));
 }
 
 fn open_core(dir: &Path) -> Arc<Core> {

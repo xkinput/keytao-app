@@ -223,7 +223,10 @@ where
             match git_import::check_git_scheme_latest_version(core, &git).await {
                 Ok(Some(latest_version)) => {
                     let installed_version = package.version.unwrap_or_default();
-                    if installed_version.starts_with("archive-") != latest_version.starts_with("archive-") {
+                    // The CDN always names the commit, so an update from it replaces an old archive mark.
+                    if !git_import::on_cdn(&git)
+                        && installed_version.starts_with("archive-") != latest_version.starts_with("archive-")
+                    {
                         if only.is_some() {
                             return Err(CoreError::Other("版本标记不一致，请在「配置 Git 来源」中同步一次后再检查".into()));
                         }

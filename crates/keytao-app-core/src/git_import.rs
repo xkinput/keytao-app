@@ -508,7 +508,7 @@ async fn resolve_download(
     config: &GitSchemeConfig,
     host: &ParsedHost,
 ) -> Result<ResolvedDownload, CoreError> {
-    if recommendation(config).is_some_and(|entry| entry.on_cdn(config)) {
+    if on_cdn(config) {
         let package = crate::cdn::git_package(&config.repo_url)
             .await
             .map_err(CoreError::Other)?;
@@ -1083,12 +1083,14 @@ fn recommendation(config: &GitSchemeConfig) -> Option<&'static RecommendedGitSch
     })
 }
 
-impl RecommendedGitScheme {
-    /// Unless the user chose another branch or release, the CDN is the source.
-    fn on_cdn(&self, config: &GitSchemeConfig) -> bool {
-        config.mode == GitSchemeMode::Branch && config.branch.is_none()
-    }
+/// The CDN is the source of a recommended scheme unless the user chose another branch or release.
+pub(super) fn on_cdn(config: &GitSchemeConfig) -> bool {
+    recommendation(config).is_some()
+        && config.mode == GitSchemeMode::Branch
+        && config.branch.is_none()
+}
 
+impl RecommendedGitScheme {
     pub(super) async fn install(&self, core: &Core, root: &Path) -> Result<(), CoreError> {
         import_git_scheme(
             core,
