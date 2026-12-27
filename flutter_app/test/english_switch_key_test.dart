@@ -308,6 +308,28 @@ void main() {
       LogicalKeyboardKey.keyA,
       '请轻按单个修饰键，或使用 Ctrl / Alt 组合键、Shift+空格、F1–F12',
     );
+    // Moving on with Shift+Tab, or with a tap, does not wait for the Shift.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    final recorder = FocusManager.instance.primaryFocus!;
+    for (final leave in [
+      () => tester.sendKeyEvent(LogicalKeyboardKey.tab),
+      () async => recorder.unfocus(),
+    ]) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pump();
+      expect(find.text('松开以确认 左 Shift'), findsOneWidget);
+      await leave();
+      await tester.pump();
+      expect(find.text('松开以确认 左 Shift'), findsNothing);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pump();
+      expect(find.bySemanticsLabel('Ctrl + Space'), findsOneWidget);
+      recorder.requestFocus();
+      await tester.pump();
+    }
     // Tab moves on to the buttons, and Escape closes.
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();

@@ -93,6 +93,19 @@ class _KeyRecorderState extends State<_KeyRecorder> {
   static final _functionKey = RegExp(r'^F([1-9]|1[0-2])$');
 
   @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_left);
+  }
+
+  /// The release of a modifier that is still down goes to what has the focus
+  /// then.
+  void _left() {
+    if (_focus.hasFocus || _pendingModifier == null) return;
+    setState(() => _pendingModifier = null);
+  }
+
+  @override
   void dispose() {
     _focus.dispose();
     super.dispose();
