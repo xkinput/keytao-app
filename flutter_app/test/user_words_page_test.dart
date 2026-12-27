@@ -26,6 +26,10 @@ class _WordsCore implements RustLibApi {
   Completer<void>? saveGate;
   Object? deleteFailure;
 
+  /// Whether public drafts are allowed. Null: nobody asks for it.
+  bool? contributes;
+  final drafted = <String>[];
+
   /// The platform wants another look at the first submission.
   bool asksAgain = false;
 
@@ -88,6 +92,16 @@ class _WordsCore implements RustLibApi {
             ],
           }),
         );
+      case #crateApiCoreContributionEnabled when contributes != null:
+        return Future<bool>.value(contributes);
+      case #crateApiCoreDraftDictionaryContribution:
+        final request =
+            jsonDecode(named[#entriesJson] as String) as Map<String, dynamic>;
+        drafted.addAll([
+          for (final entry in request['entries'] as List)
+            (entry as Map)['word'] as String,
+        ]);
+        return Future.value(jsonEncode({'message': '已加入公共词库草稿'}));
       case #crateApiCoreAccountSubmitWords:
         final preview =
             jsonDecode(named[#previewJson] as String) as Map<String, dynamic>;
@@ -281,6 +295,24 @@ void main() {
       }
     }
   }
+
+  testWidgets('a deleted word never gets into a public draft', (tester) async {
+    start(_words(3));
+    core.contributes = true;
+    useWideWindow(tester);
+    await openInShell(tester);
+    for (final word in ['词0', '词1']) {
+      await tester.tap(find.bySemanticsLabel('选择 $word'));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.bySemanticsLabel('删除 词0'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('生成公共草稿'));
+    await tester.pumpAndSettle();
+    expect(core.drafted, ['词1']);
+    expect(core.deleted, ['词0']);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('leaving through the navigation writes a pending deletion', (
     tester,

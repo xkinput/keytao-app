@@ -675,12 +675,14 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   Future<void> _draftSelected() async {
     final account = widget.controller.accountUser;
     if (account == null || _saving) return;
+    if (!await _commitPendingDelete() || !mounted) return;
     final entries = [
       for (final row in _entries)
         if (_canSubmit(row) &&
             _selected.contains(wordKey(row.entry.word, row.entry.code)))
           row.entry,
     ];
+    if (entries.isEmpty) return;
     setState(() => _saving = true);
     try {
       if (!await core.contributionEnabled()) {
