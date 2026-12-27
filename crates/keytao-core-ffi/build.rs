@@ -33,12 +33,6 @@ fn link_ios_runtime(crate_dir: &str, target: &str) {
     println!("cargo:rustc-link-search={}", lib_dir.to_string_lossy());
     for lib in [
         "rime",
-        "boost_filesystem",
-        "boost_regex",
-        "boost_system",
-        "boost_atomic",
-        "spdlog",
-        "glog",
         "leveldb",
         "marisa",
         "opencc",

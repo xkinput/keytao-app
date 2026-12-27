@@ -60,8 +60,6 @@ const _librimeLicenses = [
     ['assets/licenses/marisa-trie-LICENSE.txt'],
   ),
   ('yaml-cpp', 'MIT', ['assets/licenses/yaml-cpp-LICENSE.txt']),
-  ('spdlog', 'MIT', ['assets/licenses/spdlog-LICENSE.txt']),
-  ('fmt', 'MIT', ['assets/licenses/fmt-LICENSE.txt']),
 ];
 
 class AboutPage extends StatelessWidget {
