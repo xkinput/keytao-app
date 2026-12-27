@@ -11,12 +11,13 @@ import 'package:keytao/src/app/strings.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/scheme_card.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 class _VisibilityCore implements RustLibApi {
@@ -119,7 +120,8 @@ Future<void> _pumpLibrary(WidgetTester tester, AppController controller) async {
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  // Its skeleton moves until the App has started.
+  await settle(tester);
 }
 
 void main() {
@@ -155,7 +157,7 @@ void main() {
   ) async {
     await controller.loadSchemeSyncState();
     await _pumpLibrary(tester, controller);
-    await tester.tap(find.byKey(const ValueKey('scheme-tag-all')));
+    await tester.tap(segment('全部'));
     await tester.pumpAndSettle();
     expect(controller.schemeLibraryTags, SchemeLibraryTag.values.toSet());
 
@@ -367,56 +369,27 @@ void main() {
     final c = _VisibilityController(BridgePlatform.android);
     controller = c;
     await _pumpLibrary(tester, c);
-    await tester.tap(find.byKey(const ValueKey('scheme-tag-all')));
+    await tester.tap(segment('全部'));
     await tester.pumpAndSettle();
     final grid = find.byKey(const ValueKey('scheme-shelf'));
     expect(
-      find.descendant(
-        of: grid,
-        matching: find.byKey(const ValueKey('addon-easy-en')),
-      ),
+      find.descendant(of: grid, matching: schemeCard('easy_en')),
       findsOneWidget,
     );
     expect(
-      find.descendant(
-        of: grid,
-        matching: find.byKey(const ValueKey('addon-rime-mint')),
-      ),
+      find.descendant(of: grid, matching: schemeCard('rime_mint')),
       findsOneWidget,
     );
-    expect(find.bySemanticsLabel('展开全部方案'), findsNothing);
-    expect(find.byKey(const ValueKey('addon-schemes-button')), findsNothing);
-    Future<void> openMenu(String key) async {
-      final more = find.descendant(
-        of: find.byKey(ValueKey('shelf-scheme-$key')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.pumpAndSettle();
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-    }
 
-    await openMenu('keytao');
-    expect(find.text('隐藏方案'), findsNothing);
-    await tester.tapAt(const Offset(2, 2));
-    await tester.pumpAndSettle();
-    await openMenu('easy_en');
-    expect(
-      tester
-          .widget<FItem>(find.byKey(const ValueKey('hide-scheme-easy_en')))
-          .onPress,
-      isNull,
-    );
-    await tester.tapAt(const Offset(2, 2));
-    await tester.pumpAndSettle();
+    await openSchemeMenu(tester, 'keytao');
+    expect(find.textContaining('隐藏方案'), findsNothing);
+    await closeMenu(tester);
+    await openSchemeMenu(tester, 'easy_en');
+    expect(menuLineEnabled(tester, '隐藏方案 · 已部署的方案不能隐藏'), isFalse);
+    await closeMenu(tester);
     for (final key in ['txjx', 'keydo', 'local-rime-wubi86']) {
-      final hide = find.byKey(ValueKey('hide-scheme-$key'));
-      expect(hide, findsNothing);
-      await openMenu(key);
-      await tester.ensureVisible(hide);
-      await tester.tap(hide);
-      await tester.pumpAndSettle();
+      await openSchemeMenu(tester, key);
+      await tapMenuLine(tester, '隐藏方案');
     }
     expect(find.byKey(const ValueKey('scheme-package-txjx')), findsNothing);
     expect(find.byKey(const ValueKey('scheme-package-keydo')), findsNothing);
@@ -446,13 +419,13 @@ void main() {
     expect(restoreWubi, findsOneWidget);
     await tester.tap(restoreWubi);
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ActionButton, AppStrings.close));
+    await tester.tap(find.widgetWithText(AppButton, AppStrings.close));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('scheme-package-txjx')), findsOneWidget);
     final wubi = find.byKey(const ValueKey('shelf-scheme-local-rime-wubi86'));
     final download = find.descendant(
       of: wubi,
-      matching: find.byIcon(AppIcons.download),
+      matching: find.widgetWithText(AppButton, AppStrings.download),
     );
     await tester.ensureVisible(download);
     await tester.pumpAndSettle();
@@ -464,67 +437,55 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets(
-    'desktop shelves place recommendations before bundled schemes and collapse when they fit',
-    (tester) async {
-      final bundle = Directory.systemTemp.createTempSync('scheme-shelf-');
-      addTearDown(() => bundle.deleteSync(recursive: true));
-      File('${bundle.path}/luna_pinyin.schema.yaml')
-          .writeAsStringSync('schema: {}');
-      controller.dispose();
-      final c = _VisibilityController()..bundledDirectory = bundle.path;
-      controller = c;
-      await tester.runAsync(() async {
-        await _pumpLibrary(tester, c);
-        final bundled = tester.widget<FutureBuilder<List<BundledSchemeChoice>>>(
-          find.byType(FutureBuilder<List<BundledSchemeChoice>>),
-        );
-        expect(await bundled.future, hasLength(1));
-      });
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('scheme-tag-all')));
-      await tester.pumpAndSettle();
+  testWidgets('desktop library places recommendations before bundled schemes', (
+    tester,
+  ) async {
+    final bundle = Directory.systemTemp.createTempSync('scheme-shelf-');
+    addTearDown(() => bundle.deleteSync(recursive: true));
+    File('${bundle.path}/luna_pinyin.schema.yaml')
+        .writeAsStringSync('schema: {}');
+    controller.dispose();
+    final c = _VisibilityController()..bundledDirectory = bundle.path;
+    controller = c;
+    await tester.runAsync(() async {
+      await _pumpLibrary(tester, c);
+      final bundled = tester.widget<FutureBuilder<List<BundledSchemeChoice>>>(
+        find.byType(FutureBuilder<List<BundledSchemeChoice>>),
+      );
+      expect(await bundled.future, hasLength(1));
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(segment('全部'));
+    await tester.pumpAndSettle();
 
-      Finder card(String key) => find.byKey(ValueKey('shelf-scheme-$key'));
-      const bundledKey = 'local-bundled-luna-pinyin';
-      final wubi = card('local-rime-wubi86');
-      final bundled = card(bundledKey);
-      expect(
-        tester.getTopLeft(wubi).dx,
-        lessThan(tester.getTopLeft(bundled).dx),
-      );
-      final more = find.descendant(
-        of: bundled,
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.pumpAndSettle();
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('hide-scheme-$bundledKey')));
-      await tester.pumpAndSettle();
-      expect(bundled, findsNothing);
-      final add = find.byKey(const ValueKey('add-scheme-button'));
-      await tester.ensureVisible(add);
-      await tester.tap(add);
-      await tester.pumpAndSettle();
-      final restore = find.byKey(
-        const ValueKey('add-hidden-scheme-$bundledKey'),
-      );
-      expect(tester.widget<ActionButton>(restore).label, '朙月拼音');
-      await tester.tap(restore);
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(ActionButton, AppStrings.close));
-      await tester.pumpAndSettle();
-      expect(bundled, findsOneWidget);
+    Finder card(String key) => find.byKey(ValueKey('shelf-scheme-$key'));
+    const bundledKey = 'local-bundled-luna-pinyin';
+    final bundled = card(bundledKey);
+    List<String> order() => [
+      for (final card in tester.widgetList<SchemeCard>(find.byType(SchemeCard)))
+        (card.key! as ValueKey<String>).value,
+    ];
+    expect(
+      order().indexOf('shelf-scheme-local-rime-wubi86'),
+      lessThan(order().indexOf('shelf-scheme-$bundledKey')),
+    );
+    await openSchemeMenu(tester, bundledKey);
+    await tapMenuLine(tester, '隐藏方案');
+    expect(bundled, findsNothing);
+    final add = find.byKey(const ValueKey('add-scheme-button'));
+    await tester.ensureVisible(add);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    final restore = find.byKey(const ValueKey('add-hidden-scheme-$bundledKey'));
+    expect(tester.widget<SettingTile>(restore).label, '朙月拼音');
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(AppButton, AppStrings.close));
+    await tester.pumpAndSettle();
+    expect(bundled, findsOneWidget);
 
-      tester.view.physicalSize = const Size(6000, 1000);
-      await tester.pumpAndSettle();
-      expect(tester.getTopLeft(wubi).dy, tester.getTopLeft(card('keytao')).dy);
-      expect(tester.getTopLeft(bundled).dy, tester.getTopLeft(wubi).dy);
-      expect(tester.takeException(), isNull);
-    },
-  );
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'add menu ends with the existing Git dialog and keeps local import',
@@ -533,7 +494,7 @@ void main() {
       controller = _VisibilityController();
       await _pumpLibrary(tester, controller);
       expect(find.byKey(const ValueKey('add-local-scheme')), findsNothing);
-      expect(find.widgetWithText(ActionButton, '从 Git 添加'), findsNothing);
+      expect(find.text('从 Git 添加'), findsNothing);
       final add = find.byKey(const ValueKey('add-scheme-button'));
       await tester.ensureVisible(add);
       await tester.tap(add);
@@ -541,8 +502,8 @@ void main() {
       expect(find.byKey(const ValueKey('add-local-scheme')), findsOneWidget);
       expect(
         find.descendant(
-          of: find.byType(AppDialog),
-          matching: find.byKey(const ValueKey('addon-rime-mint')),
+          of: find.byType(DialogPane),
+          matching: schemeCard('rime_mint'),
         ),
         findsNothing,
       );

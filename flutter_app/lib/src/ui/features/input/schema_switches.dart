@@ -1,100 +1,73 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
-import '../../theme.dart';
-import '../../widgets.dart';
+import '../../components/components.dart';
+import 'choice_lines.dart';
+import 'status_line.dart';
 
 /// The deployed scheme's own switches.
 class SchemaSwitchesSection extends StatelessWidget {
   const SchemaSwitchesSection({super.key, required this.controller});
   final AppController controller;
 
+  /// Whether there is anything to show.
+  static bool shown(AppController c) =>
+      !c.usesLibjd(c.activeSchemeKey) &&
+      c.hasUsableBuild &&
+      (c.schemaSwitches.isNotEmpty || c.schemaSwitchError != null);
+
   @override
   Widget build(BuildContext context) {
     final c = controller;
     if (c.usesLibjd(c.activeSchemeKey)) return const SizedBox.shrink();
-    if (c.schemaSwitchError case final error?) {
-      return Section(
-        title: '方案开关',
-        icon: AppIcons.adjustmentsHorizontal,
-        children: [
-          ErrorMessage(error),
-          ActionRow(
-            children: [
-              ActionButton(
-                '重试',
-                onPress: c.busyOutsideDeployment ? null : c.refreshWorkspace,
-              ),
-            ],
-          ),
-        ],
-      );
-    }
-    final switches = [
-      for (final entry in c.schemaSwitches)
-        if (entry.options.isEmpty)
-          SwitchSetting(
-            entry.states[1],
-            compact: true,
-            value: entry.value == 1,
-            onChanged: c.busy
-                ? null
-                : (value) => c.saveSchemaSwitch(entry, value ? 1 : 0),
+    return SettingGroup(
+      title: '方案开关',
+      children: [
+        if (c.schemaSwitchError case final error?)
+          SettingTile.stacked(
+            below: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: AppSpace.s8,
+              children: [
+                StatusLine.error(error),
+                AppButton(
+                  '重试',
+                  icon: AppIcons.refresh,
+                  onPress: c.busyOutsideDeployment ? null : c.refreshWorkspace,
+                ),
+              ],
+            ),
           )
         else
-          ChoiceSetting<int>(
-            label: entry.states.join(' / '),
-            value: entry.value,
-            options: {
-              for (var index = 0; index < entry.states.length; index++)
-                index: entry.states[index],
-            },
-            onChanged: c.busy
-                ? null
-                : (value) => c.saveSchemaSwitch(entry, value),
-          ),
-    ];
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final columnInset = ((constraints.maxWidth - 240) / 16).clamp(
-          0.0,
-          c.isMobile ? 8.0 : 16.0,
-        );
-        return Section(
-          title: '方案开关',
-          icon: AppIcons.adjustmentsHorizontal,
-          children: [
-            for (var index = 0; index < switches.length; index += 2)
-              Table(
-                border: index + 1 < switches.length
-                    ? TableBorder(
-                        verticalInside: BorderSide(
-                          color: AppPalette.of(context).hairline,
-                        ),
-                      )
-                    : null,
-                children: [
-                  TableRow(
-                    children: [
-                      HairlineGridCell(
-                        padding: EdgeInsets.only(right: columnInset),
-                        child: switches[index],
-                      ),
-                      if (index + 1 < switches.length)
-                        HairlineGridCell(
-                          padding: EdgeInsets.only(left: columnInset),
-                          child: switches[index + 1],
-                        )
-                      else
-                        const SizedBox.shrink(),
-                    ],
-                  ),
-                ],
-              ),
-          ],
-        );
+          for (final entry in c.schemaSwitches)
+            if (entry.options.isEmpty)
+              SettingTile(
+                label: entry.states[1],
+                control: AppSwitch(
+                  label: entry.states[1],
+                  value: entry.value == 1,
+                  onChanged: c.busy
+                      ? null
+                      : (value) => c.saveSchemaSwitch(entry, value ? 1 : 0),
+                ),
+              )
+            else
+              SettingTile.stacked(below: _choice(entry)),
+      ],
+    );
+  }
+
+  Widget _choice(SchemaSwitchDto entry) {
+    void save(int value) => controller.saveSchemaSwitch(entry, value);
+    return FittingChoice(
+      label: entry.states.join(' / '),
+      options: {
+        for (final (index, state) in entry.states.indexed) index: state,
       },
+      value: entry.value,
+      onChanged: controller.busy ? null : save,
     );
   }
 }

@@ -1,13 +1,17 @@
+import 'dart:ui' show SemanticsRole;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
+import 'scheme_menu.dart';
 import 'view_fixture.dart';
 
 const _schemas = [
@@ -64,6 +68,12 @@ class _SchemaCore extends FakeCore {
   }
 }
 
+/// The lines of the open menu.
+Iterable<String> _lines(WidgetTester tester) => tester
+    .widgetList<Pressable>(find.byType(Pressable))
+    .where((line) => line.role == SemanticsRole.menuItemRadio)
+    .map((line) => line.label);
+
 void main() {
   testWidgets(
     'header uses current schema and lists only ordered schema names',
@@ -92,22 +102,8 @@ void main() {
       );
       await tester.tap(selector);
       await tester.pumpAndSettle();
-      expect(
-        tester
-            .widgetList<Text>(
-              find.descendant(
-                of: find.byType(FItem),
-                matching: find.byType(Text),
-              ),
-            )
-            .map((text) => text.data),
-        _schemas.map((schema) => schema.name),
-      );
-      final chosen = find.descendant(
-        of: find.byType(FItem),
-        matching: find.text('键道6·并击'),
-      );
-      await tester.tap(chosen);
+      expect(_lines(tester), _schemas.map((schema) => schema.name));
+      await tester.tap(menuLine('键道6·并击'));
       await tester.pumpAndSettle();
       expect(c.selections, ['keytao_chord']);
       expect(
@@ -189,31 +185,14 @@ void main() {
       await tester.tap(selector);
       await tester.pumpAndSettle();
 
-      expect(
-        tester
-            .widgetList<Text>(
-              find.descendant(
-                of: find.byType(FItem),
-                matching: find.byType(Text),
-              ),
-            )
-            .map((text) => text.data),
-        ['🌟🐈', '键道6', '键道6单字', 'Easy English'],
-      );
+      expect(_lines(tester), ['🌟🐈', '键道6', '键道6单字', 'Easy English']);
 
-      await tester.tap(
-        find.descendant(of: find.byType(FItem), matching: find.text('键道6单字')),
-      );
+      await tester.tap(menuLine('键道6单字'));
       await tester.pumpAndSettle();
       expect(c.packageSelections, ['keytao:keytao_dz']);
       await tester.tap(selector);
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.descendant(
-          of: find.byType(FItem),
-          matching: find.text('Easy English'),
-        ),
-      );
+      await tester.tap(menuLine('Easy English'));
       await tester.pumpAndSettle();
       expect(c.packageSelections.last, 'easy_en:easy_en');
       expect(tester.takeException(), isNull);

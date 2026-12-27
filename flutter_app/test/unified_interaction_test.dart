@@ -7,13 +7,16 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/components/components.dart' show AppButton;
+import 'package:keytao/src/ui/components/components.dart'
+    show AppButton, AppIconButton, DialogPane;
+import 'package:keytao/src/ui/features/about/logs_page.dart' show LogsPage;
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/theme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'scheme_menu.dart';
 import 'skin_fixture.dart' show byLabel;
 import 'view_fixture.dart';
 
@@ -250,17 +253,9 @@ void main() {
       final c = ViewController(BridgePlatform.macOs)
         ..activePage = AppPage.input;
       await _pump(tester, c, size);
-      final more = find.descendant(
-        of: find.byKey(const ValueKey('scheme-package-keytao')),
-        matching: find.byIcon(AppIcons.dots),
-      );
-      await tester.ensureVisible(more);
-      await tester.pump();
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(AppStrings.changelog));
-      await tester.pumpAndSettle();
-      expect(find.byType(FDialog), findsOneWidget);
+      await openSchemeMenu(tester, 'keytao');
+      await tapMenuLine(tester, AppStrings.changelog);
+      expect(find.byType(DialogPane), findsOneWidget);
       expect(find.text(c.changelogBody!), findsOneWidget);
       await tester.tap(find.text(AppStrings.close));
       await tester.pumpAndSettle();
@@ -269,13 +264,20 @@ void main() {
       await tester.pump();
       await tester.tap(logs);
       await tester.pumpAndSettle();
-      expect(find.text(AppStrings.operationLogs), findsOneWidget);
-      await tester.tap(find.text(AppStrings.clearOperationLogs));
+      // The log is a page of its own.
+      expect(find.byType(LogsPage), findsOneWidget);
+      expect(find.text(AppStrings.operationLogs), findsWidgets);
+      await tester.tap(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is AppIconButton &&
+              widget.label == AppStrings.clearOperationLogs,
+        ),
+      );
       await tester.pumpAndSettle();
+      await answer(tester, AppStrings.clear);
       expect(c.operationLogs, isEmpty);
       expect(find.text(AppStrings.noLogs), findsOneWidget);
-      await tester.tap(find.text(AppStrings.close));
-      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
