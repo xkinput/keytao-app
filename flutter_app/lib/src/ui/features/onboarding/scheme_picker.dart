@@ -133,38 +133,77 @@ class SetupSchemePicker extends StatelessWidget {
         c.latestSchemeVersionFor(c.schemeFamily) ??
         c.latestRelease?.version ??
         '—';
-    return SetupRow(
-      label: '最新版本',
-      description: file.isEmpty ? null : file,
-      control: Row(
-        mainAxisSize: MainAxisSize.min,
-        spacing: AppSpace.s8,
-        children: [
-          Flexible(
-            child: Text(
-              versionText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppType.body
-                  .merge(AppType.tabular)
-                  .copyWith(color: AppPalette.of(context).muted),
+    final versionStyle = AppType.body
+        .merge(AppType.tabular)
+        .copyWith(color: AppPalette.of(context).muted);
+    final refresh = AppIconButton(
+      AppIcons.refresh,
+      label: AppStrings.checkUpdate,
+      busy: c.releaseLoading,
+      onPress: !editable || c.releaseLoading ? null : c.refreshRelease,
+    );
+    final changelog = notes == null
+        ? null
+        : AppButton(
+            AppStrings.changelog,
+            onPress: !editable
+                ? null
+                : () => _showChangelog(context, c, versionText, notes),
+          );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final density = AppDensity.of(context);
+        final scaler = MediaQuery.textScalerOf(context);
+        final room = box.maxWidth - 2 * AppSpace.s12;
+        final labelWidth = scaler.scale(density.labelStyle.fontSize! * 4);
+        final versionWidth = scaler.scale(14) * versionText.length * .65;
+        final changelogWidth = changelog == null
+            ? 0.0
+            : AppSpace.s8 +
+                  scaler.scale(14) * AppStrings.changelog.length +
+                  (density.isTouch ? 32 : 24);
+        final controlWidth =
+            versionWidth + AppSpace.s8 + density.control + changelogWidth;
+        final fits =
+            controlWidth <= room * .7 &&
+            controlWidth + AppSpace.s12 + labelWidth <= room;
+        if (fits) {
+          return SetupRow(
+            label: '最新版本',
+            description: file.isEmpty ? null : file,
+            control: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s8,
+              children: [
+                Flexible(
+                  child: Text(
+                    versionText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: versionStyle,
+                  ),
+                ),
+                refresh,
+                ?changelog,
+              ],
             ),
+          );
+        }
+        return SetupRow(
+          label: '最新版本',
+          description: file.isEmpty ? null : file,
+          below: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s4,
+            children: [
+              Text(versionText, style: versionStyle),
+              refresh,
+              ?changelog,
+            ],
           ),
-          AppIconButton(
-            AppIcons.refresh,
-            label: AppStrings.checkUpdate,
-            busy: c.releaseLoading,
-            onPress: !editable || c.releaseLoading ? null : c.refreshRelease,
-          ),
-          if (notes != null)
-            AppButton(
-              AppStrings.changelog,
-              onPress: !editable
-                  ? null
-                  : () => _showChangelog(context, c, versionText, notes),
-            ),
-        ],
-      ),
+        );
+      },
     );
   }
 
