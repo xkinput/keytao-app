@@ -345,7 +345,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
           planCard,
           AiAdoptionStatsCard(
             key: const ValueKey('ai-stats-card'),
-            adoption: c.aiEntitlement?.data['adoption'],
+            adoption: _effectiveEntitlement(c)?.data['adoption'],
             wide: false,
           ),
         ],
@@ -360,7 +360,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
           planCard,
           AiAdoptionStatsCard(
             key: const ValueKey('ai-stats-card'),
-            adoption: c.aiEntitlement?.data['adoption'],
+            adoption: _effectiveEntitlement(c)?.data['adoption'],
             wide: width >= WidthClass.medium,
           ),
         ],
