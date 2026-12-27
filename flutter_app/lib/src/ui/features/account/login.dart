@@ -6,7 +6,6 @@ import '../../../app/controller.dart';
 import '../../../app/strings.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/status.dart' show Spinner;
 import 'account_badges.dart';
 import 'account_pane.dart';
 

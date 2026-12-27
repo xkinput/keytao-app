@@ -2,7 +2,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/status.dart' show Spinner;
 
 /// One line of a running or finished job: a small symbol with its text. The
 /// text can be selected, so that a message can be copied.

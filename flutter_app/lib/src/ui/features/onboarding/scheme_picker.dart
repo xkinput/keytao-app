@@ -6,7 +6,6 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../settings/setting_fields.dart' show SegmentedTile;
 
 /// The scheme that the first launch installs, where it comes from and its
 /// version.

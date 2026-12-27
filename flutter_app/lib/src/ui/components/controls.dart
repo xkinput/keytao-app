@@ -49,8 +49,11 @@ class Pressable extends StatelessWidget {
     this.checked,
     this.exclusive,
     this.expanded,
+    this.toggled,
+    this.mixed,
     this.selected = false,
     this.role,
+    this.container = true,
     this.autofocus = false,
     this.focusNode,
   });
@@ -62,9 +65,13 @@ class Pressable extends StatelessWidget {
   final Widget Function(BuildContext context, PressState state) builder;
   final double radius;
   final bool ringInside, bounce, button;
-  final bool? checked, exclusive, expanded;
+  final bool? checked, exclusive, expanded, toggled, mixed;
   final bool selected;
   final SemanticsRole? role;
+
+  /// Whether this is a node of its own for screen readers. False inside a
+  /// `Semantics` with `container: true` that adds something to it.
+  final bool container;
   final bool autofocus;
   final FocusNode? focusNode;
 
@@ -81,7 +88,7 @@ class Pressable extends StatelessWidget {
               ? PressState.hovered
               : PressState.idle,
         );
-    return FTappable(
+    final tappable = FTappable(
       style: FTappableStyleDelta.delta(
         cursor: FVariants.all(
           onPress == null ? MouseCursor.defer : SystemMouseCursors.click,
@@ -92,6 +99,7 @@ class Pressable extends StatelessWidget {
       ),
       focusedOutlineStyle: focusRing(context, radius, inside: ringInside),
       semanticsLabel: label,
+      semanticsContainer: false,
       semanticsButton: button,
       semanticsChecked: checked,
       semanticsInMutuallyExclusiveGroup: exclusive,
@@ -105,6 +113,12 @@ class Pressable extends StatelessWidget {
       shortcuts: _activate,
       onPress: onPress,
       builder: build,
+    );
+    return Semantics(
+      container: container,
+      toggled: toggled,
+      mixed: mixed,
+      child: tappable,
     );
   }
 }
@@ -357,59 +371,61 @@ class AppIconButton extends StatelessWidget {
     final radius = tiny ? AppRadius.xs : density.controlRadius;
     final size = tiny ? 24.0 : density.control;
     final iconSize = small ? AppIconSize.small : AppIconSize.normal;
-    return FTooltip(
-      // A long press on a button with a menu opens the menu.
-      longPress: expanded == null ? null : false,
-      tipBuilder: (context, _) => Text(label),
-      child: MergeSemantics(
-        child: Semantics(
+    // One node with the long press of the tooltip.
+    return Semantics(
+      container: true,
+      child: FTooltip(
+        // A long press on a button with a menu opens the menu.
+        longPress: expanded == null ? null : false,
+        // The button has the same name.
+        tipBuilder: (context, _) => ExcludeSemantics(child: Text(label)),
+        child: Pressable(
+          label: label,
+          container: false,
           toggled: toggled,
-          child: Pressable(
-            label: label,
-            onPress: busy ? null : onPress,
-            radius: radius,
-            expanded: expanded,
-            focusNode: focusNode,
-            builder: (context, state) {
-              final ink = state == PressState.disabled && !busy
-                  ? palette.unselected
-                  : toggled == true
-                  ? palette.onAccentSoft
-                  : color ??
-                        (rank == ButtonRank.ghost && state == PressState.idle
-                            ? palette.muted
-                            : _buttonInk(palette, rank));
-              final button = AnimatedContainer(
-                duration: AppMotion.of(context, AppMotion.fast),
-                curve: AppMotion.ease,
-                width: size,
-                height: size,
-                alignment: Alignment.center,
-                decoration: _buttonLook(
-                  palette,
-                  rank,
-                  state,
-                  radius,
-                  busy: busy,
-                  toggled: toggled ?? false,
-                ),
-                child: busy
-                    ? Spinner(size: iconSize, color: ink)
-                    : Icon(icon, size: iconSize, color: ink),
-              );
-              return Padding(
-                padding: touchSlop(context),
-                child: badge == null
-                    ? button
-                    : Stack(
-                        children: [
-                          button,
-                          Positioned(top: 2, right: 2, child: badge!),
-                        ],
-                      ),
-              );
-            },
-          ),
+          onPress: busy ? null : onPress,
+          radius: radius,
+          expanded: expanded,
+          focusNode: focusNode,
+          builder: (context, state) {
+            final ink = state == PressState.disabled && !busy
+                ? palette.unselected
+                : toggled == true
+                ? palette.onAccentSoft
+                : color ??
+                      (rank == ButtonRank.ghost && state == PressState.idle
+                          ? palette.muted
+                          : _buttonInk(palette, rank));
+            final button = AnimatedContainer(
+              duration: AppMotion.of(context, AppMotion.fast),
+              curve: AppMotion.ease,
+              width: size,
+              height: size,
+              alignment: Alignment.center,
+              decoration: _buttonLook(
+                palette,
+                rank,
+                state,
+                radius,
+                busy: busy,
+                toggled: toggled ?? false,
+              ),
+              child: busy
+                  ? Spinner(size: iconSize, color: ink)
+                  : Icon(icon, size: iconSize, color: ink),
+            );
+            return Padding(
+              padding: touchSlop(context),
+              child: badge == null
+                  ? button
+                  : Stack(
+                      children: [
+                        button,
+                        Positioned(top: 2, right: 2, child: badge!),
+                      ],
+                    ),
+            );
+          },
         ),
       ),
     );
@@ -467,63 +483,63 @@ class _AppSwitchState extends State<AppSwitch> {
     final thumb = touch ? (value ? 24.0 : 20.0) : 16.0;
     final inset = (size.height - thumb) / 2;
     final duration = AppMotion.of(context, AppMotion.mid);
-    return MergeSemantics(
-      child: Semantics(
-        toggled: value,
-        label: _held ? label : null,
-        enabled: _held ? false : null,
-        focused: _held ? true : null,
-        child: ExcludeSemantics(
-          excluding: _held,
-          child: Pressable(
-            label: label,
-            button: false,
-            bounce: false,
-            radius: AppRadius.full,
-            focusNode: _focus,
-            onPress: onChanged == null
-                ? (_held ? () {} : null)
-                : () => onChanged(!value),
-            builder: (context, state) => SizedBox(
-              width: size.width,
-              height: touch ? 48 : 32,
-              child: Center(
-                child: Opacity(
-                  opacity: onChanged == null ? .4 : 1,
-                  child: AnimatedContainer(
+    return Semantics(
+      container: true,
+      toggled: value,
+      label: _held ? label : null,
+      enabled: _held ? false : null,
+      focused: _held ? true : null,
+      child: ExcludeSemantics(
+        excluding: _held,
+        child: Pressable(
+          label: label,
+          container: false,
+          button: false,
+          bounce: false,
+          radius: AppRadius.full,
+          focusNode: _focus,
+          onPress: onChanged == null
+              ? (_held ? () {} : null)
+              : () => onChanged(!value),
+          builder: (context, state) => SizedBox(
+            width: size.width,
+            height: touch ? 48 : 32,
+            child: Center(
+              child: Opacity(
+                opacity: onChanged == null ? .4 : 1,
+                child: AnimatedContainer(
+                  duration: duration,
+                  curve: AppMotion.ease,
+                  width: size.width,
+                  height: size.height,
+                  // The border must not push the thumb.
+                  padding: EdgeInsets.zero,
+                  decoration: AppDecoration(
+                    gradient: value ? AppPalette.accentFill : null,
+                    radius: AppRadius.full,
+                  ),
+                  foregroundDecoration: AppDecoration(
+                    border: value ? null : palette.controlBorder,
+                    radius: AppRadius.full,
+                  ),
+                  child: AnimatedAlign(
                     duration: duration,
-                    curve: AppMotion.ease,
-                    width: size.width,
-                    height: size.height,
-                    // The border must not push the thumb.
-                    padding: EdgeInsets.zero,
-                    decoration: AppDecoration(
-                      gradient: value ? AppPalette.accentFill : null,
-                      radius: AppRadius.full,
-                    ),
-                    foregroundDecoration: AppDecoration(
-                      border: value ? null : palette.controlBorder,
-                      radius: AppRadius.full,
-                    ),
-                    child: AnimatedAlign(
+                    curve: AppMotion.settle,
+                    alignment: value
+                        ? Alignment.centerRight
+                        : Alignment.centerLeft,
+                    child: AnimatedContainer(
                       duration: duration,
-                      curve: AppMotion.settle,
-                      alignment: value
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: AnimatedContainer(
-                        duration: duration,
-                        curve: AppMotion.ease,
-                        width: thumb,
-                        height: thumb,
-                        margin: EdgeInsets.symmetric(horizontal: inset),
-                        decoration: AppDecoration(
-                          color: value
-                              ? AppPalette.onAccent
-                              : palette.controlBorder,
-                          shadows: value ? palette.shadowThumb : const [],
-                          radius: AppRadius.full,
-                        ),
+                      curve: AppMotion.ease,
+                      width: thumb,
+                      height: thumb,
+                      margin: EdgeInsets.symmetric(horizontal: inset),
+                      decoration: AppDecoration(
+                        color: value
+                            ? AppPalette.onAccent
+                            : palette.controlBorder,
+                        shadows: value ? palette.shadowThumb : const [],
+                        radius: AppRadius.full,
                       ),
                     ),
                   ),
@@ -562,68 +578,62 @@ class AppCheckbox extends StatelessWidget {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     final on = value || mixed;
-    return MergeSemantics(
-      child: Semantics(
-        mixed: mixed ? true : null,
-        child: Pressable(
-          label: [label, ?description].join('，'),
-          button: false,
-          bounce: false,
-          checked: mixed ? null : value,
-          radius: AppRadius.xs,
-          onPress: onChanged == null ? null : () => onChanged!(!value),
-          builder: (context, state) => ConstrainedBox(
-            constraints: BoxConstraints(minHeight: density.row),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
-              child: Row(
-                spacing: AppSpace.s12,
-                children: [
-                  Container(
-                    width: 20,
-                    height: 20,
-                    alignment: Alignment.center,
-                    padding: EdgeInsets.zero,
-                    decoration: AppDecoration(
-                      gradient: on ? AppPalette.accentFill : null,
-                      color: state == PressState.hovered ? palette.hover : null,
-                      border: on ? null : palette.controlBorder,
-                      radius: AppRadius.xs,
-                    ),
-                    child: on
-                        ? Icon(
-                            mixed ? AppIcons.minus : AppIcons.check,
-                            size: AppIconSize.small,
-                            color: AppPalette.onAccent,
-                          )
-                        : null,
-                  ),
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          label,
-                          style: density.labelStyle.copyWith(
-                            color: state == PressState.disabled
-                                ? palette.unselected
-                                : palette.ink,
-                          ),
-                        ),
-                        if (description case final text?)
-                          Text(
-                            text,
-                            style: AppType.caption.copyWith(
-                              color: palette.muted,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+    return Pressable(
+      label: [label, ?description].join('，'),
+      mixed: mixed ? true : null,
+      button: false,
+      bounce: false,
+      checked: mixed ? null : value,
+      radius: AppRadius.xs,
+      onPress: onChanged == null ? null : () => onChanged!(!value),
+      builder: (context, state) => ConstrainedBox(
+        constraints: BoxConstraints(minHeight: density.row),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+          child: Row(
+            spacing: AppSpace.s12,
+            children: [
+              Container(
+                width: 20,
+                height: 20,
+                alignment: Alignment.center,
+                padding: EdgeInsets.zero,
+                decoration: AppDecoration(
+                  gradient: on ? AppPalette.accentFill : null,
+                  color: state == PressState.hovered ? palette.hover : null,
+                  border: on ? null : palette.controlBorder,
+                  radius: AppRadius.xs,
+                ),
+                child: on
+                    ? Icon(
+                        mixed ? AppIcons.minus : AppIcons.check,
+                        size: AppIconSize.small,
+                        color: AppPalette.onAccent,
+                      )
+                    : null,
               ),
-            ),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: density.labelStyle.copyWith(
+                        color: state == PressState.disabled
+                            ? palette.unselected
+                            : palette.ink,
+                      ),
+                    ),
+                    if (description case final text?)
+                      Text(
+                        text,
+                        style: AppType.caption.copyWith(color: palette.muted),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -659,6 +669,25 @@ class Segmented<T extends Object> extends StatelessWidget {
 
   /// Fills the width.
   final bool full;
+
+  /// How wide options with these [names] are on one line.
+  static double widthOf(BuildContext context, Iterable<String> names) {
+    final style = DefaultTextStyle.of(context).style.merge(AppType.strong);
+    return names.fold(
+      _RenderSegmentTray._ends,
+      (sum, name) =>
+          sum +
+          math.max(
+            48,
+            AppSpace.s12 * 2 +
+                TextPainter.computeMaxIntrinsicWidth(
+                  text: TextSpan(text: name, style: style),
+                  textDirection: Directionality.of(context),
+                  textScaler: MediaQuery.textScalerOf(context),
+                ).ceilToDouble(),
+          ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -964,29 +993,26 @@ class _SegmentState<T extends Object> extends State<_Segment<T>>
               children: [
                 if (widget.icon case final icon?)
                   Icon(icon, size: AppIconSize.small, color: ink),
+                // Gets smaller only when it is too long for a whole line.
                 Flexible(
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      // Holds the bold width, so that no choice moves text.
-                      Visibility.maintain(
-                        visible: false,
-                        child: Text(
-                          widget.label,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: AppType.strong,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        // Holds the bold width, so that no choice moves text.
+                        Visibility.maintain(
+                          visible: false,
+                          child: Text(widget.label, style: AppType.strong),
                         ),
-                      ),
-                      Text(
-                        widget.label,
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                        style: (widget.selected ? AppType.strong : AppType.body)
-                            .copyWith(color: ink),
-                      ),
-                    ],
+                        Text(
+                          widget.label,
+                          style:
+                              (widget.selected ? AppType.strong : AppType.body)
+                                  .copyWith(color: ink),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -1017,75 +1043,67 @@ class AppFilterChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final touch = AppDensity.of(context).isTouch;
-    return MergeSemantics(
-      child: Semantics(
-        toggled: selected,
-        child: Pressable(
-          label: label,
-          radius: AppRadius.full,
-          onPress: onChanged == null ? null : () => onChanged!(!selected),
-          builder: (context, state) {
-            final ink = state == PressState.disabled
-                ? palette.unselected
-                : selected
-                ? palette.onAccentSoft
-                : palette.ink;
-            return ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: touch ? 48 : 0,
-                minHeight: touch ? 48 : 32,
+    return Pressable(
+      label: label,
+      toggled: selected,
+      radius: AppRadius.full,
+      onPress: onChanged == null ? null : () => onChanged!(!selected),
+      builder: (context, state) {
+        final ink = state == PressState.disabled
+            ? palette.unselected
+            : selected
+            ? palette.onAccentSoft
+            : palette.ink;
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: touch ? 48 : 0,
+            minHeight: touch ? 48 : 32,
+          ),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: AnimatedContainer(
+              duration: AppMotion.of(context, AppMotion.fast),
+              curve: AppMotion.ease,
+              constraints: BoxConstraints(minHeight: touch ? 40 : 32),
+              padding: EdgeInsets.only(
+                left: AppSpace.s12 - (selected ? 4 : 0) + (touch ? 4 : 0),
+                right: touch ? AppSpace.s16 : AppSpace.s12,
               ),
-              child: Center(
-                widthFactor: 1,
-                heightFactor: 1,
-                child: AnimatedContainer(
-                  duration: AppMotion.of(context, AppMotion.fast),
-                  curve: AppMotion.ease,
-                  constraints: BoxConstraints(minHeight: touch ? 40 : 32),
-                  padding: EdgeInsets.only(
-                    left: AppSpace.s12 - (selected ? 4 : 0) + (touch ? 4 : 0),
-                    right: touch ? AppSpace.s16 : AppSpace.s12,
-                  ),
-                  decoration: AppDecoration(
-                    gradient: selected ? palette.softFill : null,
-                    color: state == PressState.hovered && !selected
-                        ? palette.hover
-                        : null,
-                    // Transparent, not absent: the size stays.
-                    border: selected
-                        ? const Color(0x00000000)
-                        : palette.controlBorder,
-                    radius: AppRadius.full,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: AppSpace.s4,
-                    children: [
-                      if (selected)
-                        Icon(
-                          AppIcons.check,
-                          size: AppIconSize.small,
-                          color: ink,
-                        ),
-                      if (icon case final icon?)
-                        Icon(icon, size: AppIconSize.small, color: ink),
-                      Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: (selected ? AppType.strong : AppType.body)
-                              .copyWith(color: ink),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+              decoration: AppDecoration(
+                gradient: selected ? palette.softFill : null,
+                color: state == PressState.hovered && !selected
+                    ? palette.hover
+                    : null,
+                // Transparent, not absent: the size stays.
+                border: selected
+                    ? const Color(0x00000000)
+                    : palette.controlBorder,
+                radius: AppRadius.full,
               ),
-            );
-          },
-        ),
-      ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: AppSpace.s4,
+                children: [
+                  if (selected)
+                    Icon(AppIcons.check, size: AppIconSize.small, color: ink),
+                  if (icon case final icon?)
+                    Icon(icon, size: AppIconSize.small, color: ink),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: (selected ? AppType.strong : AppType.body)
+                          .copyWith(color: ink),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

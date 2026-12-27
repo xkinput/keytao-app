@@ -94,69 +94,6 @@ class KeyboardFields {
   );
 }
 
-/// A label with a segmented control: beside it, or below it where the two do
-/// not fit on one line.
-class SegmentedTile<T extends Object> extends StatelessWidget {
-  const SegmentedTile({
-    super.key,
-    required this.label,
-    this.description,
-    required this.options,
-    required this.value,
-    required this.onChanged,
-  });
-  final String label;
-  final String? description;
-  final Map<T, String> options;
-  final T value;
-  final ValueChanged<T>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) {
-      final touch = AppDensity.of(context).isTouch;
-      final scaler = MediaQuery.textScalerOf(context);
-      // As wide as its Chinese characters.
-      double width(String text, double size) =>
-          scaler.scale(size) * text.length;
-      final control = options.values.fold(
-        AppSpace.s8,
-        (sum, option) => sum + width(option, 14) + AppSpace.s24,
-      );
-      final room = box.maxWidth - 2 * AppSpace.s16;
-      final beside =
-          control <= room * .7 &&
-          control + AppSpace.s12 + width(label, touch ? 16 : 14) <= room &&
-          (description == null || !touch);
-      final segmented = Segmented<T>(
-        label: label,
-        full: !beside,
-        options: options,
-        value: value,
-        onChanged: onChanged,
-      );
-      return beside
-          ? SettingTile(
-              label: label,
-              description: description,
-              enabled: onChanged != null,
-              // Keeps the tray off the lines of its row.
-              control: Padding(
-                padding: EdgeInsets.symmetric(
-                  vertical: touch ? AppSpace.s4 : 0,
-                ),
-                child: segmented,
-              ),
-            )
-          : SettingTile.stacked(
-              label: label,
-              description: description,
-              below: segmented,
-            );
-    },
-  );
-}
-
 /// Follows the finger and saves when it leaves.
 class _SavedSlider extends StatefulWidget {
   const _SavedSlider({

@@ -113,69 +113,71 @@ class _PageScaffoldState extends State<PageScaffold> {
     var inset = MediaQuery.paddingOf(context);
     // The keyboard covers the bottom navigation.
     if (keyboard > 0) inset = inset.copyWith(bottom: 0);
-    return SafeArea(
-      top: false,
-      bottom: false,
-      // The page ends above the keyboard of a phone.
-      child: Padding(
-        padding: EdgeInsets.only(bottom: keyboard),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            // Next to a keyboard in landscape the field matters more.
-            final squeezed = keyboard > 0 && box.maxHeight < 160;
-            final bar = squeezed
-                ? 0.0
-                : phone
-                ? 56.0
-                : 72.0;
-            final side = math.max(
-              width.margin,
-              (box.maxWidth - AppWidth.page) / 2,
-            );
-            // A pinned stage would leave a low window no room for the page.
-            final pinned = widget.sticky != null && box.maxHeight >= 600;
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                NotificationListener<ScrollMetricsNotification>(
-                  onNotification: (note) =>
-                      note.depth == 0 && _sync(note.metrics),
-                  child: NotificationListener<ScrollUpdateNotification>(
+    return _SilentBelow(
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        // The page ends above the keyboard of a phone.
+        child: Padding(
+          padding: EdgeInsets.only(bottom: keyboard),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              // Next to a keyboard in landscape the field matters more.
+              final squeezed = keyboard > 0 && box.maxHeight < 160;
+              final bar = squeezed
+                  ? 0.0
+                  : phone
+                  ? 56.0
+                  : 72.0;
+              final side = math.max(
+                width.margin,
+                (box.maxWidth - AppWidth.page) / 2,
+              );
+              // A pinned stage would leave a low window no room for the page.
+              final pinned = widget.sticky != null && box.maxHeight >= 600;
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  NotificationListener<ScrollMetricsNotification>(
                     onNotification: (note) =>
-                        note.depth == 0 &&
-                        _sync(note.metrics, note.scrollDelta ?? 0),
-                    child: CustomScrollView(
-                      slivers: _slivers(
-                        bar: bar,
-                        side: side,
-                        inset: inset,
-                        pinned: pinned,
-                        end: phone ? AppSpace.s32 : AppSpace.s48,
+                        note.depth == 0 && _sync(note.metrics),
+                    child: NotificationListener<ScrollUpdateNotification>(
+                      onNotification: (note) =>
+                          note.depth == 0 &&
+                          _sync(note.metrics, note.scrollDelta ?? 0),
+                      child: CustomScrollView(
+                        slivers: _slivers(
+                          bar: bar,
+                          side: side,
+                          inset: inset,
+                          pinned: pinned,
+                          end: phone ? AppSpace.s32 : AppSpace.s48,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                if (!squeezed)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    top: 0,
-                    child: ListenableBuilder(
-                      listenable: Listenable.merge([_scrolled, _collapse]),
-                      builder: (context, _) => _header(
-                        context,
-                        bar: bar,
-                        side: side,
-                        top: inset.top,
-                        phone: phone,
-                        // Closes the gap above a pinned stage.
-                        foot: pinned ? AppSpace.s8 : 0,
+                  if (!squeezed)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      child: ListenableBuilder(
+                        listenable: Listenable.merge([_scrolled, _collapse]),
+                        builder: (context, _) => _header(
+                          context,
+                          bar: bar,
+                          side: side,
+                          top: inset.top,
+                          phone: phone,
+                          // Closes the gap above a pinned stage.
+                          foot: pinned ? AppSpace.s8 : 0,
+                        ),
                       ),
                     ),
-                  ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -322,6 +324,43 @@ class _PageScaffoldState extends State<PageScaffold> {
         ),
       ),
     );
+  }
+}
+
+/// Takes a page below a dialog out of what screen readers get. The barrier of
+/// the dialog hides it from them too, but then Flutter 3.50 keeps half of its
+/// nodes, and a change of the page crashes on a control outside the view.
+class _SilentBelow extends SingleChildRenderObjectWidget {
+  const _SilentBelow({required super.child});
+
+  static bool _silent(BuildContext context) =>
+      ModalRoute.isCurrentOf(context) == false;
+
+  @override
+  _RenderSilentBelow createRenderObject(BuildContext context) =>
+      _RenderSilentBelow(_silent(context));
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSilentBelow renderObject,
+  ) => renderObject.silent = _silent(context);
+}
+
+class _RenderSilentBelow extends RenderProxyBox {
+  _RenderSilentBelow(this._silent);
+
+  bool _silent;
+  set silent(bool value) {
+    if (value == _silent) return;
+    _silent = value;
+    if (value) child?.clearSemantics();
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (!_silent) super.visitChildrenForSemantics(visitor);
   }
 }
 

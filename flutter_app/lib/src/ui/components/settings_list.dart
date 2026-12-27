@@ -91,6 +91,7 @@ class SettingTile extends StatelessWidget {
        chevron = false,
        endIcon = null,
        danger = false,
+       expanded = null,
        below = null;
 
   /// A line that opens something or starts it.
@@ -104,6 +105,7 @@ class SettingTile extends StatelessWidget {
     this.chevron = true,
     this.endIcon,
     this.danger = false,
+    this.expanded,
     required this.onPress,
   }) : control = null,
        enabled = true,
@@ -124,6 +126,7 @@ class SettingTile extends StatelessWidget {
        chevron = false,
        endIcon = null,
        danger = false,
+       expanded = null,
        enabled = true;
 
   final String? label;
@@ -141,7 +144,26 @@ class SettingTile extends StatelessWidget {
   final IconData? endIcon;
   final bool danger;
   final bool enabled;
+
+  /// Set for a line that shows more lines below it.
+  final bool? expanded;
   final VoidCallback? onPress;
+
+  /// Whether a [Segmented] with [names] has room next to [label] in a tile that
+  /// is [width] wide, with [beside] for a button between the two.
+  static bool hasRoom(
+    BuildContext context,
+    double width,
+    String label,
+    Iterable<String> names, {
+    double beside = 0,
+  }) {
+    final control = Segmented.widthOf(context, names) + beside;
+    final text = MediaQuery.textScalerOf(context)
+        .scale(AppDensity.of(context).labelStyle.fontSize! * label.length);
+    final room = width - 2 * AppSpace.s16;
+    return control <= room * .7 && control + AppSpace.s12 + text <= room;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -168,6 +190,7 @@ class SettingTile extends StatelessWidget {
       radius: AppRadius.lg,
       ringInside: true,
       bounce: false,
+      expanded: expanded,
       onPress: onPress,
       builder: (context, state) {
         final palette = AppPalette.of(context);
@@ -270,4 +293,59 @@ class SettingTile extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A label with a [Segmented]: beside it, or below it where the two do not fit
+/// on one line.
+class SegmentedTile<T extends Object> extends StatelessWidget {
+  const SegmentedTile({
+    super.key,
+    required this.label,
+    this.description,
+    required this.options,
+    required this.value,
+    required this.onChanged,
+  });
+  final String label;
+  final String? description;
+  final Map<T, String> options;
+  final T? value;
+
+  /// Null means disabled.
+  final ValueChanged<T>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final touch = AppDensity.of(context).isTouch;
+      final beside =
+          SettingTile.hasRoom(context, box.maxWidth, label, options.values) &&
+          (description == null || !touch);
+      final segmented = Segmented<T>(
+        label: label,
+        full: !beside,
+        options: options,
+        value: value,
+        onChanged: onChanged,
+      );
+      return beside
+          ? SettingTile(
+              label: label,
+              description: description,
+              enabled: onChanged != null,
+              // Keeps the tray off the lines of its row.
+              control: Padding(
+                padding: EdgeInsets.symmetric(
+                  vertical: touch ? AppSpace.s4 : 0,
+                ),
+                child: segmented,
+              ),
+            )
+          : SettingTile.stacked(
+              label: label,
+              description: description,
+              below: segmented,
+            );
+    },
+  );
 }

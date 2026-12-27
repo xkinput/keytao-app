@@ -8,7 +8,6 @@ import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/status.dart' show Spinner;
 import 'editor_parts.dart' show StillWhenCovered;
 import 'keyboard_editor.dart';
 import 'keyboard_library_page.dart';

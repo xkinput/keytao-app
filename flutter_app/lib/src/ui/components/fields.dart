@@ -130,7 +130,7 @@ class _FieldBorder extends OutlineInputBorder {
 ///
 /// [onSubmitted] waits for the input method: Enter that only commits a
 /// composition does not submit.
-class AppTextField extends StatelessWidget {
+class AppTextField extends StatefulWidget {
   const AppTextField({
     super.key,
     required this.label,
@@ -142,9 +142,11 @@ class AppTextField extends StatelessWidget {
     this.error,
     this.trailing,
     this.lines = 1,
+    this.expands = false,
     this.enabled = true,
     this.readOnly = false,
     this.obscure = false,
+    this.autocorrect = true,
     this.autofocus = false,
     this.focusNode,
     this.keyboardType,
@@ -170,20 +172,58 @@ class AppTextField extends StatelessWidget {
   /// An [AppIconButton], such as one that shows a password.
   final Widget? trailing;
   final int lines;
+
+  /// As high as its parent, whatever is typed. In place of [lines].
+  final bool expands;
   final bool enabled, readOnly, obscure, autofocus;
+
+  /// Whether a phone may correct the text and suggest words. Not for codes.
+  final bool autocorrect;
   final FocusNode? focusNode;
   final TextInputType? keyboardType;
   final TextInputAction? textInputAction;
   final Iterable<String>? autofillHints;
   final List<TextInputFormatter>? inputFormatters;
+
+  /// When the text is another one, not when only the caret moves.
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
 
   @override
+  State<AppTextField> createState() => _AppTextFieldState();
+}
+
+class _AppTextFieldState extends State<AppTextField> {
+  late String _text = widget.controller.text;
+
+  @override
+  void didUpdateWidget(AppTextField old) {
+    super.didUpdateWidget(old);
+    if (old.controller != widget.controller) _text = widget.controller.text;
+  }
+
+  void _changed(TextEditingValue value) {
+    if (value.text == _text) return;
+    _text = value.text;
+    widget.onChanged?.call(value.text);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final AppTextField(
+      :label,
+      :controller,
+      :icon,
+      :error,
+      :trailing,
+      :lines,
+      :expands,
+      :textInputAction,
+      :onSubmitted,
+    ) = widget;
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
-    final multiline = lines > 1;
+    final multiline = lines > 1 || expands;
     final slop = multiline ? 0.0 : touchSlop(context).top;
     final height = density.control + 2 * slop;
     final text = DefaultTextStyle.of(context).style.merge(density.labelStyle);
@@ -195,8 +235,8 @@ class AppTextField extends StatelessWidget {
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
     return _Labelled(
-      label: hideLabel ? null : label,
-      note: note,
+      label: widget.hideLabel ? null : label,
+      note: widget.note,
       error: error,
       child: Semantics(
         container: true,
@@ -207,7 +247,7 @@ class AppTextField extends StatelessWidget {
         child: FTextField(
           control: FTextFieldControl.managed(
             controller: controller,
-            onChange: onChanged == null ? null : (v) => onChanged!(v.text),
+            onChange: _changed,
           ),
           style: FTextFieldStyleDelta.delta(
             color: FVariants.all(palette.fieldFill),
@@ -238,7 +278,7 @@ class AppTextField extends StatelessWidget {
               ),
             ),
           ),
-          hint: placeholder,
+          hint: widget.placeholder,
           prefixBuilder: icon == null
               ? null
               : (context, _, _) => Padding(
@@ -248,20 +288,29 @@ class AppTextField extends StatelessWidget {
                   ),
                   child: Icon(icon, size: density.icon, color: palette.muted),
                 ),
-          suffixBuilder: trailing == null ? null : (_, _, _) => trailing!,
-          minLines: multiline ? lines : null,
-          maxLines: multiline ? lines * 2 : 1,
-          enabled: enabled,
-          readOnly: readOnly,
-          obscureText: obscure,
-          autofocus: autofocus,
-          focusNode: focusNode,
+          suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
+          expands: expands,
+          textAlignVertical: expands ? TextAlignVertical.top : null,
+          minLines: multiline && !expands ? lines : null,
+          maxLines: expands
+              ? null
+              : multiline
+              ? lines * 2
+              : 1,
+          enabled: widget.enabled,
+          readOnly: widget.readOnly,
+          obscureText: widget.obscure,
+          autocorrect: widget.autocorrect,
+          // Android asks for both, iOS only for the first one.
+          enableSuggestions: widget.autocorrect,
+          autofocus: widget.autofocus,
+          focusNode: widget.focusNode,
           keyboardType:
-              keyboardType ??
+              widget.keyboardType ??
               (multiline ? TextInputType.multiline : TextInputType.text),
           textInputAction: textInputAction,
-          autofillHints: enabled ? autofillHints : null,
-          inputFormatters: inputFormatters,
+          autofillHints: widget.enabled ? widget.autofillHints : null,
+          inputFormatters: widget.inputFormatters,
           // Not onSubmit: the field drops the composition before it.
           onEditingComplete: onSubmitted == null
               ? null
@@ -272,7 +321,7 @@ class AppTextField extends StatelessWidget {
                   } else {
                     FocusManager.instance.primaryFocus?.unfocus();
                   }
-                  onSubmitted!(controller.text);
+                  onSubmitted(controller.text);
                 },
         ),
       ),
@@ -286,13 +335,19 @@ class AppSearchField extends StatelessWidget {
     super.key,
     required this.label,
     required this.controller,
+    this.enabled = true,
     this.onChanged,
+    this.onSubmitted,
   });
 
   /// The placeholder and the name, such as 搜索词条.
   final String label;
   final TextEditingController controller;
+  final bool enabled;
   final ValueChanged<String>? onChanged;
+
+  /// For a search that takes longer than a filter: do it now.
+  final ValueChanged<String>? onSubmitted;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -303,18 +358,13 @@ class AppSearchField extends StatelessWidget {
       placeholder: label,
       icon: AppIcons.search,
       controller: controller,
+      enabled: enabled,
       textInputAction: TextInputAction.search,
       onChanged: onChanged,
-      trailing: controller.text.isEmpty
+      onSubmitted: onSubmitted,
+      trailing: controller.text.isEmpty || !enabled
           ? null
-          : AppIconButton(
-              AppIcons.x,
-              label: '清除搜索',
-              onPress: () {
-                controller.clear();
-                onChanged?.call('');
-              },
-            ),
+          : AppIconButton(AppIcons.x, label: '清除搜索', onPress: controller.clear),
     ),
   );
 }

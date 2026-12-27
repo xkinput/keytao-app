@@ -1543,6 +1543,157 @@ void main() {
     handle.dispose();
   });
 
+  // Flutter 3.50 looks for the place of a control outside the view, on a page
+  // that the barrier of a dialog hides from screen readers, and crashes.
+  final toggles = <String, Widget Function(bool on)>{
+    'icon button': (on) =>
+        AppIconButton(AppIcons.dots, label: '操作', onPress: on ? () {} : null),
+    'toggled button': (on) => AppIconButton(
+      AppIcons.lock,
+      label: '固定',
+      toggled: true,
+      onPress: on ? () {} : null,
+    ),
+    'menu button': (on) => AppIconButton(
+      AppIcons.dots,
+      label: '更多',
+      expanded: false,
+      onPress: on ? () {} : null,
+    ),
+    'switch': (on) =>
+        AppSwitch(label: '开关', value: true, onChanged: on ? (_) {} : null),
+    'checkbox': (on) =>
+        AppCheckbox(label: '勾选', value: true, onChanged: on ? (_) {} : null),
+    'filter': (on) => AppFilterChip(
+      label: '筛选',
+      selected: true,
+      onChanged: on ? (_) {} : null,
+    ),
+  };
+  for (final MapEntry(key: name, value: control) in toggles.entries) {
+    testWidgets('a page may change below a dialog: $name', (tester) async {
+      window(tester, const Size(420, 860));
+      final free = ValueNotifier(true);
+      addTearDown(free.dispose);
+      late BuildContext page;
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: ValueListenableBuilder(
+            valueListenable: free,
+            builder: (context, on, _) {
+              page = context;
+              return PageScaffold(
+                title: '页面',
+                children: [
+                  if (!on) const Text('忙'),
+                  Masonry(
+                    children: [
+                      for (var i = 0; i < 12; i++)
+                        AppCard(
+                          children: [
+                            const SizedBox(height: 120),
+                            Row(
+                              children: [
+                                const Spacer(),
+                                name == 'checkbox'
+                                    ? Expanded(child: control(on))
+                                    : control(on),
+                              ],
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      free.value = false;
+      await tester.pump();
+      showAppDialog<void>(
+        page,
+        builder: (_) => const DialogPane(title: '问题', child: Text('文字')),
+      );
+      await tester.pumpAndSettle(const Duration(milliseconds: 100));
+      for (var change = 0; change < 3; change++) {
+        free.value = !free.value;
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+      }
+    });
+  }
+
+  testWidgets('a long press for the tooltip has the name of its button', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    await show(
+      tester,
+      AppIconButton(AppIcons.trash, label: '删除', onPress: () {}),
+      platform: BridgePlatform.android,
+    );
+    expect(
+      tester.getSemantics(find.byType(AppIconButton)),
+      isSemantics(label: '删除', hasTapAction: true, hasLongPressAction: true),
+    );
+    await tester.longPress(find.byType(AppIconButton));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('删除'), findsOneWidget);
+    expect(find.bySemanticsLabel('删除'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    handle.dispose();
+  });
+
+  testWidgets('a text field tells about another text only', (tester) async {
+    final text = TextEditingController(text: '一');
+    addTearDown(text.dispose);
+    final told = <String>[];
+    await show(
+      tester,
+      AppSearchField(label: '搜索', controller: text, onChanged: told.add),
+    );
+    await tester.tap(find.byType(EditableText));
+    text.selection = const TextSelection.collapsed(offset: 0);
+    await tester.pump();
+    expect(told, isEmpty);
+    await tester.enterText(find.byType(EditableText), '一二');
+    await tester.pump();
+    expect(told, ['一二']);
+    await tester.tap(find.bySemanticsLabel('清除搜索'));
+    await tester.pumpAndSettle();
+    expect(told, ['一二', '']);
+  });
+
+  testWidgets('a text field for codes, and one as high as its parent', (
+    tester,
+  ) async {
+    final text = TextEditingController(text: '行\n' * 40);
+    addTearDown(text.dispose);
+    await show(
+      tester,
+      SizedBox(
+        height: 200,
+        child: AppTextField(
+          label: '编码',
+          hideLabel: true,
+          controller: text,
+          autocorrect: false,
+          expands: true,
+        ),
+      ),
+    );
+    expect(tester.getSize(find.byType(FTextField)).height, 200);
+    final field = tester.widget<EditableText>(find.byType(EditableText));
+    expect((field.autocorrect, field.enableSuggestions), (false, false));
+  });
+
   testWidgets('a checkbox can stand between on and off', (tester) async {
     final handle = tester.ensureSemantics();
     final changes = <bool>[];

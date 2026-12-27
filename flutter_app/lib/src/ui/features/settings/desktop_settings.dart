@@ -5,12 +5,10 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/status.dart' show Spinner;
 import '../../progress.dart' show showsActiveDeploySteps;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart';
 import 'key_recorder.dart';
-import 'setting_fields.dart';
 import 'switch_keys.dart';
 
 class DesktopSettings extends StatelessWidget {
