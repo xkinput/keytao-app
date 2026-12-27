@@ -140,12 +140,22 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
       return say('键盘分享串已复制');
     }
     if (copy &&
-        !await confirm(
-          context,
-          title: '分享串超过 4000 字符',
-          text: '该键盘配置较大，请使用文件分享',
-          ok: '导出文件',
-        )) {
+        await showAppDialog<bool>(
+              context,
+              builder: (context) => DialogPane(
+                title: '分享串超过 4000 字符',
+                actions: [
+                  AppButton('取消', onPress: () => Navigator.pop(context, false)),
+                  AppButton(
+                    '导出文件',
+                    rank: ButtonRank.primary,
+                    onPress: () => Navigator.pop(context, true),
+                  ),
+                ],
+                child: const Text('该键盘配置较大，请使用文件分享'),
+              ),
+            ) !=
+            true) {
       return;
     }
     await controller.shareKeyboardFile(exported);
@@ -202,17 +212,37 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
   }
 
   /// Null when the user went back. A clash with a built-in keyboard makes a
-  /// copy without asking.
-  Future<KeyboardImportResultDto?> importKeyboard(String text) async {
-    final preview = await controller.previewKeyboardImport(text);
-    if (!mounted) return null;
+  /// copy without asking. [onBusy] turns off while the conflict question is
+  /// open, then back on when the import goes on.
+  Future<KeyboardImportResultDto?> importKeyboard(
+    String text, {
+    ValueChanged<bool>? onBusy,
+  }) async {
+    onBusy?.call(true);
+    final KeyboardImportPreviewDto preview;
+    try {
+      preview = await controller.previewKeyboardImport(text);
+    } catch (_) {
+      onBusy?.call(false);
+      rethrow;
+    }
+    if (!mounted) {
+      onBusy?.call(false);
+      return null;
+    }
     var overwrite = false;
     if (preview.conflict && !preview.builtInConflict) {
+      onBusy?.call(false);
       final choice = await _askConflict(preview);
-      if (choice == null) return null;
+      if (choice == null || !mounted) return null;
       overwrite = choice;
+      onBusy?.call(true);
     }
-    return controller.importKeyboardProfile(text, overwrite: overwrite);
+    try {
+      return await controller.importKeyboardProfile(text, overwrite: overwrite);
+    } finally {
+      onBusy?.call(false);
+    }
   }
 
   Future<bool?> _askConflict(KeyboardImportPreviewDto preview) =>
@@ -240,7 +270,6 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
             children: [
               Text(preview.name),
               PreviewStage.keyboard(
-                showLabel: false,
                 child: KeyboardPicture(
                   controller: controller,
                   theme: keyboardPreviewTheme(context, controller),

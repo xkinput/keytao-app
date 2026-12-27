@@ -137,8 +137,8 @@ class KeyboardThumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ExcludeSemantics(
-    child: ColoredBox(
-      color: AppPalette.of(context).stageFill,
+    child: CustomPaint(
+      painter: StageDots(AppPalette.of(context).dots),
       child: FittedBox(
         child: KeyboardPicture(
           controller: controller,

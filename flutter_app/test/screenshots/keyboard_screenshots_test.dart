@@ -196,7 +196,7 @@ void main() => shots((s) async {
   await s.tap(key('keyboard-library-more-button'));
   await s.shoot('keyboards-loading');
 
-  final advice = await open(tablet);
+  final advice = await open();
   unawaited(
     showRecommendedKeyboardDialog(
       context(),
