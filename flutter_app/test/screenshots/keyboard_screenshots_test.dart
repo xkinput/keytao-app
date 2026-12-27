@@ -20,16 +20,38 @@ import 'shots.dart';
 
 class _Shots extends ShotController with KeyboardCalls {
   _Shots(super.platform) {
-    keyboards = [
-      ...keyboards,
-      KeyboardCalls.summary(
-        keyboards.firstWhere((keyboard) => keyboard.id == 'keytao.keytao30'),
-        id: 'my.wide',
-        name: '键道6 分号键盘（自定义）',
-        builtIn: false,
-        current: false,
-      ),
-    ];
+    final base30 = keyboards.firstWhere(
+      (keyboard) => keyboard.id == 'keytao.keytao30',
+    );
+    final customLayout =
+        jsonDecode(base30.previewLayoutJson) as Map<String, dynamic>;
+    final customRows = (customLayout['rows'] as List)
+        .map(
+          (r) => (r as List)
+              .map((k) => Map<String, dynamic>.from(k as Map))
+              .toList(),
+        )
+        .toList();
+    for (final k in customRows[3]) {
+      if (k['label'] == '空格') {
+        k['weight'] = 4.25;
+        k['swipeUp'] = const {'type': 'panel', 'value': 'clipboard'};
+      } else if (k['label'] == '↵') {
+        k['weight'] = 1.0;
+      }
+    }
+    customLayout['rows'] = customRows;
+    final custom30 = KeyboardSummaryDto(
+      id: 'my.wide',
+      name: '键道6 分号键盘（自定义）',
+      description: base30.description,
+      builtIn: false,
+      current: false,
+      hasMnemonics: base30.hasMnemonics,
+      recommendedSchemas: base30.recommendedSchemas,
+      previewLayoutJson: jsonEncode(customLayout),
+    );
+    keyboards = [...keyboards, custom30];
     // The document of the core always has the other rows.
     for (final keyboard in keyboards) {
       final layout =
@@ -140,7 +162,7 @@ void main() => shots((s) async {
   Future<_Shots> toolbar([void Function(_Shots c)? prepare]) async {
     final c = _Shots(s.platform);
     prepare?.call(c);
-    await s.open(c, page: AppPage.skin);
+    await s.open(c, page: AppPage.settings);
     unawaited(showMobileToolbarEditor(context(), controller: c));
     await s.settle();
     return c;

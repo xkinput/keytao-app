@@ -53,12 +53,14 @@ class KeyboardPicture extends StatefulWidget {
     required this.schemeName,
     required this.layoutJson,
     required this.mnemonics,
+    this.radius = AppRadius.md,
   });
 
   final AppController controller;
   final Map<String, dynamic> theme;
   final String schemeName, layoutJson;
   final bool mnemonics;
+  final double radius;
 
   @override
   State<KeyboardPicture> createState() => _KeyboardPictureState();
@@ -73,13 +75,15 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
     if (!identical(old.theme, widget.theme) ||
         old.schemeName != widget.schemeName ||
         old.layoutJson != widget.layoutJson ||
-        old.mnemonics != widget.mnemonics) {
+        old.mnemonics != widget.mnemonics ||
+        old.radius != widget.radius) {
       _drawn = null;
     }
   }
 
   @override
   Widget build(BuildContext context) => _drawn ??= PhoneFrame(
+    radius: widget.radius,
     child: RepaintBoundary(
       child: MobileKeyboardPreview(
         theme: widget.theme,
@@ -95,12 +99,21 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
   );
 }
 
-/// Draws a keyboard as on an upright phone, whatever this window is.
+/// Draws a keyboard at phone width using the layout's own height, whatever
+/// this window is.
 class PhoneFrame extends StatelessWidget {
-  const PhoneFrame({super.key, required this.child});
+  const PhoneFrame({
+    super.key,
+    required this.child,
+    this.radius = AppRadius.md,
+  });
   final Widget child;
+  final double radius;
 
-  static const _phone = Size(390, 844);
+  // Height 0 keeps MobileKeyboardPreview on the layout's own height (e.g.
+  // 238 dp for 4-row boards, 300 dp for 5-row layouts) rather than clamping
+  // adaptive layouts down to a docked screen height.
+  static const _phone = Size(390, 0);
 
   @override
   Widget build(BuildContext context) => Center(
@@ -108,11 +121,10 @@ class PhoneFrame extends StatelessWidget {
     heightFactor: 1,
     child: SizedBox(
       width: _phone.width,
-      // The preview takes the height of its keys from the window.
       child: MediaQuery(
         data: MediaQuery.of(context).copyWith(size: _phone),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.md),
+          borderRadius: BorderRadius.circular(radius),
           child: child,
         ),
       ),
@@ -146,6 +158,7 @@ class KeyboardThumb extends StatelessWidget {
           schemeName: schemeName,
           layoutJson: keyboard.previewLayoutJson,
           mnemonics: showsMnemonics(keyboard),
+          radius: 24,
         ),
       ),
     ),
