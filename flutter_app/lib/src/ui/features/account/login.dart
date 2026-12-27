@@ -11,38 +11,72 @@ import 'account_pane.dart';
 export 'account_badges.dart';
 
 Future<void>? _activeAccountDialog;
+NavigatorState? _activeAccountNavigator;
 
 /// Opens the login or, with an account, 我的. The one turns into the other.
+///
+/// When [onSignedIn] is provided and the user signs in, the dialog closes
+/// instead of switching to 我的 and runs [onSignedIn] afterwards. Closing
+/// without signing in does nothing.
 Future<void> showAccountDialog(
   BuildContext context,
   AppController controller, {
   String? initialUsername,
+  VoidCallback? onSignedIn,
 }) async {
   await controller.reloadAccountSession(checkSchemeProfile: false);
   if (!context.mounted) return;
   if (controller.accountUser != null) {
     unawaited(controller.refreshAiEntitlement());
+    if (onSignedIn != null) {
+      onSignedIn();
+      return;
+    }
   }
-  if (_activeAccountDialog case final active?) return active;
+  if (_activeAccountDialog case final active?
+      when _activeAccountNavigator?.mounted == true) {
+    return active;
+  }
   controller.accountError = null;
   FocusManager.instance.primaryFocus?.unfocus();
+  final navigator = Navigator.of(context);
+  var signedIn = false;
   final result = showAppDialog<void>(
     context,
-    builder: (_) => ListenableBuilder(
+    builder: (dialogContext) => ListenableBuilder(
       listenable: controller,
-      builder: (_, _) => controller.accountUser == null
-          ? _LoginPane(
-              controller: controller,
-              initialUsername: initialUsername ?? '',
-            )
-          : AccountPane(controller: controller),
+      builder: (_, _) {
+        if (controller.accountUser != null) {
+          if (onSignedIn != null) {
+            if (!signedIn) {
+              signedIn = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (dialogContext.mounted) Navigator.pop(dialogContext);
+              });
+            }
+            return const SizedBox.shrink();
+          }
+          return AccountPane(controller: controller);
+        }
+        return _LoginPane(
+          controller: controller,
+          initialUsername: initialUsername ?? '',
+        );
+      },
     ),
   );
   _activeAccountDialog = result;
+  _activeAccountNavigator = navigator;
   try {
-    return await result;
+    await result;
   } finally {
-    _activeAccountDialog = null;
+    if (identical(_activeAccountDialog, result)) {
+      _activeAccountDialog = null;
+      _activeAccountNavigator = null;
+    }
+  }
+  if (signedIn && controller.accountUser != null) {
+    onSignedIn?.call();
   }
 }
 

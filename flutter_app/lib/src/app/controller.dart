@@ -566,6 +566,7 @@ class AppController extends ChangeNotifier {
     }
     if (normalizedPath == 'billing-return') {
       _pendingWebBillingSync = false;
+      _changed();
       if (accountUser != null) {
         _lastAiResumeRefreshAt = DateTime.now();
         unawaited(refreshAiEntitlement());
@@ -3784,6 +3785,7 @@ class AppController extends ChangeNotifier {
       if (due) {
         _pendingWebBillingSync = false;
         _lastAiResumeRefreshAt = now;
+        _changed();
         unawaited(refreshAiEntitlement());
       }
     }
@@ -5206,9 +5208,15 @@ class AppController extends ChangeNotifier {
   String? _pendingLoginUsername;
   bool _pendingWebBillingSync = false;
   DateTime? _lastAiResumeRefreshAt;
+  bool _claimingAiTrial = false;
+  Future<void>? _claimAiTrialFlight;
+
+  bool get pendingWebBillingSync => _pendingWebBillingSync;
+  bool get claimingAiTrial => _claimingAiTrial;
 
   void markPendingWebBillingSync() {
     _pendingWebBillingSync = true;
+    _changed();
   }
 
   void requestAccountLogin({String? username}) {
@@ -5248,6 +5256,7 @@ class AppController extends ChangeNotifier {
       if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
       billingService.listenForUpdates();
       aiEntitlementError = null;
+      _pendingWebBillingSync = false;
     } catch (failure) {
       if (generation != _aiRefreshGeneration || _disposed) return;
       aiEntitlementError = errorText(failure);
@@ -5255,9 +5264,22 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
-  Future<void> claimAiTrial() async {
-    await core.claimAiTrial();
-    await refreshAiEntitlement();
+  Future<void> claimAiTrial() {
+    if (_claimAiTrialFlight case final active?) return active;
+    final flight = () async {
+      _claimingAiTrial = true;
+      _changed();
+      try {
+        await core.claimAiTrial();
+        await refreshAiEntitlement();
+      } finally {
+        _claimingAiTrial = false;
+        _claimAiTrialFlight = null;
+        _changed();
+      }
+    }();
+    _claimAiTrialFlight = flight;
+    return flight;
   }
 
   Future<void> redeemAiCode(String code) async {

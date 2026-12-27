@@ -9,6 +9,7 @@ import '../../../billing/billing_service.dart'
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../account/login.dart';
+import 'plan_billing_state.dart';
 import 'plan_usage.dart';
 
 // Glyphs already bundled in KeyTaoIcons (scripts/icon-glyphs.txt), requested
@@ -19,64 +20,56 @@ const _receiptIcon = IconData(0xedfd, fontFamily: 'KeyTaoIcons');
 Future<void>? _activeDialog;
 NavigatorState? _activeNavigator;
 
-enum _SubAction { trial, buy, restore, web, redeem }
-
-/// Tracks an in-flight billing call per controller so closing and reopening
-/// the purchase window cannot start a duplicate purchase, restore, or redeem,
-/// and results still surface to a reopened dialog.
-class _InFlightBilling {
-  _SubAction? action;
-  Future<void>? future;
-  final listeners = <VoidCallback>{};
-  void Function(Tone tone, String message)? deliverNotice;
-  void Function(String message)? deliverToast;
-
-  void notify() {
-    for (final listener in List.of(listeners)) {
-      listener();
-    }
-  }
+bool _topRouteIsPopup(NavigatorState navigator) {
+  var isPopup = false;
+  navigator.popUntil((route) {
+    isPopup = route is PopupRoute;
+    return true;
+  });
+  return isPopup;
 }
 
-final _inFlightByController = Expando<_InFlightBilling>();
-
-_InFlightBilling _inFlightOf(AppController controller) =>
-    _inFlightByController[controller] ??= _InFlightBilling();
-
-/// Opens the AI plan purchase window. Closes any open popup first so dialogs
-/// never stack on top of each other.
+/// Opens the AI plan purchase window. Closes any open plain dialog (such as
+/// 我的 or login) first so dialogs never stack. If an open dialog refuses to
+/// close (for example because of unsaved work in [LeaveGuard]), that dialog
+/// stays and the purchase window is not opened.
 Future<void> showAiSubscriptionDialog(
   BuildContext context,
   AppController controller, {
   AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
-}) async {
+}) {
   if (_activeDialog case final active? when _activeNavigator?.mounted == true) {
     return active;
   }
   final navigator = Navigator.of(context);
-  final inPopup = ModalRoute.of(context) is PopupRoute;
-  final hostContext = inPopup ? navigator.context : context;
-  if (inPopup) {
-    navigator.popUntil((route) => route is! PopupRoute);
+  final future = _openSubscriptionDialog(navigator, controller, reason);
+  _activeDialog = future;
+  _activeNavigator = navigator;
+  return future.whenComplete(() {
+    if (identical(_activeDialog, future)) {
+      _activeDialog = null;
+      _activeNavigator = null;
+    }
+  });
+}
+
+Future<void> _openSubscriptionDialog(
+  NavigatorState navigator,
+  AppController controller,
+  AiSubscriptionEntryReason reason,
+) async {
+  while (navigator.mounted && _topRouteIsPopup(navigator)) {
+    final closed = await navigator.maybePop();
+    if (!closed || !navigator.mounted) return;
   }
-  if (!hostContext.mounted) return;
+  if (!navigator.mounted || !navigator.context.mounted) return;
   unawaited(controller.refreshAiEntitlement());
-  final result = showAppDialog<void>(
-    hostContext,
+  await showAppDialog<void>(
+    navigator.context,
     large: true,
     builder: (context) =>
         AiSubscriptionDialog(controller: controller, entryReason: reason),
   );
-  _activeDialog = result;
-  _activeNavigator = navigator;
-  try {
-    await result;
-  } finally {
-    if (identical(_activeDialog, result)) {
-      _activeDialog = null;
-      _activeNavigator = null;
-    }
-  }
 }
 
 class AiSubscriptionDialog extends StatefulWidget {
@@ -102,7 +95,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   bool _yearly = false;
   bool _detailExpanded = false;
   bool _redeemExpanded = false;
-  bool _waitingWebReturn = false;
+  bool _refreshingEntitlement = false;
   late String _tier;
   String? _codeError;
   (Tone, String)? _notice;
@@ -113,8 +106,9 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   Map<String, String> _prices = {};
 
   AppController get c => widget.controller;
-  _InFlightBilling get _inFlight => _inFlightOf(c);
-  _SubAction? get _busyAction => _inFlight.action;
+  AiBillingFlight get _flight => aiBillingFlightOf(c);
+  AiBillingAction? get _busyAction =>
+      _flight.action ?? (c.claimingAiTrial ? AiBillingAction.trial : null);
   bool get _busy => _busyAction != null;
 
   StoreBillingService? get _store => switch (c.billingService) {
@@ -129,33 +123,57 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     _account = c.accountUser?.id;
     _tier = aiPlanTierId(c.aiEntitlement) ?? 'pro';
     c.addListener(_accountChanged);
-    _inFlight.listeners.add(_onInFlightChanged);
-    _inFlight.deliverNotice = _setNotice;
-    _inFlight.deliverToast = _showSuccessToast;
+    _flight.listeners.add(_onFlightChanged);
+    _flight.onDialogOutcome = _handleOutcome;
+    _flight.onRedeemSuccess = _handleRedeemSuccess;
+    final queued = _flight.takePendingOutcome(_account);
+    if (queued != null) {
+      _notice = (queued.tone, queued.message);
+    }
     _loadCatalog();
   }
 
   @override
   void dispose() {
     c.removeListener(_accountChanged);
-    _inFlight.listeners.remove(_onInFlightChanged);
-    if (_inFlight.deliverNotice == _setNotice) {
-      _inFlight.deliverNotice = null;
+    _flight.listeners.remove(_onFlightChanged);
+    if (_flight.onDialogOutcome == _handleOutcome) {
+      _flight.onDialogOutcome = null;
     }
-    if (_inFlight.deliverToast == _showSuccessToast) {
-      _inFlight.deliverToast = null;
+    if (_flight.onRedeemSuccess == _handleRedeemSuccess) {
+      _flight.onRedeemSuccess = null;
     }
     _code.dispose();
     _redeemFocus.dispose();
     super.dispose();
   }
 
-  void _showSuccessToast(String message) {
-    if (mounted) showToast(context, message);
+  void _onFlightChanged() {
+    if (mounted) setState(() {});
   }
 
-  void _onInFlightChanged() {
-    if (mounted) setState(() {});
+  void _handleRedeemSuccess() {
+    if (!mounted) return;
+    _code.clear();
+    setState(() {
+      _redeemExpanded = false;
+      _codeError = null;
+    });
+  }
+
+  bool _handleOutcome(AiBillingOutcome outcome) {
+    if (!mounted) return false;
+    if (outcome.isToast) {
+      showToast(context, outcome.message);
+      return true;
+    }
+    if (outcome.isRedeemError && _redeemExpanded) {
+      setState(() => _codeError = outcome.message);
+      _scrollTo(_redeemAnchor, end: true);
+      return true;
+    }
+    _setNotice(outcome.tone, outcome.message);
+    return true;
   }
 
   void _accountChanged() {
@@ -163,12 +181,12 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     final current = c.accountUser?.id;
     if (_account == current) return;
     _account = current;
+    _flight.clearForeignOutcome(current);
     _code.clear();
     if (!mounted) return;
     setState(() {
       _codeError = null;
       _notice = null;
-      _waitingWebReturn = false;
     });
   }
 
@@ -235,74 +253,179 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     }
   }
 
-  Future<void> _run(_SubAction kind, Future<void> Function() action) async {
-    final flight = _inFlight;
-    if (flight.action != null) return;
+  Future<void> _run(
+    AiBillingAction kind,
+    Future<void> Function(Object? startAccount) action,
+  ) async {
+    final flight = _flight;
+    if (flight.action != null || c.claimingAiTrial) return;
+    final startAccount = c.accountUser?.id;
     flight.action = kind;
     if (mounted) {
       setState(() => _notice = null);
     }
     flight.notify();
-    final future = () async {
-      try {
-        await action();
-      } catch (error) {
-        flight.deliverNotice?.call(Tone.error, errorText(error));
-      } finally {
+    try {
+      await action(startAccount);
+    } catch (error) {
+      final message = errorText(error);
+      flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.error,
+          message: message,
+          isAccountSwitch: message.contains('账号已切换'),
+        ),
+      );
+    } finally {
+      if (flight.action == kind) {
         flight.action = null;
-        flight.future = null;
-        flight.notify();
       }
-    }();
-    flight.future = future;
-    await future;
+      flight.notify();
+    }
   }
 
-  Future<void> _claimTrial() => _run(_SubAction.trial, () async {
-    final account = c.accountUser?.id;
-    await c.claimAiTrial();
-    if (account != c.accountUser?.id) return;
-    _inFlight.deliverToast?.call('已开启免费试用。');
-  });
+  Future<void> _claimTrial() async {
+    if (mounted) setState(() => _notice = null);
+    await runAiTrialClaim(c);
+  }
 
-  Future<void> _storePurchase(String product) => _run(_SubAction.buy, () async {
-    final account = c.accountUser?.id;
-    final result = await _store!.purchase(product);
-    if (account != c.accountUser?.id) return;
-    switch (result['status']) {
-      case 'purchased':
-        _inFlight.deliverToast?.call('订阅已同步。');
-      case 'pending':
-        _inFlight.deliverNotice?.call(Tone.accent, '购买等待确认。');
-      case 'cancelled':
-        _inFlight.deliverNotice?.call(Tone.accent, '购买已取消。');
-      default:
-        _inFlight.deliverNotice?.call(Tone.error, '应用商店购买失败，请重试。');
+  Future<void> _storePurchase(String product) async {
+    final flight = _flight;
+    if (flight.action != null || c.claimingAiTrial) return;
+    if (flight.activeProducts.contains(product)) {
+      _setNotice(Tone.accent, '该方案购买正在等待应用商店响应，请勿重复购买。');
+      return;
     }
-  });
+    final startAccount = c.accountUser?.id;
+    flight.action = AiBillingAction.buy;
+    flight.activeProducts.add(product);
+    if (mounted) setState(() => _notice = null);
+    flight.notify();
 
-  Future<void> _restore() => _run(_SubAction.restore, () async {
-    final account = c.accountUser?.id;
+    var timedOut = false;
+    final timer = Timer(aiBillingPurchaseTimeout, () {
+      timedOut = true;
+      if (flight.action == AiBillingAction.buy) {
+        flight.action = null;
+      }
+      flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.accent,
+          message: '应用商店响应较慢，可切换其他操作或稍后点击「恢复购买」同步结果。',
+        ),
+      );
+      flight.notify();
+    });
+
+    try {
+      final result = await _store!.purchase(product);
+      timer.cancel();
+      switch (result['status']) {
+        case 'purchased':
+          flight.deliver(
+            c,
+            AiBillingOutcome(
+              accountId: startAccount,
+              tone: Tone.accent,
+              message: '订阅已同步。',
+              isToast: true,
+            ),
+          );
+        case 'pending':
+          flight.deliver(
+            c,
+            AiBillingOutcome(
+              accountId: startAccount,
+              tone: Tone.accent,
+              message: '购买等待确认。',
+            ),
+          );
+        case 'cancelled':
+          flight.deliver(
+            c,
+            AiBillingOutcome(
+              accountId: startAccount,
+              tone: Tone.accent,
+              message: '购买已取消。',
+            ),
+          );
+        default:
+          flight.deliver(
+            c,
+            AiBillingOutcome(
+              accountId: startAccount,
+              tone: Tone.error,
+              message: '应用商店购买失败，请重试。',
+            ),
+          );
+      }
+    } catch (error) {
+      timer.cancel();
+      final raw = errorText(error);
+      final isAccountSwitch = raw.contains('账号已切换');
+      final isKnownPrePurchase =
+          isAccountSwitch ||
+          raw.contains('当前账号无法使用应用商店支付') ||
+          raw.contains('应用商店未返回购买结果') ||
+          raw.contains('恢复购买');
+      final message = isKnownPrePurchase
+          ? raw
+          : '$raw 如已完成扣款，请点击「恢复购买」或稍后刷新额度。';
+      flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.error,
+          message: message,
+          isAccountSwitch: isAccountSwitch,
+        ),
+      );
+    } finally {
+      timer.cancel();
+      flight.activeProducts.remove(product);
+      if (!timedOut && flight.action == AiBillingAction.buy) {
+        flight.action = null;
+      }
+      flight.notify();
+    }
+  }
+
+  Future<void> _restore() => _run(AiBillingAction.restore, (startAccount) async {
     final count = await _store!.restorePurchases();
-    if (account != c.accountUser?.id) return;
     if (count == 0) {
-      _inFlight.deliverNotice?.call(Tone.accent, '没有可恢复的购买。');
+      _flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.accent,
+          message: '没有可恢复的购买。',
+        ),
+      );
     } else {
-      _inFlight.deliverToast?.call('购买已恢复。');
+      _flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.accent,
+          message: '购买已恢复。',
+          isToast: true,
+        ),
+      );
     }
   });
 
   Future<void> _openWebBilling([String fragment = '']) =>
-      _run(_SubAction.web, () async {
+      _run(AiBillingAction.web, (_) async {
         final cycle = _yearly ? 'yearly' : 'monthly';
         final url =
             '$keytaoWordPlatformUrl/billing?from=app&tier=$_tier&cycle=$cycle$fragment';
         c.markPendingWebBillingSync();
         if (!await c.open(url)) {
           throw StateError('无法打开系统浏览器，请手动访问 $url');
-        }
-        if (mounted) {
-          setState(() => _waitingWebReturn = true);
         }
       });
 
@@ -335,41 +458,63 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
       return;
     }
     setState(() => _codeError = null);
-    await _run(_SubAction.redeem, () async {
-      final account = _account;
+    await _run(AiBillingAction.redeem, (startAccount) async {
       try {
         await _direct.redeem(code);
       } catch (error) {
-        if (mounted && account == _account) {
-          setState(() => _codeError = errorText(error));
-          _scrollTo(_redeemAnchor, end: true);
-        }
+        _flight.deliver(
+          c,
+          AiBillingOutcome(
+            accountId: startAccount,
+            tone: Tone.error,
+            message: errorText(error),
+            isRedeemError: true,
+          ),
+        );
         return;
       }
-      if (!mounted || account != _account) return;
-      _code.clear();
-      setState(() {
-        _redeemExpanded = false;
-        _codeError = null;
-      });
-      showToast(context, '兑换成功。');
+      if (startAccount != c.accountUser?.id) return;
+      _flight.onRedeemSuccess?.call();
+      _flight.deliver(
+        c,
+        AiBillingOutcome(
+          accountId: startAccount,
+          tone: Tone.accent,
+          message: '兑换成功。',
+          isToast: true,
+        ),
+      );
     });
   }
 
   Future<void> _refreshEntitlement() async {
-    await c.refreshAiEntitlement();
-    await _loadCatalog(force: true);
+    if (_refreshingEntitlement) return;
+    setState(() => _refreshingEntitlement = true);
+    try {
+      await c.refreshAiEntitlement();
+      await _loadCatalog(force: true);
+    } finally {
+      if (mounted) setState(() => _refreshingEntitlement = false);
+    }
   }
 
   void _openLoginFromDialog(BuildContext context) {
     final navigator = Navigator.of(context);
     final hostContext = navigator.context;
+    final reason = widget.entryReason;
     navigator.pop();
     unawaited(
-      Future<void>.microtask(() {
-        if (hostContext.mounted) {
-          return showAccountDialog(hostContext, c);
-        }
+      Future<void>.microtask(() async {
+        if (!hostContext.mounted) return;
+        await showAccountDialog(
+          hostContext,
+          c,
+          onSignedIn: () {
+            if (hostContext.mounted) {
+              unawaited(showAiSubscriptionDialog(hostContext, c, reason: reason));
+            }
+          },
+        );
       }),
     );
   }
@@ -463,6 +608,8 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
       final product = store == null
           ? null
           : selectedPlan?[store.productKey] as String?;
+      final productStillPending =
+          product != null && _flight.activeProducts.contains(product);
       final hasMissingStorePrice =
           store != null &&
           !_loadingCatalog &&
@@ -480,7 +627,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           ? <Widget>[
               AppButton(
                 '恢复购买',
-                busy: _busyAction == _SubAction.restore,
+                busy: _busyAction == AiBillingAction.restore,
                 onPress: _busy || signedOut ? null : _restore,
               ),
               AppButton(
@@ -488,11 +635,12 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     ? '通过 App Store 购买'
                     : '通过 Google Play 购买',
                 rank: mainRank,
-                busy: _busyAction == _SubAction.buy,
+                busy: _busyAction == AiBillingAction.buy,
                 onPress:
                     _busy ||
                         signedOut ||
                         product == null ||
+                        productStillPending ||
                         !_prices.containsKey(product)
                     ? null
                     : () => _storePurchase(product),
@@ -507,10 +655,13 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                 '前往网页升级与管理',
                 icon: compact ? null : AppIcons.externalLink,
                 rank: mainRank,
-                busy: _busyAction == _SubAction.web,
+                busy: _busyAction == AiBillingAction.web,
                 onPress: _busy ? null : () => _openWebBilling(),
               ),
             ];
+
+      final refreshFailedWithData =
+          !signedOut && entitlement != null && c.aiEntitlementError != null;
 
       return Stack(
         children: [
@@ -528,6 +679,19 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                 ),
                 if (_notice case (final tone, final text))
                   NoticeBanner(tone: tone, title: text),
+                if (refreshFailedWithData)
+                  NoticeBanner(
+                    tone: Tone.error,
+                    title: c.aiEntitlementError!,
+                    actions: [
+                      AppButton(
+                        '刷新用量',
+                        icon: AppIcons.refresh,
+                        busy: _refreshingEntitlement,
+                        onPress: _busy ? null : _refreshEntitlement,
+                      ),
+                    ],
+                  ),
                 _buildUsageBlock(context, entitlement),
                 _buildPlansSection(
                   context,
@@ -541,11 +705,9 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
               ],
             ),
           ),
-          // Mirrors `.acc-x` (top 20 right 18 on dialog, top 14 right 4 on
-          // sheet), offset by the 1 px FloatingSurface border.
           Positioned(
-            top: phoneSheet ? 13 : 19,
-            right: phoneSheet ? 3 : 17,
+            top: phoneSheet ? 14 : 20,
+            right: phoneSheet ? 4 : 18,
             child: AppIconButton(
               AppIcons.x,
               label: '关闭',
@@ -585,6 +747,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           action: AppButton(
             '刷新用量',
             icon: AppIcons.refresh,
+            busy: _refreshingEntitlement,
             onPress: _busy ? null : _refreshEntitlement,
           ),
         );
@@ -608,7 +771,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         action: AppButton(
           '开启试用',
           rank: ButtonRank.primary,
-          busy: _busyAction == _SubAction.trial,
+          busy: _busyAction == AiBillingAction.trial,
           onPress: _busy ? null : _claimTrial,
         ),
       );
@@ -660,7 +823,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   '${entitlement.data['trialTransformTotal']} 次润色',
               action: AppButton(
                 '开启试用',
-                busy: _busyAction == _SubAction.trial,
+                busy: _busyAction == AiBillingAction.trial,
                 onPress: _busy ? null : _claimTrial,
               ),
             ),
@@ -790,7 +953,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         ),
         planGrid,
         Text(
-          _waitingWebReturn
+          store == null && c.pendingWebBillingSync
               ? '一次性购买，不自动续费；用量或周期用完即停，按需再买。完成后点击网页「返回 KeyTao App」或切回本应用即可自动同步额度。'
               : '一次性购买，不自动续费；用量或周期用完即停，按需再买。',
           style: AppType.body.copyWith(color: palette.muted),
@@ -847,7 +1010,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     ),
                     AppButton(
                       '确认兑换',
-                      busy: _busyAction == _SubAction.redeem,
+                      busy: _busyAction == AiBillingAction.redeem,
                       onPress: _busy ? null : _redeemCode,
                     ),
                   ],
@@ -1009,6 +1172,20 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
     super.dispose();
   }
 
+  static double _measureText(
+    BuildContext context,
+    String text,
+    TextStyle style,
+  ) =>
+      TextPainter.computeMaxIntrinsicWidth(
+        text: TextSpan(
+          text: text,
+          style: DefaultTextStyle.of(context).style.merge(style),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      ).ceilToDouble();
+
   @override
   Widget build(BuildContext context) {
     final plan = widget.plan;
@@ -1052,9 +1229,11 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
       name,
       ?badgeText,
       if (knownPrice != null)
-        '$knownPrice${store == null ? '/${widget.yearly ? '年' : '月'}' : ''}'
+        store == null
+            ? '$knownPrice/${widget.yearly ? '年' : '月'}'
+            : '$knownPrice，${widget.yearly ? '年付' : '月付'}'
       else
-        priceFallback,
+        '$priceFallback，${widget.yearly ? '年付' : '月付'}',
       ?saveLabel,
       if (plan != null)
         '联想 ${quotaValue(plan['dailyPredictLimit'])} 次/日，'
@@ -1112,41 +1291,46 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
                   ?badge,
                 ],
               );
-              final priceWidget = Wrap(
-                spacing: AppSpace.s4,
-                runSpacing: AppSpace.s2,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (knownPrice != null) ...[
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      spacing: AppSpace.s4,
-                      children: [
-                        Text(
-                          knownPrice,
-                          style: AppType.pagePhone.merge(AppType.tabular),
-                        ),
-                        if (store == null)
-                          Text(
-                            '/${widget.yearly ? '年' : '月'}',
-                            style: AppType.body.copyWith(color: palette.muted),
+
+              final priceStyle = AppType.pagePhone.merge(AppType.tabular);
+              final unitStyle = AppType.body.copyWith(color: palette.muted);
+
+              Widget buildPrice({required AlignmentGeometry alignment}) =>
+                  Wrap(
+                    spacing: AppSpace.s4,
+                    runSpacing: AppSpace.s2,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (knownPrice != null) ...[
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: alignment,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
+                            spacing: AppSpace.s4,
+                            children: [
+                              Text(knownPrice, style: priceStyle),
+                              if (store == null)
+                                Text(
+                                  '/${widget.yearly ? '年' : '月'}',
+                                  style: unitStyle,
+                                ),
+                            ],
                           ),
-                      ],
-                    ),
-                    if (saveLabel != null)
-                      Text(
-                        saveLabel,
-                        style: AppType.caption.copyWith(color: palette.success),
-                      ),
-                  ] else
-                    Text(
-                      priceFallback,
-                      style: AppType.body.copyWith(color: palette.muted),
-                    ),
-                ],
-              );
+                        ),
+                        if (saveLabel != null)
+                          Text(
+                            saveLabel,
+                            style: AppType.caption.copyWith(
+                              color: palette.success,
+                            ),
+                          ),
+                      ] else
+                        Text(priceFallback, style: unitStyle),
+                    ],
+                  );
 
               final quotaStyle = AppType.caption
                   .merge(AppType.tabular)
@@ -1185,24 +1369,82 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
                 );
               }
 
+              Widget header;
+              if (!widget.stacked) {
+                header = Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: AppSpace.s4,
+                  children: [
+                    nameWidget,
+                    buildPrice(alignment: AlignmentDirectional.centerStart),
+                  ],
+                );
+              } else {
+                header = LayoutBuilder(
+                  builder: (context, constraints) {
+                    final nameWidth =
+                        _measureText(context, name, AppType.strong) +
+                        (badgeText == null
+                            ? 0
+                            : AppSpace.s8 +
+                                  _measureText(
+                                    context,
+                                    badgeText,
+                                    AppType.label,
+                                  ) +
+                                  AppSpace.s8);
+                    final priceWidth = knownPrice != null
+                        ? _measureText(context, knownPrice, priceStyle) +
+                              (store == null
+                                  ? AppSpace.s4 +
+                                        _measureText(
+                                          context,
+                                          '/${widget.yearly ? '年' : '月'}',
+                                          unitStyle,
+                                        )
+                                  : 0) +
+                              (saveLabel == null
+                                  ? 0
+                                  : AppSpace.s4 +
+                                        _measureText(
+                                          context,
+                                          saveLabel,
+                                          AppType.caption,
+                                        ))
+                        : _measureText(context, priceFallback, unitStyle);
+                    final fitsInline =
+                        nameWidth + AppSpace.s12 + priceWidth <=
+                        constraints.maxWidth;
+                    if (fitsInline) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        spacing: AppSpace.s12,
+                        children: [
+                          Expanded(child: nameWidget),
+                          buildPrice(alignment: AlignmentDirectional.centerEnd),
+                        ],
+                      );
+                    }
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: AppSpace.s4,
+                      children: [
+                        nameWidget,
+                        buildPrice(alignment: AlignmentDirectional.centerStart),
+                      ],
+                    );
+                  },
+                );
+              }
+
               return Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 spacing: AppSpace.s4,
                 children: [
-                  if (widget.stacked)
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      spacing: AppSpace.s12,
-                      children: [
-                        Expanded(child: nameWidget),
-                        priceWidget,
-                      ],
-                    )
-                  else ...[
-                    nameWidget,
-                    priceWidget,
-                  ],
+                  header,
                   if (plan != null) ...[
                     quotaLine(
                       '联想',

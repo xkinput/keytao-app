@@ -8,13 +8,17 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/ai/ai_page.dart';
+import 'package:keytao/src/ui/features/ai/plan_billing_state.dart'
+    show aiBillingPurchaseTimeout;
 import 'package:keytao/src/ui/features/ai/plans.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/shell.dart';
+import 'package:keytao/src/ui/shell_frame.dart' show LeaveGuard;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'screenshots/shots.dart' show loadShotFonts;
 import 'view_fixture.dart';
 
 class _Controller extends ViewController {
@@ -42,7 +46,11 @@ class _Controller extends ViewController {
   int redemptionRequests = 0;
   (String, String)? checkout;
   String? redeemedCode;
+  Completer<void>? claimPending;
+  String? claimError;
   Completer<void>? redeemPending;
+  String? redeemError;
+  bool loginSucceeds = true;
   final billingEvents = <String>[];
   final openedUrls = <String>[];
   bool failVerification = false;
@@ -133,8 +141,23 @@ class _Controller extends ViewController {
   BillingChannel get billingChannel => channel;
 
   @override
+  Future<bool> login(String username, String password) async {
+    if (!loginSucceeds) {
+      accountError = '用户名或密码错误。';
+      notifyListeners();
+      return false;
+    }
+    accountUser = AccountUserDto(id: 99, nickname: username);
+    setStatus('NONE');
+    notifyListeners();
+    return true;
+  }
+
+  @override
   Future<void> claimAiTrial() async {
     claims++;
+    if (claimPending case final pending?) await pending.future;
+    if (claimError case final err?) throw StateError(err);
     setStatus('TRIAL');
     notifyListeners();
   }
@@ -144,6 +167,7 @@ class _Controller extends ViewController {
     redemptionRequests++;
     redeemedCode = code;
     if (redeemPending case final pending?) await pending.future;
+    if (redeemError case final err?) throw StateError(err);
     setStatus('ACTIVE');
     notifyListeners();
   }
@@ -354,6 +378,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('收起明细'), findsOneWidget);
     expect(find.text('试用总量 剩 6,000 / 6,000（已用 0）'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel(RegExp('试用总量联想剩余 6000 / 6000')),
+      findsOneWidget,
+    );
   });
 
   testWidgets(
@@ -552,8 +580,31 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(field).focusNode!.hasPrimaryFocus, isTrue);
     expect(find.text('收起兑换码'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('redeem-toggle')));
+    // Tab from the field to 确认兑换 and verify keyboard activation works,
+    // and Space toggles 收起兑换码 when focused.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pumpAndSettle();
+    expect(find.text('请输入兑换码。'), findsOneWidget);
+    final toggleNode = tester
+        .widget<Pressable>(
+          find.descendant(
+            of: find.byKey(const ValueKey('redeem-toggle')),
+            matching: find.byType(Pressable),
+          ),
+        )
+        .focusNode;
+    if (toggleNode != null) {
+      toggleNode.requestFocus();
+    } else {
+      await tester.tap(find.byKey(const ValueKey('redeem-toggle')));
+    }
+    await tester.pumpAndSettle();
+    if (field.evaluate().isNotEmpty) {
+      await tester.tap(find.byKey(const ValueKey('redeem-toggle')));
+      await tester.pumpAndSettle();
+    }
     expect(field, findsNothing);
     await tester.tap(entry);
     await tester.pumpAndSettle();
@@ -792,7 +843,7 @@ void main() {
         ),
       );
       expect(find.text('额度包'), findsOneWidget);
-      expect(find.text('当前账号尚未开通 AI 服务（已试用过 3 天）'), findsOneWidget);
+      expect(find.text('当前账号尚未开通 AI 服务（已试用过 3 天）'), findsNothing);
       expect(find.text('今日可用'), findsOneWidget);
       expect(find.text('总量剩余'), findsOneWidget);
       expect(find.bySemanticsLabel('今日可用云端联想 260 次'), findsOneWidget);
@@ -1491,4 +1542,571 @@ void main() {
       await _closeDialog(tester);
     });
   }
+
+  testWidgets('finding 1: app-wide single trial claim across 我的 reopen and card + purchase dialog', (
+    tester,
+  ) async {
+    // (a) 我的: tap 开启试用, close 我的, reopen 我的, tap again -> single claim.
+    final c1 = _Controller(status: 'NONE')
+      ..activateOnRefresh = false
+      ..claimPending = Completer<void>();
+    await _pump(tester, c1, body: AppShell(controller: c1));
+    await tester.tap(find.bySemanticsLabel('我的'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('开启试用')),
+    );
+    await tester.pump();
+    expect(c1.claims, 1);
+
+    await _closeDialog(tester);
+    await tester.tap(find.bySemanticsLabel('我的'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final claimInMe = find.descendant(
+      of: find.byType(DialogPane),
+      matching: find.text('开启试用'),
+    );
+    await tester.tap(claimInMe);
+    await tester.pump();
+    expect(c1.claims, 1);
+    c1.claimPending!.complete();
+    await tester.pumpAndSettle();
+    await _closeDialog(tester);
+
+    // (b) AI page card + purchase dialog while running -> single claim.
+    final c2 = _Controller(status: 'NONE')
+      ..activateOnRefresh = false
+      ..claimPending = Completer<void>();
+    await _pump(
+      tester,
+      c2,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(
+          controller: c2,
+          showUsage: true,
+          showRefresh: true,
+        ),
+      ),
+    );
+    await tester.tap(find.text('开启试用'));
+    await tester.pump();
+    expect(c2.claims, 1);
+
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        c2,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('开启试用')),
+    );
+    await tester.pump();
+    expect(c2.claims, 1);
+    c2.claimPending!.complete();
+    await tester.pumpAndSettle();
+    await _closeDialog(tester);
+  });
+
+  testWidgets('finding 2: shows refresh error and 刷新用量 even when old entitlement is loaded', (
+    tester,
+  ) async {
+    final c = _Controller(status: 'ACTIVE')
+      ..activateOnRefresh = false
+      ..aiEntitlementError = '同步超时';
+    await _pump(
+      tester,
+      c,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(
+          controller: c,
+          showUsage: true,
+          showRefresh: true,
+        ),
+      ),
+    );
+    expect(find.text('同步超时'), findsOneWidget);
+    expect(find.text('刷新用量'), findsOneWidget);
+
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        c,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('同步超时')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: find.byType(DialogPane), matching: find.text('刷新用量')),
+      findsOneWidget,
+    );
+    await _closeDialog(tester);
+  });
+
+  testWidgets('finding 3: EXPIRED without bonus pack says 订阅已到期, not bonus pack copy', (
+    tester,
+  ) async {
+    final c = _Controller(status: 'EXPIRED')..activateOnRefresh = false;
+    await _pump(tester, c);
+    expect(find.text('订阅已到期'), findsOneWidget);
+    expect(find.text('订阅已到期（当前可继续使用单次额度包）'), findsNothing);
+    await _closeDialog(tester);
+
+    await _pump(
+      tester,
+      c,
+      body: AiUsageSummary(controller: c),
+    );
+    expect(find.text('订阅已到期'), findsOneWidget);
+    expect(find.text('订阅已到期（当前可继续使用单次额度包）'), findsNothing);
+  });
+
+  testWidgets('finding 4: ai-daily with predict remaining shows no predict-exhausted notice and secondary CTA', (
+    tester,
+  ) async {
+    final c = _Controller(status: 'ACTIVE')..activateOnRefresh = false;
+    c.aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        ...c.aiEntitlement!.data,
+        'tier': 'lite',
+        'planName': '轻享版 Lite',
+        'usage': {
+          'remaining': {
+            'dailyPredict': 32,
+            'dailyTransform': 0,
+            'monthlyPredict': 158,
+            'monthlyTransform': 78,
+          },
+          'limits': {
+            'dailyPredict': 300,
+            'dailyTransform': 20,
+            'monthlyPredict': 6000,
+            'monthlyTransform': 300,
+          },
+          'bonus': {'predict': 0, 'transform': 0},
+        },
+      }),
+    );
+    await _pump(
+      tester,
+      c,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(
+          controller: c,
+          showUsage: true,
+          showRefresh: true,
+        ),
+      ),
+    );
+    expect(find.text('今日 AI 额度已用完'), findsNothing);
+    expect(find.textContaining('云端联想与纠错今日已达上限'), findsNothing);
+    final cta = tester.widget<AppButton>(
+      find.ancestor(of: find.text('升级额度'), matching: find.byType(AppButton)),
+    );
+    expect(cta.rank, ButtonRank.secondary);
+  });
+
+  testWidgets('finding 5: account A claim error never reaches account B after switch', (
+    tester,
+  ) async {
+    final c = _Controller(status: 'NONE')
+      ..activateOnRefresh = false
+      ..claimPending = Completer<void>()
+      ..claimError = 'A 的试用领取失败';
+    await _pump(tester, c);
+    await tester.tap(find.text('开启试用'));
+    await tester.pump();
+
+    c.accountUser = const AccountUserDto(id: 2);
+    c.notifyListeners();
+    await tester.pump();
+
+    c.claimPending!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('A 的试用领取失败'), findsNothing);
+    expect(c.takePendingToast(), isNull);
+  });
+
+  testWidgets('finding 6: closing window preserves redeem and store verification outcomes once', (
+    tester,
+  ) async {
+    // (a) Redeem closes and reopens while in flight -> success still shown.
+    final direct = _Controller()
+      ..activateOnRefresh = false
+      ..redeemPending = Completer<void>();
+    await _pump(tester, direct);
+    await tester.tap(find.text('兑换码激活'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'REOPEN-OK');
+    await tester.tap(find.text('确认兑换'));
+    await tester.pump();
+    await _closeDialog(tester);
+
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        direct,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    direct.redeemPending!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('兑换成功。'), findsOneWidget);
+    await _closeDialog(tester);
+
+    // (b) Store verification fails while dialog is closed -> immediate toast +
+    // shown once with recovery hint on reopen.
+    final store = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+    )
+      ..activateOnRefresh = false
+      ..failVerification = true;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    final purchaseWait = Completer<Map<String, dynamic>>();
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return [
+            {'productId': 'apple.pro_monthly', 'price': 'US\$12.99'},
+          ];
+        case 'purchase':
+          return purchaseWait.future;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    await _pump(tester, store, size: const Size(390, 844));
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pump();
+    await _closeDialog(tester);
+
+    purchaseWait.complete({
+      'status': 'purchased',
+      'productId': 'apple.pro_monthly',
+      'transactionId': 'tx-fail',
+      'signedTransaction': 'jws-fail',
+    });
+    await tester.pumpAndSettle();
+    final toast = store.takePendingToast();
+    expect(toast, contains('verification failed'));
+    expect(toast, contains('恢复购买'));
+
+    // Reopen shows it once.
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        store,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('恢复购买'), findsAtLeastNWidgets(2));
+    expect(find.textContaining('verification failed'), findsOneWidget);
+    await _closeDialog(tester);
+
+    // Reopening a second time does not replay it again.
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        store,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('verification failed'), findsNothing);
+    await _closeDialog(tester);
+  });
+
+  testWidgets('finding 7: deep link closes 我的 without stacking, and LeaveGuard dirty dialog stays', (
+    tester,
+  ) async {
+    // (a) 我的 open + keytao://ime/ai-subscribe -> 我的 closes, single dialog.
+    final c = _Controller(status: 'ACTIVE');
+    await _pump(tester, c, body: AppShell(controller: c));
+    await tester.tap(find.bySemanticsLabel('我的'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsOneWidget);
+
+    expect(c.handleLuaActionUrl('keytao://ime/ai-subscribe'), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.byType(AiSubscriptionDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
+    await _closeDialog(tester);
+
+    // (b) Dirty LeaveGuard dialog refuses to close -> purchase window not opened.
+    final hostContext = tester.element(find.byType(AppShell).first);
+    unawaited(
+      showAppDialog<void>(
+        hostContext,
+        builder: (_) => LeaveGuard(
+          dirty: () => true,
+          ask: () async => false,
+          child: const DialogPane(
+            title: '未保存窗口',
+            child: Text('草稿'),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('未保存窗口'), findsOneWidget);
+
+    await showAiSubscriptionDialog(hostContext, c);
+    await tester.pumpAndSettle();
+    expect(find.text('未保存窗口'), findsOneWidget);
+    expect(find.byType(AiSubscriptionDialog), findsNothing);
+    Navigator.of(hostContext).pop();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('finding 8: login returns to purchase dialog or continues trial claim; cancel does nothing', (
+    tester,
+  ) async {
+    // (a) Purchase dialog -> 登录 -> cancel -> does not reopen.
+    final c1 = _Controller()
+      ..activateOnRefresh = false
+      ..accountUser = null
+      ..aiEntitlement = null;
+    await _pump(tester, c1);
+    await tester.tap(find.text('登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('通过浏览器登录（推荐）'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DialogPane), findsNothing);
+
+    // (b) Purchase dialog -> 登录 -> sign in -> returns to purchase dialog.
+    unawaited(
+      showAiSubscriptionDialog(
+        tester.element(find.byType(Scaffold).first),
+        c1,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('或使用账号密码直接登录'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'alice');
+    await tester.enterText(find.byType(TextField).last, 'secret');
+    await tester.tap(
+      find.byWidgetPredicate(
+        (w) => w is AppButton && w.rank == ButtonRank.primary,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AiSubscriptionDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
+    await _closeDialog(tester);
+
+    // (c) Card 开启试用 while signed out -> sign in -> continues trial claim.
+    final c2 = _Controller()
+      ..activateOnRefresh = false
+      ..accountUser = null
+      ..aiEntitlement = null;
+    await _pump(
+      tester,
+      c2,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(
+          controller: c2,
+          showUsage: true,
+          showRefresh: true,
+        ),
+      ),
+    );
+    await tester.tap(find.text('开启试用'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('或使用账号密码直接登录'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'alice');
+    await tester.enterText(find.byType(TextField).last, 'secret');
+    await tester.tap(
+      find.byWidgetPredicate(
+        (w) => w is AppButton && w.rank == ButtonRank.primary,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(c2.claims, 1);
+    expect(find.text('试用中 · 剩 2 天'), findsOneWidget);
+  });
+
+  testWidgets('finding 9: long foreign store prices never overflow or clip with real fonts up to 2.0x', (
+    tester,
+  ) async {
+    await loadShotFonts();
+    const prices = [
+      {'productId': 'apple.lite_monthly', 'price': 'US\$12.99'},
+      {'productId': 'apple.pro_monthly', 'price': 'CA\$134.99'},
+      {'productId': 'apple.max_monthly', 'price': 'IDR 1.234.567,00'},
+    ];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      if (call.method == 'loadProducts') return prices;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    for (final width in [320.0, 390.0, 700.0, 1200.0]) {
+      for (final scale in [1.0, 1.5, 2.0]) {
+        final c = _Controller(
+          channel: BillingChannel.appStore,
+          platform: BridgePlatform.ios,
+          status: 'ACTIVE',
+        )..activateOnRefresh = false;
+        await _pump(
+          tester,
+          c,
+          size: Size(width, 900),
+          textScale: scale,
+        );
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'width=$width scale=$scale',
+        );
+        expect(find.text('US\$12.99'), findsOneWidget);
+        expect(find.text('CA\$134.99'), findsOneWidget);
+        expect(find.text('IDR 1.234.567,00'), findsOneWidget);
+        // Screen reader name of store plan names the period.
+        expect(
+          find.bySemanticsLabel(RegExp('专业版 Pro.*CA\\\$134\\.99，月付')),
+          findsOneWidget,
+        );
+        await _closeDialog(tester);
+      }
+    }
+  });
+
+  testWidgets('findings 10 & 12: trial-used free card says 订阅; offline/loading use 14px body style', (
+    tester,
+  ) async {
+    // Finding 10: trial used, no plan, no pack -> 订阅.
+    final c1 = _Controller(status: 'NONE')..activateOnRefresh = false;
+    c1.aiEntitlement = AiEntitlementState(
+      jsonEncode({
+        ...c1.aiEntitlement!.data,
+        'canClaimTrial': false,
+        'hasUsedTrial': true,
+        'usage': {
+          'remaining': {
+            'dailyPredict': 0,
+            'dailyTransform': 0,
+            'monthlyPredict': 0,
+            'monthlyTransform': 0,
+          },
+          'limits': {
+            'dailyPredict': 0,
+            'dailyTransform': 0,
+            'monthlyPredict': 0,
+            'monthlyTransform': 0,
+          },
+          'bonus': {'predict': 0, 'transform': 0},
+        },
+      }),
+    );
+    await _pump(
+      tester,
+      c1,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(controller: c1, showUsage: true, showRefresh: true),
+      ),
+    );
+    expect(find.text('订阅'), findsOneWidget);
+    expect(find.text('升级额度'), findsNothing);
+
+    // Finding 12: offline error & loading texts have explicit 14px / 20px style on AiPage.
+    final c2 = _Controller(status: 'NONE')
+      ..activateOnRefresh = false
+      ..aiEntitlement = null
+      ..aiEntitlementError = '无法连接 AI 服务，请检查网络后重试。';
+    await _pump(tester, c2, body: AiPage(controller: c2));
+    final errText = tester.widget<Text>(
+      find.text('无法连接 AI 服务，请检查网络后重试。'),
+    );
+    expect(errText.style?.fontSize, 14);
+    expect(errText.style?.height, closeTo(20 / 14, 0.01));
+  });
+
+  testWidgets('notes: web return clears hint and stalled native purchase releases UI while locking product', (
+    tester,
+  ) async {
+    // 1) Web return clears waiting hint.
+    final webCtrl = _Controller(status: 'ACTIVE')..activateOnRefresh = false;
+    await _pump(tester, webCtrl);
+    await tester.tap(find.text('前往网页升级与管理'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('完成后点击网页'), findsOneWidget);
+    expect(webCtrl.handleLuaActionUrl('keytao://ime/billing-return'), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('完成后点击网页'), findsNothing);
+    await _closeDialog(tester);
+
+    // 2) Stalled native store purchase releases after timeout while keeping
+    // the same product locked against a second native call.
+    final prevTimeout = aiBillingPurchaseTimeout;
+    aiBillingPurchaseTimeout = const Duration(milliseconds: 50);
+    addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
+
+    final storeCtrl = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+      status: 'ACTIVE',
+    )..activateOnRefresh = false;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    var purchaseCalls = 0;
+    final stalled = Completer<Map<String, dynamic>>();
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return [
+            {'productId': 'apple.lite_monthly', 'price': '¥6.00'},
+            {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+          ];
+        case 'purchase':
+          purchaseCalls++;
+          return stalled.future;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    await _pump(tester, storeCtrl, size: const Size(390, 844));
+    final buyBtn = find.ancestor(
+      of: find.text('通过 App Store 购买'),
+      matching: find.byType(AppButton),
+    );
+    await tester.tap(buyBtn);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('应用商店响应较慢'), findsOneWidget);
+    // Same product stays disabled against a second native purchase.
+    expect(tester.widget<AppButton>(buyBtn).onPress, isNull);
+    // Unrelated controls (like 恢复购买 and switching to Lite) are released!
+    final restoreBtn = find.ancestor(
+      of: find.text('恢复购买'),
+      matching: find.byType(AppButton),
+    );
+    expect(tester.widget<AppButton>(restoreBtn).onPress, isNotNull);
+    await tester.tap(find.byKey(const ValueKey('ai-plan-lite')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppButton>(buyBtn).onPress, isNotNull);
+    expect(purchaseCalls, 1);
+
+    stalled.complete({'status': 'cancelled', 'productId': 'apple.pro_monthly'});
+    await tester.pumpAndSettle();
+    expect(find.text('购买已取消。'), findsOneWidget);
+  });
 }

@@ -51,12 +51,15 @@ String aiPlanStatusHeader(AiEntitlementState entitlement) {
     }
     return '${aiPlanDisplayName(entitlement)} · 已订阅';
   }
-  if (entitlement.canClaimTrial) {
-    return '可领取 ${entitlement.trialDays} 天免费试用（当前可直接使用单次额度包）';
+  if (entitlement.hasBonusQuota || entitlement.hasBonusHistory) {
+    if (entitlement.canClaimTrial) {
+      return '可领取 ${entitlement.trialDays} 天免费试用（当前可直接使用单次额度包）';
+    }
+    if (entitlement.expired) {
+      return '订阅已到期（当前可继续使用单次额度包）';
+    }
   }
-  if (entitlement.expired) {
-    return '订阅已到期（当前可继续使用单次额度包）';
-  }
+  if (entitlement.expired) return '订阅已到期';
   if (entitlement.hasUsedTrial) {
     return '当前账号尚未开通 AI 服务（已试用过 ${entitlement.trialDays} 天）';
   }
@@ -157,6 +160,7 @@ class AiUsageMeters extends StatelessWidget {
       rows: [
         _MeterMetric(
           label: '云端联想',
+          shortLabel: '联想',
           available: entitlement.todayAvailablePredict,
           planRemaining: entitlement.effectiveDailyPredictPlan,
           planLimit: hasPlan ? entitlement.dailyPredictLimit : 0,
@@ -165,6 +169,9 @@ class AiUsageMeters extends StatelessWidget {
           bonusUsed: entitlement.bonusPredictUsed,
           semanticsLabel:
               '今日可用云端联想 ${aiFormatCount(context, entitlement.todayAvailablePredict)} 次',
+          limitSemanticsLabel: hasPlan && entitlement.dailyPredictLimit > 0
+              ? '今日联想剩余 ${entitlement.dailyPredictRemaining} / ${entitlement.dailyPredictLimit}'
+              : null,
           exhaustedMessage: exhaustedHint(
             period: '今日',
             shortLabel: '联想',
@@ -175,6 +182,7 @@ class AiUsageMeters extends StatelessWidget {
         ),
         _MeterMetric(
           label: '润色与翻译',
+          shortLabel: '润色',
           available: entitlement.todayAvailableTransform,
           planRemaining: entitlement.effectiveDailyTransformPlan,
           planLimit: hasPlan ? entitlement.dailyTransformLimit : 0,
@@ -183,6 +191,9 @@ class AiUsageMeters extends StatelessWidget {
           bonusUsed: entitlement.bonusTransformUsed,
           semanticsLabel:
               '今日可用润色与翻译 ${aiFormatCount(context, entitlement.todayAvailableTransform)} 次',
+          limitSemanticsLabel: hasPlan && entitlement.dailyTransformLimit > 0
+              ? '今日润色剩余 ${entitlement.dailyTransformRemaining} / ${entitlement.dailyTransformLimit}'
+              : null,
           exhaustedMessage: exhaustedHint(
             period: '今日',
             shortLabel: '润色',
@@ -204,6 +215,7 @@ class AiUsageMeters extends StatelessWidget {
       rows: [
         _MeterMetric(
           label: '云端联想',
+          shortLabel: '联想',
           available: entitlement.totalAvailablePredict,
           planRemaining: hasPlan ? entitlement.monthlyPredictRemaining : 0,
           planLimit: hasPlan ? entitlement.monthlyPredictLimit : 0,
@@ -212,6 +224,9 @@ class AiUsageMeters extends StatelessWidget {
           bonusUsed: entitlement.bonusPredictUsed,
           semanticsLabel:
               '总量剩余云端联想 ${aiFormatCount(context, entitlement.totalAvailablePredict)} 次',
+          limitSemanticsLabel: hasPlan && entitlement.monthlyPredictLimit > 0
+              ? '${entitlement.trial ? '试用总量' : '本月'}联想剩余 ${entitlement.monthlyPredictRemaining} / ${entitlement.monthlyPredictLimit}'
+              : null,
           exhaustedMessage: exhaustedHint(
             period: entitlement.trial ? '试用总量' : '本月',
             shortLabel: '联想',
@@ -222,6 +237,7 @@ class AiUsageMeters extends StatelessWidget {
         ),
         _MeterMetric(
           label: '润色与翻译',
+          shortLabel: '润色',
           available: entitlement.totalAvailableTransform,
           planRemaining: hasPlan ? entitlement.monthlyTransformRemaining : 0,
           planLimit: hasPlan ? entitlement.monthlyTransformLimit : 0,
@@ -230,6 +246,9 @@ class AiUsageMeters extends StatelessWidget {
           bonusUsed: entitlement.bonusTransformUsed,
           semanticsLabel:
               '总量剩余润色与翻译 ${aiFormatCount(context, entitlement.totalAvailableTransform)} 次',
+          limitSemanticsLabel: hasPlan && entitlement.monthlyTransformLimit > 0
+              ? '${entitlement.trial ? '试用总量' : '本月'}润色剩余 ${entitlement.monthlyTransformRemaining} / ${entitlement.monthlyTransformLimit}'
+              : null,
           exhaustedMessage: exhaustedHint(
             period: entitlement.trial ? '试用总量' : '本月',
             shortLabel: '润色',
@@ -273,6 +292,7 @@ class AiUsageMeters extends StatelessWidget {
 class _MeterMetric {
   const _MeterMetric({
     required this.label,
+    required this.shortLabel,
     required this.available,
     required this.planRemaining,
     required this.planLimit,
@@ -280,10 +300,12 @@ class _MeterMetric {
     required this.bonusRemaining,
     required this.bonusUsed,
     required this.semanticsLabel,
+    required this.limitSemanticsLabel,
     required this.exhaustedMessage,
   });
 
   final String label;
+  final String shortLabel;
   final int available;
   final int planRemaining;
   final int planLimit;
@@ -291,6 +313,7 @@ class _MeterMetric {
   final int bonusRemaining;
   final int bonusUsed;
   final String semanticsLabel;
+  final String? limitSemanticsLabel;
   final String? exhaustedMessage;
 
   double get ratio {
@@ -429,12 +452,16 @@ class _MeterRow extends StatelessWidget {
         ),
         if (expanded) ...[
           if (metric.planLimit > 0)
-            Text(
-              '${metric.planLabel} 剩 ${aiFormatCount(context, metric.planRemaining)} / '
-              '${aiFormatCount(context, metric.planLimit)}（已用 ${aiFormatCount(context, planUsed)}）',
-              style: AppType.caption
-                  .merge(AppType.tabular)
-                  .copyWith(color: palette.muted),
+            Semantics(
+              container: true,
+              label: metric.limitSemanticsLabel,
+              child: Text(
+                '${metric.planLabel} 剩 ${aiFormatCount(context, metric.planRemaining)} / '
+                '${aiFormatCount(context, metric.planLimit)}（已用 ${aiFormatCount(context, planUsed)}）',
+                style: AppType.caption
+                    .merge(AppType.tabular)
+                    .copyWith(color: palette.muted),
+              ),
             ),
           if (metric.bonusRemaining > 0 || metric.bonusUsed > 0)
             Text(

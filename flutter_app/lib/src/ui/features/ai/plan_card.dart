@@ -6,6 +6,7 @@ import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../account/login.dart';
+import 'plan_billing_state.dart';
 import 'plan_usage.dart';
 import 'purchase_dialog.dart';
 
@@ -29,16 +30,78 @@ class AiCurrentPlanCard extends StatefulWidget {
 class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
   bool _expanded = false;
   bool _refreshing = false;
-  bool _claiming = false;
-  String? _claimError;
+  Object? _account;
+  (Tone, String)? _cardOutcome;
+  bool _checkedPendingInModal = false;
 
   AppController get c => widget.controller;
+  AiBillingFlight get _flight => aiBillingFlightOf(c);
+  bool get _claiming =>
+      _flight.action == AiBillingAction.trial || c.claimingAiTrial;
+
+  @override
+  void initState() {
+    super.initState();
+    _account = c.accountUser?.id;
+    c.addListener(_onControllerChanged);
+    _flight.listeners.add(_onFlightChanged);
+    _flight.onCardOutcome = _handleCardOutcome;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_checkedPendingInModal &&
+        context.findAncestorWidgetOfExactType<DialogPane>() != null) {
+      _checkedPendingInModal = true;
+      final queued = _flight.takePendingOutcome(c.accountUser?.id);
+      if (queued != null) {
+        _cardOutcome = (queued.tone, queued.message);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    c.removeListener(_onControllerChanged);
+    _flight.listeners.remove(_onFlightChanged);
+    if (_flight.onCardOutcome == _handleCardOutcome) {
+      _flight.onCardOutcome = null;
+    }
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    final current = c.accountUser?.id;
+    if (_account != current) {
+      _account = current;
+      _flight.clearForeignOutcome(current);
+      if (_cardOutcome != null && mounted) {
+        setState(() => _cardOutcome = null);
+      }
+    }
+  }
+
+  void _onFlightChanged() {
+    if (mounted) setState(() {});
+  }
+
+  bool _handleCardOutcome(AiBillingOutcome outcome) {
+    if (!mounted) return false;
+    if (outcome.isToast) {
+      showToast(context, outcome.message);
+      setState(() => _cardOutcome = null);
+      return true;
+    }
+    setState(() => _cardOutcome = (outcome.tone, outcome.message));
+    return true;
+  }
 
   Future<void> _refresh() async {
     if (_refreshing) return;
     setState(() {
       _refreshing = true;
-      _claimError = null;
+      _cardOutcome = null;
     });
     try {
       await c.refreshAiEntitlement();
@@ -49,20 +112,8 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
 
   Future<void> _claimTrial() async {
     if (_claiming) return;
-    final account = c.accountUser?.id;
-    setState(() {
-      _claiming = true;
-      _claimError = null;
-    });
-    try {
-      await c.claimAiTrial();
-    } catch (error) {
-      if (mounted && account == c.accountUser?.id) {
-        setState(() => _claimError = errorText(error));
-      }
-    } finally {
-      if (mounted) setState(() => _claiming = false);
-    }
+    setState(() => _cardOutcome = null);
+    await runAiTrialClaim(c, fromCard: true);
   }
 
   void _openLogin(BuildContext context) {
@@ -71,7 +122,13 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
     if (inPopup) {
       Navigator.of(context).popUntil((route) => route is! PopupRoute);
     }
-    unawaited(showAccountDialog(host, c));
+    unawaited(
+      showAccountDialog(
+        host,
+        c,
+        onSignedIn: () => unawaited(runAiTrialClaim(c, fromCard: true)),
+      ),
+    );
   }
 
   void _openSubscription(
@@ -94,9 +151,21 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
       final loading =
           (signedIn && entitlement == null && entitlementError == null) ||
           (_claiming && hero);
-      final failed =
+      final failedWithoutData =
           signedIn && entitlement == null && entitlementError != null;
-      final notice = c.aiQuotaNotice;
+      final refreshFailedWithData =
+          signedIn && entitlement != null && entitlementError != null;
+      final rawNotice = c.aiQuotaNotice;
+      // Only show the cloud-prediction quota notice when prediction itself is
+      // unavailable or the plan is inactive. When prediction still has quota
+      // left (e.g. ai-daily with only transform at 0), do not claim prediction
+      // is exhausted.
+      final cardNotice =
+          rawNotice != null &&
+              entitlement != null &&
+              (!entitlement.active || !entitlement.canUsePredict)
+          ? rawNotice
+          : null;
       final hasMeters = widget.showUsage && aiHasUsageMeters(entitlement);
 
       return LayoutBuilder(
@@ -104,15 +173,19 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
           final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
           final inlineNotice =
               !loading &&
-              !failed &&
-              notice != null &&
+              !failedWithoutData &&
+              cardNotice != null &&
               constraints.maxWidth / scale >= 310;
           final stackedNotice =
-              !loading && !failed && notice != null && !inlineNotice;
+              !loading && !failedWithoutData && cardNotice != null && !inlineNotice;
 
           final trailing = <Widget>[
-            if (inlineNotice) StatusDot(notice.title, tone: Tone.warning),
-            if (hero && widget.showRefresh && signedIn && !loading && !failed)
+            if (inlineNotice) StatusDot(cardNotice.title, tone: Tone.warning),
+            if (hero &&
+                widget.showRefresh &&
+                signedIn &&
+                !loading &&
+                !failedWithoutData)
               AppIconButton(
                 AppIcons.refresh,
                 label: '刷新额度',
@@ -138,7 +211,12 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                             size: AppIconSize.normal,
                             color: palette.muted,
                           ),
-                          const Expanded(child: Text('正在读取 AI 用量…')),
+                          Expanded(
+                            child: Text(
+                              '正在读取 AI 用量…',
+                              style: AppType.body.copyWith(color: palette.ink),
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -157,7 +235,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                 : PageSection(title: '当前计划', children: [body]);
           }
 
-          if (failed) {
+          if (failedWithoutData) {
             final body = Builder(
               builder: (context) {
                 final palette = AppPalette.of(context);
@@ -173,7 +251,12 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                           size: AppIconSize.normal,
                           color: palette.muted,
                         ),
-                        Expanded(child: Text(entitlementError)),
+                        Expanded(
+                          child: Text(
+                            entitlementError,
+                            style: AppType.body.copyWith(color: palette.ink),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -203,23 +286,23 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
           final calm =
               signedIn &&
               entitlement != null &&
-              (entitlement.unlimited ||
-                  (hasMeters &&
-                      notice == null &&
-                      entitlement.canUsePredict &&
-                      entitlement.canUseTransform));
+              (entitlement.unlimited || (hasMeters && cardNotice == null));
 
-          final ctaLabel = !signedIn || canDirectClaim
-              ? '开启试用'
-              : entitlement!.unlimited
-              ? '查看'
-              : notice != null && !hasMeters
-              ? '继续订阅使用'
-              : notice != null || !entitlement.canUseTransform
-              ? '升级额度'
-              : entitlement.active
-              ? '升级'
-              : '订阅';
+          final String ctaLabel;
+          if (!signedIn || canDirectClaim) {
+            ctaLabel = '开启试用';
+          } else if (entitlement!.unlimited) {
+            ctaLabel = '查看';
+          } else if (!hasMeters) {
+            ctaLabel = cardNotice != null ? '继续订阅使用' : '订阅';
+          } else if (cardNotice != null ||
+              (entitlement.active && !entitlement.canUseTransform)) {
+            ctaLabel = '升级额度';
+          } else if (entitlement.active) {
+            ctaLabel = '升级';
+          } else {
+            ctaLabel = '订阅';
+          }
 
           final VoidCallback? ctaPress = !signedIn
               ? (c.bridgeReady ? () => _openLogin(context) : null)
@@ -227,7 +310,8 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
               ? _claimTrial
               : () => _openSubscription(
                   context,
-                  reason: notice?.reason ?? AiSubscriptionEntryReason.general,
+                  reason:
+                      rawNotice?.reason ?? AiSubscriptionEntryReason.general,
                 );
 
           final cta = AppButton(
@@ -241,16 +325,36 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
             builder: (context) => _PlanLead(
               signedIn: signedIn,
               entitlement: entitlement,
-              notice: notice,
+              notice: cardNotice,
+              hasMeters: hasMeters,
             ),
           );
 
+          final refreshErrorBanner = refreshFailedWithData
+              ? NoticeBanner(
+                  tone: Tone.error,
+                  title: entitlementError,
+                  actions: [
+                    AppButton(
+                      '刷新用量',
+                      icon: AppIcons.refresh,
+                      busy: _refreshing,
+                      onPress: _refresh,
+                    ),
+                  ],
+                )
+              : null;
+
+          final outcomeBanner = _cardOutcome == null
+              ? null
+              : NoticeBanner(tone: _cardOutcome!.$1, title: _cardOutcome!.$2);
+
           if (!hasMeters) {
             final content = <Widget>[
-              if (stackedNotice) StatusDot(notice.title, tone: Tone.warning),
+              if (stackedNotice) StatusDot(cardNotice.title, tone: Tone.warning),
+              ?refreshErrorBanner,
               _LeadRow(lead: leadWidget, action: cta),
-              if (_claimError case final err?)
-                NoticeBanner(tone: Tone.error, title: err),
+              ?outcomeBanner,
             ];
             return hero
                 ? AppCard(
@@ -289,11 +393,11 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                   actions: actions,
                   children: [
                     if (stackedNotice)
-                      StatusDot(notice.title, tone: Tone.warning),
+                      StatusDot(cardNotice.title, tone: Tone.warning),
+                    ?refreshErrorBanner,
                     leadWidget,
                     meters,
-                    if (_claimError case final err?)
-                      NoticeBanner(tone: Tone.error, title: err),
+                    ?outcomeBanner,
                   ],
                 )
               : PageSection(
@@ -301,11 +405,11 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
                   trailing: trailing,
                   children: [
                     if (stackedNotice)
-                      StatusDot(notice.title, tone: Tone.warning),
+                      StatusDot(cardNotice.title, tone: Tone.warning),
+                    ?refreshErrorBanner,
                     leadWidget,
                     meters,
-                    if (_claimError case final err?)
-                      NoticeBanner(tone: Tone.error, title: err),
+                    ?outcomeBanner,
                     ActionBar(children: actions),
                   ],
                 );
@@ -320,11 +424,13 @@ class _PlanLead extends StatelessWidget {
     required this.signedIn,
     required this.entitlement,
     required this.notice,
+    required this.hasMeters,
   });
 
   final bool signedIn;
   final AiEntitlementState? entitlement;
   final AiQuotaNotice? notice;
+  final bool hasMeters;
 
   @override
   Widget build(BuildContext context) {
@@ -352,7 +458,7 @@ class _PlanLead extends StatelessWidget {
           '${entitlement!.data['trialTransformTotal']} 次润色与翻译。';
     } else if (notice != null) {
       note = notice!.detail;
-    } else if (!entitlement!.active) {
+    } else if (!hasMeters && !entitlement!.active) {
       note = aiPlanStatusHeader(entitlement!);
     } else {
       note = null;
