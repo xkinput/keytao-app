@@ -26,25 +26,30 @@ String themeHex(Object? color) => switch (color) {
 };
 
 /// Writes [value] into the light or dark layer of [source], as the core does.
-/// Null takes the value out of this layer and out of the common one.
+/// Null takes the value out of this layer and out of the common one, with the
+/// parts that are empty then: an empty part is not the same as none.
 void editThemeSource(Json source, String target, String path, Object? value) {
-  final names = path.split('.'), last = names.removeLast();
-  Json? layer(Object? root, {bool create = false}) {
-    for (final name in names) {
-      if (root is! Json) return null;
-      if (create) root[name] ??= <String, dynamic>{};
-      root = root[name];
-    }
-    return root is Json ? root : null;
-  }
-
+  final names = path.split('.');
   if (value == null) {
-    layer(source)?.remove(last);
-    layer(source[target])?.remove(last);
-  } else {
-    source[target] ??= <String, dynamic>{};
-    layer(source[target], create: true)![last] = value;
+    _remove(source, names);
+    _remove(source, [target, ...names]);
+    return;
   }
+  var layer = source;
+  for (final name in [target, ...names.take(names.length - 1)]) {
+    layer = (layer[name] ??= <String, dynamic>{}) as Json;
+  }
+  layer[names.last] = value;
+}
+
+void _remove(Json layer, List<String> names) {
+  final child = layer[names.first];
+  if (names.length > 1) {
+    if (child is! Json) return;
+    _remove(child, names.sublist(1));
+    if (child.isNotEmpty) return;
+  }
+  layer.remove(names.first);
 }
 
 Json copyJson(Json value) => jsonDecode(jsonEncode(value)) as Json;
