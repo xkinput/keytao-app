@@ -157,8 +157,7 @@ void main() {
   ) async {
     await controller.loadSchemeSyncState();
     await _pumpLibrary(tester, controller);
-    await tester.tap(segment('全部'));
-    await tester.pumpAndSettle();
+    await showAllSchemes(tester);
     expect(controller.schemeLibraryTags, SchemeLibraryTag.values.toSet());
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -388,8 +387,7 @@ void main() {
     final c = _VisibilityController(BridgePlatform.android);
     controller = c;
     await _pumpLibrary(tester, c);
-    await tester.tap(segment('全部'));
-    await tester.pumpAndSettle();
+    await showAllSchemes(tester);
     final grid = find.byKey(const ValueKey('scheme-shelf'));
     expect(
       find.descendant(of: grid, matching: schemeCard('easy_en')),
@@ -474,8 +472,7 @@ void main() {
       expect(await bundled.future, hasLength(1));
     });
     await tester.pumpAndSettle();
-    await tester.tap(segment('全部'));
-    await tester.pumpAndSettle();
+    await showAllSchemes(tester);
 
     Finder card(String key) => find.byKey(ValueKey('shelf-scheme-$key'));
     const bundledKey = 'local-bundled-luna-pinyin';

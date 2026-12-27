@@ -1001,6 +1001,25 @@ impl InstallReceipt {
         id: &str,
         host: &impl SchemeHost,
     ) -> Result<(), String> {
+        self.uninstall_isolated_inner(core, id, host, true).await
+    }
+
+    pub(crate) async fn rollback_isolated(
+        &mut self,
+        core: &Core,
+        id: &str,
+        host: &impl SchemeHost,
+    ) -> Result<(), String> {
+        self.uninstall_isolated_inner(core, id, host, false).await
+    }
+
+    async fn uninstall_isolated_inner(
+        &mut self,
+        core: &Core,
+        id: &str,
+        host: &impl SchemeHost,
+        record_usage: bool,
+    ) -> Result<(), String> {
         let root = self.root.clone();
         let active = || RuntimeDirs::active_package_key(&root).as_deref() == Some(id);
         let mut clear_active = false;
@@ -1037,7 +1056,14 @@ impl InstallReceipt {
             if moved {
                 crate::package_fs::rename(&projection, &backup).map_err(|error| error.to_string())?;
             }
-            if let Err(error) = crate::packages::uninstall_runtime(core, &root, id, || self.commit_store(false)) {
+            let uninstalled = if record_usage {
+                crate::packages::uninstall_runtime(core, &root, id, || self.commit_store(false))
+            } else {
+                crate::packages::uninstall_runtime_for_rollback(core, &root, id, || {
+                    self.commit_store(false)
+                })
+            };
+            if let Err(error) = uninstalled {
                 if moved {
                     if let Err(restore) = crate::package_fs::rename(&backup, &projection) {
                         self.pending = false;
@@ -1120,7 +1146,7 @@ impl InstallReceipt {
             } else {
                 let mut receipt = Self::new(&root)?;
                 receipt.attach_store(core, id)?;
-                receipt.uninstall_isolated(core, id, host).await?;
+                receipt.rollback_isolated(core, id, host).await?;
                 receipt.finish()
             };
             restored.map_err(|restore| format!("{error}；恢复方案包失败：{restore}"))?;

@@ -2,6 +2,7 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart' show SchemeLibraryTag;
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/package_view.dart';
@@ -109,10 +110,19 @@ Future<void> answer(WidgetTester tester, String label) async {
 /// second text.
 Finder segment(String label) => find.text(label).last;
 
-/// Turns the filter of the library off.
+/// Checks every unchecked tag chip so all groups are shown.
 Future<void> showAllSchemes(WidgetTester tester) async {
   await tester.ensureVisible(find.byKey(const ValueKey('scheme-update-button')));
   await settle(tester);
-  await tester.tap(segment('全部'));
-  await settle(tester);
+  for (final tag in SchemeLibraryTag.values) {
+    final finder = find.byKey(ValueKey('scheme-tag-${tag.name}'));
+    if (finder.evaluate().isEmpty) continue;
+    final chip = tester.widget<AppFilterChip>(finder);
+    if (!chip.selected) {
+      await tester.ensureVisible(finder);
+      await settle(tester);
+      await tester.tap(finder);
+      await settle(tester);
+    }
+  }
 }

@@ -109,6 +109,17 @@ pub fn model_enabled(root: &Path, id: &str) {
     });
 }
 
+pub fn scheme_removed(root: &Path, package: &str) {
+    update(root, |usage| {
+        let key = package.strip_prefix("builtin/").unwrap_or(package);
+        if usage.schemes.contains_key(key) {
+            return false;
+        }
+        usage.schemes.entry(key.to_owned()).or_default();
+        true
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +145,23 @@ mod tests {
         assert_eq!(usage.models["grammar"], 2);
         assert_eq!(usage.models[RERANKER_ID], 1);
         assert_eq!(usage.models[RERANKER_25M_ID], 1);
+    }
+
+    #[test]
+    fn scheme_removed_records_zero_strips_builtin_preserves_counts_and_tolerates_corrupt_file() {
+        let fixture = crate::preview::PreviewDirectory::create().unwrap();
+        let root = fixture.path();
+        activated(root, "builtin/keytao", "keytao", false);
+        scheme_removed(root, "builtin/keytao");
+        scheme_removed(root, "builtin/txjx");
+        scheme_removed(root, "local-rime-wubi86");
+        let usage: Usage = serde_json::from_slice(&fs::read(root.join(FILE)).unwrap()).unwrap();
+        assert_eq!(usage.schemes["keytao"], 1);
+        assert_eq!(usage.schemes["txjx"], 0);
+        assert_eq!(usage.schemes["local-rime-wubi86"], 0);
+
+        fs::write(root.join(FILE), b"{broken").unwrap();
+        scheme_removed(root, "xmjd");
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), b"{broken");
     }
 }

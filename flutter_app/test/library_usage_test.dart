@@ -56,7 +56,7 @@ void main() {
     () async {
       final file = File('${data.path}/.keytao-library-usage.json');
       await file.writeAsString(
-        '{"schemes":{"keytao":8},"models":{"metasequoia-4m":3}}',
+        '{"schemes":{"keytao":8,"txjx":0},"models":{"metasequoia-4m":3,"other":0}}',
       );
       api.local = deployedLocal;
       for (var restart = 0; restart < 2; restart++) {
@@ -70,6 +70,10 @@ void main() {
         await controller.refreshSchemas();
         await loaded.future.timeout(const Duration(seconds: 5));
         expect(controller.schemeUsageCount('keytao'), 8);
+        expect(controller.hasSchemeUsage('keytao'), isTrue);
+        expect(controller.schemeUsageCount('txjx'), 0);
+        expect(controller.hasSchemeUsage('txjx'), isTrue);
+        expect(controller.hasSchemeUsage('keydo'), isFalse);
         expect(controller.modelUsageCount(AppController.rerankerModelId), 3);
         expect(controller.modelUsageCount('other'), 0);
         controller.dispose();
