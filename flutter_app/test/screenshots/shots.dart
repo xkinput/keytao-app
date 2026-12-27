@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -420,6 +421,12 @@ class Shots {
   }
 
   Future<void> tap(Finder finder) async {
+    // A long list is built as it comes into view.
+    for (var end = false; finder.evaluate().isEmpty && !end;) {
+      end = scroll.pixels >= scroll.maxScrollExtent;
+      scroll.jumpTo(min(scroll.pixels + 300, scroll.maxScrollExtent));
+      await settle();
+    }
     if (finder.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(finder);
       await settle();
