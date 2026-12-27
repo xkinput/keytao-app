@@ -16,21 +16,28 @@ class AiUnverifiedPaymentBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!controller.hasUnverifiedStoreOrders) return const SizedBox.shrink();
     final flight = aiBillingFlightOf(controller);
-    final busy = flight.action != null || controller.claimingAiTrial;
-    return NoticeBanner(
-      tone: Tone.error,
-      title: '已支付的订单尚未完成验证，请点击「恢复购买」同步额度。',
-      actions: [
-        AppButton(
-          '恢复购买',
-          busy: flight.action == AiBillingAction.restore,
-          onPress: busy || flight.restoreInFlight
-              ? null
-              : () => unawaited(runAiStoreRestore(controller)),
-        ),
-      ],
+    return ListenableBuilder(
+      listenable: Listenable.merge([controller, flight]),
+      builder: (context, _) {
+        if (!controller.hasUnverifiedStoreOrders) {
+          return const SizedBox.shrink();
+        }
+        final busy = flight.action != null || controller.claimingAiTrial;
+        return NoticeBanner(
+          tone: Tone.error,
+          title: '已支付的订单尚未完成验证，请点击「恢复购买」同步额度。',
+          actions: [
+            AppButton(
+              '恢复购买',
+              busy: flight.action == AiBillingAction.restore,
+              onPress: busy || flight.restoreInFlight
+                  ? null
+                  : () => unawaited(runAiStoreRestore(controller)),
+            ),
+          ],
+        );
+      },
     );
   }
 }

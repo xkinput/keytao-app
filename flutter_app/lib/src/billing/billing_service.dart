@@ -1,9 +1,23 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show immutable;
+import 'package:flutter/foundation.dart'
+    show VoidCallback, immutable, visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../app/controller.dart' show AppController, errorText;
+
+Duration _storeRestoreTimeout = const Duration(seconds: 45);
+Duration get storeBillingRestoreTimeout => _storeRestoreTimeout;
+
+@visibleForTesting
+set storeBillingRestoreTimeout(Duration value) => _storeRestoreTimeout = value;
+
+class StoreRestoreTimeoutException extends TimeoutException {
+  StoreRestoreTimeoutException([
+    super.message = '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
+    super.duration,
+  ]);
+}
 
 enum BillingChannel {
   direct,
@@ -127,6 +141,10 @@ abstract class StoreBillingService extends BillingService {
   final MethodChannel channel;
   final String accountKey, accountArgument, productKey;
   final _verifying = <(Object, String), Future<_CompleteOutcome>>{};
+  final _verifiedOrders = <(Object, String)>{};
+  final _activeRestoreCancels = <VoidCallback>{};
+  int _restoreSeq = 0;
+  bool _disposed = false;
   bool _listening = false;
   Object? _updatesAccountId;
   String? _updatesAccountToken;
@@ -231,6 +249,11 @@ abstract class StoreBillingService extends BillingService {
 
   @override
   void dispose() {
+    _disposed = true;
+    for (final cancel in List.of(_activeRestoreCancels)) {
+      cancel();
+    }
+    _activeRestoreCancels.clear();
     if (_listening) {
       _listening = false;
       channel.setMethodCallHandler(null);
@@ -356,7 +379,14 @@ abstract class StoreBillingService extends BillingService {
   /// Restores all unfinished purchases for the signed-in account, continuing
   /// past foreign orders or per-order verification failures, and reconciles
   /// orders entered before this restore began.
-  Future<StoreRestoreReport> restorePurchasesDetailed() async {
+  ///
+  /// Bounds waiting on the store call by [timeout] (defaulting to
+  /// [storeBillingRestoreTimeout]); a late store response is still processed
+  /// for its initiating owner so no paid order is dropped.
+  Future<StoreRestoreReport> restorePurchasesDetailed({
+    Duration? timeout,
+    void Function(StoreRestoreReport report)? onLateReport,
+  }) async {
     final account = controller.accountUser?.id;
     if (account == null) throw StateError('请先登录。');
     final owner = await _resolveOwner();
@@ -366,9 +396,80 @@ abstract class StoreBillingService extends BillingService {
       }
       throw StateError('无法核对当前账号状态，请稍后重试。');
     }
+    final runId = ++_restoreSeq;
     final startedSeq = controller.unverifiedOrderSeq;
-    final rawPurchases =
-        await channel.invokeListMethod<Map>('restorePurchases') ?? [];
+    final limit = timeout ?? storeBillingRestoreTimeout;
+    final storeCall = Future<List<Map>?>.sync(
+      () => channel.invokeListMethod<Map>('restorePurchases'),
+    );
+
+    final completer = Completer<List<Map>?>();
+    var timedOut = false;
+    late final Timer timer;
+    late final VoidCallback cancelWait;
+    cancelWait = () {
+      timer.cancel();
+      _activeRestoreCancels.remove(cancelWait);
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('应用商店连接已关闭。'));
+      }
+    };
+    timer = Timer(limit, () {
+      timedOut = true;
+      _activeRestoreCancels.remove(cancelWait);
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StoreRestoreTimeoutException(
+            '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
+            limit,
+          ),
+        );
+      }
+    });
+    _activeRestoreCancels.add(cancelWait);
+
+    unawaited(
+      storeCall.then(
+        (raw) {
+          timer.cancel();
+          _activeRestoreCancels.remove(cancelWait);
+          if (!timedOut) {
+            if (!completer.isCompleted) completer.complete(raw);
+            return;
+          }
+          unawaited(
+            _processLateRestore(
+              raw ?? const [],
+              owner: owner,
+              startedSeq: startedSeq,
+              runId: runId,
+              onLateReport: onLateReport,
+            ),
+          );
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          timer.cancel();
+          _activeRestoreCancels.remove(cancelWait);
+          if (!timedOut && !completer.isCompleted) {
+            completer.completeError(error, stackTrace);
+          }
+        },
+      ),
+    );
+
+    final rawPurchases = await completer.future ?? const [];
+    return _processRestorePurchases(
+      rawPurchases,
+      owner: owner,
+      startedSeq: startedSeq,
+    );
+  }
+
+  Future<StoreRestoreReport> _processRestorePurchases(
+    List<Map> rawPurchases, {
+    required _StoreOwner owner,
+    required int startedSeq,
+  }) async {
     final purchases = [
       for (final raw in rawPurchases) Map<String, dynamic>.from(raw),
     ];
@@ -414,6 +515,88 @@ abstract class StoreBillingService extends BillingService {
     );
   }
 
+  Future<void> _processLateRestore(
+    List<Map> rawPurchases, {
+    required _StoreOwner owner,
+    required int startedSeq,
+    required int runId,
+    void Function(StoreRestoreReport report)? onLateReport,
+  }) async {
+    if (_disposed) return;
+    final purchases = [
+      for (final raw in rawPurchases) Map<String, dynamic>.from(raw),
+    ];
+    final returnedIds = <String>{
+      for (final p in purchases) ?_orderIdOf(p),
+    };
+
+    var restored = 0;
+    var failed = 0;
+    var foreign = 0;
+    var alreadyVerified = 0;
+    var switched = false;
+    String? lastError;
+
+    for (final purchase in purchases) {
+      if (_disposed) return;
+      final ownership = _ownershipOf(purchase, owner);
+      if (ownership == _OrderOwnership.foreign) {
+        foreign++;
+        continue;
+      }
+      final orderId = _orderIdOf(purchase);
+      if (orderId == null) continue;
+      if (_verifiedOrders.contains((owner.accountId, orderId))) {
+        alreadyVerified++;
+        continue;
+      }
+      if (ownership == _OrderOwnership.mine) {
+        controller.markUnverifiedStoreOrder(
+          owner.accountId,
+          orderId: orderId,
+          productId: purchase['productId'] as String? ?? '',
+        );
+      }
+      if (controller.accountUser?.id != owner.accountId) {
+        switched = true;
+        continue;
+      }
+      try {
+        switch (await _complete(purchase, owner: owner)) {
+          case _CompleteOutcome.verified:
+            restored++;
+          case _CompleteOutcome.foreign:
+            foreign++;
+        }
+      } catch (error) {
+        failed++;
+        lastError = error.toString();
+      }
+    }
+
+    if (_disposed) return;
+    if (!switched && controller.accountUser?.id == owner.accountId) {
+      controller.reconcileUnverifiedStoreOrders(
+        owner.accountId,
+        restoreStartedSeq: startedSeq,
+        returnedOrderIds: returnedIds,
+      );
+      if (restored > 0 ||
+          failed > 0 ||
+          foreign > 0 ||
+          (alreadyVerified == 0 && runId == _restoreSeq)) {
+        onLateReport?.call(
+          StoreRestoreReport(
+            restored: restored,
+            failed: failed,
+            foreign: foreign,
+            lastError: lastError,
+          ),
+        );
+      }
+    }
+  }
+
   Future<_CompleteOutcome> _complete(
     Map<String, dynamic> purchase, {
     required _StoreOwner owner,
@@ -442,6 +625,7 @@ abstract class StoreBillingService extends BillingService {
     final operation = () async {
       try {
         await verifyAndFinalize(purchase, planSlug);
+        _verifiedOrders.add(verifyKey);
         controller.clearUnverifiedStoreOrder(owner.accountId, key);
         if (controller.accountUser?.id == owner.accountId) {
           await controller.refreshAiEntitlement();
