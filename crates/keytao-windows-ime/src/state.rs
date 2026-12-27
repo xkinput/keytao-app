@@ -130,6 +130,12 @@ pub struct TsfState {
     pub client_id: u32,
     pub activation_flags: u32,
     pub thread_mgr_flags: u32,
+    /// Cached `pbShow` result from the host's `ITfUIElementMgr::BeginUIElement`.
+    /// Hosts that omit `TF_TMAE_UIELEMENTENABLEDONLY` / `TF_TMF_UIELEMENTENABLEDONLY`
+    /// (such as fullscreen/borderless Unity or DirectX games using an `ITfUIElementSink`)
+    /// still disable TIP-owned candidate windows via `pbShow = FALSE`; when false,
+    /// treat the host as UILess so preedit is written inline into the composition.
+    pub host_allows_ui_window: bool,
     pub display_attribute_atom: Option<u32>,
     pub converted_display_attribute_atom: Option<u32>,
     pub key_sink: Option<ITfKeyEventSink>,
@@ -318,6 +324,7 @@ impl TsfState {
             client_id: 0,
             activation_flags: 0,
             thread_mgr_flags: 0,
+            host_allows_ui_window: true,
             display_attribute_atom: None,
             converted_display_attribute_atom: None,
             key_sink: None,
@@ -1179,6 +1186,9 @@ fn apply_input_context_state(
     let (previous_context_handles, keyboard_open_changed) = {
         let mut st = shared_state.borrow_mut();
         st.input_context = input_context;
+        if !same_context {
+            st.host_allows_ui_window = true;
+        }
         let keyboard_open_changed =
             std::mem::replace(&mut st.keyboard_open, keyboard_open) != keyboard_open;
         if route_changed {
@@ -1925,7 +1935,8 @@ pub(crate) fn update_ime_windows(
             ime_state,
             allow_fallback_window,
         );
-        let st = shared_state.borrow();
+        let host_allows_window = candidate_ui.host_allows_window();
+        let mut st = shared_state.borrow_mut();
         if st.input_generation != input_generation
             || (st.ime_state.is_none() && st.deployment_hint.is_none())
         {
@@ -1933,10 +1944,13 @@ pub(crate) fn update_ime_windows(
             candidate_ui.end();
             None
         } else {
-            Some(allow)
+            if let Some(allows) = host_allows_window {
+                st.host_allows_ui_window = allows;
+            }
+            Some((allow, !host_is_uiless(&st)))
         }
     });
-    let allow_candidate_window = ui_allowed.is_some_and(|allowed| {
+    let allow_candidate_window = ui_allowed.is_some_and(|(allowed, allow_fallback_window)| {
         allow_candidate_window_for_state(
             ime_state,
             allowed,
@@ -2112,6 +2126,7 @@ pub(crate) fn refresh_deployment_hint(shared_state: &SharedState) {
 pub(crate) fn host_is_uiless(state: &TsfState) -> bool {
     state.activation_flags & TF_TMAE_UIELEMENTENABLEDONLY != 0
         || state.thread_mgr_flags & TF_TMF_UIELEMENTENABLEDONLY != 0
+        || !state.host_allows_ui_window
 }
 
 pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
@@ -3133,5 +3148,17 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn host_is_uiless_tracks_cached_begin_ui_element_denial() {
+        let state = super::new_shared_state();
+        assert!(!super::host_is_uiless(&state.borrow()));
+
+        state.borrow_mut().host_allows_ui_window = false;
+        assert!(super::host_is_uiless(&state.borrow()));
+
+        state.borrow_mut().host_allows_ui_window = true;
+        assert!(!super::host_is_uiless(&state.borrow()));
     }
 }
