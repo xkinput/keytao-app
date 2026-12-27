@@ -2112,6 +2112,114 @@ fn restore_file_bytes_locked(path: &Path, bytes: &[u8], lock: &UserWordsLock) ->
     Ok(())
 }
 
+/// Merge entries present only in a detached runtime `keytao.user.dict.yaml` into the
+/// control-root dictionary under `UserWordsLock`, without altering any existing root line.
+pub(crate) fn merge_runtime_user_dictionary_into_root(
+    control_root: &Path,
+    runtime_bytes: &[u8],
+) -> Result<usize, CoreError> {
+    let runtime_dict = match Dictionary::parse(runtime_bytes) {
+        Ok(dict) => dict,
+        Err(error) => {
+            tracing::warn!(%error, "Skipping merge from unreadable runtime user dictionary before healing");
+            return Ok(0);
+        }
+    };
+    let runtime_entries = runtime_dict.entries();
+    if runtime_entries.is_empty() {
+        return Ok(0);
+    }
+    let root_path = control_root.join(crate::account::USER_DICTIONARY);
+    reject_quick_add_symlink(&root_path)?;
+    fs::create_dir_all(control_root)?;
+    let lock = lock_user_words(control_root)?;
+    if !root_path.try_exists()? {
+        let bytes = default_user_dict_bytes("keytao.user");
+        Dictionary::parse(&bytes)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(control_root)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        match crate::package_fs::persist_new_file(temporary, &root_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+    let mut root_dict = Dictionary::parse(&fs::read(&root_path)?)?;
+    let mut existing: HashSet<(String, String)> = root_dict
+        .entries()
+        .into_iter()
+        .map(|entry| (entry.word, entry.code))
+        .collect();
+    let newline = root_dict.newline().to_owned();
+    let mut added = 0usize;
+    for entry in runtime_entries {
+        if validate_input(&entry.word, &entry.code, entry.weight.as_deref()).is_err() {
+            continue;
+        }
+        if existing.insert((entry.word.clone(), entry.code.clone())) {
+            root_dict.append(&entry.word, &entry.code, entry.weight.as_deref(), &newline)?;
+            added += 1;
+        }
+    }
+    if added > 0 {
+        root_dict.write(&root_path, &lock)?;
+    }
+    Ok(added)
+}
+
+/// Merge entries present only in a detached runtime `keytao.user.remove.txt` into the
+/// control-root removals file under `UserWordsLock`, preserving all existing root entries.
+pub(crate) fn merge_runtime_removals_into_root(
+    control_root: &Path,
+    runtime_bytes: &[u8],
+) -> Result<usize, CoreError> {
+    let Ok(source) = std::str::from_utf8(runtime_bytes) else {
+        tracing::warn!("Skipping merge from non-UTF-8 runtime removals file before healing");
+        return Ok(0);
+    };
+    let mut incoming = Vec::new();
+    for line in source.lines() {
+        let body = line.trim_end_matches('\r');
+        if body.is_empty() {
+            continue;
+        }
+        if let Some((word, code)) = body.split_once('\t')
+            && validate_input(word, code, None).is_ok()
+        {
+            incoming.push((word.to_owned(), code.to_owned()));
+        }
+    }
+    if incoming.is_empty() {
+        return Ok(0);
+    }
+    removals_path(control_root)?;
+    fs::create_dir_all(control_root)?;
+    let lock = lock_user_words(control_root)?;
+    let mut existing = read_user_word_removals(control_root)?;
+    let mut seen: HashSet<(String, String)> = existing
+        .iter()
+        .map(|entry| (entry.word.clone(), entry.code.clone()))
+        .collect();
+    let mut added = 0usize;
+    for (word, code) in incoming {
+        if seen.insert((word.clone(), code.clone())) {
+            existing.push(UserWord {
+                id: 0,
+                word,
+                code,
+                weight: None,
+                remove: true,
+            });
+            added += 1;
+        }
+    }
+    if added > 0 {
+        write_user_word_removals(control_root, &existing, &lock)?;
+    }
+    Ok(added)
+}
+
 /// Fast IME-side quick add used by the native mobile popup (e.g. `ozz`) without
 /// requiring a full Flutter engine or overlay window permission.
 ///
