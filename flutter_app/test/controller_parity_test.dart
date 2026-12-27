@@ -13,6 +13,7 @@ import 'package:keytao/src/rust/api/core.dart'
         AddonStatusDto,
         BatchAddUserWordsDto,
         DesktopEnglishSwitchKeyDto,
+        DesktopSwitcherHotkeyDto,
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
@@ -392,6 +393,9 @@ class FakeCore implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiCoreGetMobileToolbarButtons() async => '[]';
+
+  @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
       const [];
 
@@ -418,6 +422,27 @@ class FakeCore implements RustLibApi {
     return DesktopEnglishSwitchKeyDto(
       key: desktopSwitchKey,
       schemaKeys: desktopSchemaSwitchKeys,
+    );
+  }
+
+  String desktopSwitcherHotkey = 'schema';
+  List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+
+  @override
+  Future<DesktopSwitcherHotkeyDto>
+  crateApiCoreGetDesktopSwitcherHotkey() async => DesktopSwitcherHotkeyDto(
+    key: desktopSwitcherHotkey,
+    schemaKeys: desktopSchemaSwitcherHotkeys,
+  );
+
+  @override
+  Future<DesktopSwitcherHotkeyDto> crateApiCoreSetDesktopSwitcherHotkey({
+    required String key,
+  }) async {
+    desktopSwitcherHotkey = key;
+    return DesktopSwitcherHotkeyDto(
+      key: desktopSwitcherHotkey,
+      schemaKeys: desktopSchemaSwitcherHotkeys,
     );
   }
 
