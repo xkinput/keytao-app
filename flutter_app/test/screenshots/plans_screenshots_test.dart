@@ -48,7 +48,28 @@ class _PlansController extends ShotController {
   @override
   Future<void> refreshAiEntitlement() async {}
 
-  void signInPro() {
+  static final _plans = [
+    for (final (tier, monthly, yearly, dp, mp, dt, mt) in const [
+      ('lite', 600, 4900, 300, 6000, 20, 300),
+      ('pro', 1200, 9900, 1200, 25000, 80, 1200),
+      ('max', 2500, 19900, 3500, 80000, 250, 4000),
+    ])
+      for (final (cycle, price) in [('monthly', monthly), ('yearly', yearly)])
+        {
+          'tier': tier,
+          'priceFen': price,
+          'billingCycle': cycle,
+          'slug': '${tier}_$cycle',
+          'appleProductId': 'apple.${tier}_$cycle',
+          'googleProductId': 'google.${tier}_$cycle',
+          'dailyPredictLimit': dp,
+          'monthlyPredictLimit': mp,
+          'dailyTransformLimit': dt,
+          'monthlyTransformLimit': mt,
+        },
+  ];
+
+  void signInWith(AiEntitlementState? ent, {String? error}) {
     accountUser = const AccountUserDto(
       id: 1,
       nickname: '键友',
@@ -59,8 +80,108 @@ class _PlansController extends ShotController {
         AccountBadgeDto(key: 'admin', name: '管理员'),
       ],
     );
-    aiEntitlement = _proEntitlement();
+    aiEntitlement = ent;
+    aiEntitlementError = error;
   }
+
+  void signInPro() => signInWith(_proEntitlement());
+
+  void signInTrial() => signInWith(
+    AiEntitlementState(
+      jsonEncode({
+        'status': 'TRIAL',
+        'tier': 'trial',
+        'planName': '免费试用',
+        'expiresAt': '2026-12-30T12:00:00Z',
+        'trialDays': 3,
+        'daysRemaining': 3,
+        'canClaimTrial': false,
+        'trialPredictTotal': 300,
+        'trialTransformTotal': 20,
+        'plans': _plans,
+        'channels': {'redeemCode': true},
+        'usage': {
+          'remaining': {
+            'dailyPredict': 236,
+            'dailyTransform': 13,
+            'monthlyPredict': 236,
+            'monthlyTransform': 13,
+          },
+          'limits': {
+            'dailyPredict': 300,
+            'dailyTransform': 20,
+            'monthlyPredict': 300,
+            'monthlyTransform': 20,
+          },
+          'bonus': {'predict': 0, 'transform': 0},
+        },
+      }),
+    ),
+  );
+
+  void signInPack() => signInWith(
+    AiEntitlementState(
+      jsonEncode({
+        'status': 'EXPIRED',
+        'trialExpired': false,
+        'canClaimTrial': false,
+        'hasUsedTrial': true,
+        'trialDays': 3,
+        'plans': _plans,
+        'channels': {'redeemCode': true},
+        'usage': {
+          'remaining': {
+            'dailyPredict': 0,
+            'dailyTransform': 0,
+            'monthlyPredict': 0,
+            'monthlyTransform': 0,
+          },
+          'limits': {
+            'dailyPredict': 0,
+            'dailyTransform': 0,
+            'monthlyPredict': 0,
+            'monthlyTransform': 0,
+          },
+          'bonus': {'predict': 500, 'transform': 50},
+        },
+      }),
+    ),
+  );
+
+  void signInDaily() => signInWith(
+    AiEntitlementState(
+      jsonEncode({
+        'status': 'ACTIVE',
+        'tier': 'lite',
+        'planName': '轻享版 Lite',
+        'expiresAt': '2027-01-18T12:00:00Z',
+        'canClaimTrial': false,
+        'trialDays': 3,
+        'plans': _plans,
+        'channels': {'redeemCode': true},
+        'usage': {
+          'remaining': {
+            'dailyPredict': 32,
+            'dailyTransform': 0,
+            'monthlyPredict': 158,
+            'monthlyTransform': 86,
+          },
+          'limits': {
+            'dailyPredict': 300,
+            'dailyTransform': 20,
+            'monthlyPredict': 6000,
+            'monthlyTransform': 300,
+          },
+          'bonus': {'predict': 0, 'transform': 0},
+        },
+      }),
+    ),
+  );
+
+  void signInOffline() => signInWith(
+    null,
+    error: '无法连接 AI 服务，请检查网络后重试。',
+  );
 
   static AiEntitlementState _proEntitlement() => AiEntitlementState(
     jsonEncode({
@@ -73,26 +194,7 @@ class _PlansController extends ShotController {
       'trialPredictTotal': 300,
       'trialTransformTotal': 20,
       'storeAccountTokens': {'apple': 'apple-tok', 'google': 'google-tok'},
-      'plans': [
-        for (final (tier, monthly, yearly, dp, mp, dt, mt) in const [
-          ('lite', 600, 4900, 300, 6000, 20, 300),
-          ('pro', 1200, 9900, 1200, 25000, 80, 1200),
-          ('max', 2500, 19900, 3500, 80000, 250, 4000),
-        ])
-          for (final (cycle, price) in [('monthly', monthly), ('yearly', yearly)])
-            {
-              'tier': tier,
-              'priceFen': price,
-              'billingCycle': cycle,
-              'slug': '${tier}_$cycle',
-              'appleProductId': 'apple.${tier}_$cycle',
-              'googleProductId': 'google.${tier}_$cycle',
-              'dailyPredictLimit': dp,
-              'monthlyPredictLimit': mp,
-              'dailyTransformLimit': dt,
-              'monthlyTransformLimit': mt,
-            },
-      ],
+      'plans': _plans,
       'channels': {'redeemCode': true},
       'usage': {
         'remaining': {
@@ -121,7 +223,7 @@ void main() => shots((s) async {
     await s.settle();
   }
 
-  // 1) Web purchase window (ai-plans) + yearly/redeem state.
+  // 1) Web purchase window (ai-plans) + yearly + redeem open states.
   final direct = _PlansController(s.platform)..signInPro();
   await s.open(direct, page: AppPage.ai);
   final host = s.tester.element(find.byType(Navigator).first);
@@ -130,8 +232,11 @@ void main() => shots((s) async {
   await s.shoot('ai-plans');
 
   await s.tap(find.bySemanticsLabel('年付'));
-  await s.tap(find.byKey(const ValueKey('redeem-toggle')));
   await s.shoot('ai-plans-yearly');
+
+  await s.tap(find.bySemanticsLabel('月付'));
+  await s.tap(find.byKey(const ValueKey('redeem-toggle')));
+  await s.shoot('ai-plans-redeem');
   await closeOpenDialog();
 
   // 2) Signed-out purchase window (no fabricated prices).
@@ -147,7 +252,32 @@ void main() => shots((s) async {
   await s.shoot('ai-plans-signed-out');
   await closeOpenDialog();
 
-  // 3) Store purchase window (phone only, matches prototype ai-store).
+  // 3) Trial and pack purchase windows.
+  final trialCtrl = _PlansController(s.platform)..signInTrial();
+  await s.open(trialCtrl, page: AppPage.ai);
+  unawaited(
+    showAiSubscriptionDialog(
+      s.tester.element(find.byType(Navigator).first),
+      trialCtrl,
+    ),
+  );
+  await s.settle();
+  await s.shoot('ai-plans-trial');
+  await closeOpenDialog();
+
+  final packCtrl = _PlansController(s.platform)..signInPack();
+  await s.open(packCtrl, page: AppPage.ai);
+  unawaited(
+    showAiSubscriptionDialog(
+      s.tester.element(find.byType(Navigator).first),
+      packCtrl,
+    ),
+  );
+  await s.settle();
+  await s.shoot('ai-plans-pack');
+  await closeOpenDialog();
+
+  // 4) Store purchase window (phone only, matches prototype ai-store).
   if (s.phone) {
     final messenger = s.tester.binding.defaultBinaryMessenger;
     const apple = MethodChannel('keytao/billing/apple');
@@ -202,7 +332,7 @@ void main() => shots((s) async {
     await closeOpenDialog();
   }
 
-  // 4) 我的 account dialog embedding AiCurrentPlanCard.
+  // 5) 我的 account dialog embedding AiCurrentPlanCard.
   final me = _PlansController(s.platform)..signInPro();
   await s.open(me, page: AppPage.settings);
   unawaited(
@@ -212,24 +342,34 @@ void main() => shots((s) async {
   await s.shoot('account-me');
   await closeOpenDialog();
 
-  // 5) Standalone hero AiCurrentPlanCard (collapsed & expanded).
-  final heroCtrl = _PlansController(s.platform)..signInPro();
-  await s.open(
-    heroCtrl,
-    home: AmbientGround(
-      child: PageScaffold(
-        title: 'AI 智能服务',
-        children: [
-          AiCurrentPlanCard(
-            controller: heroCtrl,
-            showUsage: true,
-            showRefresh: true,
-          ),
-        ],
+  // 6) Standalone hero AiCurrentPlanCard states.
+  for (final (name, setup) in [
+    ('plan-card-hero', (_PlansController c) => c.signInPro()),
+    ('plan-card-daily', (_PlansController c) => c.signInDaily()),
+    ('plan-card-pack', (_PlansController c) => c.signInPack()),
+    ('plan-card-offline', (_PlansController c) => c.signInOffline()),
+  ]) {
+    final heroCtrl = _PlansController(s.platform);
+    setup(heroCtrl);
+    await s.open(
+      heroCtrl,
+      home: AmbientGround(
+        child: PageScaffold(
+          title: 'AI 智能服务',
+          children: [
+            AiCurrentPlanCard(
+              controller: heroCtrl,
+              showUsage: true,
+              showRefresh: true,
+            ),
+          ],
+        ),
       ),
-    ),
-  );
-  await s.shoot('plan-card-hero');
-  await s.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
-  await s.shoot('plan-card-hero-expanded');
+    );
+    await s.shoot(name);
+    if (name == 'plan-card-hero') {
+      await s.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
+      await s.shoot('plan-card-hero-expanded');
+    }
+  }
 }, core: _PlansCore.new);

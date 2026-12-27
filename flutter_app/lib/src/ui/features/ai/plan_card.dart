@@ -157,13 +157,11 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
           signedIn && entitlement != null && entitlementError != null;
       final rawNotice = c.aiQuotaNotice;
       // Only show the cloud-prediction quota notice when prediction itself is
-      // unavailable or the plan is inactive. When prediction still has quota
-      // left (e.g. ai-daily with only transform at 0), do not claim prediction
-      // is exhausted.
+      // unavailable. When prediction still has quota left (e.g. ai-daily with
+      // only transform at 0, or ai-pack with remaining bonus quota), do not
+      // claim cloud prediction is paused/exhausted.
       final cardNotice =
-          rawNotice != null &&
-              entitlement != null &&
-              (!entitlement.active || !entitlement.canUsePredict)
+          rawNotice != null && entitlement != null && !entitlement.canUsePredict
           ? rawNotice
           : null;
       final hasMeters = widget.showUsage && aiHasUsageMeters(entitlement);

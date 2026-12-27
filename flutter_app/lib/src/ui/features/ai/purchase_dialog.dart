@@ -20,13 +20,13 @@ const _receiptIcon = IconData(0xedfd, fontFamily: 'KeyTaoIcons');
 Future<void>? _activeDialog;
 NavigatorState? _activeNavigator;
 
-bool _topRouteIsPopup(NavigatorState navigator) {
-  var isPopup = false;
+Route<dynamic>? _topRoute(NavigatorState navigator) {
+  Route<dynamic>? top;
   navigator.popUntil((route) {
-    isPopup = route is PopupRoute;
+    top = route;
     return true;
   });
-  return isPopup;
+  return top;
 }
 
 /// Opens the AI plan purchase window. Closes any open plain dialog (such as
@@ -58,9 +58,14 @@ Future<void> _openSubscriptionDialog(
   AppController controller,
   AiSubscriptionEntryReason reason,
 ) async {
-  while (navigator.mounted && _topRouteIsPopup(navigator)) {
-    final closed = await navigator.maybePop();
-    if (!closed || !navigator.mounted) return;
+  while (navigator.mounted) {
+    final top = _topRoute(navigator);
+    if (top is! PopupRoute) break;
+    if (top.popDisposition == RoutePopDisposition.doNotPop) {
+      return;
+    }
+    await navigator.maybePop();
+    if (!navigator.mounted || identical(_topRoute(navigator), top)) return;
   }
   if (!navigator.mounted || !navigator.context.mounted) return;
   unawaited(controller.refreshAiEntitlement());
@@ -543,7 +548,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         '本月 AI 用量已用完',
         '升级方案可增加每月额度。',
       ),
-      _ when entitlement?.active == true && !entitlement!.trial => (
+      _ when entitlement?.active == true => (
         'KeyTao AI 订阅',
         '查看当前计划、剩余额度与升级选项。',
       ),
@@ -793,7 +798,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   children: [
                     Text(
                       aiPlanStatusHeader(entitlement),
-                      style: entitlement.active ? AppType.strong : muted,
+                      style: AppType.strong,
                     ),
                     if (expiry != null)
                       Text(expiry, style: muted.merge(AppType.tabular)),
@@ -1077,11 +1082,17 @@ class _OfferBox extends StatelessWidget {
                     constraints.maxWidth < 260 ||
                     (constraints.maxWidth < 320 &&
                         MediaQuery.textScalerOf(context).scale(14) > 18);
+                final tile = icon == null
+                    ? null
+                    : PaletteScope(
+                        palette: outer,
+                        child: IconTile.icon(icon!),
+                      );
                 final lead = Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   spacing: AppSpace.s12,
                   children: [
-                    if (icon case final icon?) IconTile.icon(icon),
+                    ?tile,
                     Expanded(child: message),
                   ],
                 );
@@ -1096,7 +1107,7 @@ class _OfferBox extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   spacing: AppSpace.s12,
                   children: [
-                    if (icon case final icon?) IconTile.icon(icon),
+                    ?tile,
                     Expanded(child: message),
                     action,
                   ],
@@ -1295,42 +1306,36 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
               final priceStyle = AppType.pagePhone.merge(AppType.tabular);
               final unitStyle = AppType.body.copyWith(color: palette.muted);
 
-              Widget buildPrice({required AlignmentGeometry alignment}) =>
-                  Wrap(
+              Widget buildPrice({required AlignmentGeometry alignment}) {
+                if (knownPrice == null) {
+                  return Text(priceFallback, style: unitStyle);
+                }
+                return FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: alignment,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
                     spacing: AppSpace.s4,
-                    runSpacing: AppSpace.s2,
-                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      if (knownPrice != null) ...[
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: alignment,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.baseline,
-                            textBaseline: TextBaseline.alphabetic,
-                            spacing: AppSpace.s4,
-                            children: [
-                              Text(knownPrice, style: priceStyle),
-                              if (store == null)
-                                Text(
-                                  '/${widget.yearly ? '年' : '月'}',
-                                  style: unitStyle,
-                                ),
-                            ],
+                      Text(knownPrice, style: priceStyle),
+                      if (store == null)
+                        Text(
+                          '/${widget.yearly ? '年' : '月'}',
+                          style: unitStyle,
+                        ),
+                      if (saveLabel != null)
+                        Text(
+                          saveLabel,
+                          style: AppType.caption.copyWith(
+                            color: palette.success,
                           ),
                         ),
-                        if (saveLabel != null)
-                          Text(
-                            saveLabel,
-                            style: AppType.caption.copyWith(
-                              color: palette.success,
-                            ),
-                          ),
-                      ] else
-                        Text(priceFallback, style: unitStyle),
                     ],
-                  );
+                  ),
+                );
+              }
 
               final quotaStyle = AppType.caption
                   .merge(AppType.tabular)

@@ -438,14 +438,38 @@ class _MeterRow extends StatelessWidget {
                 tween: Tween(end: ratio),
                 duration: AppMotion.of(context, AppMotion.mid),
                 curve: AppMotion.ease,
-                builder: (_, value, _) => CustomPaint(
-                  painter: _MeterBarPainter(
-                    track: palette.track,
-                    warning: low ? palette.warning : null,
-                    ratio: zero ? 0 : value,
-                  ),
-                  size: Size.infinite,
-                ),
+                builder: (_, value, _) {
+                  final factor = zero ? 0.0 : value.clamp(0.0, 1.0);
+                  return ClipRRect(
+                    borderRadius: BorderRadius.circular(AppRadius.full),
+                    child: DecoratedBox(
+                      decoration: AppDecoration(
+                        color: palette.track,
+                        radius: AppRadius.full,
+                      ),
+                      child: factor > 0
+                          ? Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: FractionallySizedBox(
+                                widthFactor: factor,
+                                heightFactor: 1,
+                                child: DecoratedBox(
+                                  decoration: low
+                                      ? AppDecoration(
+                                          color: palette.warning,
+                                          radius: AppRadius.full,
+                                        )
+                                      : const AppDecoration(
+                                          gradient: AppPalette.accentFill,
+                                          radius: AppRadius.full,
+                                        ),
+                                ),
+                              ),
+                            )
+                          : const SizedBox.expand(),
+                    ),
+                  );
+                },
               ),
             ),
           ),
@@ -477,51 +501,6 @@ class _MeterRow extends StatelessWidget {
       ],
     );
   }
-}
-
-class _MeterBarPainter extends CustomPainter {
-  const _MeterBarPainter({
-    required this.track,
-    required this.warning,
-    required this.ratio,
-  });
-
-  final Color track;
-  final Color? warning;
-  final double ratio;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final full = Offset.zero & size;
-    final clip = RRect.fromRectAndRadius(full, Radius.circular(size.height / 2));
-    canvas.save();
-    canvas.clipRRect(clip);
-    final trackLook = AppDecoration(color: track, radius: AppRadius.full);
-    trackLook.createBoxPainter()
-      ..paint(canvas, Offset.zero, ImageConfiguration(size: size))
-      ..dispose();
-    final fillWidth = (size.width * ratio.clamp(0.0, 1.0));
-    if (fillWidth > 0) {
-      final fillLook = warning == null
-          ? const AppDecoration(
-              gradient: AppPalette.accentFill,
-              radius: AppRadius.full,
-            )
-          : AppDecoration(color: warning, radius: AppRadius.full);
-      fillLook.createBoxPainter()
-        ..paint(
-          canvas,
-          Offset.zero,
-          ImageConfiguration(size: Size(fillWidth, size.height)),
-        )
-        ..dispose();
-    }
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(_MeterBarPainter old) =>
-      track != old.track || warning != old.warning || ratio != old.ratio;
 }
 
 /// Standalone AI usage summary widget. Kept for external callers.

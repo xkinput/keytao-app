@@ -7,6 +7,7 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/account/login.dart';
 import 'package:keytao/src/ui/features/ai/ai_page.dart';
 import 'package:keytao/src/ui/features/ai/plan_billing_state.dart'
     show aiBillingPurchaseTimeout;
@@ -1652,16 +1653,17 @@ void main() {
   testWidgets('finding 3: EXPIRED without bonus pack says 订阅已到期, not bonus pack copy', (
     tester,
   ) async {
-    final c = _Controller(status: 'EXPIRED')..activateOnRefresh = false;
-    await _pump(tester, c);
+    final c1 = _Controller(status: 'EXPIRED')..activateOnRefresh = false;
+    await _pump(tester, c1);
     expect(find.text('订阅已到期'), findsOneWidget);
     expect(find.text('订阅已到期（当前可继续使用单次额度包）'), findsNothing);
     await _closeDialog(tester);
 
+    final c2 = _Controller(status: 'EXPIRED')..activateOnRefresh = false;
     await _pump(
       tester,
-      c,
-      body: AiUsageSummary(controller: c),
+      c2,
+      body: AiUsageSummary(controller: c2),
     );
     expect(find.text('订阅已到期'), findsOneWidget);
     expect(find.text('订阅已到期（当前可继续使用单次额度包）'), findsNothing);
@@ -1824,6 +1826,61 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('verification failed'), findsNothing);
     await _closeDialog(tester);
+
+    // (c) Store verification fails while closed -> opening 我的 shows it once.
+    final meStore = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+    )
+      ..activateOnRefresh = false
+      ..failVerification = true;
+    final mePurchaseWait = Completer<Map<String, dynamic>>();
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return [
+            {'productId': 'apple.pro_monthly', 'price': 'US\$12.99'},
+          ];
+        case 'purchase':
+          return mePurchaseWait.future;
+        default:
+          return null;
+      }
+    });
+    await _pump(tester, meStore, size: const Size(390, 844));
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pump();
+    await _closeDialog(tester);
+
+    mePurchaseWait.complete({
+      'status': 'purchased',
+      'productId': 'apple.pro_monthly',
+      'transactionId': 'tx-fail-me',
+      'signedTransaction': 'jws-fail-me',
+    });
+    await tester.pumpAndSettle();
+    expect(meStore.takePendingToast(), contains('恢复购买'));
+
+    unawaited(
+      showAccountDialog(
+        tester.element(find.byType(Scaffold).first),
+        meStore,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('verification failed'), findsOneWidget);
+    expect(find.textContaining('恢复购买'), findsOneWidget);
+    await _closeDialog(tester);
+
+    unawaited(
+      showAccountDialog(
+        tester.element(find.byType(Scaffold).first),
+        meStore,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('verification failed'), findsNothing);
+    await _closeDialog(tester);
   });
 
   testWidgets('finding 7: deep link closes 我的 without stacking, and LeaveGuard dirty dialog stays', (
@@ -1931,8 +1988,11 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'alice');
     await tester.enterText(find.byType(TextField).last, 'secret');
     await tester.tap(
-      find.byWidgetPredicate(
-        (w) => w is AppButton && w.rank == ButtonRank.primary,
+      find.descendant(
+        of: find.byType(DialogPane),
+        matching: find.byWidgetPredicate(
+          (w) => w is AppButton && w.rank == ButtonRank.primary,
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -1943,7 +2003,7 @@ void main() {
   testWidgets('finding 9: long foreign store prices never overflow or clip with real fonts up to 2.0x', (
     tester,
   ) async {
-    await loadShotFonts();
+    await tester.runAsync(loadShotFonts);
     const prices = [
       {'productId': 'apple.lite_monthly', 'price': 'US\$12.99'},
       {'productId': 'apple.pro_monthly', 'price': 'CA\$134.99'},
@@ -1975,9 +2035,22 @@ void main() {
           isNull,
           reason: 'width=$width scale=$scale',
         );
-        expect(find.text('US\$12.99'), findsOneWidget);
-        expect(find.text('CA\$134.99'), findsOneWidget);
-        expect(find.text('IDR 1.234.567,00'), findsOneWidget);
+        final dialogRect = tester.getRect(find.byType(DialogPane));
+        for (final price in ['US\$12.99', 'CA\$134.99', 'IDR 1.234.567,00']) {
+          final f = find.text(price);
+          expect(f, findsOneWidget);
+          final rect = tester.getRect(f);
+          expect(
+            rect.left,
+            greaterThanOrEqualTo(dialogRect.left),
+            reason: '$price left clipped at width=$width scale=$scale',
+          );
+          expect(
+            rect.right,
+            lessThanOrEqualTo(dialogRect.right + 0.5),
+            reason: '$price right clipped at width=$width scale=$scale',
+          );
+        }
         // Screen reader name of store plan names the period.
         expect(
           find.bySemanticsLabel(RegExp('专业版 Pro.*CA\\\$134\\.99，月付')),
