@@ -241,14 +241,12 @@ class _LogsPageState extends State<LogsPage> {
               AppIconButton(
                 AppIcons.copy,
                 label: AppStrings.copyPath,
-                onPress: _c.canEditLogs
-                    ? () => _tell(context, _c.copyLogDirectory)
-                    : null,
+                onPress: () => _tell(context, _c.copyLogDirectory),
               ),
               AppIconButton(
                 AppIcons.folderOpen,
                 label: AppStrings.openLogDirectory,
-                onPress: _c.canEditLogs ? _c.openLogDirectory : null,
+                onPress: _c.openLogDirectory,
               ),
             ]),
           ),

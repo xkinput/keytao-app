@@ -146,6 +146,42 @@ void main() {
     expect(controller.operationLogs, isNotEmpty);
   });
 
+  testWidgets('the path can be copied while the logs are read', (tester) async {
+    final controller = await logs(
+      tester,
+      BridgePlatform.macOs,
+      const Size(1200, 900),
+    );
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    controller
+      ..logsLoading = true
+      ..notifyListeners();
+    await tester.pump();
+    final copy = find.bySemanticsLabel('复制路径');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied, controller.logDirectory);
+    expect(controller.logsLoading, isTrue);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 10));
+  });
+
   testWidgets('the level belongs to a running log', (tester) async {
     final controller = await logs(
       tester,
