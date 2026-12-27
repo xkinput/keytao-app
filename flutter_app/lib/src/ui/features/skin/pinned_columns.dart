@@ -60,26 +60,40 @@ class _PinnedColumnsState extends State<PinnedColumns> {
     // As in PageScaffold: a low window needs the room for the page.
     final pinned = height >= 600;
     final position = Scrollable.of(context).position;
-    return _PinnedColumns(
-      key: _render,
-      flex: [for (final column in widget.columns) column.flex],
-      gutter: WidthClass.of(context).gutter,
-      header: pinned ? MediaQuery.paddingOf(context).top + 72 : null,
-      children: [
-        for (final column in widget.columns) ...[
-          column.pinned == null
-              ? null
-              : ListenableBuilder(
-                  listenable: position,
-                  builder: (context, child) => StickySlot(
-                    scrolled: pinned && position.pixels > 4,
-                    child: child!,
-                  ),
-                  child: column.pinned,
+    final children = [
+      for (final column in widget.columns) ...[
+        column.pinned == null
+            ? null
+            : ListenableBuilder(
+                listenable: position,
+                builder: (context, child) => StickySlot(
+                  scrolled: pinned && position.pixels > 4,
+                  child: child!,
                 ),
-          column.body,
-        ],
+                child: column.pinned,
+              ),
+        column.body,
       ],
+    ];
+    // The focus goes down one column and then the next. By position it would
+    // jump between them.
+    return FocusTraversalGroup(
+      policy: OrderedTraversalPolicy(),
+      child: _PinnedColumns(
+        key: _render,
+        flex: [for (final column in widget.columns) column.flex],
+        gutter: WidthClass.of(context).gutter,
+        header: pinned ? MediaQuery.paddingOf(context).top + 72 : null,
+        children: [
+          for (final (slot, child) in children.indexed)
+            child == null
+                ? null
+                : FocusTraversalOrder(
+                    order: NumericFocusOrder(slot.toDouble()),
+                    child: FocusTraversalGroup(child: child),
+                  ),
+        ],
+      ),
     );
   }
 }

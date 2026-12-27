@@ -74,14 +74,68 @@ void main() {
     expect(rect(tester, 'left').bottom, lessThan(72));
   });
 
+  for (final offset in [0.0, 400.0]) {
+    testWidgets('Tab goes down one column and then the other from $offset', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 800);
+      addTearDown(tester.view.reset);
+      Widget button(String name) =>
+          SizedBox(height: 50, child: AppButton(name, onPress: () {}));
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: PageScaffold(
+            title: 'Page',
+            sliver: PinnedColumns(
+              columns: [
+                for (final side in ['left', 'right'])
+                  (
+                    flex: 1,
+                    pinned: button('$side pinned'),
+                    body: Column(
+                      children: [
+                        for (var row = 0; row < 30; row++) button('$side $row'),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position
+          .jumpTo(offset);
+      await tester.pump();
+      Focus.of(tester.element(find.text('left pinned'))).requestFocus();
+      await tester.pump();
+      final order = <String>[];
+      for (var step = 0; step < 62; step++) {
+        final button = FocusManager.instance.primaryFocus!.context!
+            .findAncestorWidgetOfExactType<AppButton>()!;
+        order.add(button.label);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(order, [
+        for (final side in ['left', 'right']) ...[
+          '$side pinned',
+          for (var row = 0; row < 30; row++) '$side $row',
+        ],
+      ]);
+    });
+  }
+
   testWidgets('the focus never stays behind a preview', (tester) async {
     await open(tester);
     final scroll = tester.state<ScrollableState>(find.byType(Scrollable).first);
     scroll.position.jumpTo(900);
     await tester.pump();
-    Focus.of(
-      tester.element(find.text('Row 20')),
-    ).requestFocus();
+    Focus.of(tester.element(find.text('Row 20'))).requestFocus();
     await tester.pump();
     for (var step = 0; step < 12; step++) {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
