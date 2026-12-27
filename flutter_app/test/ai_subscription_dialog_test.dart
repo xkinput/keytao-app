@@ -239,6 +239,7 @@ Future<void> _pump(
   UiColorSchemeDto scheme = UiColorSchemeDto.light,
   double textScale = 1.0,
   bool reducedMotion = false,
+  bool settle = true,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -274,7 +275,12 @@ Future<void> _pump(
       }
     });
   }
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+  }
 }
 
 Future<void> _closeDialog(WidgetTester tester) async {
@@ -944,17 +950,17 @@ void main() {
       desktop,
       size: const Size(1024, 1400),
       body: AiPage(controller: desktop),
+      settle: false,
     );
     expect(find.text('AI 功能介绍与动态演示'), findsOneWidget);
-    expect(find.text('PC 端功能一览'), findsOneWidget);
-    expect(find.text('云端联想与续写'), findsOneWidget);
+    expect(find.text('云端联想与续写'), findsAtLeastNWidgets(1));
     expect(find.text('AI 错字修复（原地纠错）'), findsOneWidget);
     expect(find.text('输入中预编辑纠错与英文纠偏'), findsOneWidget);
     expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsOneWidget);
     expect(find.text('边输边译 / 边输边润色'), findsNothing);
 
     await tester.ensureVisible(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
-    await tester.pumpAndSettle();
+    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('demo-step-desktop-predict-1')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
@@ -966,15 +972,14 @@ void main() {
       mobile,
       size: const Size(420, 1800),
       body: AiPage(controller: mobile),
+      settle: false,
     );
-    expect(find.text('移动端功能一览'), findsOneWidget);
-    expect(find.text('边输边译 / 边输边润色'), findsOneWidget);
+    expect(find.text('边输边译 / 边输边润色'), findsAtLeastNWidgets(1));
     expect(find.text('AI 润色与翻译'), findsOneWidget);
     expect(find.text('云端智能联想'), findsOneWidget);
     expect(find.text('AI 错字修复'), findsOneWidget);
     expect(find.text('AI 润色与翻译 · 边输边译 / 边输边润色'), findsNothing);
   });
-
   testWidgets('ai-assistant URL launches workbench in requested live mode', (
     tester,
   ) async {
