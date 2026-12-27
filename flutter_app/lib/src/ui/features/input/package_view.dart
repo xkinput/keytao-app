@@ -59,10 +59,9 @@ SchemeView packageView(
   );
   final deployFailed = failedSteps.isNotEmpty;
   final needsDeploy =
-      active &&
       !c.prefersLibjd &&
       !c.isDeploying &&
-      (deployFailed || (current && local?.deployed == false));
+      (deployFailed || (active && current && local?.deployed == false));
   final deployError = c.packageDeployError(key);
   final removing = c.removingSchemeKey == key;
   final download = removing ? null : schemeDownload(c, key);
@@ -168,7 +167,7 @@ SchemeView packageView(
     job: download?.job ?? conversion,
     errors: [
       if (deployError != null)
-        deployError
+        deployError.startsWith('部署失败') ? deployError : '部署失败：$deployError'
       else if (!deploying)
         for (final step in failedSteps) step.message,
       if (c.scheme == key) ?c.releaseError,

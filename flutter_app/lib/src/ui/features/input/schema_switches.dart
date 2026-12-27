@@ -12,14 +12,15 @@ class SchemaSwitchesSection extends StatelessWidget {
 
   /// Whether there is anything to show.
   static bool shown(AppController c) =>
-      !c.prefersLibjd &&
-      c.hasUsableBuild &&
-      (c.schemaSwitches.isNotEmpty || c.schemaSwitchError != null);
+      c.schemaSwitchError != null ||
+      (!c.prefersLibjd && c.hasUsableBuild && c.schemaSwitches.isNotEmpty);
 
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    if (c.prefersLibjd) return const SizedBox.shrink();
+    if (c.prefersLibjd && c.schemaSwitchError == null) {
+      return const SizedBox.shrink();
+    }
     final palette = AppPalette.of(context);
     return SettingGroup(
       title: '方案开关',

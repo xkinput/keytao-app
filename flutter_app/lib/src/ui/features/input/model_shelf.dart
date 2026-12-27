@@ -241,7 +241,7 @@ class _ModelCard extends StatelessWidget {
             return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s8,
+              spacing: AppSpace.s4,
               children: [
                 Row(
                   children: [

@@ -54,7 +54,14 @@ class _TryOutState extends State<TryOut> {
           ? [
               PageColumns(flex: const [5, 7], children: [field, stage]),
             ]
-          : [field, ?stage],
+          : [
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s16,
+                children: [field, ?stage],
+              ),
+            ],
     );
   }
 

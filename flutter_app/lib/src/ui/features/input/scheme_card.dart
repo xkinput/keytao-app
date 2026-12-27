@@ -7,7 +7,6 @@ import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
 import '../../widgets.dart' show SchemaLogo;
 import 'scheme_view.dart';
-import 'status_line.dart';
 
 /// A package of the library: a card with a pointer, a line of the list on
 /// touch.
@@ -71,7 +70,17 @@ class _SchemeBox extends StatelessWidget {
         ],
       ),
       for (final error in view.errors)
-        StatusLine.error(error, style: AppType.caption),
+        Semantics(
+          liveRegion: true,
+          child: SelectionArea(
+            child: Text(
+              error,
+              style: AppType.caption.copyWith(
+                color: AppPalette.of(context).error,
+              ),
+            ),
+          ),
+        ),
       ConstrainedBox(
         constraints: BoxConstraints(minHeight: AppDensity.of(context).control),
         child: view.job == null
@@ -128,7 +137,7 @@ class _SchemeLine extends StatelessWidget {
     final palette = AppPalette.of(context);
     return DecoratedBox(
       decoration: AppDecoration(gradient: palette.softFill),
-      child: PaletteScope(palette: palette.onTint, child: line),
+      child: PaletteScope(palette: palette.onGlass, child: line),
     );
   }
 
@@ -142,7 +151,7 @@ class _SchemeLine extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s8,
+      spacing: AppSpace.s4,
       children: [
         Row(
           children: [
@@ -165,13 +174,12 @@ class _SchemeLine extends StatelessWidget {
                           child: Align(
                             alignment: AlignmentDirectional.centerStart,
                             heightFactor: 1,
-                            child: Wrap(
+                            child: Row(
                               spacing: AppSpace.s4,
-                              runSpacing: AppSpace.s2,
-                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 for (final badge in badges) _Badge(badge),
-                                if (caption != null) _Caption(caption),
+                                if (caption != null)
+                                  Flexible(child: _Caption(caption)),
                               ],
                             ),
                           ),
@@ -201,7 +209,17 @@ class _SchemeLine extends StatelessWidget {
         for (final error in view.errors)
           Padding(
             padding: const EdgeInsets.only(right: AppSpace.s12),
-            child: StatusLine.error(error, style: AppType.caption),
+            child: Semantics(
+              liveRegion: true,
+              child: SelectionArea(
+                child: Text(
+                  error,
+                  style: AppType.caption.copyWith(
+                    color: AppPalette.of(context).error,
+                  ),
+                ),
+              ),
+            ),
           ),
       ],
     );
@@ -293,7 +311,7 @@ class _Title extends StatelessWidget {
           Flexible(
             child: Text(
               view.name,
-              maxLines: 2,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppType.title,
             ),
@@ -371,6 +389,8 @@ class _Caption extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
     style: AppType.caption
         .merge(AppType.tabular)
         .copyWith(color: AppPalette.of(context).muted),
@@ -392,7 +412,7 @@ class _Badges extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Wrap(
-    spacing: AppSpace.s4,
+    spacing: AppSpace.s8,
     runSpacing: AppSpace.s4,
     children: [for (final badge in badges) _Badge(badge)],
   );

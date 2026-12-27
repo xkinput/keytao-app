@@ -195,6 +195,9 @@ class _Controller extends ShotController {
   List<SchemeUpdateDto> get visibleSchemeUpdates => const [];
 
   @override
+  int get operationLogCount => 14;
+
+  @override
   String? latestSchemeVersionFor(String key) =>
       const {
         'keytao': '2026.09.26',

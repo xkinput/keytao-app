@@ -8,6 +8,7 @@ import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../theme.dart' show appFontFallback;
 import 'choice_lines.dart';
 
 class PackageOrphanDirectory {
@@ -300,18 +301,33 @@ class _PackageOrphansState extends State<_PackageOrphans> {
           ),
   );
 
+  TextStyle _mono(BuildContext context) => AppType.caption
+      .merge(AppType.tabular)
+      .copyWith(
+        height: 20 / 12,
+        fontFamily: 'Menlo',
+        fontFamilyFallback: [
+          'Consolas',
+          'monospace',
+          ...appFontFallback(context),
+        ],
+      );
+
+  static const _monoStrut = StrutStyle(
+    fontSize: 12,
+    height: 20 / 12,
+    leadingDistribution: TextLeadingDistribution.even,
+    forceStrutHeight: true,
+  );
+
   Widget _migrationBackup(PackageOrphanFileDto file) {
     final c = widget.controller;
     final path = _backupPath(file);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: AppSpace.s8,
       children: [
         SelectionArea(
-          child: Text(
-            file.path,
-            style: AppType.caption.copyWith(height: 20 / 12),
-          ),
+          child: Text(file.path, style: _mono(context), strutStyle: _monoStrut),
         ),
         ActionBar(
           children: [
@@ -450,9 +466,7 @@ class _PackageOrphansState extends State<_PackageOrphans> {
         .toList();
     if (logs.isEmpty) return null;
     final palette = AppPalette.of(context);
-    final lineStyle = AppType.caption.merge(AppType.tabular).copyWith(
-      height: 20 / 12,
-    );
+    final lineStyle = _mono(context);
     return _Titled('部署与迁移记录', [
       SelectionArea(
         child: Column(
@@ -460,23 +474,23 @@ class _PackageOrphansState extends State<_PackageOrphans> {
           children: [
             for (final line in logs)
               if (_splitLog(line) case (:final time, :final message))
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: AppSpace.s4,
-                  children: [
-                    if (time case final time?)
-                      Text(time, style: lineStyle.copyWith(color: palette.muted)),
-                    Expanded(
-                      child: Text(
-                        message,
-                        style: lineStyle.copyWith(
-                          color: operationLogKind(line) == LogLineKind.error
-                              ? palette.error
-                              : palette.ink,
-                        ),
-                      ),
+                Text.rich(
+                  TextSpan(
+                    style: lineStyle.copyWith(
+                      color: operationLogKind(line) == LogLineKind.error
+                          ? palette.error
+                          : palette.ink,
                     ),
-                  ],
+                    children: [
+                      if (time case final time?)
+                        TextSpan(
+                          text: time,
+                          style: TextStyle(color: palette.muted),
+                        ),
+                      TextSpan(text: time == null ? message : ' $message'),
+                    ],
+                  ),
+                  strutStyle: _monoStrut,
                 ),
           ],
         ),
@@ -493,7 +507,6 @@ class _Titled extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s8,
     children: [
       Semantics(header: true, child: Text(title, style: AppType.strong)),
       ...children,

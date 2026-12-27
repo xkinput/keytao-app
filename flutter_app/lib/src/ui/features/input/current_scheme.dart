@@ -91,7 +91,7 @@ class CurrentSchemeCard extends StatelessWidget {
               ActionBar(children: _buttons(context)),
             ],
           ),
-        for (final note in notes) _Part(child: note),
+        for (final note in notes) _Part(tight: note is _Offer, child: note),
       ],
     );
   }
@@ -173,7 +173,6 @@ class CurrentSchemeCard extends StatelessWidget {
             if (label != '正在读取本机配置')
               const StatusLine(
                 '正在读取本机配置',
-                tone: Tone.success,
                 icon: AppIcons.circleCheck,
               ),
             StatusLine(label, busy: true),
@@ -500,12 +499,13 @@ class _Heading extends StatelessWidget {
 
 /// A line above says that this belongs to the card, not to the name.
 class _Part extends StatelessWidget {
-  const _Part({required this.child});
+  const _Part({this.tight = false, required this.child});
+  final bool tight;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.only(top: AppSpace.s12),
+    padding: EdgeInsets.only(top: tight ? AppSpace.s4 : AppSpace.s12),
     decoration: BoxDecoration(
       border: Border(top: BorderSide(color: AppPalette.of(context).line)),
     ),

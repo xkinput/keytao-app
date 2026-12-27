@@ -50,7 +50,7 @@ class StatusLine extends StatelessWidget {
       Tone.error => palette.error,
       Tone.warning => palette.warning,
       Tone.success => palette.success,
-      _ => busy ? palette.ink : palette.muted,
+      _ => palette.ink,
     };
     final line = MediaQuery.textScalerOf(context).scale(
       style.fontSize! * style.height!,

@@ -239,7 +239,7 @@ class _ModelSettingsState extends State<_ModelSettings> {
     );
   }
 
-  Widget _modelChoice(
+  RadioLine _modelChoice(
     BuildContext context,
     PackageSchemaDto schema,
     GrammarModelItemDto option, {
@@ -256,7 +256,7 @@ class _ModelSettingsState extends State<_ModelSettings> {
     save: save,
   );
 
-  Widget _choice({
+  RadioLine _choice({
     required String id,
     required String title,
     String? description,
@@ -332,17 +332,49 @@ class _ModelSettingsState extends State<_ModelSettings> {
 class _Choices extends StatelessWidget {
   const _Choices({required this.title, required this.children});
   final String title;
-  final List<Widget> children;
+  final List<RadioLine> children;
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Semantics(header: true, child: Text(title, style: AppType.strong)),
-      ...children,
-    ],
-  );
+  Widget build(BuildContext context) {
+    final density = AppDensity.of(context);
+    final pad = density.isTouch ? AppSpace.s16 : AppSpace.s12;
+    var reserved = 0.0;
+    for (final line in children) {
+      if (line.trailing case AppButton(:final label)) {
+        final width =
+            TextPainter.computeMaxIntrinsicWidth(
+              text: TextSpan(
+                text: label,
+                style: DefaultTextStyle.of(context).style.merge(AppType.strong),
+              ),
+              textDirection: Directionality.of(context),
+              textScaler: MediaQuery.textScalerOf(context),
+            ).ceilToDouble() +
+            2 * pad;
+        if (width > reserved) reserved = width;
+      }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(header: true, child: Text(title, style: AppType.strong)),
+        for (final line in children)
+          if (reserved > 0 && line.trailing == null)
+            RadioLine(
+              key: line.key,
+              label: line.label,
+              description: line.description,
+              selected: line.selected,
+              busy: line.busy,
+              trailing: SizedBox(width: reserved),
+              onPress: line.onPress,
+            )
+          else
+            line,
+      ],
+    );
+  }
 }
 
 /// Models of the package that the schema does not use, folded.

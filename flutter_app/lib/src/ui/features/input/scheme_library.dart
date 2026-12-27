@@ -217,7 +217,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           NoticeBanner(
             tone: Tone.error,
             title: '内置方案列表加载失败',
-            description: errorText(bundled.error!),
+            description: switch (errorText(bundled.error!)) {
+              '' => null,
+              final text => text,
+            },
             actions: [
               AppButton(
                 '重试加载内置方案',
