@@ -9,7 +9,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
 
-/// 全部/推荐 and the tags. A tag moves by drag, on touch after a long press so
+/// The tags. A tag moves by drag, on touch after a long press so
 /// that a swipe still scrolls, or with Alt and the arrow keys.
 class SchemeFilters extends StatefulWidget {
   const SchemeFilters({
@@ -48,35 +48,7 @@ class _SchemeFiltersState extends State<SchemeFilters> {
 
   @override
   Widget build(BuildContext context) {
-    final selected = _c.schemeLibraryTags;
-    final recommended = widget.order.every(
-      (tag) =>
-          selected.contains(tag) == SchemeLibraryTag.recommended.contains(tag),
-    );
-    final mode = widget.order.every(selected.contains)
-        ? 'all'
-        : recommended
-        ? 'recommended'
-        : null;
     final chips = [
-      Padding(
-        padding: const EdgeInsets.only(right: AppSpace.s4),
-        child: Segmented(
-          key: const ValueKey('scheme-filter-mode'),
-          label: '方案范围',
-          options: const {'all': '全部', 'recommended': '推荐'},
-          value: mode,
-          onChanged: (value) => _change(
-            () => selected
-              ..clear()
-              ..addAll(
-                value == 'all'
-                    ? SchemeLibraryTag.values
-                    : SchemeLibraryTag.recommended,
-              ),
-          ),
-        ),
-      ),
       for (final (index, tag) in widget.order.indexed)
         _tag(context, tag, index),
     ];

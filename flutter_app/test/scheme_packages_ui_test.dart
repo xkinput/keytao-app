@@ -98,6 +98,9 @@ class _PackageController extends ViewController {
   int schemeUsageCount(String packageKey) => usage[packageKey] ?? 0;
 
   @override
+  bool hasSchemeUsage(String packageKey) => usage.containsKey(packageKey);
+
+  @override
   int modelUsageCount(String modelId) => usage[modelId] ?? 0;
 
   @override
@@ -1904,14 +1907,20 @@ void main() {
     expect(wubi, findsNothing);
     await showAllSchemes(tester);
     expect(wubi, findsOneWidget);
-    await tester.tap(segment('推荐'));
-    await tester.pumpAndSettle();
+    for (final extra in SchemeLibraryTag.values) {
+      if (!SchemeLibraryTag.recommended.contains(extra)) {
+        await tester.tap(tag(extra.name));
+        await tester.pumpAndSettle();
+      }
+    }
     expect(c.schemeLibraryTags, SchemeLibraryTag.recommended);
     expect(wubi, findsNothing);
     await tester.tap(tag('wubi'));
     await tester.pumpAndSettle();
     expect(wubi, findsOneWidget);
-    expectBefore('keytao', 'wanxiang');
+    expectBefore('keytao', 'local-rime-wubi86');
+    expectBefore('local-rime-wubi86', 'txjx');
+    expectBefore('txjx', 'wanxiang');
     final origin = tester.getCenter(tag('pinyin'));
     final target = tester.getCenter(tag('jiandao'));
     final drag = await tester.startGesture(
@@ -1926,7 +1935,8 @@ void main() {
     await drag.removePointer();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pumpAndSettle();
-    expectBefore('wanxiang', 'keytao');
+    expectBefore('keytao', 'wanxiang');
+    expectBefore('wanxiang', 'txjx');
     const importedKey = 'local-custom';
     c.installedPackages = [
       ...c.installedPackages,
@@ -1944,7 +1954,8 @@ void main() {
       tester.getTopLeft(tag('mine')).dx,
       lessThan(tester.getTopLeft(tag('jiandao')).dx),
     );
-    expectBefore(importedKey, 'keytao');
+    expectBefore('keytao', importedKey);
+    expectBefore(importedKey, 'local-rime-wubi86');
     await tester.tap(tag('mine'));
     await tester.pumpAndSettle();
     expect(card(importedKey), findsNothing);
@@ -2023,9 +2034,10 @@ void main() {
           expect(a.dy, lessThan(b.dy), reason: '$first should precede $second');
         }
 
-        expectSchemeBefore('local-custom', 'keytao');
-        expectSchemeBefore('local-git', 'txjx');
-        expectSchemeBefore('txjx', 'rime_mint');
+        expectSchemeBefore('keytao', 'local-custom');
+        expectSchemeBefore('local-custom', 'local-git');
+        expectSchemeBefore('local-git', 'rime_mint');
+        expectSchemeBefore('rime_mint', 'txjx');
         expect(
           top('shelf-model-wanxiang-lts-zh-hans'),
           lessThan(top('shelf-model-metasequoia-25m')),

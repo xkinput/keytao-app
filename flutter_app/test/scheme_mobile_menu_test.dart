@@ -43,16 +43,13 @@ void main() {
         find.byKey(const ValueKey('shelf-scheme-keytao')),
       );
       final second = tester.getRect(
-        find.byKey(const ValueKey('shelf-scheme-xmjd')),
+        find.byKey(const ValueKey('shelf-scheme-easy_en')),
       );
       expect(second.left, keytao.left);
       expect(second.top, keytao.bottom);
-      final all = segment('全部');
       final wubi = find.byKey(const ValueKey('shelf-scheme-local-rime-wubi86'));
       expect(wubi, findsNothing);
-      final recommended = segment('推荐');
-      await tester.tap(all);
-      await tester.pumpAndSettle();
+      await showAllSchemes(tester);
       for (final key in recommendedSchemes.keys) {
         final download = find.descendant(
           of: find.byKey(ValueKey('shelf-scheme-$key')),
@@ -60,8 +57,15 @@ void main() {
         );
         expect(download, findsOneWidget, reason: key);
       }
-      await tester.tap(recommended);
-      await tester.pumpAndSettle();
+      for (final tag in SchemeLibraryTag.values) {
+        if (!SchemeLibraryTag.recommended.contains(tag)) {
+          final chip = find.byKey(ValueKey('scheme-tag-${tag.name}'));
+          await tester.ensureVisible(chip);
+          await tester.pumpAndSettle();
+          await tester.tap(chip);
+          await tester.pumpAndSettle();
+        }
+      }
       expect(wubi, findsNothing);
       final more = schemeMore('txjx');
       await tester.ensureVisible(schemeCard('txjx'));

@@ -1441,14 +1441,18 @@ class AppController extends ChangeNotifier {
   static const _libraryUsageFile = '.keytao-library-usage.json';
 
   int schemeUsageCount(String key) => _schemeUsage[key] ?? 0;
+  bool hasSchemeUsage(String key) =>
+      _schemeUsage.containsKey(key) || schemeUsageCount(key) > 0;
   int modelUsageCount(String id) => _modelUsage[id] ?? 0;
 
   Future<void> _readLibraryUsage() async {
     final request = ++_libraryUsageRequest;
-    Map<String, int> counts(Object? value) => {
+    Map<String, int> counts(Object? value, {required bool keepZero}) => {
       if (value is Map<String, dynamic>)
         for (final entry in value.entries)
-          if (entry.value case final int count when count > 0) entry.key: count,
+          if (entry.value case final int count
+              when keepZero ? count >= 0 : count > 0)
+            entry.key: count,
     };
     try {
       final data = jsonDecode(
@@ -1457,8 +1461,8 @@ class AppController extends ChangeNotifier {
       if (_disposed || request != _libraryUsageRequest || data is! Map<String, dynamic>) {
         return;
       }
-      final schemes = counts(data['schemes']);
-      final models = counts(data['models']);
+      final schemes = counts(data['schemes'], keepZero: true);
+      final models = counts(data['models'], keepZero: false);
       if (mapEquals(schemes, _schemeUsage) && mapEquals(models, _modelUsage)) {
         return;
       }
@@ -4757,6 +4761,7 @@ class AppController extends ChangeNotifier {
           await _readState();
         } else {
           await _readInstalledPackages();
+          unawaited(_readLibraryUsage());
         }
         if (package.active || scheme == key) {
           _manuallySelectedScheme = true;

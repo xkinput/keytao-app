@@ -307,8 +307,12 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         : c.activeSchemeKey == 'xmjd-feiding'
         ? 'xmjd-feiding'
         : 'xmjd';
-    String visibleKey(String key) =>
-        xmjdVariantSchemes.containsKey(key) ? xmjd : key;
+    String visibleKey(String key) {
+      final normalized = key.startsWith('builtin/')
+          ? key.substring('builtin/'.length)
+          : key;
+      return xmjdVariantSchemes.containsKey(normalized) ? xmjd : normalized;
+    }
     final addons = addonViews(c);
     final bundled = {for (final choice in choices) choice.packageKey: choice};
     final account = {
@@ -333,26 +337,27 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
       ..._installedAddons,
       if (c.activeSchemeDownloaded || c.isUsingLibjd) activeKey,
     };
+    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
+    final groupRank = {
+      for (final (index, tag) in tagOrder.indexed) tag: index,
+    };
     final ordered = _libraryOrder(
-      {
-        if (keys.contains(activeKey) && downloaded.contains(activeKey))
-          activeKey,
-        ...keys,
-      }.where((key) => !c.isSchemeHidden(key)),
-      downloaded.contains,
-      (key) => key == xmjd
+      keys.where(
+        (key) =>
+            !c.isSchemeHidden(key) &&
+            c.schemeLibraryTags.contains(_tagOf(c, key)),
+      ),
+      inUse: (key) => key == activeKey && downloaded.contains(key),
+      downloaded: downloaded.contains,
+      recorded: (key) => key == xmjd
+          ? c.hasSchemeUsage('xmjd') || c.hasSchemeUsage('xmjd-feiding')
+          : c.hasSchemeUsage(key),
+      usage: (key) => key == xmjd
           ? c.schemeUsageCount('xmjd') + c.schemeUsageCount('xmjd-feiding')
           : c.schemeUsageCount(key),
+      groupRank: (key) => groupRank[_tagOf(c, key)] ?? tagOrder.length,
     );
-    final tags = {for (final key in ordered) key: _tagOf(c, key)};
-    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
-    final shown = {
-      for (final tag in tagOrder)
-        if (c.schemeLibraryTags.contains(tag))
-          ...ordered.where((key) => tags[key] == tag),
-      if (tagOrder.every(c.schemeLibraryTags.contains))
-        ...ordered.where((key) => tags[key] == null),
-    };
+    final shown = ordered.toSet();
 
     SchemeView Function(BuildContext) viewOf(String key) {
       if (addons[key] case final addon?) return addon;
@@ -435,7 +440,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
   }
 }
 
-SchemeLibraryTag? _tagOf(AppController c, String key) {
+SchemeLibraryTag _tagOf(AppController c, String key) {
   if (isBundledSchemePackage(key)) return SchemeLibraryTag.builtin;
   if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
     return SchemeLibraryTag.jiandao;
@@ -461,23 +466,34 @@ SchemeLibraryTag? _tagOf(AppController c, String key) {
   if (name.contains('拼音') || name.contains('pinyin') || name.contains('双拼')) {
     return SchemeLibraryTag.pinyin;
   }
-  return null;
+  return SchemeLibraryTag.mine;
 }
 
 List<T> _libraryOrder<T>(
-  Iterable<T> items,
-  bool Function(T) downloaded,
-  int Function(T) usage,
-) {
+  Iterable<T> items, {
+  required bool Function(T) inUse,
+  required bool Function(T) downloaded,
+  required bool Function(T) recorded,
+  required int Function(T) usage,
+  required int Function(T) groupRank,
+}) {
   final ordered = items.toList();
-  // Stable sorting preserves catalog order for equally used items.
+  int tier(T item) => inUse(item)
+      ? 0
+      : downloaded(item)
+      ? 1
+      : recorded(item)
+      ? 2
+      : 3;
+  // Stable sorting preserves catalog order for equally ranked items.
   mergeSort(
     ordered,
     compare: (a, b) {
-      final installedA = downloaded(a);
-      final installedB = downloaded(b);
-      if (installedA != installedB) return installedA ? -1 : 1;
-      return usage(b).compareTo(usage(a));
+      final byTier = tier(a).compareTo(tier(b));
+      if (byTier != 0) return byTier;
+      final byUsage = usage(b).compareTo(usage(a));
+      if (byUsage != 0) return byUsage;
+      return groupRank(a).compareTo(groupRank(b));
     },
   );
   return ordered;
