@@ -520,6 +520,10 @@ void main() {
     await _type(tester, byKey('group-row1-light-background'), '#12345');
     expect(find.text('颜色格式不正确'), findsOneWidget);
     await _type(tester, byKey('group-row1-dark-background'), '#123456');
+    // The keyboards read six or eight digits after a '#'.
+    await _type(tester, byKey('group-row1-light-foreground'), '#aBc');
+    await _type(tester, byKey('group-row1-dark-foreground'), 'F5DEB380');
+    expect(find.text('颜色格式不正确'), findsOneWidget);
     await press(tester, byKey('group-add'));
     expect(byKey('group-group2'), findsOneWidget);
     await _save(tester);
@@ -530,6 +534,8 @@ void main() {
     expect(layout['hintAlign'], 'center');
     expect(layout['keyGroups']['row1']['light']['background'], '#F5DEB3');
     expect(layout['keyGroups']['row1']['dark']['background'], '#123456');
+    expect(layout['keyGroups']['row1']['light']['foreground'], '#aaBBcc');
+    expect(layout['keyGroups']['row1']['dark']['foreground'], '#F5DEB380');
 
     await press(tester, byKey('group-delete-group2'));
     await pressText(tester, '取消');

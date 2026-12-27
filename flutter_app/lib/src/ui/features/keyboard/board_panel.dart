@@ -236,24 +236,23 @@ class _ColorField extends StatefulWidget {
 }
 
 class _ColorFieldState extends State<_ColorField> {
-  static final _hex = RegExp(
-    r'^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$',
-    caseSensitive: false,
-  );
+  static final _digits = RegExp(r'^#?([0-9a-fA-F]+)$');
   bool _wrong = false;
 
-  /// #RGB, #RRGGBB or #RRGGBBAA, as in a theme file.
-  static Color? _parse(String hex) {
-    if (!_hex.hasMatch(hex)) return null;
-    var digits = hex.substring(1);
-    if (digits.length == 3) {
-      digits = [for (final d in digits.split('')) '$d$d'].join();
-    }
-    final rgb = int.parse(digits.substring(0, 6), radix: 16);
-    final alpha = digits.length == 8
-        ? int.parse(digits.substring(6), radix: 16)
-        : 0xFF;
-    return Color(alpha << 24 | rgb);
+  /// The six or eight digits that every keyboard reads. #RGB is written out.
+  static String? _hex(String text, {bool short = false}) {
+    final digits = _digits.firstMatch(text)?[1];
+    return switch (digits?.length) {
+      6 || 8 => '#$digits',
+      3 when short => '#${[for (final d in digits!.split('')) '$d$d'].join()}',
+      _ => null,
+    };
+  }
+
+  static Color? _swatch(String color) {
+    final hex = _hex(color)?.substring(1).padRight(8, 'F');
+    if (hex == null) return null;
+    return Color(int.parse(hex.substring(6) + hex.substring(0, 6), radix: 16));
   }
 
   @override
@@ -263,7 +262,7 @@ class _ColorFieldState extends State<_ColorField> {
     value: widget.color,
     placeholder: '默认',
     error: _wrong ? '颜色格式不正确' : null,
-    trailing: switch (_parse(widget.color)) {
+    trailing: switch (_swatch(widget.color)) {
       null => null,
       final color => Padding(
         padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
@@ -280,10 +279,11 @@ class _ColorFieldState extends State<_ColorField> {
       ),
     },
     onChanged: (text) {
-      final color = text.trim();
-      final wrong = color.isNotEmpty && !_hex.hasMatch(color);
+      final value = text.trim();
+      final color = value.isEmpty ? '' : _hex(value, short: true);
+      final wrong = color == null;
       if (wrong != _wrong) setState(() => _wrong = wrong);
-      if (!wrong) widget.onChanged(color);
+      if (color != null) widget.onChanged(color);
     },
   );
 }
