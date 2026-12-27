@@ -624,6 +624,7 @@ void main() {
       );
       expect(button.label, downloading ? '取消' : '部署中… 40%');
       expect(button.busy, !downloading);
+      expect(button.onPress != null, downloading);
       // The progress never increases the card height.
       expect(tester.getSize(row).height, idleHeight);
       if (downloading) await tester.tap(find.byWidget(button));

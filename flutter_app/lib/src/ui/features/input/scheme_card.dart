@@ -55,6 +55,10 @@ class SchemePackageRow extends StatelessWidget {
   );
 }
 
+/// Whether 当前方案 is about this one, ready to type or not.
+bool _isCurrent(AppController c, SchemeView view) =>
+    c.activeSchemeDownloaded && c.activeSchemeKey == view.schemeKey;
+
 class _SchemeBox extends StatelessWidget {
   const _SchemeBox({required this.controller, required this.view, this.more});
   final AppController controller;
@@ -63,7 +67,7 @@ class _SchemeBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => AppCard(
-    look: view.current ? CardLook.selected : CardLook.plain,
+    look: _isCurrent(controller, view) ? CardLook.selected : CardLook.plain,
     children: [
       Row(
         children: [
@@ -138,7 +142,7 @@ class _SchemeLine extends StatelessWidget {
             _content(context, wide: lineHasRoom(context, box)),
       ),
     );
-    if (!view.current) return line;
+    if (!_isCurrent(controller, view)) return line;
     final palette = AppPalette.of(context);
     return DecoratedBox(
       decoration: AppDecoration(gradient: palette.softFill),

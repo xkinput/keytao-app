@@ -2,11 +2,20 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/add_scheme.dart';
+import 'package:keytao/src/ui/features/input/changelog.dart';
 import 'package:keytao/src/ui/features/input/current_scheme.dart';
+import 'package:keytao/src/ui/features/input/git_scheme.dart';
 import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/model_parameters.dart';
+import 'package:keytao/src/ui/features/input/model_settings.dart';
+import 'package:keytao/src/ui/features/input/package_orphans.dart';
+import 'package:keytao/src/ui/features/input/schema_selection.dart';
 import 'package:keytao/src/ui/features/input/schema_switches.dart';
+import 'package:keytao/src/ui/features/input/scheme_card.dart';
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,6 +39,102 @@ const _switches = [
     value: 0,
   ),
 ];
+
+const _addon = AddonStatusDto(
+  installed: true,
+  deployed: true,
+  version: '2026.10.01',
+  englishAvailable: true,
+);
+
+const _schemas = [
+  PackageSchemaDto(
+    id: 'keytao',
+    name: '一个名字很长的输入方案',
+    selected: true,
+    translators: ['table_translator'],
+    defaultGrammarLanguage: 'models/word',
+    bundledModelFiles: {},
+  ),
+  PackageSchemaDto(id: 'keytao-yjl', name: '键道6语句流', selected: true),
+];
+
+const _parameters = [
+  GrammarModelParameterDto(
+    key: 'collocation_max_length',
+    label: '搭配查询长度',
+    description: '控制每次搭配查询向前后取字的范围，数值越大，能利用的上下文越长。',
+    min: 2,
+    max: 9,
+    defaultValue: 6,
+  ),
+  GrammarModelParameterDto(
+    key: 'max_homophones',
+    label: '同音候选上限',
+    description: '拼音翻译器为每个音节组合保留的同音词数量。',
+    min: 1,
+    max: 32,
+    defaultValue: 8,
+  ),
+  GrammarModelParameterDto(
+    key: 'contextual_suggestions',
+    label: '上文联想',
+    description: '',
+    min: 0,
+    max: 1,
+    defaultValue: 1,
+  ),
+];
+
+/// Every dialog of the page.
+final _dialogs = <String, void Function(BuildContext page, _Controller c)>{
+  '添加方案': showAddScheme,
+  '重新导入': (page, c) => showLocalImport(page, c, schemeKey: 'local-custom'),
+  'Git': showGitSchemeDialog,
+  '选择要导入的方案': (page, _) => showLocalImportSchemaSelection(
+    page,
+    const LocalImportInspectionDto(
+      groups: [
+        LocalImportGroupDto(
+          primarySchemaId: 'keytao',
+          displayName: '一个名字很长的输入方案',
+          schemas: _schemas,
+        ),
+        LocalImportGroupDto(
+          primarySchemaId: 'flypy',
+          displayName: '小鹤双拼',
+          schemas: [
+            PackageSchemaDto(id: 'flypy', name: '小鹤双拼', selected: true),
+          ],
+        ),
+      ],
+      totalSchemas: 3,
+    ),
+  ),
+  '选择方案': (page, c) => showPackageSchemaSelection(page, c, 'keytao'),
+  '选择转换方案': (page, c) =>
+      showPackageSchemaSelection(page, c, 'keytao', convert: true),
+  '语法模型': (page, c) => showModelSettings(page, c, 'keytao'),
+  '参数': (page, c) => showModelParameters(
+    page,
+    c,
+    packageKey: 'keytao',
+    schema: _schemas.first,
+    model: GrammarModelItemDto(
+      id: AppController.wanxiangHansModelId,
+      name: '万象·简体',
+      shortName: '万象·简体',
+      description: '',
+      repoUrl: '',
+      installed: true,
+      version: 'LTS',
+      size: BigInt.one,
+      parameters: _parameters,
+    ),
+  ),
+  '清理残留文件': showPackageOrphans,
+  '更新内容': (page, c) => showChangelog(page, c, c.changelogBody!),
+};
 
 class _Controller extends ViewController {
   _Controller(super.platform) {
@@ -61,6 +166,35 @@ class _Controller extends ViewController {
   }
 
   final actions = <String>[];
+
+  @override
+  Future<List<PackageSchemaDto>> packageSchemas(
+    String key, {
+    bool includeModelTranslators = false,
+  }) async => _schemas;
+
+  @override
+  Future<PackageOrphanReportDto> packageOrphanReport() async =>
+      PackageOrphanReportDto(
+        files: [
+          for (final path in const [
+            'xmjd6/opencc/a_very_long_dictionary_name.extended.dict.yaml',
+            'old_words.txt',
+            'migrations/2026-10-14-package-dirs',
+          ])
+            PackageOrphanFileDto(
+              path: path,
+              sha256: path,
+              size: BigInt.from(40960),
+            ),
+        ],
+        keptBackups: const [
+          PackageKeptBackupDto(
+            path: 'rime.lua',
+            backup: '/Users/rea/Library/Rime/.keytao-rime-user-0.lua',
+          ),
+        ],
+      );
 
   void update(VoidCallback change) {
     change();
@@ -166,21 +300,47 @@ void main() {
     }
   }
 
-  testWidgets('only a deployment that is needed is the main action', (
-    tester,
-  ) async {
-    final c = _Controller(BridgePlatform.macOs);
+  for (final (platform, width) in [
+    (BridgePlatform.ios, 320.0),
+    (BridgePlatform.windows, 390.0),
+    (BridgePlatform.macOs, 1000.0),
+  ]) {
+    testWidgets('dialogs of ${platform.name} fit in $width with large text', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final c = _Controller(platform);
+      addTearDown(c.dispose);
+      for (final MapEntry(key: name, value: open) in _dialogs.entries) {
+        await _pump(tester, c, size: Size(width, 640));
+        open(tester.element(find.byType(InputPage)), c);
+        await settle(tester);
+        expect(find.byType(DialogPane), findsOneWidget, reason: name);
+        expect(tester.takeException(), isNull, reason: name);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
+  }
+
+  testWidgets('one card is marked, the one 当前方案 is about', (tester) async {
+    final c = _Controller(BridgePlatform.macOs)..wanxiang = _addon;
     addTearDown(c.dispose);
     await _pump(tester, c);
-    Iterable<AppButton> primary() => tester
-        .widgetList<AppButton>(
-          find.descendant(
-            of: find.byType(CurrentSchemeCard),
-            matching: find.byType(AppButton),
-          ),
-        )
-        .where((button) => button.rank == ButtonRank.primary);
-    expect(primary(), isEmpty);
+    List<String> marked() => [
+      for (final card in tester.widgetList<SchemeCard>(find.byType(SchemeCard)))
+        if (tester
+                .widget<AppCard>(
+                  find.descendant(
+                    of: find.byWidget(card),
+                    matching: find.byType(AppCard),
+                  ),
+                )
+                .look ==
+            CardLook.selected)
+          (card.key! as ValueKey<String>).value,
+    ];
+    expect(marked(), ['shelf-scheme-keytao']);
 
     c.update(
       () => c.local = const LocalSchemaDto(
@@ -190,12 +350,68 @@ void main() {
       ),
     );
     await settle(tester);
-    expect(primary().single.label, AppStrings.deploy);
+    expect(marked(), ['shelf-scheme-keytao'], reason: 'not deployed');
+
+    // The record of 键道6 still says active.
+    c.update(() {
+      c.local = const LocalSchemaDto(
+        installed: true,
+        deployed: true,
+        installedScheme: 'wanxiang',
+        schemas: ['wanxiang'],
+      );
+      c.isolatedPackages = const [
+        IsolatedPackageDto(
+          packageKey: 'wanxiang',
+          displayName: '万象拼音',
+          active: true,
+          ready: true,
+          schemas: [SchemaDto(id: 'wanxiang', name: '万象拼音')],
+        ),
+      ];
+    });
+    await settle(tester);
+    expect(marked(), ['shelf-scheme-wanxiang'], reason: 'an add-on');
+  });
+
+  testWidgets('the current scheme has one main action', (tester) async {
+    final c = _Controller(BridgePlatform.macOs);
+    addTearDown(c.dispose);
+    await _pump(tester, c);
+    Finder part(Finder of) =>
+        find.descendant(of: find.byType(CurrentSchemeCard), matching: of);
+    Iterable<String> primary() => tester
+        .widgetList<AppButton>(part(find.byType(AppButton)))
+        .where((button) => button.rank == ButtonRank.primary)
+        .map((button) => button.label);
+    expect(primary(), isEmpty);
+
+    c.update(() => c.migrationError = '方案目录迁移失败');
+    await settle(tester);
+    expect(primary(), ['重试迁移']);
+
+    c.update(
+      () => c.local = const LocalSchemaDto(
+        installed: true,
+        deployed: false,
+        schemas: ['keytao'],
+      ),
+    );
+    await settle(tester);
+    expect(part(find.text('重试迁移')), findsOneWidget);
+    expect(primary(), [AppStrings.deploy]);
 
     // A failed start leaves nothing else to do.
-    c.update(() => c.startupError = '无法打开方案目录');
+    c.update(() {
+      c.migrationError = null;
+      c.startupError = '无法打开方案目录';
+      c.local = null;
+      c.schemas = const [];
+      c.installedPackages = const [];
+    });
     await settle(tester);
-    expect(find.text('重试启动'), findsOneWidget);
+    expect(part(find.text('启动失败')), findsOneWidget);
+    expect(primary(), ['重试启动']);
     expect(find.byType(SchemeLibrarySections), findsNothing);
   });
 

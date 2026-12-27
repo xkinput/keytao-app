@@ -35,7 +35,6 @@ class SchemeView {
     this.version,
     this.nextVersion,
     this.origin,
-    this.current = false,
     this.inUse = false,
     this.actions = const [],
     this.badges = const [],
@@ -54,9 +53,6 @@ class SchemeView {
 
   /// 内置, Git, 本地 or 账号方案.
   final String? origin;
-
-  /// The scheme that 当前方案 is about, ready to type or not.
-  final bool current;
   final bool inUse;
   final List<SchemeAction> actions;
   final List<SchemeBadge> badges;
