@@ -1,5 +1,8 @@
+import 'dart:ui' show AppExitResponse;
+
 import 'package:material_ui/material_ui.dart';
 
+import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import '../ui/components/components.dart' show showToast;
 import '../ui/dictionary_editor.dart';
@@ -7,6 +10,7 @@ import '../ui/menus.dart';
 import '../ui/onboarding.dart';
 import '../ui/package_schema_selection.dart';
 import '../ui/shell.dart';
+import '../ui/shell_frame.dart' show mayCloseWindow;
 import '../ui/theme.dart';
 import '../ui/user_words.dart';
 import 'controller.dart';
@@ -38,8 +42,13 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
       onHide: widget.controller.onPause,
       onPause: widget.controller.onPause,
       onDetach: widget.controller.onPause,
+      onExitRequested: () async =>
+          await _mayClose() ? AppExitResponse.exit : AppExitResponse.cancel,
     );
+    mayCloseCurrentWindow = _mayClose;
   }
+
+  Future<bool> _mayClose() => mayCloseWindow(widget.controller);
 
   UiColorSchemeDto get _currentScheme =>
       widget.controller.uiSettings?.colorScheme ?? UiColorSchemeDto.auto;
@@ -58,7 +67,8 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
           c.ime?['enabled'] == false &&
           c.storage?['granted'] == false;
       setState(
-        () => _completed = !androidSetupMissing && c.initialOnboardingCompleted!,
+        () =>
+            _completed = !androidSetupMissing && c.initialOnboardingCompleted!,
       );
     }
   }
@@ -66,6 +76,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   @override
   void dispose() {
     widget.controller.removeListener(_onStartupChanged);
+    if (mayCloseCurrentWindow == _mayClose) mayCloseCurrentWindow = null;
     _lifecycle.dispose();
     super.dispose();
   }
@@ -117,10 +128,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
 }
 
 class _AppActionPresenter extends StatefulWidget {
-  const _AppActionPresenter({
-    required this.controller,
-    required this.child,
-  });
+  const _AppActionPresenter({required this.controller, required this.child});
 
   final AppController controller;
   final Widget child;

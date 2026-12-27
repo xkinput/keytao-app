@@ -17,7 +17,9 @@ import 'input_page.dart';
 import 'keyboard_library.dart';
 import 'library_page.dart';
 import 'login.dart';
+import 'shell_cover.dart';
 import 'shell_frame.dart';
+import 'shell_page.dart';
 import 'skin_page.dart';
 
 export 'shell_frame.dart' show PageIcon;
@@ -87,8 +89,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (mounted) _controllerChanged();
       });
     }
-    final loginRequest =
-        _loginDialogScheduled || _aiDialogScheduled
+    final loginRequest = _loginDialogScheduled || _aiDialogScheduled
         ? null
         : c.takeAccountLoginRequest();
     if (loginRequest != null) {
@@ -208,40 +209,43 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
-    builder: (context, _) {
-      final c = widget.controller;
-      final pages = {
-        AppPage.input: InputPage(controller: c),
-        if (c.bridgeReady) ...{
-          AppPage.skin: SkinPage(controller: c),
-          AppPage.library: LibraryPage(controller: c),
-          AppPage.ai: AiPage(controller: c),
-          AppPage.settings: InputSettingsPage(controller: c),
-          if (!c.isMobile) AppPage.about: AboutPage(controller: c),
-        },
-      };
-      return ShellFrame(
-        controller: c,
-        collapse: _collapse[c.activePage],
-        child: _PageDeck(
-          activePage: c.activePage,
-          animate: !AppMotion.reduced(context),
-          touchOnly: c.isMobile,
-          onSelect: (page) {
-            if (page == c.activePage) return;
-            FocusScope.of(context).unfocus();
-            c.selectPage(page);
-          },
-          children: {
-            for (final MapEntry(key: page, value: child) in pages.entries)
-              page: PageChrome(collapse: _collapse[page]!, child: child),
-          },
-        ),
-      );
-    },
+  Widget build(BuildContext context) => CoveredPage(
+    child: ListenableBuilder(listenable: widget.controller, builder: _build),
   );
+
+  Widget _build(BuildContext context, Widget? _) {
+    final c = widget.controller;
+    final pages = {
+      AppPage.input: InputPage(controller: c),
+      if (c.bridgeReady) ...{
+        AppPage.skin: SkinPage(controller: c),
+        AppPage.library: LibraryPage(controller: c),
+        AppPage.ai: AiPage(controller: c),
+        AppPage.settings: InputSettingsPage(controller: c),
+        if (!c.isMobile) AppPage.about: AboutPage(controller: c),
+      } else if (c.activePage != AppPage.input)
+        // Its heading only, the frame tells what is wrong.
+        c.activePage: ShellPage(controller: c, page: c.activePage),
+    };
+    return ShellFrame(
+      controller: c,
+      collapse: _collapse[c.activePage],
+      child: _PageDeck(
+        activePage: c.activePage,
+        animate: !AppMotion.reduced(context),
+        touchOnly: c.isMobile,
+        onSelect: (page) {
+          if (page == c.activePage) return;
+          FocusScope.of(context).unfocus();
+          c.selectPage(page);
+        },
+        children: {
+          for (final MapEntry(key: page, value: child) in pages.entries)
+            page: PageChrome(collapse: _collapse[page]!, child: child),
+        },
+      ),
+    );
+  }
 }
 
 class _PageDeck extends StatefulWidget {

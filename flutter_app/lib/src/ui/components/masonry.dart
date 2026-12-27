@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
-import '../theme/breakpoints.dart';
+import '../theme/tokens.dart';
 
 /// Cards of different heights in as many columns as fit.
 class Masonry extends StatelessWidget {
@@ -20,7 +20,7 @@ class Masonry extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      final gap = WidthClass.of(context).gutter;
+      const gap = AppSpace.s16;
       return MasonryLayout(
         columns: ((constraints.maxWidth + gap) / (minColumnWidth + gap))
             .floor()

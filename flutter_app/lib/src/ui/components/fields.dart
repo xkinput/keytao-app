@@ -54,6 +54,78 @@ class _Labelled extends StatelessWidget {
 /// What the Material field adds before and after its text.
 const _fieldGap = 4.0;
 
+/// Lies [slop] inside the field above and below: more to touch than to see,
+/// as [touchSlop] does for the buttons.
+class _FieldBorder extends OutlineInputBorder {
+  const _FieldBorder({
+    required this.slop,
+    super.borderSide,
+    super.borderRadius,
+  });
+  final double slop;
+
+  Rect _seen(Rect rect) =>
+      Rect.fromLTRB(rect.left, rect.top + slop, rect.right, rect.bottom - slop);
+
+  _FieldBorder _with(ShapeBorder? border) => border is OutlineInputBorder
+      ? _FieldBorder(
+          slop: slop,
+          borderSide: border.borderSide,
+          borderRadius: border.borderRadius,
+        )
+      : this;
+
+  @override
+  _FieldBorder copyWith({
+    BorderSide? borderSide,
+    BorderRadius? borderRadius,
+    double? gapPadding,
+  }) =>
+      _with(super.copyWith(borderSide: borderSide, borderRadius: borderRadius));
+  @override
+  _FieldBorder scale(double t) => _with(super.scale(t));
+  @override
+  ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
+      _with(super.lerpFrom(a, t));
+  @override
+  ShapeBorder? lerpTo(ShapeBorder? b, double t) => _with(super.lerpTo(b, t));
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) =>
+      super.getInnerPath(_seen(rect), textDirection: textDirection);
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
+      super.getOuterPath(_seen(rect), textDirection: textDirection);
+  @override
+  void paintInterior(
+    Canvas canvas,
+    Rect rect,
+    Paint paint, {
+    TextDirection? textDirection,
+  }) => super.paintInterior(
+    canvas,
+    _seen(rect),
+    paint,
+    textDirection: textDirection,
+  );
+  @override
+  void paint(
+    Canvas canvas,
+    Rect rect, {
+    double? gapStart,
+    double gapExtent = 0,
+    double gapPercentage = 0,
+    TextDirection? textDirection,
+  }) => super.paint(
+    canvas,
+    _seen(rect),
+    gapStart: gapStart,
+    gapExtent: gapExtent,
+    gapPercentage: gapPercentage,
+    textDirection: textDirection,
+  );
+}
+
 /// A text field with one line, or with [lines] lines.
 ///
 /// [onSubmitted] waits for the input method: Enter that only commits a
@@ -112,12 +184,14 @@ class AppTextField extends StatelessWidget {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     final multiline = lines > 1;
+    final slop = multiline ? 0.0 : touchSlop(context).top;
+    final height = density.control + 2 * slop;
     final text = DefaultTextStyle.of(context).style.merge(density.labelStyle);
-    OutlineInputBorder border(Color color, [double width = 1]) =>
-        OutlineInputBorder(
-          borderSide: BorderSide(color: color, width: width),
-          borderRadius: BorderRadius.circular(density.controlRadius),
-        );
+    _FieldBorder border(Color color, [double width = 1]) => _FieldBorder(
+      slop: slop,
+      borderSide: BorderSide(color: color, width: width),
+      borderRadius: BorderRadius.circular(density.controlRadius),
+    );
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
     return _Labelled(
@@ -154,15 +228,13 @@ class AppTextField extends StatelessWidget {
               },
             ),
             cursorColor: palette.accentUi,
-            constraints: BoxConstraints(
-              minHeight: multiline ? 80 : density.control,
-            ),
+            constraints: BoxConstraints(minHeight: multiline ? 80 : height),
             contentPadding: EdgeInsetsGeometryDelta.value(
               EdgeInsets.symmetric(
                 horizontal: AppSpace.s12 + 1 - _fieldGap,
                 vertical: multiline
                     ? AppSpace.s8 + 1
-                    : (density.control - lineHeight) / 2,
+                    : (height - lineHeight) / 2,
               ),
             ),
           ),
@@ -391,6 +463,7 @@ class AppSlider extends StatefulWidget {
   const AppSlider({
     super.key,
     required this.label,
+    this.semanticsLabel,
     required this.value,
     required this.min,
     required this.max,
@@ -401,6 +474,9 @@ class AppSlider extends StatefulWidget {
   });
 
   final String label;
+
+  /// When [label] alone does not say what the slider changes.
+  final String? semanticsLabel;
   final double value, min, max, step;
 
   /// The value as text with its unit, such as `18 号`.
@@ -422,6 +498,15 @@ class _AppSliderState extends State<AppSlider> {
   late final _focus = FocusNode(debugLabel: 'AppSlider')
     ..addListener(() => setState(() {}));
 
+  /// Where the finger is. The page may take over the value later or never.
+  double? _dragged;
+
+  @override
+  void didUpdateWidget(AppSlider old) {
+    super.didUpdateWidget(old);
+    if (widget.onChanged == null) _dragged = null;
+  }
+
   @override
   void dispose() {
     _focus.dispose();
@@ -432,7 +517,7 @@ class _AppSliderState extends State<AppSlider> {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
-    final value = widget.value.clamp(widget.min, widget.max);
+    final value = (_dragged ?? widget.value).clamp(widget.min, widget.max);
     final off = widget.onChanged == null;
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -454,21 +539,21 @@ class _AppSliderState extends State<AppSlider> {
                 widget.format(value),
                 style: AppType.body
                     .merge(AppType.tabular)
-                    .copyWith(color: palette.muted),
+                    .copyWith(color: off ? palette.unselected : palette.muted),
               ),
             ],
           ),
         ),
         MergeSemantics(
           child: Semantics(
-            label: widget.label,
+            label: widget.semanticsLabel ?? widget.label,
             child: FFocusedOutline(
               focused: _focus.hasFocus,
               style: focusRing(context, AppRadius.sm),
               child: Opacity(
                 opacity: off ? .4 : 1,
                 child: SizedBox(
-                  height: density.isTouch ? 44 : 32,
+                  height: density.control + touchSlop(context).vertical,
                   child: SliderTheme(
                     data: SliderThemeData(
                       trackHeight: 4,
@@ -490,8 +575,16 @@ class _AppSliderState extends State<AppSlider> {
                         divisions: ((widget.max - widget.min) / widget.step)
                             .round(),
                         semanticFormatterCallback: widget.format,
-                        onChanged: widget.onChanged,
-                        onChangeEnd: widget.onChangeEnd,
+                        onChanged: off
+                            ? null
+                            : (value) {
+                                setState(() => _dragged = value);
+                                widget.onChanged!(value);
+                              },
+                        onChangeEnd: (value) {
+                          setState(() => _dragged = null);
+                          widget.onChangeEnd?.call(value);
+                        },
                       ),
                     ),
                   ),

@@ -18,6 +18,7 @@ import 'surface.dart';
 class MenuEntry {
   const MenuEntry(
     this.label, {
+    this.subtitle,
     this.icon,
     this.danger = false,
     this.checked,
@@ -25,6 +26,9 @@ class MenuEntry {
   });
 
   final String label;
+
+  /// A second line, such as why the entry is off.
+  final String? subtitle;
   final IconData? icon;
   final bool danger;
 
@@ -238,7 +242,7 @@ class _MenuLine extends StatelessWidget {
     final radius = side == null ? AppRadius.sm : density.controlRadius;
     final iconSize = touch ? AppIconSize.normal : AppIconSize.small;
     return Pressable(
-      label: entry.label,
+      label: [entry.label, ?entry.subtitle].join('，'),
       role: entry.checked == null
           ? SemanticsRole.menuItem
           : SemanticsRole.menuItemRadio,
@@ -277,12 +281,25 @@ class _MenuLine extends StatelessWidget {
               if (entry.icon case final icon?)
                 Icon(icon, size: iconSize, color: iconInk),
               Expanded(
-                child: Text(
-                  entry.label,
-                  style: density.labelStyle.copyWith(
-                    color: ink,
-                    fontWeight: entry.checked == true ? FontWeight.w600 : null,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.label,
+                      style: density.labelStyle.copyWith(
+                        color: ink,
+                        fontWeight: entry.checked == true
+                            ? FontWeight.w600
+                            : null,
+                      ),
+                    ),
+                    if (entry.subtitle case final text?)
+                      Text(
+                        text,
+                        style: AppType.caption.copyWith(color: palette.muted),
+                      ),
+                  ],
                 ),
               ),
               if (entry.checked == true)
@@ -715,7 +732,9 @@ class _ToastHostState extends State<ToastHost> {
     final bars = [
       for (final dock in _docks)
         if (dock.context.findRenderObject()
-            case RenderBox(hasSize: true, :final size) && final box
+                // The bar of a page below another one is no part of the tree.
+                case RenderBox(attached: true, hasSize: true, :final size) &&
+                final box
             when size.height > 0)
           box.localToGlobal(Offset.zero, ancestor: host) & size,
     ]..sort((a, b) => b.top.compareTo(a.top));

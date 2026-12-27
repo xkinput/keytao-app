@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:forui/forui.dart';
@@ -209,6 +210,8 @@ class AppButton extends StatelessWidget {
     this.small = false,
     this.block = false,
     this.autofocus = false,
+    this.focusNode,
+    this.expanded,
     this.semanticsLabel,
     required this.onPress,
   });
@@ -232,6 +235,10 @@ class AppButton extends StatelessWidget {
   /// As wide as its parent. For phones only.
   final bool block;
   final bool autofocus;
+  final FocusNode? focusNode;
+
+  /// Set for a button that opens a menu. Give it the node of the [AppMenu].
+  final bool? expanded;
 
   /// When [label] alone does not say what the button does.
   final String? semanticsLabel;
@@ -249,6 +256,8 @@ class AppButton extends StatelessWidget {
       onPress: busy ? null : onPress,
       radius: radius,
       autofocus: autofocus,
+      focusNode: focusNode,
+      expanded: expanded,
       builder: (context, state) {
         final off = state == PressState.disabled && !busy;
         final ink = off ? palette.unselected : _buttonInk(palette, rank);
@@ -349,6 +358,8 @@ class AppIconButton extends StatelessWidget {
     final size = tiny ? 24.0 : density.control;
     final iconSize = small ? AppIconSize.small : AppIconSize.normal;
     return FTooltip(
+      // A long press on a button with a menu opens the menu.
+      longPress: expanded == null ? null : false,
       tipBuilder: (context, _) => Text(label),
       child: MergeSemantics(
         child: Semantics(
@@ -406,7 +417,7 @@ class AppIconButton extends StatelessWidget {
 }
 
 /// On or off. [label] is the name for screen readers; the row shows it.
-class AppSwitch extends StatelessWidget {
+class AppSwitch extends StatefulWidget {
   const AppSwitch({
     super.key,
     required this.label,
@@ -421,7 +432,34 @@ class AppSwitch extends StatelessWidget {
   final ValueChanged<bool>? onChanged;
 
   @override
+  State<AppSwitch> createState() => _AppSwitchState();
+}
+
+class _AppSwitchState extends State<AppSwitch> {
+  late final FocusNode _focus = FocusNode(debugLabel: 'AppSwitch')
+    ..addListener(() {
+      if (_held && !_focus.hasFocus) setState(() => _held = false);
+    });
+
+  /// Off since it has the focus, such as while its change is saved. A control
+  /// that is off gives the focus away otherwise.
+  bool _held = false;
+
+  @override
+  void didUpdateWidget(AppSwitch old) {
+    super.didUpdateWidget(old);
+    _held = widget.onChanged == null && _focus.hasFocus;
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final AppSwitch(:label, :value, :onChanged) = widget;
     final palette = AppPalette.of(context);
     final touch = AppDensity.of(context).isTouch;
     final size = touch ? const Size(52, 32) : const Size(40, 24);
@@ -432,51 +470,60 @@ class AppSwitch extends StatelessWidget {
     return MergeSemantics(
       child: Semantics(
         toggled: value,
-        child: Pressable(
-          label: label,
-          button: false,
-          bounce: false,
-          radius: AppRadius.full,
-          onPress: onChanged == null ? null : () => onChanged!(!value),
-          builder: (context, state) => SizedBox(
-            width: size.width,
-            height: touch ? 48 : 32,
-            child: Center(
-              child: Opacity(
-                opacity: state == PressState.disabled ? .4 : 1,
-                child: AnimatedContainer(
-                  duration: duration,
-                  curve: AppMotion.ease,
-                  width: size.width,
-                  height: size.height,
-                  // The border must not push the thumb.
-                  padding: EdgeInsets.zero,
-                  decoration: AppDecoration(
-                    gradient: value ? AppPalette.accentFill : null,
-                    radius: AppRadius.full,
-                  ),
-                  foregroundDecoration: AppDecoration(
-                    border: value ? null : palette.controlBorder,
-                    radius: AppRadius.full,
-                  ),
-                  child: AnimatedAlign(
+        label: _held ? label : null,
+        enabled: _held ? false : null,
+        focused: _held ? true : null,
+        child: ExcludeSemantics(
+          excluding: _held,
+          child: Pressable(
+            label: label,
+            button: false,
+            bounce: false,
+            radius: AppRadius.full,
+            focusNode: _focus,
+            onPress: onChanged == null
+                ? (_held ? () {} : null)
+                : () => onChanged(!value),
+            builder: (context, state) => SizedBox(
+              width: size.width,
+              height: touch ? 48 : 32,
+              child: Center(
+                child: Opacity(
+                  opacity: onChanged == null ? .4 : 1,
+                  child: AnimatedContainer(
                     duration: duration,
-                    curve: AppMotion.settle,
-                    alignment: value
-                        ? Alignment.centerRight
-                        : Alignment.centerLeft,
-                    child: AnimatedContainer(
+                    curve: AppMotion.ease,
+                    width: size.width,
+                    height: size.height,
+                    // The border must not push the thumb.
+                    padding: EdgeInsets.zero,
+                    decoration: AppDecoration(
+                      gradient: value ? AppPalette.accentFill : null,
+                      radius: AppRadius.full,
+                    ),
+                    foregroundDecoration: AppDecoration(
+                      border: value ? null : palette.controlBorder,
+                      radius: AppRadius.full,
+                    ),
+                    child: AnimatedAlign(
                       duration: duration,
-                      curve: AppMotion.ease,
-                      width: thumb,
-                      height: thumb,
-                      margin: EdgeInsets.symmetric(horizontal: inset),
-                      decoration: AppDecoration(
-                        color: value
-                            ? AppPalette.onAccent
-                            : palette.controlBorder,
-                        shadows: value ? palette.shadowThumb : const [],
-                        radius: AppRadius.full,
+                      curve: AppMotion.settle,
+                      alignment: value
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
+                      child: AnimatedContainer(
+                        duration: duration,
+                        curve: AppMotion.ease,
+                        width: thumb,
+                        height: thumb,
+                        margin: EdgeInsets.symmetric(horizontal: inset),
+                        decoration: AppDecoration(
+                          color: value
+                              ? AppPalette.onAccent
+                              : palette.controlBorder,
+                          shadows: value ? palette.shadowThumb : const [],
+                          radius: AppRadius.full,
+                        ),
                       ),
                     ),
                   ),
@@ -497,73 +544,86 @@ class AppCheckbox extends StatelessWidget {
     required this.label,
     this.description,
     required this.value,
+    this.mixed = false,
     required this.onChanged,
   });
 
   final String label;
   final String? description;
   final bool value;
+
+  /// Some of what the line stands for is ticked, but not all. The next press
+  /// ticks all if [value] is false.
+  final bool mixed;
   final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
-    return Pressable(
-      label: [label, ?description].join('，'),
-      button: false,
-      bounce: false,
-      checked: value,
-      radius: AppRadius.xs,
-      onPress: onChanged == null ? null : () => onChanged!(!value),
-      builder: (context, state) => ConstrainedBox(
-        constraints: BoxConstraints(minHeight: density.row),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
-          child: Row(
-            spacing: AppSpace.s12,
-            children: [
-              Container(
-                width: 20,
-                height: 20,
-                alignment: Alignment.center,
-                padding: EdgeInsets.zero,
-                decoration: AppDecoration(
-                  gradient: value ? AppPalette.accentFill : null,
-                  color: state == PressState.hovered ? palette.hover : null,
-                  border: value ? null : palette.controlBorder,
-                  radius: AppRadius.xs,
-                ),
-                child: value
-                    ? const Icon(
-                        AppIcons.check,
-                        size: AppIconSize.small,
-                        color: AppPalette.onAccent,
-                      )
-                    : null,
-              ),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      label,
-                      style: density.labelStyle.copyWith(
-                        color: state == PressState.disabled
-                            ? palette.unselected
-                            : palette.ink,
-                      ),
+    final on = value || mixed;
+    return MergeSemantics(
+      child: Semantics(
+        mixed: mixed ? true : null,
+        child: Pressable(
+          label: [label, ?description].join('，'),
+          button: false,
+          bounce: false,
+          checked: mixed ? null : value,
+          radius: AppRadius.xs,
+          onPress: onChanged == null ? null : () => onChanged!(!value),
+          builder: (context, state) => ConstrainedBox(
+            constraints: BoxConstraints(minHeight: density.row),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+              child: Row(
+                spacing: AppSpace.s12,
+                children: [
+                  Container(
+                    width: 20,
+                    height: 20,
+                    alignment: Alignment.center,
+                    padding: EdgeInsets.zero,
+                    decoration: AppDecoration(
+                      gradient: on ? AppPalette.accentFill : null,
+                      color: state == PressState.hovered ? palette.hover : null,
+                      border: on ? null : palette.controlBorder,
+                      radius: AppRadius.xs,
                     ),
-                    if (description case final text?)
-                      Text(
-                        text,
-                        style: AppType.caption.copyWith(color: palette.muted),
-                      ),
-                  ],
-                ),
+                    child: on
+                        ? Icon(
+                            mixed ? AppIcons.minus : AppIcons.check,
+                            size: AppIconSize.small,
+                            color: AppPalette.onAccent,
+                          )
+                        : null,
+                  ),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          label,
+                          style: density.labelStyle.copyWith(
+                            color: state == PressState.disabled
+                                ? palette.unselected
+                                : palette.ink,
+                          ),
+                        ),
+                        if (description case final text?)
+                          Text(
+                            text,
+                            style: AppType.caption.copyWith(
+                              color: palette.muted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -572,7 +632,7 @@ class AppCheckbox extends StatelessWidget {
 }
 
 /// Two to four short options that exclude each other. For more, use
-/// `AppSelect`.
+/// `AppSelect`. Takes more lines where one is too narrow for the names.
 class Segmented<T extends Object> extends StatelessWidget {
   const Segmented({
     super.key,
@@ -581,6 +641,7 @@ class Segmented<T extends Object> extends StatelessWidget {
     required this.value,
     required this.onChanged,
     this.icons = const {},
+    this.disabled = const {},
     this.full = false,
   });
 
@@ -593,7 +654,10 @@ class Segmented<T extends Object> extends StatelessWidget {
   final ValueChanged<T>? onChanged;
   final Map<T, IconData> icons;
 
-  /// Fills the width with equal parts.
+  /// Options that cannot be chosen now.
+  final Set<T> disabled;
+
+  /// Fills the width.
   final bool full;
 
   @override
@@ -602,6 +666,17 @@ class Segmented<T extends Object> extends StatelessWidget {
     final density = AppDensity.of(context);
     final keys = options.keys.toList();
     final index = keys.indexWhere((key) => key == value);
+    final children = [
+      for (final key in keys)
+        _Segment<T>(
+          key: ValueKey(key),
+          value: key,
+          label: options[key]!,
+          icon: icons[key],
+          selected: key == value,
+          enabled: onChanged != null && !disabled.contains(key),
+        ),
+    ];
     return Semantics(
       container: true,
       explicitChildNodes: true,
@@ -611,45 +686,30 @@ class Segmented<T extends Object> extends StatelessWidget {
         onChanged: (next) {
           if (next != null) onChanged?.call(next);
         },
-        child: Container(
-          // Grows with the text size of the system.
-          height: math.max(
-            density.control,
-            MediaQuery.textScalerOf(context).scale(20) + 12,
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s4),
-          decoration: AppDecoration(
-            color: palette.tinted ? palette.tint : palette.control,
-            radius: density.controlRadius,
-          ),
-          child: TweenAnimationBuilder<double>(
-            tween: Tween(end: index.toDouble()),
-            duration: AppMotion.of(context, AppMotion.mid),
-            curve: AppMotion.settle,
-            builder: (context, position, _) => _SegmentRow(
-              full: full,
-              position: index < 0 ? null : position,
-              thumb: AppDecoration(
-                color: palette.thumbFill,
-                highlight: palette.highlight,
-                shadows: palette.shadowThumb,
-                radius: density.thumbRadius,
-              ),
-              children: [
-                for (final key in keys)
-                  _SegmentSlot(
-                    key: ValueKey(key),
-                    full: full,
-                    child: _Segment<T>(
-                      value: key,
-                      label: options[key]!,
-                      icon: icons[key],
-                      selected: key == value,
-                      enabled: onChanged != null,
-                    ),
-                  ),
-              ],
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(end: index.toDouble()),
+          duration: AppMotion.of(context, AppMotion.mid),
+          curve: AppMotion.settle,
+          builder: (context, position, _) => _SegmentTray(
+            // Grows with the text size of the system.
+            lineHeight: math.max(
+              density.control,
+              MediaQuery.textScalerOf(context).scale(20) + 12,
             ),
+            slop: touchSlop(context).top,
+            full: full,
+            position: index < 0 ? null : position,
+            tray: AppDecoration(
+              color: palette.tinted ? palette.tint : palette.control,
+              radius: density.controlRadius,
+            ),
+            thumb: AppDecoration(
+              color: palette.thumbFill,
+              highlight: palette.highlight,
+              shadows: palette.shadowThumb,
+              radius: density.thumbRadius,
+            ),
+            children: children,
           ),
         ),
       ),
@@ -657,90 +717,176 @@ class Segmented<T extends Object> extends StatelessWidget {
   }
 }
 
-class _SegmentSlot extends Flexible {
-  const _SegmentSlot({super.key, required bool full, required super.child})
-    : super(fit: full ? FlexFit.tight : FlexFit.loose);
-}
-
-/// A row that paints the thumb below its children. [position] counts in
-/// children and may lie between two of them.
-class _SegmentRow extends Row {
-  const _SegmentRow({
-    required bool full,
+/// The options side by side, each at least as wide as its name, on as many
+/// lines as that takes. Paints the tray and the thumb below them. [position]
+/// counts in children and may lie between two of them.
+class _SegmentTray extends MultiChildRenderObjectWidget {
+  const _SegmentTray({
+    required this.lineHeight,
+    required this.slop,
+    required this.full,
     required this.position,
+    required this.tray,
     required this.thumb,
     super.children,
-  }) : super(mainAxisSize: full ? MainAxisSize.max : MainAxisSize.min);
+  });
+  final double lineHeight, slop;
+  final bool full;
   final double? position;
-  final AppDecoration thumb;
+  final AppDecoration tray, thumb;
 
   @override
-  RenderFlex createRenderObject(BuildContext context) => _RenderSegments(
-    position,
-    thumb,
-    mainAxisSize: mainAxisSize,
-    textDirection: getEffectiveTextDirection(context),
-  );
+  _RenderSegmentTray createRenderObject(BuildContext context) =>
+      _RenderSegmentTray(this);
 
   @override
-  void updateRenderObject(BuildContext context, _RenderSegments renderObject) {
-    super.updateRenderObject(context, renderObject);
-    renderObject.update(position, thumb);
-  }
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSegmentTray renderObject,
+  ) => renderObject.look = this;
 }
 
-class _RenderSegments extends RenderFlex {
-  _RenderSegments(
-    this._position,
-    this._thumb, {
-    super.mainAxisSize,
-    super.textDirection,
-  });
-  double? _position;
-  AppDecoration _thumb;
+class _SegmentPlace extends ContainerBoxParentData<RenderBox> {}
 
-  void update(double? position, AppDecoration thumb) {
-    if (position == _position && thumb == _thumb) return;
-    _position = position;
-    _thumb = thumb;
-    markNeedsPaint();
+class _RenderSegmentTray extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _SegmentPlace>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _SegmentPlace> {
+  _RenderSegmentTray(this._look);
+
+  _SegmentTray _look;
+  set look(_SegmentTray value) {
+    final old = _look;
+    _look = value;
+    if (value.lineHeight != old.lineHeight ||
+        value.slop != old.slop ||
+        value.full != old.full) {
+      markNeedsLayout();
+    } else if (value.position != old.position ||
+        value.tray != old.tray ||
+        value.thumb != old.thumb) {
+      markNeedsPaint();
+    }
   }
+
+  static const _ends = AppSpace.s4 * 2;
+
+  /// A line with the space above and below it that also takes a finger.
+  double get _line => _look.lineHeight + 2 * _look.slop;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _SegmentPlace) child.parentData = _SegmentPlace();
+  }
+
+  (Size, List<Rect>) _arrange(double maxWidth) {
+    final lines = <List<double>>[];
+    var used = 0.0, widest = 0.0;
+    for (final child in getChildrenAsList()) {
+      final width = math.min(
+        child.getMaxIntrinsicWidth(double.infinity),
+        maxWidth - _ends,
+      );
+      if (lines.isEmpty ||
+          used + width > maxWidth - _ends + precisionErrorTolerance) {
+        lines.add([]);
+        used = 0;
+      }
+      lines.last.add(width);
+      used += width;
+      widest = math.max(widest, used);
+    }
+    final fill = maxWidth.isFinite && (_look.full || lines.length > 1);
+    final width = fill ? maxWidth : widest + _ends;
+    final places = <Rect>[];
+    for (final (index, line) in lines.indexed) {
+      final free = width - _ends - line.reduce((a, b) => a + b);
+      var left = _ends / 2;
+      for (final own in line) {
+        // As flex 1 1 auto: what is left goes to all alike.
+        final part = own + free / line.length;
+        places.add(Rect.fromLTWH(left, index * _line, part, _line));
+        left += part;
+      }
+    }
+    return (Size(width, lines.length * _line), places);
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) => getChildrenAsList().fold(
+    0,
+    (widest, child) =>
+        math.max(widest, child.getMaxIntrinsicWidth(double.infinity) + _ends),
+  );
+  @override
+  double computeMaxIntrinsicWidth(double height) =>
+      _arrange(double.infinity).$1.width;
+  @override
+  double computeMinIntrinsicHeight(double width) => _arrange(width).$1.height;
+  @override
+  double computeMaxIntrinsicHeight(double width) => _arrange(width).$1.height;
+  @override
+  Size computeDryLayout(BoxConstraints constraints) =>
+      constraints.constrain(_arrange(constraints.maxWidth).$1);
+
+  @override
+  void performLayout() {
+    final (natural, places) = _arrange(constraints.maxWidth);
+    size = constraints.constrain(natural);
+    for (final (index, child) in getChildrenAsList().indexed) {
+      child.layout(BoxConstraints.tight(places[index].size));
+      (child.parentData! as _SegmentPlace).offset = places[index].topLeft;
+    }
+  }
+
+  @override
+  double? computeDistanceToActualBaseline(TextBaseline baseline) =>
+      defaultComputeDistanceToFirstActualBaseline(baseline);
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    void draw(AppDecoration look, Rect rect) => look.createBoxPainter()
+      ..paint(
+        context.canvas,
+        rect.topLeft + offset,
+        ImageConfiguration(size: rect.size),
+      )
+      ..dispose();
+
+    draw(
+      _look.tray,
+      EdgeInsets.symmetric(vertical: _look.slop)
+          .deflateRect(Offset.zero & size),
+    );
     final segments = getChildrenAsList();
-    if (_position case final value? when segments.isNotEmpty) {
+    if (_look.position case final value? when segments.isNotEmpty) {
       final position = value.clamp(-.1, segments.length - .9);
       Rect slot(int index) {
         final child = segments[index.clamp(0, segments.length - 1)];
-        final data = child.parentData! as FlexParentData;
-        return Rect.fromLTWH(data.offset.dx, 0, child.size.width, size.height);
+        return (child.parentData! as _SegmentPlace).offset & child.size;
       }
 
       // The curve overshoots: the last pair is extended past its end.
       final low = position.floor().clamp(0, segments.length - 1);
       final from = low == segments.length - 1 && low > 0 ? low - 1 : low;
       final rect = Rect.lerp(slot(from), slot(from + 1), position - from)!;
-      final box = Rect.fromLTRB(
-        rect.left,
-        AppSpace.s4,
-        rect.right,
-        size.height - AppSpace.s4,
-      ).shift(offset);
-      final painter = _thumb.createBoxPainter();
-      painter.paint(
-        context.canvas,
-        box.topLeft,
-        ImageConfiguration(size: box.size),
+      draw(
+        _look.thumb,
+        EdgeInsets.symmetric(vertical: AppSpace.s4 + _look.slop)
+            .deflateRect(rect),
       );
-      painter.dispose();
     }
-    super.paint(context, offset);
+    defaultPaint(context, offset);
   }
 }
 
 class _Segment<T extends Object> extends StatefulWidget {
   const _Segment({
+    super.key,
     required this.value,
     required this.label,
     required this.icon,
