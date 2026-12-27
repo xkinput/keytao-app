@@ -367,7 +367,7 @@ iOS 由于不能在键盘 view 外绘制候选窗，候选栏固定在键盘顶�
 
 ### 判断方式
 
-UI 一律**按位判断**，不写「iOS 就是没有」。iOS 的 vendored librime 是 1.17.0，`RimeApi` 带全部入口，能力位与其他平台一致；换上缺入口的 runtime 时掩码变化，UI 自动降级，不需要改 Swift。
+UI 一律**按位判断**，不写「iOS 就是没有」。iOS 的 vendored librime 与其他平台同为 `scripts/librime-versions.env` 的版本，`RimeApi` 带全部入口，能力位与其他平台一致；换上缺入口的 runtime 时掩码变化，UI 自动降级，不需要改 Swift。
 
 ## Reload 与部署
 
