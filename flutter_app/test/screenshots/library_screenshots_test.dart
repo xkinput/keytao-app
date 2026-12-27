@@ -234,6 +234,19 @@ class _Core extends ShotCore {
             ],
           }),
         );
+      case #crateApiCoreGetRimeSyncSettings:
+        return Future.value(
+          RimeSyncSettingsDto(
+            installationId: 'keytao-pc',
+            syncDir: '',
+            effectiveSyncDir: r'D:\KeyTao\sync',
+            defaultSyncDir: r'D:\KeyTao\sync',
+            packageSyncDir: r'D:\KeyTao\sync',
+            lastSyncAt: BigInt.from(
+              DateTime(2026, 12, 26, 21, 40).millisecondsSinceEpoch,
+            ),
+          ),
+        );
       case #crateApiCoreLearningCloseSession:
         return Future<void>.value();
       default:
@@ -244,14 +257,47 @@ class _Core extends ShotCore {
 
 late _Core _core;
 
+class _Controller extends ShotController {
+  _Controller(super.platform);
+
+  @override
+  void signIn() => accountUser = const AccountUserDto(
+    id: 1,
+    nickname: '键友',
+    email: 'rime@example.invalid',
+    level: AccountLevelDto(value: 3, name: '编辑', approvedCount: 40),
+    badges: [
+      AccountBadgeDto(key: 'sponsor', name: '赞助者'),
+      AccountBadgeDto(key: 'admin', name: '管理员'),
+    ],
+  );
+
+  /// Stops halfway.
+  @override
+  Future<bool> downloadCloudPackage(String id) {
+    cloudTransferProgress = CloudTransferProgressDto(
+      direction: 'download',
+      schemeKey: id,
+      bytesTransferred: BigInt.from(8000000),
+      totalBytes: BigInt.from(19293798),
+    );
+    notifyListeners();
+    return Completer<bool>().future;
+  }
+}
+
 Future<void> _escape(Shots s) async {
   await s.tester.sendKeyEvent(LogicalKeyboardKey.escape);
   await s.settle();
 }
 
 /// Daily use with the official scheme, whose words can be shared.
-ShotController _app(Shots s, {bool signedIn = false}) {
-  final c = ShotController(s.platform);
+ShotController _app(
+  Shots s, {
+  bool signedIn = false,
+  BridgePlatform? platform,
+}) {
+  final c = _Controller(platform ?? s.platform);
   c.installedPackages = [
     for (final package in c.installedPackages)
       InstalledPackageDto(
@@ -264,13 +310,72 @@ ShotController _app(Shots s, {bool signedIn = false}) {
         logoPath: package.logoPath,
       ),
   ];
-  if (signedIn) c.signIn();
+  if (signedIn) {
+    c
+      ..signIn()
+      ..lastSchemeSyncAt = '2026-12-26T21:40:08'
+      ..cloudPackages = [
+        for (final (id, name, version, size, date) in const [
+          ('keytao', '键道6', '2026.12.20', 19293798, '2026-12-20T09:12:36'),
+          ('xmjd', '星猫键道·顶功', '2026.11.30', 10171187, '2026-12-02T22:05:11'),
+        ])
+          {
+            'id': id,
+            'schemeKey': id,
+            'name': name,
+            'version': version,
+            'size': size,
+            'createAt': date,
+          },
+      ];
+  }
   return c;
 }
 
 BuildContext _page(Shots s) => s.tester.element(find.byType(ShellFrame).first);
 
 Finder _row(String word) => find.bySemanticsLabel(RegExp('^$word，'));
+
+Future<void> _overview(Shots s) async {
+  Future<ShotController> open({
+    bool signedIn = false,
+    BridgePlatform? platform,
+  }) async {
+    final c = _app(s, signedIn: signedIn, platform: platform);
+    await s.open(c, page: AppPage.library);
+    return c;
+  }
+
+  await open();
+  await s.shoot('library');
+  await s.shootFull('library-full');
+  await open(signedIn: true);
+  await s.shoot('library-signed-in');
+  await s.shootFull('library-signed-in-full');
+  await s.tap(find.bySemanticsLabel('删除云端方案 星猫键道·顶功'));
+  await s.shoot('library-delete');
+  await _escape(s);
+  await s.tap(find.bySemanticsLabel('下载云端方案 键道6'));
+  await s.shoot('library-download');
+
+  final c = _app(s)
+    ..userWordsReport = const UserWordsReportDto(
+      removed: [UserWordDto(id: 1, word: '词库同步', code: 'cktb')],
+      conflicts: [ShotController.conflict],
+    )
+    ..userWordsReportScheme = 'keytao';
+  await s.open(c, page: AppPage.library);
+  await s.shoot('library-notice');
+
+  await open(platform: s.phone ? null : BridgePlatform.android);
+  await s.tap(find.text('常用短语'));
+  await s.shoot('library-phrases');
+
+  if (s.phone) return;
+  await open(platform: BridgePlatform.windows);
+  await s.tap(find.byKey(const ValueKey('rime-sync-button')));
+  await s.shoot('library-rime-sync');
+}
 
 Future<void> _userWords(Shots s) async {
   Future<ShotController> open({bool signedIn = true}) async {
@@ -399,15 +504,7 @@ void main() {
           (_) async => throw MissingPluginException(),
         );
   });
-  group('overview', () {
-    shots((s) async {
-      await s.open(_app(s), page: AppPage.library);
-      await s.shoot('library');
-      await s.shootFull('library-full');
-      await s.open(_app(s, signedIn: true), page: AppPage.library);
-      await s.shootFull('library-signed-in');
-    }, core: core);
-  });
+  group('overview', () => shots(_overview, core: core));
   group('user words', () => shots(_userWords, core: core));
   group('dictionary', () => shots(_dictionary, core: core));
   group('learning', () => shots(_learning, core: core));

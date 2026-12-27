@@ -1253,7 +1253,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(position.pixels, closeTo(60, 0.01));
     expect(inputFocus.hasFocus, isFalse);
-    await tester.tap(find.widgetWithText(ActionButton, '确认上传'));
+    await tester.tap(find.text('确认上传'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
