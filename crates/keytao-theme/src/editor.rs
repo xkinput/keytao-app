@@ -673,4 +673,43 @@ mod tests {
         assert!(panel(crate::EffectiveColorScheme::Light).background_gradient.is_empty());
         assert_eq!(panel(crate::EffectiveColorScheme::Dark).background_gradient.len(), 2);
     }
+
+    #[test]
+    fn editing_key_type_background_clears_default_gradient_in_preview_and_keyboard() {
+        let base = crate::default_look::source();
+        let edited = edit_theme_source_field(
+            &base,
+            "light",
+            "mobile.keyboard.keyTypes.function.background",
+            Some(json!("#CFE7E2FF")),
+        )
+        .unwrap();
+        let edited = edit_theme_source_field(
+            &edited,
+            "light",
+            "mobile.keyboard.keyTypes.enter.background",
+            Some(json!("#0F9F8FFF")),
+        )
+        .unwrap();
+        let preview: Value = serde_json::from_str(
+            &resolve_theme_editor_preview(&serde_json::to_string(&edited.value).unwrap(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        let types = &preview["mobile"]["keyboard"]["keyTypes"];
+        let empty = |v: &Value| v.get("backgroundGradient").is_none_or(|g| g == &json!([]));
+        assert_eq!(types["function"]["background"], json!({"red": 207, "green": 231, "blue": 226, "alpha": 255}));
+        assert!(empty(&types["function"]), "function gradient: {:?}", types["function"].get("backgroundGradient"));
+        assert_eq!(types["enter"]["background"], json!({"red": 15, "green": 159, "blue": 143, "alpha": 255}));
+        assert!(empty(&types["enter"]), "enter gradient: {:?}", types["enter"].get("backgroundGradient"));
+        // Keyboard resolves enter and backspace (inheriting function) to the solid colors.
+        let resolved = crate::source::resolve_theme_source(&edited, EffectiveColorScheme::Light);
+        let key = |kind: &str| serde_json::from_value(json!({"label": kind, "action": {"type": kind}})).unwrap();
+        let enter_style = crate::mobile_theme::resolve_mobile_key_style(&resolved.mobile, &key("enter"), false, false, false);
+        let back_style = crate::mobile_theme::resolve_mobile_key_style(&resolved.mobile, &key("backspace"), false, false, false);
+        assert_eq!(enter_style["background"], json!({"red": 15, "green": 159, "blue": 143, "alpha": 255}));
+        assert!(empty(&enter_style), "enter_style gradient: {:?}", enter_style.get("backgroundGradient"));
+        assert_eq!(back_style["background"], json!({"red": 207, "green": 231, "blue": 226, "alpha": 255}));
+        assert!(empty(&back_style), "back_style gradient: {:?}", back_style.get("backgroundGradient"));
+    }
 }

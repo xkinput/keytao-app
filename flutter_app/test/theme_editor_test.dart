@@ -607,6 +607,71 @@ void main() {
     );
   });
 
+  testWidgets(
+    'editing function and enter backgrounds clears built-in gradients in live preview before save',
+    (tester) async {
+      await _edit(
+        tester,
+        platform: BridgePlatform.ios,
+        size: const Size(390, 844),
+        setUp: (app) => app.selectTheme('keytao.standard'),
+      );
+      await _open(tester, '功能键');
+
+      Future<void> pick(String label, String hex) async {
+        await _tap(tester, byLabel(label));
+        final input = find.descendant(
+          of: find.byKey(const ValueKey('theme-color-popup')),
+          matching: find.byType(EditableText),
+        );
+        await tester.enterText(input, hex);
+        await _settle(tester);
+        await _tap(tester, find.text('应用'));
+      }
+
+      await pick('功能键底色', '#CFE7E2FF');
+      await pick('回车底色', '#0F9F8FFF');
+
+      final types =
+          _preview(tester).theme['mobile']['keyboard']['keyTypes'] as Map;
+      expect(types['function']['backgroundGradient'], isEmpty);
+      expect(types['enter']['backgroundGradient'], isEmpty);
+      expect(
+        types['function']['background'],
+        const {'red': 207, 'green': 231, 'blue': 226, 'alpha': 255},
+      );
+      expect(
+        types['enter']['background'],
+        const {'red': 15, 'green': 159, 'blue': 143, 'alpha': 255},
+      );
+
+      final back = tester.widget<Container>(
+        find.byKey(const ValueKey('keyboard-preview-key-⌫')).last,
+      );
+      final backDeco = back.decoration as BoxDecoration;
+      expect(backDeco.gradient, isNull);
+      expect(backDeco.color, const Color(0xFFCFE7E2));
+
+      final enter = tester.widget<Container>(
+        find
+            .byWidgetPredicate(
+              (w) =>
+                  w is Container &&
+                  w.key is ValueKey<String> &&
+                  const {
+                    'keyboard-preview-key-换行',
+                    'keyboard-preview-key-发送',
+                    'keyboard-preview-key-↵',
+                  }.contains((w.key! as ValueKey<String>).value),
+            )
+            .last,
+      );
+      final enterDeco = enter.decoration as BoxDecoration;
+      expect(enterDeco.gradient, isNull);
+      expect(enterDeco.color, const Color(0xFF0F9F8F));
+    },
+  );
+
   testWidgets('linked sides move together and are saved at once', (
     tester,
   ) async {
