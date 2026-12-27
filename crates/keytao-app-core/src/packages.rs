@@ -915,7 +915,23 @@ pub(crate) fn restore_uninstalled_runtime(core: &Core, root: &Path, key: &str) -
 pub(crate) fn uninstall_runtime(
     core: &Core, root: &Path, key: &str, remove_sources: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    uninstall_runtime_with(core, root, key, remove_sources, cfg!(windows), |from, to| {
+    uninstall_runtime_recording(core, root, key, true, remove_sources)
+}
+
+pub(crate) fn uninstall_runtime_for_rollback(
+    core: &Core, root: &Path, key: &str, remove_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    uninstall_runtime_recording(core, root, key, false, remove_sources)
+}
+
+fn uninstall_runtime_recording(
+    core: &Core,
+    root: &Path,
+    key: &str,
+    record_usage: bool,
+    remove_sources: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let result = uninstall_runtime_with(core, root, key, remove_sources, cfg!(windows), |from, to| {
         let result = crate::package_fs::rename(from, to);
         #[cfg(target_os = "windows")]
         if result.as_ref().err().is_some_and(crate::package_fs::windows_access_error)
@@ -929,7 +945,11 @@ pub(crate) fn uninstall_runtime(
             }
         }
         result
-    })
+    });
+    if result.is_ok() && record_usage {
+        keytao_core::library_usage::scheme_removed(root, key);
+    }
+    result
 }
 
 fn uninstall_runtime_with(
