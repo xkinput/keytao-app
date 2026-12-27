@@ -2,7 +2,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
-import '../fitted_segments.dart';
 import '../pinned_columns.dart';
 import '../storage_missing.dart';
 import '../theme_actions.dart';
@@ -340,7 +339,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     spacing: AppSpace.s8,
     children: [
       Expanded(
-        child: FittedSegments(
+        child: Segmented(
           label: '平台',
           full: true,
           options: const {false: 'PC', true: '移动端'},
@@ -349,7 +348,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
         ),
       ),
       Expanded(
-        child: FittedSegments<String>(
+        child: Segmented<String>(
           label: '编辑目标',
           full: true,
           options: {
@@ -478,7 +477,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
                 icon: AppIcons.playerPlay,
                 onPress: _draft.playDemo,
               ),
-              PreviewTool.paging => FittedSegments(
+              PreviewTool.paging => Segmented(
                 label: '翻页预览模式',
                 options: const {false: '非内嵌', true: '内嵌'},
                 value: _draft.previewEmbedded,

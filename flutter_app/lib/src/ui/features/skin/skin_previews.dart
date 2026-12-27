@@ -6,7 +6,6 @@ import '../../../rust/api/types.dart';
 import '../../components/components.dart';
 import '../../widgets.dart' show SchemaLogo;
 import 'candidate_panel_preview.dart';
-import 'fitted_segments.dart';
 import 'skin_values.dart';
 import 'system_font_picker.dart';
 
@@ -145,7 +144,7 @@ class _SkinSwitchedStageState extends State<SkinSwitchedStage> {
             onChanged: pick,
           )
         else
-          FittedSegments(
+          Segmented(
             label: '预览内容',
             options: options,
             value: _see,

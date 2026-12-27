@@ -4,8 +4,6 @@ import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../color_picker.dart';
 import '../color_popover.dart';
-import '../fitted_segments.dart';
-import '../reset_slider.dart';
 import '../system_font_picker.dart';
 import 'field_blocks.dart';
 import 'theme_draft.dart';
@@ -104,19 +102,19 @@ class ThemeFieldTile extends StatelessWidget {
         children: [
           if (opacity)
             // The alpha belongs to the colour next to it.
-            LiveSlider(slider)
+            slider
           else if (AppDensity.of(context).isTouch)
             Row(
               spacing: AppSpace.s4,
               children: [
-                Expanded(child: LiveSlider(slider)),
+                Expanded(child: slider),
                 FieldReset(draft: draft, field: field),
               ],
             )
           else
             Stack(
               children: [
-                LiveSlider(slider),
+                slider,
                 // In front of the number, which is 48 wide at most.
                 Positioned(
                   top: 0,
@@ -156,7 +154,7 @@ class ThemeFieldTile extends StatelessWidget {
     String? value,
     ValueChanged<String>? onChanged,
   ) {
-    Widget segments({bool full = false}) => FittedSegments(
+    Widget segments({bool full = false}) => Segmented(
       label: field.label,
       full: full,
       options: options,
@@ -166,9 +164,10 @@ class ThemeFieldTile extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, box) {
         final reset = AppDensity.of(context).control + AppSpace.s4;
-        return FittedSegments.fitTile(
+        return SettingTile.hasRoom(
               context,
               box.maxWidth,
+              field.label,
               options.values,
               beside: reset,
             )

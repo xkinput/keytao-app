@@ -4,11 +4,11 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/editor/theme_fields.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'screenshots/shots.dart';
 
@@ -391,8 +391,11 @@ Finder sliderOf(String label) => find
     .byWidgetPredicate((widget) => widget is AppSlider && widget.label == label)
     .last;
 
-double valueOf(WidgetTester tester, String slider) =>
-    tester.widget<AppSlider>(sliderOf(slider)).value;
+double valueOf(WidgetTester tester, String slider) => tester
+    .widget<Slider>(
+      find.descendant(of: sliderOf(slider), matching: find.byType(Slider)),
+    )
+    .value;
 
 /// The names in a [Segmented] that end in an ellipsis.
 List<String> cutSegments(WidgetTester tester) => [

@@ -7,8 +7,6 @@ import '../../../../platform/theme_background.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../color_picker.dart';
-import '../fitted_segments.dart';
-import '../reset_slider.dart';
 import '../theme_background_preview.dart';
 import 'field_tile.dart';
 import 'theme_draft.dart';
@@ -290,7 +288,7 @@ class GradientBlock extends StatelessWidget {
     return FieldBlock(
       draft: draft,
       field: field,
-      control: FittedSegments<int>(
+      control: Segmented<int>(
         label: field.label,
         options: const {0: '无', 2: '双色', 3: '三色'},
         value: stops.length,
@@ -320,19 +318,17 @@ class GradientBlock extends StatelessWidget {
                       _stop(index, stop, on: on),
                   ],
                 ),
-                LiveSlider(
-                  AppSlider(
-                    label: angle,
-                    value: draft.number(_anglePath, 180),
-                    min: 0,
-                    max: 360,
-                    step: 5,
-                    format: (value) => '${value.round()}°',
-                    onChanged: on
-                        ? (value) => draft.show({_anglePath: value})
-                        : null,
-                    onChangeEnd: (value) => draft.set({_anglePath: value}),
-                  ),
+                AppSlider(
+                  label: angle,
+                  value: draft.number(_anglePath, 180),
+                  min: 0,
+                  max: 360,
+                  step: 5,
+                  format: (value) => '${value.round()}°',
+                  onChanged: on
+                      ? (value) => draft.show({_anglePath: value})
+                      : null,
+                  onChangeEnd: (value) => draft.set({_anglePath: value}),
                 ),
               ],
             ),
@@ -411,19 +407,17 @@ class _PaddingBlockState extends State<PaddingBlock> {
         );
     final sliders = [
       for (final MapEntry(key: name, value: paths) in groups.entries)
-        LiveSlider(
+        AppSlider(
           key: ValueKey(name),
-          AppSlider(
-            label: name,
-            value: draft.number(paths.first),
-            min: 0,
-            max: _all || paths.first == top || paths.first == bottom ? 28 : 32,
-            onChanged: on
-                ? (value) => draft.show({for (final path in paths) path: value})
-                : null,
-            onChangeEnd: (value) =>
-                draft.set({for (final path in paths) path: value}),
-          ),
+          label: name,
+          value: draft.number(paths.first),
+          min: 0,
+          max: _all || paths.first == top || paths.first == bottom ? 28 : 32,
+          onChanged: on
+              ? (value) => draft.show({for (final path in paths) path: value})
+              : null,
+          onChangeEnd: (value) =>
+              draft.set({for (final path in paths) path: value}),
         ),
     ];
     return FieldBlock(

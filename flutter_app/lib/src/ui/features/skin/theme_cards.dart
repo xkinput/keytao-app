@@ -6,7 +6,7 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/status.dart' show LoadingPulse, Spinner;
+import '../../components/status.dart' show LoadingPulse;
 import 'theme_thumbnail.dart';
 
 /// Cards in a grid of equal columns.

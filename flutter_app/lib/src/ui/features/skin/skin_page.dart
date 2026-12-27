@@ -10,7 +10,6 @@ import '../../shell_page.dart';
 import '../../theme_reveal.dart';
 import '../keyboard/keyboard_section.dart';
 import 'candidate_settings.dart';
-import 'fitted_segments.dart';
 import 'pinned_columns.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
@@ -91,7 +90,7 @@ class _SkinPageState extends State<SkinPage> {
     final chosen = _tab(c).value;
     final tab = tabs.contains(chosen) ? chosen : SkinTab.theme;
     final pane = [
-      FittedSegments<SkinTab>(
+      Segmented<SkinTab>(
         key: const ValueKey('skin-tabs'),
         label: '皮肤与键盘',
         full: true,
@@ -209,34 +208,21 @@ class _SkinPageState extends State<SkinPage> {
     return SettingGroup(
       title: 'KeyTao 应用',
       children: [
-        LayoutBuilder(
-          builder: (context, box) {
-            final beside = FittedSegments.fitTile(
-              context,
-              box.maxWidth,
-              options.values,
-            );
-            final segments = FittedSegments<UiColorSchemeDto>(
-              key: const ValueKey('skin-appearance'),
-              label: '外观',
-              full: !beside,
-              options: options,
-              value: _values.colorScheme,
-              onChanged: c.canSaveTheme && c.uiSettings != null
-                  ? (scheme) {
-                      // The previews show what was chosen.
-                      _scheme = null;
-                      ThemeReveal.run(
-                        context,
-                        () => _values.save(SkinValue.colorScheme, scheme),
-                      );
-                    }
-                  : null,
-            );
-            return beside
-                ? SettingTile(label: '外观', control: segments)
-                : SettingTile.stacked(label: '外观', below: segments);
-          },
+        SegmentedTile<UiColorSchemeDto>(
+          key: const ValueKey('skin-appearance'),
+          label: '外观',
+          options: options,
+          value: _values.colorScheme,
+          onChanged: c.canSaveTheme && c.uiSettings != null
+              ? (scheme) {
+                  // The previews show what was chosen.
+                  _scheme = null;
+                  ThemeReveal.run(
+                    context,
+                    () => _values.save(SkinValue.colorScheme, scheme),
+                  );
+                }
+              : null,
         ),
       ],
     );

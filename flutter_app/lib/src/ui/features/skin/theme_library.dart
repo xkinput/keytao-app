@@ -9,7 +9,6 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'fitted_segments.dart';
 import 'theme_actions.dart';
 import 'theme_cards.dart';
 import 'theme_thumbnail.dart';
@@ -485,7 +484,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     ];
     final themes = themesOf(group);
     return [
-      FittedSegments<_Group>(
+      Segmented<_Group>(
         key: const ValueKey('theme-groups'),
         label: '主题分组',
         full: true,
