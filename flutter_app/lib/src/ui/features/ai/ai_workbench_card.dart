@@ -9,6 +9,13 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'plans.dart';
 
+typedef _TransformSignature = ({
+  String text,
+  bool translate,
+  String style,
+  String targetLang,
+});
+
 /// Polish and translate workbench card.
 class AiWorkbenchCard extends StatefulWidget {
   const AiWorkbenchCard({
@@ -43,6 +50,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     'ru': '俄语',
   };
 
+  final GlobalKey _fieldKey = GlobalKey();
   final TextEditingController _inputController = TextEditingController();
   final FocusNode _inputFocus = FocusNode(debugLabel: 'AiWorkbenchInput');
 
@@ -58,6 +66,11 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   AiSubscriptionEntryReason? _subscriptionReason;
   bool _copied = false;
   bool _lastReportedOutput = false;
+
+  _TransformSignature? _inFlightSignature;
+  _TransformSignature? _completedSignature;
+  String _lastTrimmedText = '';
+  bool _wasComposing = false;
 
   Timer? _liveDebounce;
   Timer? _copiedTimer;
@@ -83,11 +96,19 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
         !_isEntitlementLoading;
   }
 
+  _TransformSignature _signatureFor(String trimmed) => (
+    text: trimmed,
+    translate: _translate,
+    style: _style,
+    targetLang: _targetLang,
+  );
+
   @override
   void initState() {
     super.initState();
     _lastAccountId = widget.controller.accountUser?.id;
     _wasOnAiPage = widget.controller.activePage == AppPage.ai;
+    _inputController.addListener(_onTextControllerChanged);
     widget.controller.addListener(_onControllerChanged);
     _syncLaunchRequest();
   }
@@ -106,6 +127,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
 
   @override
   void dispose() {
+    _inputController.removeListener(_onTextControllerChanged);
     widget.controller.removeListener(_onControllerChanged);
     _requestId++;
     _liveDebounce?.cancel();
@@ -124,6 +146,17 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     });
   }
 
+  void _clearResultState() {
+    _loading = false;
+    _output = null;
+    _note = null;
+    _error = null;
+    _subscriptionReason = null;
+    _copied = false;
+    _inFlightSignature = null;
+    _completedSignature = null;
+  }
+
   void _onControllerChanged() {
     if (!mounted) return;
     final c = widget.controller;
@@ -137,16 +170,11 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       _liveDebounce?.cancel();
       _copiedTimer?.cancel();
       if (accountId == null) {
+        _lastTrimmedText = '';
+        _wasComposing = false;
         _inputController.clear();
       }
-      setState(() {
-        _loading = false;
-        _output = null;
-        _note = null;
-        _error = null;
-        _subscriptionReason = null;
-        _copied = false;
-      });
+      setState(_clearResultState);
       _reportOutputState();
     }
 
@@ -157,6 +185,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       _requestId++;
       _liveDebounce?.cancel();
       _copiedTimer?.cancel();
+      _inFlightSignature = null;
       if (_loading || _copied) {
         setState(() {
           _loading = false;
@@ -167,7 +196,6 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     }
     _wasOnAiPage = onAiPage;
 
-    // If quota becomes blocked while a live debounce is pending, cancel it.
     if (!_workbenchEnabled) {
       _liveDebounce?.cancel();
     }
@@ -180,78 +208,117 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     if (req == null || req.nonce == _lastHandledNonce) return;
     _lastHandledNonce = req.nonce;
     if (!mounted) return;
+    final modeChanged = _translate != req.translate;
     _liveDebounce?.cancel();
     _requestId++;
+    _inFlightSignature = null;
     setState(() {
       _translate = req.translate;
       _liveMode = req.live;
       _loading = false;
       _error = null;
       _subscriptionReason = null;
+      if (modeChanged) {
+        _output = null;
+        _note = null;
+        _copied = false;
+        _completedSignature = null;
+      }
     });
     _reportOutputState();
     if (_workbenchEnabled) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _workbenchEnabled) _inputFocus.requestFocus();
       });
-      if (_inputController.text.trim().isNotEmpty) {
-        unawaited(_runTransform());
+      final trimmed = _inputController.text.trim();
+      if (trimmed.isNotEmpty && !_inputController.value.composing.isValid) {
+        final sig = _signatureFor(trimmed);
+        if (sig != _inFlightSignature && sig != _completedSignature) {
+          unawaited(_runTransform());
+        }
       }
     }
   }
 
-  void _onInputChanged(String value) {
-    _liveDebounce?.cancel();
-    // Invalidate any in-flight response for the previous text.
-    _requestId++;
-    if (value.trim().isEmpty) {
-      setState(() {
-        _loading = false;
-        _output = null;
-        _note = null;
-        _error = null;
-        _subscriptionReason = null;
-        _copied = false;
-      });
-      _reportOutputState();
+  void _onTextControllerChanged() {
+    if (!mounted) return;
+    final value = _inputController.value;
+    final composing = value.composing.isValid;
+    final trimmed = value.text.trim();
+
+    if (composing) {
+      _wasComposing = true;
+      _liveDebounce?.cancel();
       return;
     }
-    setState(() {
-      if (_loading) _loading = false;
-    });
-    _reportOutputState();
+
+    final committed = _wasComposing && !composing;
+    _wasComposing = false;
+
+    // Identical trimmed text (e.g. trailing space or caret move) must not
+    // cancel a matching run, clear a matching answer, or resend in live mode.
+    if (trimmed == _lastTrimmedText && !committed) {
+      return;
+    }
+
+    if (trimmed != _lastTrimmedText) {
+      _lastTrimmedText = trimmed;
+      _liveDebounce?.cancel();
+      _requestId++;
+      setState(_clearResultState);
+      _reportOutputState();
+    }
+
+    if (trimmed.isEmpty) return;
     if (!_liveMode || !_workbenchEnabled) return;
+    _scheduleLiveTransform(trimmed);
+  }
+
+  void _scheduleLiveTransform(String trimmed) {
+    _liveDebounce?.cancel();
+    final sig = _signatureFor(trimmed);
+    if (sig == _inFlightSignature || sig == _completedSignature) return;
     _liveDebounce = Timer(const Duration(milliseconds: 750), () {
-      if (mounted && _liveMode && _workbenchEnabled) {
-        unawaited(_runTransform());
+      if (!mounted || !_liveMode || !_workbenchEnabled) return;
+      if (_inputController.value.composing.isValid) return;
+      final current = _inputController.text.trim();
+      if (current.isEmpty) return;
+      final currentSig = _signatureFor(current);
+      if (currentSig == _inFlightSignature ||
+          currentSig == _completedSignature) {
+        return;
       }
+      unawaited(_runTransform());
     });
   }
 
   void _stopTransform() {
     _liveDebounce?.cancel();
     _requestId++;
+    _inFlightSignature = null;
     setState(() {
       _loading = false;
+      _output = null;
+      _note = null;
+      _error = null;
+      _subscriptionReason = null;
+      _copied = false;
+      _completedSignature = null;
     });
     _reportOutputState();
   }
 
-  void _rerunIfReady() {
+  void _onOptionChanged() {
     _liveDebounce?.cancel();
     _requestId++;
-    if (!_workbenchEnabled) {
-      if (_loading) {
-        setState(() => _loading = false);
-        _reportOutputState();
-      }
-      return;
-    }
-    if (_inputController.text.trim().isNotEmpty) {
+    final hadOutputOrLive = _hasOutput || _liveMode;
+    setState(_clearResultState);
+    _reportOutputState();
+    if (!_workbenchEnabled) return;
+    if (_inputController.value.composing.isValid) return;
+    final trimmed = _inputController.text.trim();
+    if (trimmed.isNotEmpty && hadOutputOrLive) {
       unawaited(_runTransform());
-    } else if (_loading) {
-      setState(() => _loading = false);
-      _reportOutputState();
     }
   }
 
@@ -261,61 +328,52 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     final text = _inputController.text.trim();
     if (text.isEmpty) {
       setState(() {
-        _loading = false;
-        _output = null;
-        _note = null;
+        _clearResultState();
         _error = '请输入需要处理的内容。';
-        _subscriptionReason = null;
       });
       _reportOutputState();
       return;
     }
     if (text.runes.length > 500) {
       setState(() {
-        _loading = false;
-        _output = null;
-        _note = null;
+        _clearResultState();
         _error = '请输入 1–500 个字符。';
-        _subscriptionReason = null;
       });
       _reportOutputState();
       return;
     }
     final reqId = ++_requestId;
     final accountId = widget.controller.accountUser?.id;
-    final translate = _translate;
-    final style = _style;
-    final targetLang = _targetLang;
+    final sig = _signatureFor(text);
     final startedOnAiPage = widget.controller.activePage == AppPage.ai;
 
     setState(() {
+      _clearResultState();
       _loading = true;
-      _error = null;
-      _note = null;
-      _subscriptionReason = null;
-      _copied = false;
+      _inFlightSignature = sig;
     });
     _reportOutputState();
 
     final outcome = await widget.controller.runAiTransform(
-      text: text,
-      translate: translate,
-      style: style,
-      targetLang: targetLang,
+      text: sig.text,
+      translate: sig.translate,
+      style: sig.style,
+      targetLang: sig.targetLang,
     );
 
     if (!mounted ||
         reqId != _requestId ||
         widget.controller.accountUser?.id != accountId ||
-        _inputController.text.trim() != text ||
+        _inputController.text.trim() != sig.text ||
         (startedOnAiPage && widget.controller.activePage != AppPage.ai)) {
       return;
     }
 
     setState(() {
       _loading = false;
+      _inFlightSignature = null;
       if (outcome.result != null) {
-        if (!translate && outcome.result == text) {
+        if (!sig.translate && outcome.result == sig.text) {
           _output = null;
           _note = '当前表达已很通顺，无需修改。';
         } else {
@@ -324,11 +382,13 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
         }
         _error = null;
         _subscriptionReason = null;
+        _completedSignature = sig;
       } else {
         _output = null;
         _note = null;
         _error = outcome.error ?? 'AI 服务暂时不可用，请重试。';
         _subscriptionReason = outcome.subscriptionReason;
+        _completedSignature = null;
       }
     });
     _reportOutputState();
@@ -347,7 +407,9 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
     final isEnter =
         event.logicalKey == LogicalKeyboardKey.enter ||
         event.logicalKey == LogicalKeyboardKey.numpadEnter;
@@ -360,7 +422,8 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     if (keyboard.isShiftPressed || keyboard.isAltPressed) {
       return KeyEventResult.ignored;
     }
-    if (_workbenchEnabled && !_loading) {
+    // Holding Enter sends once; swallow repeats so no newline is inserted.
+    if (event is KeyDownEvent && _workbenchEnabled && !_loading) {
       unawaited(_runTransform());
     }
     return KeyEventResult.handled;
@@ -385,11 +448,18 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       value: _liveMode,
       onChanged: (next) {
         setState(() => _liveMode = next);
-        if (next) {
-          _rerunIfReady();
-        } else {
+        if (!next) {
           _liveDebounce?.cancel();
+          return;
         }
+        if (!_workbenchEnabled || _inputController.value.composing.isValid) {
+          return;
+        }
+        final trimmed = _inputController.text.trim();
+        if (trimmed.isEmpty) return;
+        final sig = _signatureFor(trimmed);
+        if (sig == _inFlightSignature || sig == _completedSignature) return;
+        unawaited(_runTransform());
       },
     );
 
@@ -408,8 +478,8 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       full: compact,
       onChanged: (next) {
         if (_translate == next) return;
-        setState(() => _translate = next);
-        _rerunIfReady();
+        _translate = next;
+        _onOptionChanged();
       },
     );
 
@@ -420,8 +490,8 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
             value: _targetLang,
             onChanged: (next) {
               if (_targetLang == next) return;
-              setState(() => _targetLang = next);
-              _rerunIfReady();
+              _targetLang = next;
+              _onOptionChanged();
             },
           )
         : Segmented<String>(
@@ -431,8 +501,8 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
             full: compact,
             onChanged: (next) {
               if (_style == next) return;
-              setState(() => _style = next);
-              _rerunIfReady();
+              _style = next;
+              _onOptionChanged();
             },
           );
 
@@ -452,25 +522,29 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
             final bounded = constraints.hasBoundedHeight;
             final showField = !(blockedNotice != null && bare);
             final expandField = bounded && showField;
-            final field = Focus(
-              onKeyEvent: _handleKeyEvent,
-              child: AppTextField(
-                key: const ValueKey('ai-workbench-input'),
-                label: _translate ? '要翻译的文字' : '要润色的文字',
-                hideLabel: true,
-                controller: _inputController,
-                focusNode: _inputFocus,
-                lines: bare ? 2 : 4,
-                expands: expandField,
-                enabled: !stopped,
-                placeholder: hint,
-                onChanged: _onInputChanged,
-                onSubmitted: (_) {
-                  if (_inputController.value.composing.isValid) return;
-                  if (_workbenchEnabled && !_loading) {
-                    unawaited(_runTransform());
-                  }
-                },
+            final field = KeyedSubtree(
+              key: const ValueKey('ai-workbench-input'),
+              child: Focus(
+                canRequestFocus: false,
+                skipTraversal: true,
+                onKeyEvent: _handleKeyEvent,
+                child: AppTextField(
+                  key: _fieldKey,
+                  label: _translate ? '要翻译的文字' : '要润色的文字',
+                  hideLabel: true,
+                  controller: _inputController,
+                  focusNode: _inputFocus,
+                  lines: bare ? 2 : 4,
+                  expands: expandField,
+                  enabled: !stopped,
+                  placeholder: hint,
+                  onSubmitted: (_) {
+                    if (_inputController.value.composing.isValid) return;
+                    if (_workbenchEnabled && !_loading) {
+                      unawaited(_runTransform());
+                    }
+                  },
+                ),
               ),
             );
 
@@ -670,6 +744,26 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     );
   }
 
+  double _measureButtonWidth(
+    BuildContext context,
+    String label, {
+    bool hasIcon = true,
+  }) {
+    final density = AppDensity.of(context);
+    final baseText = DefaultTextStyle.of(context).style;
+    final textWidth = TextPainter.computeMaxIntrinsicWidth(
+      text: TextSpan(text: label, style: baseText.merge(AppType.strong)),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    ).ceilToDouble();
+    final padX = density.isTouch ? AppSpace.s16 : AppSpace.s12;
+    final slop = Theme.of(context).platform == TargetPlatform.android ? 4.0 : 0.0;
+    return padX * 2 +
+        textWidth +
+        (hasIcon ? density.icon + AppSpace.s8 : 0.0) +
+        slop;
+  }
+
   Widget _buildActionsRow(
     BuildContext context, {
     required bool stopped,
@@ -683,25 +777,34 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       builder: (context, value, _) {
         final count = value.text.runes.length;
         final overLimit = count > 500;
-        final counter = bare
-            ? const SizedBox.shrink()
-            : Text(
-                '$count / 500',
-                key: const ValueKey('ai-workbench-counter'),
-                style: AppType.caption
-                    .merge(AppType.tabular)
-                    .copyWith(color: overLimit ? palette.error : palette.muted),
-              );
+        final counterText = '$count / 500';
+        final counterStyle = AppType.caption
+            .merge(AppType.tabular)
+            .copyWith(color: overLimit ? palette.error : palette.muted);
+        final counter = Text(
+          counterText,
+          key: const ValueKey('ai-workbench-counter'),
+          maxLines: 1,
+          softWrap: false,
+          style: counterStyle,
+        );
+
+        final submitLabel = _translate ? '立即翻译' : '立即润色';
+        final copyLabel = _copied ? '已复制' : '复制结果';
+        final showStop = _loading;
+        final showUpgrade =
+            !_loading && _subscriptionReason != null && blockedNotice == null;
+        final showCopy = !_loading && _output != null;
 
         final buttons = <Widget>[
-          if (_loading)
+          if (showStop)
             AppButton(
               '停止',
               key: const ValueKey('ai-workbench-stop'),
               icon: AppIcons.x,
               onPress: _stopTransform,
             ),
-          if (!_loading && _subscriptionReason != null && blockedNotice == null)
+          if (showUpgrade)
             AppButton(
               '升级额度',
               onPress: () => showAiSubscriptionDialog(
@@ -710,15 +813,15 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
                 reason: _subscriptionReason!,
               ),
             ),
-          if (!_loading && _output != null)
+          if (showCopy)
             AppButton(
-              _copied ? '已复制' : '复制结果',
+              copyLabel,
               key: const ValueKey('ai-workbench-copy'),
               icon: _copied ? AppIcons.check : AppIcons.copy,
               onPress: _copyResult,
             ),
           AppButton(
-            _translate ? '立即翻译' : '立即润色',
+            submitLabel,
             key: const ValueKey('ai-workbench-submit'),
             icon: _translate ? AppIcons.language : AppIcons.sparkles,
             rank: ButtonRank.primary,
@@ -727,18 +830,54 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
           ),
         ];
 
-        return Row(
-          spacing: AppSpace.s8,
-          children: [
-            Expanded(child: counter),
-            Flexible(
-              flex: 0,
-              child: ActionBar(
-                alignment: WrapAlignment.end,
-                children: buttons,
-              ),
-            ),
-          ],
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final baseText = DefaultTextStyle.of(context).style;
+            final counterWidth = bare
+                ? 0.0
+                : TextPainter.computeMaxIntrinsicWidth(
+                    text: TextSpan(
+                      text: counterText,
+                      style: baseText.merge(counterStyle),
+                    ),
+                    textDirection: Directionality.of(context),
+                    textScaler: MediaQuery.textScalerOf(context),
+                  ).ceilToDouble();
+
+            final buttonWidths = <double>[
+              if (showStop) _measureButtonWidth(context, '停止'),
+              if (showUpgrade)
+                _measureButtonWidth(context, '升级额度', hasIcon: false),
+              if (showCopy) _measureButtonWidth(context, copyLabel),
+              _measureButtonWidth(context, submitLabel),
+            ];
+            final buttonsTotal =
+                buttonWidths.fold(0.0, (sum, w) => sum + w) +
+                AppSpace.s8 * (buttonWidths.length - 1);
+            final singleLineWidth =
+                (bare ? 0.0 : counterWidth + AppSpace.s8) + buttonsTotal + 4;
+
+            if (singleLineWidth <= constraints.maxWidth) {
+              return Row(
+                spacing: AppSpace.s8,
+                children: [
+                  if (!bare) counter,
+                  const Spacer(),
+                  ...buttons,
+                ],
+              );
+            }
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                if (!bare) counter,
+                ActionBar(alignment: WrapAlignment.end, children: buttons),
+              ],
+            );
+          },
         );
       },
     );

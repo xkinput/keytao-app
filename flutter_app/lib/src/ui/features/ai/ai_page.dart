@@ -28,11 +28,17 @@ class AiPage extends StatefulWidget {
 }
 
 class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
+  final GlobalKey _guideKey = GlobalKey();
+  final GlobalKey _predictionKey = GlobalKey();
+  final GlobalKey _workbenchKey = GlobalKey();
+
   ImeAccessibilityState? _axStatus;
   bool _axBusy = false;
   bool _axFailed = false;
   bool _axRefreshPending = false;
   bool _axRequested = false;
+  bool _axNeedsRefresh = false;
+  bool _wasOnAiPage = false;
   int _axGeneration = 0;
   Timer? _axRestartCheck;
   Timer? _axTimeout;
@@ -44,44 +50,51 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       widget.controller.activePage == AppPage.ai ||
       context.findAncestorWidgetOfExactType<AppShell>() == null;
 
-  void _maybeStartAxCheck() {
-    if (!_isMacOs || _axRequested || !mounted || !_isVisiblePage()) return;
-    _axRequested = true;
-    unawaited(Future.microtask(_refreshAx));
+  void _syncVisibilityAndCheck() {
+    if (!mounted) return;
+    final visible = _isVisiblePage();
+    final becameVisible = visible && !_wasOnAiPage;
+    _wasOnAiPage = visible;
+    if (!_isMacOs || !visible) return;
+    if (!_axRequested || becameVisible || _axNeedsRefresh) {
+      _axRequested = true;
+      _axNeedsRefresh = false;
+      unawaited(Future.microtask(_refreshAx));
+    }
   }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.controller.addListener(_maybeStartAxCheck);
+    widget.controller.addListener(_syncVisibilityAndCheck);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _maybeStartAxCheck();
+    _syncVisibilityAndCheck();
   }
 
   @override
   void didUpdateWidget(covariant AiPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_maybeStartAxCheck);
-      widget.controller.addListener(_maybeStartAxCheck);
+      oldWidget.controller.removeListener(_syncVisibilityAndCheck);
+      widget.controller.addListener(_syncVisibilityAndCheck);
     }
     if (oldWidget.controller.info.platform != widget.controller.info.platform &&
         _isMacOs &&
         _axStatus == null &&
         !_axBusy) {
       _axRequested = false;
-      _maybeStartAxCheck();
+      _syncVisibilityAndCheck();
     }
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_maybeStartAxCheck);
+    widget.controller.removeListener(_syncVisibilityAndCheck);
     WidgetsBinding.instance.removeObserver(this);
     _axGeneration++;
     _axRestartCheck?.cancel();
@@ -91,8 +104,13 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_isMacOs && state == AppLifecycleState.resumed && _isVisiblePage()) {
+    if (!_isMacOs || state != AppLifecycleState.resumed) return;
+    if (_isVisiblePage()) {
+      _axNeedsRefresh = false;
       unawaited(_refreshAx());
+    } else {
+      // Mark stale so returning to the AI page immediately re-reads permission.
+      _axNeedsRefresh = true;
     }
   }
 
@@ -114,7 +132,10 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _runAx(Future<ImeAccessibilityState> Function() action) async {
+  Future<void> _runAx(
+    Future<ImeAccessibilityState> Function() action, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
     _axRestartCheck?.cancel();
     _axTimeout?.cancel();
     final generation = ++_axGeneration;
@@ -123,7 +144,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       _axFailed = false;
     });
     final completer = Completer<ImeAccessibilityState>();
-    _axTimeout = Timer(const Duration(seconds: 3), () {
+    _axTimeout = Timer(timeout, () {
       if (!completer.isCompleted) {
         completer.completeError(TimeoutException('accessibility check'));
       }
@@ -179,15 +200,23 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
           '前往授权',
           onPress: _axBusy
               ? null
-              : () => _runAx(() async {
-                  await ImeAccessibility.request();
-                  return ImeAccessibility.check();
-                }),
+              : () => _runAx(
+                  () async {
+                    await ImeAccessibility.request();
+                    return ImeAccessibility.check();
+                  },
+                  timeout: const Duration(seconds: 6),
+                ),
         ),
       if (status == ImeAccessibilityState.needsRestart)
         AppButton(
           '立即重启输入法',
-          onPress: _axBusy ? null : () => _runAx(ImeAccessibility.restart),
+          onPress: _axBusy
+              ? null
+              : () => _runAx(
+                  ImeAccessibility.restart,
+                  timeout: const Duration(seconds: 6),
+                ),
         ),
       if (checkTextButton)
         AppButton(
@@ -228,7 +257,8 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     final active =
         entitlement?.active == true || entitlement?.hasBonusQuota == true;
     final prediction = c.cloudPredictionSettings?.enabled == true;
-    final axDone = !_isMacOs || (!_axFailed && _axStatus == ImeAccessibilityState.effective);
+    final axDone =
+        !_isMacOs || (!_axFailed && _axStatus == ImeAccessibilityState.effective);
     return active && prediction && axDone;
   }
 
@@ -269,6 +299,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
         : 'AI 接口已升级，请更新至最新版 KeyTao App。';
 
     final planCard = AiCurrentPlanCard(
+      key: const ValueKey('ai-plan-card'),
       controller: c,
       showUsage: true,
       showRefresh: true,
@@ -279,11 +310,13 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       topSection = planCard;
     } else if (_hasMeters(c) && width >= WidthClass.expanded) {
       topSection = PageColumns(
+        key: const ValueKey('ai-top-columns'),
         flex: const [7, 5],
         equal: true,
         children: [
           planCard,
           AiAdoptionStatsCard(
+            key: const ValueKey('ai-stats-card'),
             adoption: c.aiEntitlement?.data['adoption'],
             wide: false,
           ),
@@ -291,12 +324,14 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       );
     } else {
       topSection = Column(
+        key: const ValueKey('ai-top-stack'),
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: AppSpace.s16,
         children: [
           planCard,
           AiAdoptionStatsCard(
+            key: const ValueKey('ai-stats-card'),
             adoption: c.aiEntitlement?.data['adoption'],
             wide: width >= WidthClass.medium,
           ),
@@ -306,8 +341,9 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
 
     final guideDone = _guideAllDone(c);
     final guide = AiSetupGuide(
-      key: ValueKey('ai-setup-guide-$guideDone'),
+      key: _guideKey,
       controller: c,
+      autoCollapseWhenReady: true,
       enablePrediction: canEnablePredict
           ? () => c.saveCloudPrediction(enabled: true)
           : null,
@@ -337,14 +373,16 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
               ),
             ],
           ),
-        topSection,
+        KeyedSubtree(key: const ValueKey('ai-top-section'), child: topSection),
         if (!guideDone) guide,
         PageColumns(
+          key: const ValueKey('ai-work-columns'),
           flex: const [5, 7],
           equal: equalWorkRow,
           children: [
-            AiPredictionCard(controller: c),
+            AiPredictionCard(key: _predictionKey, controller: c),
             AiWorkbenchCard(
+              key: _workbenchKey,
               controller: c,
               onHasOutputChanged: (has) {
                 if (_workbenchHasOutput != has && mounted) {
@@ -354,201 +392,11 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
             ),
           ],
         ),
-        AiFeatureShowcase(controller: c),
-        if (guideDone) guide,
-      ],
-    );
-  }
-}
-
-/// Standalone macOS accessibility card kept for direct embedding if needed.
-class ImeAccessibilityCard extends StatefulWidget {
-  const ImeAccessibilityCard({super.key, this.onEffectiveChanged});
-
-  final ValueChanged<bool>? onEffectiveChanged;
-
-  @override
-  State<ImeAccessibilityCard> createState() => _ImeAccessibilityCardState();
-}
-
-class _ImeAccessibilityCardState extends State<ImeAccessibilityCard>
-    with WidgetsBindingObserver {
-  ImeAccessibilityState? _status;
-  bool _busy = false;
-  bool _failed = false;
-  bool _lastReportedEffective = false;
-  bool _refreshPending = false;
-  int _generation = 0;
-  Timer? _restartCheck;
-  Timer? _timeout;
-
-  void _reportEffective(bool effective) {
-    if (_lastReportedEffective == effective) return;
-    _lastReportedEffective = effective;
-    widget.onEffectiveChanged?.call(effective);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    unawaited(Future.microtask(_refresh));
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _generation++;
-    _restartCheck?.cancel();
-    _timeout?.cancel();
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_refresh());
-  }
-
-  Future<void> _refresh({int remainingChecks = 3}) async {
-    if (_busy) {
-      _refreshPending = true;
-      return;
-    }
-    await _run(ImeAccessibility.check);
-    if (mounted &&
-        !_busy &&
-        !_failed &&
-        _status == ImeAccessibilityState.needsRestart &&
-        remainingChecks > 0) {
-      _restartCheck = Timer(
-        const Duration(seconds: 1),
-        () => unawaited(_refresh(remainingChecks: remainingChecks - 1)),
-      );
-    }
-  }
-
-  Future<void> _run(Future<ImeAccessibilityState> Function() action) async {
-    _restartCheck?.cancel();
-    _timeout?.cancel();
-    final generation = ++_generation;
-    setState(() {
-      _busy = true;
-      _failed = false;
-    });
-    final completer = Completer<ImeAccessibilityState>();
-    _timeout = Timer(const Duration(seconds: 3), () {
-      if (!completer.isCompleted) {
-        completer.completeError(TimeoutException('accessibility check'));
-      }
-    });
-    unawaited(
-      action().then(
-        (status) {
-          if (!completer.isCompleted) completer.complete(status);
-        },
-        onError: (Object error, StackTrace stack) {
-          if (!completer.isCompleted) completer.completeError(error, stack);
-        },
-      ),
-    );
-    try {
-      final status = await completer.future;
-      if (mounted && generation == _generation) {
-        setState(() => _status = status);
-        _reportEffective(status == ImeAccessibilityState.effective);
-      }
-    } catch (_) {
-      if (mounted && generation == _generation) {
-        setState(() => _failed = true);
-        _reportEffective(false);
-      }
-    } finally {
-      _timeout?.cancel();
-      _timeout = null;
-      if (mounted && generation == _generation) {
-        setState(() => _busy = false);
-        if (_refreshPending) {
-          _refreshPending = false;
-          unawaited(_refresh());
-        }
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final status = _failed ? null : _status;
-    final (label, description, tone) = switch (status) {
-      ImeAccessibilityState.effective => (
-        '已生效',
-        '已在浏览器、Electron 等应用中启用 Tab 一键纠错',
-        Tone.success,
-      ),
-      ImeAccessibilityState.needsRestart => (
-        '已授权，等待输入法重启生效',
-        null,
-        Tone.warning,
-      ),
-      ImeAccessibilityState.denied => (
-        '未授权',
-        '用于在浏览器、Electron 等富文本应用中按 Tab 原地纠错',
-        Tone.warning,
-      ),
-      ImeAccessibilityState.notInstalled => (
-        '未安装 KeyTao 输入法',
-        null,
-        Tone.warning,
-      ),
-      null => (
-        _failed ? '无法获取权限状态' : '正在检查…',
-        null,
-        _failed ? Tone.error : Tone.neutral,
-      ),
-    };
-    final iconOnlyCheck =
-        status == ImeAccessibilityState.effective ||
-        status == ImeAccessibilityState.needsRestart;
-
-    return AppCard(
-      title: '跨应用一键纠错权限（辅助功能）',
-      trailing: [StatusBadge(label, tone: tone)],
-      children: [
-        if (description != null)
-          Text(description, style: AppType.body.copyWith(color: palette.muted)),
-        ActionBar(
-          children: [
-            if (status == ImeAccessibilityState.denied)
-              AppButton(
-                '前往授权',
-                onPress: _busy
-                    ? null
-                    : () => _run(() async {
-                        await ImeAccessibility.request();
-                        return ImeAccessibility.check();
-                      }),
-              ),
-            if (status == ImeAccessibilityState.needsRestart)
-              AppButton(
-                '立即重启输入法',
-                onPress: _busy ? null : () => _run(ImeAccessibility.restart),
-              ),
-            if (iconOnlyCheck)
-              AppIconButton(
-                AppIcons.refresh,
-                label: '检查状态',
-                busy: _busy,
-                onPress: _busy ? null : _refresh,
-              )
-            else
-              AppButton(
-                '检查状态',
-                icon: AppIcons.refresh,
-                busy: _busy,
-                onPress: _busy ? null : _refresh,
-              ),
-          ],
+        AiFeatureShowcase(
+          key: const ValueKey('ai-feature-showcase'),
+          controller: c,
         ),
+        if (guideDone) guide,
       ],
     );
   }

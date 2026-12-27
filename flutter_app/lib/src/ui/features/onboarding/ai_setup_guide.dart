@@ -1,3 +1,7 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -32,6 +36,7 @@ class AiSetupGuide extends StatefulWidget {
     this.accessibility,
     this.accessibilityBuilder,
     this.onOpenPlan,
+    this.autoCollapseWhenReady = false,
   });
 
   final AppController controller;
@@ -40,6 +45,7 @@ class AiSetupGuide extends StatefulWidget {
   final Widget Function(ValueChanged<bool> onEffectiveChanged)?
   accessibilityBuilder;
   final VoidCallback? onOpenPlan;
+  final bool autoCollapseWhenReady;
 
   @override
   State<AiSetupGuide> createState() => _AiSetupGuideState();
@@ -48,10 +54,11 @@ class AiSetupGuide extends StatefulWidget {
 class _AiSetupGuideState extends State<AiSetupGuide> {
   final _practice = TextEditingController();
   bool _accessibilityEffective = false;
+  late bool _wasReady = _doneCount == _count;
 
-  /// Closed for those who are done. It never closes by itself: the last step
-  /// is the one to try then.
-  late bool _expanded = _doneCount < _count;
+  /// Closed for those who are done. When [AiSetupGuide.autoCollapseWhenReady]
+  /// is false it never closes by itself: the last step is the one to try then.
+  late bool _expanded = !_wasReady;
 
   bool get _active {
     final entitlement = widget.controller.aiEntitlement;
@@ -71,9 +78,26 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     _hasAccessibility && _axEffective,
   ].where((done) => done).length;
 
+  void _syncReadyCollapse() {
+    final ready = _doneCount == _count;
+    if (widget.autoCollapseWhenReady && ready != _wasReady) {
+      _expanded = !ready;
+    }
+    _wasReady = ready;
+  }
+
+  @override
+  void didUpdateWidget(covariant AiSetupGuide oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncReadyCollapse();
+  }
+
   void _handleAccessibilityEffective(bool effective) {
     if (_accessibilityEffective == effective || !mounted) return;
-    setState(() => _accessibilityEffective = effective);
+    setState(() {
+      _accessibilityEffective = effective;
+      _syncReadyCollapse();
+    });
   }
 
   @override
@@ -88,18 +112,21 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     final state = ready ? '核心配置已就绪' : '已完成 $_doneCount / $_count';
     final (setupSteps, tryStep) = _steps(context);
     final twoColumns = WidthClass.of(context) >= WidthClass.expanded;
+    final density = AppDensity.of(context);
+    final headerMinHeight = context.platformVariant == FPlatformVariant.android
+        ? 48.0
+        : density.control;
 
     return AppCard(
       children: [
         Pressable(
           label: '$_title，$state',
           expanded: _expanded,
+          radius: density.controlRadius,
           bounce: false,
           onPress: () => setState(() => _expanded = !_expanded),
           builder: (context, _) => ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight: AppDensity.of(context).control,
-            ),
+            constraints: BoxConstraints(minHeight: headerMinHeight),
             child: Row(
               spacing: AppSpace.s8,
               children: [
@@ -128,21 +155,9 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
         ),
         if (_expanded)
           if (twoColumns)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: AppSpace.s48,
-              children: [
-                Expanded(
-                  flex: 7,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: AppSpace.s16,
-                    children: setupSteps,
-                  ),
-                ),
-                Expanded(flex: 5, child: tryStep),
-              ],
+            _GuideGrid(
+              setupSteps: setupSteps,
+              tryStep: tryStep,
             )
           else
             Column(
@@ -232,15 +247,25 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
                 children: [
                   WidgetSpan(
                     alignment: PlaceholderAlignment.middle,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpace.s4,
+                    child: SizedBox(
+                      height: MediaQuery.textScalerOf(context).scale(16.5),
+                      child: DecoratedBox(
+                        decoration: AppDecoration(
+                          color: palette.control,
+                          radius: AppRadius.xs,
+                        ),
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: AppSpace.s4,
+                          ),
+                          child: OverflowBox(
+                            minHeight: 0,
+                            maxHeight: double.infinity,
+                            fit: OverflowBoxFit.deferToChild,
+                            child: Text('⌃⌥A', style: AppType.body),
+                          ),
+                        ),
                       ),
-                      decoration: AppDecoration(
-                        color: palette.control,
-                        radius: AppRadius.xs,
-                      ),
-                      child: const Text('⌃⌥A', style: AppType.body),
                     ),
                   ),
                   const TextSpan(text: ' 呼出 AI 润色与翻译。'),
@@ -311,74 +336,216 @@ class _Step extends StatelessWidget {
       ],
     );
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: AppSpace.s12,
-      children: [
-        Container(
-          width: 20,
-          height: 20,
-          alignment: Alignment.center,
-          decoration: AppDecoration(
-            color: done ? palette.successBackground : null,
-            gradient: done ? null : palette.softFill,
-            radius: AppRadius.full,
+    final badgeCircle = Container(
+      width: 20,
+      height: 20,
+      alignment: Alignment.center,
+      decoration: AppDecoration(
+        color: done ? palette.successBackground : null,
+        gradient: done ? null : palette.softFill,
+        radius: AppRadius.full,
+      ),
+      child: done
+          ? Icon(
+              AppIcons.check,
+              size: 12,
+              color: palette.successForeground,
+              semanticLabel: '已完成',
+            )
+          : Text(
+              '$number',
+              textScaler: TextScaler.noScaling,
+              style: AppType.label.copyWith(color: palette.onAccentSoft),
+            ),
+    );
+
+    if (actions.isEmpty) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: AppSpace.s12,
+        children: [
+          badgeCircle,
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [headerText, ?below],
+            ),
           ),
-          child: done
-              ? Icon(
-                  AppIcons.check,
-                  size: 12,
-                  color: palette.successForeground,
-                  semanticLabel: '已完成',
-                )
-              : Text(
-                  '$number',
-                  textScaler: TextScaler.noScaling,
-                  style: AppType.label.copyWith(color: palette.onAccentSoft),
-                ),
-        ),
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s8,
+        ],
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final mainWidth = constraints.maxWidth - 20 - AppSpace.s12;
+        if (mainWidth < 260) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s12,
             children: [
-              if (actions.isEmpty)
-                headerText
-              else
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final actionBar = Row(
-                      mainAxisSize: MainAxisSize.min,
-                      spacing: AppSpace.s8,
-                      children: actions,
-                    );
-                    if (constraints.maxWidth < 260) {
-                      return Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        spacing: AppSpace.s8,
-                        children: [
-                          headerText,
-                          ActionBar(children: actions),
-                        ],
-                      );
-                    }
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      spacing: AppSpace.s12,
-                      children: [
-                        Expanded(child: headerText),
-                        actionBar,
-                      ],
-                    );
-                  },
+              badgeCircle,
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: AppSpace.s8,
+                  children: [
+                    headerText,
+                    ActionBar(children: actions),
+                    ?below,
+                  ],
                 ),
-              ?below,
+              ),
             ],
-          ),
-        ),
-      ],
+          );
+        }
+
+        final actionBar = Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: actions,
+        );
+        final stretched = Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s12,
+          children: [
+            Align(
+              alignment: AlignmentDirectional.topStart,
+              child: badgeCircle,
+            ),
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.topStart,
+                child: below == null
+                    ? headerText
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        spacing: AppSpace.s8,
+                        children: [headerText, below!],
+                      ),
+              ),
+            ),
+            Center(child: actionBar),
+          ],
+        );
+
+        return constraints.hasBoundedHeight
+            ? stretched
+            : IntrinsicHeight(child: stretched);
+      },
     );
   }
+}
+
+/// Two-column guide layout matching CSS `grid-template-columns: 7fr 5fr` with
+/// left-column rows stretching evenly to fill the height of the right column.
+class _GuideGrid extends MultiChildRenderObjectWidget {
+  _GuideGrid({
+    required List<Widget> setupSteps,
+    required Widget tryStep,
+  }) : super(children: [...setupSteps, tryStep]);
+
+  @override
+  _RenderGuideGrid createRenderObject(BuildContext context) =>
+      _RenderGuideGrid();
+}
+
+class _GuideGridParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderGuideGrid extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _GuideGridParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _GuideGridParentData> {
+  static const _columnGap = AppSpace.s48;
+  static const _rowGap = AppSpace.s16;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _GuideGridParentData) {
+      child.parentData = _GuideGridParentData();
+    }
+  }
+
+  (double, double) _columnWidths(double maxWidth) {
+    final available = math.max(0.0, maxWidth - _columnGap);
+    final left = available * 7 / 12;
+    return (left, available - left);
+  }
+
+  @override
+  void performLayout() {
+    final tryChild = lastChild;
+    if (tryChild == null) {
+      size = constraints.smallest;
+      return;
+    }
+
+    final (leftWidth, rightWidth) = _columnWidths(constraints.maxWidth);
+    tryChild.layout(
+      BoxConstraints(minWidth: rightWidth, maxWidth: rightWidth),
+      parentUsesSize: true,
+    );
+    final rightHeight = tryChild.size.height;
+
+    final leftChildren = <RenderBox>[];
+    var child = firstChild;
+    while (child != null && child != tryChild) {
+      leftChildren.add(child);
+      child = childAfter(child);
+    }
+
+    final naturalHeights = <double>[];
+    var leftTotal = 0.0;
+    for (var i = 0; i < leftChildren.length; i++) {
+      final left = leftChildren[i];
+      left.layout(
+        BoxConstraints(minWidth: leftWidth, maxWidth: leftWidth),
+        parentUsesSize: true,
+      );
+      naturalHeights.add(left.size.height);
+      leftTotal += left.size.height;
+      if (i > 0) leftTotal += _rowGap;
+    }
+
+    if (leftChildren.isNotEmpty && rightHeight > leftTotal) {
+      final extra = (rightHeight - leftTotal) / leftChildren.length;
+      leftTotal = 0.0;
+      for (var i = 0; i < leftChildren.length; i++) {
+        final left = leftChildren[i];
+        final targetHeight = naturalHeights[i] + extra;
+        left.layout(
+          BoxConstraints.tightFor(width: leftWidth, height: targetHeight),
+          parentUsesSize: true,
+        );
+        leftTotal += left.size.height;
+        if (i > 0) leftTotal += _rowGap;
+      }
+    }
+
+    var y = 0.0;
+    for (var i = 0; i < leftChildren.length; i++) {
+      final left = leftChildren[i];
+      (left.parentData! as _GuideGridParentData).offset = Offset(0, y);
+      y += left.size.height + _rowGap;
+    }
+    (tryChild.parentData! as _GuideGridParentData).offset = Offset(
+      leftWidth + _columnGap,
+      0,
+    );
+
+    size = constraints.constrain(
+      Size(constraints.maxWidth, math.max(rightHeight, leftTotal)),
+    );
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
 }

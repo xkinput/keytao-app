@@ -1027,4 +1027,489 @@ void main() {
       });
     }
   }
+
+  // ---- Review round-1 regression tests (each seen failing on d02cef40) ----
+
+  testWidgets(
+    'workbench keeps text, result, mode and focus when guide moves at 390, 700 and 1200',
+    (tester) async {
+      for (final width in const [390.0, 700.0, 1200.0]) {
+        _mockAccessibility(
+          tester,
+          status: const {
+            'installed': true,
+            'trusted': true,
+            'effective': true,
+            'needsRestart': false,
+          },
+        );
+        final controller = _AiTestController(
+          platform: width < 600 ? BridgePlatform.ios : BridgePlatform.macOs,
+        );
+        await _pumpPage(tester, controller, size: Size(width, 1600));
+
+        // Guide starts complete at the bottom.
+        expect(find.text('核心配置已就绪'), findsOneWidget);
+
+        // Expand the completed guide and enter practice text so we also verify
+        // 练习输入 survives when the guide moves to top.
+        final guideHeader = find.text('AI 使用引导');
+        await tester.ensureVisible(guideHeader);
+        await tester.pump();
+        await tester.tap(guideHeader);
+        await tester.pump(const Duration(milliseconds: 250));
+        final practiceFinder = find.byWidgetPredicate(
+          (w) => w is AppTextField && w.label == '练习输入',
+        );
+        await tester.ensureVisible(practiceFinder);
+        await tester.pump();
+        await tester.enterText(practiceFinder, '练习文本不丢失');
+        await tester.pump();
+
+        // Switch workbench to translate, enter text, run transform, keep focus.
+        final translateBtn = find.text('翻译').last;
+        await tester.ensureVisible(translateBtn);
+        await tester.pump();
+        await tester.tap(translateBtn);
+        await tester.pump(const Duration(milliseconds: 250));
+
+        final input = find.byKey(const ValueKey('ai-workbench-input'));
+        await tester.ensureVisible(input);
+        await tester.pump();
+        await tester.tap(input);
+        await tester.enterText(input, '保留工作台状态');
+        await tester.pump();
+
+        final submit = find.byKey(const ValueKey('ai-workbench-submit'));
+        await tester.ensureVisible(submit);
+        await tester.pump();
+        await tester.tap(submit);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('结果：保留工作台状态'), findsOneWidget);
+
+        // Focus the input again, then turn cloud prediction off so guide moves to top.
+        await tester.ensureVisible(input);
+        await tester.pump();
+        await tester.tap(input);
+        await tester.pump();
+        expect(_workbenchEditable(tester).focusNode.hasFocus, isTrue);
+
+        await controller.saveCloudPrediction(enabled: false);
+        await tester.pump(const Duration(milliseconds: 250));
+
+        expect(
+          _workbenchEditable(tester).controller.text,
+          '保留工作台状态',
+          reason: 'width=$width lost workbench text when guide moved',
+        );
+        expect(
+          find.text('结果：保留工作台状态'),
+          findsOneWidget,
+          reason: 'width=$width lost workbench result when guide moved',
+        );
+        expect(
+          find.text('立即翻译'),
+          findsOneWidget,
+          reason: 'width=$width lost workbench mode when guide moved',
+        );
+        expect(
+          _workbenchEditable(tester).focusNode.hasFocus,
+          isTrue,
+          reason: 'width=$width lost workbench focus when guide moved',
+        );
+        final practiceEditable = tester.widget<EditableText>(
+          find.descendant(
+            of: find.byWidgetPredicate(
+              (w) => w is AppTextField && w.label == '练习输入',
+            ),
+            matching: find.byType(EditableText),
+          ),
+        );
+        expect(
+          practiceEditable.controller.text,
+          '练习文本不丢失',
+          reason: 'width=$width lost guide practice text when guide moved',
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
+  testWidgets(
+    'old answer disappears as soon as a new run starts and is not shown after 停止',
+    (tester) async {
+      Completer<AiTransformOutcome>? pending;
+      final controller = _AiTestController(platform: BridgePlatform.windows)
+        ..onTransform = (call) {
+          final current = pending;
+          if (current != null) return current.future;
+          return Future.value(AiTransformOutcome(result: '润色：${call.text}'));
+        };
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.enterText(input, 'AAA');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：AAA'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsOneWidget);
+
+      // Switch to 翻译 while a slow request is pending, then press 停止.
+      pending = Completer<AiTransformOutcome>();
+      await tester.tap(find.text('翻译').last);
+      await tester.pump();
+      expect(find.text('润色：AAA'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-stop')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('立即翻译'), findsOneWidget);
+      expect(find.text('润色：AAA'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+
+      // Polish AAA again, then type BBB, run, stop -> AAA answer must not appear under BBB.
+      pending = null;
+      await tester.tap(find.text('润色').last);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：AAA'), findsOneWidget);
+
+      pending = Completer<AiTransformOutcome>();
+      await tester.enterText(input, 'BBB');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-stop')));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('润色：AAA'), findsNothing);
+      expect(find.byKey(const ValueKey('ai-workbench-copy')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'long 500-character answer at 1200 grows workbench without overflow and keeps text field state',
+    (tester) async {
+      final longText = '这是一段测试五百字符上限的长文本内容，。' * 25;
+      assert(longText.length == 500);
+      final longAnswer = '优化后的长文本结果内容示例，' * 35;
+      final controller = _AiTestController(platform: BridgePlatform.windows)
+        ..onTransform = (_) async => AiTransformOutcome(result: longAnswer);
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1400));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+      await tester.ensureVisible(input);
+      await tester.pump();
+      await tester.enterText(input, longText);
+      await tester.pump();
+      final submit = find.byKey(const ValueKey('ai-workbench-submit'));
+      await tester.ensureVisible(submit);
+      await tester.pump();
+      await tester.tap(submit);
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(find.text(longAnswer), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(tester.getSize(input).height, greaterThan(40));
+      final cardRect = tester.getRect(
+        find.byKey(const ValueKey('ai-transform-workbench')),
+      );
+      final submitRect = tester.getRect(submit);
+      expect(submitRect.bottom, lessThanOrEqualTo(cardRect.bottom));
+
+      // Editing after growth keeps TextField state and clears the stale result.
+      final editableBefore = _workbenchEditable(tester);
+      await tester.enterText(input, '新的短句');
+      await tester.pump();
+      expect(_workbenchEditable(tester).controller, same(editableBefore.controller));
+      expect(find.text(longAnswer), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'workbench action row wraps cleanly with result across 320, 390, 700, 1200 and scales 1.0, 1.5, 2.0',
+    (tester) async {
+      for (final (width, platform) in const [
+        (320.0, BridgePlatform.android),
+        (390.0, BridgePlatform.android),
+        (700.0, BridgePlatform.macOs),
+        (1200.0, BridgePlatform.macOs),
+      ]) {
+        for (final scale in const [1.0, 1.5, 2.0]) {
+          final controller = _AiTestController(platform: platform);
+          await _pumpPage(
+            tester,
+            controller,
+            size: Size(width, 1600),
+            textScale: scale,
+            home: AmbientGround(
+              child: PageScaffold(
+                title: 'AI 智能服务',
+                children: [AiWorkbenchCard(controller: controller)],
+              ),
+            ),
+          );
+          await tester.enterText(
+            find.byKey(const ValueKey('ai-workbench-input')),
+            '测试文本',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+          await tester.pump(const Duration(milliseconds: 250));
+
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'overflow at width=$width scale=$scale',
+          );
+          final counterFinder = find.byKey(
+            const ValueKey('ai-workbench-counter'),
+          );
+          expect(counterFinder, findsOneWidget);
+          final counterRect = tester.getRect(counterFinder);
+          expect(
+            counterRect.width,
+            greaterThanOrEqualTo(32),
+            reason: 'counter squeezed at width=$width scale=$scale',
+          );
+          expect(
+            counterRect.height,
+            lessThanOrEqualTo(24 * scale + 4),
+            reason: 'counter wrapped onto multiple lines at width=$width scale=$scale',
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'live mode never sends identical trimmed text twice and never sends while composing',
+    (tester) async {
+      final first = Completer<AiTransformOutcome>();
+      final controller = _AiTestController(platform: BridgePlatform.windows);
+      controller.onTransform = (call) =>
+          controller.transformCalls.length == 1
+          ? first.future
+          : Future.value(AiTransformOutcome(result: '结果：${call.text}'));
+
+      await _pumpPage(tester, controller, size: const Size(1200, 1200));
+      final input = find.byKey(const ValueKey('ai-workbench-input'));
+
+      // 1. Start polish, then switch live mode ON while running -> still 1 request.
+      await tester.enterText(input, '相同句子');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+      await tester.pump();
+      expect(controller.transformCalls, hasLength(1));
+
+      await tester.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(controller.transformCalls, hasLength(1));
+
+      // Complete first request, then append a trailing space -> identical trimmed text must not resend.
+      first.complete(const AiTransformOutcome(result: '结果：相同句子'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('结果：相同句子'), findsOneWidget);
+
+      await tester.enterText(input, '相同句子 ');
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(controller.transformCalls, hasLength(1));
+
+      // 2. While IME is composing, live mode must not send "ni"; after commit "你" it sends once.
+      final editable = _workbenchEditable(tester);
+      editable.controller.value = const TextEditingValue(
+        text: 'ni',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange(start: 0, end: 2),
+      );
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(controller.transformCalls, hasLength(1));
+
+      editable.controller.value = const TextEditingValue(
+        text: '你',
+        selection: TextSelection.collapsed(offset: 1),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(controller.transformCalls, hasLength(2));
+      expect(controller.transformCalls.last.text, '你');
+    },
+  );
+
+  test('real AppController.runAiTransform hard-stops locally when quota is exhausted', () async {
+    final controller = ViewController(
+      BridgePlatform.macOs,
+      appVersion: 'test',
+      userRoot: '',
+    )
+      ..accountUser = const AccountUserDto(id: 1)
+      ..aiEntitlement = AiEntitlementState(
+        jsonEncode({
+          'status': 'ACTIVE',
+          'canClaimTrial': false,
+          'plans': const [],
+          'channels': const {},
+          'usage': {
+            'remaining': {
+              'dailyPredict': 0,
+              'dailyTransform': 0,
+              'monthlyPredict': 0,
+              'monthlyTransform': 0,
+            },
+            'limits': {
+              'dailyPredict': 300,
+              'dailyTransform': 20,
+              'monthlyPredict': 6000,
+              'monthlyTransform': 300,
+            },
+            'bonus': {'predict': 0, 'transform': 0},
+          },
+        }),
+      );
+    addTearDown(controller.dispose);
+
+    final outcome = await controller.runAiTransform(
+      text: '测试内容',
+      translate: false,
+      style: 'natural',
+      targetLang: 'en',
+    );
+    expect(outcome.result, isNull);
+    expect(
+      outcome.subscriptionReason,
+      AiSubscriptionEntryReason.monthlyQuotaExceeded,
+    );
+  });
+
+  testWidgets('holding Enter sends once without inserting a newline', (
+    tester,
+  ) async {
+    final pending = Completer<AiTransformOutcome>();
+    final controller = _AiTestController(platform: BridgePlatform.windows)
+      ..onTransform = (_) => pending.future;
+
+    await _pumpPage(tester, controller, size: const Size(1200, 1200));
+    final input = find.byKey(const ValueKey('ai-workbench-input'));
+    await tester.tap(input);
+    await tester.enterText(input, '测试回车');
+    await tester.pump();
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+
+    expect(controller.transformCalls, hasLength(1));
+    expect(_workbenchEditable(tester).controller.text, '测试回车');
+
+    // Wrapper Focus around the field must not create an extra tab stop.
+    final wrapperFocus = tester.widget<Focus>(
+      find
+          .descendant(of: input, matching: find.byType(Focus))
+          .first,
+    );
+    expect(wrapperFocus.canRequestFocus, isFalse);
+    expect(wrapperFocus.skipTraversal, isTrue);
+
+    pending.complete(const AiTransformOutcome(result: '结果：测试回车'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('结果：测试回车'), findsOneWidget);
+  });
+
+  testWidgets('guide header matches prototype height on desktop/iOS and 48 on Android', (
+    tester,
+  ) async {
+    for (final (platform, width, expectedMinHeight) in const [
+      (BridgePlatform.macOs, 1200.0, 32.0),
+      (BridgePlatform.ios, 390.0, 44.0),
+      (BridgePlatform.android, 390.0, 48.0),
+    ]) {
+      final controller = _AiTestController(platform: platform);
+      await _pumpPage(
+        tester,
+        controller,
+        size: Size(width, 900),
+        home: AmbientGround(
+          child: PageScaffold(
+            title: 'AI 智能服务',
+            children: [
+              AiSetupGuide(
+                controller: controller,
+                enablePrediction: () {},
+                onOpenPlan: () {},
+              ),
+            ],
+          ),
+        ),
+      );
+      final headerRect = tester.getRect(
+        find.ancestor(
+          of: find.text('AI 使用引导'),
+          matching: find.byType(Pressable),
+        ),
+      );
+      expect(
+        headerRect.height,
+        closeTo(expectedMinHeight, 0.5),
+        reason: 'platform=$platform width=$width',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets(
+    'macOS accessibility re-checks when returning to AI page after resume on another page',
+    (tester) async {
+      var checkCount = 0;
+      var effective = false;
+      const channel = MethodChannel('ink.rea.keytao/window');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        if (call.method == 'checkImeAccessibilityStatus') {
+          checkCount++;
+          return {
+            'installed': true,
+            'trusted': effective,
+            'effective': effective,
+            'needsRestart': false,
+          };
+        }
+        return null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final controller = _AiTestController(platform: BridgePlatform.macOs)
+        ..activePage = AppPage.ai;
+      await _pumpPage(
+        tester,
+        controller,
+        size: const Size(1200, 1200),
+        home: AppShell(controller: controller),
+      );
+      expect(checkCount, 1);
+      expect(find.text('未授权'), findsOneWidget);
+
+      // Leave AI page, grant permission in System Settings, resume app on Input page.
+      controller.selectPage(AppPage.input);
+      await tester.pump(const Duration(milliseconds: 250));
+      effective = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Return to AI page: permission is re-checked and reflects 已生效 without clicking 检查状态.
+      controller.selectPage(AppPage.ai);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(checkCount, greaterThanOrEqualTo(2));
+      expect(find.text('核心配置已就绪'), findsOneWidget);
+    },
+  );
 }
