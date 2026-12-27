@@ -291,7 +291,7 @@ class SkinCore extends ShotCore {
             themePath: now.themePath,
             message: now.message,
           );
-          return _currentUiSettings();
+          return currentUiSettings();
         });
       case #crateApiCoreApplyTheme:
         final id = text(#id);
@@ -320,7 +320,9 @@ class SkinCore extends ShotCore {
         });
       case #crateApiCoreGetImeUiSettings:
         // Never the same object, as from the core.
-        return Future.value(_currentUiSettings());
+        return Future.value(currentUiSettings());
+      case #crateApiCoreSystemFontPath:
+        return Future<String?>.value(null);
       case #crateApiCoreGetThemeEditor:
         return Future.value(jsonEncode(editor()));
       case #crateApiCoreUpdateThemeEditor:
@@ -361,7 +363,7 @@ class SkinCore extends ShotCore {
     return own?.toUpperCase();
   }
 
-  ImeUiSettingsDto _currentUiSettings() {
+  ImeUiSettingsDto currentUiSettings() {
     final now = settings!;
     final resolved = resolve(theme.source, false);
     final accent = switch (resolved['ui']['accentColor']) {
@@ -574,6 +576,11 @@ class SkinController extends ShotController {
   }
   final SkinCore core;
 
+  void selectTheme(String id) {
+    activeThemeId = core.current = id;
+    uiSettings = core.currentUiSettings();
+  }
+
   @override
   final BridgeInfo info;
 
@@ -629,6 +636,12 @@ class SkinController extends ShotController {
 
   /// Set to make the editor fail to open.
   String? editorError;
+
+  /// Non-null while startup is still loading.
+  String? loadingStatus;
+
+  @override
+  String? get startupStatus => loadingStatus ?? super.startupStatus;
 
   /// Optional list of fonts for the font picker.
   List<SystemFontFamilyDto>? systemFonts;

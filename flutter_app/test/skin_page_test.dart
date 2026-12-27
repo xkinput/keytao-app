@@ -187,12 +187,31 @@ void main() {
     });
   }
 
-  testWidgets('resetting 主题色 removes the accent override', (tester) async {
+  testWidgets('resetting 主题色 removes only the accent override', (tester) async {
     final app = await _open(
       tester,
       size: const Size(1200, 1600),
       setUp: (app) {
-        app.core.current = app.activeThemeId = 'keytao.standard';
+        app.selectTheme('keytao.standard');
+        final current = app.uiSettings!;
+        app.uiSettings = app.core.settings = ImeUiSettingsDto(
+          colorScheme: UiColorSchemeDto.dark,
+          effectiveColorScheme: EffectiveColorSchemeDto.dark,
+          orientation: PanelOrientationDto.vertical,
+          embeddedComposition: false,
+          hideCandidatePanel: false,
+          showTrayModeIndicator: current.showTrayModeIndicator,
+          effectiveEmbeddedComposition: false,
+          accentColor: current.accentColor,
+          accentColorOverride: null,
+          fontSize: 22,
+          cornerRadius: 20,
+          backgroundColor: '#EDF1F6',
+          candidatePanelMaxWidth: 720,
+          themeExists: current.themeExists,
+          themePath: current.themePath,
+          message: current.message,
+        );
       },
     );
     expect(
@@ -209,10 +228,22 @@ void main() {
           .onPress,
       isNotNull,
     );
+    app.core.calls.clear();
     await _tap(tester, byLabel('主题色：恢复默认'));
-    expect(app.core.calls, contains('update light common.accentColor null'));
-    expect(app.core.calls, contains('update dark common.accentColor null'));
-    expect(app.uiSettings!.accentColorOverride, isNull);
+    expect(app.core.calls, [
+      'update light common.accentColor null',
+      'update dark common.accentColor null',
+    ]);
+    final after = app.uiSettings!;
+    expect(after.accentColorOverride, isNull);
+    expect(after.colorScheme, UiColorSchemeDto.dark);
+    expect(after.orientation, PanelOrientationDto.vertical);
+    expect(after.embeddedComposition, isFalse);
+    expect(after.hideCandidatePanel, isFalse);
+    expect(after.fontSize, 22);
+    expect(after.cornerRadius, 20);
+    expect(after.backgroundColor, '#EDF1F6');
+    expect(after.candidatePanelMaxWidth, 720);
   });
 
   testWidgets('a new font keeps the weight of each appearance', (tester) async {

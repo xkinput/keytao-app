@@ -35,17 +35,24 @@ SkinCore _prototype() {
     ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32'),
   ]) {
     final base = core.find(from);
+    final source = jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
+      ..['meta']['id'] = id;
+    for (final layer in [source, source['light'], source['dark']]) {
+      if (layer is! Map) continue;
+      final common = Map<String, dynamic>.from(layer['common'] as Map? ?? {});
+      common['accentColor'] = accent;
+      if (id == 'my.celadon') {
+        common['cornerRadius'] = 18;
+      } else {
+        common.remove('cornerRadius');
+      }
+      layer['common'] = common;
+    }
     core.themes.add(
       SkinTheme(
         id,
         name,
-        jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
-          ..['meta']['id'] = id
-          ..['common'] = {
-            ...?base.source['common'] as Map?,
-            'accentColor': accent,
-            if (id == 'my.celadon') 'cornerRadius': 18,
-          },
+        source,
         base.looks,
         builtIn: false,
       ),
@@ -368,7 +375,7 @@ Future<void> _states(_Skin skin) async {
   await skin.text('我的 0');
   await s.shootFull('skin-empty');
   await skin.open(
-    setUp: (app) => app.activeThemeId = app.core.current = 'my.night',
+    setUp: (app) => app.selectTheme('my.night'),
   );
   await skin.text('我的 2');
   await s.shootFull('skin-mine');
@@ -396,14 +403,15 @@ Future<void> _states(_Skin skin) async {
   await skin.press('应用主题 青瓷');
   await s.shoot('skin-error');
   await skin.open(
-    setUp: (app) =>
-        app.core.library = Completer<List<ThemeSummaryDto>>().future,
+    setUp: (app) => app
+      ..loadingStatus = '加载中'
+      ..core.library = Completer<List<ThemeSummaryDto>>().future,
   );
   await s.shoot('skin-load');
   await skin.open(
     setUp: (app) => app
       ..uiSettings = null
-      ..error = 'theme.yaml 第 12 行格式不正确',
+      ..imeUiError = 'theme.yaml 第 12 行格式不正确',
   );
   await s.shoot('skin-fail');
   if (s.phone) {
