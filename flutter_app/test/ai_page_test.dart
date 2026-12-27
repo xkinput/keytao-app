@@ -901,15 +901,175 @@ void main() {
     expect(find.text('0 / 500'), findsOneWidget);
     await tester.enterText(
       find.byKey(const ValueKey('ai-workbench-input')),
+      ' ${'a' * 500} ',
+    );
+    await tester.pump();
+    final trimmedCounter = tester.widget<Text>(
+      find.byKey(const ValueKey('ai-workbench-counter')),
+    );
+    expect(trimmedCounter.data, '500 / 500');
+    expect(
+      trimmedCounter.style?.color,
+      AppPalette.resolve(Brightness.light).muted,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('请输入 1–500 个字符。'), findsNothing);
+    expect(controller.transformCalls, hasLength(1));
+
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-workbench-input')),
       'a' * 501,
     );
     await tester.pump();
-    expect(find.text('501 / 500'), findsOneWidget);
+    final overCounter = tester.widget<Text>(
+      find.byKey(const ValueKey('ai-workbench-counter')),
+    );
+    expect(overCounter.data, '501 / 500');
+    expect(
+      overCounter.style?.color,
+      AppPalette.resolve(Brightness.light).error,
+    );
 
     await tester.tap(find.byKey(const ValueKey('ai-workbench-submit')));
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('请输入 1–500 个字符。'), findsOneWidget);
-    expect(controller.transformCalls, isEmpty);
+    expect(controller.transformCalls, hasLength(1));
+  });
+
+  group('AiSetupGuide entitlement states', () {
+    testWidgets('loading: stays collapsed and omits step 1 when opened', (
+      tester,
+    ) async {
+      _mockAccessibility(tester);
+      final controller = _AiTestController(
+        platform: BridgePlatform.macOs,
+        predictionEnabled: false,
+      );
+      controller.aiEntitlement = null;
+      controller.aiEntitlementError = null;
+      await _pumpPage(tester, controller, size: const Size(1200, 1400));
+
+      expect(find.text('登录并开通 AI 服务'), findsNothing);
+      expect(find.text('去开通'), findsNothing);
+      expect(find.text('开启云端联想'), findsNothing);
+
+      // Opening manually reveals remaining steps without step 1 or step-1 hints.
+      await tester.tap(find.text('AI 使用引导'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('登录并开通 AI 服务'), findsNothing);
+      expect(find.text('已登录并开通 AI 服务'), findsNothing);
+      expect(find.text('去开通'), findsNothing);
+      expect(find.text('完成第 1 步后即可开启'), findsNothing);
+      expect(find.text('开启云端联想'), findsOneWidget);
+    });
+
+    testWidgets(
+      'offline from start: stays collapsed, omits step 1, stays bottom when ready on mobile',
+      (tester) async {
+        final controller = _AiTestController(
+          platform: BridgePlatform.ios,
+          predictionEnabled: true,
+        );
+        controller.aiEntitlement = null;
+        controller.aiEntitlementError = '无法连接 AI 服务，请检查网络后重试。';
+        await _pumpPage(tester, controller, size: const Size(390, 2600));
+
+        expect(find.text('登录并开通 AI 服务'), findsNothing);
+        expect(find.text('去开通'), findsNothing);
+        expect(find.text('已开启云端联想'), findsNothing);
+        final guideTop = tester.getTopLeft(find.byType(AiSetupGuide)).dy;
+        final showcaseBottom = tester
+            .getBottomLeft(find.byType(AiFeatureShowcase))
+            .dy;
+        expect(guideTop, greaterThan(showcaseBottom));
+
+        await tester.ensureVisible(find.text('AI 使用引导'));
+        await tester.pump();
+        await tester.tap(find.text('AI 使用引导'));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('登录并开通 AI 服务'), findsNothing);
+        expect(find.text('已登录并开通 AI 服务'), findsNothing);
+        expect(find.text('去开通'), findsNothing);
+        expect(find.text('已开启云端联想'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'offline after known Pro state: keeps known Pro state and stays collapsed',
+      (tester) async {
+        _mockAccessibility(
+          tester,
+          status: const {
+            'installed': true,
+            'trusted': true,
+            'effective': true,
+            'needsRestart': false,
+          },
+        );
+        final controller = _AiTestController(
+          platform: BridgePlatform.macOs,
+          status: 'ACTIVE',
+          predictionEnabled: true,
+        );
+        await _pumpPage(tester, controller, size: const Size(1200, 2000));
+        expect(find.text('核心配置已就绪'), findsOneWidget);
+
+        // Even if entitlement becomes null with an error for the same signed-in
+        // session, the previously known Pro state stays.
+        controller.aiEntitlement = null;
+        controller.aiEntitlementError = '网络已断开';
+        controller.notifyListeners();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        expect(find.text('核心配置已就绪'), findsOneWidget);
+        expect(find.text('登录并开通 AI 服务'), findsNothing);
+        expect(find.text('去开通'), findsNothing);
+
+        await tester.ensureVisible(find.text('AI 使用引导'));
+        await tester.tap(find.text('AI 使用引导'));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('已登录并开通 AI 服务'), findsOneWidget);
+        expect(find.text('登录并开通 AI 服务'), findsNothing);
+        expect(find.text('去开通'), findsNothing);
+      },
+    );
+
+    testWidgets('signed out: expands and shows 登录并开通 AI 服务 with 去登录', (
+      tester,
+    ) async {
+      _mockAccessibility(tester);
+      final controller = _AiTestController(
+        platform: BridgePlatform.macOs,
+        signedIn: false,
+      );
+      await _pumpPage(tester, controller, size: const Size(1200, 1400));
+
+      expect(find.text('登录并开通 AI 服务'), findsOneWidget);
+      expect(find.text('去登录'), findsOneWidget);
+      expect(find.text('去开通'), findsNothing);
+    });
+
+    testWidgets('free: expands and shows 登录并开通 AI 服务 with 去开通', (
+      tester,
+    ) async {
+      _mockAccessibility(tester);
+      final controller = _AiTestController(
+        platform: BridgePlatform.macOs,
+        status: 'NONE',
+        canClaimTrial: true,
+        dailyPredict: 0,
+        dailyTransform: 0,
+        monthlyPredict: 0,
+        monthlyTransform: 0,
+      );
+      await _pumpPage(tester, controller, size: const Size(1200, 1400));
+
+      expect(find.text('登录并开通 AI 服务'), findsOneWidget);
+      expect(find.text('去开通'), findsOneWidget);
+      expect(find.text('可免费开启 3 天试用体验'), findsOneWidget);
+    });
   });
 
   testWidgets('every blocked state renders its quota notice', (tester) async {

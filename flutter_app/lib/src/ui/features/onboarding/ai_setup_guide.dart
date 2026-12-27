@@ -54,14 +54,40 @@ class AiSetupGuide extends StatefulWidget {
 class _AiSetupGuideState extends State<AiSetupGuide> {
   final _practice = TextEditingController();
   bool _accessibilityEffective = false;
-  late bool _wasReady = _doneCount == _count;
+  int? _knownAccountId;
+  AiEntitlementState? _knownEntitlement;
+  bool _wasUnknown = false;
+  bool _wasReady = false;
 
-  /// Closed for those who are done. When [AiSetupGuide.autoCollapseWhenReady]
-  /// is false it never closes by itself: the last step is the one to try then.
-  late bool _expanded = !_wasReady;
+  /// Closed for those who are done, or while subscription state is unknown.
+  /// When [AiSetupGuide.autoCollapseWhenReady] is false it never closes by
+  /// itself: the last step is the one to try then.
+  bool _expanded = false;
+
+  void _syncKnownEntitlement() {
+    final userId = widget.controller.accountUser?.id;
+    if (userId != _knownAccountId) {
+      _knownAccountId = userId;
+      _knownEntitlement = null;
+    }
+    if (userId != null) {
+      final current = widget.controller.aiEntitlement;
+      if (current != null) _knownEntitlement = current;
+    }
+  }
+
+  AiEntitlementState? get _entitlement {
+    final userId = widget.controller.accountUser?.id;
+    if (userId == null) return null;
+    return widget.controller.aiEntitlement ??
+        (userId == _knownAccountId ? _knownEntitlement : null);
+  }
+
+  bool get _entitlementUnknown =>
+      widget.controller.accountUser != null && _entitlement == null;
 
   bool get _active {
-    final entitlement = widget.controller.aiEntitlement;
+    final entitlement = _entitlement;
     return entitlement?.active == true || entitlement?.hasBonusQuota == true;
   }
 
@@ -71,24 +97,51 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
       widget.accessibility != null || widget.accessibilityBuilder != null;
   bool get _axEffective =>
       widget.accessibility?.effective ?? _accessibilityEffective;
-  int get _count => _hasAccessibility ? 3 : 2;
+  int get _count =>
+      (_entitlementUnknown ? 0 : 1) + 1 + (_hasAccessibility ? 1 : 0);
   int get _doneCount => [
-    _active,
+    if (!_entitlementUnknown) _active,
     _prediction,
     _hasAccessibility && _axEffective,
   ].where((done) => done).length;
 
   void _syncReadyCollapse() {
+    _syncKnownEntitlement();
+    final unknown = _entitlementUnknown;
     final ready = _doneCount == _count;
-    if (widget.autoCollapseWhenReady && ready != _wasReady) {
+    if (unknown) {
+      // Never open by itself while subscription state is unknown.
+    } else if (_wasUnknown) {
+      if (!ready) _expanded = true;
+    } else if (widget.autoCollapseWhenReady && ready != _wasReady) {
       _expanded = !ready;
     }
+    _wasUnknown = unknown;
     _wasReady = ready;
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    setState(_syncReadyCollapse);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncKnownEntitlement();
+    _wasUnknown = _entitlementUnknown;
+    _wasReady = _doneCount == _count;
+    _expanded = !_wasUnknown && !_wasReady;
+    widget.controller.addListener(_onControllerChanged);
   }
 
   @override
   void didUpdateWidget(covariant AiSetupGuide oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
     _syncReadyCollapse();
   }
 
@@ -102,14 +155,20 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     _practice.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final ready = _doneCount == _count;
-    final state = ready ? '核心配置已就绪' : '已完成 $_doneCount / $_count';
+    final unknown = _entitlementUnknown;
+    final ready = !unknown && _doneCount == _count;
+    final state = unknown
+        ? null
+        : ready
+        ? '核心配置已就绪'
+        : '已完成 $_doneCount / $_count';
     final (setupSteps, tryStep) = _steps(context);
     final twoColumns = WidthClass.of(context) >= WidthClass.expanded;
     final density = AppDensity.of(context);
@@ -120,7 +179,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     return AppCard(
       children: [
         Pressable(
-          label: '$_title，$state',
+          label: state == null ? _title : '$_title，$state',
           expanded: _expanded,
           radius: density.controlRadius,
           bounce: false,
@@ -137,10 +196,11 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text(_title, style: AppType.title),
-                      StatusBadge(
-                        state,
-                        tone: ready ? Tone.success : Tone.neutral,
-                      ),
+                      if (state != null)
+                        StatusBadge(
+                          state,
+                          tone: ready ? Tone.success : Tone.neutral,
+                        ),
                     ],
                   ),
                 ),
@@ -176,7 +236,8 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     final c = widget.controller;
     final palette = AppPalette.of(context);
     final muted = AppType.body.copyWith(color: palette.muted);
-    final entitlement = c.aiEntitlement;
+    final unknown = _entitlementUnknown;
+    final entitlement = _entitlement;
 
     final step1Description = _active
         ? null
@@ -188,27 +249,29 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
 
     final step2Description = _prediction
         ? null
-        : !_active
+        : !unknown && !_active
         ? '完成第 1 步后即可开启'
         : '输入时自动获取上下文智能联想与纠错';
 
+    var stepNo = 1;
     final setupSteps = <Widget>[
+      if (!unknown)
+        _Step(
+          stepNo++,
+          done: _active,
+          title: _active ? '已登录并开通 AI 服务' : '登录并开通 AI 服务',
+          description: step1Description,
+          actions: _active || widget.onOpenPlan == null
+              ? const []
+              : [
+                  AppButton(
+                    c.accountUser == null ? '去登录' : '去开通',
+                    onPress: widget.onOpenPlan,
+                  ),
+                ],
+        ),
       _Step(
-        1,
-        done: _active,
-        title: _active ? '已登录并开通 AI 服务' : '登录并开通 AI 服务',
-        description: step1Description,
-        actions: _active || widget.onOpenPlan == null
-            ? const []
-            : [
-                AppButton(
-                  c.accountUser == null ? '去登录' : '去开通',
-                  onPress: widget.onOpenPlan,
-                ),
-              ],
-      ),
-      _Step(
-        2,
+        stepNo++,
         done: _prediction,
         title: _prediction ? '已开启云端联想' : '开启云端联想',
         description: step2Description,
@@ -218,7 +281,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
       ),
       if (widget.accessibility case final ax?)
         _Step(
-          3,
+          stepNo++,
           done: ax.effective,
           title: ax.effective ? '已授予辅助功能权限' : '授予辅助功能权限',
           badge: StatusBadge(ax.badgeLabel, tone: ax.badgeTone),
@@ -227,7 +290,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
         )
       else if (widget.accessibilityBuilder case final builder?)
         _Step(
-          3,
+          stepNo++,
           done: _accessibilityEffective,
           title: _accessibilityEffective ? '已授予辅助功能权限' : '授予辅助功能权限',
           description: _accessibilityEffective
@@ -238,7 +301,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     ];
 
     final tryStep = _Step(
-      _count + 1,
+      stepNo,
       title: '体验 AI 润色与翻译',
       descriptionWidget: _hasAccessibility
           ? Text.rich(

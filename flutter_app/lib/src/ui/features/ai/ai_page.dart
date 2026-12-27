@@ -43,6 +43,27 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   Timer? _axRestartCheck;
   Timer? _axTimeout;
   bool _workbenchHasOutput = false;
+  int? _knownAccountId;
+  AiEntitlementState? _knownEntitlement;
+
+  void _syncKnownEntitlement() {
+    final userId = widget.controller.accountUser?.id;
+    if (userId != _knownAccountId) {
+      _knownAccountId = userId;
+      _knownEntitlement = null;
+    }
+    if (userId != null) {
+      final current = widget.controller.aiEntitlement;
+      if (current != null) _knownEntitlement = current;
+    }
+  }
+
+  AiEntitlementState? _effectiveEntitlement(AppController c) {
+    final userId = c.accountUser?.id;
+    if (userId == null) return null;
+    return c.aiEntitlement ??
+        (userId == _knownAccountId ? _knownEntitlement : null);
+  }
 
   bool get _isMacOs => widget.controller.info.platform == BridgePlatform.macOs;
 
@@ -51,6 +72,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       context.findAncestorWidgetOfExactType<AppShell>() == null;
 
   void _syncVisibilityAndCheck() {
+    _syncKnownEntitlement();
     if (!mounted) return;
     final visible = _isVisiblePage();
     final becameVisible = visible && !_wasOnAiPage;
@@ -66,6 +88,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _syncKnownEntitlement();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_syncVisibilityAndCheck);
   }
@@ -83,6 +106,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
       oldWidget.controller.removeListener(_syncVisibilityAndCheck);
       widget.controller.addListener(_syncVisibilityAndCheck);
     }
+    _syncKnownEntitlement();
     if (oldWidget.controller.info.platform != widget.controller.info.platform &&
         _isMacOs &&
         _axStatus == null &&
@@ -253,13 +277,17 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   }
 
   bool _guideAllDone(AppController c) {
-    final entitlement = c.aiEntitlement;
-    final active =
-        entitlement?.active == true || entitlement?.hasBonusQuota == true;
+    final signedIn = c.accountUser != null;
+    final entitlement = _effectiveEntitlement(c);
+    final step1Done = !signedIn
+        ? false
+        : entitlement == null
+        ? true
+        : (entitlement.active || entitlement.hasBonusQuota);
     final prediction = c.cloudPredictionSettings?.enabled == true;
     final axDone =
         !_isMacOs || (!_axFailed && _axStatus == ImeAccessibilityState.effective);
-    return active && prediction && axDone;
+    return step1Done && prediction && axDone;
   }
 
   @override
