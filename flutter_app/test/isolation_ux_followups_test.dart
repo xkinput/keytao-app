@@ -618,11 +618,11 @@ void main() {
       expect(find.text('清理残留文件'), findsOneWidget);
       await tester.tap(find.text('清理残留文件'));
       await tester.pumpAndSettle();
-      expect(find.text(backup.path), findsOneWidget);
+      expect(find.text('migrations/$backupName'), findsOneWidget);
       expect(find.text('没有发现残留文件。'), findsNothing);
       expect(find.text('全选'), findsNothing);
       final row = find.ancestor(
-        of: find.text(backup.path), matching: find.byType(Column),
+        of: find.text('migrations/$backupName'), matching: find.byType(Column),
       ).first;
       await tester.tap(find.descendant(of: row, matching: find.text('打开目录')));
       await tester.pumpAndSettle();
@@ -787,7 +787,7 @@ void main() {
       );
       Finder inCard(String key, Finder child) =>
           find.descendant(of: find.byKey(ValueKey(key)), matching: child);
-      await tester.tap(inCard(target, find.text('使用')));
+      await tester.tap(inCard(target, find.text('部署')));
       await tester.pump();
       expect(api.calls, contains('importLibjd:$target'));
       final progress = find.text('正在转换词库 1/2');
@@ -801,7 +801,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(inCard(target, find.text('使用中')), findsOneWidget);
       expect(inCard(target, find.text('切回 Rime')), findsNothing);
-      expect(inCard(other, find.text('使用')), findsOneWidget);
+      expect(inCard(other, find.text('部署')), findsOneWidget);
       expect(progress, findsNothing);
       expect(c.activeSchemeKey, target);
     },

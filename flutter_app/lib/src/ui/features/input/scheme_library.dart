@@ -345,7 +345,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           : c.schemeUsageCount(key),
     );
     final tags = {for (final key in ordered) key: _tagOf(c, key)};
-    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
+    final tagOrder = [
+      for (final tag in c.schemeLibraryTagOrder)
+        if (tag != SchemeLibraryTag.mine || tags.containsValue(tag)) tag,
+    ];
     final shown = {
       for (final tag in tagOrder)
         if (c.schemeLibraryTags.contains(tag))
