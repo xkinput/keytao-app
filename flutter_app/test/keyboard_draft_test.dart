@@ -1,0 +1,151 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/ui/features/keyboard/keyboard_draft.dart';
+
+KeyboardDraft _draft(Map<String, dynamic> layout, {bool english = false}) =>
+    KeyboardDraft('id', jsonEncode(layout), english: english);
+
+Map<String, dynamic> _key(String label, [Map<String, dynamic>? more]) => {
+  'label': label,
+  'value': label,
+  ...?more,
+};
+
+void main() {
+  test('English edits its own letters, and variants on the other layers', () {
+    final draft = _draft({
+      'rows': [
+        [_key('q')],
+      ],
+      'asciiRows': [
+        [
+          _key('a', {'asciiLabel': 'A'}),
+        ],
+      ],
+      'numberRows': [
+        [_key('1')],
+      ],
+    });
+    draft.setValue('label', 'Q');
+    expect(draft.layout['rows'][0][0]['label'], 'Q');
+
+    draft.setEnglish(true);
+    expect(draft.value('label'), 'A');
+    expect(draft.shared, isFalse);
+    // An old variant goes, and an empty value does not bring it back.
+    draft.setValue('label', '');
+    expect(draft.layout['asciiRows'][0][0], {'label': '', 'value': 'a'});
+    expect(draft.value('label'), '');
+
+    draft.openLayer('numbers');
+    expect(draft.shared, isTrue);
+    expect(draft.value('label'), '1');
+    draft.setValue('label', 'one');
+    expect(draft.layout['numberRows'][0][0], {
+      'label': '1',
+      'value': '1',
+      'asciiLabel': 'one',
+    });
+    draft.setValue('alternates', <Object>[]);
+    expect(draft.key!.containsKey('asciiAlternates'), isFalse);
+  });
+
+  test('a swipe fills its hint, but never one that was typed', () {
+    final draft = _draft({
+      'rows': [
+        [
+          _key('q'),
+          _key('w', {'hint': '2'}),
+        ],
+      ],
+    });
+    Map<String, dynamic> input(String value) => {
+      'type': 'input',
+      'value': value,
+    };
+    draft.setSwipe('swipeUp', input('1'));
+    expect(draft.key!['hint'], '1');
+    draft.setSwipe('swipeUp', input('!'));
+    expect(draft.key!['hint'], '!');
+    draft.setSwipe('swipeUp', {'type': 'shift'});
+    expect(draft.key!.containsKey('hint'), isFalse);
+
+    draft.setSwipe('swipeUp', input('1'));
+    draft.setKey('hint', 'mine');
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], 'mine');
+
+    draft.select(0, 1);
+    draft.setSwipe('swipeUp', input('3'));
+    expect(draft.key!['hint'], '2');
+    draft.setSwipe('swipeDown', input('4'));
+    expect(draft.key!['bottomHint'], '4');
+  });
+
+  test('a layer that goes takes only its own selection with it', () {
+    final draft = _draft({
+      'rows': [
+        [_key('q')],
+        [_key('w')],
+      ],
+    });
+    draft
+      ..addLayer('pad')
+      ..addLayer('more');
+    expect(draft.layers, ['letters', 'numbers', 'symbols', 'more', 'pad']);
+    draft.deleteLayer('pad');
+    expect(draft.layer, 'more');
+    draft.deleteLayer('more');
+    expect(draft.layer, 'letters');
+    draft
+      ..openLayer('letters')
+      ..deleteLayer('letters');
+    expect(draft.rows, hasLength(2));
+  });
+
+  test('a colour group that goes leaves its keys', () {
+    final draft = _draft({
+      'keyGroups': {'group2': <String, dynamic>{}},
+      'rows': [
+        [
+          _key('q', {'group': 'group2'}),
+        ],
+      ],
+      'asciiRows': [
+        [
+          _key('q', {'group': 'other'}),
+        ],
+      ],
+      'layers': {
+        'pad': [
+          [
+            _key('1', {'group': 'group2'}),
+          ],
+        ],
+      },
+    });
+    // group2 is taken.
+    draft.addGroup();
+    expect(draft.groups, ['group2', 'group3']);
+    draft.deleteGroup('group2');
+    expect(draft.groups, ['group3']);
+    expect(draft.layout['rows'][0][0], _key('q'));
+    expect(draft.layout['layers']['pad'][0][0], _key('1'));
+    expect(draft.layout['asciiRows'][0][0]['group'], 'other');
+  });
+
+  test('mnemonics are known from the keys', () {
+    final draft = _draft({
+      'rows': [
+        [_key('q')],
+      ],
+    });
+    draft.setPart('mnemonic', 'top', 'zh');
+    expect(draft.hasMnemonics, isTrue);
+    expect(draft.dirty, isTrue);
+    draft.setPart('mnemonic', 'top', '');
+    expect(draft.hasMnemonics, isFalse);
+    expect(draft.key!.containsKey('mnemonic'), isFalse);
+  });
+}
