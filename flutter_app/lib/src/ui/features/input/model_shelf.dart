@@ -286,10 +286,13 @@ class _ModelCard extends StatelessWidget {
   }) {
     final c = controller;
     final installed = model.installed;
+    final percent = c.wanxiangGrammarProgress?.percent ?? 0;
     final label = cancel
         ? AppStrings.cancel
         : managing
-        ? AppStrings.deploying
+        ? percent > 0
+              ? '${AppStrings.deploying} $percent%'
+              : AppStrings.deploying
         : installed
         ? AppStrings.uninstall
         : AppStrings.download;

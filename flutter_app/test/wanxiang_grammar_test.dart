@@ -622,7 +622,7 @@ void main() {
       final button = tester.widget<AppButton>(
         find.descendant(of: row, matching: find.byType(AppButton)),
       );
-      expect(button.label, downloading ? '取消' : '部署中…');
+      expect(button.label, downloading ? '取消' : '部署中… 40%');
       expect(button.busy, !downloading);
       // The progress never increases the card height.
       expect(tester.getSize(row).height, idleHeight);
