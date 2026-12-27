@@ -6,7 +6,6 @@ import '../../../app/controller.dart';
 import '../../../app/strings.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'account_badges.dart';
 import 'account_pane.dart';
 
 export 'account_badges.dart';
@@ -250,20 +249,7 @@ class _Promise extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: AppSpace.s12,
       children: [
-        Container(
-          width: 40,
-          height: 40,
-          alignment: Alignment.center,
-          decoration: AppDecoration(
-            gradient: palette.softFill,
-            highlight: palette.highlight,
-            radius: AppRadius.md,
-          ),
-          child: AiSparkleIcon(
-            size: AppIconSize.normal,
-            color: palette.onAccentSoft,
-          ),
-        ),
+        const IconTile.icon(AppIcons.sparkles),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

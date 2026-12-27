@@ -67,7 +67,7 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
     traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
   );
   final _start = FocusNode(debugLabel: 'AppMenu first entry');
-  double _width = 0;
+  double _width = 0, _room = double.infinity;
 
   @override
   void dispose() {
@@ -79,7 +79,12 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   }
 
   void _toggle() {
-    _width = _trigger.size.width;
+    final trigger = _trigger.rect;
+    _width = trigger.width;
+    _room = math.max(
+      _MenuPlace.above(trigger),
+      _MenuPlace.below(MediaQuery.sizeOf(context), trigger),
+    );
     unawaited(_popover.toggle());
     if (!_popover.status.isForwardOrCompleted) return;
     // Opened by keyboard: start on an entry. By pointer: only the arrow keys
@@ -118,7 +123,8 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
       ),
       menuAnchor: AlignmentDirectional.topStart,
       childAnchor: AlignmentDirectional.bottomStart,
-      maxHeight: math.min(400, MediaQuery.sizeOf(context).height * .6),
+      maxHeight: _room,
+      overflow: const _MenuPlace(),
       focusNode: _scope,
       childFocusNode: _trigger,
       divider: FItemDivider.none,
@@ -142,6 +148,34 @@ class _AppMenuState extends State<AppMenu> with TickerProviderStateMixin {
   void _pick(MenuEntry entry) {
     unawaited(_popover.hide());
     entry.onPress!();
+  }
+}
+
+/// Below its button and level with its left edge. Above it where only that has
+/// the room, and level with the right edge near the side of the window.
+class _MenuPlace implements FPortalOverflow {
+  const _MenuPlace();
+
+  static const _gap = AppSpace.s4, _edge = AppSpace.s8;
+
+  static double above(Rect button) => button.top - _gap - _edge;
+  static double below(Size view, Rect button) =>
+      view.height - button.bottom - _gap - _edge;
+
+  @override
+  Offset call(Size view, FPortalChildRect child, FPortalRect portal) {
+    final button = child.offset & child.size;
+    final Size(:width, :height) = portal.size;
+    final room = below(view, button);
+    final up = height > room && above(button) > room;
+    final left = button.left + width > view.width - _edge
+        ? button.right - width
+        : button.left;
+    return Offset(
+          left.clamp(_edge, math.max(_edge, view.width - width - _edge)),
+          up ? button.top - _gap - height : button.bottom + _gap,
+        ) -
+        child.offset;
   }
 }
 
@@ -260,9 +294,7 @@ class _MenuLine extends StatelessWidget {
             : entry.danger
             ? palette.error
             : palette.ink;
-        final iconInk = state == PressState.disabled || entry.danger
-            ? ink
-            : palette.muted;
+        final iconInk = entry.danger ? palette.error : palette.muted;
         return Container(
           constraints: BoxConstraints(minHeight: touch ? 48 : 32),
           padding: EdgeInsets.symmetric(
@@ -303,7 +335,7 @@ class _MenuLine extends StatelessWidget {
                 ),
               ),
               if (entry.checked == true)
-                Icon(AppIcons.check, size: iconSize, color: palette.accentUi),
+                Icon(AppIcons.check, size: iconSize, color: iconInk),
             ],
           ),
         );
@@ -440,7 +472,9 @@ Future<T?> showAppDialog<T>(
                 media.viewInsets.bottom,
           ),
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: media.size.height * .9),
+            constraints: BoxConstraints(
+              maxHeight: (media.size.height - 2 * AppSpace.s8) * .9,
+            ),
             child: FloatingSurface(child: pane),
           ),
         );
@@ -561,15 +595,15 @@ class DialogPane extends StatelessWidget {
               ToastDock(
                 child: Container(
                   padding: dialog
-                      ? const EdgeInsets.symmetric(
+                      ? EdgeInsets.symmetric(
                           horizontal: AppSpace.s24,
-                          vertical: AppSpace.s16,
+                          vertical: AppSpace.s16 - touchSlop(context).top,
                         )
-                      : const EdgeInsets.fromLTRB(
+                      : EdgeInsets.fromLTRB(
                           AppSpace.s16,
-                          AppSpace.s12,
+                          AppSpace.s12 - touchSlop(context).top,
                           AppSpace.s16,
-                          AppSpace.s16,
+                          AppSpace.s16 - touchSlop(context).top,
                         ),
                   decoration: BoxDecoration(
                     border: alert
@@ -695,6 +729,9 @@ class _ToastHostState extends State<ToastHost> {
   double _bottom = 0;
   bool _following = false;
 
+  /// A pinned stage, the header and the navigation use the three blurs.
+  bool _solid = false;
+
   void _show(String message) {
     _toasts.remove(message)?.cancel();
     if (MediaQuery.supportsAnnounceOf(context)) {
@@ -707,6 +744,11 @@ class _ToastHostState extends State<ToastHost> {
       );
     }
     setState(() {
+      _solid = _docks.any(
+        (dock) =>
+            dock.widget.stage &&
+            dock.context.findRenderObject()?.attached == true,
+      );
       _bottom = _clearOfDocks();
       _toasts[message] = Timer(_time, () {
         if (mounted) setState(() => _toasts.remove(message));
@@ -730,14 +772,17 @@ class _ToastHostState extends State<ToastHost> {
   double _clearOfDocks() {
     final host = context.findRenderObject()! as RenderBox;
     final bars = [
-      for (final dock in _docks)
+      for (final dock in _docks.where((dock) => !dock.widget.stage))
         if (dock.context.findRenderObject()
                 // The bar of a page below another one is no part of the tree.
                 case RenderBox(attached: true, hasSize: true, :final size) &&
                 final box
             when size.height > 0)
-          box.localToGlobal(Offset.zero, ancestor: host) & size,
-    ]..sort((a, b) => b.top.compareTo(a.top));
+          (
+            place: box.localToGlobal(Offset.zero, ancestor: host) & size,
+            gap: dock.widget.gap,
+          ),
+    ]..sort((a, b) => b.place.top.compareTo(a.place.top));
     var bottom =
         math.max(
           MediaQuery.paddingOf(context).bottom,
@@ -745,10 +790,10 @@ class _ToastHostState extends State<ToastHost> {
         ) +
         AppSpace.s16;
     const toast = 44;
-    for (final bar in bars) {
+    for (final (:place, :gap) in bars) {
       final line = host.size.height - bottom;
-      if (bar.top < line && bar.bottom > line - toast) {
-        bottom = host.size.height - bar.top + AppSpace.s12;
+      if (place.top < line && place.bottom > line - toast) {
+        bottom = host.size.height - place.top + gap;
       }
     }
     return bottom;
@@ -776,8 +821,12 @@ class _ToastHostState extends State<ToastHost> {
             mainAxisSize: MainAxisSize.min,
             spacing: AppSpace.s8,
             children: [
-              for (final message in _toasts.keys)
-                _Toast(message, key: ValueKey(message)),
+              for (final (index, message) in _toasts.keys.indexed)
+                _Toast(
+                  message,
+                  key: ValueKey(message),
+                  solid: _solid || index > 0,
+                ),
             ],
           ),
         ),
@@ -786,23 +835,38 @@ class _ToastHostState extends State<ToastHost> {
   );
 }
 
-/// Always solid: header, pinned preview and navigation already blur.
 class _Toast extends StatelessWidget {
-  const _Toast(this.message, {super.key});
+  const _Toast(this.message, {super.key, required this.solid});
   final String message;
+  final bool solid;
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context).opaque;
+    final own = AppPalette.of(context), palette = solid ? own.opaque : own;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: AppMotion.of(context, AppMotion.mid),
       curve: AppMotion.ease,
-      builder: (context, value, child) => Opacity(
-        opacity: value,
-        child: Transform.translate(
-          offset: Offset(0, 8 * (1 - value)),
-          child: child,
+      builder: (context, value, child) => Transform.translate(
+        offset: Offset(0, 8 * (1 - value)),
+        child: Stack(
+          children: [
+            // An opacity around it would switch the blur off.
+            if (palette.glass)
+              Positioned.fill(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(
+                      sigmaX: FloatingSurface.blur * value,
+                      sigmaY: FloatingSurface.blur * value,
+                    ),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            Opacity(opacity: value, child: child),
+          ],
         ),
       ),
       child: Semantics(
@@ -834,7 +898,18 @@ class _Toast extends StatelessWidget {
 
 /// Marks a bar at the bottom of the window. Toasts stay above it.
 class ToastDock extends StatefulWidget {
-  const ToastDock({super.key, required this.child});
+  const ToastDock({
+    super.key,
+    this.gap = AppSpace.s12,
+    this.stage = false,
+    required this.child,
+  });
+
+  /// Between the bar and a toast.
+  final double gap;
+
+  /// The pinned preview of a page, not a bar: toasts are solid beside it.
+  final bool stage;
   final Widget child;
 
   @override

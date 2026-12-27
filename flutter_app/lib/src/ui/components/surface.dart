@@ -1,6 +1,6 @@
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -48,6 +48,11 @@ class AppDecoration extends Decoration {
       EdgeInsets.all(border == null ? 0 : borderWidth);
 
   static const borderWidth = 1.0;
+
+  /// Lets a test note every decoration instead of painting it.
+  @visibleForTesting
+  static bool Function(Canvas canvas, Rect rect, AppDecoration look)?
+  debugCapture;
 
   @override
   Path getClipPath(Rect rect, TextDirection textDirection) =>
@@ -114,6 +119,7 @@ class _AppBoxPainter extends BoxPainter {
   void paint(Canvas canvas, Offset offset, ImageConfiguration configuration) {
     final rect = offset & configuration.size!;
     if (rect.isEmpty) return;
+    if (AppDecoration.debugCapture?.call(canvas, rect, look) ?? false) return;
     final shape = look._shape(rect);
     if (look.shadows.isNotEmpty) {
       canvas

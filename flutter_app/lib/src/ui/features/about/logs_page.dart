@@ -149,16 +149,14 @@ class _LogsPageState extends State<LogsPage> {
         if (_c.isAndroid && !operation)
           if (_c.sharedLogResultText case final text?)
             SelectionArea(child: Text(text, style: AppType.body)),
-        if (log?.truncated == true)
-          Builder(
-            builder: (context) => Text(
-              AppStrings.recentLines(lines.length),
-              style: AppType.caption.copyWith(
-                color: AppPalette.of(context).muted,
-              ),
-            ),
-          ),
-        _LogView(key: ValueKey(_source), title: _source.title, lines: lines),
+        _LogView(
+          key: ValueKey(_source),
+          title: _source.title,
+          note: log?.truncated == true
+              ? AppStrings.recentLines(lines.length)
+              : null,
+          lines: lines,
+        ),
       ],
     );
   }
@@ -167,6 +165,7 @@ class _LogsPageState extends State<LogsPage> {
     if (!await confirm(
       context,
       title: operation ? '清空操作日志？' : '清空运行日志？',
+      text: operation ? null : '只清空运行日志，其他两份会保留。',
       ok: AppStrings.clear,
       danger: true,
     )) {
@@ -242,14 +241,12 @@ class _LogsPageState extends State<LogsPage> {
               AppIconButton(
                 AppIcons.copy,
                 label: AppStrings.copyPath,
-                onPress: _c.canEditLogs
-                    ? () => _tell(context, _c.copyLogDirectory)
-                    : null,
+                onPress: () => _tell(context, _c.copyLogDirectory),
               ),
               AppIconButton(
                 AppIcons.folderOpen,
                 label: AppStrings.openLogDirectory,
-                onPress: _c.canEditLogs ? _c.openLogDirectory : null,
+                onPress: _c.openLogDirectory,
               ),
             ]),
           ),
@@ -268,8 +265,16 @@ Widget _flush(List<Widget> buttons) => Transform.translate(
 
 /// The lines of one log. Its lower edge can be dragged.
 class _LogView extends StatefulWidget {
-  const _LogView({super.key, required this.title, required this.lines});
+  const _LogView({
+    super.key,
+    required this.title,
+    this.note,
+    required this.lines,
+  });
   final String title;
+
+  /// Above the first line.
+  final String? note;
   final List<String> lines;
 
   @override
@@ -284,66 +289,87 @@ class _LogViewState extends State<_LogView> {
     final palette = AppPalette.of(context);
     final usual = WidthClass.of(context) >= WidthClass.expanded ? 480.0 : 320.0;
     final lines = widget.lines;
-    return Container(
-      height: usual + _dragged,
+    // Its line takes nothing of the space inside.
+    return DecoratedBox(
       decoration: AppDecoration(
         color: palette.fieldFill,
         border: palette.line,
         radius: AppRadius.sm,
       ),
-      child: Stack(
-        children: [
-          if (lines.isEmpty)
-            const Center(
-              child: EmptyState(
-                icon: AppIcons.fileDescription,
-                title: AppStrings.noLogs,
-              ),
-            )
-          else
-            Semantics(
-              container: true,
-              label: widget.title,
-              child: SelectionArea(
-                child: ListView.builder(
-                  primary: false,
-                  padding: const EdgeInsets.all(AppSpace.s12),
-                  itemCount: lines.length,
-                  itemBuilder: (context, index) => _line(context, lines[index]),
+      child: SizedBox(
+        height: usual + _dragged,
+        child: Stack(
+          children: [
+            if (lines.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(AppSpace.s12),
+                child: EmptyState(
+                  icon: AppIcons.fileDescription,
+                  title: AppStrings.noLogs,
                 ),
-              ),
-            ),
-          Positioned(
-            right: 0,
-            bottom: 0,
-            child: MouseRegion(
-              cursor: SystemMouseCursors.resizeUpDown,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onVerticalDragUpdate: (drag) => setState(
-                  () => _dragged = (_dragged + drag.delta.dy).clamp(
-                    160 - usual,
-                    1200,
+              )
+            else
+              Semantics(
+                container: true,
+                label: widget.title,
+                child: SelectionArea(
+                  child: ListView.builder(
+                    primary: false,
+                    padding: const EdgeInsets.all(AppSpace.s12),
+                    itemCount: lines.length + (widget.note == null ? 0 : 1),
+                    itemBuilder: (context, index) => switch (widget.note) {
+                      final note? when index == 0 => _line(
+                        context,
+                        note,
+                        palette.muted,
+                      ),
+                      final note => _line(
+                        context,
+                        lines[index - (note == null ? 0 : 1)],
+                      ),
+                    },
                   ),
                 ),
-                child: SizedBox.square(
-                  dimension: 24,
-                  child: CustomPaint(painter: _Grip(palette.muted)),
+              ),
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeUpDown,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: (drag) => setState(
+                    () => _dragged = (_dragged + drag.delta.dy).clamp(
+                      160 - usual,
+                      1200,
+                    ),
+                  ),
+                  child: SizedBox.square(
+                    dimension: 24,
+                    child: CustomPaint(painter: _Grip(palette.muted)),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _line(BuildContext context, String line) {
+  Widget _line(BuildContext context, String line, [Color? color]) {
     final palette = AppPalette.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: AppSpace.s2),
       child: Text(
         line,
+        // Latin and Chinese on one line would be higher than the others.
+        strutStyle: StrutStyle(
+          fontSize: AppType.caption.fontSize,
+          height: AppType.caption.height,
+          leadingDistribution: TextLeadingDistribution.even,
+          forceStrutHeight: true,
+        ),
         style: AppType.caption.copyWith(
           fontFamily: 'Menlo',
           fontFamilyFallback: [
@@ -351,14 +377,17 @@ class _LogViewState extends State<_LogView> {
             'monospace',
             ...appFontFallback(context),
           ],
-          color: switch (operationLogKind(line)) {
-            LogLineKind.error => palette.error,
-            LogLineKind.warning => palette.warningText,
-            LogLineKind.deploy => palette.success,
-            LogLineKind.merged => palette.accentText,
-            LogLineKind.normal when line.contains('VERBOSE') => palette.muted,
-            LogLineKind.normal => palette.ink,
-          },
+          color:
+              color ??
+              switch (operationLogKind(line)) {
+                LogLineKind.error => palette.error,
+                LogLineKind.warning => palette.warningText,
+                LogLineKind.deploy => palette.success,
+                LogLineKind.merged => palette.accentText,
+                LogLineKind.normal when line.contains('VERBOSE') =>
+                  palette.muted,
+                LogLineKind.normal => palette.ink,
+              },
         ),
       ),
     );

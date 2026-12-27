@@ -169,15 +169,20 @@ class SettingTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final density = AppDensity.of(context);
     if (below case final below?) {
+      final slop = touchSlop(context).top;
       return Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpace.s16,
-          vertical: AppSpace.s8,
+        // The touch area of the control reaches into the space around it. A
+        // slider has all of it below.
+        padding: EdgeInsets.fromLTRB(
+          AppSpace.s16,
+          AppSpace.s8,
+          AppSpace.s16,
+          AppSpace.s8 - (label == null ? 2 * slop : slop),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s8,
+          spacing: AppSpace.s8 - slop,
           children: [if (label != null) _text(context, off: false), below],
         ),
       );
@@ -223,7 +228,10 @@ class SettingTile extends StatelessWidget {
           ),
         ),
         if (description case final text?)
-          Text(text, style: AppType.caption.copyWith(color: palette.muted)),
+          Text(
+            text,
+            style: AppType.caption.copyWith(color: palette.mutedControl),
+          ),
       ],
     );
   }
@@ -232,6 +240,11 @@ class SettingTile extends StatelessWidget {
     final palette = AppPalette.of(context);
     final tall = description != null;
     final end = value != null || control != null || chevron;
+    // The touch area of the control reaches into the space around it. A switch
+    // is 48 high by design.
+    final slop = control == null || control is AppSwitch
+        ? 0.0
+        : touchSlop(context).top;
     final trailing = [
       if (value case final text?)
         Flexible(
@@ -239,7 +252,7 @@ class SettingTile extends StatelessWidget {
             text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: density.labelStyle.copyWith(color: palette.muted),
+            style: density.labelStyle.copyWith(color: palette.mutedControl),
           ),
         ),
       if (control case final control?)
@@ -248,7 +261,7 @@ class SettingTile extends StatelessWidget {
         Icon(
           endIcon ?? AppIcons.chevronRight,
           size: AppIconSize.small,
-          color: palette.muted,
+          color: palette.mutedControl,
         ),
     ];
     return ConstrainedBox(
@@ -258,11 +271,13 @@ class SettingTile extends StatelessWidget {
       child: Padding(
         padding: EdgeInsets.symmetric(
           horizontal: AppSpace.s16,
-          vertical: !tall
-              ? AppSpace.s4
-              : density.isTouch && !end
-              ? AppSpace.s12
-              : AppSpace.s8,
+          vertical:
+              (!tall
+                  ? AppSpace.s4
+                  : density.isTouch && !end
+                  ? AppSpace.s12
+                  : AppSpace.s8) -
+              slop,
         ),
         child: LayoutBuilder(
           builder: (context, constraints) => Row(
@@ -272,10 +287,15 @@ class SettingTile extends StatelessWidget {
                 Icon(
                   icon,
                   size: AppIconSize.normal,
-                  color: danger && !off ? palette.error : palette.muted,
+                  color: danger && !off ? palette.error : palette.mutedControl,
                 ),
               ?leading,
-              Expanded(child: _text(context, off: off)),
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(vertical: slop),
+                  child: _text(context, off: off),
+                ),
+              ),
               if (trailing.isNotEmpty)
                 ConstrainedBox(
                   constraints: BoxConstraints(

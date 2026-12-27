@@ -97,7 +97,13 @@ class KeyTaoTheme extends StatelessWidget {
   static final _themes =
       <(BridgePlatform, Brightness), (FThemeData, ThemeData)>{};
 
-  static const _windowsFontFamily = 'Microsoft YaHei UI';
+  /// The system font where it has one for this look, Inter elsewhere.
+  String get _fontFamily => switch (platform) {
+    BridgePlatform.windows => 'Microsoft YaHei UI',
+    BridgePlatform.macOs => '.AppleSystemUIFont',
+    BridgePlatform.ios => 'CupertinoSystemText',
+    _ => FTypeface.defaultFontFamily,
+  };
 
   bool get _touch =>
       platform == BridgePlatform.android || platform == BridgePlatform.ios;
@@ -129,9 +135,7 @@ class KeyTaoTheme extends StatelessWidget {
     final defaults = FTypeface.inherit(
       colors: colors,
       touch: touch,
-      fontFamily: platform == BridgePlatform.windows
-          ? _windowsFontFamily
-          : FTypeface.defaultFontFamily,
+      fontFamily: _fontFamily,
       fontFamilyFallback: fallback,
     );
     final typeface = defaults
@@ -195,9 +199,7 @@ class KeyTaoTheme extends StatelessWidget {
     );
     final theme = ThemeData(
       brightness: brightness,
-      fontFamily: platform == BridgePlatform.windows
-          ? _windowsFontFamily
-          : FTypeface.defaultFontFamily,
+      fontFamily: _fontFamily,
       fontFamilyFallback: platformFontFallback(platform),
       scaffoldBackgroundColor: palette.ground,
       canvasColor: palette.ground,

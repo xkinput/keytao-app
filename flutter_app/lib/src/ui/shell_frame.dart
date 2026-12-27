@@ -40,7 +40,8 @@ extension PageIcon on AppPage {
     AppPage.settings => AppIcons.settings,
     AppPage.skin => AppIcons.palette,
     AppPage.library => AppIcons.books,
-    AppPage.ai || AppPage.about => AppIcons.infoCircle,
+    AppPage.ai => AppIcons.sparkles,
+    AppPage.about => AppIcons.infoCircle,
   };
 }
 
@@ -369,6 +370,7 @@ class ShellFrame extends StatelessWidget {
           if (inside) collapse.value = 0;
         },
         child: ToastDock(
+          gap: AppSpace.s16,
           child: Builder(
             builder: (context) => GlassSurface(
               radius: AppRadius.xl,
@@ -464,74 +466,77 @@ class _SideNavigation extends StatelessWidget {
         color: palette.surfaceFill,
         border: Border(right: BorderSide(color: palette.line)),
       ),
-      child: SafeArea(
-        right: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: ListView(
-                primary: false,
-                padding: EdgeInsets.zero,
-                children: [
-                  SizedBox(
-                    height: 72,
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: wide ? AppSpace.s24 : 0,
-                      ),
-                      child: Row(
-                        mainAxisAlignment: wide
-                            ? MainAxisAlignment.start
-                            : MainAxisAlignment.center,
-                        spacing: AppSpace.s8,
-                        children: [
-                          Image.asset(
-                            logoAsset,
-                            width: 32,
-                            height: 32,
-                            filterQuality: FilterQuality.medium,
-                            excludeFromSemantics: true,
-                          ),
-                          if (wide)
-                            const Flexible(
-                              child: Text(
-                                'KeyTao',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppType.title,
-                              ),
+      child: PaletteScope(
+        palette: palette.onGlass,
+        child: SafeArea(
+          right: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: ListView(
+                  primary: false,
+                  padding: EdgeInsets.zero,
+                  children: [
+                    SizedBox(
+                      height: 72,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: wide ? AppSpace.s24 : 0,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: wide
+                              ? MainAxisAlignment.start
+                              : MainAxisAlignment.center,
+                          spacing: AppSpace.s8,
+                          children: [
+                            Image.asset(
+                              logoAsset,
+                              width: 32,
+                              height: 32,
+                              filterQuality: FilterQuality.medium,
+                              excludeFromSemantics: true,
                             ),
-                        ],
+                            if (wide)
+                              const Flexible(
+                                child: Text(
+                                  'KeyTao',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppType.title,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: wide ? AppSpace.s12 : AppSpace.s8,
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: wide ? AppSpace.s12 : AppSpace.s8,
+                      ),
+                      child: _NavigationItems(
+                        controller,
+                        wide ? _NavigationLook.sidebar : _NavigationLook.rail,
+                      ),
                     ),
-                    child: _NavigationItems(
-                      controller,
-                      wide ? _NavigationLook.sidebar : _NavigationLook.rail,
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: wide ? AppSpace.s12 : AppSpace.s4,
-                vertical: AppSpace.s12,
+              Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: wide ? AppSpace.s12 : AppSpace.s4,
+                  vertical: AppSpace.s12,
+                ),
+                child: Column(
+                  crossAxisAlignment: wide
+                      ? CrossAxisAlignment.stretch
+                      : CrossAxisAlignment.center,
+                  spacing: AppSpace.s4,
+                  children: [_logs(context, wide), _account(context, wide)],
+                ),
               ),
-              child: Column(
-                crossAxisAlignment: wide
-                    ? CrossAxisAlignment.stretch
-                    : CrossAxisAlignment.center,
-                spacing: AppSpace.s4,
-                children: [_logs(context, wide), _account(context, wide)],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -565,7 +570,7 @@ class _SideNavigation extends StatelessWidget {
               'AI',
               key: ValueKey('account-ai-badge'),
               tone: Tone.accent,
-              leading: AiSparkleIcon(size: 12),
+              icon: AppIcons.sparkles,
             )
           : AccountBadges.hasIcons(user)
           ? AccountBadges(user: user, showLevel: false, iconSize: 14)
@@ -593,7 +598,7 @@ class AccountAiDot extends StatelessWidget {
         gradient: palette.softFill,
         radius: AppRadius.full,
       ),
-      child: AiSparkleIcon(size: 12, color: palette.onAccentSoft),
+      child: Icon(AppIcons.sparkles, size: 12, color: palette.onAccentSoft),
     );
   }
 }
@@ -813,9 +818,7 @@ class _NavigationItems extends StatelessWidget {
         final symbol = Stack(
           clipBehavior: Clip.none,
           children: [
-            page == AppPage.ai
-                ? AiSparkleIcon(size: size, color: color)
-                : Icon(page.icon, size: size, color: color),
+            Icon(page.icon, size: size, color: color),
             if (note != null)
               Positioned(
                 top: -2,

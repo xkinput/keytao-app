@@ -4,13 +4,18 @@ import 'package:flutter/widgets.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/shell_frame.dart' show AccountAiDot;
 import 'package:keytao/src/ui/theme.dart';
 
 /// Every component once, in the order of the prototype's demo page, with
 /// stand-ins for the parts of the shell.
 class ComponentGallery extends StatefulWidget {
-  const ComponentGallery({super.key, this.loading = false});
-  final bool loading;
+  const ComponentGallery({
+    super.key,
+    this.loading = false,
+    this.signedIn = false,
+  });
+  final bool loading, signedIn;
 
   @override
   State<ComponentGallery> createState() => ComponentGalleryState();
@@ -38,7 +43,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
   final _repo = TextEditingController();
   final _branch = TextEditingController(text: 'main');
   final _filters = {'我的', '键道'};
-  bool _vertical = false, _auto = true;
+  bool _vertical = false, _auto = true, _cloud = false;
   int _count = 6;
   double _size = 18;
   late bool loading = widget.loading;
@@ -53,6 +58,39 @@ class ComponentGalleryState extends State<ComponentGallery> {
   }
 
   void toast() => showToast(context, '已复制链接');
+  void reload() => setState(() => loading = !loading);
+
+  Future<void> changes() => Navigator.of(context).push(
+    PageRouteBuilder<void>(
+      pageBuilder: (context, _, _) => _framed(
+        PageScaffold(
+          title: '更新内容',
+          onBack: () => Navigator.pop(context),
+          form: true,
+          actions: [AppButton('复制', icon: AppIcons.copy, onPress: toast)],
+          children: [
+            SettingGroup(
+              title: '2026.09.26',
+              children: [
+                for (final label in const ['新增 128 个词条', '修正 6 处编码', '调整重码顺序'])
+                  SettingTile(
+                    leading: Builder(
+                      builder: (context) => Icon(
+                        AppIcons.check,
+                        size: 16,
+                        color: AppPalette.of(context).muted,
+                      ),
+                    ),
+                    label: label,
+                  ),
+              ],
+            ),
+          ],
+        ),
+        bar: false,
+      ),
+    ),
+  );
 
   Future<void> ask() async {
     if (await confirm(
@@ -129,7 +167,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
         icon: AppIcons.refresh,
         onPress: () => showToast(context, '已是最新版本'),
       ),
-      MenuEntry('更新内容', icon: AppIcons.fileDescription, onPress: () {}),
+      MenuEntry('更新内容', icon: AppIcons.fileDescription, onPress: changes),
     ],
     [
       const MenuEntry('导出', icon: AppIcons.upload, onPress: null),
@@ -184,7 +222,6 @@ class ComponentGalleryState extends State<ComponentGallery> {
   @override
   Widget build(BuildContext context) {
     final phone = WidthClass.of(context) == WidthClass.compact;
-    final muted = AppPalette.of(context).muted;
     final page = PageScaffold(
       title: '组件演示',
       actions: [
@@ -196,7 +233,12 @@ class ComponentGalleryState extends State<ComponentGallery> {
             iconColor: AppPalette.of(context).star,
             onPress: () {},
           ),
-          AppIconButton(AppIcons.user, label: '账号', onPress: () {}),
+          AppIconButton(
+            AppIcons.user,
+            label: '账号',
+            badge: widget.signedIn ? null : const AccountAiDot(),
+            onPress: () {},
+          ),
         ] else
           AppButton(
             'GitHub Star',
@@ -205,11 +247,15 @@ class ComponentGalleryState extends State<ComponentGallery> {
             onPress: () {},
           ),
       ],
-      banner: NoticeBanner(
-        title: '同步完成',
-        description: '云端与本机配置一致',
-        actions: [AppButton('查看', onPress: () {})],
-        onDismiss: () {},
+      // The prototype has it as a section here, 32 above the next one.
+      banner: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: NoticeBanner(
+          title: '同步完成',
+          description: '云端与本机配置一致',
+          actions: [AppButton('查看', onPress: () {})],
+          onDismiss: () {},
+        ),
       ),
       sticky: phone
           ? PreviewStage.keyboard(
@@ -245,12 +291,18 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('键道6', style: AppType.display),
-                    Text(
-                      'v2026.09.26',
-                      style: AppType.body
-                          .merge(AppType.tabular)
-                          .copyWith(color: muted),
+                    const Text(
+                      '键道6',
+                      style: AppType.display,
+                      strutStyle: AppType.displayStrut,
+                    ),
+                    Builder(
+                      builder: (context) => Text(
+                        'v2026.09.26',
+                        style: AppType.body
+                            .merge(AppType.tabular)
+                            .copyWith(color: AppPalette.of(context).muted),
+                      ),
                     ),
                   ],
                 ),
@@ -343,14 +395,16 @@ class ComponentGalleryState extends State<ComponentGallery> {
                         onChanged: (value) => setState(() => _auto = value),
                       ),
                     ),
-                    const SettingTile(
+                    SettingTile(
                       label: '云端联想',
                       description: '登录后可用',
-                      enabled: false,
+                      enabled: widget.signedIn,
                       control: AppSwitch(
                         label: '云端联想',
-                        value: false,
-                        onChanged: null,
+                        value: _cloud,
+                        onChanged: widget.signedIn
+                            ? (value) => setState(() => _cloud = value)
+                            : null,
                       ),
                     ),
                   ],
@@ -368,7 +422,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                       label: '更新内容',
                       description: '2026.09.26',
                       value: '3 项',
-                      onPress: () {},
+                      onPress: changes,
                     ),
                     SettingTile.action(
                       icon: AppIcons.trash,
@@ -388,13 +442,13 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 const AppCard(
                   title: '状态',
                   children: [
-                    ActionBar(
+                    _CardBar(
                       children: [
                         StatusBadge('本地'),
                         StatusBadge(
                           '会员',
                           tone: Tone.accent,
-                          icon: AppIcons.star,
+                          icon: AppIcons.sparkles,
                         ),
                         StatusBadge('已同步', tone: Tone.success),
                         StatusBadge('可更新', tone: Tone.warning),
@@ -415,7 +469,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 AppCard(
                   title: '按钮',
                   children: [
-                    ActionBar(
+                    _CardBar(
                       children: [
                         AppButton(
                           '主要',
@@ -428,7 +482,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                         AppButton('部署中', busy: true, onPress: () {}),
                         const AppButton('不可用', onPress: null),
                         AppIconButton(
-                          AppIcons.lock,
+                          AppIcons.pin,
                           label: '固定',
                           toggled: true,
                           onPress: () {},
@@ -456,7 +510,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 ),
                 AppTextField(
                   label: '邮箱',
-                  icon: AppIcons.user,
+                  icon: AppIcons.mail,
                   error: '邮箱格式不正确',
                   controller: _mail,
                 ),
@@ -466,19 +520,24 @@ class ComponentGalleryState extends State<ComponentGallery> {
         ),
       ],
     );
-    return AmbientGround(
-      child: PageChrome(
-        collapse: _collapse,
-        child: phone ? _withBar(page) : _withSidebar(page),
-      ),
-    );
+    return _framed(page);
   }
 
-  Widget get _reload => AppIconButton(
-    AppIcons.refresh,
-    label: '重新加载预览',
-    onPress: () => setState(() => loading = !loading),
+  Widget _framed(Widget page, {bool bar = true}) => AmbientGround(
+    child: PageChrome(
+      collapse: _collapse,
+      child: Builder(
+        builder: (context) => WidthClass.of(context) != WidthClass.compact
+            ? _withSidebar(page)
+            : bar
+            ? _withBar(page)
+            : page,
+      ),
+    ),
   );
+
+  Widget get _reload =>
+      AppIconButton(AppIcons.refresh, label: '重新加载预览', onPress: reload);
 
   /// Stand-in for the bottom navigation of the shell.
   Widget _withBar(Widget page) => Stack(
@@ -517,6 +576,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
           child: child!,
         ),
         child: ToastDock(
+          gap: AppSpace.s16,
           child: Builder(
             builder: (context) => GlassSurface(
               radius: AppRadius.xl,
@@ -534,7 +594,8 @@ class ComponentGalleryState extends State<ComponentGallery> {
     children: [
       Builder(
         builder: (context) => Container(
-          width: 200,
+          key: const ValueKey('nav'),
+          width: WidthClass.of(context) >= WidthClass.expanded ? 200 : 72,
           decoration: BoxDecoration(
             color: AppPalette.of(context).surfaceFill,
             border: Border(
@@ -545,6 +606,18 @@ class ComponentGalleryState extends State<ComponentGallery> {
       ),
       Expanded(child: page),
     ],
+  );
+}
+
+/// Buttons in the body of a card: 4 lower, as the actions of a card are.
+class _CardBar extends StatelessWidget {
+  const _CardBar({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: AppSpace.s4),
+    child: ActionBar(children: children),
   );
 }
 

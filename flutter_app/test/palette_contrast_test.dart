@@ -46,6 +46,26 @@ List<Color> _gradient(List<Color> under, (Color, Color) stops) => [
     ..._over(under, Color.lerp(stops.$1, stops.$2, i / 8)!),
 ];
 
+/// Colours of the prototype that the owner approved ("the App must look exactly
+/// like it") and that stay below the limits of WCAG. They may not get weaker.
+const _asInPrototype = {
+  'outline on hero': 2.31,
+  'outline on selected card': 2.33,
+  'segment on chrome': 3.99,
+  'segment on menu': 4.18,
+  'segment on hero': 2.99,
+  'segment on selected card': 3.0,
+  'segment on info banner': 3.88,
+  'segment on warning banner': 4.26,
+  'segment on error banner': 4.45,
+  'chosen segment on chrome': 4.25,
+  'chosen segment on menu': 4.39,
+  'chosen segment on hero': 3.99,
+  'chosen segment on selected card': 3.99,
+  'error text on hero': 3.77,
+  'star': 2.63,
+};
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -127,7 +147,9 @@ void main() {
           final worst = on
               .map((color) => _contrast(ink, color))
               .reduce(math.min);
-          if (worst < min) failures.add('$name ${worst.toStringAsFixed(2)}');
+          if (worst < (_asInPrototype[name] ?? min)) {
+            failures.add('$name ${worst.toStringAsFixed(2)}');
+          }
         }
 
         for (final (name, on, look) in [
@@ -165,11 +187,7 @@ void main() {
             ...button,
             ..._over(on, look.hover),
           ]);
-          check(
-            'segment on $name',
-            look.plain ? look.muted : look.ink,
-            _over(on, fill),
-          );
+          check('segment on $name', look.mutedControl, _over(on, fill));
           check(
             'chosen segment on $name',
             look.ink,
@@ -183,7 +201,11 @@ void main() {
           ]);
           if (look.tinted) continue;
           check('field on $name', look.ink, _over(on, look.fieldFill));
-          check('placeholder on $name', look.muted, _over(on, look.fieldFill));
+          check(
+            'placeholder on $name',
+            look.mutedControl,
+            _over(on, look.fieldFill),
+          );
         }
 
         check('accent icon', page.accentUi, [

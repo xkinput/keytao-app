@@ -56,6 +56,7 @@ class SkinCore extends ShotCore {
 
   /// Set to make the call with this name fail.
   String? failing;
+  String failure = '写入失败';
 
   /// How many more changes succeed. Null for all.
   int? failAfter;
@@ -117,7 +118,7 @@ class SkinCore extends ShotCore {
   Future<T> _call<T>(String call, T Function() action) async {
     calls.add(call);
     if (call.split(' ').first == failing || failAfter == 0) {
-      throw StateError('写入失败');
+      throw StateError(failure);
     }
     if (failAfter case final left?) failAfter = left - 1;
     if (hold case final hold?) await hold.future;

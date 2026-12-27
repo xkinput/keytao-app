@@ -19,7 +19,7 @@ abstract final class AppIcons {
   static const backspaceFilled = IconData(0xf7dc, fontFamily: _family);
   static const book = IconData(0xea39, fontFamily: _family);
   static const books = IconData(0xeff2, fontFamily: _family);
-  static const brandGithubFilled = IconData(0xf7e7, fontFamily: _family);
+  static const brandGithub = IconData(0xec1c, fontFamily: _family);
   static const calendar = IconData(0xea53, fontFamily: _family);
   static const check = IconData(0xea5e, fontFamily: _family);
   static const chevronDown = IconData(0xea5f, fontFamily: _family);
@@ -66,6 +66,7 @@ abstract final class AppIcons {
   static const loader2 = IconData(0xf226, fontFamily: _family);
   static const loader3 = IconData(0xf513, fontFamily: _family);
   static const lock = IconData(0xeae2, fontFamily: _family);
+  static const mail = IconData(0xeae5, fontFamily: _family);
   static const login = IconData(0xeba7, fontFamily: _family);
   static const message = IconData(0xeaef, fontFamily: _family);
   static const microphone = IconData(0xeaf0, fontFamily: _family);
@@ -76,6 +77,7 @@ abstract final class AppIcons {
   static const pencil = IconData(0xeb04, fontFamily: _family);
   static const photo = IconData(0xeb0a, fontFamily: _family);
   static const pictureInPicture = IconData(0xed35, fontFamily: _family);
+  static const pin = IconData(0xec9c, fontFamily: _family);
   static const playerPlay = IconData(0xed46, fontFamily: _family);
   static const plus = IconData(0xeb0b, fontFamily: _family);
   static const pointer = IconData(0xf265, fontFamily: _family);
@@ -85,6 +87,7 @@ abstract final class AppIcons {
   static const settings = IconData(0xeb20, fontFamily: _family);
   static const share = IconData(0xeb21, fontFamily: _family);
   static const shieldCheck = IconData(0xeb22, fontFamily: _family);
+  static const sparkles = IconData(0xf6d7, fontFamily: _family);
   static const star = IconData(0xeb2e, fontFamily: _family);
   static const sun = IconData(0xeb30, fontFamily: _family);
   static const tools = IconData(0xebca, fontFamily: _family);

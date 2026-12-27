@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/semantics.dart' show SemanticsValidationResult;
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
@@ -32,7 +34,7 @@ class _Labelled extends StatelessWidget {
           ExcludeSemantics(
             child: Text(
               text,
-              style: AppType.label.copyWith(color: palette.muted),
+              style: AppType.label.copyWith(color: palette.mutedControl),
             ),
           ),
         child,
@@ -42,7 +44,7 @@ class _Labelled extends StatelessWidget {
             child: Text(
               below,
               style: AppType.caption.copyWith(
-                color: error == null ? palette.muted : palette.error,
+                color: error == null ? palette.mutedControl : palette.error,
               ),
             ),
           ),
@@ -234,6 +236,7 @@ class _AppTextFieldState extends State<AppTextField> {
     );
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
+    const edge = AppSpace.s8 + 1;
     return _Labelled(
       label: widget.hideLabel ? null : label,
       note: widget.note,
@@ -259,7 +262,9 @@ class _AppTextFieldState extends State<AppTextField> {
                 ),
               },
             ),
-            hintTextStyle: FVariants.all(text.copyWith(color: palette.muted)),
+            hintTextStyle: FVariants.all(
+              text.copyWith(color: palette.mutedControl),
+            ),
             border: FVariants(
               border(line),
               variants: {
@@ -270,10 +275,12 @@ class _AppTextFieldState extends State<AppTextField> {
             cursorColor: palette.accentUi,
             constraints: BoxConstraints(minHeight: multiline ? 80 : height),
             contentPadding: EdgeInsetsGeometryDelta.value(
-              EdgeInsets.symmetric(
-                horizontal: AppSpace.s12 + 1 - _fieldGap,
-                vertical: multiline
-                    ? AppSpace.s8 + 1
+              EdgeInsets.fromLTRB(
+                AppSpace.s12 + 1 - _fieldGap,
+                multiline ? edge : (height - lineHeight) / 2,
+                AppSpace.s12 + 1 - _fieldGap,
+                multiline
+                    ? math.max(edge, 80 - edge - lines * lineHeight)
                     : (height - lineHeight) / 2,
               ),
             ),
@@ -286,7 +293,11 @@ class _AppTextFieldState extends State<AppTextField> {
                     start: AppSpace.s12 + 1,
                     end: AppSpace.s8 - _fieldGap,
                   ),
-                  child: Icon(icon, size: density.icon, color: palette.muted),
+                  child: Icon(
+                    icon,
+                    size: density.icon,
+                    color: palette.mutedControl,
+                  ),
                 ),
           suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
           expands: expands,
@@ -457,7 +468,7 @@ class AppSelect<T extends Object> extends StatelessWidget {
         final off = state == PressState.disabled;
         final active = open || state == PressState.hovered;
         return Padding(
-          padding: touchSlop(context),
+          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
           child: AnimatedContainer(
             duration: AppMotion.of(context, AppMotion.fast),
             curve: AppMotion.ease,
@@ -497,7 +508,7 @@ class AppSelect<T extends Object> extends StatelessWidget {
                 Icon(
                   AppIcons.chevronDown,
                   size: AppIconSize.small,
-                  color: off ? palette.unselected : palette.muted,
+                  color: off ? palette.unselected : palette.mutedControl,
                 ),
               ],
             ),
@@ -589,7 +600,9 @@ class _AppSliderState extends State<AppSlider> {
                 widget.format(value),
                 style: AppType.body
                     .merge(AppType.tabular)
-                    .copyWith(color: off ? palette.unselected : palette.muted),
+                    .copyWith(
+                      color: off ? palette.unselected : palette.mutedControl,
+                    ),
               ),
             ],
           ),
@@ -607,7 +620,7 @@ class _AppSliderState extends State<AppSlider> {
                   child: SliderTheme(
                     data: SliderThemeData(
                       trackHeight: 4,
-                      trackShape: _SliderTrack(palette),
+                      trackShape: _SliderTrack(palette, touchSlop(context).top),
                       thumbShape: _SliderThumb(palette),
                       overlayShape: SliderComponentShape.noOverlay,
                       tickMarkShape: SliderTickMarkShape.noTickMark,
@@ -651,8 +664,12 @@ class _AppSliderState extends State<AppSlider> {
 const _thumbSize = 20.0;
 
 class _SliderTrack extends SliderTrackShape {
-  const _SliderTrack(this.palette);
+  const _SliderTrack(this.palette, this.slop);
   final AppPalette palette;
+
+  /// The touch area reaches this much further down than up, so that the track
+  /// keeps its distance to the label.
+  final double slop;
 
   /// Where the centre of the thumb can go.
   @override
@@ -664,7 +681,7 @@ class _SliderTrack extends SliderTrackShape {
     bool isDiscrete = false,
   }) => Rect.fromLTWH(
     offset.dx + _thumbSize / 2,
-    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2 - slop,
     parentBox.size.width - _thumbSize,
     sliderTheme.trackHeight!,
   );
@@ -693,17 +710,20 @@ class _SliderTrack extends SliderTrackShape {
       rect.right + _thumbSize / 2,
       rect.bottom,
     );
+    // From end to end, although the thumb stops half its size earlier.
+    final end =
+        track.left + (thumbCenter.dx - rect.left) / rect.width * track.width;
     final fill = textDirection == TextDirection.ltr
-        ? Rect.fromLTRB(track.left, track.top, thumbCenter.dx, track.bottom)
-        : Rect.fromLTRB(thumbCenter.dx, track.top, track.right, track.bottom);
-    paintBar(context.canvas, track, fill, palette);
+        ? Rect.fromLTRB(track.left, track.top, end, track.bottom)
+        : Rect.fromLTRB(end, track.top, track.right, track.bottom);
+    paintBar(context.canvas, track, fill, palette.trackSolid);
   }
 }
 
 /// The bar of a slider and of a progress line.
-void paintBar(Canvas canvas, Rect track, Rect fill, AppPalette palette) {
+void paintBar(Canvas canvas, Rect track, Rect fill, Color ground) {
   for (final (rect, look) in [
-    (track, AppDecoration(color: palette.track, radius: AppRadius.full)),
+    (track, AppDecoration(color: ground, radius: AppRadius.full)),
     (
       fill,
       const AppDecoration(
