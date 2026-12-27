@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -439,6 +440,391 @@ void main() {
       expect(sent, ['键']);
       handle.dispose();
     });
+  });
+
+  testWidgets('a slider follows the finger while its value stays behind', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    var value = 12.0;
+    late StateSetter set;
+    final heard = <double>[], saved = <double>[];
+    await show(
+      tester,
+      SizedBox(
+        width: 320,
+        child: StatefulBuilder(
+          builder: (context, setState) {
+            set = setState;
+            return AppSlider(
+              label: '字号',
+              semanticsLabel: '候选字号',
+              value: value,
+              min: 12,
+              max: 32,
+              format: (value) => '${value.round()} 号',
+              onChanged: heard.add,
+              onChangeEnd: saved.add,
+            );
+          },
+        ),
+      ),
+    );
+    double shown() => tester.widget<Slider>(find.byType(Slider)).value;
+    final track = tester.getRect(find.byType(Slider));
+    final finger = await tester.startGesture(track.centerLeft);
+    await finger.moveTo(track.center);
+    await tester.pump();
+    expect(heard.last, 22);
+    expect(shown(), 22);
+    expect(find.text('22 号'), findsOneWidget);
+    // Something else changes on the page: the thumb stays under the finger.
+    set(() {});
+    await tester.pump();
+    expect(shown(), 22);
+    await finger.moveTo(track.centerRight);
+    await tester.pump();
+    expect(shown(), 32);
+    await finger.up();
+    await tester.pump();
+    // From here on the page decides, also when it refuses.
+    expect(saved, [32]);
+    expect(shown(), 12);
+    set(() => value = 20);
+    await tester.pump();
+    expect(shown(), 20);
+    expect(
+      tester.getSemantics(find.byType(Slider)),
+      isSemantics(label: '候选字号', value: '20 号', isSlider: true),
+    );
+    await tester.pumpAndSettle();
+    handle.dispose();
+  });
+
+  testWidgets('a slider that is off is dim as a whole', (tester) async {
+    await show(
+      tester,
+      const SizedBox(
+        width: 320,
+        child: AppSlider(
+          label: '字号',
+          value: 12,
+          min: 12,
+          max: 32,
+          onChanged: null,
+        ),
+      ),
+    );
+    final off = AppPalette.of(tester.element(find.text('字号'))).unselected;
+    for (final text in ['字号', '12']) {
+      expect(tester.widget<Text>(find.text(text)).style!.color, off);
+    }
+  });
+
+  testWidgets('a switch keeps the keyboard focus while it is saved', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    var value = false, saving = false;
+    late StateSetter set;
+    await show(
+      tester,
+      StatefulBuilder(
+        builder: (context, setState) {
+          set = setState;
+          void change(bool next) => setState(() {
+            value = next;
+            saving = true;
+          });
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AppButton('前', onPress: () {}),
+              AppSwitch(
+                label: '自动上屏',
+                value: value,
+                onChanged: saving ? null : change,
+              ),
+              AppButton('后', onPress: () {}),
+            ],
+          );
+        },
+      ),
+    );
+    FocusNode focus(String text) =>
+        Focus.of(tester.element(find.text(text, skipOffstage: false)));
+    final node = find.bySemanticsLabel('自动上屏').first;
+    await tab(tester);
+    await tab(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect((value, saving), (true, true));
+    final off = isSemantics(
+      label: '自动上屏',
+      hasToggledState: true,
+      isToggled: true,
+      hasEnabledState: true,
+      isEnabled: false,
+      isFocused: true,
+      hasTapAction: false,
+    );
+    expect(tester.getSemantics(node), off);
+    // Off is off: neither a key nor a click changes it.
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.tap(find.byType(AppSwitch));
+    await tester.pumpAndSettle();
+    expect(value, isTrue);
+    expect(
+      tester
+          .widget<Opacity>(
+            find.descendant(
+              of: find.byType(AppSwitch),
+              matching: find.byType(Opacity),
+            ),
+          )
+          .opacity,
+      .4,
+    );
+    set(() => saving = false);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(node),
+      isSemantics(isEnabled: true, isFocused: true, hasTapAction: true),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(value, isFalse);
+
+    // Tab goes on from it, and back it skips a switch that is off.
+    await tab(tester);
+    expect(focus('后').hasPrimaryFocus, isTrue);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+    await tab(tester);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+    expect(focus('前').hasPrimaryFocus, isTrue);
+    await tester.pump(const Duration(seconds: 1));
+    handle.dispose();
+  });
+
+  group('segmented', () {
+    /// The names on screen that lie in a box smaller than their text.
+    List<String> cut(WidgetTester tester) => [
+      for (final element in find.byType(RichText).evaluate())
+        if (element.renderObject case final RenderParagraph text
+            when text.size.width <
+                text.getMaxIntrinsicWidth(double.infinity) - .01)
+          text.text.toPlainText(),
+    ];
+
+    Widget segments(
+      List<String> names, {
+      bool full = false,
+      Set<String> disabled = const {},
+      ValueChanged<String>? onChanged,
+    }) => Segmented(
+      label: '分组',
+      options: {for (final name in names) name: name},
+      value: names.first,
+      full: full,
+      disabled: disabled,
+      onChanged: onChanged ?? (_) {},
+    );
+
+    for (final full in [true, false]) {
+      testWidgets('gives every name its room, full: $full', (tester) async {
+        const names = ['KeyTao 与系统 6', '内置 12', '图片 3', '我的 2'];
+        Future<void> at(double width) => show(
+          tester,
+          SizedBox(
+            width: width,
+            child: Align(
+              alignment: Alignment.topLeft,
+              heightFactor: 1,
+              child: segments(names, full: full),
+            ),
+          ),
+        );
+        double middle(String name) => tester.getCenter(find.text(name).last).dy;
+        Rect tray() => tester.getRect(find.byType(Segmented<String>));
+
+        // An equal share would be too little for the first one.
+        await at(480);
+        expect(cut(tester), isEmpty);
+        expect(tray().width, full ? 480 : lessThan(480));
+        expect(tray().height, 32);
+        final widths = [
+          for (final name in names)
+            tester.getSize(find.bySemanticsLabel(name)).width,
+        ];
+        expect(widths.first, greaterThan(widths.last + 40));
+        expect(widths.reduce((a, b) => a + b), closeTo(tray().width - 8, .01));
+
+        // On one line nothing fits: more lines, and still no cut name.
+        await at(280);
+        expect(cut(tester), isEmpty);
+        expect(tray().width, lessThanOrEqualTo(280));
+        expect(tray().height, 64);
+        expect(middle(names.last), greaterThan(middle(names.first)));
+        for (final name in names) {
+          final box = tester.getRect(find.bySemanticsLabel(name));
+          expect(tray().contains(box.topLeft), isTrue);
+          expect(tray().right, greaterThanOrEqualTo(box.right));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('can measure itself for the layout around it', (tester) async {
+      await show(
+        tester,
+        SizedBox(
+          width: 200,
+          child: IntrinsicHeight(
+            child: segments(const ['KeyTao 与系统', '内置主题', '图片'], full: true),
+          ),
+        ),
+      );
+      expect(tester.getSize(find.byType(Segmented<String>)).height, 64);
+      await show(
+        tester,
+        IntrinsicWidth(child: segments(const ['中', '英文'], full: true)),
+      );
+      // 48 at least, or the text with 12 on both sides, and 4 at the ends.
+      expect(
+        tester.getSize(find.byType(Segmented<String>)).width,
+        closeTo(48 + 28 + 24 + 8, 1),
+      );
+    });
+
+    testWidgets('can switch one option off', (tester) async {
+      final handle = tester.ensureSemantics();
+      final chosen = <String>[];
+      await show(
+        tester,
+        segments(
+          const ['横排', '竖排', '隐藏'],
+          disabled: const {'竖排'},
+          onChanged: chosen.add,
+        ),
+      );
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('竖排')),
+        isSemantics(label: '竖排', isChecked: false, isEnabled: false),
+      );
+      expect(
+        tester.widget<Text>(find.text('竖排').last).style!.color,
+        AppPalette.of(tester.element(find.text('竖排').last)).unselected,
+      );
+      await tester.tap(find.text('竖排').last, warnIfMissed: false);
+      expect(chosen, isEmpty);
+      await tab(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(chosen, ['隐藏']);
+      handle.dispose();
+    });
+  });
+
+  testWidgets('every control of Android has 48 to touch', (tester) async {
+    window(tester, const Size(390, 844));
+    final handle = tester.ensureSemantics();
+    final empty = TextEditingController();
+    final filled = TextEditingController(text: '键道');
+    final note = TextEditingController();
+    addTearDown(empty.dispose);
+    addTearDown(filled.dispose);
+    addTearDown(note.dispose);
+    final chosen = <String>[];
+    final dragged = <double>[];
+    final search = AppSearchField(label: '搜索', controller: empty);
+    final found = AppSearchField(label: '搜索结果', controller: filled);
+    final field = AppTextField(
+      label: '名称',
+      hideLabel: true,
+      controller: note,
+      trailing: AppIconButton(AppIcons.x, label: '清除', onPress: () {}),
+    );
+    final segments = Segmented(
+      label: '排列',
+      options: const {'a': '横排', 'b': '竖排'},
+      value: 'a',
+      onChanged: chosen.add,
+    );
+    final slider = AppSlider(
+      label: '字号',
+      value: 12,
+      min: 12,
+      max: 32,
+      onChanged: dragged.add,
+    );
+    final rest = [
+      AppButton('按钮', onPress: () {}),
+      AppButton('小按钮', small: true, onPress: () {}),
+      AppIconButton(AppIcons.x, label: '图标', small: true, onPress: () {}),
+      AppSwitch(label: '开关', value: true, onChanged: (_) {}),
+      AppCheckbox(label: '勾选', value: true, onChanged: (_) {}),
+      AppFilterChip(label: '筛选', selected: true, onChanged: (_) {}),
+      AppSelect(
+        label: '选择',
+        options: const {1: '一'},
+        value: 1,
+        onChanged: (_) {},
+      ),
+    ];
+    await show(
+      tester,
+      platform: BridgePlatform.android,
+      SizedBox(
+        width: 358,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s8,
+          children: [search, found, field, segments, slider, ...rest],
+        ),
+      ),
+    );
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    Rect box(Widget of) => tester.getRect(find.byWidget(of));
+    expect(box(search).height, 48);
+    // The button that empties it moves nothing.
+    expect(box(found).height, 48);
+    expect(box(field).height, 48);
+    expect(box(segments).height, 48);
+    for (final control in rest) {
+      expect(box(control).height, greaterThanOrEqualTo(48));
+    }
+
+    // The first and the last line of the 48 work as well.
+    for (final (dy, name) in [(1.0, 'b'), (47.0, 'b')]) {
+      final place = tester.getRect(find.bySemanticsLabel('竖排'));
+      await tester.tapAt(Offset(place.center.dx, box(segments).top + dy));
+      expect(chosen.last, name);
+    }
+    expect(chosen, hasLength(2));
+    for (final (field, dy) in [(search, 1.0), (found, 47.0)]) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      await tester.tapAt(box(field).topCenter + Offset(0, dy));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+        tester
+            .widget<EditableText>(
+              find.descendant(
+                of: find.byWidget(field),
+                matching: find.byType(EditableText),
+              ),
+            )
+            .focusNode
+            .hasFocus,
+        isTrue,
+      );
+    }
+    final track = tester.getRect(find.byType(Slider));
+    expect(track.height, 48);
+    await tester.tapAt(track.topRight + const Offset(-1, 1));
+    expect(dragged.last, 32);
+    await tester.pumpAndSettle();
+    handle.dispose();
   });
 
   group('preview stage', () {
