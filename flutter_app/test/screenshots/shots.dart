@@ -641,8 +641,19 @@ Future<void> loadShotFonts() async {
   const system = '/System/Library/Fonts';
   Future<ByteData> file(String own, String fallback) =>
       _read([if (folder != null) '$folder/$own', '$system/$fallback']);
-  for (final family in const ['.AppleSystemUIFont', 'CupertinoSystemText']) {
-    await _load(family, [file('latin.ttf', 'SFNS.ttf')]);
+  final latin = file('latin.ttf', 'SFNS.ttf');
+  final mono = file('mono.ttf', 'SFNSMono.ttf');
+  for (final family in const [
+    '.AppleSystemUIFont',
+    'CupertinoSystemText',
+    // Prototype font picker Latin faces and mobile serif fallback.
+    'Avenir Next',
+    'Helvetica Neue',
+    'JetBrains Mono',
+    'Georgia',
+    'serif',
+  ]) {
+    await _load(family, [latin]);
   }
   // The last two stand behind the first one and have no Chinese either.
   for (final family in const [
@@ -651,25 +662,41 @@ Future<void> loadShotFonts() async {
     'Consolas',
     'monospace',
   ]) {
-    await _load(family, [file('mono.ttf', 'SFNSMono.ttf')]);
+    await _load(family, [mono]);
   }
   await _load('Apple Color Emoji', [
     _read(['$system/Apple Color Emoji.ttc']),
   ]);
-  // What the App falls back to on Apple systems, Windows, Linux and Android.
+  // What the App falls back to on Apple systems, Windows, Linux and Android,
+  // and what the list of system fonts shows.
+  final cjk = folder != null && File('$folder/cjk-400.otf').existsSync()
+      ? [
+          for (final weight in const [400, 600, 700])
+            _read(['$folder/cjk-$weight.otf']),
+        ]
+      : [
+          _read(['$system/PingFang.ttc', '$system/Hiragino Sans GB.ttc']),
+        ];
   for (final family in const [
     'PingFang SC',
-    'Microsoft YaHei',
+    'Heiti SC',
+    'Songti SC',
+    'Kaiti SC',
+    'Yuanti SC',
+    'Hiragino Sans GB',
+    'LXGW WenKai',
     'Noto Sans CJK SC',
+    'Noto Serif CJK SC',
+    'Microsoft YaHei',
     'Noto Color Emoji',
   ]) {
-    await _load(family, [
-      if (folder == null)
-        _read(['$system/PingFang.ttc', '$system/Hiragino Sans GB.ttc'])
-      else
-        for (final weight in const [400, 600, 700])
-          _read(['$folder/cjk-$weight.otf']),
-    ]);
+    await _load(family, cjk);
+  }
+  // The rest stands behind these and is asked for a rare sign only.
+  for (final family in BridgePlatform.values.expand(platformFontFallback)) {
+    if (!_loaded.contains(family)) {
+      await _load(family, [latin]);
+    }
   }
 }
 
