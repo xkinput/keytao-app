@@ -55,14 +55,14 @@ Future<void> _loadRealFonts() async {
 
 String _unevenLine(int i) => switch (i % 3) {
   0 =>
-    '[DEPLOY ERROR] 键道6：无法读取 /Users/rea/Library/Rime/keytao/jdbx.extended.dict.yaml，请检查文件权限后重试 (#$i)',
+    '[DEPLOY ERROR] 键道6：无法读取 /Users/rea/Library/Rime/keytao/jdbx.extended.dict.yaml，请检查文件权限后重试；词典未更新，仍使用上一次部署的版本 (#$i)',
   1 =>
     '[KEPT] User-modified file: /Users/rea/Library/Rime/default.custom.yaml (#$i)',
   _ => '[09:40:00] [INSTALL] line $i',
 };
 
 String _longErrorLine(int i) =>
-    '[DEPLOY ERROR] 键道6：无法读取 /Users/rea/Library/Rime/keytao/jdbx.extended.dict.yaml，请检查文件权限后重试 (#$i)';
+    '[DEPLOY ERROR] 键道6：无法读取 /Users/rea/Library/Rime/keytao/jdbx.extended.dict.yaml，请检查文件权限后重试；词典未更新，仍使用上一次部署的版本 (#$i)';
 
 ViewController _makeController(List<String> logs) {
   final c = ViewController(BridgePlatform.macOs)
@@ -162,7 +162,11 @@ void main() {
           addTearDown(c.dispose);
           await _openLogsDialog(tester, c, size);
 
-          // Unified single CustomScrollView path for every non-empty count.
+          // The lines have 1 to 3 rows.
+          if (count == 7) {
+            double height(int i) => tester.getSize(find.text(logs[i])).height;
+            expect(height(6), greaterThan(height(5) * 2.5));
+          }
           final logList = find.descendant(
             of: find.byType(DialogPane),
             matching: find.byType(CustomScrollView),
@@ -393,9 +397,9 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         for (final size in const [Size(320, 640), Size(720, 520)]) {
           final logs = List.generate(9, _longErrorLine);
-          final c = _makeController(logs)
-            // Its button does not fit beside the version at 320 px.
-            ..latestRelease = null;
+          final c = _makeController(logs);
+          // Its button does not fit beside the version at 320 px.
+          if (size.width == 320) c.latestRelease = null;
           addTearDown(c.dispose);
           await _openLogsDialog(tester, c, size);
           final list = find.descendant(
