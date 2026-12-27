@@ -66,6 +66,7 @@ class _EditorStageState extends State<EditorStage> {
         key: const ValueKey('keyboard-detail-live-preview'),
         label: '实时预览',
         showLabel: room >= 356,
+        controlSpacing: AppSpace.s8,
         controls: draft == null
             ? const []
             : _controls(

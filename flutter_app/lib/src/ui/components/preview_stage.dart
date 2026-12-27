@@ -5,8 +5,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
-import 'controls.dart' show AppIconButton, touchSlop;
-import 'overlays.dart' show AppMenuButton;
 import 'status.dart' show LoadingPulse;
 import 'surface.dart';
 
@@ -33,6 +31,7 @@ class PreviewStage extends StatelessWidget {
     this.label = '键盘预览',
     this.showLabel = true,
     this.controls = const [],
+    this.controlSpacing = AppSpace.s4,
     this.loading = false,
     required this.child,
   }) : _keyboard = true;
@@ -42,6 +41,7 @@ class PreviewStage extends StatelessWidget {
     this.label = '候选框预览',
     this.showLabel = true,
     this.controls = const [],
+    this.controlSpacing = AppSpace.s4,
     this.loading = false,
     required this.child,
   }) : _keyboard = false;
@@ -51,6 +51,9 @@ class PreviewStage extends StatelessWidget {
   /// Off when a heading next to the stage already says it.
   final bool showLabel;
   final List<Widget> controls;
+
+  /// Space between [controls] in the bar.
+  final double controlSpacing;
   final bool loading;
 
   /// Null only while [loading].
@@ -93,34 +96,21 @@ class PreviewStage extends StatelessWidget {
     );
   }
 
-  /// Only square icon buttons keep horizontal touch slop on Android; wider
-  /// controls carry touch slop above and below only.
-  static bool _hasSideSlop(Widget control) =>
-      control is AppIconButton || control is AppMenuButton;
-
   Widget _content(BuildContext context) {
     final palette = AppPalette.of(context);
     final bar = showLabel || controls.isNotEmpty;
-    // Touch controls on Android add slop around their drawn box; absorb vertical
-    // slop into the bar margins and horizontal slop only beside icon controls
-    // so every drawn gap and stage height match iOS and the prototype.
-    final vSlop = controls.isEmpty ? 0.0 : touchSlop(context).top;
-    final hSlop = touchSlop(context).left;
-    final rightSlop = controls.isNotEmpty && _hasSideSlop(controls.last)
-        ? hSlop
-        : 0.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (bar)
           Container(
             constraints: BoxConstraints(
-              minHeight: AppDensity.of(context).control + 2 * vSlop,
+              minHeight: AppDensity.of(context).control,
             ),
-            margin: EdgeInsets.only(top: AppSpace.s4 - vSlop),
-            padding: EdgeInsets.only(
+            margin: const EdgeInsets.only(top: AppSpace.s4),
+            padding: const EdgeInsets.only(
               left: AppSpace.s12,
-              right: AppSpace.s4 - rightSlop,
+              right: AppSpace.s4,
             ),
             child: Row(
               children: [
@@ -137,14 +127,7 @@ class PreviewStage extends StatelessWidget {
                       : const SizedBox.shrink(),
                 ),
                 for (var i = 0; i < controls.length; i++) ...[
-                  SizedBox(
-                    width: math.max(
-                      0,
-                      AppSpace.s4 -
-                          (i > 0 && _hasSideSlop(controls[i - 1]) ? hSlop : 0) -
-                          (_hasSideSlop(controls[i]) ? hSlop : 0),
-                    ),
-                  ),
+                  SizedBox(width: i == 0 ? AppSpace.s4 : controlSpacing),
                   controls[i],
                 ],
               ],
@@ -154,7 +137,7 @@ class PreviewStage extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.fromLTRB(
               AppSpace.s8,
-              bar ? AppSpace.s4 - vSlop : AppSpace.s8,
+              bar ? AppSpace.s4 : AppSpace.s8,
               AppSpace.s8,
               AppSpace.s8,
             ),
