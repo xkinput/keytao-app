@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/editor/theme_fields.dart';
 
 import 'screenshots/shots.dart';
@@ -47,6 +49,9 @@ class SkinCore extends ShotCore {
   /// Set to make the call with this name fail.
   String? failing;
 
+  /// How many more changes succeed. Null for all.
+  int? failAfter;
+
   /// In place of the themes, such as one that never comes.
   Future<List<ThemeSummaryDto>>? library;
 
@@ -70,9 +75,16 @@ class SkinCore extends ShotCore {
     return copy;
   }
 
+  /// Changes the current theme in the common layer.
+  void put(String path, Object? value) =>
+      _write(theme.source, 'base', path, jsonEncode(value));
+
   Future<T> _call<T>(String call, T Function() action) async {
     calls.add(call);
-    if (call.split(' ').first == failing) throw StateError('写入失败');
+    if (call.split(' ').first == failing || failAfter == 0) {
+      throw StateError('写入失败');
+    }
+    if (failAfter case final left?) failAfter = left - 1;
     return action();
   }
 
@@ -146,7 +158,27 @@ class SkinCore extends ShotCore {
           if (current == id) current = 'keytao.default';
         });
       case #crateApiCoreGetImeUiSettings:
-        return Future.value(settings);
+        final now = settings!;
+        // Never the same object, as from the core.
+        return Future.value(
+          ImeUiSettingsDto(
+            colorScheme: now.colorScheme,
+            effectiveColorScheme: now.effectiveColorScheme,
+            orientation: now.orientation,
+            embeddedComposition: now.embeddedComposition,
+            hideCandidatePanel: now.hideCandidatePanel,
+            showTrayModeIndicator: now.showTrayModeIndicator,
+            effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
+            accentColor: now.accentColor,
+            cornerRadius: now.cornerRadius,
+            backgroundColor: now.backgroundColor,
+            fontSize: now.fontSize,
+            candidatePanelMaxWidth: now.candidatePanelMaxWidth,
+            themeExists: now.themeExists,
+            themePath: now.themePath,
+            message: now.message,
+          ),
+        );
       case #crateApiCoreGetThemeEditor:
         return Future.value(jsonEncode(editor()));
       case #crateApiCoreUpdateThemeEditor:
@@ -217,7 +249,7 @@ class SkinCore extends ShotCore {
         look['ui']['accentColor'] = _rgba(accent);
       }
       if (layer['common'] case {'font': final Map font}) {
-        look['font'] = {
+        look['font'] = <String, dynamic>{
           ...look['font'] as Map,
           ...font.cast<String, dynamic>(),
           'effectiveFamily': font['family'],
@@ -279,6 +311,26 @@ class SkinCore extends ShotCore {
     accent: _hex(look['mobile']['candidateBar']['selectedBackground']),
   );
 }
+
+/// A control by its name for screen readers, also where it is not in view.
+/// Some add their value to it.
+Finder byLabel(String label) => find.byWidgetPredicate(
+  (widget) => switch (widget) {
+    Pressable(label: final name) || AppSwitch(label: final name) => RegExp(
+      '^${RegExp.escape(label)}(\$|[，：])',
+    ).hasMatch(name),
+    _ => false,
+  },
+  description: label,
+);
+
+/// Both sliders carry the name: the one that follows the finger is inside.
+Finder sliderOf(String label) => find
+    .byWidgetPredicate((widget) => widget is AppSlider && widget.label == label)
+    .last;
+
+double valueOf(WidgetTester tester, String slider) =>
+    tester.widget<AppSlider>(sliderOf(slider)).value;
 
 /// The App with [core] behind its theme pages.
 class SkinController extends ShotController {

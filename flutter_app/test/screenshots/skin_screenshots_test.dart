@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 
@@ -77,17 +76,7 @@ class _Skin {
     return app;
   }
 
-  /// By its name for screen readers, also where it is not in view.
-  Finder label(String label) => find.byWidgetPredicate(
-    (widget) => switch (widget) {
-      Pressable(label: final name) || AppSwitch(label: final name) => RegExp(
-        '^${RegExp.escape(label)}(\$|[，：])',
-      ).hasMatch(name),
-      _ => false,
-    },
-    description: label,
-  );
-  Future<void> press(String label) => tap(this.label(label));
+  Future<void> press(String label) => tap(byLabel(label));
   Future<void> text(String text) => tap(find.text(text));
 
   /// A pinned preview may cover what [Shots.tap] scrolls to the top.
