@@ -285,6 +285,25 @@ void main() {
     expect(app.shared, ['${app.core.find('keytao.default').name}.json']);
   });
 
+  testWidgets('a theme.yaml that was edited by hand can be renamed', (
+    tester,
+  ) async {
+    late final String own;
+    final app = await _edit(
+      tester,
+      setUp: (app) {
+        own = app.core.current = app.core.fork(app.core.theme).id;
+        app.core.editByHand('pc.panel.borderWidth', 3);
+      },
+    );
+    await _tap(tester, byLabel('主题，更多'));
+    await _tap(tester, byLabel('重命名'));
+    await tester.enterText(find.byType(EditableText).last, '晨雾');
+    await _tap(tester, find.widgetWithText(AppButton, '保存'));
+    expect(app.core.calls, ['rename $own 晨雾']);
+    expect(app.core.theme.name, '晨雾');
+  });
+
   testWidgets('a theme.yaml that was edited by hand can be edited and saved', (
     tester,
   ) async {

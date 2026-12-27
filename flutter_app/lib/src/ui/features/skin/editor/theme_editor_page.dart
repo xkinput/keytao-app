@@ -175,6 +175,12 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     }
   }
 
+  Future<void> _rename() => _act(() async {
+    final id = await _draft.libraryId();
+    if (!mounted) return;
+    await renameTheme(context, _draft.controller, id: id, name: _draft.name);
+  });
+
   /// What is shared is the saved theme.
   Future<void> _share({bool copy = false}) => _act(() async {
     if (!await leaveThemeDraft(context, _draft)) return;
@@ -276,14 +282,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
               '重命名',
               icon: AppIcons.pencil,
               onPress: ready && !draft.builtIn && c.canSaveTheme
-                  ? () => _act(
-                      () => renameTheme(
-                        context,
-                        c,
-                        id: draft.id,
-                        name: draft.name,
-                      ),
-                    )
+                  ? _rename
                   : null,
             ),
           ],
