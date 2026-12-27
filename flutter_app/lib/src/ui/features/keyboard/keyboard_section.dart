@@ -125,6 +125,24 @@ class _Switches extends StatelessWidget {
   }
 }
 
+/// 恢复移动端键盘默认设置, also at the end of the phone settings.
+Future<void> resetMobileKeyboard(
+  BuildContext context,
+  AppController controller,
+) async {
+  if (await confirm(
+    context,
+    title: '恢复移动端键盘默认设置？',
+    text:
+        '键盘会换回标准 26 键，键盘开关、尺寸、手势、标点与换行、英文模式、剪贴板、震动、'
+        '按键音的开关和音量会恢复默认。候选工具栏、按键音效、自制键盘和常用短语会保留。',
+    ok: '恢复默认',
+    danger: true,
+  )) {
+    await controller.resetAndroidSettings();
+  }
+}
+
 class _Reset extends StatelessWidget {
   const _Reset({required this.controller});
   final AppController controller;
@@ -136,19 +154,9 @@ class _Reset extends StatelessWidget {
       AppStrings.resetMobileKeyboard,
       key: const ValueKey('mobile-keyboard-reset'),
       icon: AppIcons.refresh,
-      onPress: !_settingsReady(controller)
-          ? null
-          : () async {
-              if (await confirm(
-                context,
-                title: '恢复移动端键盘默认设置？',
-                text: '键盘方案、键盘开关、尺寸、手势和声音都会恢复默认，常用短语会保留。',
-                ok: '恢复默认',
-                danger: true,
-              )) {
-                await controller.resetAndroidSettings();
-              }
-            },
+      onPress: _settingsReady(controller)
+          ? () => resetMobileKeyboard(context, controller)
+          : null,
     ),
   );
 }
