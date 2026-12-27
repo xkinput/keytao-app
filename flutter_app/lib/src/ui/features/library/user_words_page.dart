@@ -92,7 +92,7 @@ class _UserWordsPageState extends _UserWordsLogic {
         ].where((row) {
           final entry = row.entry;
           // 撤销 stays in reach whatever is searched for.
-          return identical(entry, _pendingDelete) ||
+          return _isPendingDelete(row) ||
               (!_conflictsOnly || hasConflict(row)) &&
                   (query.isEmpty ||
                       entry.word.toLowerCase().contains(query) ||
@@ -101,7 +101,7 @@ class _UserWordsPageState extends _UserWordsLogic {
     final submission = (_selected.isEmpty ? rows : _entries)
         .where(
           (row) =>
-              !identical(row.entry, _pendingDelete) &&
+              !_isPendingDelete(row) &&
               _canSubmit(row) &&
               (_selected.isEmpty
                   ? !hasConflict(row)
@@ -217,7 +217,10 @@ class _UserWordsPageState extends _UserWordsLogic {
     final search = AppSearchField(
       label: '搜索词语或编码',
       controller: _search,
-      onChanged: (_) => _searchChanged(),
+      // Called for a moved caret too.
+      onChanged: (_) {
+        if (_search.text != _searched) _searchChanged();
+      },
     );
     final conflicts = AppFilterChip(
       label: '仅看冲突',
@@ -267,8 +270,16 @@ class _UserWordsPageState extends _UserWordsLogic {
                     '开启',
                     onPress: view.blocked ? null : () => _setContribution(true),
                   )
-                else if (_error != null && _entries.isEmpty && !_loading)
-                  AppButton('重试', onPress: _load),
+                else if (_error != null &&
+                    (_error == _loadError || _entries.isEmpty) &&
+                    !_loading)
+                  AppButton(
+                    '重试',
+                    // Writing a deletion reads the list again.
+                    onPress: _pendingDelete == null
+                        ? _load
+                        : _commitPendingDelete,
+                  ),
               ],
             ),
           if (busy != null) AppProgress(label: busy),
@@ -329,7 +340,7 @@ class _UserWordsPageState extends _UserWordsLogic {
 
   Widget _row(UserWordComparisonDto row, _View view, bool columns, bool ticks) {
     final entry = row.entry;
-    if (identical(entry, _pendingDelete)) {
+    if (_isPendingDelete(row)) {
       return DeletedWordRow(
         word: entry.word,
         columns: columns,

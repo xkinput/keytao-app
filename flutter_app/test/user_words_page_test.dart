@@ -24,7 +24,7 @@ class _WordsCore implements RustLibApi {
   final confirmed = <Object?>[];
   final submitted = <String>[];
   Completer<void>? saveGate;
-  Object? deleteFailure;
+  Object? deleteFailure, listFailure, compareFailure;
 
   /// Whether public drafts are allowed. Null: nobody asks for it.
   bool? contributes;
@@ -33,15 +33,49 @@ class _WordsCore implements RustLibApi {
   /// The platform wants another look at the first submission.
   bool asksAgain = false;
 
+  /// The words that were checked before a submission.
+  final prepared = <List<String>>[];
+  List<UserWordDto> stock = const [];
+  int stockSearches = 0;
+
+  /// As in the Rust core: new objects on every call, and the id of a word is
+  /// its line.
+  List<UserWordDto> _read() => [
+    for (final (line, word) in words.indexed)
+      UserWordDto(id: line, word: word.word, code: word.code),
+  ];
+
+  /// Null for a word that is not in its line any more.
+  int? _line(Map<Symbol, dynamic> named) => _read().indexed
+      .where(
+        (row) =>
+            row.$2 ==
+            UserWordDto(
+              id: named[#id] as int,
+              word: named[#expectedWord] as String,
+              code: named[#expectedCode] as String,
+            ),
+      )
+      .firstOrNull
+      ?.$1;
+
+  static final _stale = StateError('Stale user word; reload the list');
+
   @override
   dynamic noSuchMethod(Invocation invocation) {
     final named = invocation.namedArguments;
     switch (invocation.memberName) {
       case #crateApiCoreListUserWords:
-        return Future.value(List.of(words));
+        if (listFailure case final failure?) {
+          return Future<List<UserWordDto>>.error(failure);
+        }
+        return Future.value(_read());
       case #crateApiCoreCompareUserWords:
+        if (compareFailure case final failure?) {
+          return Future<List<UserWordComparisonDto>>.error(failure);
+        }
         return Future.value([
-          for (final word in words)
+          for (final word in _read())
             UserWordComparisonDto(
               entry: word,
               status: 'none',
@@ -62,13 +96,18 @@ class _WordsCore implements RustLibApi {
         if (deleteFailure case final failure?) {
           return Future<void>.error(failure);
         }
+        final line = _line(named);
+        if (line == null) return Future<void>.error(_stale);
         deleted.add(named[#expectedWord] as String);
-        words = [
-          for (final word in words)
-            if (word.word != named[#expectedWord]) word,
-        ];
+        words = [...words]..removeAt(line);
         return Future<void>.value();
+      case #crateApiCoreSearchStockWords:
+        stockSearches++;
+        return Future.value(stock);
       case #crateApiCoreUpdateUserWord:
+        if (_line(named) == null) {
+          return Future<UserWordMutationDto>.error(_stale);
+        }
         updated.add(named[#word] as String);
         return (saveGate?.future ?? Future<void>.value()).then(
           (_) => const UserWordMutationDto(alreadyExists: false),
@@ -80,6 +119,10 @@ class _WordsCore implements RustLibApi {
       case #crateApiCoreAccountPrepareSubmission:
         final request =
             jsonDecode(named[#entriesJson] as String) as Map<String, dynamic>;
+        prepared.add([
+          for (final entry in request['entries'] as List)
+            (entry as Map)['word'] as String,
+        ]);
         return Future.value(
           jsonEncode({
             'account_id': 1,
@@ -301,6 +344,157 @@ void main() {
     expect(core.drafted, ['词1']);
     expect(core.deleted, ['词0']);
     expect(tester.takeException(), isNull);
+  });
+
+  group('after another deletion', () {
+    /// Deletes [first] and, before its undo is over, [second].
+    Future<void> deleteTwo(
+      WidgetTester tester,
+      String first,
+      String second,
+    ) async {
+      start(_words(5));
+      useWideWindow(tester);
+      await openInShell(tester);
+      for (final word in [first, second]) {
+        await tester.tap(find.bySemanticsLabel('删除 $word'));
+        await pumpAWhile(tester);
+      }
+      expect(core.deleted, [first]);
+      expect(find.text('已删除 $second'), findsOneWidget);
+    }
+
+    testWidgets('a word can come back too', (tester) async {
+      await deleteTwo(tester, '词3', '词1');
+      await tester.tap(find.text('撤销'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 5));
+      expect(core.deleted, ['词3']);
+      expect(find.text('词1'), findsOneWidget);
+      expect(find.text('撤销'), findsNothing);
+      expect(controller.busy, isFalse);
+    });
+
+    testWidgets('a deleted word is not submitted', (tester) async {
+      await deleteTwo(tester, '词3', '词1');
+      await tester.tap(find.text('检测并提交（3）'));
+      await tester.pumpAndSettle();
+      expect(core.prepared, [
+        ['词0', '词2', '词4'],
+      ]);
+      expect(core.deleted, ['词3', '词1']);
+    });
+
+    testWidgets('a word further down is deleted in its new line', (
+      tester,
+    ) async {
+      await deleteTwo(tester, '词1', '词3');
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(core.deleted, ['词1', '词3']);
+      expect(find.text('词条已变更，已刷新'), findsNothing);
+      expect(find.text('词3'), findsNothing);
+    });
+
+    testWidgets('a word further down is changed in its new line', (
+      tester,
+    ) async {
+      start(_words(5));
+      useWideWindow(tester);
+      await openInShell(tester);
+      await tester.tap(find.bySemanticsLabel('删除 词1'));
+      await pumpAWhile(tester);
+      await tester.tap(find.bySemanticsLabel(RegExp('^词3，')));
+      await tester.pumpAndSettle();
+      expect(core.deleted, ['词1']);
+      await tester.enterText(find.byType(EditableText).at(1), '改过的词');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(core.updated, ['改过的词']);
+      expect(find.text('词条已变更，已刷新'), findsNothing);
+    });
+  });
+
+  testWidgets('a word of the scheme does not count as deleted', (tester) async {
+    start(_words(3));
+    core.stock = const [UserWordDto(id: 7, word: '词1', code: 'c1')];
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.enterText(find.byType(EditableText), 'c1');
+    await pumpAWhile(tester);
+    expect(find.text('词1'), findsNWidgets(2));
+    await tester.tap(find.bySemanticsLabel('删除 词1'));
+    await pumpAWhile(tester);
+    expect(find.text('撤销'), findsOneWidget);
+    expect(find.text('词1'), findsOneWidget);
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('a moved caret does not search again', (tester) async {
+    start(_words(3));
+    core.stock = const [UserWordDto(id: 7, word: '词库词', code: 'c1x')];
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.enterText(find.byType(EditableText), 'c1');
+    await pumpAWhile(tester);
+    expect(find.text('词库词'), findsOneWidget);
+    expect(core.stockSearches, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(find.text('词库词'), findsOneWidget);
+    await pumpAWhile(tester);
+    expect(core.stockSearches, 1);
+    // The list is read again after a deletion, and the scheme searched again.
+    await tester.tap(find.bySemanticsLabel('删除 词1'));
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(core.stockSearches, 2);
+    expect(find.text('词库词'), findsOneWidget);
+  });
+
+  for (final step in ['list', 'compare']) {
+    testWidgets('a failed reload ($step) can be repeated beside old rows', (
+      tester,
+    ) async {
+      start(_words(3));
+      useWideWindow(tester);
+      await openInShell(tester);
+      final failure = StateError('词库文件正被占用');
+      step == 'list'
+          ? core.listFailure = failure
+          : core.compareFailure = failure;
+      controller.markUserWordsChanged('keytao');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('正被占用'), findsOneWidget);
+      expect(find.text('词2'), findsOneWidget);
+
+      core
+        ..listFailure = null
+        ..compareFailure = null
+        ..words = _words(5);
+      // A deletion that waits for its undo is written first.
+      await tester.tap(find.bySemanticsLabel('删除 词1'));
+      await tester.pump();
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(core.deleted, ['词1']);
+      expect(find.textContaining('正被占用'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      expect(find.text('检测并提交（4）'), findsOneWidget);
+    });
+  }
+
+  testWidgets('a failure that no reload cures offers none', (tester) async {
+    start(_words(3));
+    core.deleteFailure = StateError('磁盘已满');
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.bySemanticsLabel('删除 词1'));
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('磁盘已满'), findsOneWidget);
+    expect(find.text('重试'), findsNothing);
   });
 
   testWidgets('leaving through the navigation writes a pending deletion', (

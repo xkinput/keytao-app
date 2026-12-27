@@ -40,8 +40,14 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   /// Whether 自动创建公共词库草稿 is on. Null while nobody knows.
   bool? _contributes;
   String? _error;
+
+  /// Why the words were not read. Reading them again helps against nothing else.
+  String? _loadError;
   int _request = 0;
   int _loadedRevision = -1;
+
+  /// The text of the search that the page shows or waits for.
+  String _searched = '';
 
   @override
   void initState() {
@@ -216,7 +222,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     final revision = widget.controller.userWordsRevision;
     setState(() {
       _loading = true;
-      _error = null;
+      _error = _loadError = null;
     });
     try {
       final words = await core.listUserWords(schemeKey: scheme);
@@ -262,12 +268,12 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
               if (_canSubmit(comparison))
                 wordKey(comparison.entry.word, comparison.entry.code),
           });
-          _error = comparisonError;
+          _error = _loadError = comparisonError;
         });
       }
     } catch (failure) {
       if (mounted && request == _request) {
-        setState(() => _error = errorText(failure));
+        setState(() => _error = _loadError = errorText(failure));
       }
     } finally {
       if (mounted && request == _request) {
@@ -298,7 +304,8 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     _stockDebounce?.cancel();
     final request = ++_stockRequest;
     final scheme = _scheme;
-    final query = _search.text.trim();
+    _searched = _search.text;
+    final query = _searched.trim();
     setState(() {
       _stockWords = [];
       _searchingStock =
@@ -362,7 +369,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   Future<void> _openEditor(UserWordDto? entry) async {
     if (!await _commitPendingDelete() || !mounted) return;
     final scheme = _scheme;
-    if (entry == null) {
+    if (entry != null) {
+      entry = _current(entry);
+    } else {
       final controller = widget.controller;
       final package = _wordPackage;
       final schema =
@@ -406,6 +415,26 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     }
   }
 
+  /// Whether [row] waits for its undo. By name: the deletion before it read the
+  /// list again, with new objects.
+  bool _isPendingDelete(UserWordComparisonDto row) => switch (_pendingDelete) {
+    final word? => row.status != 'stock' && _sameWord(row.entry, word),
+    null => false,
+  };
+
+  bool _sameWord(UserWordDto a, UserWordDto b) =>
+      wordKey(a.word, a.code, a.remove) == wordKey(b.word, b.code, b.remove);
+
+  /// [word] as the list has it now. The id of a word is its line, and a
+  /// deletion moves the lines below it.
+  UserWordDto _current(UserWordDto word) {
+    final found = [
+      for (final row in _entries)
+        if (_sameWord(row.entry, word)) row.entry,
+    ];
+    return found.contains(word) ? word : found.firstOrNull ?? word;
+  }
+
   Future<void> _delete(UserWordDto entry) async {
     if (!await _commitPendingDelete() || !mounted) return;
     setState(() => _pendingDelete = entry);
@@ -426,7 +455,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   Future<bool> _commitPendingDelete() {
     final entry = _pendingDelete;
     if (entry == null) return Future.value(true);
-    return _deleteCommit ??= _persistDelete(entry, _scheme);
+    return _deleteCommit ??= _persistDelete(_current(entry), _scheme);
   }
 
   Future<bool> _persistDelete(UserWordDto entry, String scheme) async {
@@ -458,7 +487,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
         if (failureMessage == null) {
           _entries = [
             for (final row in _entries)
-              if (!identical(row.entry, entry)) row,
+              if (row.entry != entry) row,
           ];
         }
       });
