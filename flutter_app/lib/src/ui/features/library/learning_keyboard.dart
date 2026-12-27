@@ -39,7 +39,7 @@ class KeyboardCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return DecoratedBox(
+    return Container(
       decoration: AppDecoration(
         color: palette.surfaceFill,
         border: palette.line,
@@ -115,18 +115,38 @@ class LearningKeyboard extends StatelessWidget {
             spacing: AppSpace.s8,
             children: [
               for (final row in small ? _phone : _full)
-                Row(
-                  spacing: gap,
-                  children: [
-                    if (row == 'space') const Spacer(flex: 10),
-                    for (final name in row.split(' '))
-                      Expanded(
-                        flex: name == 'space' ? 20 : _wide[name]?.$1 ?? 10,
-                        child: _key(name == 'space' ? ' ' : name, order),
-                      ),
-                    if (row == 'space') const Spacer(flex: 10),
-                  ],
-                ),
+                if (row == 'space')
+                  Center(
+                    child: FractionallySizedBox(
+                      widthFactor: 0.5,
+                      child: _key(' ', order),
+                    ),
+                  )
+                else if (row == "' space /")
+                  LayoutBuilder(
+                    builder: (context, box) => Row(
+                      spacing: gap,
+                      children: [
+                        Expanded(child: _key("'", order)),
+                        SizedBox(
+                          width: box.maxWidth * 0.5,
+                          child: _key(' ', order),
+                        ),
+                        Expanded(child: _key('/', order)),
+                      ],
+                    ),
+                  )
+                else
+                  Row(
+                    spacing: gap,
+                    children: [
+                      for (final name in row.split(' '))
+                        Expanded(
+                          flex: _wide[name]?.$1 ?? 10,
+                          child: _key(name, order),
+                        ),
+                    ],
+                  ),
             ],
           ),
         ),
@@ -182,6 +202,10 @@ class _KeyCap extends StatelessWidget {
       decoration: AppDecoration(
         color: wrong
             ? palette.errorSoft
+            : now
+            ? null
+            : order != null
+            ? palette.surface
             : wide
             ? palette.control
             : palette.thumbFill,
@@ -190,9 +214,10 @@ class _KeyCap extends StatelessWidget {
             : order != null
             ? palette.softFill
             : null,
+        highlight: now ? AppPalette.accentLight : null,
         shadows: now
             ? palette.shadowAccent
-            : wide || wrong
+            : wide || wrong || order == 1
             ? const []
             : palette.shadowThumb,
         radius: AppRadius.sm,
@@ -210,18 +235,24 @@ class _KeyCap extends StatelessWidget {
         alignment: Alignment.center,
         children: [
           if (id == 'backspace')
-            Icon(AppIcons.backspace, size: AppIconSize.small, color: ink)
+            Icon(AppIcons.backspace, size: AppIconSize.normal, color: ink)
           else
             Text(
               name,
               maxLines: 1,
               softWrap: false,
-              style: (wide ? AppType.caption : AppType.large).copyWith(
-                color: ink,
-                fontWeight: wrong || order != null && order < 2
-                    ? FontWeight.w600
-                    : null,
-              ),
+              style:
+                  (id == ' '
+                          ? AppType.body.copyWith(height: 24 / 14)
+                          : wide
+                          ? AppType.caption.copyWith(height: 24 / 12)
+                          : AppType.large)
+                      .copyWith(
+                        color: ink,
+                        fontWeight: order != null && order < 2
+                            ? FontWeight.w600
+                            : null,
+                      ),
             ),
           if (order != null)
             PositionedDirectional(
@@ -229,7 +260,10 @@ class _KeyCap extends StatelessWidget {
               end: AppSpace.s4,
               child: Text(
                 '${order + 1}',
-                style: AppType.caption.copyWith(color: ink, height: 1),
+                style: AppType.caption.copyWith(
+                  color: ink,
+                  fontWeight: order < 2 ? FontWeight.w600 : null,
+                ),
               ),
             ),
           // To be felt on a real keyboard.

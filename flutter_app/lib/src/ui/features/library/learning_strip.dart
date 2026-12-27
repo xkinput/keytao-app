@@ -43,12 +43,36 @@ class LearningStrip extends StatelessWidget {
   final List<Widget> actions;
 
   @override
-  Widget build(BuildContext context) => AppCard(
-    look: CardLook.hero,
-    actions: actions,
-    // The card sets the colours for what stands on it.
-    children: [Builder(builder: _content)],
-  );
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    // Hero surface with muted text on tint, while the bottom actions stay
+    // quiet (non-tinted) as in the prototype (.k-hero, not .k-card-hero).
+    return Semantics(
+      container: true,
+      child: Container(
+        padding: const EdgeInsets.all(AppSpace.s16),
+        decoration: AppDecoration(
+          color: palette.heroGround,
+          glows: palette.heroGlows,
+          border: palette.line,
+          highlight: palette.highlight,
+          radius: AppRadius.xl,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s16,
+          children: [
+            PaletteScope(
+              palette: palette.onTint,
+              child: Builder(builder: _content),
+            ),
+            if (actions.isNotEmpty) ActionBar(children: actions),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _content(BuildContext context) {
     final palette = AppPalette.of(context);
@@ -58,34 +82,36 @@ class LearningStrip extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AppSpace.s12,
       children: [
-        Row(
-          spacing: AppSpace.s8,
-          children: [
-            Expanded(
-              child: Row(
-                spacing: AppSpace.s8,
-                children: [
-                  Flexible(
-                    child: Semantics(
-                      header: true,
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppType.title,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 32),
+          child: Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(
+                child: Row(
+                  spacing: AppSpace.s8,
+                  children: [
+                    Flexible(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppType.title,
+                        ),
                       ),
                     ),
-                  ),
-                  Text(source, style: muted),
-                ],
+                    Text(source, style: muted),
+                  ],
+                ),
               ),
-            ),
-            if (words.isNotEmpty)
               Text(
                 '${math.min(active + 1, words.length)} / ${words.length} 词',
                 style: muted.merge(AppType.tabular),
               ),
-          ],
+            ],
+          ),
         ),
         SizedBox(
           height: 128 * scale.clamp(1, 1.6),
@@ -94,19 +120,22 @@ class LearningStrip extends StatelessWidget {
                 _middle(context, box.maxWidth / scale >= 520 ? 5 : 3),
           ),
         ),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.full),
-          child: Container(
-            height: 4,
+        Container(
+          height: 4,
+          decoration: AppDecoration(
             color: palette.track,
-            alignment: AlignmentDirectional.centerStart,
-            child: AnimatedFractionallySizedBox(
-              duration: AppMotion.of(context, AppMotion.mid),
-              curve: AppMotion.ease,
-              heightFactor: 1,
-              widthFactor: words.isEmpty ? 0 : active / words.length,
-              child: const DecoratedBox(
-                decoration: AppDecoration(gradient: AppPalette.accentFill),
+            radius: AppRadius.full,
+          ),
+          alignment: AlignmentDirectional.centerStart,
+          child: AnimatedFractionallySizedBox(
+            duration: AppMotion.of(context, AppMotion.mid),
+            curve: AppMotion.ease,
+            heightFactor: 1,
+            widthFactor: words.isEmpty ? 0 : active / words.length,
+            child: const DecoratedBox(
+              decoration: AppDecoration(
+                gradient: AppPalette.accentFill,
+                radius: AppRadius.full,
               ),
             ),
           ),
@@ -118,7 +147,13 @@ class LearningStrip extends StatelessWidget {
   Widget _middle(BuildContext context, int slots) {
     final palette = AppPalette.of(context);
     if (loading) {
-      return const Align(child: Skeleton());
+      return const Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(top: AppSpace.s32),
+          child: Skeleton(lines: 3),
+        ),
+      );
     }
     if (error case final error?) {
       return Column(
@@ -188,7 +223,7 @@ class LearningStrip extends StatelessWidget {
         children: [
           for (var slot = 0; slot < slots; slot++)
             Expanded(
-              flex: slot == 0 ? 5 : 4,
+              flex: slots == 3 ? (slot == 0 ? 4 : 3) : (slot == 0 ? 5 : 4),
               child: active + slot < words.length
                   ? _word(palette, words[active + slot], now: slot == 0)
                   : const SizedBox.shrink(),
@@ -201,8 +236,11 @@ class LearningStrip extends StatelessWidget {
   Widget _word(AppPalette palette, LearningWord word, {required bool now}) {
     final keys = now ? code : word.primaryCode;
     final ink = now ? palette.ink : palette.muted;
-    // A long word or code shrinks: the whole of it matters.
-    Widget fit(Widget child) => FittedBox(fit: BoxFit.scaleDown, child: child);
+    final wordStyle = (now ? AppType.page : AppType.pagePhone).copyWith(
+      color: ink,
+      fontWeight: now ? FontWeight.w600 : FontWeight.w400,
+    );
+    final pillBasis = now ? 24.0 : 20.0;
     return Semantics(
       container: true,
       label: '${word.text}，编码 ${keys.toUpperCase().split('').join(' ')}',
@@ -213,20 +251,21 @@ class LearningStrip extends StatelessWidget {
           highlight: now ? palette.highlight : null,
           radius: AppRadius.lg,
         ),
-        child: Padding(
-          padding: const EdgeInsets.all(AppSpace.s4),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            spacing: AppSpace.s8,
-            children: [
-              Flexible(
-                child: fit(
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: AppSpace.s4,
-                    children: [
-                      for (var i = 0; i < keys.length; i++)
-                        _CodeKey(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          spacing: AppSpace.s8,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: AppSpace.s4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: AppSpace.s4,
+                children: [
+                  for (var i = 0; i < keys.length; i++)
+                    Flexible(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: pillBasis),
+                        child: _CodeKey(
                           key: now
                               ? ValueKey('learning-active-code-pill-$i')
                               : null,
@@ -241,43 +280,35 @@ class LearningStrip extends StatelessWidget {
                               ? _KeyState.wrong
                               : _KeyState.next,
                         ),
-                    ],
-                  ),
-                ),
-              ),
-              Flexible(
-                child: fit(
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: [
-                      Text(
-                        word.text,
-                        key: now
-                            ? const ValueKey('learning-active-word')
-                            : null,
-                        style: (now ? AppType.page : AppType.pagePhone)
-                            .copyWith(
-                              color: ink,
-                              fontWeight: now ? null : FontWeight.w400,
-                            ),
                       ),
-                      if (word.punctuation.isNotEmpty)
-                        Text(
-                          word.punctuation,
-                          style: AppType.title.copyWith(color: palette.muted),
-                        ),
-                    ],
-                  ),
+                    ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      word.text,
+                      key: now
+                          ? const ValueKey('learning-active-word')
+                          : null,
+                      style: wordStyle,
+                    ),
+                    if (word.punctuation.isNotEmpty)
+                      Text(word.punctuation, style: wordStyle),
+                  ],
                 ),
               ),
-              Text(
-                word.isPhrase ? '词组' : '单字',
-                style: AppType.caption.copyWith(color: ink),
-              ),
-            ],
-          ),
+            ),
+            Text(
+              word.isPhrase ? '词组' : '单字',
+              style: AppType.caption.copyWith(color: ink),
+            ),
+          ],
         ),
       ),
     );
@@ -296,11 +327,10 @@ class _CodeKey extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final later = state == _KeyState.later;
-    final size = later ? 20.0 : 24.0;
+    final fontSize = later ? 12.0 : 14.0;
     return Container(
-      constraints: BoxConstraints(minWidth: size, minHeight: 24),
+      height: 24,
       alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.s2),
       decoration: AppDecoration(
         color: switch (state) {
           _KeyState.done => palette.successBackground,
@@ -312,21 +342,24 @@ class _CodeKey extends StatelessWidget {
           _KeyState.soon => palette.softFill,
           _ => null,
         },
-        border: later ? palette.line : null,
+        border: palette.line,
         radius: AppRadius.xs,
       ),
       child: Text(
         name == ' ' ? '␣' : name.toUpperCase(),
-        style: codeStyle(context, later ? AppType.label : AppType.strong)
-            .copyWith(
-              color: switch (state) {
-                _KeyState.done => palette.successForeground,
-                _KeyState.next => AppPalette.onAccent,
-                _KeyState.wrong => palette.error,
-                _KeyState.soon => palette.onAccentSoft,
-                _KeyState.later => palette.muted,
-              },
-            ),
+        maxLines: 1,
+        softWrap: false,
+        style: codeStyle(context, AppType.label).copyWith(
+          fontSize: fontSize,
+          height: 16 / fontSize,
+          color: switch (state) {
+            _KeyState.done => palette.successForeground,
+            _KeyState.next => AppPalette.onAccent,
+            _KeyState.wrong => palette.error,
+            _KeyState.soon => palette.ink,
+            _KeyState.later => palette.muted,
+          },
+        ),
       ),
     );
   }

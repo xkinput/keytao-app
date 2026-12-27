@@ -70,14 +70,14 @@ class _LearningPageState extends _LearningLogic {
       AppButton(
         _fetchingRemote ? '拉取中…' : '在线句库',
         key: const ValueKey('learning-fetch-remote'),
-        icon: AppIcons.download,
+        icon: touch ? null : AppIcons.download,
         busy: _fetchingRemote,
         onPress: _fetchingRemote ? null : _fetchRemoteSentences,
       ),
       AppButton(
         '自定义',
         key: const ValueKey('learning-custom-sentence'),
-        icon: AppIcons.pencil,
+        icon: touch ? null : AppIcons.pencil,
         onPress: _custom,
       ),
     ];
@@ -148,7 +148,7 @@ class _LearningPageState extends _LearningLogic {
     code: _activeCode,
     typed: _typedPrefix.length,
     wrong: _wrongKeyId != null,
-    loading: _planning,
+    loading: _planning || _fetchingRemote,
     error: _error,
     onRetry: _planCurrentSentence,
     actions: [
@@ -172,11 +172,13 @@ class _LearningPageState extends _LearningLogic {
     final palette = AppPalette.of(context);
     final next = _upcomingKeys.firstOrNull?.toUpperCase();
     if (_imeWarning) {
-      return Text(
-        '检测到中文输入法正在拦截按键，请先将系统输入法切换为英文模式（ABC）',
-        key: const ValueKey('learning-english-banner'),
-        style: AppType.strong.copyWith(color: palette.warningText),
-      );
+      return touch
+          ? const SizedBox.shrink()
+          : Text(
+              '检测到中文输入法正在拦截按键，请先将系统输入法切换为英文模式（ABC）',
+              key: const ValueKey('learning-english-banner'),
+              style: AppType.strong.copyWith(color: palette.warningText),
+            );
     }
     if (_wrongKeyId != null && next != null) {
       return Text(
@@ -255,20 +257,19 @@ class _LearningPageState extends _LearningLogic {
         }
         return Text.rich(
           TextSpan(
-            text: '${candidate.label} ',
+            text: '${candidate.label} ${candidate.text}',
             children: [
-              TextSpan(
-                text: candidate.text,
-                style: wanted ? AppType.strong : null,
-              ),
               if (candidate.comment.isNotEmpty)
                 TextSpan(
                   text: ' ${candidate.comment}',
-                  style: AppType.caption.copyWith(color: palette.muted),
+                  style: AppType.caption.copyWith(
+                    color: palette.muted,
+                    fontWeight: FontWeight.w400,
+                  ),
                 ),
             ],
           ),
-          style: AppType.body.copyWith(
+          style: (wanted ? AppType.strong : AppType.body).copyWith(
             color: wanted ? palette.success : palette.ink,
           ),
         );

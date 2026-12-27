@@ -211,19 +211,21 @@ class _Core extends ShotCore {
       case #crateApiCoreLearningRuntimeInfo:
         return Future.value(
           jsonEncode({
-            'activeSchemaId': 'keytao',
-            'activeSchemaName': '键道6',
+            'activeSchemaId': codes ? 'keytao' : 'flypy_local',
+            'activeSchemaName': codes ? '键道6' : '小鹤双拼',
             'schemas': [
               {'id': 'keytao', 'name': '键道6'},
               {'id': 'xmjd', 'name': '星猫键道·顶功'},
+              {'id': 'txjx', 'name': '天行键'},
+              {'id': 'flypy_local', 'name': '小鹤双拼'},
             ],
           }),
         );
       case #crateApiCorePlanLearningSentence:
         return Future.value(
           jsonEncode({
-            'schemaId': 'keytao',
-            'schemaName': '键道6',
+            'schemaId': codes ? 'keytao' : 'flypy_local',
+            'schemaName': codes ? '键道6' : '小鹤双拼',
             'segments': [
               if (codes)
                 for (final (text, code) in _sentence)
@@ -662,6 +664,7 @@ Future<void> _learning(Shots s) async {
   await s.tap(key('y'));
   await s.tap(key('e'));
   await s.shoot('library-learning-typing');
+  await open();
   await s.tester.sendKeyDownEvent(LogicalKeyboardKey.keyS, character: '是');
   await s.tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
   await s.shoot('library-learning-ime');
