@@ -2537,3 +2537,132 @@ async fn refreshed_token_for_another_account_is_cleared_without_retrying_the_act
     assert!(core.state().auth_token.is_none());
     assert!(core.state().user.is_none());
 }
+
+#[tokio::test]
+async fn sync_error_persists_completed_base_under_held_lock_readded_word_survives() {
+    let (_dir, core, host) = fixture();
+    user_words::add_user_word(&core, "keytao", &host.0, "keep", "kkkk", None).unwrap();
+    save_base(
+        &host.0,
+        7,
+        &BTreeSet::from([
+            ("X".into(), "xxxx".into()),
+            ("Y".into(), "yyyy".into()),
+            ("keep".into(), "kkkk".into()),
+        ]),
+    )
+    .unwrap();
+
+    let held =
+        crate::package_fs::file_lease(&host.0.join(".keytao-user-words.lock"), false).unwrap();
+    let mock1 = server(vec![
+        (
+            "200 OK",
+            json!({"entries":[remote("X","xxxx",11),remote("Y","yyyy",12),remote("keep","kkkk",13)],"total":3}),
+        ),
+        ("200 OK", json!({"success":true})),
+        ("500 Internal Server Error", json!({"error":"boom"})),
+    ])
+    .await;
+    let err = sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock1.url, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(mock1.finish().await.len(), 3);
+    drop(held);
+
+    let saved: DictionaryBase =
+        serde_json::from_slice(&std::fs::read(base_path(&host.0, 7)).unwrap()).unwrap();
+    assert!(
+        !base_words(&saved).contains(&("X".into(), "xxxx".into())),
+        "acknowledged server DELETE of X must be persisted in base even while UserWordsLock is held"
+    );
+
+    user_words::add_user_word(&core, "keytao", &host.0, "X", "xxxx", None).unwrap();
+    let mock2 = server(vec![
+        (
+            "200 OK",
+            json!({"entries":[remote("Y","yyyy",12),remote("keep","kkkk",13)],"total":2}),
+        ),
+        ("200 OK", json!({"entry":remote("X","xxxx",14)})),
+        ("200 OK", json!({"success":true})),
+    ])
+    .await;
+    sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock2.url, None)
+        .await
+        .unwrap();
+    assert_eq!(mock2.finish().await.len(), 3);
+    let words = local(&core, &host);
+    assert!(
+        words.contains(&("X".into(), "xxxx".into())),
+        "re-added X must survive next sync; got {words:?}"
+    );
+}
+
+#[tokio::test]
+async fn sync_error_persists_completed_base_under_held_lock_deleted_word_not_resurrected() {
+    let (_dir, core, host) = fixture();
+    user_words::add_user_word(&core, "keytao", &host.0, "keep", "kkkk", None).unwrap();
+    save_base(&host.0, 7, &BTreeSet::from([("keep".into(), "kkkk".into())])).unwrap();
+    user_words::add_user_word(&core, "keytao", &host.0, "A", "aaaa", None).unwrap();
+    user_words::add_user_word(&core, "keytao", &host.0, "B", "bbbb", None).unwrap();
+
+    let held =
+        crate::package_fs::file_lease(&host.0.join(".keytao-user-words.lock"), false).unwrap();
+    let mock1 = server(vec![
+        ("200 OK", json!({"entries":[remote("keep","kkkk",10)],"total":1})),
+        ("200 OK", json!({"entry":remote("A","aaaa",11)})),
+        ("500 Internal Server Error", json!({"error":"boom"})),
+    ])
+    .await;
+    let err = sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock1.url, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(mock1.finish().await.len(), 3);
+    drop(held);
+
+    let saved: DictionaryBase =
+        serde_json::from_slice(&std::fs::read(base_path(&host.0, 7)).unwrap()).unwrap();
+    assert!(
+        base_words(&saved).contains(&("A".into(), "aaaa".into())),
+        "acknowledged server POST of A must be persisted in base even while UserWordsLock is held"
+    );
+
+    let a_entry = user_words::list_user_words(&core, "keytao", &host.0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.word == "A")
+        .unwrap();
+    user_words::delete_user_word(
+        &core,
+        "keytao",
+        &host.0,
+        a_entry.id,
+        &a_entry.word,
+        &a_entry.code,
+        a_entry.weight.as_deref(),
+        a_entry.remove,
+    )
+    .unwrap();
+    let mock2 = server(vec![
+        (
+            "200 OK",
+            json!({"entries":[remote("keep","kkkk",10),remote("A","aaaa",11)],"total":2}),
+        ),
+        ("200 OK", json!({"entry":remote("B","bbbb",12)})),
+        ("200 OK", json!({"success":true})),
+    ])
+    .await;
+    sync_user_dictionary_at(&core, &host, "fixture-token".into(), &mock2.url, None)
+        .await
+        .unwrap();
+    assert_eq!(mock2.finish().await.len(), 3);
+    let words = local(&core, &host);
+    assert!(
+        !words.contains(&("A".into(), "aaaa".into())),
+        "locally deleted A must not be resurrected on next sync; got {words:?}"
+    );
+}
