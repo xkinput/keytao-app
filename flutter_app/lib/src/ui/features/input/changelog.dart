@@ -72,7 +72,7 @@ class _ChangelogState extends State<_Changelog> {
       return const EmptyState(icon: AppIcons.fileDescription, title: '暂无更新内容');
     }
     return SelectionArea(
-      child: Text(body, style: AppType.body.copyWith(fontFamily: 'monospace')),
+      child: Text(body, style: AppType.caption.copyWith(height: 20 / 12)),
     );
   }
 }

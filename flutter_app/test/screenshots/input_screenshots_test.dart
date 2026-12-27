@@ -1,4 +1,4 @@
-import 'package:flutter/widgets.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
@@ -43,6 +43,14 @@ final _sync = RimeSyncSettingsDto(
 /// The App with the schemes of the prototype, and what the dialogs read.
 class _Controller extends ShotController {
   _Controller(super.platform) {
+    operationLogs
+      ..clear()
+      ..addAll(const [
+        '2026-10-14 21:06 [MIGRATE] 方案目录已更新，旧文件已备份',
+        '2026-12-18 09:12 [DEPLOY ERROR] 五笔 98 缺少词典 wubi98_ci',
+        '2026-12-26 21:38 [DEPLOY] 正在部署 键道6（1/1）',
+        '2026-12-26 21:38 [DEPLOY] 键道6 部署完成，用时 4.2 秒',
+      ]);
     final logo = installedPackages.first.logoPath;
     installedPackages = [
       InstalledPackageDto(
@@ -59,6 +67,7 @@ class _Controller extends ShotController {
         displayName: '小鹤双拼',
         active: false,
         hasPackageZip: true,
+        supportsUserWords: false,
         buildCacheBytes: _mb(12.6),
       ),
       const InstalledPackageDto(
@@ -68,6 +77,7 @@ class _Controller extends ShotController {
         version: '2026.11.02',
         active: false,
         hasPackageZip: true,
+        supportsUserWords: false,
         git: GitSchemeConfigDto(
           repoUrl: 'https://github.com/rimeinn/rime-moran',
           mode: 'release',
@@ -115,12 +125,14 @@ class _Controller extends ShotController {
     for (final slot in rimeAddons.values) {
       slot.status = addon;
     }
-    rimeAddons['rime_ice']!.status = const AddonStatusDto(
-      installed: true,
-      deployed: true,
-      version: '2026.12.08',
-      englishAvailable: false,
-    );
+    rimeAddons['rime_ice']!
+      ..latestVersion = '2026.12.08'
+      ..status = const AddonStatusDto(
+        installed: true,
+        deployed: true,
+        version: '2026.12.08',
+        englishAvailable: false,
+      );
     rimeSyncSettings = _sync;
     schemas = const [SchemaDto(id: 'keytao', name: '键道6')];
     currentSchemaId = 'keytao';
@@ -181,6 +193,24 @@ class _Controller extends ShotController {
   /// The prototype shows the notice in a state of its own.
   @override
   List<SchemeUpdateDto> get visibleSchemeUpdates => const [];
+
+  @override
+  String? latestSchemeVersionFor(String key) =>
+      const {
+        'keytao': '2026.09.26',
+        'xmjd': '2026.11.30',
+        'txjx': '2026.12.02',
+      }[key] ??
+      super.latestSchemeVersionFor(key);
+
+  /// Package deployment labels for the deploying screenshot.
+  final Map<String, String> deployLabels = {};
+  @override
+  bool get hasPackageDeployProgress =>
+      deployLabels.isNotEmpty || super.hasPackageDeployProgress;
+  @override
+  String? packageDeployLabel(String key) =>
+      deployLabels[key] ?? super.packageDeployLabel(key);
 
   /// While the App starts.
   String? starting;
@@ -290,6 +320,8 @@ class _Controller extends ShotController {
             ('xmjd6/xmjd6.extended.dict.yaml', 146.4),
             ('opencc/emoji_word.txt', 20.7),
             ('opencc/emoji.json', 1.4),
+            ('legacy-backup/2026-10-14 21:06', 0.0),
+            ('legacy-backup/2026-09-02 08:40', 0.0),
             ('migrations/2026-10-14-package-dirs', 0.0),
           ])
             PackageOrphanFileDto(
@@ -321,6 +353,8 @@ const _iceSchemas = [
   ('t9', '九宫格'),
 ];
 const _news = '''
+## 键道6 2026.09.26
+
 新增
 - 常用词组 128 条
 - 符号编码：→ ← ↑ ↓
@@ -507,12 +541,23 @@ void main() => shots((s) async {
     c.busy = true;
     c.operation = OperationKind.deploy;
     c.deployingSchemeKey = 'xmjd';
+    c.deployLabels
+      ..['xmjd'] = AppStrings.packageDeploying
+      ..['txjx'] = AppStrings.packageDeployQueued;
     c.progress = '正在部署 星猫键道·顶功（1/2）';
     c.deploySteps
       ..clear()
       ..addAll(const [
-        DeployStep('正在部署 星猫键道·顶功（1/2）', DeployStepState.neutral),
-        DeployStep('天行键 等待部署', DeployStepState.neutral),
+        DeployStep(
+          '正在部署 星猫键道·顶功（1/2）',
+          DeployStepState.neutral,
+          packageKey: 'xmjd',
+        ),
+        DeployStep(
+          '天行键 等待部署',
+          DeployStepState.neutral,
+          packageKey: 'txjx',
+        ),
       ]);
   });
   await s.shootFull('input-deploying');
@@ -543,7 +588,7 @@ void main() => shots((s) async {
       );
     c.migrationBackupDir = '/Users/user/Library/Rime/migrations/1';
     c.rimeSyncError = '同步失败：同步路径不可写';
-    c.schemaSwitchError = '方案开关读取失败';
+    c.schemaSwitchError = '读取方案开关失败';
     const word = UserWordDto(id: 1, word: '测试词', code: 'csci');
     c.userWordsReportScheme = 'keytao';
     c.userWordsReport = const UserWordsReportDto(
@@ -562,10 +607,18 @@ void main() => shots((s) async {
   await s.tap(find.byKey(const ValueKey('current-schema-selector')));
   await s.shoot('input-scheme-menu');
   await page();
-  await openSchemeMenu(s.tester, 'keytao');
+  if (s.phone) {
+    await openSchemeMenu(s.tester, 'keytao');
+  } else {
+    await s.tap(schemeMore('keytao'));
+  }
   await s.shoot('input-card-menu');
   await page();
-  await openSchemeMenu(s.tester, _moran);
+  if (s.phone) {
+    await openSchemeMenu(s.tester, _moran);
+  } else {
+    await s.tap(schemeMore(_moran));
+  }
   await s.shoot('input-git-menu');
 
   // Its dialogs.
@@ -617,7 +670,13 @@ void main() => shots((s) async {
   Future<void> models(String scheme, String name, [String? packageCase]) async {
     await page((c) {
       c.packageCase = packageCase;
-      if (packageCase == 'plugin' || packageCase == 'none') {
+      if (packageCase == 'plugin') {
+        c.grammarModels = GrammarModelsOverviewDto(
+          available: false,
+          models: c.rerankerModels.toList(),
+          packageModels: const {},
+        );
+      } else if (packageCase == 'none') {
         c.grammarModels = const GrammarModelsOverviewDto(
           available: false,
           models: [],
@@ -633,36 +692,37 @@ void main() => shots((s) async {
     await s.shoot(name);
   }
 
+  Future<void> openParameters(String scheme, String modelId) async {
+    await page();
+    final c = s.tester.widget<InputPage>(find.byType(InputPage)).controller;
+    showModelParameters(
+      s.tester.element(find.byType(PageScaffold)),
+      c,
+      packageKey: scheme,
+      schema: (await c.packageSchemas(scheme)).first,
+      model: c.effectiveGrammarModels.firstWhere((m) => m.id == modelId),
+    );
+    await s.settle();
+  }
+
   const wanxiang = AppController.wanxiangHansModelId;
   const essay = 'zh-hans-t-essay-bgw';
-  Future<void> parameters(String model) =>
-      s.tap(find.byKey(ValueKey('model-parameters-$model')));
   await models(_moran, 'input-models');
   await models('rime_ice', 'input-models-off');
-  await parameters(essay);
+  await openParameters('rime_ice', essay);
   await s.shoot('input-params');
-  await s.tester.drag(
-    find.byType(AppSlider).first,
-    const Offset(40, 0),
-    warnIfMissed: false,
+  final firstSlider = find.byType(Slider).first;
+  final sliderBox = s.tester.getRect(firstSlider);
+  // min 2, max 9: 3 is 1/7 across the track.
+  await s.tester.tapAt(
+    Offset(sliderBox.left + 10 + (sliderBox.width - 20) / 7, sliderBox.center.dy),
   );
   await s.settle();
   await s.tap(find.widgetWithText(AppButton, '保存').last);
   await s.shoot('input-dialog-save');
-  await models('rime_ice', 'input-models-off');
-  await parameters(wanxiang);
+  await openParameters('rime_ice', wanxiang);
   await s.shoot('input-params-wanxiang');
-  await page();
-  final c = s.tester.widget<InputPage>(find.byType(InputPage)).controller;
-  showModelParameters(
-    s.tester.element(find.byType(PageScaffold)),
-    c,
-    packageKey: 'rime_ice',
-    schema: (await c.packageSchemas('rime_ice')).first,
-    model: c.effectiveGrammarModels.firstWhere(
-      (model) => model.id == 'wanxiang-lts-zh-hant',
-    ),
-  );
+  await openParameters('rime_ice', 'wanxiang-lts-zh-hant');
   await s.shoot('input-dialog-locked');
   await models(_moran, 'input-dialog-missing', 'missing');
   await models(_moran, 'input-dialog-plugin', 'plugin');
@@ -712,6 +772,7 @@ void main() => shots((s) async {
   }
   await s.tap(find.text('xmjd6.custom.yaml'));
   await s.shoot('input-orphans');
+  await s.tap(find.text('xmjd6.user.yaml'));
   await s.tap(find.textContaining('移到废纸篓 ('));
   await s.tap(find.text('移到废纸篓').last);
   await s.shoot('input-dialog-move');

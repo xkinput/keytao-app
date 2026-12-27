@@ -177,18 +177,25 @@ class _ModelCard extends StatelessWidget {
               const Icon(AppIcons.chevronDown, size: AppIconSize.small),
           ],
         ),
-        Wrap(
-          spacing: AppSpace.s4,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            if (touch) ?done,
-            Text(
-              formatLogBytes(model.size),
-              style: AppType.caption
-                  .merge(AppType.tabular)
-                  .copyWith(color: palette.muted),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 20),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            heightFactor: 1,
+            child: Wrap(
+              spacing: AppSpace.s4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (touch) ?done,
+                Text(
+                  formatLogBytes(model.size),
+                  style: AppType.caption
+                      .merge(AppType.tabular)
+                      .copyWith(color: palette.muted),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ],
     );
@@ -239,7 +246,8 @@ class _ModelCard extends StatelessWidget {
                 Row(
                   children: [
                     ...head,
-                    if (wide) ...[const SizedBox(width: AppSpace.s4), button],
+                    const SizedBox(width: AppSpace.s12),
+                    if (wide) ...[button, const SizedBox(width: AppSpace.s4)],
                     repository,
                   ],
                 ),
@@ -276,7 +284,7 @@ class _ModelCard extends StatelessWidget {
         description,
         if (bar != null)
           Row(
-            spacing: AppSpace.s12,
+            spacing: AppSpace.s8,
             children: [
               Expanded(child: bar),
               button,

@@ -4,7 +4,6 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'status_line.dart';
 
 /// The deployed scheme's own switches.
 class SchemaSwitchesSection extends StatelessWidget {
@@ -13,30 +12,30 @@ class SchemaSwitchesSection extends StatelessWidget {
 
   /// Whether there is anything to show.
   static bool shown(AppController c) =>
-      !c.usesLibjd(c.activeSchemeKey) &&
+      !c.prefersLibjd &&
       c.hasUsableBuild &&
       (c.schemaSwitches.isNotEmpty || c.schemaSwitchError != null);
 
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    if (c.usesLibjd(c.activeSchemeKey)) return const SizedBox.shrink();
+    if (c.prefersLibjd) return const SizedBox.shrink();
+    final palette = AppPalette.of(context);
     return SettingGroup(
       title: '方案开关',
       children: [
         if (c.schemaSwitchError case final error?)
-          SettingTile.stacked(
-            below: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: AppSpace.s8,
-              children: [
-                StatusLine.error(error),
-                AppButton(
-                  '重试',
-                  icon: AppIcons.refresh,
-                  onPress: c.busyOutsideDeployment ? null : c.refreshWorkspace,
-                ),
-              ],
+          SettingTile(
+            label: error,
+            leading: Icon(
+              AppIcons.alertCircle,
+              size: AppIconSize.normal,
+              color: palette.error,
+            ),
+            control: AppButton(
+              '重试',
+              icon: AppIcons.refresh,
+              onPress: c.busyOutsideDeployment ? null : c.refreshWorkspace,
             ),
           )
         else

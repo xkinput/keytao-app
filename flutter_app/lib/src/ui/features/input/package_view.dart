@@ -104,7 +104,7 @@ SchemeView packageView(
       )
     else if (active || package.hasPackageZip)
       action(
-        '使用',
+        c.prefersLibjd && !c.usesImportedLibjd(key) ? AppStrings.deploy : '使用',
         AppIcons.playerPlay,
         onActivate ?? () => c.activateSchemePackage(key),
       )
@@ -160,8 +160,7 @@ SchemeView packageView(
                 )
         else if (c.prefersLibjd &&
             package?.hasPackageZip == true &&
-            !inUse &&
-            update == null)
+            !inUse)
           conversionBadge(converted: c.usesImportedLibjd(key)),
         if (update != null && !queued) updateBadge,
       ],

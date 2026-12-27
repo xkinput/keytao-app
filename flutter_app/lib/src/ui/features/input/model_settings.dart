@@ -78,9 +78,9 @@ class _ModelSettingsState extends State<_ModelSettings> {
             if (schema.selected && schema.id != 'easy_en') schema,
         ];
         if (schemas.isEmpty) {
-          return const EmptyState(
-            icon: AppIcons.cpu,
-            title: '此方案包中没有可配置的输入方案。',
+          return Text(
+            '此方案包中没有可配置的输入方案。',
+            style: TextStyle(color: AppPalette.of(context).muted),
           );
         }
         return ListenableBuilder(
@@ -141,14 +141,17 @@ class _ModelSettingsState extends State<_ModelSettings> {
     final model = c.grammarModelForSchema(key, schema.id);
     final files = schema.bundledModelFiles;
     final language = schema.defaultGrammarLanguage;
-    final hasDefault = files != null || language != null || model == '@off';
+    final hasDefault =
+        (files != null && files.isNotEmpty) ||
+        language != null ||
+        model == '@off';
     final path = language == null ? null : '$language.gram';
     final canChoose = c.canToggleWanxiangGrammarOnPackages;
     final note = switch ((path, files?[path])) {
       (null, _) => '默认关闭 · 此输入方案未引用语法模型',
       (final path?, null) => '缺少模型文件 · $path',
       (final path?, final size?) =>
-        '${canChoose ? '默认开启' : '默认引用'} · $path · ${formatLogBytes(size)}',
+        '默认引用 · $path · ${formatLogBytes(size)}',
     };
     final unreferenced = [
       for (final file in (files ?? const <String, BigInt>{}).entries)
@@ -187,9 +190,15 @@ class _ModelSettingsState extends State<_ModelSettings> {
           ],
         )
       else if (hasDefault)
-        Text('$note\n当前平台未加载语法模型插件。')
+        Text(
+          '$note\n当前平台未加载语法模型插件。',
+          style: TextStyle(color: AppPalette.of(context).muted),
+        )
       else if (!c.showModelLibrary)
-        const Text('此输入方案未声明语法模型，也没有随包的 .gram 文件。'),
+        Text(
+          '此输入方案未声明语法模型，也没有随包的 .gram 文件。',
+          style: TextStyle(color: AppPalette.of(context).muted),
+        ),
       if (unreferenced.isNotEmpty)
         _Unreferenced(
           key: ValueKey('bundled-grammar-files-${schema.id}'),

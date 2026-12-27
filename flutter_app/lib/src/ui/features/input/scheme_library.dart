@@ -342,10 +342,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
           : c.schemeUsageCount(key),
     );
     final tags = {for (final key in ordered) key: _tagOf(c, key)};
-    final tagOrder = [
-      for (final tag in c.schemeLibraryTagOrder)
-        if (tag != SchemeLibraryTag.mine || tags.containsValue(tag)) tag,
-    ];
+    final tagOrder = List<SchemeLibraryTag>.of(c.schemeLibraryTagOrder);
     final shown = {
       for (final tag in tagOrder)
         if (c.schemeLibraryTags.contains(tag))
@@ -440,7 +437,7 @@ SchemeLibraryTag? _tagOf(AppController c, String key) {
   if (schemes.containsKey(key) || xmjdVariantSchemes.containsKey(key)) {
     return SchemeLibraryTag.jiandao;
   }
-  if (key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
+  if (key == 'easy_en' || key == 'wanxiang' || c.rimeAddons.containsKey(key)) {
     return SchemeLibraryTag.pinyin;
   }
   final installed = c.installedPackageFor(key);

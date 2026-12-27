@@ -1900,7 +1900,7 @@ void main() {
     }
 
     expect(c.schemeLibraryTags, SchemeLibraryTag.recommended);
-    expect(tag('mine'), findsNothing);
+    expect(tag('mine'), findsOneWidget);
     expect(wubi, findsNothing);
     await showAllSchemes(tester);
     expect(wubi, findsOneWidget);
@@ -1953,7 +1953,7 @@ void main() {
         .toList();
     c.rebuild();
     await tester.pumpAndSettle();
-    expect(tag('mine'), findsNothing);
+    expect(tag('mine'), findsOneWidget);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {

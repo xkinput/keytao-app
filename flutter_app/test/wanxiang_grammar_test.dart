@@ -961,7 +961,7 @@ void main() {
     await tapMenuLine(tester, '双方案');
     expect(
       find.text(
-        '默认开启 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
+        '默认引用 · models/word.gram · ${formatLogBytes(files['models/word.gram']!)}',
       ),
       findsOneWidget,
     );

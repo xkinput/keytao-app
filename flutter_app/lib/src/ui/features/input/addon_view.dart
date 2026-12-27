@@ -164,7 +164,11 @@ SchemeView _view(
           busyAction(AppStrings.deploying)
         else if (installed && !inUse && !queued)
           (
-            label: isEnglish && c.prefersLibjd ? '切换至 Rime 使用' : '使用',
+            label: isEnglish && c.prefersLibjd
+                ? '切换至 Rime 使用'
+                : c.prefersLibjd && !c.usesImportedLibjd(key)
+                ? AppStrings.deploy
+                : '使用',
             icon: AppIcons.playerPlay,
             busy: false,
             onPress: c.busy ? null : () => c.switchPackage(key),
