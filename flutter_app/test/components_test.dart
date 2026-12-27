@@ -726,6 +726,48 @@ void main() {
       }
     });
 
+    testWidgets('a banner puts large buttons below its text', (tester) async {
+      window(tester, const Size(1400, 900));
+      // An update that could not be installed: most and longest buttons.
+      Future<bool> beside(double width, double scale) async {
+        await show(
+          tester,
+          MediaQuery.withClampedTextScaling(
+            minScaleFactor: scale,
+            maxScaleFactor: scale,
+            child: SizedBox(
+              width: width,
+              child: NoticeBanner(
+                tone: Tone.error,
+                title: '安装失败',
+                actions: [
+                  for (final (label, icon) in const [
+                    ('打开升级包', AppIcons.folderOpen),
+                    ('重新下载升级包', AppIcons.download),
+                    ('复制错误详情', AppIcons.copy),
+                    ('安装并重启', AppIcons.refresh),
+                  ])
+                    AppButton(label, icon: icon, onPress: () {}),
+                ],
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull, reason: '$width at $scale');
+        return tester.getTopLeft(find.byType(AppButton).first).dx >
+            tester.getTopRight(find.text('安装失败')).dx;
+      }
+
+      for (final scale in [1.0, 1.5, 2.0, 2.25]) {
+        for (var width = 400.0; width <= 1300; width += 20) {
+          await beside(width, scale);
+        }
+      }
+      expect(await beside(1000, 1), isTrue);
+      expect(await beside(1000, 2), isFalse);
+      expect(await beside(1300, 2), isTrue);
+    });
+
     testWidgets('a low window does not pin the stage', (tester) async {
       window(tester, const Size(844, 390));
       await tester.pumpWidget(galleryApp(phone: true));

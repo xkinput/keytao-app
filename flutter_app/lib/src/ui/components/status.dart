@@ -301,12 +301,13 @@ class NoticeBanner extends StatelessWidget {
       if (actions.isEmpty) return text;
       final bar = ActionBar(children: actions);
       final touch = AppDensity.of(context).isTouch;
+      // As wide as a Chinese character.
+      final em = MediaQuery.textScalerOf(context).scale(14);
       var room = 200.0 + AppSpace.s8;
       for (final action in actions) {
-        // As wide as a button with Chinese characters.
         room += action is AppButton
             ? AppSpace.s8 +
-                  14 * action.label.length +
+                  em * action.label.length +
                   (touch ? 32 : 24) +
                   (action.icon == null
                       ? 0
