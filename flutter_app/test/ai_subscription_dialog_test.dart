@@ -737,6 +737,7 @@ void main() {
         controller,
         size: const Size(390, 1400),
         body: AiPage(controller: controller),
+        settle: false,
       );
       expect(find.text('AI 智能服务'), findsOneWidget);
       expect(find.text('请先登录 KeyTao 账号以开启云端联想'), findsOneWidget);
@@ -750,14 +751,14 @@ void main() {
       await tester.ensureVisible(find.text('AI 使用引导'));
       await tester.pump();
       await tester.tap(find.text('AI 使用引导'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(
         find.text('在这里输入一句话，然后试用 AI 润色或翻译'),
         findsNothing,
       );
 
       await tester.tap(find.text('AI 使用引导'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(
         find.text('在这里输入一句话，然后试用 AI 润色或翻译'),
         findsOneWidget,
@@ -995,6 +996,7 @@ void main() {
       desktop,
       size: const Size(1024, 1400),
       body: AiPage(controller: desktop),
+      settle: false,
     );
     expect(find.byKey(const ValueKey('ai-transform-workbench')), findsOneWidget);
     expect(find.text('立即翻译'), findsOneWidget);
@@ -1157,6 +1159,7 @@ void main() {
         controller,
         size: const Size(1024, 1400),
         body: AiPage(controller: controller),
+        settle: false,
       );
       expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsOneWidget);
       expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsOneWidget);
@@ -1206,7 +1209,7 @@ void main() {
         }),
       );
       controller.notifyListeners();
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const ValueKey('ai-workbench-quota-blocked')), findsNothing);
       expect(find.byKey(const ValueKey('ai-predict-quota-blocked')), findsNothing);
       final enabledSubmit = tester.widget<AppButton>(
