@@ -172,7 +172,10 @@ class SkinCore extends ShotCore {
             hideCandidatePanel: now.hideCandidatePanel,
             showTrayModeIndicator: now.showTrayModeIndicator,
             effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
-            accentColor: now.accentColor,
+            // Of the theme, as the core says.
+            accentColor: _hex(theme.looks['light']['ui']['accentColor'])
+                .substring(0, 7)
+                .toUpperCase(),
             cornerRadius: now.cornerRadius,
             backgroundColor: now.backgroundColor,
             fontSize: now.fontSize,

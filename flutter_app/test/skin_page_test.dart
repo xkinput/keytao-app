@@ -1,0 +1,235 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_previews.dart';
+import 'package:keytao/src/ui/features/skin/theme_cards.dart';
+import 'package:keytao/src/ui/shell.dart';
+import 'package:keytao/src/ui/theme.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'skin_fixture.dart';
+
+final _page = GlobalKey();
+
+Future<SkinController> _open(
+  WidgetTester tester, {
+  BridgePlatform platform = BridgePlatform.macOs,
+  required Size size,
+  double textScale = 1,
+  void Function(SkinController app)? setUp,
+}) async {
+  tester.view
+    ..devicePixelRatio = 1
+    ..physicalSize = size;
+  addTearDown(tester.view.reset);
+  tester.platformDispatcher.textScaleFactorTestValue = textScale;
+  addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+  final core = SkinCore();
+  RustLib.initMock(api: core);
+  addTearDown(RustLib.dispose);
+  final app = SkinController(platform, core)..activePage = AppPage.skin;
+  addTearDown(app.dispose);
+  setUp?.call(app);
+  await tester.pumpWidget(
+    KeyTaoTheme(
+      platform: platform,
+      home: RepaintBoundary(
+        key: _page,
+        child: AppShell(controller: app),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return app;
+}
+
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  if (finder.hitTestable().evaluate().isEmpty) {
+    await tester.ensureVisible(finder.last);
+    await tester.pumpAndSettle();
+  }
+  await tester.tap(finder.hitTestable().last);
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  for (final (platform, size) in const [
+    (BridgePlatform.macOs, Size(1440, 1600)),
+    (BridgePlatform.windows, Size(700, 1600)),
+    (BridgePlatform.ios, Size(390, 1600)),
+  ]) {
+    testWidgets('applying a theme changes no colour and no size of the App '
+        'at ${size.width}', (tester) async {
+      final app = await _open(tester, platform: platform, size: size);
+      Iterable<Rect> rects(Finder finder) => [
+        for (final element in finder.evaluate())
+          tester.getRect(find.byElementPredicate((e) => e == element)),
+      ];
+      // What shows the input theme.
+      Iterable<Rect> places() => [
+        for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
+          ...rects(find.byType(type)),
+      ];
+      Iterable<Rect> names() => rects(find.text(app.core.theme.name));
+      Future<ByteData> shoot() async => (await tester.runAsync(() async {
+        final boundary =
+            _page.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        final image = await boundary.toImage();
+        final bytes = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        image.dispose();
+        return bytes;
+      }))!;
+
+      // Lets the logo load.
+      await shoot();
+      await tester.pumpAndSettle();
+      final before = places(), first = await shoot();
+      final masks = [...before, ...names()];
+      final cards = tester.widgetList<ThemeCard>(find.byType(ThemeCard));
+      final other = cards.firstWhere(
+        (card) =>
+            !card.theme.current &&
+            app.core
+                    .resolve(
+                      app.core.find(card.theme.id).source,
+                      false,
+                    )['ui']['accentColor']
+                    .toString() !=
+                app.core
+                    .resolve(app.core.theme.source, false)['ui']['accentColor']
+                    .toString(),
+      );
+      await _tap(tester, byLabel('应用主题 ${other.theme.name}'));
+      // The pointer may still be over the card, and a message may show.
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pumpAndSettle();
+      expect(app.core.current, other.theme.id);
+      expect(app.uiSettings!.accentColor, isNot('#3B73D9'));
+
+      expect(places(), before);
+      final second = await shoot();
+      masks.addAll(names());
+      final width = size.width.toInt();
+      final changed = <Offset>[];
+      for (var i = 0; i < first.lengthInBytes; i += 4) {
+        if (first.getUint32(i) == second.getUint32(i)) continue;
+        final at = Offset((i ~/ 4 % width) + .5, (i ~/ 4 ~/ width) + .5);
+        // A swatch has a ring around it.
+        if (!masks.any((rect) => rect.inflate(4).contains(at))) {
+          changed.add(at);
+        }
+      }
+      expect(changed, isEmpty);
+    });
+  }
+
+  testWidgets('a thumb follows the finger and the previews every 80 ms', (
+    tester,
+  ) async {
+    final app = await _open(tester, size: const Size(1440, 1200));
+    double shown() => tester
+        .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview).first)
+        .theme['panel']['cornerRadius'];
+    Slider thumb() => tester.widget(
+      find.descendant(of: sliderOf('圆角'), matching: find.byType(Slider)),
+    );
+    final box = tester.getRect(find.byWidget(thumb()));
+    Offset at(double value) =>
+        Offset(box.left + box.width * value / 28, box.center.dy);
+    final start = shown();
+    final drag = await tester.startGesture(at(thumb().value));
+    await drag.moveTo(at(20));
+    await tester.pump();
+    await drag.moveTo(at(24));
+    await tester.pump();
+    expect(thumb().value, closeTo(24, 1));
+    expect(shown(), start);
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(shown(), thumb().value);
+    expect(app.uiSettings!.cornerRadius, isNull);
+    await drag.up();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('both previews of a wide window change to the other look', (
+    tester,
+  ) async {
+    await _open(tester, size: const Size(1440, 900));
+    List<Object?> looks() => [
+      for (final preview in tester.widgetList<CandidatePanelPreview>(
+        find.byType(CandidatePanelPreview),
+      ))
+        preview.theme['ui']['effectiveColorScheme'],
+    ];
+    expect(looks(), ['light', 'light']);
+    await _tap(tester, byLabel('预览深色'));
+    expect(looks(), ['dark', 'dark']);
+    await _tap(tester, byLabel('预览浅色'));
+    expect(looks(), ['light', 'light']);
+    // The tooltip.
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('openSkin goes to a part of the page', (tester) async {
+    final app = await _open(tester, size: const Size(1000, 900));
+    app.selectPage(AppPage.about);
+    await tester.pumpAndSettle();
+    expect(find.byType(SkinCandidates), findsNothing);
+    openSkin(app, SkinTab.candidate);
+    await tester.pumpAndSettle();
+    expect(app.activePage, AppPage.skin);
+    expect(sliderOf(AppStrings.candidateFontSize), findsOneWidget);
+  });
+
+  for (final (width, scale) in [
+    for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0])
+      for (final scale in [1.0, 1.5]) (width, scale),
+  ]) {
+    testWidgets('every part fits $width wide with text of $scale', (
+      tester,
+    ) async {
+      final phone = width < 600;
+      await _open(
+        tester,
+        platform: phone ? BridgePlatform.android : BridgePlatform.windows,
+        size: Size(width, 900),
+        textScale: scale,
+      );
+      expect(tester.takeException(), isNull);
+      for (final tab in SkinTab.values) {
+        if (tab == (phone ? SkinTab.candidate : SkinTab.feedback)) continue;
+        await _tap(tester, find.text(tab.label));
+        expect(tester.takeException(), isNull, reason: tab.label);
+      }
+      await _tap(tester, find.text(SkinTab.theme.label));
+      // The groups of the library, its menus and the pickers.
+      for (final group in ['图片', '我的', '内置']) {
+        await _tap(tester, find.textContaining(RegExp('^$group \\d+\$')));
+        expect(tester.takeException(), isNull, reason: group);
+      }
+      await _tap(tester, byLabel('主题库操作'));
+      expect(find.text('粘贴导入'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tapAt(const Offset(2, 2));
+      await tester.pumpAndSettle();
+      await _tap(tester, byLabel(AppStrings.chooseAccentColor));
+      expect(find.byKey(const ValueKey('theme-color-popup')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await _tap(tester, find.text(AppStrings.cancel));
+      await _tap(tester, find.text('字体'));
+      expect(find.text('选择字体'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
