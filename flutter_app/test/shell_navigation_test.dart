@@ -794,7 +794,10 @@ void main() {
     await tester.tap(find.text('账号'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('login-browser-button')));
-    await tester.pumpAndSettle();
+    // Turns as long as the browser has not come back.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('已在系统浏览器中打开授权页'), findsOneWidget);
 
     expect(controller.opened, hasLength(1));
     final authUri = Uri.parse(controller.opened.single);
@@ -813,7 +816,8 @@ void main() {
       ),
       isTrue,
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     expect(controller.exchanged, isEmpty);
     expect(controller.accountUser, isNull);
 
@@ -829,6 +833,7 @@ void main() {
     expect(controller.exchanged.single.$1, 'valid_code');
     expect(controller.exchanged.single.$2.length, 43);
     expect(controller.accountUser?.name, 'pkce_user');
+    expect(find.text('我的'), findsOneWidget);
   });
 }
 
