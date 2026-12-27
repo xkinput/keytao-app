@@ -122,6 +122,9 @@ class ShotCore implements RustLibApi {
   );
 }
 
+/// The number and symbol rows that every keyboard of the core comes with.
+final keyboardLayers = _library['layers'] as Map<String, dynamic>;
+
 /// The App in daily use: a few schemes, all keyboards, no account.
 class ShotController extends ViewController {
   ShotController(super.platform)
@@ -145,7 +148,7 @@ class ShotController extends ViewController {
       backgroundColor: '',
       fontSize: 17,
       themeExists: true,
-      themePath: uiSettings!.themePath,
+      themePath: '~/Library/Rime/keytao/theme.yaml',
       message: '',
     );
     versions = ComponentVersionsDto(
@@ -248,7 +251,7 @@ class ShotController extends ViewController {
       enabledPackages: const [],
     );
     keyboards = [
-      for (final keyboard in _library['keyboards'] as List)
+      for (final keyboard in _keyboards)
         KeyboardSummaryDto(
           id: keyboard['id'] as String,
           name: keyboard['name'] as String,
@@ -305,6 +308,21 @@ class ShotController extends ViewController {
     words: ['测试'],
     codes: [],
   );
+
+  /// In the order of the prototype. The core has 九键拼音键盘 second.
+  static final List<dynamic> _keyboards = () {
+    final all = _library['keyboards'] as List;
+    int place(String id) => const [
+      'keytao.qwerty26',
+      'keytao.keytao26',
+      'keytao.keytao30',
+      'keytao.keydo30',
+      'keytao.lssp_3x5',
+      'keytao.lssp_4x4',
+      'keytao.pinyin9',
+    ].indexOf(id);
+    return [...all]..sort((a, b) => place(a['id']) - place(b['id']));
+  }();
   static final _logo = File('assets/logo.png').absolute.path;
   static bool _isCurrent(dynamic keyboard) =>
       keyboard['id'] == 'keytao.keytao26';

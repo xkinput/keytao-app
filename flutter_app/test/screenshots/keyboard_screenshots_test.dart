@@ -10,6 +10,7 @@ import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_section.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_keyboard_dialog.dart';
+import 'package:keytao/src/ui/features/keyboard/toolbar_buttons.dart';
 import 'package:keytao/src/ui/features/keyboard/toolbar_editor.dart';
 import 'package:keytao/src/ui/features/settings/key_recorder.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
@@ -22,13 +23,23 @@ class _Shots extends ShotController with KeyboardCalls {
     keyboards = [
       ...keyboards,
       KeyboardCalls.summary(
-        keyboards.first,
+        keyboards.firstWhere((keyboard) => keyboard.id == 'keytao.keytao30'),
         id: 'my.wide',
-        name: '标准 26 键（自定义）',
+        name: '键道6 分号键盘（自定义）',
         builtIn: false,
         current: false,
       ),
     ];
+    // The document of the core always has the other rows.
+    for (final keyboard in keyboards) {
+      final layout =
+          jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
+      documents[keyboard.id] = jsonEncode({
+        ...layout,
+        'asciiRows': layout['rows'],
+        ...keyboardLayers,
+      });
+    }
     mobileKeySounds = MobileKeySoundSettingsDto(
       enabled: true,
       volume: 60,
@@ -91,8 +102,9 @@ void main() => shots((s) async {
     return c;
   }
 
-  Future<_Shots> toolbar() async {
+  Future<_Shots> toolbar([void Function(_Shots c)? prepare]) async {
     final c = _Shots(tablet);
+    prepare?.call(c);
     await s.open(c, page: AppPage.skin);
     unawaited(showMobileToolbarEditor(context(), controller: c));
     await s.settle();
@@ -160,6 +172,10 @@ void main() => shots((s) async {
   await press(find.text('粘贴导入'));
   await s.shoot('keyboards-error');
   clipboard = 'text';
+  library.failure = '键盘配置文件超过 384 KiB 上限';
+  await paste();
+  await s.shoot('keyboards-big');
+  library.failure = null;
   library.importPreview = KeyboardCalls.importOf(
     library.keyboards.last,
     conflict: true,
@@ -246,23 +262,34 @@ void main() => shots((s) async {
   await s.shoot('editor-board');
   await s.shootFull('editor-board-full');
 
-  await edit('keytao.qwerty26', (c) {
-    // The document of the core always has them.
-    final layout =
-        jsonDecode(c.keyboards.first.previewLayoutJson) as Map<String, dynamic>;
-    c.documents['keytao.qwerty26'] = jsonEncode({
-      ...layout,
-      'asciiRows': layout['rows'],
-    });
-  });
-  await press(find.text('英文'));
+  await edit('keytao.keytao26');
   await press(key('keyboard-editable-key-3-1'));
   await tab('长按候选');
-  await s.shoot('editor-english-hold');
   await s.tap(key('alt-row-1'));
-  await s.shootFull('editor-hold');
+  await s.shootFull('editor-alternates');
+  await edit('keytao.keytao26');
+  await press(find.text('英文'));
+  await press(key('keyboard-editable-key-3-1'));
+  await s.shootFull('editor-english');
+  await edit('keytao.keytao26');
+  await press(key('keyboard-layer-menu'));
+  await press(find.text('数字层'));
+  await press(key('keyboard-editable-key-1-1'));
+  await s.shootFull('editor-numbers');
+  await edit('keytao.keytao26');
+  if (key('keyboard-look-menu').evaluate().isEmpty) {
+    await press(find.bySemanticsLabel('助记'));
+  } else {
+    await press(key('keyboard-look-menu'));
+    await s.shoot('editor-options');
+    await press(find.text('助记'));
+  }
+  await press(key('keyboard-editable-key-0-7'));
+  await tab('槽位助记');
+  await s.shootFull('editor-mnemonic');
 
   await edit('keytao.lssp_3x5');
+  await press(key('keyboard-editable-key-1-1'));
   await tab('槽位助记');
   await s.shootFull('editor-slots');
 
@@ -274,28 +301,57 @@ void main() => shots((s) async {
   await edit('keytao.qwerty26', (c) => c.failure = '无法读取键盘文件');
   await s.shoot('editor-failed');
 
-  // The toolbar editor.
-  final bar = await toolbar();
+  // The toolbar editor: the default one, and one with three buttons more.
+  await toolbar();
   await s.shoot('toolbar');
   await s.shootFull('toolbar-full');
-  if (s.phone) {
-    await s.tap(key('toolbar-add'));
-    await s.shoot('toolbar-add');
-    await press(key('toolbar-add-custom'));
-  } else {
-    await s.tap(key('toolbar-add-custom'));
+  await s.tap(key('toolbar-edit-emoji'));
+  await s.shootFull('toolbar-builtin');
+  Future<_Shots> mine() async {
+    final buttons = defaultMobileToolbarButtons();
+    for (final button in buttons) {
+      if (button['id'] == 'emoji') button['enabled'] = false;
+    }
+    for (final id in const ['undo', 'forward_delete', 'paste']) {
+      final preset = toolbarPresets(buttons).firstWhere((p) => p.id == id);
+      buttons.add(presetButton(preset));
+    }
+    buttons.last['longPress'] = {'type': 'panel', 'value': 'clipboard'};
+    final c = await toolbar((c) => c.mobileToolbarButtons = buttons);
+    // An edit and back: what is there still has to be saved.
+    await s.tap(key('toolbar-toggle-rime'));
+    await s.tap(key('toolbar-toggle-rime'));
+    s.scroll.jumpTo(0);
+    await s.settle();
+    return c;
   }
-  await s.shootFull('toolbar-open');
-  bar.failure = '无法写入工具栏设置';
-  s.scroll.jumpTo(0);
-  await s.settle();
-  await press(key('toolbar-save-button'));
-  await s.shoot('toolbar-failed');
+
+  final bar = await mine();
+  await s.shootFull('toolbar-edited');
   await s.tap(key('toolbar-reset-default'));
   await s.shoot('toolbar-reset');
   await press(find.text('取消'));
   await s.tester.binding.handlePopRoute();
   await s.shoot('toolbar-unsaved');
+  await press(find.text('取消').hitTestable());
+  if (s.phone) {
+    await s.tap(key('toolbar-add'));
+    await s.shoot('toolbar-add');
+    await s.tester.binding.handlePopRoute();
+    await s.settle();
+  }
+  bar.failure = '保存候选工具栏失败';
+  s.scroll.jumpTo(0);
+  await s.settle();
+  await press(key('toolbar-save-button'));
+  await s.shoot('toolbar-failed');
+  await mine();
+  await s.tap(key('toolbar-edit-paste'));
+  await s.shootFull('toolbar-open');
+  await mine();
+  await s.tap(key('toolbar-edit-undo'));
+  await s.tap(key('toolbar-delete-undo'));
+  await s.shoot('toolbar-remove');
 
   if (!s.phone) {
     await open();
