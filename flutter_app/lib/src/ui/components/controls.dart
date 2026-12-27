@@ -156,7 +156,11 @@ AppDecoration _buttonLook(
   final pressed = state == PressState.pressed;
   if (state == PressState.disabled && !busy) {
     return AppDecoration(
-      color: rank == ButtonRank.ghost ? null : palette.control,
+      color: switch (rank) {
+        ButtonRank.ghost => null,
+        ButtonRank.secondary when palette.tinted => palette.tint,
+        _ => palette.control,
+      },
       radius: radius,
     );
   }

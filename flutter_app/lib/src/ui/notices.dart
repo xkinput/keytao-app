@@ -307,6 +307,8 @@ class SchemeUpdateBanner extends StatelessWidget {
         : null;
     final installing = deploying == null && c.installingSchemeKey == key;
     final converting = installing && c.isImportingLibjd;
+    final loadingApp =
+        c.appUpdateBusy && c.appUpdateAction == AppUpdateAction.download;
     final percent = installing
         ? c.installProgress?.percent.clamp(0, 100)
         : null;
@@ -336,7 +338,7 @@ class SchemeUpdateBanner extends StatelessWidget {
         if (deploying == null && !installing)
           AppButton(
             AppStrings.update,
-            onPress: c.busy || c.appUpdateBusy
+            onPress: c.busy || loadingApp
                 ? null
                 : () => c.updateSchemePackage(key),
           )
