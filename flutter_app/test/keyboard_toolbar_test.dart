@@ -110,6 +110,9 @@ void main() {
     await drag.up();
     await tester.pumpAndSettle();
     expect(_shown(tester).take(3), ['language', 'ai', 'rime']);
+    // The page below shows the toolbar and changes with it.
+    await _save(tester);
+    expect(_ids(c).take(3), ['language', 'ai', 'rime']);
 
     // The focus goes with the button, so the key can be pressed again.
     final node = tester

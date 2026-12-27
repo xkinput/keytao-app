@@ -409,3 +409,24 @@ class _RenderSticky extends RenderProxyBox {
             super.hitTest(result, position: position),
       );
 }
+
+/// Keeps what it shows while a page covers it. Flutter 3.50 fails to update
+/// the semantics of a scrolling page that changes below another one.
+class StillWhenCovered extends StatefulWidget {
+  const StillWhenCovered({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<StillWhenCovered> createState() => _StillWhenCoveredState();
+}
+
+class _StillWhenCoveredState extends State<StillWhenCovered> {
+  late Widget _shown = widget.child;
+
+  @override
+  Widget build(BuildContext context) {
+    // A route stops the tickers of the pages it covers.
+    if (TickerMode.valuesOf(context).enabled) _shown = widget.child;
+    return _shown;
+  }
+}

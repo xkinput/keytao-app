@@ -325,6 +325,30 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
     });
 
+    // Semantics are on here, as with a screen reader.
+    testWidgets('the pages below the editor can change', (tester) async {
+      final c = await open(tester);
+      await press(tester, byKey('keyboard-edit-keytao.qwerty26'));
+      await press(tester, byKey('keyboard-editable-key-0-0'));
+      await tester.enterText(byKey('key-label-input'), 'Q!');
+      await tester.pumpAndSettle();
+      // One more card in the library.
+      await press(tester, byKey('keyboard-save'));
+      expect(c.saved, hasLength(1));
+      await tester.sendKeyEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      await press(tester, button('返回'));
+      expect(find.text('标准 26 键（自定义）'), findsOneWidget);
+      await press(tester, button('返回'));
+      expect(byKey('keyboard-library-page'), findsNothing);
+      expect(find.text('标准 26 键（自定义）'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('a share string that is too long becomes a file', (
       tester,
     ) async {

@@ -9,6 +9,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/status.dart' show Spinner;
+import 'editor_parts.dart' show StillWhenCovered;
 import 'keyboard_editor.dart';
 import 'keyboard_library_page.dart';
 import 'keyboard_pictures.dart';
@@ -24,33 +25,37 @@ class KeyboardSection extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s24,
-    children: [
-      _Keyboards(controller: controller),
-      if (controller.isMobile) ...[
-        _Switches(controller: controller),
-        SettingGroup(
-          children: [
-            SettingTile.action(
-              key: const ValueKey('mobile-toolbar-editor-button'),
-              icon: AppIcons.gridDots,
-              label: '候选工具栏',
-              description: mobileToolbarSummary(
-                controller.mobileToolbarButtons,
+  Widget build(BuildContext context) => StillWhenCovered(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s24,
+      children: [
+        _Keyboards(controller: controller),
+        if (controller.isMobile) ...[
+          _Switches(controller: controller),
+          SettingGroup(
+            children: [
+              SettingTile.action(
+                key: const ValueKey('mobile-toolbar-editor-button'),
+                icon: AppIcons.gridDots,
+                label: '候选工具栏',
+                description: mobileToolbarSummary(
+                  controller.mobileToolbarButtons,
+                ),
+                onPress: _settingsReady(controller)
+                    ? () => showMobileToolbarEditor(
+                        context,
+                        controller: controller,
+                      )
+                    : null,
               ),
-              onPress: _settingsReady(controller)
-                  ? () =>
-                        showMobileToolbarEditor(context, controller: controller)
-                  : null,
-            ),
-          ],
-        ),
-        _Reset(controller: controller),
+            ],
+          ),
+          _Reset(controller: controller),
+        ],
       ],
-    ],
+    ),
   );
 }
 
