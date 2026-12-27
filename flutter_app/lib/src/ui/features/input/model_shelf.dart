@@ -259,14 +259,22 @@ class _ModelCard extends StatelessWidget {
           ],
         ),
         description,
-        Row(
-          spacing: AppSpace.s12,
-          children: [
-            if (bar != null) Expanded(child: bar),
-            button,
-            if (done != null) ...[const Spacer(), done],
-          ],
-        ),
+        if (bar != null)
+          Row(
+            spacing: AppSpace.s12,
+            children: [
+              Expanded(child: bar),
+              button,
+            ],
+          )
+        else
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s8,
+            children: [button, ?done],
+          ),
       ],
     );
   }

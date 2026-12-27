@@ -169,10 +169,16 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
         !c.isManagingLibjd &&
         (waiting || target == null || !shown.contains(target));
     final errors = {c.installError, c.packageError, _addError}.nonNulls;
+    final toolbar = _toolbar(touch);
+    // With very large text the buttons need a line of their own.
+    final beside =
+        MediaQuery.sizeOf(context).width >=
+        MediaQuery.textScalerOf(context).scale(touch ? 210 : 300);
     return PageSection(
       title: '方案库',
-      trailing: _toolbar(touch),
+      trailing: beside ? toolbar : const [],
       children: [
+        if (!beside) ActionBar(children: toolbar),
         SchemeFilters(
           controller: c,
           order: tagOrder,

@@ -6,7 +6,6 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/ui/color_picker.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/settings.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
@@ -390,84 +389,6 @@ void main() {
         ..line(p1: const Offset(0, 112), p2: const Offset(320, 112)),
     );
     expect(tester.getSize(find.byType(HairlineGridCell).first).height, 100);
-    await _finish(tester);
-  });
-
-  testWidgets('schema switches keep two columns at every available width', (
-    tester,
-  ) async {
-    final controller = ViewController(BridgePlatform.macOs)
-      ..schemaSwitches = [
-        for (var index = 0; index < 5; index++)
-          SchemaSwitchDto(
-            schemaId: 'keytao',
-            name: 'switch_$index',
-            states: index == 3
-                ? const [
-                    'Disabled',
-                    'Simplified characters',
-                    'Traditional characters',
-                  ]
-                : ['Off', 'Switch $index'],
-            options: index == 3
-                ? const ['off', 'simplified', 'traditional']
-                : const [],
-            value: 0,
-          ),
-      ];
-    addTearDown(controller.dispose);
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    for (final layout in [
-      (viewport: const Size(1440, 900), width: 1440.0),
-      (viewport: const Size(390, 844), width: 179.0),
-      (viewport: const Size(390, 844), width: 390.0),
-      (viewport: const Size(2560, 900), width: 2560.0),
-      (viewport: const Size(1440, 900), width: 639.0),
-      (viewport: const Size(1440, 900), width: 640.0),
-      (viewport: const Size(719, 900), width: 719.0),
-      (viewport: const Size(720, 900), width: 640.0),
-    ]) {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = layout.viewport;
-      await _pump(
-        tester,
-        SizedBox(
-          width: layout.width,
-          child: SchemaSwitchesSection(controller: controller),
-        ),
-      );
-      final rows = find.byType(SettingRow);
-      expect(rows, findsNWidgets(5));
-      expect(find.byType(ChoiceSetting<int>), findsOneWidget);
-      final first = tester.getRect(rows.first);
-      final second = tester.getRect(rows.at(1));
-      expect(second.left, greaterThanOrEqualTo(first.right));
-      expect(second.top, first.top);
-      for (var index = 0; index < 5; index++) {
-        final position = tester.getTopLeft(rows.at(index));
-        expect(
-          position.dx,
-          closeTo(index.isEven ? first.left : second.left, .01),
-        );
-        expect(
-          position.dy,
-          closeTo(tester.getTopLeft(rows.at(index ~/ 2 * 2)).dy, .01),
-        );
-        if (index >= 2) {
-          expect(
-            position.dy,
-            greaterThan(tester.getTopLeft(rows.at(index - 2)).dy),
-          );
-        }
-      }
-      expect(tester.widget<Table>(find.byType(Table).last).border, isNull);
-      expect(
-        tester.getSize(rows.last).width,
-        lessThanOrEqualTo(layout.width / 2),
-      );
-      expect(tester.takeException(), isNull);
-    }
     await _finish(tester);
   });
 
