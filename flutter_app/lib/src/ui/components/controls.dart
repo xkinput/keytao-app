@@ -54,7 +54,6 @@ class Pressable extends StatelessWidget {
     this.selected = false,
     this.role,
     this.container = true,
-    this.touchEnabled,
     this.autofocus = false,
     this.focusNode,
   });
@@ -73,9 +72,6 @@ class Pressable extends StatelessWidget {
   /// Whether this is a node of its own for screen readers. False inside a
   /// `Semantics` with `container: true` that adds something to it.
   final bool container;
-
-  /// Overrides whether Android touch probing treats this control as enabled.
-  final bool? touchEnabled;
   final bool autofocus;
   final FocusNode? focusNode;
 
@@ -118,307 +114,20 @@ class Pressable extends StatelessWidget {
       onPress: onPress,
       builder: build,
     );
-    return TouchSemantics(
+    return Semantics(
       container: container,
-      properties: SemanticsProperties(toggled: toggled, mixed: mixed),
-      child: TouchTarget(
-        enabled: touchEnabled ?? onPress != null,
-        child: tappable,
-      ),
+      toggled: toggled,
+      mixed: mixed,
+      child: tappable,
     );
   }
 }
 
 enum PressState { idle, hovered, pressed, disabled }
 
-/// Minimum Android touch target size, kept outside layout via [AndroidTouchScope].
-const _minTouchTarget = 48.0;
-
-bool _isAndroid(BuildContext context) =>
-    context.platformVariant == FPlatformVariant.android;
-
-/// Kept as zero while feature branches still call it; Android touch padding moved to the root probe.
+/// Kept as zero while feature branches still call it; touch controls use their
+/// drawn 44 px or larger bounds on Android and iOS alike.
 EdgeInsets touchSlop(BuildContext context) => EdgeInsets.zero;
-
-/// Root hit-test expander active on Android only, placed above the Navigator.
-///
-/// Gives every enabled [TouchTarget] a 2 px outer halo without adding pixels to
-/// layout, respecting clips, barriers and overlapping layers.
-class AndroidTouchScope extends SingleChildRenderObjectWidget {
-  const AndroidTouchScope({super.key, required super.child});
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderAndroidTouchScope();
-}
-
-class _RenderAndroidTouchScope extends RenderProxyBox {
-  static const _probes = [
-    Offset(-2, 0),
-    Offset(2, 0),
-    Offset(0, -2),
-    Offset(0, 2),
-    Offset(-2, -2),
-    Offset(2, -2),
-    Offset(-2, 2),
-    Offset(2, 2),
-  ];
-
-  static _RenderTouchMarker? _firstMarker(BoxHitTestResult result) {
-    for (final entry in result.path) {
-      if (entry.target case final _RenderTouchMarker marker) return marker;
-    }
-    return null;
-  }
-
-  /// True when [inner] is nested inside [outer] or painted on top of [outer] in
-  /// a common [RenderStack] where their bounds overlap (such as a button or
-  /// checkbox laid over a tappable row).
-  static bool _isOverlaidOn(RenderBox inner, RenderBox outer) {
-    if (identical(inner, outer)) return false;
-    final outerPath = <RenderObject>[];
-    for (RenderObject? cur = outer; cur != null; cur = cur.parent) {
-      outerPath.add(cur);
-    }
-    final outerSet = outerPath.toSet();
-    RenderObject? prevInner;
-    RenderObject? lca;
-    for (RenderObject? cur = inner; cur != null; cur = cur.parent) {
-      if (outerSet.contains(cur)) {
-        lca = cur;
-        break;
-      }
-      prevInner = cur;
-    }
-    if (lca == null) return false;
-    if (identical(lca, outer)) return true;
-    if (lca is! RenderStack || prevInner is! RenderBox) return false;
-    final outerIndex = outerPath.indexOf(lca);
-    if (outerIndex <= 0) return false;
-    final prevOuter = outerPath[outerIndex - 1];
-    if (prevOuter is! RenderBox) return false;
-    // prevInner must be painted after (above) prevOuter in the stack.
-    var above = false;
-    for (RenderBox? child = lca.childAfter(prevOuter);
-        child != null;
-        child = lca.childAfter(child)) {
-      if (identical(child, prevInner)) {
-        above = true;
-        break;
-      }
-    }
-    if (!above) return false;
-    final innerRect = inner.localToGlobal(Offset.zero, ancestor: lca) & inner.size;
-    final outerRect = outer.localToGlobal(Offset.zero, ancestor: lca) & outer.size;
-    return innerRect.overlaps(outerRect);
-  }
-
-  @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final child = this.child;
-    if (child == null || !size.contains(position)) return false;
-
-    final normal = BoxHitTestResult();
-    final normalHit = child.hitTest(normal, position: position);
-    final hitMarker = _firstMarker(normal);
-
-    var bestMarker = hitMarker;
-    Offset? bestDelta;
-    for (final delta in _probes) {
-      final probePos = position + delta;
-      if (!size.contains(probePos)) continue;
-      final probe = BoxHitTestResult();
-      if (!child.hitTest(probe, position: probePos)) continue;
-      final marker = _firstMarker(probe);
-      if (marker == null || !marker.enabled) continue;
-      if (bestMarker == null || _isOverlaidOn(marker, bestMarker)) {
-        bestMarker = marker;
-        bestDelta = delta;
-      }
-    }
-    if (bestDelta != null) {
-      final matched = result.addWithPaintOffset(
-        offset: -bestDelta,
-        position: position,
-        hitTest: (r, pos) => child.hitTest(r, position: pos),
-      );
-      if (matched) {
-        result.add(BoxHitTestEntry(this, position));
-        return true;
-      }
-    }
-
-    if (normalHit) {
-      child.hitTest(result, position: position);
-      result.add(BoxHitTestEntry(this, position));
-      return true;
-    }
-    if (hitTestSelf(position)) {
-      result.add(BoxHitTestEntry(this, position));
-      return true;
-    }
-    return false;
-  }
-}
-
-/// Marks a control that takes touch so [AndroidTouchScope] can expand its hit
-/// area by 2 px on Android. No-op on other platforms.
-class TouchTarget extends StatelessWidget {
-  const TouchTarget({super.key, required this.enabled, required this.child});
-
-  final bool enabled;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) =>
-      _isAndroid(context) ? _TouchMarker(enabled: enabled, child: child) : child;
-}
-
-class _TouchMarker extends SingleChildRenderObjectWidget {
-  const _TouchMarker({required this.enabled, required super.child});
-
-  final bool enabled;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderTouchMarker(enabled: enabled);
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    _RenderTouchMarker renderObject,
-  ) => renderObject.enabled = enabled;
-}
-
-class _RenderTouchMarker extends RenderProxyBox {
-  _RenderTouchMarker({required this.enabled});
-
-  bool enabled;
-
-  @override
-  bool hitTestSelf(Offset position) => true;
-}
-
-/// Owns a control's semantics node and reports at least 48x48 [semanticBounds]
-/// on Android without changing layout size.
-class TouchSemantics extends StatelessWidget {
-  const TouchSemantics({
-    super.key,
-    this.properties = const SemanticsProperties(),
-    this.container = true,
-    this.mergeDescendants = false,
-    required this.child,
-  });
-
-  final SemanticsProperties properties;
-  final bool container;
-  final bool mergeDescendants;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final ownsNode = container || mergeDescendants;
-    if (!_isAndroid(context) || !ownsNode) {
-      final semantics = Semantics.fromProperties(
-        container: container,
-        properties: properties,
-        child: child,
-      );
-      return mergeDescendants ? MergeSemantics(child: semantics) : semantics;
-    }
-    return _AndroidTouchSemantics(
-      properties: properties,
-      container: container,
-      mergeDescendants: mergeDescendants,
-      child: child,
-    );
-  }
-}
-
-class _AndroidTouchSemantics extends SingleChildRenderObjectWidget {
-  const _AndroidTouchSemantics({
-    required this.properties,
-    required this.container,
-    required this.mergeDescendants,
-    required super.child,
-  });
-
-  final SemanticsProperties properties;
-  final bool container;
-  final bool mergeDescendants;
-
-  TextDirection? _textDirection(BuildContext context) {
-    if (properties.textDirection case final dir?) return dir;
-    final needsTextDirection =
-        properties.label != null ||
-        properties.attributedLabel != null ||
-        properties.value != null ||
-        properties.attributedValue != null ||
-        properties.hint != null ||
-        properties.attributedHint != null ||
-        properties.tooltip != null ||
-        properties.increasedValue != null ||
-        properties.attributedIncreasedValue != null ||
-        properties.decreasedValue != null ||
-        properties.attributedDecreasedValue != null;
-    return needsTextDirection ? Directionality.maybeOf(context) : null;
-  }
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderAndroidTouchSemantics(
-        mergeDescendants,
-        properties: properties,
-        container: container,
-        textDirection: _textDirection(context),
-      );
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    _RenderAndroidTouchSemantics renderObject,
-  ) {
-    renderObject
-      ..container = container
-      ..mergeDescendants = mergeDescendants
-      ..properties = properties
-      ..textDirection = _textDirection(context);
-  }
-}
-
-class _RenderAndroidTouchSemantics extends RenderSemanticsAnnotations {
-  _RenderAndroidTouchSemantics(
-    this._mergeDescendants, {
-    required super.properties,
-    super.container,
-    super.textDirection,
-  });
-
-  bool _mergeDescendants;
-  set mergeDescendants(bool value) {
-    if (value == _mergeDescendants) return;
-    _mergeDescendants = value;
-    markNeedsSemanticsUpdate();
-  }
-
-  @override
-  Rect get semanticBounds {
-    if (size.isEmpty) return super.semanticBounds;
-    final dx = math.max(0.0, (_minTouchTarget - size.width) / 2);
-    final dy = math.max(0.0, (_minTouchTarget - size.height) / 2);
-    return Rect.fromLTRB(-dx, -dy, size.width + dx, size.height + dy);
-  }
-
-  @override
-  void describeSemanticsConfiguration(SemanticsConfiguration config) {
-    super.describeSemanticsConfiguration(config);
-    if (_mergeDescendants) {
-      config
-        ..isSemanticBoundary = true
-        ..isMergingSemanticsOfDescendants = true;
-    }
-  }
-}
 
 enum ButtonRank {
   /// The main action. At most one per section or card.
@@ -662,7 +371,8 @@ class AppIconButton extends StatelessWidget {
     final size = tiny ? 24.0 : density.control;
     final iconSize = small ? AppIconSize.small : AppIconSize.normal;
     // One node with the long press of the tooltip.
-    return TouchSemantics(
+    return Semantics(
+      container: true,
       child: FTooltip(
         // A long press on a button with a menu opens the menu.
         longPress: expanded == null ? null : false,
@@ -770,19 +480,17 @@ class _AppSwitchState extends State<AppSwitch> {
     final thumb = touch ? (value ? 24.0 : 20.0) : 16.0;
     final inset = (size.height - thumb) / 2;
     final duration = AppMotion.of(context, AppMotion.mid);
-    return TouchSemantics(
-      properties: SemanticsProperties(
-        toggled: value,
-        label: _held ? label : null,
-        enabled: _held ? false : null,
-        focused: _held ? true : null,
-      ),
+    return Semantics(
+      container: true,
+      toggled: value,
+      label: _held ? label : null,
+      enabled: _held ? false : null,
+      focused: _held ? true : null,
       child: ExcludeSemantics(
         excluding: _held,
         child: Pressable(
           label: label,
           container: false,
-          touchEnabled: onChanged != null,
           button: false,
           bounce: false,
           radius: AppRadius.full,

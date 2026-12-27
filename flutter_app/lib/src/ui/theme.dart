@@ -6,7 +6,6 @@ import 'package:forui/forui.dart';
 import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import 'app_icons.dart';
-import 'components/controls.dart' show AndroidTouchScope;
 import 'components/overlays.dart' show ToastHost;
 import 'theme/palette.dart';
 import 'theme_reveal.dart';
@@ -311,10 +310,7 @@ class KeyTaoTheme extends StatelessWidget {
         theme: material,
         themeAnimationStyle: AnimationStyle.noAnimation,
         builder: (context, child) {
-          Widget host = ToastHost(child: FToaster(child: child!));
-          if (platform == BridgePlatform.android) {
-            host = AndroidTouchScope(child: host);
-          }
+          final host = ToastHost(child: FToaster(child: child!));
           Widget body = ThemeReveal(
             brightness: brightness,
             child: FTheme(

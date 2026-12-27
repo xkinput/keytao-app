@@ -4,8 +4,7 @@ library;
 export '../theme/breakpoints.dart';
 export '../theme/palette.dart';
 export '../theme/tokens.dart';
-export 'controls.dart'
-    hide AndroidTouchScope, TouchSemantics, TouchTarget, focusRing, touchSlop;
+export 'controls.dart' hide focusRing, touchSlop;
 export 'fields.dart' hide paintBar;
 export 'logo.dart' show AppLogo;
 export 'masonry.dart' show Masonry;

@@ -562,20 +562,10 @@ void main() {
         expect(size.shortestSide, greaterThanOrEqualTo(44), reason: '$target');
         expect(
           tester.getSemantics(target).rect.shortestSide,
-          greaterThanOrEqualTo(48),
+          greaterThanOrEqualTo(44),
           reason: '$target semantics',
         );
       }
-      // 0.5 px inside the outer 48 area of the checkbox toggles selection.
-      final tick = tester.getRect(find.bySemanticsLabel('选择 词0'));
-      await tester.tapAt(tick.topCenter + const Offset(0, -1.5));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(
-        tester.getSemantics(find.bySemanticsLabel('选择 词0')),
-        isSemantics(isChecked: true),
-      );
-      await tester.tapAt(tick.topCenter + const Offset(0, -1.5));
-      await tester.pump(const Duration(milliseconds: 300));
       // The long press for the tooltip has no node of its own without a name.
       expect(
         tester.getSemantics(find.bySemanticsLabel('删除 词0')),

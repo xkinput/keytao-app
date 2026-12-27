@@ -8,7 +8,6 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/components/controls.dart' show AndroidTouchScope;
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -338,10 +337,9 @@ void main() {
       expect(box.height, 44);
       expect(
         tester.getSemantics(find.byType(AppSelect<int>)).rect.height,
-        greaterThanOrEqualTo(48),
+        greaterThanOrEqualTo(44),
       );
-      // Tapping 0.5 px inside the outer 48 px area opens the sheet.
-      await tester.tapAt(box.topCenter + const Offset(0, -1.5));
+      await tester.tapAt(box.topCenter + const Offset(0, .5));
       await tester.pumpAndSettle();
       expect(find.text('候选个数'), findsOneWidget);
       expect(
@@ -849,7 +847,7 @@ void main() {
         ),
       ),
     );
-    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
     Rect box(Widget of) => tester.getRect(find.byWidget(of));
     expect(box(search).height, 44);
     // The button that empties it moves nothing.
@@ -860,7 +858,7 @@ void main() {
       expect(box(control).height, greaterThanOrEqualTo(44));
     }
 
-    // Every control's owning semantics node is at least 48x48 on Android.
+    // Every control's owning semantics node is at least 44x44 on Android.
     for (final (name, finder) in <(String, Finder)>[
       ('search', find.byWidget(search)),
       ('found', find.byWidget(found)),
@@ -870,29 +868,30 @@ void main() {
       ('segment-a', find.bySemanticsLabel('横排')),
       ('segment-b', find.bySemanticsLabel('竖排')),
       ('slider', find.byWidget(slider)),
-      for (final control in rest) ('${control.runtimeType}', find.byWidget(control)),
+      for (final control in rest)
+        ('${control.runtimeType}', find.byWidget(control)),
     ]) {
       final node = tester.getSemantics(finder);
       expect(
         node.rect.width,
-        greaterThanOrEqualTo(48),
+        greaterThanOrEqualTo(44),
         reason: '$name semantics width (rect=${node.rect})',
       );
       expect(
         node.rect.height,
-        greaterThanOrEqualTo(48),
+        greaterThanOrEqualTo(44),
         reason: '$name semantics height (rect=${node.rect})',
       );
     }
 
-    // 0.5 px inside the outer 48 area (1.5 px outside the 44 box) works.
-    for (final (dy, name) in [(-1.5, 'b'), (45.5, 'b')]) {
+    // Taps inside the drawn 44 px area work; nothing outside reacts.
+    for (final (dy, name) in [(.5, 'b'), (43.5, 'b')]) {
       final place = tester.getRect(find.bySemanticsLabel('竖排'));
       await tester.tapAt(Offset(place.center.dx, box(segments).top + dy));
       expect(chosen.last, name);
     }
     expect(chosen, hasLength(2));
-    for (final (field, dy) in [(search, -1.5), (found, 45.5)]) {
+    for (final (field, dy) in [(search, .5), (found, 43.5)]) {
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pump();
       await tester.tapAt(box(field).topCenter + Offset(0, dy));
@@ -912,7 +911,7 @@ void main() {
     }
     final track = tester.getRect(find.byType(Slider));
     expect(track.height, 44);
-    await tester.tapAt(track.topRight + const Offset(-1, -1.5));
+    await tester.tapAt(track.topRight + const Offset(-1, .5));
     expect(dragged.last, 32);
     await tester.pumpAndSettle();
     handle.dispose();
@@ -2171,9 +2170,9 @@ void main() {
     expect(android.button.size, const Size(44, 44));
     expect(
       tester.getSemantics(find.bySemanticsLabel('播放下一步')).rect.size,
-      const Size(48, 48),
+      const Size(44, 44),
     );
-    await tester.tapAt(android.button.topRight + const Offset(1.5, -1.5));
+    await tester.tapAt(android.button.topRight + const Offset(-.5, .5));
     await tester.pump(const Duration(milliseconds: 300));
     expect(played, 1);
     expect(android.dots.top - android.stage.top, ios.dots.top - ios.stage.top);
@@ -2291,7 +2290,7 @@ void main() {
     await open;
     expect(find.byType(DialogPane), findsNothing);
 
-    // Android sheet: 44 px layout, 48 px touch target & semantics.
+    // Android sheet: 44 px layout, touch target and semantics, matching iOS.
     window(tester, const Size(390, 844));
     await show(
       tester,
@@ -2326,12 +2325,12 @@ void main() {
     expect(sheetClose.size, const Size(44, 44));
     expect(
       tester.getSemantics(find.bySemanticsLabel('关闭')).rect.size,
-      const Size(48, 48),
+      const Size(44, 44),
     );
     expect(sheetIcon.top - sheet.top, closeTo(26, .5));
     expect(sheet.right - sheetIcon.right, closeTo(16, .5));
-    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-    await tester.tapAt(sheetClose.topRight + const Offset(1.5, -1.5));
+    await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+    await tester.tapAt(sheetClose.topRight + const Offset(-.5, .5));
     await tester.pumpAndSettle();
     await open;
     expect(sheetClosed, 1);
@@ -2735,7 +2734,6 @@ void main() {
       >
       measure(BridgePlatform platform) async {
         window(tester, const Size(390, 844));
-        final android = platform == BridgePlatform.android;
         late BuildContext host;
         await show(
           tester,
@@ -2813,9 +2811,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        if (android) {
-          await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-        }
+        await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
         final section = tester.getRect(find.byType(PageSection));
         final banner = tester.getRect(find.byType(NoticeBanner));
         final card = tester.getRect(find.byType(AppCard));
@@ -3079,509 +3075,82 @@ void main() {
     },
   );
 
-  group('Android root touch probe without layout slop', () {
-    /// Taps 0.5 px inside every edge and corner of the 48x48 (or width x 48)
-    /// touch area around [rect] and returns how many taps hit.
-    List<Offset> eightOuterProbes(Rect rect) {
-      final dx = rect.width < 48 ? (48 - rect.width) / 2 : 0.0;
-      final dy = rect.height < 48 ? (48 - rect.height) / 2 : 0.0;
-      final touch = Rect.fromLTRB(
-        rect.left - dx,
-        rect.top - dy,
-        rect.right + dx,
-        rect.bottom + dy,
-      );
-      return [
-        Offset(touch.center.dx, touch.top + 0.5),
-        Offset(touch.center.dx, touch.bottom - 0.5),
-        Offset(touch.left + 0.5, touch.center.dy),
-        Offset(touch.right - 0.5, touch.center.dy),
-        Offset(touch.left + 0.5, touch.top + 0.5),
-        Offset(touch.right - 0.5, touch.top + 0.5),
-        Offset(touch.left + 0.5, touch.bottom - 0.5),
-        Offset(touch.right - 0.5, touch.bottom - 0.5),
-      ];
-    }
-
+  group('Android 44 px touch targets without probing', () {
     testWidgets(
-      'all 8 edges and corners of 48 area work in headers, bars, rows, wraps, scroll edges, RTL and scale 2.0',
+      'nothing outside drawn controls reacts, lists scroll flush below buttons, and tooltips meet 44x44',
       (tester) async {
-        Future<void> probeAll({
-          required Widget child,
-          required Finder target,
-          required int Function() count,
-          double scale = 1.0,
-          TextDirection direction = TextDirection.ltr,
-          Size view = const Size(390, 844),
-        }) async {
-          window(tester, view);
-          tester.platformDispatcher.textScaleFactorTestValue = scale;
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await show(
-            tester,
-            platform: BridgePlatform.android,
-            Directionality(textDirection: direction, child: child),
-          );
-          await tester.pumpAndSettle();
-          final rect = tester.getRect(target);
-          final before = count();
-          final probes = eightOuterProbes(rect);
-          for (final point in probes) {
-            await tester.tapAt(point);
-            await tester.pump();
-          }
-          expect(
-            count() - before,
-            probes.length,
-            reason: 'all 8 edge/corner probes on $rect (scale=$scale, $direction)',
-          );
-          await tester.pump(const Duration(milliseconds: 300));
-          await tester.pumpAndSettle();
-        }
+        final handle = tester.ensureSemantics();
+        window(tester, const Size(390, 844));
 
-        // SectionHeader.trailing (icon button & text button)
-        var secIconTaps = 0;
-        await probeAll(
-          child: SizedBox(
-            width: 358,
-            child: SectionHeader(
-              title: '标题',
-              trailing: [
-                AppIconButton(
-                  AppIcons.refresh,
-                  key: const ValueKey('sh-icon'),
-                  label: '刷新',
-                  onPress: () => secIconTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('sh-icon')),
-          count: () => secIconTaps,
-        );
-
-        var secBtnTaps = 0;
-        await probeAll(
-          child: SizedBox(
-            width: 358,
-            child: SectionHeader(
-              title: '标题',
-              trailing: [
-                AppButton(
-                  '操作',
-                  key: const ValueKey('sh-btn'),
-                  onPress: () => secBtnTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('sh-btn')),
-          count: () => secBtnTaps,
-        );
-
-        // First and last button of an ActionBar
-        var firstTaps = 0, lastTaps = 0;
-        await probeAll(
-          child: SizedBox(
-            width: 358,
-            child: ActionBar(
-              children: [
-                AppIconButton(
-                  AppIcons.refresh,
-                  key: const ValueKey('ab-first'),
-                  label: '首',
-                  onPress: () => firstTaps++,
-                ),
-                AppButton('中', onPress: () {}),
-                AppIconButton(
-                  AppIcons.dots,
-                  key: const ValueKey('ab-last'),
-                  label: '尾',
-                  onPress: () => lastTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('ab-first')),
-          count: () => firstTaps,
-        );
-        for (final point in eightOuterProbes(
-          tester.getRect(find.byKey(const ValueKey('ab-last'))),
-        )) {
-          await tester.tapAt(point);
-          await tester.pump();
-        }
-        expect(lastTaps, 8);
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.pumpAndSettle();
-
-        // Tight Row
-        var tightTaps = 0;
-        await probeAll(
-          child: Row(
+        // Finding 1: two buttons 2 px apart — tapping in the 2 px gap hits neither.
+        var a = 0, b = 0;
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          Row(
             mainAxisSize: MainAxisSize.min,
+            spacing: 2,
             children: [
               AppIconButton(
                 AppIcons.plus,
-                key: const ValueKey('tight-a'),
-                label: '加',
-                onPress: () => tightTaps++,
+                key: const ValueKey('gap-a'),
+                label: '甲',
+                onPress: () => a++,
+              ),
+              AppIconButton(
+                AppIcons.minus,
+                key: const ValueKey('gap-b'),
+                label: '乙',
+                onPress: () => b++,
               ),
             ],
           ),
-          target: find.byKey(const ValueKey('tight-a')),
-          count: () => tightTaps,
         );
+        final ra = tester.getRect(find.byKey(const ValueKey('gap-a')));
+        final rb = tester.getRect(find.byKey(const ValueKey('gap-b')));
+        await tester.tapAt(Offset(rb.left - 0.5, rb.center.dy));
+        await tester.tapAt(Offset(ra.right + 0.5, ra.center.dy));
+        expect((a, b), (0, 0));
 
-        // Wrapped second line
-        var wrappedTaps = 0;
-        await probeAll(
-          child: SizedBox(
-            width: 140,
-            child: ActionBar(
-              children: [
-                AppButton('第一行很长的按钮', onPress: () {}),
-                AppIconButton(
-                  AppIcons.refresh,
-                  key: const ValueKey('wrap-line2'),
-                  label: '二行',
-                  onPress: () => wrappedTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('wrap-line2')),
-          count: () => wrappedTaps,
-        );
-
-        // Edge of a scroll view (zero padding around button at top-left)
-        var scrollEdgeTaps = 0;
-        await probeAll(
-          child: SizedBox(
-            width: 200,
-            height: 160,
-            child: SingleChildScrollView(
-              child: Align(
-                alignment: Alignment.topLeft,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AppIconButton(
-                      AppIcons.refresh,
-                      key: const ValueKey('scroll-edge'),
-                      label: '边',
-                      onPress: () => scrollEdgeTaps++,
-                    ),
-                    const SizedBox(height: 300),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          target: find.byKey(const ValueKey('scroll-edge')),
-          count: () => scrollEdgeTaps,
-        );
-
-        // Text scale 2.0
-        var scaleTaps = 0;
-        await probeAll(
-          scale: 2.0,
-          view: const Size(320, 844),
-          child: SizedBox(
-            width: 288,
-            child: SectionHeader(
-              title: '缩放标题',
-              trailing: [
-                AppIconButton(
-                  AppIcons.refresh,
-                  key: const ValueKey('scale2-icon'),
-                  label: '刷新',
-                  onPress: () => scaleTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('scale2-icon')),
-          count: () => scaleTaps,
-        );
-
-        // Right-to-left
-        var rtlTaps = 0;
-        await probeAll(
-          direction: TextDirection.rtl,
-          child: SizedBox(
-            width: 358,
-            child: SectionHeader(
-              title: 'RTL',
-              trailing: [
-                AppIconButton(
-                  AppIcons.refresh,
-                  key: const ValueKey('rtl-icon'),
-                  label: '刷新',
-                  onPress: () => rtlTaps++,
-                ),
-              ],
-            ),
-          ),
-          target: find.byKey(const ValueKey('rtl-icon')),
-          count: () => rtlTaps,
-        );
-      },
-    );
-
-    testWidgets('control under open dialog does not react to probes', (
-      tester,
-    ) async {
-      window(tester, const Size(390, 844));
-      var behindTaps = 0;
-      late BuildContext host;
-      await show(
-        tester,
-        platform: BridgePlatform.android,
-        Builder(
-          builder: (context) {
-            host = context;
-            return AppIconButton(
-              AppIcons.refresh,
-              key: const ValueKey('behind-btn'),
-              label: '后面按钮',
-              onPress: () => behindTaps++,
-            );
-          },
-        ),
-      );
-      final behindRect = tester.getRect(find.byKey(const ValueKey('behind-btn')));
-      final open = showAppDialog<void>(
-        host,
-        dismissible: false,
-        builder: (context) => DialogPane(
-          title: '弹窗',
-          actions: [AppButton('关闭', onPress: () => Navigator.pop(context))],
-          child: const Text('内容'),
-        ),
-      );
-      await tester.pumpAndSettle();
-      for (final point in [behindRect.center, ...eightOuterProbes(behindRect)]) {
-        await tester.tapAt(point);
-        await tester.pump();
-      }
-      expect(behindTaps, 0);
-      Navigator.pop(host);
-      await tester.pumpAndSettle();
-      await open;
-    });
-
-    testWidgets(
-      'adjacent controls 4 px and 0 px apart keep their own ground, disabled does not steal from enabled',
-      (tester) async {
-        window(tester, const Size(390, 844));
-        for (final gap in const [4.0, 0.0]) {
-          var a = 0, b = 0;
-          await show(
-            tester,
-            platform: BridgePlatform.android,
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: gap,
-              children: [
-                AppIconButton(
-                  AppIcons.plus,
-                  key: const ValueKey('adj-a'),
-                  label: '甲',
-                  onPress: () => a++,
-                ),
-                AppIconButton(
-                  AppIcons.minus,
-                  key: const ValueKey('adj-b'),
-                  label: '乙',
-                  onPress: () => b++,
-                ),
-              ],
-            ),
-          );
-          final ra = tester.getRect(find.byKey(const ValueKey('adj-a')));
-          final rb = tester.getRect(find.byKey(const ValueKey('adj-b')));
-          if (gap == 4.0) {
-            await tester.tapAt(Offset(ra.right + 1.5, ra.center.dy));
-            await tester.tapAt(Offset(rb.left - 1.5, rb.center.dy));
-          } else {
-            await tester.tapAt(Offset(ra.right - 0.5, ra.center.dy));
-            await tester.tapAt(Offset(rb.left + 0.5, rb.center.dy));
-          }
-          expect(a, 1, reason: 'gap=$gap left control');
-          expect(b, 1, reason: 'gap=$gap right control');
-        }
-
-        // Disabled beside enabled at 0 px and 4 px:
-        for (final gap in const [0.0, 4.0]) {
-          var enabledTaps = 0;
-          await show(
-            tester,
-            platform: BridgePlatform.android,
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: gap,
-              children: [
-                const AppIconButton(
-                  AppIcons.plus,
-                  key: ValueKey('dis-a'),
-                  label: '禁用',
-                  onPress: null,
-                ),
-                AppIconButton(
-                  AppIcons.minus,
-                  key: const ValueKey('en-b'),
-                  label: '可用',
-                  onPress: () => enabledTaps++,
-                ),
-              ],
-            ),
-          );
-          final rDis = tester.getRect(find.byKey(const ValueKey('dis-a')));
-          final rEn = tester.getRect(find.byKey(const ValueKey('en-b')));
-          // Inside disabled control: must NOT trigger enabled neighbor.
-          await tester.tapAt(Offset(rDis.right - 0.5, rDis.center.dy));
-          expect(enabledTaps, 0, reason: 'gap=$gap inside disabled');
-          // 1.5 px left of enabled (for gap=4) or 0.5 px inside (for gap=0): hits enabled.
-          await tester.tapAt(
-            Offset(gap == 4.0 ? rEn.left - 1.5 : rEn.left + 0.5, rEn.center.dy),
-          );
-          expect(enabledTaps, 1, reason: 'gap=$gap enabled target');
-        }
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.pumpAndSettle();
-      },
-    );
-
-    testWidgets('nested button inside a tappable row wins in its outer 2 px', (
-      tester,
-    ) async {
-      window(tester, const Size(390, 844));
-      var rowTaps = 0, btnTaps = 0;
-      await show(
-        tester,
-        platform: BridgePlatform.android,
-        SizedBox(
-          width: 358,
-          child: Pressable(
-            label: '整行',
-            onPress: () => rowTaps++,
-            builder: (context, _) => Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  const Expanded(child: Text('项目名称')),
-                  AppIconButton(
-                    AppIcons.trash,
-                    key: const ValueKey('nested-del'),
-                    label: '删除',
-                    onPress: () => btnTaps++,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-      final btn = tester.getRect(find.byKey(const ValueKey('nested-del')));
-      for (final point in eightOuterProbes(btn)) {
-        await tester.tapAt(point);
-        await tester.pump();
-      }
-      expect(btnTaps, 8);
-      expect(rowTaps, 0);
-
-      // Tapping away from the nested button still activates the row.
-      await tester.tap(find.text('项目名称'));
-      await tester.pumpAndSettle();
-      expect(rowTaps, 1);
-      expect(btnTaps, 8);
-
-      // Stack-layered row (as in user_word_row / dictionary_row):
-      // Positioned.fill(Pressable) behind a Row containing an AppIconButton.
-      var stackRowTaps = 0, stackBtnTaps = 0;
-      await show(
-        tester,
-        platform: BridgePlatform.android,
-        SizedBox(
-          width: 358,
-          height: 64,
-          child: Stack(
-            alignment: AlignmentDirectional.centerStart,
-            children: [
-              Positioned.fill(
-                child: Pressable(
-                  label: '堆叠整行',
-                  onPress: () => stackRowTaps++,
-                  builder: (_, _) => const SizedBox.expand(),
-                ),
-              ),
-              Row(
-                children: [
-                  const Expanded(
-                    child: IgnorePointer(child: Text('堆叠项目')),
-                  ),
-                  AppIconButton(
-                    AppIcons.trash,
-                    key: const ValueKey('stack-del'),
-                    label: '删除堆叠',
-                    onPress: () => stackBtnTaps++,
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-      final stackBtn = tester.getRect(find.byKey(const ValueKey('stack-del')));
-      for (final point in eightOuterProbes(stackBtn)) {
-        await tester.tapAt(point);
-        await tester.pump();
-      }
-      expect(stackBtnTaps, 8);
-      expect(stackRowTaps, 0);
-      await tester.tap(find.text('堆叠项目'));
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.pumpAndSettle();
-      expect(stackRowTaps, 1);
-      expect(stackBtnTaps, 8);
-    });
-
-    testWidgets(
-      'drag starting in outer 2 px of AppSlider works, and scroll starting beside a button works',
-      (tester) async {
-        window(tester, const Size(390, 844));
-        var value = 12.0;
+        // Finding 2: control behind a covering surface does not react to taps inside the cover.
+        var behind = 0;
         await show(
           tester,
           platform: BridgePlatform.android,
           SizedBox(
-            width: 300,
-            child: StatefulBuilder(
-              builder: (context, setState) => AppSlider(
-                label: '字号',
-                value: value,
-                min: 12,
-                max: 32,
-                onChanged: (next) => setState(() => value = next),
-              ),
+            width: 200,
+            height: 120,
+            child: Stack(
+              children: [
+                Positioned(
+                  left: 20,
+                  top: 40,
+                  child: AppButton(
+                    '后面',
+                    key: const ValueKey('covered-btn'),
+                    onPress: () => behind++,
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: 52,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {},
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ],
             ),
           ),
         );
-        final track = tester.getRect(find.byType(Slider));
-        expect(track.height, 44);
-        // Start drag 1.5 px above the slider left edge and drag right.
-        final gesture = await tester.startGesture(
-          Offset(track.left + 10, track.top - 1.5),
-        );
-        await tester.pump();
-        await gesture.moveTo(Offset(track.right - 10, track.top - 1.5));
-        await tester.pump();
-        await gesture.up();
-        await tester.pumpAndSettle();
-        expect(value, greaterThan(28));
+        final covered = tester.getRect(find.byKey(const ValueKey('covered-btn')));
+        await tester.tapAt(Offset(covered.center.dx, covered.top + 11));
+        expect(behind, 0);
 
-        // Scrolling that starts 1 px beside a button scrolls without pressing it.
+        // Finding 3: a ListView flush below a button scrolls from 1.5 px inside its top.
         var btnTaps = 0;
         final scroller = ScrollController();
         addTearDown(scroller.dispose);
@@ -3590,67 +3159,69 @@ void main() {
           platform: BridgePlatform.android,
           SizedBox(
             width: 358,
-            height: 200,
-            child: SingleChildScrollView(
-              controller: scroller,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const SizedBox(height: 24),
-                  AppButton(
-                    '不要误触',
-                    key: const ValueKey('scroll-btn'),
-                    onPress: () => btnTaps++,
+            height: 240,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AppButton(
+                  '上方按钮',
+                  key: const ValueKey('above-list'),
+                  onPress: () => btnTaps++,
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scroller,
+                    children: const [SizedBox(height: 600)],
                   ),
-                  const SizedBox(height: 600),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         );
-        final btn = tester.getRect(find.byKey(const ValueKey('scroll-btn')));
+        final above = tester.getRect(find.byKey(const ValueKey('above-list')));
         await tester.dragFrom(
-          Offset(btn.right + 1.0, btn.center.dy),
-          const Offset(0, -120),
+          Offset(above.center.dx, above.bottom + 1.5),
+          const Offset(0, -100),
         );
         await tester.pumpAndSettle();
-        expect(scroller.offset, greaterThan(50));
+        expect(scroller.offset, greaterThan(40));
         expect(btnTaps, 0);
-      },
-    );
 
-    testWidgets(
-      'non-Android platforms omit AndroidTouchScope and do not expand hit tests',
-      (tester) async {
-        for (final platform in const [
-          BridgePlatform.ios,
-          BridgePlatform.macOs,
-          BridgePlatform.windows,
-          BridgePlatform.linux,
-        ]) {
-          window(tester, const Size(390, 844));
-          var taps = 0;
-          await show(
-            tester,
-            platform: platform,
-            AppIconButton(
-              AppIcons.refresh,
-              key: ValueKey('plat-${platform.name}'),
-              label: '刷新',
-              onPress: () => taps++,
-            ),
-          );
-          expect(
-            find.byType(AndroidTouchScope),
-            findsNothing,
-            reason: '$platform omits AndroidTouchScope',
-          );
-          final rect = tester.getRect(
-            find.byKey(ValueKey('plat-${platform.name}')),
-          );
-          await tester.tapAt(Offset(rect.center.dx, rect.top - 1.5));
-          expect(taps, 0, reason: '$platform does not hit 1.5 px outside');
-        }
+        // Findings 4 & 5: FTooltip around AppButton and tightly clipped AppIconButton meet 44x44.
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s8,
+            children: [
+              FTooltip(
+                tipBuilder: (context, _) => const Text('在 GitHub 点 Star'),
+                child: AppButton(
+                  'Star',
+                  icon: AppIcons.star,
+                  onPress: () {},
+                ),
+              ),
+              ClipRect(
+                child: SizedBox.square(
+                  dimension: 44,
+                  child: AppIconButton(
+                    AppIcons.refresh,
+                    label: '裁剪刷新',
+                    onPress: () {},
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+        await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+        expect(
+          tester.getSemantics(find.byType(AppButton)).rect.height,
+          greaterThanOrEqualTo(44),
+        );
+        handle.dispose();
       },
     );
 

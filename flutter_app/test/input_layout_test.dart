@@ -488,11 +488,8 @@ void main() {
     expect(c.actions, ['charset:2']);
   });
 
-  for (final (platform, touchHeight) in [
-    (BridgePlatform.ios, 44.0),
-    (BridgePlatform.android, 48.0),
-  ]) {
-    testWidgets('${platform.name} has $touchHeight to touch', (tester) async {
+  for (final platform in const [BridgePlatform.ios, BridgePlatform.android]) {
+    testWidgets('${platform.name} has 44 to touch', (tester) async {
       final semantics = tester.ensureSemantics();
       final c = _Controller(platform)
         ..wanxiangGrammar = WanxiangGrammarStatusDto(
@@ -513,8 +510,11 @@ void main() {
       for (final version in versions.evaluate()) {
         expect(version.size!.height, greaterThanOrEqualTo(44));
         expect(
-          tester.getSemantics(find.byElementPredicate((e) => e == version)).rect.height,
-          greaterThanOrEqualTo(touchHeight),
+          tester
+              .getSemantics(find.byElementPredicate((e) => e == version))
+              .rect
+              .height,
+          greaterThanOrEqualTo(44),
         );
       }
 
@@ -523,10 +523,9 @@ void main() {
       expect(field.height, 44);
       expect(
         tester.getSemantics(fieldFinder).rect.height,
-        greaterThanOrEqualTo(touchHeight),
+        greaterThanOrEqualTo(44),
       );
-      final dy = platform == BridgePlatform.android ? -1.5 : .5;
-      await tester.tapAt(field.topCenter + Offset(0, dy));
+      await tester.tapAt(field.topCenter + const Offset(0, .5));
       await settle(tester);
       expect(tester.testTextInput.isVisible, isTrue);
       semantics.dispose();

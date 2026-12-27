@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/semantics.dart'
-    show SemanticsProperties, SemanticsValidationResult;
+import 'package:flutter/semantics.dart' show SemanticsValidationResult;
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
@@ -170,16 +169,13 @@ class _AppTextFieldState extends State<AppTextField> {
       label: widget.hideLabel ? null : label,
       note: widget.note,
       error: error,
-      child: TouchSemantics(
-        properties: SemanticsProperties(
-          label: label,
-          validationResult: error == null
-              ? SemanticsValidationResult.none
-              : SemanticsValidationResult.invalid,
-        ),
-        child: TouchTarget(
-          enabled: widget.enabled,
-          child: FTextField(
+      child: Semantics(
+        container: true,
+        label: label,
+        validationResult: error == null
+            ? SemanticsValidationResult.none
+            : SemanticsValidationResult.invalid,
+        child: FTextField(
           control: FTextFieldControl.managed(
             controller: controller,
             onChange: _changed,
@@ -270,7 +266,6 @@ class _AppTextFieldState extends State<AppTextField> {
                   }
                   onSubmitted(controller.text);
                 },
-          ),
         ),
       ),
     );
@@ -541,13 +536,10 @@ class _AppSliderState extends State<AppSlider> {
             ],
           ),
         ),
-        TouchSemantics(
-          properties: SemanticsProperties(
+        MergeSemantics(
+          child: Semantics(
+            container: true,
             label: widget.semanticsLabel ?? widget.label,
-          ),
-          mergeDescendants: true,
-          child: TouchTarget(
-            enabled: !off,
             child: FFocusedOutline(
               focused: _focus.hasFocus,
               style: focusRing(context, AppRadius.sm),
