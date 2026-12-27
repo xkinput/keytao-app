@@ -42,8 +42,10 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
     preview =
         preview ||
         _previews.contains(type) ||
-        // What a stage shows, scaled to fit.
+        // What a stage shows, scaled to fit. A segment in its bar scales its
+        // name too.
         type == 'FittedBox' &&
+            (element.widget as FittedBox).child is ConstrainedBox &&
             element.findAncestorWidgetOfExactType<PreviewStage>() != null &&
             element.findAncestorWidgetOfExactType<LoadingPulse>() == null;
     if (element is RenderObjectElement) {
