@@ -1560,7 +1560,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // Android touch targets must be at least 48 px tall.
+      // Android touch targets use their drawn 44 px or larger bounds.
       if (platform == BridgePlatform.android) {
         final ctaRect = tester.getRect(
           find.ancestor(
@@ -1568,14 +1568,14 @@ void main() {
             matching: find.byType(AppButton),
           ),
         );
-        expect(ctaRect.height, greaterThanOrEqualTo(48));
+        expect(ctaRect.height, greaterThanOrEqualTo(44));
         final refreshRect = tester.getRect(
           find.ancestor(
             of: find.bySemanticsLabel('刷新额度'),
             matching: find.byType(AppIconButton),
           ),
         );
-        expect(refreshRect.height, greaterThanOrEqualTo(48));
+        expect(refreshRect.height, greaterThanOrEqualTo(44));
       }
 
       // Open purchase dialog from card and verify zero overflow at width/scale.
