@@ -6,6 +6,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/onboarding.dart';
 import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -114,7 +115,7 @@ void main() {
     ]) {
       final nav = find.byKey(ValueKey('setup-nav-${step.name}'));
       expect(
-        tester.widget<FButton>(nav).semanticsLabel,
+        tester.widget<Pressable>(nav).label,
         contains(done ? '已完成' : '待完成'),
       );
       expect(

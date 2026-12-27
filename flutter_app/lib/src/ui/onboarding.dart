@@ -1,1 +1,1 @@
-export 'features/account/onboarding.dart';
+export 'features/onboarding/onboarding_page.dart';

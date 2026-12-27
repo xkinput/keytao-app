@@ -5,6 +5,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/status.dart' show Spinner;
 import '../../progress.dart' show showsActiveDeploySteps;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart';
@@ -132,24 +133,31 @@ class DesktopSettings extends StatelessWidget {
 
   Widget _deployResult() => SettingGroup(
     title: '部署结果',
-    children: [
-      for (final step in controller.deploySteps)
-        SettingTile(
-          label: step.message,
-          leading: Builder(
-            builder: (context) {
-              final palette = AppPalette.of(context);
-              final (icon, color) = switch (step.state) {
-                DeployStepState.ok => (AppIcons.circleCheck, palette.success),
-                DeployStepState.failed => (AppIcons.circleX, palette.error),
-                DeployStepState.neutral => (AppIcons.refresh, palette.muted),
-              };
-              return Icon(icon, size: AppIconSize.normal, color: color);
-            },
-          ),
-        ),
-    ],
+    children: [for (final step in controller.deploySteps) DeployStepTile(step)],
   );
+}
+
+/// One line of the result of a deployment.
+class DeployStepTile extends StatelessWidget {
+  const DeployStepTile(this.step, {super.key, this.running = false});
+  final DeployStep step;
+  final bool running;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final (icon, color) = switch (step.state) {
+      DeployStepState.ok => (AppIcons.circleCheck, palette.success),
+      DeployStepState.failed => (AppIcons.circleX, palette.error),
+      DeployStepState.neutral => (AppIcons.refresh, palette.muted),
+    };
+    return SettingTile(
+      label: step.message,
+      leading: running
+          ? const Spinner(size: AppIconSize.normal)
+          : Icon(icon, size: AppIconSize.normal, color: color),
+    );
+  }
 }
 
 /// 减少动画, on a desktop and on the phone page 系统与应用.
