@@ -54,6 +54,7 @@ class Pressable extends StatelessWidget {
     this.selected = false,
     this.role,
     this.container = true,
+    this.touchEnabled,
     this.autofocus = false,
     this.focusNode,
   });
@@ -72,6 +73,9 @@ class Pressable extends StatelessWidget {
   /// Whether this is a node of its own for screen readers. False inside a
   /// `Semantics` with `container: true` that adds something to it.
   final bool container;
+
+  /// Overrides whether Android touch probing treats this control as enabled.
+  final bool? touchEnabled;
   final bool autofocus;
   final FocusNode? focusNode;
 
@@ -114,151 +118,305 @@ class Pressable extends StatelessWidget {
       onPress: onPress,
       builder: build,
     );
-    return Semantics(
+    return TouchSemantics(
       container: container,
-      toggled: toggled,
-      mixed: mixed,
-      child: tappable,
+      properties: SemanticsProperties(toggled: toggled, mixed: mixed),
+      child: TouchTarget(
+        enabled: touchEnabled ?? onPress != null,
+        child: tappable,
+      ),
     );
   }
 }
 
 enum PressState { idle, hovered, pressed, disabled }
 
-/// Android asks for 48 to touch; the control stays 44 to see. Controls that are
-/// always wider than 48 need the vertical part only.
-EdgeInsets touchSlop(BuildContext context) =>
-    context.platformVariant == FPlatformVariant.android
-    ? const EdgeInsets.all(2)
-    : EdgeInsets.zero;
+/// Minimum Android touch target size, kept outside layout via [AndroidTouchScope].
+const _minTouchTarget = 48.0;
 
-/// Implemented by controls that add [touchSlop] around their drawn box on
-/// Android so containers can absorb it from one shared helper.
-abstract interface class SlopControl {
-  /// Whether the control carries touch slop on its left and right edges too.
-  bool get horizontalSlop;
-}
+bool _isAndroid(BuildContext context) =>
+    context.platformVariant == FPlatformVariant.android;
 
-/// The Android touch margin [widget] adds around its drawn box.
-EdgeInsets controlSlop(BuildContext context, Widget widget) {
-  final slop = touchSlop(context).top;
-  if (slop == 0) return EdgeInsets.zero;
-  if (widget case final SlopControl control) {
-    return control.horizontalSlop
-        ? EdgeInsets.all(slop)
-        : EdgeInsets.symmetric(vertical: slop);
-  }
-  if (widget is SingleChildRenderObjectWidget && widget.child != null) {
-    return controlSlop(context, widget.child!);
-  }
-  return EdgeInsets.zero;
-}
+/// Kept as zero while feature branches still call it; Android touch padding moved to the root probe.
+EdgeInsets touchSlop(BuildContext context) => EdgeInsets.zero;
 
-/// The largest vertical touch slop among [children].
-double rowSlop(BuildContext context, Iterable<Widget> children) {
-  var slop = 0.0;
-  for (final child in children) {
-    slop = math.max(slop, controlSlop(context, child).top);
-  }
-  return slop;
-}
-
-/// Trims [inset] of Android touch slop from [child]'s reported layout box while
-/// keeping [child] laid out at its full touch size.
-class TouchTrim extends SingleChildRenderObjectWidget {
-  const TouchTrim({super.key, required this.inset, required super.child});
-  final EdgeInsets inset;
+/// Root hit-test expander active on Android only, placed above the Navigator.
+///
+/// Gives every enabled [TouchTarget] a 2 px outer halo without adding pixels to
+/// layout, respecting clips, barriers and overlapping layers.
+class AndroidTouchScope extends SingleChildRenderObjectWidget {
+  const AndroidTouchScope({super.key, required super.child});
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderTouchTrim(inset);
-
-  @override
-  void updateRenderObject(BuildContext context, RenderObject renderObject) =>
-      (renderObject as _RenderTouchTrim).inset = inset;
+      _RenderAndroidTouchScope();
 }
 
-class _RenderTouchTrim extends RenderShiftedBox {
-  _RenderTouchTrim(this._inset) : super(null);
+class _RenderAndroidTouchScope extends RenderProxyBox {
+  static const _probes = [
+    Offset(-2, 0),
+    Offset(2, 0),
+    Offset(0, -2),
+    Offset(0, 2),
+    Offset(-2, -2),
+    Offset(2, -2),
+    Offset(-2, 2),
+    Offset(2, 2),
+  ];
 
-  EdgeInsets _inset;
-  set inset(EdgeInsets value) {
-    if (value == _inset) return;
-    _inset = value;
-    markNeedsLayout();
+  static _RenderTouchMarker? _firstMarker(BoxHitTestResult result) {
+    for (final entry in result.path) {
+      if (entry.target case final _RenderTouchMarker marker) return marker;
+    }
+    return null;
   }
 
-  @override
-  double computeMinIntrinsicWidth(double height) => math.max(
-    0,
-    super.computeMinIntrinsicWidth(height + _inset.vertical) -
-        _inset.horizontal,
-  );
-
-  @override
-  double computeMaxIntrinsicWidth(double height) => math.max(
-    0,
-    super.computeMaxIntrinsicWidth(height + _inset.vertical) -
-        _inset.horizontal,
-  );
-
-  @override
-  double computeMinIntrinsicHeight(double width) => math.max(
-    0,
-    super.computeMinIntrinsicHeight(width + _inset.horizontal) -
-        _inset.vertical,
-  );
-
-  @override
-  double computeMaxIntrinsicHeight(double width) => math.max(
-    0,
-    super.computeMaxIntrinsicHeight(width + _inset.horizontal) -
-        _inset.vertical,
-  );
-
-  @override
-  void performLayout() {
-    final child = this.child;
-    if (child == null) {
-      size = constraints.smallest;
-      return;
+  /// True when [inner] is nested inside [outer] or painted on top of [outer] in
+  /// a common [RenderStack] where their bounds overlap (such as a button or
+  /// checkbox laid over a tappable row).
+  static bool _isOverlaidOn(RenderBox inner, RenderBox outer) {
+    if (identical(inner, outer)) return false;
+    final outerPath = <RenderObject>[];
+    for (RenderObject? cur = outer; cur != null; cur = cur.parent) {
+      outerPath.add(cur);
     }
-    child.layout(
-      BoxConstraints(
-        minWidth: constraints.minWidth == 0
-            ? 0
-            : constraints.minWidth + _inset.horizontal,
-        maxWidth: constraints.maxWidth + _inset.horizontal,
-        minHeight: constraints.minHeight == 0
-            ? 0
-            : constraints.minHeight + _inset.vertical,
-        maxHeight: constraints.maxHeight + _inset.vertical,
-      ),
-      parentUsesSize: true,
-    );
-    (child.parentData! as BoxParentData).offset = Offset(
-      -_inset.left,
-      -_inset.top,
-    );
-    size = constraints.constrain(
-      Size(
-        math.max(0, child.size.width - _inset.horizontal),
-        math.max(0, child.size.height - _inset.vertical),
-      ),
-    );
+    final outerSet = outerPath.toSet();
+    RenderObject? prevInner;
+    RenderObject? lca;
+    for (RenderObject? cur = inner; cur != null; cur = cur.parent) {
+      if (outerSet.contains(cur)) {
+        lca = cur;
+        break;
+      }
+      prevInner = cur;
+    }
+    if (lca == null) return false;
+    if (identical(lca, outer)) return true;
+    if (lca is! RenderStack || prevInner is! RenderBox) return false;
+    final outerIndex = outerPath.indexOf(lca);
+    if (outerIndex <= 0) return false;
+    final prevOuter = outerPath[outerIndex - 1];
+    if (prevOuter is! RenderBox) return false;
+    // prevInner must be painted after (above) prevOuter in the stack.
+    var above = false;
+    for (RenderBox? child = lca.childAfter(prevOuter);
+        child != null;
+        child = lca.childAfter(child)) {
+      if (identical(child, prevInner)) {
+        above = true;
+        break;
+      }
+    }
+    if (!above) return false;
+    final innerRect = inner.localToGlobal(Offset.zero, ancestor: lca) & inner.size;
+    final outerRect = outer.localToGlobal(Offset.zero, ancestor: lca) & outer.size;
+    return innerRect.overlaps(outerRect);
   }
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     final child = this.child;
-    if (child == null) return false;
-    final offset = (child.parentData! as BoxParentData).offset;
-    return result.addWithPaintOffset(
-      offset: offset,
-      position: position,
-      hitTest: (result, transformed) =>
-          child.hitTest(result, position: transformed),
+    if (child == null || !size.contains(position)) return false;
+
+    final normal = BoxHitTestResult();
+    final normalHit = child.hitTest(normal, position: position);
+    final hitMarker = _firstMarker(normal);
+
+    var bestMarker = hitMarker;
+    Offset? bestDelta;
+    for (final delta in _probes) {
+      final probePos = position + delta;
+      if (!size.contains(probePos)) continue;
+      final probe = BoxHitTestResult();
+      if (!child.hitTest(probe, position: probePos)) continue;
+      final marker = _firstMarker(probe);
+      if (marker == null || !marker.enabled) continue;
+      if (bestMarker == null || _isOverlaidOn(marker, bestMarker)) {
+        bestMarker = marker;
+        bestDelta = delta;
+      }
+    }
+    if (bestDelta != null) {
+      final matched = result.addWithPaintOffset(
+        offset: -bestDelta,
+        position: position,
+        hitTest: (r, pos) => child.hitTest(r, position: pos),
+      );
+      if (matched) {
+        result.add(BoxHitTestEntry(this, position));
+        return true;
+      }
+    }
+
+    if (normalHit) {
+      child.hitTest(result, position: position);
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    if (hitTestSelf(position)) {
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    return false;
+  }
+}
+
+/// Marks a control that takes touch so [AndroidTouchScope] can expand its hit
+/// area by 2 px on Android. No-op on other platforms.
+class TouchTarget extends StatelessWidget {
+  const TouchTarget({super.key, required this.enabled, required this.child});
+
+  final bool enabled;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) =>
+      _isAndroid(context) ? _TouchMarker(enabled: enabled, child: child) : child;
+}
+
+class _TouchMarker extends SingleChildRenderObjectWidget {
+  const _TouchMarker({required this.enabled, required super.child});
+
+  final bool enabled;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderTouchMarker(enabled: enabled);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderTouchMarker renderObject,
+  ) => renderObject.enabled = enabled;
+}
+
+class _RenderTouchMarker extends RenderProxyBox {
+  _RenderTouchMarker({required this.enabled});
+
+  bool enabled;
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+/// Owns a control's semantics node and reports at least 48x48 [semanticBounds]
+/// on Android without changing layout size.
+class TouchSemantics extends StatelessWidget {
+  const TouchSemantics({
+    super.key,
+    this.properties = const SemanticsProperties(),
+    this.container = true,
+    this.mergeDescendants = false,
+    required this.child,
+  });
+
+  final SemanticsProperties properties;
+  final bool container;
+  final bool mergeDescendants;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final ownsNode = container || mergeDescendants;
+    if (!_isAndroid(context) || !ownsNode) {
+      final semantics = Semantics.fromProperties(
+        container: container,
+        properties: properties,
+        child: child,
+      );
+      return mergeDescendants ? MergeSemantics(child: semantics) : semantics;
+    }
+    return _AndroidTouchSemantics(
+      properties: properties,
+      container: container,
+      mergeDescendants: mergeDescendants,
+      child: child,
     );
+  }
+}
+
+class _AndroidTouchSemantics extends SingleChildRenderObjectWidget {
+  const _AndroidTouchSemantics({
+    required this.properties,
+    required this.container,
+    required this.mergeDescendants,
+    required super.child,
+  });
+
+  final SemanticsProperties properties;
+  final bool container;
+  final bool mergeDescendants;
+
+  TextDirection? _textDirection(BuildContext context) {
+    if (properties.textDirection case final dir?) return dir;
+    final needsTextDirection =
+        properties.label != null ||
+        properties.attributedLabel != null ||
+        properties.value != null ||
+        properties.attributedValue != null ||
+        properties.hint != null ||
+        properties.attributedHint != null ||
+        properties.tooltip != null ||
+        properties.increasedValue != null ||
+        properties.attributedIncreasedValue != null ||
+        properties.decreasedValue != null ||
+        properties.attributedDecreasedValue != null;
+    return needsTextDirection ? Directionality.maybeOf(context) : null;
+  }
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderAndroidTouchSemantics(
+        mergeDescendants,
+        properties: properties,
+        container: container,
+        textDirection: _textDirection(context),
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderAndroidTouchSemantics renderObject,
+  ) {
+    renderObject
+      ..container = container
+      ..mergeDescendants = mergeDescendants
+      ..properties = properties
+      ..textDirection = _textDirection(context);
+  }
+}
+
+class _RenderAndroidTouchSemantics extends RenderSemanticsAnnotations {
+  _RenderAndroidTouchSemantics(
+    this._mergeDescendants, {
+    required super.properties,
+    super.container,
+    super.textDirection,
+  });
+
+  bool _mergeDescendants;
+  set mergeDescendants(bool value) {
+    if (value == _mergeDescendants) return;
+    _mergeDescendants = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  Rect get semanticBounds {
+    if (size.isEmpty) return super.semanticBounds;
+    final dx = math.max(0.0, (_minTouchTarget - size.width) / 2);
+    final dy = math.max(0.0, (_minTouchTarget - size.height) / 2);
+    return Rect.fromLTRB(-dx, -dy, size.width + dx, size.height + dy);
+  }
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    if (_mergeDescendants) {
+      config
+        ..isSemanticBoundary = true
+        ..isMergingSemanticsOfDescendants = true;
+    }
   }
 }
 
@@ -343,7 +501,7 @@ Color _buttonInk(AppPalette palette, ButtonRank rank) => switch (rank) {
   ButtonRank.secondary || ButtonRank.ghost => palette.ink,
 };
 
-class AppButton extends StatelessWidget implements SlopControl {
+class AppButton extends StatelessWidget {
   const AppButton(
     this.label, {
     super.key,
@@ -390,9 +548,6 @@ class AppButton extends StatelessWidget implements SlopControl {
   final VoidCallback? onPress;
 
   @override
-  bool get horizontalSlop => false;
-
-  @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
@@ -409,48 +564,45 @@ class AppButton extends StatelessWidget implements SlopControl {
       builder: (context, state) {
         final off = state == PressState.disabled && !busy;
         final ink = off ? palette.unselected : _buttonInk(palette, rank);
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(minHeight: tiny ? 24 : density.control),
-            padding: EdgeInsets.symmetric(
-              horizontal: tiny
-                  ? AppSpace.s8
-                  : density.isTouch
-                  ? AppSpace.s16
-                  : AppSpace.s12,
-            ),
-            decoration: _buttonLook(palette, rank, state, radius, busy: busy),
-            child: Row(
-              mainAxisSize: block ? MainAxisSize.max : MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              spacing: AppSpace.s8,
-              children: [
-                if (busy)
-                  Spinner(size: iconSize, color: ink)
-                else if (icon case final icon?)
-                  Icon(
-                    icon,
-                    size: iconSize,
-                    color: off ? ink : iconColor ?? ink,
-                  ),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: (tiny ? AppType.label : AppType.strong).copyWith(
-                      color: ink,
-                    ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(minHeight: tiny ? 24 : density.control),
+          padding: EdgeInsets.symmetric(
+            horizontal: tiny
+                ? AppSpace.s8
+                : density.isTouch
+                ? AppSpace.s16
+                : AppSpace.s12,
+          ),
+          decoration: _buttonLook(palette, rank, state, radius, busy: busy),
+          child: Row(
+            mainAxisSize: block ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            spacing: AppSpace.s8,
+            children: [
+              if (busy)
+                Spinner(size: iconSize, color: ink)
+              else if (icon case final icon?)
+                Icon(
+                  icon,
+                  size: iconSize,
+                  color: off ? ink : iconColor ?? ink,
+                ),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: (tiny ? AppType.label : AppType.strong).copyWith(
+                    color: ink,
                   ),
                 ),
-                if (iconEnd case final icon?)
-                  Icon(icon, size: iconSize, color: ink),
-              ],
-            ),
+              ),
+              if (iconEnd case final icon?)
+                Icon(icon, size: iconSize, color: ink),
+            ],
           ),
         );
       },
@@ -459,7 +611,7 @@ class AppButton extends StatelessWidget implements SlopControl {
 }
 
 /// A square button with an icon. [label] is its tooltip and its name.
-class AppIconButton extends StatelessWidget implements SlopControl {
+class AppIconButton extends StatelessWidget {
   const AppIconButton(
     this.icon, {
     super.key,
@@ -498,9 +650,6 @@ class AppIconButton extends StatelessWidget implements SlopControl {
   final VoidCallback? onPress;
 
   @override
-  bool get horizontalSlop => true;
-
-  @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
@@ -509,8 +658,7 @@ class AppIconButton extends StatelessWidget implements SlopControl {
     final size = tiny ? 24.0 : density.control;
     final iconSize = small ? AppIconSize.small : AppIconSize.normal;
     // One node with the long press of the tooltip.
-    return Semantics(
-      container: true,
+    return TouchSemantics(
       child: FTooltip(
         // A long press on a button with a menu opens the menu.
         longPress: expanded == null ? null : false,
@@ -552,17 +700,14 @@ class AppIconButton extends StatelessWidget implements SlopControl {
                   ? Spinner(size: iconSize, color: ink)
                   : Icon(icon, size: iconSize, color: ink),
             );
-            return Padding(
-              padding: touchSlop(context),
-              child: badge == null
-                  ? button
-                  : Stack(
-                      children: [
-                        button,
-                        Positioned(top: 2, right: 2, child: badge!),
-                      ],
-                    ),
-            );
+            return badge == null
+                ? button
+                : Stack(
+                    children: [
+                      button,
+                      Positioned(top: 2, right: 2, child: badge!),
+                    ],
+                  );
           },
         ),
       ),
@@ -621,17 +766,19 @@ class _AppSwitchState extends State<AppSwitch> {
     final thumb = touch ? (value ? 24.0 : 20.0) : 16.0;
     final inset = (size.height - thumb) / 2;
     final duration = AppMotion.of(context, AppMotion.mid);
-    return Semantics(
-      container: true,
-      toggled: value,
-      label: _held ? label : null,
-      enabled: _held ? false : null,
-      focused: _held ? true : null,
+    return TouchSemantics(
+      properties: SemanticsProperties(
+        toggled: value,
+        label: _held ? label : null,
+        enabled: _held ? false : null,
+        focused: _held ? true : null,
+      ),
       child: ExcludeSemantics(
         excluding: _held,
         child: Pressable(
           label: label,
           container: false,
+          touchEnabled: onChanged != null,
           button: false,
           bounce: false,
           radius: AppRadius.full,
@@ -781,8 +928,7 @@ class AppCheckbox extends StatelessWidget {
 
 /// Two to four short options that exclude each other. For more, use
 /// `AppSelect`. Takes more lines where one is too narrow for the names.
-class Segmented<T extends Object> extends StatelessWidget
-    implements SlopControl {
+class Segmented<T extends Object> extends StatelessWidget {
   const Segmented({
     super.key,
     required this.label,
@@ -808,9 +954,6 @@ class Segmented<T extends Object> extends StatelessWidget
 
   /// Fills the width.
   final bool full;
-
-  @override
-  bool get horizontalSlop => false;
 
   /// How wide options with these [names] are on one line.
   static double widthOf(BuildContext context, Iterable<String> names) {
@@ -863,7 +1006,6 @@ class Segmented<T extends Object> extends StatelessWidget
               density.control,
               MediaQuery.textScalerOf(context).scale(20) + 12,
             ),
-            slop: touchSlop(context).top,
             full: full,
             position: index < 0 ? null : position,
             tray: AppDecoration(
@@ -890,14 +1032,13 @@ class Segmented<T extends Object> extends StatelessWidget
 class _SegmentTray extends MultiChildRenderObjectWidget {
   const _SegmentTray({
     required this.lineHeight,
-    required this.slop,
     required this.full,
     required this.position,
     required this.tray,
     required this.thumb,
     super.children,
   });
-  final double lineHeight, slop;
+  final double lineHeight;
   final bool full;
   final double? position;
   final AppDecoration tray, thumb;
@@ -925,9 +1066,7 @@ class _RenderSegmentTray extends RenderBox
   set look(_SegmentTray value) {
     final old = _look;
     _look = value;
-    if (value.lineHeight != old.lineHeight ||
-        value.slop != old.slop ||
-        value.full != old.full) {
+    if (value.lineHeight != old.lineHeight || value.full != old.full) {
       markNeedsLayout();
     } else if (value.position != old.position ||
         value.tray != old.tray ||
@@ -953,8 +1092,7 @@ class _RenderSegmentTray extends RenderBox
   static double _sum(List<double> names) =>
       _widths(names).reduce((a, b) => a + b);
 
-  /// A line with the space above and below it that also takes a finger.
-  double get _line => _look.lineHeight + 2 * _look.slop;
+  double get _line => _look.lineHeight;
 
   @override
   void setupParentData(RenderBox child) {
@@ -1034,11 +1172,7 @@ class _RenderSegmentTray extends RenderBox
       )
       ..dispose();
 
-    draw(
-      _look.tray,
-      EdgeInsets.symmetric(vertical: _look.slop)
-          .deflateRect(Offset.zero & size),
-    );
+    draw(_look.tray, Offset.zero & size);
     final segments = getChildrenAsList();
     if (_look.position case final value? when segments.isNotEmpty) {
       final position = value.clamp(-.1, segments.length - .9);
@@ -1053,8 +1187,7 @@ class _RenderSegmentTray extends RenderBox
       final rect = Rect.lerp(slot(from), slot(from + 1), position - from)!;
       draw(
         _look.thumb,
-        EdgeInsets.symmetric(vertical: AppSpace.s4 + _look.slop)
-            .deflateRect(rect),
+        const EdgeInsets.symmetric(vertical: AppSpace.s4).deflateRect(rect),
       );
     }
     defaultPaint(context, offset);

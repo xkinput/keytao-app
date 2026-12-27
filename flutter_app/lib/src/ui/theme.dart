@@ -6,6 +6,7 @@ import 'package:forui/forui.dart';
 import '../platform/window_actions.dart';
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'components/controls.dart' show AndroidTouchScope;
 import 'components/overlays.dart' show ToastHost;
 import 'theme/palette.dart';
 import 'theme_reveal.dart';
@@ -310,6 +311,10 @@ class KeyTaoTheme extends StatelessWidget {
         theme: material,
         themeAnimationStyle: AnimationStyle.noAnimation,
         builder: (context, child) {
+          Widget host = ToastHost(child: FToaster(child: child!));
+          if (platform == BridgePlatform.android) {
+            host = AndroidTouchScope(child: host);
+          }
           Widget body = ThemeReveal(
             brightness: brightness,
             child: FTheme(
@@ -332,9 +337,7 @@ class KeyTaoTheme extends StatelessWidget {
                   // The bridge resets the icon theme to the Material default.
                   child: IconTheme(
                     data: Theme.of(context).iconTheme,
-                    child: _MotionBridge(
-                      child: ToastHost(child: FToaster(child: child!)),
-                    ),
+                    child: _MotionBridge(child: host),
                   ),
                 ),
               ),

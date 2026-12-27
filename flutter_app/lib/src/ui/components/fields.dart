@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
-import 'package:flutter/semantics.dart' show SemanticsValidationResult;
+import 'package:flutter/semantics.dart'
+    show SemanticsProperties, SemanticsValidationResult;
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
@@ -55,78 +56,6 @@ class _Labelled extends StatelessWidget {
 
 /// What the Material field adds before and after its text.
 const _fieldGap = 4.0;
-
-/// Lies [slop] inside the field above and below: more to touch than to see,
-/// as [touchSlop] does for the buttons.
-class _FieldBorder extends OutlineInputBorder {
-  const _FieldBorder({
-    required this.slop,
-    super.borderSide,
-    super.borderRadius,
-  });
-  final double slop;
-
-  Rect _seen(Rect rect) =>
-      Rect.fromLTRB(rect.left, rect.top + slop, rect.right, rect.bottom - slop);
-
-  _FieldBorder _with(ShapeBorder? border) => border is OutlineInputBorder
-      ? _FieldBorder(
-          slop: slop,
-          borderSide: border.borderSide,
-          borderRadius: border.borderRadius,
-        )
-      : this;
-
-  @override
-  _FieldBorder copyWith({
-    BorderSide? borderSide,
-    BorderRadius? borderRadius,
-    double? gapPadding,
-  }) =>
-      _with(super.copyWith(borderSide: borderSide, borderRadius: borderRadius));
-  @override
-  _FieldBorder scale(double t) => _with(super.scale(t));
-  @override
-  ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
-      _with(super.lerpFrom(a, t));
-  @override
-  ShapeBorder? lerpTo(ShapeBorder? b, double t) => _with(super.lerpTo(b, t));
-
-  @override
-  Path getInnerPath(Rect rect, {TextDirection? textDirection}) =>
-      super.getInnerPath(_seen(rect), textDirection: textDirection);
-  @override
-  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
-      super.getOuterPath(_seen(rect), textDirection: textDirection);
-  @override
-  void paintInterior(
-    Canvas canvas,
-    Rect rect,
-    Paint paint, {
-    TextDirection? textDirection,
-  }) => super.paintInterior(
-    canvas,
-    _seen(rect),
-    paint,
-    textDirection: textDirection,
-  );
-  @override
-  void paint(
-    Canvas canvas,
-    Rect rect, {
-    double? gapStart,
-    double gapExtent = 0,
-    double gapPercentage = 0,
-    TextDirection? textDirection,
-  }) => super.paint(
-    canvas,
-    _seen(rect),
-    gapStart: gapStart,
-    gapExtent: gapExtent,
-    gapPercentage: gapPercentage,
-    textDirection: textDirection,
-  );
-}
 
 /// A text field with one line, or with [lines] lines.
 ///
@@ -227,14 +156,13 @@ class _AppTextFieldState extends State<AppTextField> {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     final multiline = lines > 1 || expands;
-    final slop = multiline ? 0.0 : touchSlop(context).top;
-    final height = density.control + 2 * slop;
+    final height = density.control;
     final text = DefaultTextStyle.of(context).style.merge(density.labelStyle);
-    _FieldBorder border(Color color, [double width = 1]) => _FieldBorder(
-      slop: slop,
-      borderSide: BorderSide(color: color, width: width),
-      borderRadius: BorderRadius.circular(density.controlRadius),
-    );
+    OutlineInputBorder border(Color color, [double width = 1]) =>
+        OutlineInputBorder(
+          borderSide: BorderSide(color: color, width: width),
+          borderRadius: BorderRadius.circular(density.controlRadius),
+        );
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
     const edge = AppSpace.s8 + 1;
@@ -242,13 +170,16 @@ class _AppTextFieldState extends State<AppTextField> {
       label: widget.hideLabel ? null : label,
       note: widget.note,
       error: error,
-      child: Semantics(
-        container: true,
-        label: label,
-        validationResult: error == null
-            ? SemanticsValidationResult.none
-            : SemanticsValidationResult.invalid,
-        child: FTextField(
+      child: TouchSemantics(
+        properties: SemanticsProperties(
+          label: label,
+          validationResult: error == null
+              ? SemanticsValidationResult.none
+              : SemanticsValidationResult.invalid,
+        ),
+        child: TouchTarget(
+          enabled: widget.enabled,
+          child: FTextField(
           control: FTextFieldControl.managed(
             controller: controller,
             onChange: _changed,
@@ -339,6 +270,7 @@ class _AppTextFieldState extends State<AppTextField> {
                   }
                   onSubmitted(controller.text);
                 },
+          ),
         ),
       ),
     );
@@ -386,8 +318,7 @@ class AppSearchField extends StatelessWidget {
 }
 
 /// One of many: a menu with a pointer, a bottom sheet on a phone.
-class AppSelect<T extends Object> extends StatelessWidget
-    implements SlopControl {
+class AppSelect<T extends Object> extends StatelessWidget {
   const AppSelect({
     super.key,
     required this.label,
@@ -409,9 +340,6 @@ class AppSelect<T extends Object> extends StatelessWidget
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
-
-  @override
-  bool get horizontalSlop => false;
 
   List<MenuEntry> _entries(void Function(T) onPick) => [
     for (final MapEntry(:key, value: text) in options.entries)
@@ -476,51 +404,48 @@ class AppSelect<T extends Object> extends StatelessWidget
       builder: (context, state) {
         final off = state == PressState.disabled;
         final active = open || state == PressState.hovered;
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(
-              minHeight: density.control,
-              minWidth: 96,
-              maxWidth: showLabel ? double.infinity : 200,
-            ),
-            padding: const EdgeInsets.only(
-              left: AppSpace.s12,
-              right: AppSpace.s8,
-            ),
-            decoration: AppDecoration(
-              color: palette.tinted
-                  ? palette.tint
-                  : active || state == PressState.pressed
-                  ? palette.controlHover
-                  : palette.control,
-              radius: density.controlRadius,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              spacing: AppSpace.s8,
-              children: [
-                Flexible(
-                  child: Text(
-                    text,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppType.body.copyWith(
-                      color: off ? palette.unselected : palette.ink,
-                    ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(
+            minHeight: density.control,
+            minWidth: 96,
+            maxWidth: showLabel ? double.infinity : 200,
+          ),
+          padding: const EdgeInsets.only(
+            left: AppSpace.s12,
+            right: AppSpace.s8,
+          ),
+          decoration: AppDecoration(
+            color: palette.tinted
+                ? palette.tint
+                : active || state == PressState.pressed
+                ? palette.controlHover
+                : palette.control,
+            radius: density.controlRadius,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            spacing: AppSpace.s8,
+            children: [
+              Flexible(
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppType.body.copyWith(
+                    color: off ? palette.unselected : palette.ink,
                   ),
                 ),
-                Icon(
-                  AppIcons.chevronDown,
-                  size: AppIconSize.small,
-                  color: off ? palette.unselected : palette.mutedControl,
-                ),
-              ],
-            ),
+              ),
+              Icon(
+                AppIcons.chevronDown,
+                size: AppIconSize.small,
+                color: off ? palette.unselected : palette.mutedControl,
+              ),
+            ],
           ),
         );
       },
@@ -616,20 +541,24 @@ class _AppSliderState extends State<AppSlider> {
             ],
           ),
         ),
-        MergeSemantics(
-          child: Semantics(
+        TouchSemantics(
+          properties: SemanticsProperties(
             label: widget.semanticsLabel ?? widget.label,
+          ),
+          mergeDescendants: true,
+          child: TouchTarget(
+            enabled: !off,
             child: FFocusedOutline(
               focused: _focus.hasFocus,
               style: focusRing(context, AppRadius.sm),
               child: Opacity(
                 opacity: off ? .4 : 1,
                 child: SizedBox(
-                  height: density.control + touchSlop(context).vertical,
+                  height: density.control,
                   child: SliderTheme(
                     data: SliderThemeData(
                       trackHeight: 4,
-                      trackShape: _SliderTrack(palette, touchSlop(context).top),
+                      trackShape: _SliderTrack(palette),
                       thumbShape: _SliderThumb(palette),
                       overlayShape: SliderComponentShape.noOverlay,
                       tickMarkShape: SliderTickMarkShape.noTickMark,
@@ -673,12 +602,8 @@ class _AppSliderState extends State<AppSlider> {
 const _thumbSize = 20.0;
 
 class _SliderTrack extends SliderTrackShape {
-  const _SliderTrack(this.palette, this.slop);
+  const _SliderTrack(this.palette);
   final AppPalette palette;
-
-  /// The touch area reaches this much further down than up, so that the track
-  /// keeps its distance to the label.
-  final double slop;
 
   /// Where the centre of the thumb can go.
   @override
@@ -690,7 +615,7 @@ class _SliderTrack extends SliderTrackShape {
     bool isDiscrete = false,
   }) => Rect.fromLTWH(
     offset.dx + _thumbSize / 2,
-    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2 - slop,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
     parentBox.size.width - _thumbSize,
     sliderTheme.trackHeight!,
   );

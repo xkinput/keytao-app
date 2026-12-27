@@ -49,14 +49,11 @@ typedef MenuTrigger = Widget Function(
 
 /// A menu below the widget that [trigger] builds. [groups] are separated by a
 /// line; put danger last.
-class AppMenu extends StatefulWidget implements SlopControl {
+class AppMenu extends StatefulWidget {
   const AppMenu({super.key, required this.groups, required this.trigger});
 
   final List<List<MenuEntry>> groups;
   final MenuTrigger trigger;
-
-  @override
-  bool get horizontalSlop => false;
 
   @override
   State<AppMenu> createState() => _AppMenuState();
@@ -348,7 +345,7 @@ class _MenuLine extends StatelessWidget {
 }
 
 /// The "…" button with a menu.
-class AppMenuButton extends StatelessWidget implements SlopControl {
+class AppMenuButton extends StatelessWidget {
   const AppMenuButton({
     super.key,
     required this.label,
@@ -363,9 +360,6 @@ class AppMenuButton extends StatelessWidget implements SlopControl {
   final IconData icon;
   final ButtonRank rank;
   final bool small;
-
-  @override
-  bool get horizontalSlop => true;
 
   @override
   Widget build(BuildContext context) => AppMenu(
@@ -627,52 +621,40 @@ class DialogPane extends StatelessWidget {
           ),
         ),
         if (actions.isNotEmpty)
-          Builder(
-            builder: (context) {
-              final actionSlop = rowSlop(context, actions);
-              return ToastDock(
-                child: Container(
-                  padding: dialog
-                      ? EdgeInsets.symmetric(
-                          horizontal: AppSpace.s24,
-                          vertical: AppSpace.s16 - actionSlop,
-                        )
-                      : EdgeInsets.fromLTRB(
-                          AppSpace.s16,
-                          AppSpace.s12 - actionSlop,
-                          AppSpace.s16,
-                          AppSpace.s16 - actionSlop,
-                        ),
-                  decoration: BoxDecoration(
-                    border: alert
-                        ? null
-                        : Border(top: BorderSide(color: palette.line)),
-                  ),
-                  child: dialog
-                      ? ActionBar(
-                          alignment: WrapAlignment.end,
-                          children: actions,
-                        )
-                      : _SheetActions(
-                          runSpacing: math.max(0, AppSpace.s8 - 2 * actionSlop),
-                          children: actions,
-                        ),
-                ),
-              );
-            },
+          ToastDock(
+            child: Container(
+              padding: dialog
+                  ? const EdgeInsets.symmetric(
+                      horizontal: AppSpace.s24,
+                      vertical: AppSpace.s16,
+                    )
+                  : const EdgeInsets.fromLTRB(
+                      AppSpace.s16,
+                      AppSpace.s12,
+                      AppSpace.s16,
+                      AppSpace.s16,
+                    ),
+              decoration: BoxDecoration(
+                border: alert
+                    ? null
+                    : Border(top: BorderSide(color: palette.line)),
+              ),
+              child: dialog
+                  ? ActionBar(alignment: WrapAlignment.end, children: actions)
+                  : _SheetActions(children: actions),
+            ),
           ),
       ],
     );
     if (onClose case final close?) {
-      final slop = touchSlop(context).top;
       final titleCenter =
           (kind == _PaneKind.sheet ? AppSpace.s8 + 4 : 0) + headerTop + 12;
       content = Stack(
         children: [
           content,
           Positioned(
-            top: titleCenter - density.control / 2 - slop,
-            right: side - (density.control - AppIconSize.normal) / 2 - slop,
+            top: titleCenter - density.control / 2,
+            right: side - (density.control - AppIconSize.normal) / 2,
             child: AppIconButton(
               AppIcons.x,
               label: '关闭',
@@ -708,8 +690,8 @@ class DialogPane extends StatelessWidget {
 /// and every line is filled. They are equally wide unless one needs more for
 /// its text.
 class _SheetActions extends Wrap {
-  const _SheetActions({super.runSpacing = AppSpace.s8, required super.children})
-    : super(spacing: AppSpace.s8);
+  const _SheetActions({required super.children})
+    : super(spacing: AppSpace.s8, runSpacing: AppSpace.s8);
 
   @override
   RenderWrap createRenderObject(BuildContext context) => _RenderSheetActions(
