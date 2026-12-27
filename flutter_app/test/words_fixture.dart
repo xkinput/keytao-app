@@ -54,6 +54,17 @@ List<String> cutTexts(WidgetTester tester) {
   ];
 }
 
+/// A code is no word that a phone may correct or complete. iOS looks at
+/// `autocorrect` only.
+void expectCodeField(WidgetTester tester, Finder field) {
+  final text = tester.widget<EditableText>(
+    find.descendant(of: field, matching: find.byType(EditableText)),
+  );
+  expect(text.autocorrect, isFalse);
+  expect(text.enableSuggestions, isFalse);
+  expect(text.keyboardType, TextInputType.visiblePassword);
+}
+
 AppCheckbox checkbox(WidgetTester tester) =>
     tester.widget<AppCheckbox>(find.byType(AppCheckbox));
 

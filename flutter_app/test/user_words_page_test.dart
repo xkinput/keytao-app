@@ -268,18 +268,7 @@ void main() {
           expect(cutTexts(tester), isEmpty);
           await tap(find.bySemanticsLabel('添加').first);
           expect(cutTexts(tester), isEmpty);
-          // A code is no word that a phone corrects.
-          expect(
-            tester
-                .widget<EditableText>(
-                  find.descendant(
-                    of: find.byKey(const ValueKey('code')),
-                    matching: find.byType(EditableText),
-                  ),
-                )
-                .keyboardType,
-            TextInputType.visiblePassword,
-          );
+          expectCodeField(tester, find.byKey(const ValueKey('code')));
           await tap(find.textContaining('批量').last);
           expect(find.text('Rime 词库文本'), findsOneWidget);
           await tap(find.text('取消'));
@@ -377,6 +366,39 @@ void main() {
     expect(core.updated, ['改过的词']);
     expect(find.text('编辑自造词'), findsNothing);
     controller.onPause();
+  });
+
+  testWidgets('Enter that ends a composition in a code does not save', (
+    tester,
+  ) async {
+    start(_words(3));
+    useWideWindow(tester);
+    await openInShell(tester);
+    await tester.tap(find.bySemanticsLabel(RegExp('^词1，')));
+    await tester.pumpAndSettle();
+    await tester.showKeyboard(
+      find.descendant(
+        of: find.byKey(const ValueKey('code')),
+        matching: find.byType(EditableText),
+      ),
+    );
+    for (final (composing, saved) in [
+      (const TextRange(start: 0, end: 3), <String>[]),
+      (TextRange.empty, ['词1']),
+    ]) {
+      tester.testTextInput.updateEditingValue(
+        TextEditingValue(
+          text: 'teh',
+          selection: const TextSelection.collapsed(offset: 3),
+          composing: composing,
+        ),
+      );
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(core.updated, saved);
+    }
+    expect(find.text('编辑自造词'), findsNothing);
   });
 
   for (final (name, leave) in [

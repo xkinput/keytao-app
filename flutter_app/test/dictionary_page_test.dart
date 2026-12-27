@@ -9,7 +9,7 @@ import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart'
-    show AppSwitch, EmptyState, NoticeBanner;
+    show AppSwitch, DialogPane, EmptyState, NoticeBanner;
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -216,15 +216,7 @@ void main() {
       await tester.tap(find.text('修改编码'));
       await tester.pumpAndSettle();
       expect(find.text('新编码'), findsOneWidget);
-      // A code is no word that a phone corrects.
-      expect(
-        tester.widget<EditableText>(find.byType(EditableText).last),
-        isA<EditableText>().having(
-          (field) => field.keyboardType,
-          'keyboardType',
-          TextInputType.visiblePassword,
-        ),
-      );
+      expectCodeField(tester, find.byType(DialogPane).last);
       expect(tester.takeException(), isNull);
     });
   }

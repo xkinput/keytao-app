@@ -8,6 +8,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import 'code_field.dart';
 import 'library_widgets.dart';
 import 'submission.dart';
 import 'word_window.dart';
@@ -611,13 +612,11 @@ class _WordEditorState extends State<WordEditor> {
       onSubmitted: (_) => _submit(),
       error: _submitted ? _wordError : null,
     );
-    final code = AppTextField(
+    final code = CodeField(
       key: const ValueKey('code'),
       label: '编码',
       controller: _code,
       enabled: canEdit,
-      keyboardType: codeInput,
-      textInputAction: TextInputAction.done,
       onSubmitted: (_) => _submit(),
       error: _submitted ? _codeError : null,
     );

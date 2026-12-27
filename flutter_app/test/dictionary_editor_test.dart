@@ -10,6 +10,7 @@ import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/theme.dart';
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;
+import 'words_fixture.dart' show expectCodeField;
 
 class EditorCore extends FakeCore {
   EditorCore({this.package = 'keytao', this.selected = true});
@@ -276,6 +277,7 @@ void main() {
       final field = find.descendant(of: find.byKey(const ValueKey('candidate-word')), matching: find.byType(EditableText));
       expect(tester.widget<EditableText>(field).controller.text, insert ? '' : '不敢想');
       if (insert) {
+        expectCodeField(tester, find.byKey(const ValueKey('insertion-code')));
         final code = find.descendant(of: find.byKey(const ValueKey('insertion-code')), matching: find.byType(EditableText));
         expect(tester.widget<EditableText>(code).controller.text, sourceCode);
         expect(find.text(action == 'insert from a generated word' ? '第 1 位' : '第 3 位 · 在「不敢想」之后'), findsOneWidget);
