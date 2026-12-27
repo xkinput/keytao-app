@@ -111,7 +111,7 @@ class _SchemeBox extends StatelessWidget {
 /// Room in a line for a tile, a name of six characters and its [buttons].
 bool lineHasRoom(BuildContext context, BoxConstraints box, {int buttons = 1}) =>
     box.maxWidth >=
-    52 + 48 * buttons + MediaQuery.textScalerOf(context).scale(165);
+    52 + 48 * buttons + MediaQuery.textScalerOf(context).scale(160);
 
 class _SchemeLine extends StatelessWidget {
   const _SchemeLine({required this.controller, required this.view, this.more});
@@ -129,8 +129,14 @@ class _SchemeLine extends StatelessWidget {
         AppSpace.s12,
       ),
       child: LayoutBuilder(
-        builder: (context, box) =>
-            _content(context, wide: lineHasRoom(context, box)),
+        builder: (context, box) => _content(
+          context,
+          wide: lineHasRoom(
+            context,
+            box,
+            buttons: view.actions.length > 1 ? view.actions.length : 1,
+          ),
+        ),
       ),
     );
     if (!_isCurrent(controller, view)) return line;
@@ -174,12 +180,13 @@ class _SchemeLine extends StatelessWidget {
                           child: Align(
                             alignment: AlignmentDirectional.centerStart,
                             heightFactor: 1,
-                            child: Row(
+                            child: Wrap(
                               spacing: AppSpace.s4,
+                              runSpacing: AppSpace.s2,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 for (final badge in badges) _Badge(badge),
-                                if (caption != null)
-                                  Flexible(child: _Caption(caption)),
+                                if (caption != null) _Caption(caption),
                               ],
                             ),
                           ),
