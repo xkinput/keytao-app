@@ -174,6 +174,7 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
     let panel_text = |color| solid(readable(color, &panels));
     let key_text = |color, faces: &[Rgb]| solid(readable(color, faces));
 
+    let pressed = calm([pressed; 2], &[&grounds])[0];
     let pressed_text = key_text(ink, &over([pressed; 2], &grounds));
     let pressed = hex(pressed.0, pressed.1);
 
@@ -310,7 +311,7 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
             "candidateBar": join(&[
                 choice(solid(bar_text(ink)), solid(bar_text(dim)), &bar_selected),
                 // The expanded rows cover the keys.
-                json!({"expandedBackground": solid(top), "preeditForeground": solid(bar_text(ink)),
+                json!({"expandedBackground": solid(top), "preeditForeground": solid(bar_text(pick("#263442", "#EEF3F7"))),
                        "cornerRadius": radius_of(8.0, 8.0 / 13.0)}),
             ]),
         },
