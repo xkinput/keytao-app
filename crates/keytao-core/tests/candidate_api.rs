@@ -17,6 +17,7 @@ mod smoke_fixture;
 use keytao_core::{
     ImeRuntime, ImeRuntimeSession, ImeState, InputContextPolicy, SchemaSwitch, DEFAULT_SELECT_KEYS,
 };
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -1221,6 +1222,56 @@ fn candidate_deletion_is_limited_to_user_dictionary_entries() {
         session.candidate_is_user_phrase_on_page(system_index),
         Some(false)
     );
+
+    drop(session);
+    cleanup(&dir);
+}
+
+/// The process is killed right after the user moved on to another field, so
+/// only what librime already wrote survives.
+#[test]
+fn learned_word_survives_a_kill_after_typing_in_another_session() {
+    const CHILD_DIR: &str = "KEYTAO_TEST_LEARN_AND_KILL";
+    const LEARNED: &str = smoke_fixture::WORDS[1];
+    const READY: &str = "typed in the second session";
+
+    let _serialized = serialized();
+    if let Some(dir) = std::env::var_os(CHILD_DIR).map(std::path::PathBuf::from) {
+        let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        runtime.init_without_deploy().unwrap();
+        let first = runtime.create_session().unwrap();
+        let second = runtime.create_session().unwrap();
+        type_code(&first);
+        let state = first.select_candidate_on_page(1).unwrap();
+        assert_eq!(state.committed.as_deref(), Some(LEARNED));
+        type_code(&second);
+        println!("{READY}");
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("the parent did not kill this process");
+    }
+
+    let (runtime, dir) = deployed_runtime_with_user_dictionary("learn-and-kill");
+    runtime.shutdown().expect("close the user dictionary");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "learned_word_survives_a_kill_after_typing_in_another_session",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, &dir)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains(READY));
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(ready, "the child failed before it typed in both sessions");
+
+    runtime.init_without_deploy().expect("reopen the fixture");
+    let session = runtime.create_session().expect("create a session");
+    assert_eq!(type_code(&session).candidates[0].text, LEARNED);
 
     drop(session);
     cleanup(&dir);
