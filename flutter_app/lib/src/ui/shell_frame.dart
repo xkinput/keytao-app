@@ -490,13 +490,7 @@ class _SideNavigation extends StatelessWidget {
                               : MainAxisAlignment.center,
                           spacing: AppSpace.s8,
                           children: [
-                            Image.asset(
-                              logoAsset,
-                              width: 32,
-                              height: 32,
-                              filterQuality: FilterQuality.medium,
-                              excludeFromSemantics: true,
-                            ),
+                            const AppLogo(size: 32),
                             if (wide)
                               const Flexible(
                                 child: Text(

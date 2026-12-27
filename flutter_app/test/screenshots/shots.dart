@@ -97,6 +97,7 @@ class ShotCore implements RustLibApi {
         #crateApiCoreGetKeyboardDocument => Future.value(
           _document(invocation.namedArguments[#id] as String),
         ),
+        #crateApiCoreDismissSchemeUpdate => Future<void>.value(),
         _ => throw StateError('No screenshot data: ${invocation.memberName}'),
       };
 
@@ -478,8 +479,19 @@ class Shots {
           '.${brightness.name}';
       Directory(path).parent.createSync(recursive: true);
       await _write(boundary, path);
-      File('$path.json').writeAsStringSync(
-        jsonEncode(measure(find.byKey(_capture).evaluate().single, boundary)),
+      final seen = measure(find.byKey(_capture).evaluate().single, boundary);
+      File('$path.json').writeAsStringSync(jsonEncode(seen));
+      // What the App never shows: a failure of these tests, and squares, as a
+      // family that is not there has them for some characters.
+      expect(
+        (seen['texts']! as List).map((text) => (text as Map)['t']),
+        everyElement(isNot(contains('No screenshot data'))),
+        reason: '$device $name',
+      );
+      expect(
+        (seen['fonts']! as List).toSet().difference(_loaded),
+        isEmpty,
+        reason: '$device $name',
       );
       if (height != window.height) {
         tester.view.physicalSize = window;
@@ -598,6 +610,7 @@ void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
 }
 
 Future<void>? _fonts;
+final _loaded = <String>{};
 
 /// The fonts of the App in a test. The files of the comparison folder, if
 /// there is one, are the ones that the pictures of the prototype use too.
@@ -631,7 +644,13 @@ Future<void> loadShotFonts() async {
   for (final family in const ['.AppleSystemUIFont', 'CupertinoSystemText']) {
     await _load(family, [file('latin.ttf', 'SFNS.ttf')]);
   }
-  for (final family in const ['.AppleSystemUIFontMonospaced', 'Menlo']) {
+  // The last two stand behind the first one and have no Chinese either.
+  for (final family in const [
+    '.AppleSystemUIFontMonospaced',
+    'Menlo',
+    'Consolas',
+    'monospace',
+  ]) {
     await _load(family, [file('mono.ttf', 'SFNSMono.ttf')]);
   }
   await _load('Apple Color Emoji', [
@@ -655,6 +674,7 @@ Future<void> loadShotFonts() async {
 }
 
 Future<void> _load(String family, List<Future<ByteData>> files) async {
+  _loaded.add(family);
   final loader = FontLoader(family);
   files.forEach(loader.addFont);
   await loader.load();
