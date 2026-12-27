@@ -34,6 +34,41 @@ class _Shots extends ShotController with KeyboardCalls {
     for (final keyboard in keyboards) {
       final layout =
           jsonDecode(keyboard.previewLayoutJson) as Map<String, dynamic>;
+      if (keyboard.id == 'keytao.keytao30') {
+        layout['description'] = '键道 30 键布局，含分号与斜杠编码键和常用编辑滑键';
+        layout['recommendedSchemas'] = const [
+          'keytao',
+          'keytao-dz',
+          'keytao-bj',
+          'keytao-yjl',
+          'keytao-cx',
+          'xmjd6',
+          'txjx',
+          'snow_jiandao',
+        ];
+        if (layout['keyGroups'] case final Map groups) {
+          layout['keyGroups'] = {
+            if (groups.containsKey('stroke')) 'stroke': groups['stroke'],
+            if (groups.containsKey('guide')) 'guide': groups['guide'],
+            for (final entry in groups.entries)
+              if (entry.key != 'stroke' && entry.key != 'guide')
+                entry.key: entry.value,
+          };
+        }
+      }
+      if (keyboard.id == 'keytao.keytao26') {
+        final rows = (layout['rows'] as List)
+            .map((r) => (r as List).map((k) => Map<String, dynamic>.from(k as Map)).toList())
+            .toList();
+        final comma = rows[3][1];
+        comma['alternates'] = [
+          for (final ch in const ['！', '？', '；', '：'])
+            {'label': ch, 'action': {'type': 'directInput', 'value': ch}},
+        ];
+        comma.remove('asciiLongPress');
+        comma.remove('asciiAlternates');
+        layout['rows'] = rows;
+      }
       documents[keyboard.id] = jsonEncode({
         ...layout,
         'asciiRows': layout['rows'],
@@ -213,7 +248,6 @@ void main() => shots((s) async {
   await press(key('keyboard-layer-menu'));
   await s.shoot('editor-layers');
   await press(find.text('新建层'));
-  await press(find.text('创建'));
   await s.shoot('editor-layer');
   await press(find.text('取消'));
   await s.tap(key('keyboard-more'));
@@ -253,7 +287,7 @@ void main() => shots((s) async {
   } else {
     await tab('动作');
     await s.shootFull('editor-actions');
-    await s.tap(key('key-command-action'));
+    await s.tap(key('key-command-swipeUp'));
   }
   await s.shoot('editor-action');
   s.scroll.jumpTo(0);
@@ -294,7 +328,7 @@ void main() => shots((s) async {
   await s.shootFull('editor-slots');
 
   final waiting = Completer<void>();
-  await edit('keytao.qwerty26', (c) => c.gate = waiting.future);
+  await edit('keytao.keytao26', (c) => c.gate = waiting.future);
   await s.shoot('editor-loading');
   waiting.complete();
   await s.settle();

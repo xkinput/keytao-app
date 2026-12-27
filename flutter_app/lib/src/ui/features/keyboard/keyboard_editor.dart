@@ -344,39 +344,67 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     ];
   }
 
-  Widget _toolCard() => SettingGroup(
-    children: [
-      for (final (label, tools) in [('按键', _keyTools), ('行', _rowTools)])
+  Widget _toolCard() {
+    final palette = AppPalette.of(context);
+    final groups = [('按键', _keyTools), ('行', _rowTools)];
+    Widget row(String label, List<_Tool> tools) => ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 40),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s16,
+          vertical: AppSpace.s4,
+        ),
+        child: Row(
+          spacing: AppSpace.s16,
+          children: [
+            Text(label, style: AppDensity.of(context).labelStyle),
+            Expanded(
+              child: ActionBar(
+                alignment: WrapAlignment.end,
+                children: [
+                  for (final tool in tools)
+                    AppButton(
+                      tool.label,
+                      key: ValueKey('key-tool-${tool.id}'),
+                      rank: _deletes(tool)
+                          ? ButtonRank.danger
+                          : ButtonRank.secondary,
+                      onPress: tool.can() ? tool.run : null,
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return SurfaceCard(
+      children: [
         Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpace.s16,
-            vertical: AppSpace.s8,
-          ),
-          child: Row(
-            spacing: AppSpace.s16,
+          padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(label, style: AppDensity.of(context).labelStyle),
-              Expanded(
-                child: ActionBar(
-                  alignment: WrapAlignment.end,
-                  children: [
-                    for (final tool in tools)
-                      AppButton(
-                        tool.label,
-                        key: ValueKey('key-tool-${tool.id}'),
-                        rank: _deletes(tool)
-                            ? ButtonRank.danger
-                            : ButtonRank.secondary,
-                        onPress: tool.can() ? tool.run : null,
-                      ),
-                  ],
-                ),
+              row(groups[0].$1, groups[0].$2),
+              Stack(
+                children: [
+                  row(groups[1].$1, groups[1].$2),
+                  Positioned(
+                    left: AppSpace.s16,
+                    right: AppSpace.s16,
+                    top: 0,
+                    height: 1,
+                    child: ColoredBox(color: palette.line),
+                  ),
+                ],
               ),
             ],
           ),
         ),
-    ],
-  );
+      ],
+    );
+  }
 
   // ------------------------------------------------------------------- page
 
@@ -411,6 +439,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
           final name => name,
         },
         onBack: () => Navigator.maybePop(context),
+        gap: AppSpace.s16,
         actions: _failed ? const [] : _actions(wide: wide),
         banner: _failed
             ? null
@@ -553,29 +582,42 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     );
   }
 
-  Widget _side(Widget stage, KeyboardDraft? draft) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: AppSpace.s16,
-    children: [
-      stage,
-      if (draft != null)
-        if (_mode == _Mode.board)
-          BoardSizes(draft: draft, edit: _edit)
-        else if (draft.key != null) ...[
-          _toolCard(),
-          SettingGroup(
-            title: '动作',
-            children: actionRows(
-              draft: draft,
-              edit: _edit,
-              open: _open,
-              onOpen: (open) => setState(() => _open = open),
+  Widget _side(Widget stage, KeyboardDraft? draft) {
+    final palette = AppPalette.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s16,
+      children: [
+        stage,
+        if (draft != null)
+          if (_mode == _Mode.board)
+            BoardSizes(draft: draft, edit: _edit)
+          else if (draft.key != null) ...[
+            _toolCard(),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                const SectionHeader(title: '动作'),
+                SurfaceCard(
+                  children: commandRowList(
+                    palette,
+                    actionRows(
+                      draft: draft,
+                      edit: _edit,
+                      open: _open,
+                      onOpen: (open) => setState(() => _open = open),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ),
-        ],
-    ],
-  );
+          ],
+      ],
+    );
+  }
 }
 
 typedef _Tool = ({
@@ -622,24 +664,43 @@ class _JsonPaneState extends State<_JsonPane> {
       AppButton('取消', onPress: () => Navigator.pop(context)),
       AppButton('应用到预览', rank: ButtonRank.primary, onPress: _apply),
     ],
-    child: DefaultTextStyle.merge(
-      style: TextStyle(
-        fontFamily: 'Menlo',
-        fontFamilyFallback: [
-          'Consolas',
-          'monospace',
-          ...?DefaultTextStyle.of(context).style.fontFamilyFallback,
-        ],
-      ),
-      child: AppTextField(
-        key: const ValueKey('keyboard-json'),
-        label: '布局 JSON',
-        hideLabel: true,
-        controller: _text,
-        autocorrect: false,
-        lines: 16,
-        error: _error,
-      ),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s4,
+      children: [
+        SizedBox(
+          height: 360,
+          child: DefaultTextStyle.merge(
+            style: TextStyle(
+              fontFamily: 'Menlo',
+              fontFamilyFallback: [
+                'Consolas',
+                'monospace',
+                ...?DefaultTextStyle.of(context).style.fontFamilyFallback,
+              ],
+            ),
+            child: AppTextField(
+              key: const ValueKey('keyboard-json'),
+              label: '布局 JSON',
+              hideLabel: true,
+              controller: _text,
+              autocorrect: false,
+              expands: true,
+            ),
+          ),
+        ),
+        if (_error case final error?)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              error,
+              style: AppType.caption.copyWith(
+                color: AppPalette.of(context).error,
+              ),
+            ),
+          ),
+      ],
     ),
   );
 }

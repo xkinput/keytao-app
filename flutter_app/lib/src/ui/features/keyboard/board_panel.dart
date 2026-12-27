@@ -157,9 +157,7 @@ class BoardPanel extends StatelessWidget {
                 children: [EmptyState(icon: AppIcons.palette, title: '暂无配色分组')],
               )
             else
-              Masonry(
-                minColumnWidth: 240,
-                maxColumns: 2,
+              _GroupGrid(
                 children: [
                   for (final group in draft.groups) _group(context, group),
                 ],
@@ -262,22 +260,24 @@ class _ColorFieldState extends State<_ColorField> {
     value: widget.color,
     placeholder: '默认',
     error: _wrong ? '颜色格式不正确' : null,
-    trailing: switch (_swatch(widget.color)) {
-      null => null,
-      final color => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s8),
-        child: SizedBox.square(
-          dimension: 20,
-          child: DecoratedBox(
+    trailing: Padding(
+      padding: const EdgeInsetsDirectional.only(end: AppSpace.s12 + 1),
+      child: SizedBox.square(
+        dimension: 20,
+        child: switch (_swatch(widget.color)) {
+          null => CustomPaint(
+            painter: _DashedSwatch(AppPalette.of(context).controlBorder),
+          ),
+          final color => DecoratedBox(
             decoration: AppDecoration(
               color: color,
               border: AppPalette.of(context).controlBorder,
               radius: AppRadius.xs,
             ),
           ),
-        ),
+        },
       ),
-    },
+    ),
     onChanged: (text) {
       final value = text.trim();
       final color = value.isEmpty ? '' : _hex(value, short: true);
@@ -286,4 +286,71 @@ class _ColorFieldState extends State<_ColorField> {
       if (color != null) widget.onChanged(color);
     },
   );
+}
+
+/// `.kb-groups`: 1 column on compact and expanded, 2 on medium, 12 px gap.
+class _GroupGrid extends StatelessWidget {
+  const _GroupGrid({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final columns = WidthClass.of(context) == WidthClass.medium ? 2 : 1;
+    if (columns == 1) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AppSpace.s12,
+        children: children,
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
+      children: [
+        for (var start = 0; start < children.length; start += 2)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s12,
+            children: [
+              Expanded(child: children[start]),
+              Expanded(
+                child: start + 1 < children.length
+                    ? children[start + 1]
+                    : const SizedBox.shrink(),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+class _DashedSwatch extends CustomPainter {
+  const _DashedSwatch(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    final path = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          (Offset.zero & size).deflate(.5),
+          const Radius.circular(AppRadius.xs),
+        ),
+      );
+    for (final metric in path.computeMetrics()) {
+      for (var d = 0.0; d < metric.length; d += 6) {
+        canvas.drawPath(metric.extractPath(d, d + 3), paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedSwatch old) => color != old.color;
 }
