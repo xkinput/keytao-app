@@ -359,13 +359,16 @@ void main() => shots((s) async {
   await fillSample();
   await shootAi('ai-unlimited');
 
-  // `ai-offline`: entitlement load failed.
+  // `ai-offline`: entitlement refresh failed after Pro had loaded.
   _setAccessibilityStatus(s.tester, denied);
-  await s.open(
-    _AiShotController(s.platform, error: '无法连接 AI 服务，请检查网络后重试。'),
-    page: AppPage.ai,
-  );
+  final offline = _AiShotController(s.platform);
+  await s.open(offline, page: AppPage.ai);
   await fillSample();
+  offline
+    ..aiEntitlement = null
+    ..aiEntitlementError = '无法连接 AI 服务，请检查网络后重试。'
+    ..notifyListeners();
+  await s.settle();
   await shootAi('ai-offline');
 
   // `ai-daily`: Lite plan with today transform exhausted.
