@@ -152,6 +152,18 @@ class _Skin {
   }) async {
     RustLib.dispose();
     final core = _prototype();
+    if (s.phone) {
+      // On iOS, keytao.system follows the iOS look rather than macOS.
+      final system = core.find('keytao.system');
+      final ios = core.find('keytao.ios');
+      system.source
+        ..clear()
+        ..addAll(jsonDecode(jsonEncode(ios.source)) as Map<String, dynamic>)
+        ..['meta'] = {'id': 'keytao.system', 'name': '系统默认'};
+      for (final look in const ['light', 'dark']) {
+        system.looks[look] = jsonDecode(jsonEncode(ios.looks[look]));
+      }
+    }
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
     app.candidatePageSize = 5;

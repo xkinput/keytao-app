@@ -176,7 +176,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         _lastCurrentId = current?.id;
         _loaded = true;
       });
-      if (isFreshFork && !_working) {
+      if (isFreshFork && !_working && _imported == null) {
         _notice('已存为我的主题「${current.name}」');
       }
     } catch (failure) {
@@ -524,8 +524,17 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           ),
         if (!_ready)
           StorageMissing(controller: _controller)
-        else if (!_loaded && _error == null)
-          _cards(8, (_, _) => const ThemeCardSkeleton(), height: 112)
+        else if (!_loaded && _error == null) ...[
+          Segmented<_Group>(
+            key: const ValueKey('theme-groups'),
+            label: '主题分组',
+            full: true,
+            options: {for (final group in _Group.values) group: group.label},
+            value: _group ?? _Group.system,
+            onChanged: null,
+          ),
+          _cards(8, (_, _) => const ThemeCardSkeleton(), height: 112),
+        ]
         else if (_loaded)
           ..._library(),
       ],
