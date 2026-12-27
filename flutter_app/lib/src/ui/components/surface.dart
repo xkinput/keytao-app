@@ -475,6 +475,7 @@ class SectionHeader extends StatelessWidget {
   const SectionHeader({
     super.key,
     required this.title,
+    this.titleWidget,
     this.description,
     this.icon,
     this.leading,
@@ -483,6 +484,10 @@ class SectionHeader extends StatelessWidget {
   });
 
   final String title;
+
+  /// Drawn in place of [title], such as a name with a badge. [title] stays the
+  /// name for screen readers.
+  final Widget? titleWidget;
   final String? description;
   final IconData? icon;
 
@@ -509,7 +514,14 @@ class SectionHeader extends StatelessWidget {
               children: [
                 Semantics(
                   header: true,
-                  child: Text(title, style: AppType.title),
+                  label: titleWidget == null ? null : title,
+                  excludeSemantics: titleWidget != null,
+                  child: titleWidget == null
+                      ? Text(title, style: AppType.title)
+                      : DefaultTextStyle.merge(
+                          style: AppType.title,
+                          child: titleWidget!,
+                        ),
                 ),
                 if (description case final text? when text.isNotEmpty)
                   Text(
@@ -576,6 +588,7 @@ class AppCard extends StatelessWidget {
     super.key,
     this.look = CardLook.plain,
     this.title,
+    this.titleWidget,
     this.description,
     this.icon,
     this.leading,
@@ -586,6 +599,9 @@ class AppCard extends StatelessWidget {
 
   final CardLook look;
   final String? title;
+
+  /// As in [SectionHeader]. Needs a [title].
+  final Widget? titleWidget;
   final String? description;
   final IconData? icon;
   final Widget? leading;
@@ -613,6 +629,7 @@ class AppCard extends StatelessWidget {
             if (title case final title?)
               SectionHeader(
                 title: title,
+                titleWidget: titleWidget,
                 description: description,
                 icon: icon,
                 leading: leading,

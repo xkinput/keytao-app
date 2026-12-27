@@ -223,7 +223,7 @@ class _PageScaffoldState extends State<PageScaffold> {
         padding: EdgeInsets.fromLTRB(
           side,
           stage != null
-              ? AppSpace.s32
+              ? AppSpace.s16
               : banner != null
               ? 0
               : AppSpace.s8,

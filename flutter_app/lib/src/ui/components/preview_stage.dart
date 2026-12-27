@@ -138,7 +138,7 @@ class PreviewStage extends StatelessWidget {
               AppSpace.s8,
             ),
             child: CustomPaint(
-              painter: _DotsPainter(palette.dots),
+              painter: StageDots(palette.dots),
               child: loading || child == null ? _waiting(palette) : _fitted(),
             ),
           ),
@@ -217,8 +217,10 @@ class PreviewStage extends StatelessWidget {
   }
 }
 
-class _DotsPainter extends CustomPainter {
-  _DotsPainter(this.color);
+/// The dotted ground of a [PreviewStage], for thumbnails too. The colour is
+/// [AppPalette.dots].
+class StageDots extends CustomPainter {
+  const StageDots(this.color);
   final Color color;
 
   static const _step = 16.0;
@@ -241,5 +243,5 @@ class _DotsPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DotsPainter old) => color != old.color;
+  bool shouldRepaint(StageDots old) => color != old.color;
 }

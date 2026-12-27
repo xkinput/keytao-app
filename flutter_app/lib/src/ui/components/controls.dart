@@ -210,6 +210,8 @@ class AppButton extends StatelessWidget {
     this.small = false,
     this.block = false,
     this.autofocus = false,
+    this.focusNode,
+    this.expanded,
     this.semanticsLabel,
     required this.onPress,
   });
@@ -233,6 +235,10 @@ class AppButton extends StatelessWidget {
   /// As wide as its parent. For phones only.
   final bool block;
   final bool autofocus;
+  final FocusNode? focusNode;
+
+  /// Set for a button that opens a menu. Give it the node of the [AppMenu].
+  final bool? expanded;
 
   /// When [label] alone does not say what the button does.
   final String? semanticsLabel;
@@ -250,6 +256,8 @@ class AppButton extends StatelessWidget {
       onPress: busy ? null : onPress,
       radius: radius,
       autofocus: autofocus,
+      focusNode: focusNode,
+      expanded: expanded,
       builder: (context, state) {
         final off = state == PressState.disabled && !busy;
         final ink = off ? palette.unselected : _buttonInk(palette, rank);
@@ -350,6 +358,8 @@ class AppIconButton extends StatelessWidget {
     final size = tiny ? 24.0 : density.control;
     final iconSize = small ? AppIconSize.small : AppIconSize.normal;
     return FTooltip(
+      // A long press on a button with a menu opens the menu.
+      longPress: expanded == null ? null : false,
       tipBuilder: (context, _) => Text(label),
       child: MergeSemantics(
         child: Semantics(
@@ -534,73 +544,86 @@ class AppCheckbox extends StatelessWidget {
     required this.label,
     this.description,
     required this.value,
+    this.mixed = false,
     required this.onChanged,
   });
 
   final String label;
   final String? description;
   final bool value;
+
+  /// Some of what the line stands for is ticked, but not all. The next press
+  /// ticks all if [value] is false.
+  final bool mixed;
   final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
-    return Pressable(
-      label: [label, ?description].join('，'),
-      button: false,
-      bounce: false,
-      checked: value,
-      radius: AppRadius.xs,
-      onPress: onChanged == null ? null : () => onChanged!(!value),
-      builder: (context, state) => ConstrainedBox(
-        constraints: BoxConstraints(minHeight: density.row),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
-          child: Row(
-            spacing: AppSpace.s12,
-            children: [
-              Container(
-                width: 20,
-                height: 20,
-                alignment: Alignment.center,
-                padding: EdgeInsets.zero,
-                decoration: AppDecoration(
-                  gradient: value ? AppPalette.accentFill : null,
-                  color: state == PressState.hovered ? palette.hover : null,
-                  border: value ? null : palette.controlBorder,
-                  radius: AppRadius.xs,
-                ),
-                child: value
-                    ? const Icon(
-                        AppIcons.check,
-                        size: AppIconSize.small,
-                        color: AppPalette.onAccent,
-                      )
-                    : null,
-              ),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      label,
-                      style: density.labelStyle.copyWith(
-                        color: state == PressState.disabled
-                            ? palette.unselected
-                            : palette.ink,
-                      ),
+    final on = value || mixed;
+    return MergeSemantics(
+      child: Semantics(
+        mixed: mixed ? true : null,
+        child: Pressable(
+          label: [label, ?description].join('，'),
+          button: false,
+          bounce: false,
+          checked: mixed ? null : value,
+          radius: AppRadius.xs,
+          onPress: onChanged == null ? null : () => onChanged!(!value),
+          builder: (context, state) => ConstrainedBox(
+            constraints: BoxConstraints(minHeight: density.row),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+              child: Row(
+                spacing: AppSpace.s12,
+                children: [
+                  Container(
+                    width: 20,
+                    height: 20,
+                    alignment: Alignment.center,
+                    padding: EdgeInsets.zero,
+                    decoration: AppDecoration(
+                      gradient: on ? AppPalette.accentFill : null,
+                      color: state == PressState.hovered ? palette.hover : null,
+                      border: on ? null : palette.controlBorder,
+                      radius: AppRadius.xs,
                     ),
-                    if (description case final text?)
-                      Text(
-                        text,
-                        style: AppType.caption.copyWith(color: palette.muted),
-                      ),
-                  ],
-                ),
+                    child: on
+                        ? Icon(
+                            mixed ? AppIcons.minus : AppIcons.check,
+                            size: AppIconSize.small,
+                            color: AppPalette.onAccent,
+                          )
+                        : null,
+                  ),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          label,
+                          style: density.labelStyle.copyWith(
+                            color: state == PressState.disabled
+                                ? palette.unselected
+                                : palette.ink,
+                          ),
+                        ),
+                        if (description case final text?)
+                          Text(
+                            text,
+                            style: AppType.caption.copyWith(
+                              color: palette.muted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),

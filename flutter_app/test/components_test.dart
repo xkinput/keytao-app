@@ -9,7 +9,6 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/components/status.dart' show Spinner;
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -879,6 +878,24 @@ void main() {
       }
     });
 
+    testWidgets('gives a keyboard the whole width if its shape allows', (
+      tester,
+    ) async {
+      // As the real preview: it has the proportions of the phone.
+      for (final (ratio, width) in [(1.6, 340.0), (1.2, null)]) {
+        final child = AspectRatio(aspectRatio: ratio, child: const Text('键'));
+        await size(tester, PreviewStage.keyboard(child: child));
+        final stage = tester.getRect(find.byType(PreviewStage));
+        final shown = tester.getRect(find.byWidget(child));
+        expect(shown.center.dx, closeTo(stage.center.dx, .01));
+        if (width != null) {
+          expect(shown.width, closeTo(width, .01));
+        } else {
+          expect(shown.bottom, closeTo(stage.bottom - 9, .01));
+        }
+      }
+    });
+
     testWidgets('fits the real previews', (tester) async {
       final controller = ViewController(BridgePlatform.macOs);
       addTearDown(controller.dispose);
@@ -1048,6 +1065,18 @@ void main() {
         await settle(tester);
       }
 
+      final below = tester.getRect(
+        find
+            .descendant(
+              of: find.byType(PageScaffold),
+              matching: find.byWidgetPredicate(
+                (widget) => widget is Column && widget.spacing == AppSpace.s32,
+              ),
+            )
+            .first,
+      );
+      expect(below.top - first.bottom, 16);
+
       await drag(-400);
       expect(tester.getRect(stage).top, 8);
       expect(tester.getRect(stage).size, first.size);
@@ -1214,12 +1243,13 @@ void main() {
       final origin = tester.getTopLeft(find.byType(Masonry));
       Rect cell(double height) =>
           tester.getRect(find.byKey(ValueKey(height))).shift(-origin);
-      expect(cell(100), const Rect.fromLTWH(0, 0, 264, 100));
-      expect(cell(60), const Rect.fromLTWH(288, 0, 264, 60));
-      expect(cell(40), const Rect.fromLTWH(288, 84, 264, 40));
+      // 16 as in the prototype, also in a wide window.
+      expect(cell(100), const Rect.fromLTWH(0, 0, 268, 100));
+      expect(cell(60), const Rect.fromLTWH(284, 0, 268, 60));
+      expect(cell(40), const Rect.fromLTWH(284, 76, 268, 40));
       // Both columns end within 16 of each other: the left one is next.
-      expect(cell(30), const Rect.fromLTWH(0, 124, 264, 30));
-      expect(tester.getSize(find.byType(Masonry)).height, 154);
+      expect(cell(30), const Rect.fromLTWH(0, 116, 268, 30));
+      expect(tester.getSize(find.byType(Masonry)).height, 146);
     });
   });
 
@@ -1443,6 +1473,117 @@ void main() {
     await tester.pumpAndSettle();
     expect(title, findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a text button opens a menu, and a long press is no tooltip', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    final picked = <String>[];
+    final groups = [
+      [
+        MenuEntry('排序', onPress: () => picked.add('排序')),
+        const MenuEntry('隐藏', subtitle: '正在使用', onPress: null),
+      ],
+    ];
+    await show(
+      tester,
+      platform: BridgePlatform.android,
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AppMenu(
+            groups: groups,
+            trigger:
+                (
+                  context, {
+                  required open,
+                  required toggle,
+                  required focusNode,
+                }) => AppButton(
+                  '管理',
+                  expanded: open,
+                  focusNode: focusNode,
+                  onPress: toggle,
+                ),
+          ),
+          AppMenuButton(label: '更多', groups: groups),
+        ],
+      ),
+    );
+    final button = find.bySemanticsLabel('管理');
+    expect(
+      tester.getSemantics(button),
+      isSemantics(hasExpandedState: true, isExpanded: false, isButton: true),
+    );
+    await tab(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(button), isSemantics(isExpanded: true));
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('隐藏，正在使用')),
+      isSemantics(isEnabled: false),
+    );
+    expect(find.text('正在使用'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(picked, ['排序']);
+
+    // The finger stays down for a while: it is still a press on the menu.
+    final finger = await tester.startGesture(
+      tester.getCenter(find.bySemanticsLabel('更多')),
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('更多'), findsNothing);
+    await finger.up();
+    await tester.pumpAndSettle();
+    expect(find.text('排序'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    handle.dispose();
+  });
+
+  testWidgets('a checkbox can stand between on and off', (tester) async {
+    final handle = tester.ensureSemantics();
+    final changes = <bool>[];
+    await show(
+      tester,
+      AppCheckbox(
+        label: '全部',
+        value: false,
+        mixed: true,
+        onChanged: changes.add,
+      ),
+    );
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('全部')),
+      isSemantics(hasCheckedState: true, isCheckStateMixed: true),
+    );
+    expect(find.byIcon(AppIcons.minus), findsOneWidget);
+    await tester.tap(find.text('全部'));
+    await tester.pumpAndSettle();
+    expect(changes, [true]);
+    handle.dispose();
+  });
+
+  testWidgets('a card keeps its name with a title of its own', (tester) async {
+    final handle = tester.ensureSemantics();
+    await show(
+      tester,
+      const AppCard(
+        title: '键道6',
+        titleWidget: Row(children: [Text('键道'), StatusBadge('正在使用')]),
+      ),
+    );
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('键道6')),
+      isSemantics(label: '键道6', isHeader: true),
+    );
+    final name = tester.widget<RichText>(
+      find.descendant(of: find.text('键道'), matching: find.byType(RichText)),
+    );
+    expect(name.text.style!.fontSize, AppType.title.fontSize);
+    handle.dispose();
   });
 
   testWidgets('a dialog opened from a menu keeps the focus', (tester) async {
