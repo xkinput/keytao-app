@@ -1,5 +1,5 @@
 use crate::package_store::{PackageStore, REPAIR_SOURCE_KEY};
-use crate::{Core, CoreError, ReleaseInfo};
+use crate::{Core, CoreError};
 use keytao_core::{engine_choice::PackageEngine, runtime_log::AppOperation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,10 +64,34 @@ pub struct SchemeUpdateInfo {
     pub has_update: bool,
 }
 
-pub(super) fn has_scheme_update(installed: &str, latest: &str) -> bool {
-    let installed = installed.strip_prefix('v').unwrap_or(installed);
-    let latest = latest.strip_prefix('v').unwrap_or(latest);
-    !installed.is_empty() && !latest.is_empty() && installed != latest
+/// Whether `latest` is an update of `installed`. A version that an older App took directly from
+/// upstream can be ahead of the CDN, so a lower number is not one. Commits have no order; their
+/// `<commit> (<date>)` form is ordered by the date.
+fn has_scheme_update(installed: &str, latest: &str) -> bool {
+    fn parts(version: &str) -> (&str, &str) {
+        let version = version.trim();
+        let version = version.strip_prefix('v').unwrap_or(version);
+        match version.split_once(" (") {
+            Some((commit, date)) => (commit, date.trim_end_matches(')')),
+            None => (version, version),
+        }
+    }
+    fn numbers(version: &str) -> Option<Vec<u64>> {
+        // A bare number this long is a commit without letters.
+        if version.len() >= 12 && version.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let version = version.strip_prefix("nightly-").unwrap_or(version);
+        version.split('.').flat_map(|part| part.split('-')).map(|part| part.parse().ok()).collect()
+    }
+    let ((installed, installed_order), (latest, latest_order)) = (parts(installed), parts(latest));
+    if installed.is_empty() || latest.is_empty() || installed == latest {
+        return false;
+    }
+    match (numbers(installed_order), numbers(latest_order)) {
+        (Some(installed), Some(latest)) if installed.len() == latest.len() => latest >= installed,
+        _ => true,
+    }
 }
 
 async fn download_scheme_package_with<Fetch, FetchFuture, Download, DownloadFuture>(
@@ -110,48 +134,10 @@ where
     result
 }
 
-async fn latest_package_release(
-    core: &Core,
-    scheme_key: &str,
-    source: &str,
-) -> Result<(String, String), CoreError> {
-    if scheme_key != "keytao" {
-        let release = crate::scheme::fetch_scheme_release(core, scheme_key.into()).await?;
-        return Ok((release.version, release.download_url));
-    }
-    let release = crate::scheme::fetch_latest_release(core).await?;
-    keytao_package(core, &release, source).ok_or_else(|| {
-        CoreError::Other("The latest scheme has no package for this platform".into())
-    })
-}
-
-fn keytao_package(core: &Core, release: &ReleaseInfo, source: &str) -> Option<(String, String)> {
-    let sources = if source == "github" {
-        [release.github.as_ref(), release.gitee.as_ref()]
-    } else {
-        [release.gitee.as_ref(), release.github.as_ref()]
-    };
-    sources.into_iter().flatten().find_map(|source| {
-        let platform_url = match core.env().platform {
-            crate::Platform::Windows => &source.download_urls.windows,
-            crate::Platform::MacOs => &source.download_urls.macos,
-            crate::Platform::Linux => &source.download_urls.linux,
-            crate::Platform::Android => &source.download_urls.android,
-            crate::Platform::Ios => &source.download_urls.ios,
-        };
-        let url = platform_url
-            .as_ref()
-            .filter(|url| !url.is_empty())
-            .or_else(|| source.download_url.as_ref().filter(|url| !url.is_empty()))?;
-        Some((source.version.clone(), url.clone()))
-    })
-}
-
 /// Downloads into the package store without installing or changing the active scheme.
 pub async fn download_scheme_package(
     core: &Core,
     scheme_key: &str,
-    source: &str,
     user_root: &Path,
 ) -> Result<(), CoreError> {
     let _operation = AppOperation::start("download_scheme_package");
@@ -169,7 +155,10 @@ pub async fn download_scheme_package(
         core,
         scheme_key,
         user_root,
-        || latest_package_release(core, scheme_key, source),
+        || async {
+            let entry = crate::cdn::scheme_entry(scheme_key).await.map_err(CoreError::Other)?;
+            Ok((entry.version, entry.file.url))
+        },
         |url| crate::download::download_to_temp(core, url),
     )
     .await
@@ -241,7 +230,7 @@ where
                         continue;
                     }
                     updates.push(SchemeUpdateInfo {
-                        has_update: has_scheme_update(&installed_version, &latest_version),
+                        has_update: !installed_version.is_empty() && installed_version != latest_version,
                         scheme_key,
                         installed_version,
                         latest_version,
@@ -257,31 +246,29 @@ where
     Ok(updates)
 }
 
-fn preferred_download_source(core: &Core) -> String {
-    core.state().scheme_sync_settings["download_source"]
-        .as_str()
-        .unwrap_or("gitee")
-        .to_owned()
-}
-
 pub async fn check_scheme_updates(
     core: &Core,
     only: Option<&str>,
 ) -> Result<Vec<SchemeUpdateInfo>, CoreError> {
     check_scheme_updates_with(core, only, |scheme_key| async move {
-        if scheme_key == "keytao" {
-            let release = crate::scheme::fetch_latest_release_with(core, only.is_none()).await?;
-            let source = preferred_download_source(core);
-            Ok(keytao_package(core, &release, &source)
-                .map(|(version, _)| version)
-                .unwrap_or_default())
-        } else {
-            Ok(crate::scheme::fetch_scheme_release(core, scheme_key)
-                .await?
-                .version)
-        }
+        let entry = crate::cdn::scheme_entry(&scheme_key).await.map_err(CoreError::Other)?;
+        Ok(entry.version)
     })
     .await
+}
+
+/// The published version of an add-on, or the installed one when there is no update of it.
+pub async fn latest_addon_version(id: &str, installed: &str) -> Result<String, String> {
+    let package = if id == crate::wanxiang::SCHEMA_ID {
+        crate::cdn::wanxiang_package("base").await?
+    } else {
+        crate::cdn::addon_package(id).await?
+    };
+    if installed.is_empty() || has_scheme_update(installed, &package.version) {
+        Ok(package.version)
+    } else {
+        Ok(installed.to_owned())
+    }
 }
 
 pub(crate) fn sha256_reader(mut reader: impl Read) -> std::io::Result<String> {
@@ -1202,17 +1189,7 @@ async fn repair_package_with_mode(
                 };
                 return res.map_err(CoreError::Other);
             }
-            let source = preferred_download_source(core);
-            match download_scheme_package(core, &key, &source, root).await {
-                Ok(()) => Ok(()),
-                Err(first_err) if key == "keytao" => {
-                    let fallback = if source == "github" { "gitee" } else { "github" };
-                    download_scheme_package(core, &key, fallback, root)
-                        .await
-                        .map_err(|_| first_err)
-                }
-                Err(err) => Err(err),
-            }
+            download_scheme_package(core, &key, root).await
         },
     )
     .await
@@ -1834,52 +1811,27 @@ end
             ("v1", "", false),
             ("v", "v1", false),
             ("", "", false),
+            // A version that was installed directly from upstream can be ahead of the CDN.
+            ("v1.4.8", "v1.4.8", false),
+            ("1.4.8", "v1.4.8", false),
+            ("v1.4.9", "v1.4.8", false),
+            ("v1.4.8", "v1.4.10", true),
+            ("v1.4", "v1.4.1", true),
+            ("20261207", "20261104", false),
+            ("2026.12.01", "2026.11.30", false),
+            ("nightly-20261104", "nightly-20261205", true),
+            ("nightly-20261205", "nightly-20261104", false),
+            ("abcdef123456 (2026-12-01)", "abcdef123456 (2026-12-02)", false),
+            ("abcdef123456 (2026-12-01)", "123456abcdef (2026-12-02)", true),
+            ("abcdef123456 (2026-12-02)", "123456abcdef (2026-12-01)", false),
+            ("abcdef123456", "123456abcdef", true),
+            ("123456789012", "023456789012", true),
+            ("unknown", "v1.4.8", true),
         ] {
             assert_eq!(
                 has_scheme_update(installed, latest),
                 expected,
                 "{installed:?} -> {latest:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn latest_package_release_prefers_selected_source_and_falls_back() {
-        for (source, gitee_url, expected_version, expected_url) in [
-            ("gitee", Some("gitee-android"), "2", "gitee-android"),
-            ("gitee", None, "v2", "github-android"),
-            ("gitee", Some(""), "v2", "github-android"),
-            ("github", Some("gitee-android"), "v2", "github-android"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let core = open_core(dir.path());
-            fs::create_dir_all(&core.env().cache_dir).unwrap();
-            let cache = serde_json::json!({
-                "etag": "",
-                "cached_at": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                "release": {
-                    "version": "v2", "name": "release", "published_at": "", "body": "",
-                    "github": { "version": "v2", "download_urls": {
-                        "android": "github-android"
-                    } },
-                    "gitee": { "version": "2", "download_urls": {
-                        "android": gitee_url, "macos": "gitee-macos"
-                    } }
-                }
-            });
-            fs::write(
-                core.env().cache_dir.join("release_cache.json"),
-                serde_json::to_vec(&cache).unwrap(),
-            )
-            .unwrap();
-
-            assert_eq!(
-                latest_package_release(&core, "keytao", source)
-                    .await
-                    .unwrap(),
-                (expected_version.into(), expected_url.into()),
-                "selected source: {source}, gitee Android asset: {gitee_url:?}"
             );
         }
     }
@@ -1899,12 +1851,8 @@ end
         )
         .unwrap();
         let cache = serde_json::json!({
-            "cached_at": 0,
-            "release": {
-                "version": "v1", "name": "release", "published_at": "", "body": "",
-                "github": null,
-                "gitee": { "version": "v1", "download_url": "gitee-zip", "download_urls": {} }
-            }
+            "version": "v1", "name": "release", "published_at": "", "body": "",
+            "download_url": "https://dl.keytao.rea.ink/keytao.zip",
         });
         fs::write(
             core.env().cache_dir.join("release_cache.json"),
@@ -1912,124 +1860,29 @@ end
         )
         .unwrap();
 
-        assert!(crate::scheme::build_client(&core).is_err());
+        assert_eq!(crate::scheme::fetch_latest_release(&core).await.unwrap().version, "v1");
         assert!(check_scheme_updates(&core, Some("keytao")).await.is_err());
     }
 
     #[tokio::test]
-    async fn keytao_check_follows_download_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = open_core(dir.path());
-        fs::create_dir_all(&core.env().cache_dir).unwrap();
-        let cache = serde_json::json!({
-            "cached_at": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            "release": {
-                "version": "v1", "name": "release", "published_at": "", "body": "",
-                "github": { "version": "v2", "download_url": "github-zip", "download_urls": {} },
-                "gitee": { "version": "v1", "download_url": "gitee-zip", "download_urls": {} }
+    async fn addon_version_ahead_of_the_cdn_is_not_an_update() {
+        let cdn = crate::cdn::tests::TestCdn::start().await;
+        cdn.manifest(serde_json::json!({"addons": {
+            "rime_ice": {"version": "2026.12.01"},
+            "wanxiang": {"version": "v18.4.2", "variants": {"base": {}}},
+        }}));
+        crate::cdn::with_test_cdn_base(&cdn.base, async {
+            for (id, installed, expected) in [
+                ("rime_ice", "", "2026.12.01"),
+                ("rime_ice", "2026.11.01", "2026.12.01"),
+                ("rime_ice", "2026.12.05", "2026.12.05"),
+                ("wanxiang", "v18.4.1", "v18.4.2"),
+                ("wanxiang", "v18.5.0", "v18.5.0"),
+            ] {
+                assert_eq!(latest_addon_version(id, installed).await.unwrap(), expected);
             }
-        });
-        fs::write(
-            core.env().cache_dir.join("release_cache.json"),
-            serde_json::to_vec(&cache).unwrap(),
-        )
-        .unwrap();
-
-        let updates = check_scheme_updates(&core, Some("keytao")).await.unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].latest_version, "v1");
-
-        core.update_state(|state| {
-            state.scheme_sync_settings["download_source"] = serde_json::json!("github");
         })
-        .unwrap();
-        let updates = check_scheme_updates(&core, Some("keytao")).await.unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].latest_version, "v2");
-    }
-
-    #[tokio::test]
-    async fn latest_package_release_prefers_universal_download_url_across_platforms() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = open_core(dir.path());
-        fs::create_dir_all(&core.env().cache_dir).unwrap();
-        let cache = serde_json::json!({
-            "cached_at": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            "release": {
-                "version": "v1.3.35", "name": "KeyTao v1.3.35", "published_at": "", "body": "",
-                "github": {
-                    "version": "v1.3.35",
-                    "download_url": "https://github.com/xkinput/KeyTao/releases/download/v1.3.35/keytao-v1.3.35.zip",
-                    "download_urls": {}
-                },
-                "gitee": {
-                    "version": "v1.3.35",
-                    "download_url": "https://gitee.com/xkinput/KeyTao/releases/download/v1.3.35/keytao-v1.3.35.zip",
-                    "download_urls": {}
-                }
-            }
-        });
-        fs::write(
-            core.env().cache_dir.join("release_cache.json"),
-            serde_json::to_vec(&cache).unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            latest_package_release(&core, "keytao", "gitee").await.unwrap(),
-            (
-                "v1.3.35".into(),
-                "https://gitee.com/xkinput/KeyTao/releases/download/v1.3.35/keytao-v1.3.35.zip"
-                    .into()
-            )
-        );
-        assert_eq!(
-            latest_package_release(&core, "keytao", "github").await.unwrap(),
-            (
-                "v1.3.35".into(),
-                "https://github.com/xkinput/KeyTao/releases/download/v1.3.35/keytao-v1.3.35.zip"
-                    .into()
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn latest_package_release_keeps_legacy_platform_asset_when_present() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = open_core(dir.path());
-        fs::create_dir_all(&core.env().cache_dir).unwrap();
-        let cache = serde_json::json!({
-            "cached_at": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            "release": {
-                "version": "v1.3.34", "name": "KeyTao v1.3.34", "published_at": "", "body": "",
-                "github": {
-                    "version": "v1.3.34",
-                    "download_url": "https://github.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-linux-v1.3.34.zip",
-                    "download_urls": {
-                        "linux": "https://github.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-linux-v1.3.34.zip",
-                        "android": "https://github.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-android-v1.3.34.zip"
-                    }
-                },
-                "gitee": null
-            }
-        });
-        fs::write(
-            core.env().cache_dir.join("release_cache.json"),
-            serde_json::to_vec(&cache).unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            latest_package_release(&core, "keytao", "github").await.unwrap(),
-            (
-                "v1.3.34".into(),
-                "https://github.com/xkinput/KeyTao/releases/download/v1.3.34/keytao-android-v1.3.34.zip"
-                    .into()
-            )
-        );
+        .await;
     }
 
     #[tokio::test]

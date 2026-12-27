@@ -103,12 +103,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final add = find.byKey(const ValueKey('add-scheme-button'));
-      final source = find.byKey(const ValueKey('scheme-source'));
       final refresh = find.byKey(const ValueKey('scheme-update-button'));
-      expect(
-        tester.getCenter(source).dx,
-        lessThan(tester.getCenter(refresh).dx),
-      );
       expect(tester.getCenter(refresh).dx, lessThan(tester.getCenter(add).dx));
       await tester.ensureVisible(refresh);
       await tester.tap(refresh);

@@ -205,7 +205,7 @@ class CurrentSchemeCard extends StatelessWidget {
   }
 }
 
-/// The name, which is the menu of all schemas, with state, version and source.
+/// The name, which is the menu of all schemas, with state and version.
 class _Heading extends StatelessWidget {
   const _Heading(this.controller);
   final AppController controller;
@@ -216,7 +216,6 @@ class _Heading extends StatelessWidget {
     final palette = AppPalette.of(context);
     final package = c.installedPackageFor(c.activeSchemeKey);
     final version = _version(package);
-    final source = downloadSources[package?.source];
     final status = _status();
     final name =
         c.currentSchemaName ??
@@ -248,7 +247,6 @@ class _Heading extends StatelessWidget {
               if (caption != null) StatusDot(caption, tone: Tone.warning),
               if (version != null && version.isNotEmpty)
                 Text(version.startsWith('v') ? version : 'v$version'),
-              if (source != null) Text('来自 $source'),
               if (sync && syncError == null && lastSync != 0)
                 Text(
                   AppStrings.syncLastAt(

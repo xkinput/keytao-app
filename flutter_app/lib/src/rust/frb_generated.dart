@@ -250,10 +250,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiCoreDownloadCloudPackage({required String id});
 
-  Future<void> crateApiCoreDownloadSchemePackage({
-    required String schemeKey,
-    required String source,
-  });
+  Future<void> crateApiCoreDownloadSchemePackage({required String schemeKey});
 
   Future<String> crateApiCoreDraftDictionaryContribution({
     required PlatformInt64 expectedAccountId,
@@ -2510,16 +2507,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiCoreDownloadSchemePackage({
-    required String schemeKey,
-    required String source,
-  }) {
+  Future<void> crateApiCoreDownloadSchemePackage({required String schemeKey}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(schemeKey, serializer);
-          sse_encode_String(source, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2532,7 +2525,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiCoreDownloadSchemePackageConstMeta,
-        argValues: [schemeKey, source],
+        argValues: [schemeKey],
         apiImpl: this,
       ),
     );
@@ -2541,7 +2534,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiCoreDownloadSchemePackageConstMeta =>
       const TaskConstMeta(
         debugName: "download_scheme_package",
-        argNames: ["schemeKey", "source"],
+        argNames: ["schemeKey"],
       );
 
   @override
@@ -8444,12 +8437,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto dco_decode_box_autoadd_platform_release_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_platform_release_dto(raw);
-  }
-
-  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -8723,21 +8710,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       weight: dco_decode_String(arr[2]),
       table: dco_decode_String(arr[3]),
       overridden: dco_decode_bool(arr[4]),
-    );
-  }
-
-  @protected
-  DownloadUrlsDto dco_decode_download_urls_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
-    return DownloadUrlsDto(
-      macos: dco_decode_opt_String(arr[0]),
-      windows: dco_decode_opt_String(arr[1]),
-      linux: dco_decode_opt_String(arr[2]),
-      android: dco_decode_opt_String(arr[3]),
-      ios: dco_decode_opt_String(arr[4]),
     );
   }
 
@@ -9575,16 +9547,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto? dco_decode_opt_box_autoadd_platform_release_dto(
-    dynamic raw,
-  ) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null
-        ? null
-        : dco_decode_box_autoadd_platform_release_dto(raw);
-  }
-
-  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
@@ -9714,19 +9676,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto dco_decode_platform_release_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
-    return PlatformReleaseDto(
-      version: dco_decode_String(arr[0]),
-      downloadUrl: dco_decode_opt_String(arr[1]),
-      downloadUrls: dco_decode_download_urls_dto(arr[2]),
-    );
-  }
-
-  @protected
   (String, int) dco_decode_record_string_i_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -9827,15 +9776,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ReleaseInfoDto dco_decode_release_info_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
     return ReleaseInfoDto(
       version: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
       publishedAt: dco_decode_String(arr[2]),
       body: dco_decode_String(arr[3]),
-      github: dco_decode_opt_box_autoadd_platform_release_dto(arr[4]),
-      gitee: dco_decode_opt_box_autoadd_platform_release_dto(arr[5]),
+      downloadUrl: dco_decode_String(arr[4]),
     );
   }
 
@@ -9933,17 +9881,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SchemeReleaseDto dco_decode_scheme_release_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return SchemeReleaseDto(
       scheme: dco_decode_String(arr[0]),
-      sourceType: dco_decode_opt_String(arr[1]),
-      label: dco_decode_String(arr[2]),
-      version: dco_decode_String(arr[3]),
-      name: dco_decode_String(arr[4]),
-      publishedAt: dco_decode_opt_String(arr[5]),
-      downloadUrl: dco_decode_String(arr[6]),
-      assetName: dco_decode_String(arr[7]),
+      label: dco_decode_String(arr[1]),
+      version: dco_decode_String(arr[2]),
+      name: dco_decode_String(arr[3]),
+      publishedAt: dco_decode_opt_String(arr[4]),
+      downloadUrl: dco_decode_String(arr[5]),
+      assetName: dco_decode_String(arr[6]),
     );
   }
 
@@ -10715,14 +10662,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto sse_decode_box_autoadd_platform_release_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_platform_release_dto(deserializer));
-  }
-
-  @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_32(deserializer));
@@ -11025,23 +10964,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       weight: var_weight,
       table: var_table,
       overridden: var_overridden,
-    );
-  }
-
-  @protected
-  DownloadUrlsDto sse_decode_download_urls_dto(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_macos = sse_decode_opt_String(deserializer);
-    var var_windows = sse_decode_opt_String(deserializer);
-    var var_linux = sse_decode_opt_String(deserializer);
-    var var_android = sse_decode_opt_String(deserializer);
-    var var_ios = sse_decode_opt_String(deserializer);
-    return DownloadUrlsDto(
-      macos: var_macos,
-      windows: var_windows,
-      linux: var_linux,
-      android: var_android,
-      ios: var_ios,
     );
   }
 
@@ -12288,19 +12210,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto? sse_decode_opt_box_autoadd_platform_release_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_platform_release_dto(deserializer));
-    } else {
-      return null;
-    }
-  }
-
-  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -12482,21 +12391,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  PlatformReleaseDto sse_decode_platform_release_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_version = sse_decode_String(deserializer);
-    var var_downloadUrl = sse_decode_opt_String(deserializer);
-    var var_downloadUrls = sse_decode_download_urls_dto(deserializer);
-    return PlatformReleaseDto(
-      version: var_version,
-      downloadUrl: var_downloadUrl,
-      downloadUrls: var_downloadUrls,
-    );
-  }
-
-  @protected
   (String, int) sse_decode_record_string_i_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_field0 = sse_decode_String(deserializer);
@@ -12586,19 +12480,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_name = sse_decode_String(deserializer);
     var var_publishedAt = sse_decode_String(deserializer);
     var var_body = sse_decode_String(deserializer);
-    var var_github = sse_decode_opt_box_autoadd_platform_release_dto(
-      deserializer,
-    );
-    var var_gitee = sse_decode_opt_box_autoadd_platform_release_dto(
-      deserializer,
-    );
+    var var_downloadUrl = sse_decode_String(deserializer);
     return ReleaseInfoDto(
       version: var_version,
       name: var_name,
       publishedAt: var_publishedAt,
       body: var_body,
-      github: var_github,
-      gitee: var_gitee,
+      downloadUrl: var_downloadUrl,
     );
   }
 
@@ -12702,7 +12590,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SchemeReleaseDto sse_decode_scheme_release_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_scheme = sse_decode_String(deserializer);
-    var var_sourceType = sse_decode_opt_String(deserializer);
     var var_label = sse_decode_String(deserializer);
     var var_version = sse_decode_String(deserializer);
     var var_name = sse_decode_String(deserializer);
@@ -12711,7 +12598,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_assetName = sse_decode_String(deserializer);
     return SchemeReleaseDto(
       scheme: var_scheme,
-      sourceType: var_sourceType,
       label: var_label,
       version: var_version,
       name: var_name,
@@ -13549,15 +13435,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_box_autoadd_platform_release_dto(
-    PlatformReleaseDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_platform_release_dto(self, serializer);
-  }
-
-  @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self, serializer);
@@ -13811,19 +13688,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.weight, serializer);
     sse_encode_String(self.table, serializer);
     sse_encode_bool(self.overridden, serializer);
-  }
-
-  @protected
-  void sse_encode_download_urls_dto(
-    DownloadUrlsDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_opt_String(self.macos, serializer);
-    sse_encode_opt_String(self.windows, serializer);
-    sse_encode_opt_String(self.linux, serializer);
-    sse_encode_opt_String(self.android, serializer);
-    sse_encode_opt_String(self.ios, serializer);
   }
 
   @protected
@@ -14842,19 +14706,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_opt_box_autoadd_platform_release_dto(
-    PlatformReleaseDto? self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    sse_encode_bool(self != null, serializer);
-    if (self != null) {
-      sse_encode_box_autoadd_platform_release_dto(self, serializer);
-    }
-  }
-
-  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -15020,17 +14871,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_platform_release_dto(
-    PlatformReleaseDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.version, serializer);
-    sse_encode_opt_String(self.downloadUrl, serializer);
-    sse_encode_download_urls_dto(self.downloadUrls, serializer);
-  }
-
-  @protected
   void sse_encode_record_string_i_32(
     (String, int) self,
     SseSerializer serializer,
@@ -15124,8 +14964,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.name, serializer);
     sse_encode_String(self.publishedAt, serializer);
     sse_encode_String(self.body, serializer);
-    sse_encode_opt_box_autoadd_platform_release_dto(self.github, serializer);
-    sse_encode_opt_box_autoadd_platform_release_dto(self.gitee, serializer);
+    sse_encode_String(self.downloadUrl, serializer);
   }
 
   @protected
@@ -15213,7 +15052,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.scheme, serializer);
-    sse_encode_opt_String(self.sourceType, serializer);
     sse_encode_String(self.label, serializer);
     sse_encode_String(self.version, serializer);
     sse_encode_String(self.name, serializer);

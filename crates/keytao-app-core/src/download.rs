@@ -1,9 +1,10 @@
 use crate::{
-    Core, CoreError, CoreEvent, events::InstallProgress, generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
-    scheme::build_client,
+    Core, CoreError, CoreEvent, cdn::CdnFile, events::InstallProgress,
+    generic_rime::DEFAULT_MAX_EXPANDED_BYTES,
 };
 use futures_util::StreamExt;
 use keytao_core::runtime_log::AppOperation;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Seek, Write},
@@ -30,56 +31,27 @@ pub(crate) fn emit_progress(core: &Core, stage: &str, percent: u32, message: &st
     }));
 }
 
-pub(crate) fn is_snow_pinyin_archive_url(url: &str) -> bool {
-    (url.starts_with("https://github.com/rimeinn/rime-snow-pinyin/releases/download/")
-        || url.contains("/schemes/packages/schemes/snow_jiandao/"))
-        && url.ends_with("/snow-pinyin.zip")
-}
-
+/// Downloads the archive of a built-in scheme. `url` is the address that the CDN manifest
+/// publishes for it; every other address is refused.
 pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreError> {
     let _operation = AppOperation::start("download_scheme_archive");
     let mut cancel = core.download_cancel.subscribe();
     cancel.borrow_and_update();
     let result: Result<_, String> = async {
-        let client = build_client(core)?;
-        let (mut temp, _) = if let Some(mirror) = crate::cdn::resolve_mirror(&url).await
-            && mirror.cdn_url != url
-        {
-            match download_to_temp_with(
-                core,
-                client.get(&mirror.cdn_url),
-                &mut cancel,
-                mirror.size,
-                Some(DEFAULT_MAX_EXPANDED_BYTES),
-            )
-            .await
-            {
-                Ok(done) => done,
-                Err(error) if error == DOWNLOAD_CANCELLED => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "CDN scheme archive download failed; falling back to upstream");
-                    download_to_temp_with(
-                        core,
-                        client.get(&mirror.fallback_url),
-                        &mut cancel,
-                        None,
-                        Some(DEFAULT_MAX_EXPANDED_BYTES),
-                    )
-                    .await?
-                }
-            }
-        } else {
-            download_to_temp_with(
-                core,
-                client.get(&url),
-                &mut cancel,
-                None,
-                Some(DEFAULT_MAX_EXPANDED_BYTES),
-            )
-            .await?
+        let manifest = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(DOWNLOAD_CANCELLED.to_string()),
+            manifest = crate::cdn::schemes_manifest() => manifest?,
         };
+        let (key, entry) = manifest
+            .schemes
+            .into_iter()
+            .find(|(_, entry)| entry.file.url == url)
+            .ok_or("方案版本已变化，请重试")?;
+        let mut temp =
+            download_cdn_to_temp(core, &entry.file, &mut cancel, DEFAULT_MAX_EXPANDED_BYTES).await?;
 
-        if is_snow_pinyin_archive_url(&url) {
+        if key == crate::rime_snow::SCHEMA_ID {
             let bytes = crate::rime_snow::prepare_archive(
                 core,
                 std::fs::read(temp.path()).map_err(|e| e.to_string())?,
@@ -100,11 +72,25 @@ pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreEr
     result.map_err(CoreError::Other)
 }
 
+pub(crate) async fn download_cdn_to_temp(
+    core: &Core,
+    file: &CdnFile,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    max_size: u64,
+) -> Result<tempfile::NamedTempFile, String> {
+    let result =
+        download_to_temp_with(core, file.request()?, cancel, Some(file), Some(max_size)).await;
+    if result.as_ref().is_err_and(|error| error != DOWNLOAD_CANCELLED) {
+        crate::cdn::forget_manifests().await;
+    }
+    result.map(|(temp, _)| temp)
+}
+
 pub(crate) async fn download_to_temp_with(
     core: &Core,
     request: reqwest::RequestBuilder,
     cancel: &mut tokio::sync::watch::Receiver<u64>,
-    expected_size: Option<u64>,
+    expected: Option<&CdnFile>,
     max_size: Option<u64>,
 ) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
     emit_progress(core, "downloading", 0, "正在下载...");
@@ -112,7 +98,7 @@ pub(crate) async fn download_to_temp_with(
         core,
         request,
         cancel,
-        expected_size,
+        expected,
         max_size,
         |downloaded, total_size| {
             if total_size > 0 {
@@ -137,19 +123,28 @@ pub(crate) async fn download_with_progress(
     core: &Core,
     request: reqwest::RequestBuilder,
     cancel: &mut tokio::sync::watch::Receiver<u64>,
-    expected_size: Option<u64>,
+    expected: Option<&CdnFile>,
     max_size: Option<u64>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    let send = async {
+        if expected.is_some() {
+            return crate::cdn::send(request).await;
+        }
+        send_get_with_retry(request)
+            .await
+            .map_err(|e| format!("下载失败: {}", e.without_url()))
+    };
     let response = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(DOWNLOAD_CANCELLED.to_string()),
-        response = send_get_with_retry(request) => response.map_err(|e| format!("下载失败: {}", e.without_url()))?,
+        response = send => response?,
     };
     if !response.status().is_success() {
         return Err(format!("下载失败，HTTP {}", response.status()));
     }
 
+    let expected_size = expected.and_then(|file| file.size);
     let total_size = expected_size
         .or_else(|| response.content_length())
         .unwrap_or(0);
@@ -157,6 +152,7 @@ pub(crate) async fn download_with_progress(
         return Err("下载文件超过大小限制".into());
     }
     let mut downloaded = 0u64;
+    let mut digest = Sha256::new();
     let cache_dir = &core.env().cache_dir;
     std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
     let mut temp =
@@ -177,12 +173,16 @@ pub(crate) async fn download_with_progress(
         if expected_size.is_some_and(|size| downloaded > size) {
             return Err("下载大小与发布记录不符".into());
         }
+        digest.update(&chunk);
         temp.write_all(&chunk)
             .map_err(|e| format!("保存临时文件失败: {e}"))?;
         progress(downloaded, total_size);
     }
     if expected_size.is_some_and(|size| downloaded != size) {
         return Err("下载大小与发布记录不符".into());
+    }
+    if expected.is_some_and(|file| !file.matches(&digest.finalize())) {
+        return Err(crate::cdn::DIGEST_MISMATCH.into());
     }
     Ok((temp, headers))
 }
@@ -297,7 +297,14 @@ pub(crate) fn prune_stale_download_scratch(core: &Core) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppEnv, EventSink, Platform};
+    use crate::{
+        AppEnv, EventSink, Platform,
+        cdn::{
+            tests::{TestCdn, with},
+            with_test_cdn_base,
+        },
+    };
+    use serde_json::json;
     use std::{path::Path, sync::Arc};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -324,6 +331,17 @@ mod tests {
         .unwrap()
     }
 
+    async fn download_archive(
+        core: &Core,
+        cdn: &TestCdn,
+        entry: serde_json::Value,
+    ) -> Result<String, CoreError> {
+        let url = entry["url"].as_str().unwrap().to_owned();
+        cdn.manifest(json!({"schemes": {"keytao": entry}}));
+        crate::cdn::forget_manifests().await;
+        with_test_cdn_base(&cdn.base, download_to_temp(core, url)).await
+    }
+
     async fn read_request_headers(stream: &mut TcpStream) {
         let mut request = Vec::new();
         let mut buffer = [0; 1024];
@@ -342,7 +360,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let download = tokio::spawn({
             let core = core.clone();
-            async move { download_to_temp(&core, url).await }
+            async move { with_test_cdn_base(&url, download_to_temp(&core, String::new())).await }
         });
         let (_connection, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
@@ -362,63 +380,24 @@ mod tests {
     async fn cancel_before_download_does_not_cancel_the_next_download() {
         let dir = tempfile::tempdir().unwrap();
         let core = open_core(dir.path());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cdn = TestCdn::start().await;
         let body: Vec<u8> = (0..3 * 65_536 + 31).map(|i| (i % 251) as u8).collect();
-        let expected = body.clone();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_request_headers(&mut stream).await;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stream.write_all(&body).await.unwrap();
-        });
 
         core.cancel_download();
-        let path = tokio::time::timeout(Duration::from_secs(5), download_to_temp(&core, url))
-            .await
-            .expect("local download timed out")
-            .unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), expected);
-        server.await.unwrap();
+        let path = download_archive(&core, &cdn, cdn.file("scheme.zip", &body)).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
     }
 
     #[tokio::test]
     async fn scheme_download_rejects_an_oversized_archive_before_writing_to_cache() {
         let dir = tempfile::tempdir().unwrap();
         let core = open_core(dir.path());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_request_headers(&mut stream).await;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        DEFAULT_MAX_EXPANDED_BYTES + 1
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        });
-
-        let error = tokio::time::timeout(Duration::from_secs(5), download_to_temp(&core, url))
-            .await
-            .expect("local download timed out")
-            .unwrap_err();
+        let cdn = TestCdn::start().await;
+        let size = json!({"size": DEFAULT_MAX_EXPANDED_BYTES + 1});
+        let entry = with(cdn.file("scheme.zip", b"content"), size);
+        let error = download_archive(&core, &cdn, entry).await.unwrap_err();
         assert_eq!(error.to_string(), "下载文件超过大小限制");
         assert!(!core.env().cache_dir.exists());
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -429,7 +408,12 @@ mod tests {
         let archive = core.env().cache_dir.join("keytao_download.zip");
         std::fs::write(&archive, b"previous archive").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cdn = TestCdn::start().await;
+        let request = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             read_request_headers(&mut stream).await;
@@ -441,11 +425,16 @@ mod tests {
                 .unwrap();
         });
 
-        let error = tokio::time::timeout(Duration::from_secs(5), download_to_temp(&core, url))
-            .await
-            .expect("local download timed out")
-            .unwrap_err();
-        assert!(error.to_string().contains("下载中断"), "{error}");
+        let mut cancel = core.download_cancel.subscribe();
+        let error = download_to_temp_with(&core, request, &mut cancel, None, None).await.unwrap_err();
+        assert!(error.contains("下载中断"), "{error}");
+        server.await.unwrap();
+
+        // The checks of a CDN file: size and digest.
+        for change in [json!({"size": 99}), json!({"size": 3}), json!({"sha256": "ab".repeat(32)})] {
+            let entry = with(cdn.file("scheme.zip", b"content"), change);
+            download_archive(&core, &cdn, entry).await.unwrap_err();
+        }
         assert_eq!(std::fs::read(&archive).unwrap(), b"previous archive");
         assert_eq!(
             std::fs::read_dir(core.env().cache_dir.clone())
@@ -453,7 +442,6 @@ mod tests {
                 .count(),
             1
         );
-        server.await.unwrap();
     }
 
     #[test]
@@ -494,19 +482,6 @@ mod tests {
         assert!(cache.join("app-state.json").is_file());
         assert!(cache.join("release_cache.json").is_file());
         assert!(logs_dir.join("payload").is_file());
-    }
-
-    #[test]
-    fn snow_pinyin_detection_matches_both_github_and_cdn_paths() {
-        assert!(is_snow_pinyin_archive_url(
-            "https://github.com/rimeinn/rime-snow-pinyin/releases/download/v0.9.3/snow-pinyin.zip"
-        ));
-        assert!(is_snow_pinyin_archive_url(
-            "https://dl.keytao.rea.ink/schemes/packages/schemes/snow_jiandao/v0.9.3/snow-pinyin.zip"
-        ));
-        assert!(!is_snow_pinyin_archive_url(
-            "https://dl.keytao.rea.ink/schemes/packages/schemes/keytao/v1.4.2/keytao-v1.4.2.zip"
-        ));
     }
 
     #[cfg(unix)]

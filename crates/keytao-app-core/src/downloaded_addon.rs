@@ -20,6 +20,7 @@ pub(crate) struct Addon {
     pub name: &'static str,
     pub manifest: &'static str,
     pub required: &'static [&'static str],
+    /// Archive names and the upstream addresses that name them in the manifest's `mirrors`.
     pub extra_archives: &'static [(&'static str, &'static str)],
     pub installable: fn(&str) -> bool,
     pub extract: fn(&Path, &Path, &RemotePackage) -> Result<Vec<InstalledFile>, String>,
@@ -178,17 +179,11 @@ impl Addon {
         let package = package.await?;
         progress(5, &format!("正在下载{}…", self.name));
         let archive = receipt.work.join("download.zip");
-        wanxiang::download_with_limit(&package, &archive, &progress, 64 * 1024 * 1024).await?;
+        wanxiang::download(&package.file, &archive, &progress, 64 * 1024 * 1024).await?;
         for (name, url) in self.extra_archives {
             progress(45, &format!("正在下载{}依赖词库…", self.name));
-            let dependency = RemotePackage {
-                version: String::new(),
-                source: (*url).into(),
-                download_url: (*url).into(),
-                download_bytes: None,
-            };
-            wanxiang::download_with_limit(
-                &dependency,
+            wanxiang::download(
+                &crate::cdn::mirror(url).await?,
                 &receipt.work.join(name),
                 &progress,
                 64 * 1024 * 1024,

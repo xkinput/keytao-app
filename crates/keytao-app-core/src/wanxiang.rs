@@ -31,8 +31,7 @@ const SHARED_GRAMMAR_MANIFEST: &str = ".keytao-wanxiang-grammar.json";
 const GRAMMAR_LANGUAGE: &str = "wanxiang-lts-zh-hans";
 const GRAMMAR_SIZE: u64 = 407_160_876;
 pub(crate) const MAX_GRAMMAR_BYTES: u64 = 1024 * 1024 * 1024;
-const RELEASE_LATEST: &str = "https://github.com/amzxyz/rime-wanxiang/releases/latest";
-const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MANIFEST: &str = ".keytao-wanxiang.json";
 const NOTICE: &str = "wanxiang-NOTICE.txt";
 const FLYPY_PATCH: &str = "keytao_wanxiang_flypy.yaml";
@@ -95,16 +94,6 @@ fn variant_source(variant: &str) -> Result<&'static str, String> {
     }
 }
 
-fn variant_asset(variant: &str) -> Result<String, String> {
-    let source = variant_source(variant)?;
-    let suffix = if source == "wanxiang_pro" {
-        "-fuzhu"
-    } else {
-        ""
-    };
-    Ok(format!("rime-wanxiang-{variant}{suffix}.zip"))
-}
-
 fn default_variant() -> String {
     "base".into()
 }
@@ -143,8 +132,7 @@ pub(crate) struct InstalledFile {
 pub(crate) struct RemotePackage {
     pub(crate) version: String,
     pub(crate) source: String,
-    pub(crate) download_url: String,
-    pub(crate) download_bytes: Option<u64>,
+    pub(crate) file: crate::cdn::CdnFile,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -606,7 +594,7 @@ fn commit_grammar(
     (schema.sha256, schema.size) = fingerprint(&private_schema)?;
     if let Some((path, package)) = download {
         let (sha256, size) = fingerprint(path)?;
-        verify_download_with_limit(size, package.download_bytes, MAX_GRAMMAR_BYTES)?;
+        verify_download_with_limit(size, package.file.size, MAX_GRAMMAR_BYTES)?;
         receipt.replace(grammar_file, path, sha256.clone())?;
         manifest.grammar = Some(GrammarModel {
             version: package.version.clone(),
@@ -1283,219 +1271,62 @@ impl Drop for InstallReceipt {
     }
 }
 
-pub(crate) fn addon_client(
-    timeout: Duration,
-    follow_redirects: bool,
-) -> Result<reqwest::Client, String> {
-    use crate::http_client::{ClientProfile, cached_client};
-    use reqwest::redirect::Policy;
-
-    let profile = ClientProfile::Addon {
-        timeout,
-        follow_redirects,
-    };
-    cached_client(profile, || {
-        let builder = reqwest::Client::builder()
-            .user_agent("KeyTao-Addon-Installer")
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(timeout)
-            .https_only(cfg!(not(test)))
-            .redirect(if follow_redirects {
-                Policy::limited(10)
-            } else {
-                Policy::none()
-            });
-        #[cfg(test)]
-        let builder = builder.no_proxy();
-        builder
-    })
-}
-
-pub(crate) async fn github_text(url: &str) -> Result<String, String> {
-    let response = addon_client(Duration::from_secs(30), true)?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("查询附加方案更新失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("查询附加方案更新失败：{e}"))?;
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
-        if bytes.len().saturating_add(chunk.len()) > 1024 * 1024 {
-            return Err("附加方案版本信息过大".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes).map_err(|e| format!("附加方案版本信息无效：{e}"))
-}
-
-fn release_tag_from_location(location: &str) -> Result<String, String> {
-    let url = reqwest::Url::parse(RELEASE_LATEST)
-        .and_then(|base| base.join(location))
-        .map_err(|e| format!("万象发布地址无效：{e}"))?;
-    let tag = url
-        .path()
-        .strip_prefix("/amzxyz/rime-wanxiang/releases/tag/")
-        .filter(|tag| !tag.is_empty() && !tag.contains('/'))
-        .ok_or("万象发布地址缺少版本号")?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("github.com")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("万象发布地址无效".into());
-    }
-    Ok(tag.into())
-}
-
-fn release_package(version: &str, variant: &str) -> Result<RemotePackage, String> {
-    let asset = variant_asset(variant)?;
-    Ok(RemotePackage {
-        version: version.into(),
-        source: format!("https://github.com/amzxyz/rime-wanxiang/releases/tag/{version}"),
-        download_url: format!(
-            "https://github.com/amzxyz/rime-wanxiang/releases/download/{version}/{asset}"
-        ),
-        download_bytes: None,
-    })
-}
-
-async fn latest_package(variant: &str) -> Result<RemotePackage, String> {
-    if let Some(package) = crate::cdn::wanxiang_package(variant).await {
-        return Ok(package);
-    }
-    let response = addon_client(Duration::from_secs(30), false)?
-        .get(RELEASE_LATEST)
-        .send()
-        .await
-        .map_err(|e| format!("查询附加方案更新失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("查询附加方案更新失败：{e}"))?;
-    if !response.status().is_redirection() {
-        return Err("万象发布地址未返回重定向".into());
-    }
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or("万象发布地址缺少重定向位置")?;
-    release_package(&release_tag_from_location(location)?, variant)
-}
-
-fn package_for_install(
-    latest: Result<RemotePackage, String>,
-    variant: &str,
-) -> Result<RemotePackage, String> {
-    let asset = variant_asset(variant)?;
-    Ok(latest.unwrap_or_else(|error| {
-        tracing::warn!(%error, "Wanxiang version lookup failed; installing the latest archive");
-        RemotePackage {
-            version: String::new(),
-            source: RELEASE_LATEST.into(),
-            download_url: format!("{RELEASE_LATEST}/download/{asset}"),
-            download_bytes: None,
-        }
-    }))
-}
-
-pub async fn latest_version() -> Result<String, String> {
-    Ok(latest_package("base").await?.version)
-}
-
+/// Saves a CDN file whose size and digest match the manifest; the caller owns the partial file.
 pub(crate) async fn download(
-    package: &RemotePackage,
-    path: &Path,
-    progress: &(impl Fn(u8, &str) + Send + Sync),
-) -> Result<(), String> {
-    download_with_limit(package, path, progress, MAX_DOWNLOAD_BYTES).await
-}
-
-async fn download_from_url_with_limit(
-    client: &reqwest::Client,
-    url: &str,
-    expected_hint: Option<u64>,
+    file: &crate::cdn::CdnFile,
     path: &Path,
     progress: &(impl Fn(u8, &str) + Send + Sync),
     max_bytes: u64,
 ) -> Result<(), String> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("下载附加方案失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载附加方案失败：{e}"))?;
-    let expected = expected_hint.or(response.content_length());
-    if expected.is_some_and(|size| size == 0 || size > max_bytes) {
+    let result = download_checked(file, path, progress, max_bytes).await;
+    if result.is_err() {
+        crate::cdn::forget_manifests().await;
+    }
+    result
+}
+
+async fn download_checked(
+    file: &crate::cdn::CdnFile,
+    path: &Path,
+    progress: &(impl Fn(u8, &str) + Send + Sync),
+    max_bytes: u64,
+) -> Result<(), String> {
+    let request = file.request()?;
+    let expected = file.size.unwrap_or_default();
+    if expected > max_bytes {
         return Err("附加方案下载大小超出限制".into());
     }
+    let response = crate::cdn::send(request).await?;
     let mut output = tokio::fs::File::create(path)
         .await
         .map_err(|e| e.to_string())?;
     let mut stream = response.bytes_stream();
+    let mut digest = Sha256::new();
     let mut downloaded = 0u64;
     let mut last_percent = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("下载附加方案中断：{e}"))?;
+        let chunk = chunk.map_err(|e| format!("下载附加方案中断：{}", e.without_url()))?;
         downloaded += chunk.len() as u64;
-        if downloaded > max_bytes || expected.is_some_and(|size| downloaded > size) {
+        if downloaded > expected {
             return Err("附加方案下载超出预期大小".into());
         }
+        digest.update(&chunk);
         output
             .write_all(&chunk)
             .await
             .map_err(|e| format!("保存附加方案下载失败：{e}"))?;
-        let percent = expected.map_or(5, |size| (5 + downloaded * 45 / size) as u8);
+        let percent = (5 + downloaded * 45 / expected) as u8;
         if percent != last_percent {
             progress(percent, "正在下载附加方案…");
             last_percent = percent;
         }
     }
     output.flush().await.map_err(|e| e.to_string())?;
-    verify_download_with_limit(downloaded, expected, max_bytes)
-}
-
-pub(crate) async fn download_with_limit(
-    package: &RemotePackage,
-    path: &Path,
-    progress: &(impl Fn(u8, &str) + Send + Sync),
-    max_bytes: u64,
-) -> Result<(), String> {
-    let client = addon_client(Duration::from_secs(15 * 60), true)?;
-    if let Some(mirror) = crate::cdn::resolve_mirror(&package.download_url).await
-        && mirror.cdn_url != package.download_url
-    {
-        match download_from_url_with_limit(
-            &client,
-            &mirror.cdn_url,
-            package.download_bytes.or(mirror.size),
-            path,
-            progress,
-            max_bytes,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                tracing::warn!(%error, "CDN addon download failed; retrying from upstream");
-                let _ = tokio::fs::remove_file(path).await;
-            }
-        }
+    verify_download_with_limit(downloaded, Some(expected), max_bytes)?;
+    if !file.matches(&digest.finalize()) {
+        return Err(crate::cdn::DIGEST_MISMATCH.into());
     }
-    download_from_url_with_limit(
-        &client,
-        &package.download_url,
-        package.download_bytes,
-        path,
-        progress,
-        max_bytes,
-    )
-    .await
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1893,12 +1724,12 @@ async fn install_receipt(
     let variant = variant.to_owned();
     // Detect an invalid ownership record before spending bandwidth.
     receipt_manifest(&receipt)?;
-    let package = package_for_install(latest_package(&variant).await, &variant)?;
+    let package = crate::cdn::wanxiang_package(&variant).await?;
     progress(5, "正在下载万象拼音词库…");
     let archive = receipt.work.join("download.zip");
     {
         let _operation = AppOperation::start("download_wanxiang_package");
-        download(&package, &archive, &progress).await?;
+        download(&package.file, &archive, &progress, MAX_DOWNLOAD_BYTES).await?;
     }
     progress(52, "正在校验并解压万象拼音词库…");
     tokio::task::spawn_blocking(move || {

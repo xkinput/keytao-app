@@ -4,32 +4,14 @@ use crate::{
     Core, CoreError,
     pinyin_addons::LSSP,
     scheme_host::SchemeHost,
-    wanxiang::{self, RemotePackage, Status},
+    wanxiang::Status,
 };
 use std::{path::Path, sync::Arc};
 
 pub const SCHEMA_ID: &str = "triple_pinyin_lssp";
-const REPO: &str = "arsenali/rime-triple-pinyin-lssp";
-
-pub(crate) fn package_from_atom(feed: &str) -> Result<RemotePackage, String> {
-    crate::rime_mint::branch_package_from_atom(feed, REPO)
-}
-
-async fn latest_package() -> Result<RemotePackage, String> {
-    if let Some(package) = crate::cdn::addon_package(SCHEMA_ID).await {
-        return Ok(package);
-    }
-    package_from_atom(
-        &wanxiang::github_text(&format!("https://github.com/{REPO}/commits/main.atom")).await?,
-    )
-}
-
-pub async fn latest_version() -> Result<String, String> {
-    Ok(latest_package().await?.version)
-}
 
 pub(crate) async fn reinstall_store_only(core: &Core, root: &Path) -> Result<(), String> {
-    LSSP.reinstall_store_only(core, root, latest_package()).await
+    LSSP.reinstall_store_only(core, root, crate::cdn::addon_package(SCHEMA_ID)).await
 }
 
 pub fn rime_lssp_status(core: &Core, root: &Path) -> Result<Status, CoreError> {
@@ -42,7 +24,7 @@ pub async fn manage_rime_lssp(
     host: &impl SchemeHost,
 ) -> Result<Status, CoreError> {
     LSSP.manage_interactive(core, installed, host, |receipt| {
-        LSSP.install_reporting(core.clone(), "rime-lssp-download", receipt, latest_package())
+        LSSP.install_reporting(core.clone(), "rime-lssp-download", receipt, crate::cdn::addon_package(SCHEMA_ID))
     })
     .await
 }

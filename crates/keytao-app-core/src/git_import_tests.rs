@@ -67,6 +67,29 @@ fn recommended_scheme_keeps_its_lookup_files_without_enabling_them() {
     assert_eq!(crate::scheme_files::parse_schema_list(std::str::from_utf8(config).unwrap()), [entry.schema]);
 }
 
+/// A repository that the user enters stays direct, also when it is a recommended one.
+#[test]
+fn only_a_recommended_scheme_without_changes_comes_from_the_cdn() {
+    let on_cdn = |change: fn(&mut GitSchemeConfig)| {
+        let mut config = GitSchemeConfig {
+            repo_url: "https://github.com/rime/rime-wubi".into(),
+            mode: GitSchemeMode::Branch,
+            branch: None,
+            asset_name: None,
+            schema_id: Some("wubi86".into()),
+        };
+        change(&mut config);
+        let (config, _) = normalize_config(config).unwrap();
+        recommendation(&config).is_some_and(|entry| entry.on_cdn(&config))
+    };
+    assert!(on_cdn(|_| {}));
+    assert!(!on_cdn(|config| config.schema_id = None));
+    assert!(!on_cdn(|config| config.schema_id = Some("wubi_pinyin".into())));
+    assert!(!on_cdn(|config| config.branch = Some("dev".into())));
+    assert!(!on_cdn(|config| config.mode = GitSchemeMode::Release));
+    assert!(!on_cdn(|config| config.repo_url = "https://github.com/me/rime-wubi".into()));
+}
+
 fn open_core(dir: &Path) -> Arc<Core> {
     Core::new(
         AppEnv {
@@ -440,7 +463,7 @@ async fn git_fixed_latest_asset_survives_rate_limit_and_branch_tree_url_syncs_in
     assert_eq!(check.len(), 1);
     assert!(check[0].has_update);
     assert_eq!(check[0].latest_version, "aaaaaaa99999");
-    crate::packages::download_scheme_package(&core, &branch_key, "github", &user_root)
+    crate::packages::download_scheme_package(&core, &branch_key, &user_root)
         .await
         .unwrap();
     let updated = PackageStore::new(&core).read_meta(&branch_key).unwrap().unwrap();

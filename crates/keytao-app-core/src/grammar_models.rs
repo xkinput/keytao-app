@@ -6,7 +6,6 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use keytao_core::runtime_log::AppOperation;
@@ -16,7 +15,7 @@ use crate::{
     Core, CoreError, CoreEvent,
     events::InstallProgress,
     scheme_host::SchemeHost,
-    wanxiang::{self, GrammarModel, InstallReceipt, RemotePackage},
+    wanxiang::{self, GrammarModel, InstallReceipt},
 };
 
 mod parameters;
@@ -79,9 +78,6 @@ pub(crate) fn migrate_legacy_root_model(root: &Path, file_name: &str, manifest_f
     }
 }
 
-const WANXIANG_RELEASE_API: &str =
-    "https://api.github.com/repos/amzxyz/rime-wanxiang-data/releases/tags/LTS";
-
 #[derive(Clone, Copy, Debug)]
 pub struct GrammarModelSpec {
     pub id: &'static str,
@@ -91,10 +87,7 @@ pub struct GrammarModelSpec {
     pub short_name: &'static str,
     pub description: &'static str,
     pub repo_url: &'static str,
-    pub release_api: Option<&'static str>,
-    pub download_url: &'static str,
     pub default_size: u64,
-    pub default_version: &'static str,
     pub wanxiang_tuned: bool,
 }
 
@@ -107,10 +100,7 @@ pub const CATALOG: &[GrammarModelSpec] = &[
         short_name: "万象·简体",
         description: "简体大语料模型，整句与长句准确率高，适合万象、雾凇、白霜及各类双拼主力使用。",
         repo_url: "https://github.com/amzxyz/rime-wanxiang-data",
-        release_api: Some(WANXIANG_RELEASE_API),
-        download_url: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
         default_size: 390_786_092,
-        default_version: "LTS",
         wanxiang_tuned: true,
     },
     GrammarModelSpec {
@@ -121,10 +111,7 @@ pub const CATALOG: &[GrammarModelSpec] = &[
         short_name: "万象·繁体",
         description: "万象同源繁体大语料模型，适合繁体拼音、注音、仓颉等繁体整句输入场景。",
         repo_url: "https://github.com/amzxyz/rime-wanxiang-data",
-        release_api: Some(WANXIANG_RELEASE_API),
-        download_url: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hant.gram",
         default_size: 409_859_116,
-        default_version: "LTS",
         wanxiang_tuned: true,
     },
     GrammarModelSpec {
@@ -135,10 +122,7 @@ pub const CATALOG: &[GrammarModelSpec] = &[
         short_name: "八股文·简体",
         description: "Rime 官方轻量简体词级模型，体积小、内存与流量占用低，适合移动端或轻量整句纠错。",
         repo_url: "https://github.com/lotem/rime-octagram-data",
-        release_api: None,
-        download_url: "https://raw.githubusercontent.com/lotem/rime-octagram-data/hans/zh-hans-t-essay-bgw.gram",
         default_size: 40_925_228,
-        default_version: "hans",
         wanxiang_tuned: false,
     },
     GrammarModelSpec {
@@ -149,10 +133,7 @@ pub const CATALOG: &[GrammarModelSpec] = &[
         short_name: "八股文·繁体",
         description: "Rime 官方轻量繁体词级模型，搭配朙月、地球拼音等繁体方案开箱即用。",
         repo_url: "https://github.com/lotem/rime-octagram-data",
-        release_api: None,
-        download_url: "https://raw.githubusercontent.com/lotem/rime-octagram-data/hant/zh-hant-t-essay-bgw.gram",
         default_size: 41_415_724,
-        default_version: "hant",
         wanxiang_tuned: false,
     },
 ];
@@ -165,10 +146,7 @@ pub const RERANKER: GrammarModelSpec = GrammarModelSpec {
     short_name: "水杉 4M",
     description: "适合简体全拼、双拼整句。首选为自动组句时，根据上文在多个完整候选中择优。精确命中的词条保留原序。可与语法模型同时开启。",
     repo_url: "https://github.com/metasequoiaime/chinese-ime-lm",
-    release_api: None,
-    download_url: "https://github.com/metasequoiaime/chinese-ime-lm/releases/download/model-v1/sentence-model.safetensors",
     default_size: 4_486_280,
-    default_version: "model-v1",
     wanxiang_tuned: false,
 };
 
@@ -192,9 +170,7 @@ const RERANKERS: &[RerankerRelease] = &[
             name: "水杉候选重排（25M）",
             short_name: "水杉 25M",
             repo_url: "https://huggingface.co/msime/pinyin-ime-reranker-25M",
-            download_url: "https://huggingface.co/msime/pinyin-ime-reranker-25M/resolve/6f0fcec3563ddf0441d5d000bbc2d5bca5111f36/sentence-model.safetensors",
             default_size: 25_480_184,
-            default_version: "6f0fcec",
             ..RERANKER
         },
         runtime_file: keytao_core::MANAGED_SENTENCE_25M_MODEL_FILE,
@@ -413,57 +389,31 @@ pub fn status(core: &Core, root: &Path) -> Result<GrammarModelsOverview, CoreErr
     result().map_err(CoreError::Other)
 }
 
-pub(crate) fn release_asset_package(json: &str, spec: &GrammarModelSpec) -> Result<RemotePackage, String> {
-    let release: serde_json::Value =
-        serde_json::from_str(json).map_err(|error| error.to_string())?;
-    let asset = release["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|asset| asset["name"].as_str() == Some(spec.file_name))
-        .ok_or_else(|| format!("语法模型发布包不存在：{}", spec.file_name))?;
-    let size = asset["size"]
-        .as_u64()
-        .filter(|size| *size > 0 && *size <= wanxiang::MAX_GRAMMAR_BYTES)
-        .ok_or("语法模型发布大小无效")?;
-    Ok(RemotePackage {
-        version: format!(
-            "{}@{}",
-            spec.default_version,
-            asset["updated_at"].as_str().unwrap_or("unknown")
-        ),
-        source: spec.release_api.unwrap_or(spec.download_url).into(),
-        download_url: spec.download_url.into(),
-        download_bytes: Some(size),
-    })
-}
-
-async fn stream_model_from_url(
+pub(crate) async fn download_spec_model(
     core: &Core,
-    client: &reqwest::Client,
-    url: &str,
-    expected_hint: Option<u64>,
     root: &Path,
+    spec: &GrammarModelSpec,
     cancel: &mut tokio::sync::watch::Receiver<u64>,
-) -> Result<(tempfile::TempPath, u64), String> {
-    let response = tokio::select! {
+) -> Result<(tempfile::TempPath, GrammarModel), String> {
+    let _operation = AppOperation::start("download_grammar_model");
+    wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, spec.default_size)?;
+    let lookup = async {
+        let package = crate::cdn::model_package(spec.id).await?;
+        let response = crate::cdn::send(package.file.request()?).await?;
+        Ok::<_, String>((package, response))
+    };
+    let (package, response) = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
-        response = client.get(url).send() => response
-            .map_err(|error| format!("语法模型下载失败：{error}"))?
-            .error_for_status()
-            .map_err(|error| format!("语法模型下载失败：{error}"))?,
+        lookup = lookup => lookup?,
     };
-    let expected = expected_hint
-        .or(response.content_length())
-        .ok_or("语法模型下载缺少可校验的文件大小")?;
+    let expected = package.file.size.unwrap_or_default();
     if response
         .content_length()
         .is_some_and(|size| size != expected)
     {
         return Err("语法模型发布大小与下载大小不符".into());
     }
-    wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, expected)?;
     let path = wanxiang::save_grammar_stream(
         root,
         response.bytes_stream(),
@@ -478,102 +428,11 @@ async fn stream_model_from_url(
         },
     )
     .await?;
-    Ok((path, expected))
-}
-
-async fn download_spec_model(
-    core: &Core,
-    root: &Path,
-    spec: &GrammarModelSpec,
-    cancel: &mut tokio::sync::watch::Receiver<u64>,
-) -> Result<(tempfile::TempPath, RemotePackage), String> {
-    let _operation = AppOperation::start("download_grammar_model");
-    wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, spec.default_size)?;
-    let cdn_entry = crate::cdn::grammar_model_entry(spec.id).await;
-    let mut package = if let Some(ref entry) = cdn_entry {
-        RemotePackage {
-            version: if entry.version.trim().is_empty() {
-                spec.default_version.into()
-            } else {
-                entry.version.clone()
-            },
-            source: spec.release_api.unwrap_or(spec.download_url).into(),
-            download_url: spec.download_url.into(),
-            download_bytes: reranker_spec(spec.id)
-                .map(|model| model.default_size)
-                .or_else(|| entry.size.filter(|size| *size > 0 && *size <= wanxiang::MAX_GRAMMAR_BYTES)),
-        }
-    } else if let Some(api) = spec.release_api {
-        let lookup = tokio::select! {
-            biased;
-            _ = cancel.changed() => return Err(crate::download::DOWNLOAD_CANCELLED.into()),
-            result = wanxiang::github_text(api) => result.and_then(|json| release_asset_package(&json, spec)),
-        };
-        lookup.unwrap_or_else(|error| {
-            tracing::warn!(model = spec.id, %error, "Grammar release lookup failed; requiring Content-Length");
-            RemotePackage {
-                version: spec.default_version.into(),
-                source: api.into(),
-                download_url: spec.download_url.into(),
-                download_bytes: None,
-            }
-        })
-    } else {
-        RemotePackage {
-            version: spec.default_version.into(),
-            source: spec.download_url.into(),
-            download_url: spec.download_url.into(),
-            download_bytes: reranker_spec(spec.id).map(|model| model.default_size),
-        }
-    };
-    let client = wanxiang::addon_client(Duration::from_secs(24 * 60 * 60), true)?;
-    let cdn_url = match cdn_entry {
-        Some(entry) => Some(entry.url),
-        None => crate::cdn::resolve_mirror(&package.download_url)
-            .await
-            .map(|mirror| mirror.cdn_url),
-    };
-    let (path, expected) = if let Some(ref primary_cdn_url) = cdn_url
-        && primary_cdn_url != &package.download_url
-    {
-        match stream_model_from_url(
-            core,
-            &client,
-            primary_cdn_url,
-            package.download_bytes,
-            root,
-            cancel,
-        )
-        .await
-        {
-            Ok(done) => done,
-            Err(error) if error == crate::download::DOWNLOAD_CANCELLED => return Err(error),
-            Err(error) => {
-                tracing::warn!(model = spec.id, %error, "CDN grammar model download failed; retrying from upstream");
-                stream_model_from_url(
-                    core,
-                    &client,
-                    &package.download_url,
-                    package.download_bytes,
-                    root,
-                    cancel,
-                )
-                .await?
-            }
-        }
-    } else {
-        stream_model_from_url(
-            core,
-            &client,
-            &package.download_url,
-            package.download_bytes,
-            root,
-            cancel,
-        )
-        .await?
-    };
-    package.download_bytes = Some(expected);
-    Ok((path, package))
+    let (sha256, size) = wanxiang::fingerprint(path.as_ref())?;
+    if !package.file.sha256.is_some_and(|digest| digest.eq_ignore_ascii_case(&sha256)) {
+        return Err(crate::cdn::DIGEST_MISMATCH.into());
+    }
+    Ok((path, GrammarModel { version: package.version, size, sha256 }))
 }
 
 pub async fn manage_model(
@@ -632,25 +491,24 @@ pub async fn manage_model(
                     sha256,
                 })
             } else {
-                let (path, package) = download_spec_model(core, &receipt.work, spec, &mut cancel).await?;
+                let (path, model) =
+                    match download_spec_model(core, &receipt.work, spec, &mut cancel).await {
+                        Ok(done) => done,
+                        Err(error) => {
+                            crate::cdn::forget_manifests().await;
+                            return Err(error);
+                        }
+                    };
                 if cancel.has_changed().unwrap_or(false) {
                     return Err(crate::download::DOWNLOAD_CANCELLED.into());
                 }
-                let (sha256, size) = wanxiang::fingerprint(path.as_ref())?;
-                if reranker.is_some_and(|release| sha256 != release.sha256 || size != spec.default_size) {
+                if reranker.is_some_and(|release| {
+                    model.sha256 != release.sha256 || model.size != spec.default_size
+                }) {
                     return Err("水杉候选重排模型校验失败".into());
                 }
-                wanxiang::verify_download_with_limit(
-                    size,
-                    package.download_bytes,
-                    wanxiang::MAX_GRAMMAR_BYTES,
-                )?;
-                receipt.replace(&relative_path, path.as_ref(), sha256.clone())?;
-                GrammarModel {
-                    version: package.version,
-                    size,
-                    sha256,
-                }
+                receipt.replace(&relative_path, path.as_ref(), model.sha256.clone())?;
+                model
             };
             write_model_manifest(&root, spec, Some(&model))?;
             receipt.finish()?;
@@ -1281,7 +1139,7 @@ mod tests {
                 root,
                 spec,
                 Some(&GrammarModel {
-                    version: spec.default_version.into(),
+                    version: "LTS".into(),
                     size,
                     sha256,
                 }),

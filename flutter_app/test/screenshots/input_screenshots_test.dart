@@ -16,7 +16,7 @@ const _git = 'local-git-demo';
 class _Core extends ShotCore {
   @override
   Future<ReleaseInfoDto> crateApiCoreFetchLatestRelease() async =>
-      throw '无法连接到 GitHub 和 Gitee';
+      throw '无法连接下载服务器，请检查网络后重试';
 }
 
 /// The App with a few schemes more, and what the dialogs read.
@@ -36,7 +36,6 @@ class _Controller extends ShotController {
     installedPackages = [
       InstalledPackageDto(
         schemeKey: 'keytao',
-        source: 'gitee',
         version: '2026.09.26',
         active: true,
         hasPackageZip: true,

@@ -23,7 +23,6 @@ import 'options.dart'
     show
         AppPage,
         SchemeLibraryTag,
-        defaultDownloadSource,
         keytaoWordPlatformUrl,
         recommendedSchemes,
         schemeAssets,
@@ -1067,6 +1066,7 @@ class AppController extends ChangeNotifier {
   });
   String? addonLatestVersion;
   static final _failedAddonUpdateCheck = Object();
+  String? _addonCheckError;
   final _addonUpdateChecks = <String, Object>{};
   DebugLogsDto? systemLogs;
   String? error;
@@ -1363,7 +1363,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  String source = defaultDownloadSource;
   ReleaseInfoDto? latestRelease;
   SchemeReleaseDto? schemeRelease;
   AccountUserDto? accountUser;
@@ -2132,10 +2131,6 @@ class AppController extends ChangeNotifier {
   String get schemeSelectionText =>
       '${AppStrings.selection} ${schemes[schemeFamily] ?? scheme}'
       '${releaseVersion == null ? '' : ' $releaseVersion'} · $selectedSchemeAsset';
-  Map<String, String> get sourceVersions => {
-    if (latestRelease?.github case final release?) 'github': release.version,
-    if (latestRelease?.gitee case final release?) 'gitee': release.version,
-  };
   String? get changelogBody =>
       scheme == 'keytao' && latestRelease?.body.isNotEmpty == true
       ? latestRelease!.body
@@ -2295,35 +2290,11 @@ class AppController extends ChangeNotifier {
         (!hasOnboarding || macosIme?.installed == true);
   }
 
-  PlatformReleaseDto? get selectedRelease {
-    final primary = source == 'github'
-        ? latestRelease?.github
-        : latestRelease?.gitee;
-    final fallback = source == 'github'
-        ? latestRelease?.gitee
-        : latestRelease?.github;
-    if (_platformDownloadUrl(primary)?.isNotEmpty == true) return primary;
-    if (_platformDownloadUrl(fallback)?.isNotEmpty == true) return fallback;
-    return primary ?? fallback;
-  }
   String? get releaseVersion =>
-      scheme == 'keytao' ? selectedRelease?.version : schemeRelease?.version;
+      scheme == 'keytao' ? latestRelease?.version : schemeRelease?.version;
   String? get downloadUrl => scheme == 'keytao'
-      ? _platformDownloadUrl(selectedRelease)
+      ? latestRelease?.downloadUrl
       : schemeRelease?.downloadUrl;
-
-  String? _platformDownloadUrl(PlatformReleaseDto? release) {
-    final platformUrl = switch (info.platform) {
-      BridgePlatform.android => release?.downloadUrls.android,
-      BridgePlatform.ios => release?.downloadUrls.ios,
-      BridgePlatform.windows => release?.downloadUrls.windows,
-      BridgePlatform.linux => release?.downloadUrls.linux,
-      BridgePlatform.macOs => release?.downloadUrls.macos,
-    };
-    if (platformUrl != null && platformUrl.isNotEmpty) return platformUrl;
-    final universal = release?.downloadUrl;
-    return universal != null && universal.isNotEmpty ? universal : null;
-  }
 
   void _changed() {
     if (!_disposed) notifyListeners();
@@ -3395,7 +3366,8 @@ class AppController extends ChangeNotifier {
       }
       _changed();
       return latest;
-    } catch (_) {
+    } catch (failure) {
+      if (force) _addonCheckError = errorText(failure);
       if (identical(_addonUpdateChecks[id], check)) {
         _addonUpdateChecks[id] = _failedAddonUpdateCheck;
       }
@@ -3634,10 +3606,15 @@ class AppController extends ChangeNotifier {
         _ => rimeAddons[key]?.status,
       };
       if (addonStatus != null) {
+        _addonCheckError = null;
         final latest = await _checkAddonUpdate(key, addonStatus.version, force: true);
         if (_disposed) return;
         if (latest == null) {
-          showToast('无法确认该方案的版本');
+          showToast(
+            _addonCheckError == null
+                ? '无法确认该方案的版本'
+                : '检查更新失败：$_addonCheckError',
+          );
         } else {
           _showSchemeVersionResult(key, latest,
               _normalizedVersion(addonStatus.version) != _normalizedVersion(latest));
@@ -3676,8 +3653,12 @@ class AppController extends ChangeNotifier {
       return false;
     }
     _refreshingSchemeLibrary = true;
+    _addonCheckError = null;
     try {
       await refreshSchemeUpdates(forceAddonVersions: true);
+      if (!_disposed && _addonCheckError != null) {
+        showToast('检查更新失败：$_addonCheckError');
+      }
       return !_disposed && await refreshWorkspace();
     } finally {
       _refreshingSchemeLibrary = false;
@@ -3848,16 +3829,6 @@ class AppController extends ChangeNotifier {
     _changed();
     unawaited(_persistSchemeSettings());
     unawaited(refreshRelease());
-  }
-
-  void selectSource(String value) {
-    if (value == source || (value != 'github' && value != 'gitee')) {
-      return;
-    }
-    source = value;
-    if (!_schemeSettingsLoaded) _schemeSettings['download_source'] = value;
-    _changed();
-    unawaited(_persistSchemeSettings());
   }
 
   void selectWanxiangVariant(String? value) {
@@ -4104,12 +4075,9 @@ class AppController extends ChangeNotifier {
   Future<bool> installSchemePackage(String key) =>
       recommendedSchemes.containsKey(key)
       ? downloadSchemePackage(key)
-      : _installSchemePackage(
-          key,
-          latest: installedPackageFor(key)?.active == true,
-        );
+      : _installSchemePackage(key);
 
-  Future<bool> _installSchemePackage(String key, {required bool latest}) {
+  Future<bool> _installSchemePackage(String key) {
     if (!schemeAssets.containsKey(key)) return Future.value(false);
     if (prefersLibjd) return downloadSchemePackage(key);
     return run(() async {
@@ -4121,27 +4089,8 @@ class AppController extends ChangeNotifier {
         if (!await refreshRelease()) {
           throw StateError(releaseError ?? '获取方案版本信息失败，请检查网络后重试');
         }
-        if (latest && key == 'keytao' && latestRelease != null) {
-          final version = _normalizedVersion(latestRelease!.version);
-          final matching = sourceVersions.entries.where(
-            (entry) =>
-                _normalizedVersion(entry.value) == version &&
-                _platformDownloadUrl(
-                      entry.key == 'github'
-                          ? latestRelease!.github
-                          : latestRelease!.gitee,
-                    )?.isNotEmpty ==
-                    true,
-          );
-          if (matching.isEmpty) {
-            throw StateError('当前版本缺少适用于此平台的方案安装包，请稍后重试或切换下载源');
-          }
-          if (!matching.any((entry) => entry.key == source)) {
-            source = matching.first.key;
-          }
-        }
         if (downloadUrl?.isNotEmpty != true) {
-          throw StateError('当前版本缺少适用于此平台的方案安装包，请稍后重试或切换下载源');
+          throw StateError('方案安装包暂时不可用，请稍后重试');
         }
         await _install();
         if (verification.every((entry) => entry.ok)) {
@@ -4172,7 +4121,7 @@ class AppController extends ChangeNotifier {
       _startOperation(OperationKind.install, AppStrings.installing);
       try {
         if (isAndroid) await _requireStorage(redirect: true);
-        await core.downloadSchemePackage(schemeKey: key, source: source);
+        await core.downloadSchemePackage(schemeKey: key);
         if (prefersLibjd) {
           await _readInstalledPackages();
           final defer = await _deferDeployForSchemaSelection(
@@ -5402,9 +5351,6 @@ class AppController extends ChangeNotifier {
   }
 
   void _readSchemeSyncState(String value, {bool preserveSelection = false}) {
-    final pendingSource = preserveSelection
-        ? _schemeSettings['download_source'] as String?
-        : null;
     final state = jsonDecode(value) as Map<String, dynamic>;
     followAccountSync = state['follow_account_sync'] == true;
     syncedSchemes
@@ -5420,10 +5366,6 @@ class AppController extends ChangeNotifier {
       ..remove('_ack_sync_at')
       ..remove('_sync_dirty')
       ..remove('_meta_only');
-    if ((pendingSource ?? _schemeSettings['download_source'])
-        case final String value) {
-      source = value;
-    }
     if (_schemeSettings['selected_scheme'] case final String value
         when !preserveSelection || !_manuallySelectedScheme) {
       if (value != scheme) {
@@ -5476,7 +5418,6 @@ class AppController extends ChangeNotifier {
           'tags': schemeLibraryTags.map((tag) => tag.name).toList(),
           'order': schemeLibraryTagOrder.map((tag) => tag.name).toList(),
         },
-      'download_source': source,
       'selected_scheme': scheme,
       if (input != null)
         'android': {
@@ -5900,7 +5841,6 @@ class AppController extends ChangeNotifier {
   }, waitForDeployment: true);
 
   Future<void> _applyCloudSettings(Map<String, dynamic> settings) async {
-    if (settings['download_source'] case final String value) source = value;
     if (settings['selected_scheme'] case final String value) {
       if (value != scheme) {
         scheme = value;

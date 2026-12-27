@@ -155,6 +155,7 @@ fn sanitize_settings(input: &Value) -> Value {
         }
     }
     for (key, choices) in [
+        // Older App versions in the same account still choose and send a source.
         ("download_source", &["github", "gitee"][..]),
         (
             "selected_scheme",
@@ -525,11 +526,7 @@ pub async fn apply_profile_at(
             tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
             skipped.push(package.scheme_key);
         } else {
-            let source = profile.settings["download_source"]
-                .as_str()
-                .unwrap_or("gitee");
-            crate::packages::download_scheme_package(core, &package.scheme_key, source, user_root)
-                .await?;
+            crate::packages::download_scheme_package(core, &package.scheme_key, user_root).await?;
         }
     }
     core.update_state(|state| {

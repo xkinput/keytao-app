@@ -11,16 +11,11 @@ pub(crate) enum ClientProfile {
         version: String,
         follow_redirects: bool,
     },
-    Addon {
-        timeout: Duration,
-        follow_redirects: bool,
-    },
     Cdn {
         timeout: Duration,
     },
     CloudStorage,
-    AppUpdate(String),
-    UpdatePackage,
+    Learning,
 }
 
 pub(crate) fn cached_client(
@@ -32,8 +27,29 @@ pub(crate) fn cached_client(
     match clients.entry(profile) {
         Entry::Occupied(entry) => Ok(entry.get().clone()),
         Entry::Vacant(entry) => {
-            let client = builder().build().map_err(|error| error.to_string())?;
+            let builder = builder();
+            #[cfg(test)]
+            let builder = builder.no_proxy().dns_resolver(std::sync::Arc::new(NoHosts));
+            let client = builder.build().map_err(|error| error.to_string())?;
             Ok(entry.insert(client).clone())
         }
+    }
+}
+
+/// Hosts that a test tried to reach. Loopback fixtures use IP addresses, which are not looked up.
+#[cfg(test)]
+pub(crate) static CONTACTED_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+struct NoHosts;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for NoHosts {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        CONTACTED_HOSTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name.as_str().to_owned());
+        Box::pin(async { Err("tests must not contact other hosts".into()) })
     }
 }
