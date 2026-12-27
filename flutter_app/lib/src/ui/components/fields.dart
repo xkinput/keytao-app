@@ -71,6 +71,8 @@ class AppTextField extends StatefulWidget {
     this.note,
     this.error,
     this.trailing,
+    this.radius,
+    this.fill,
     this.lines = 1,
     this.expands = false,
     this.enabled = true,
@@ -102,6 +104,12 @@ class AppTextField extends StatefulWidget {
 
   /// An [AppIconButton], such as one that shows a password.
   final Widget? trailing;
+
+  /// Overrides the density control radius, such as 16 for the try-out area.
+  final double? radius;
+
+  /// Overrides `palette.fieldFill`, such as `palette.surfaceFill` for try-out.
+  final Color? fill;
   final int lines;
 
   /// As high as its parent, whatever is typed. In place of [lines].
@@ -156,15 +164,128 @@ class _AppTextFieldState extends State<AppTextField> {
     final density = AppDensity.of(context);
     final multiline = lines > 1 || expands;
     final height = density.control;
+    final radius = widget.radius ?? density.controlRadius;
+    final clearDisabled = !widget.enabled && widget.clearWhenDisabled;
     final text = DefaultTextStyle.of(context).style.merge(density.labelStyle);
     OutlineInputBorder border(Color color, [double width = 1]) =>
         OutlineInputBorder(
           borderSide: BorderSide(color: color, width: width),
-          borderRadius: BorderRadius.circular(density.controlRadius),
+          borderRadius: BorderRadius.circular(radius),
         );
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
     const edge = AppSpace.s8 + 1;
+    Widget field = FTextField(
+      control: FTextFieldControl.managed(
+        controller: controller,
+        onChange: _changed,
+      ),
+      style: FTextFieldStyleDelta.delta(
+        color: FVariants.all(
+          clearDisabled
+              ? const Color(0x00000000)
+              : widget.fill ?? palette.fieldFill,
+        ),
+        contentTextStyle: FVariants(
+          text.copyWith(color: palette.ink),
+          variants: {
+            [FTextFieldVariant.disabled]: text.copyWith(
+              color: palette.unselected,
+            ),
+          },
+        ),
+        hintTextStyle: FVariants.all(
+          text.copyWith(color: palette.mutedControl),
+        ),
+        border: FVariants(
+          border(line),
+          variants: {
+            [FTextFieldVariant.focused]: border(palette.accentUi, 2),
+            [FTextFieldVariant.disabled]: clearDisabled
+                ? OutlineInputBorder(
+                    borderSide: BorderSide.none,
+                    borderRadius: BorderRadius.circular(radius),
+                  )
+                : border(line),
+          },
+        ),
+        cursorColor: palette.accentUi,
+        constraints: BoxConstraints(minHeight: multiline ? 80 : height),
+        contentPadding: EdgeInsetsGeometryDelta.value(
+          EdgeInsets.fromLTRB(
+            AppSpace.s12 + 1 - _fieldGap,
+            multiline ? edge : (height - lineHeight) / 2,
+            AppSpace.s12 + 1 - _fieldGap,
+            multiline
+                ? math.max(edge, 80 - edge - lines * lineHeight)
+                : (height - lineHeight) / 2,
+          ),
+        ),
+      ),
+      hint: widget.placeholder,
+      prefixBuilder: icon == null
+          ? null
+          : (context, _, _) => Padding(
+              padding: const EdgeInsetsDirectional.only(
+                start: AppSpace.s12 + 1,
+                end: AppSpace.s8 - _fieldGap,
+              ),
+              child: Icon(
+                icon,
+                size: density.icon,
+                color: palette.mutedControl,
+              ),
+            ),
+      suffixBuilder: trailing == null
+          ? null
+          : (_, _, _) => Padding(
+              // The 1 px top and bottom border sits outside the trailing control.
+              padding: const EdgeInsets.symmetric(
+                vertical: AppDecoration.borderWidth,
+              ),
+              child: trailing,
+            ),
+      expands: expands,
+      textAlignVertical: multiline ? TextAlignVertical.top : null,
+      minLines: multiline && !expands ? lines : null,
+      maxLines: expands
+          ? null
+          : multiline
+          ? lines * 2
+          : 1,
+      enabled: widget.enabled,
+      readOnly: widget.readOnly,
+      obscureText: widget.obscure,
+      autocorrect: widget.autocorrect,
+      // Android asks for both, iOS only for the first one.
+      enableSuggestions: widget.autocorrect,
+      autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
+      keyboardType:
+          widget.keyboardType ??
+          (multiline ? TextInputType.multiline : TextInputType.text),
+      textInputAction: textInputAction,
+      autofillHints: widget.enabled ? widget.autofillHints : null,
+      inputFormatters: widget.inputFormatters,
+      // Not onSubmit: the field drops the composition before it.
+      onEditingComplete: onSubmitted == null
+          ? null
+          : () {
+              if (controller.value.composing.isValid) return;
+              if (textInputAction == TextInputAction.next) {
+                FocusScope.of(context).nextFocus();
+              } else {
+                FocusManager.instance.primaryFocus?.unfocus();
+              }
+              onSubmitted(controller.text);
+            },
+    );
+    if (clearDisabled) {
+      field = DecoratedBox(
+        decoration: AppDecoration(border: palette.line, radius: radius),
+        child: field,
+      );
+    }
     return _Labelled(
       label: widget.hideLabel ? null : label,
       note: widget.note,
@@ -175,110 +296,20 @@ class _AppTextFieldState extends State<AppTextField> {
         validationResult: error == null
             ? SemanticsValidationResult.none
             : SemanticsValidationResult.invalid,
-        child: FTextField(
-          control: FTextFieldControl.managed(
-            controller: controller,
-            onChange: _changed,
-          ),
-          style: FTextFieldStyleDelta.delta(
-            color: FVariants.all(
-              !widget.enabled && widget.clearWhenDisabled
-                  ? const Color(0x00000000)
-                  : palette.fieldFill,
-            ),
-            contentTextStyle: FVariants(
-              text.copyWith(color: palette.ink),
-              variants: {
-                [FTextFieldVariant.disabled]: text.copyWith(
-                  color: palette.unselected,
-                ),
-              },
-            ),
-            hintTextStyle: FVariants.all(
-              text.copyWith(color: palette.mutedControl),
-            ),
-            border: FVariants(
-              border(line),
-              variants: {
-                [FTextFieldVariant.focused]: border(palette.accentUi, 2),
-                [FTextFieldVariant.disabled]: border(palette.line),
-              },
-            ),
-            cursorColor: palette.accentUi,
-            constraints: BoxConstraints(minHeight: multiline ? 80 : height),
-            contentPadding: EdgeInsetsGeometryDelta.value(
-              EdgeInsets.fromLTRB(
-                AppSpace.s12 + 1 - _fieldGap,
-                multiline ? edge : (height - lineHeight) / 2,
-                AppSpace.s12 + 1 - _fieldGap,
-                multiline
-                    ? math.max(edge, 80 - edge - lines * lineHeight)
-                    : (height - lineHeight) / 2,
-              ),
-            ),
-          ),
-          hint: widget.placeholder,
-          prefixBuilder: icon == null
-              ? null
-              : (context, _, _) => Padding(
-                  padding: const EdgeInsetsDirectional.only(
-                    start: AppSpace.s12 + 1,
-                    end: AppSpace.s8 - _fieldGap,
-                  ),
-                  child: Icon(
-                    icon,
-                    size: density.icon,
-                    color: palette.mutedControl,
-                  ),
-                ),
-          suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
-          expands: expands,
-          textAlignVertical: multiline ? TextAlignVertical.top : null,
-          minLines: multiline && !expands ? lines : null,
-          maxLines: expands
-              ? null
-              : multiline
-              ? lines * 2
-              : 1,
-          enabled: widget.enabled,
-          readOnly: widget.readOnly,
-          obscureText: widget.obscure,
-          autocorrect: widget.autocorrect,
-          // Android asks for both, iOS only for the first one.
-          enableSuggestions: widget.autocorrect,
-          autofocus: widget.autofocus,
-          focusNode: widget.focusNode,
-          keyboardType:
-              widget.keyboardType ??
-              (multiline ? TextInputType.multiline : TextInputType.text),
-          textInputAction: textInputAction,
-          autofillHints: widget.enabled ? widget.autofillHints : null,
-          inputFormatters: widget.inputFormatters,
-          // Not onSubmit: the field drops the composition before it.
-          onEditingComplete: onSubmitted == null
-              ? null
-              : () {
-                  if (controller.value.composing.isValid) return;
-                  if (textInputAction == TextInputAction.next) {
-                    FocusScope.of(context).nextFocus();
-                  } else {
-                    FocusManager.instance.primaryFocus?.unfocus();
-                  }
-                  onSubmitted(controller.text);
-                },
-        ),
+        child: field,
       ),
     );
   }
 }
 
-/// A field that filters as you type, with a button that empties it.
+/// A field that filters as you type, with an optional button that empties it.
 class AppSearchField extends StatelessWidget {
   const AppSearchField({
     super.key,
     required this.label,
     required this.controller,
     this.enabled = true,
+    this.clearButton = false,
     this.onChanged,
     this.onSubmitted,
   });
@@ -287,15 +318,17 @@ class AppSearchField extends StatelessWidget {
   final String label;
   final TextEditingController controller;
   final bool enabled;
+
+  /// Off by default to match the prototype (`base.js`, `skin-theme-editor.js`).
+  final bool clearButton;
   final ValueChanged<String>? onChanged;
 
   /// For a search that takes longer than a filter: do it now.
   final ValueChanged<String>? onSubmitted;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller,
-    builder: (context, _) => AppTextField(
+  Widget build(BuildContext context) {
+    Widget field() => AppTextField(
       label: label,
       hideLabel: true,
       placeholder: label,
@@ -305,11 +338,14 @@ class AppSearchField extends StatelessWidget {
       textInputAction: TextInputAction.search,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
-      trailing: controller.text.isEmpty || !enabled
+      trailing: !clearButton || controller.text.isEmpty || !enabled
           ? null
           : AppIconButton(AppIcons.x, label: '清除搜索', onPress: controller.clear),
-    ),
-  );
+    );
+    return clearButton
+        ? ListenableBuilder(listenable: controller, builder: (_, _) => field())
+        : field();
+  }
 }
 
 /// One of many: a menu with a pointer, a bottom sheet on a phone.
@@ -438,7 +474,7 @@ class AppSelect<T extends Object> extends StatelessWidget {
               Icon(
                 AppIcons.chevronDown,
                 size: AppIconSize.small,
-                color: off ? palette.unselected : palette.mutedControl,
+                color: palette.mutedControl,
               ),
             ],
           ),
@@ -520,18 +556,14 @@ class _AppSliderState extends State<AppSlider> {
               Expanded(
                 child: Text(
                   widget.label,
-                  style: density.labelStyle.copyWith(
-                    color: off ? palette.unselected : palette.ink,
-                  ),
+                  style: density.labelStyle.copyWith(color: palette.ink),
                 ),
               ),
               Text(
                 widget.format(value),
                 style: AppType.body
                     .merge(AppType.tabular)
-                    .copyWith(
-                      color: off ? palette.unselected : palette.mutedControl,
-                    ),
+                    .copyWith(color: palette.mutedControl),
               ),
             ],
           ),

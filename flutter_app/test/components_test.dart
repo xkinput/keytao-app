@@ -508,7 +508,9 @@ void main() {
     handle.dispose();
   });
 
-  testWidgets('a slider that is off is dim as a whole', (tester) async {
+  testWidgets('a disabled slider dims its track and keeps label and value ink', (
+    tester,
+  ) async {
     await show(
       tester,
       const SizedBox(
@@ -522,10 +524,16 @@ void main() {
         ),
       ),
     );
-    final off = AppPalette.of(tester.element(find.text('字号'))).unselected;
-    for (final text in ['字号', '12']) {
-      expect(tester.widget<Text>(find.text(text)).style!.color, off);
-    }
+    final palette = AppPalette.of(tester.element(find.text('字号')));
+    expect(tester.widget<Text>(find.text('字号')).style!.color, palette.ink);
+    expect(
+      tester.widget<Text>(find.text('12')).style!.color,
+      palette.mutedControl,
+    );
+    final opacity = tester.widget<Opacity>(
+      find.ancestor(of: find.byType(Slider), matching: find.byType(Opacity)),
+    );
+    expect(opacity.opacity, .4);
   });
 
   testWidgets('a switch keeps the keyboard focus while it is saved', (
@@ -802,7 +810,11 @@ void main() {
     final chosen = <String>[];
     final dragged = <double>[];
     final search = AppSearchField(label: '搜索', controller: empty);
-    final found = AppSearchField(label: '搜索结果', controller: filled);
+    final found = AppSearchField(
+      label: '搜索结果',
+      controller: filled,
+      clearButton: true,
+    );
     final field = AppTextField(
       label: '名称',
       hideLabel: true,
@@ -851,9 +863,9 @@ void main() {
     await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
     Rect box(Widget of) => tester.getRect(find.byWidget(of));
     expect(box(search).height, 44);
-    // The button that empties it moves nothing.
-    expect(box(found).height, 44);
-    expect(box(field).height, 44);
+    // Trailing controls sit inside the 1 px top and bottom borders (44 + 2 = 46).
+    expect(box(found).height, 46);
+    expect(box(field).height, 46);
     expect(box(segments).height, 44);
     for (final control in rest) {
       expect(box(control).height, greaterThanOrEqualTo(44));
@@ -1820,7 +1832,12 @@ void main() {
     final told = <String>[];
     await show(
       tester,
-      AppSearchField(label: '搜索', controller: text, onChanged: told.add),
+      AppSearchField(
+        label: '搜索',
+        controller: text,
+        clearButton: true,
+        onChanged: told.add,
+      ),
     );
     await tester.tap(find.byType(EditableText));
     text.selection = const TextSelection.collapsed(offset: 0);
@@ -2119,11 +2136,22 @@ void main() {
           .widget<TextField>(find.byType(TextField).at(2))
           .decoration!;
       expect(disabledDec.fillColor, const Color(0x00000000));
-      final disabledBorder = (disabledDec.border! as WidgetStateInputBorder)
-          .resolve({WidgetState.disabled});
+      final disabledBox = tester.widget<DecoratedBox>(
+        find
+            .ancestor(
+              of: find.byType(FTextField).at(2),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      final appDec = disabledBox.decoration as AppDecoration;
       expect(
-        disabledBorder.borderSide.color,
+        appDec.border,
         AppPalette.of(tester.element(find.byType(TextField).at(2))).line,
+      );
+      expect(
+        appDec.radius,
+        platform == BridgePlatform.macOs ? AppRadius.sm : AppRadius.md,
       );
     }
   });
@@ -3617,6 +3645,130 @@ void main() {
         await tester.pump(const Duration(seconds: 1));
         await tester.pumpAndSettle();
         semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'disabled fields, trailing heights, try-out overrides and default AppSearchField match prototype',
+      (tester) async {
+        final ctrl = TextEditingController(text: '搜索词');
+        final pwd = TextEditingController();
+        addTearDown(ctrl.dispose);
+        addTearDown(pwd.dispose);
+
+        for (final (platform, expectedTrailingHeight) in const [
+          (BridgePlatform.macOs, 34.0),
+          (BridgePlatform.ios, 46.0),
+        ]) {
+          await show(
+            tester,
+            platform: platform,
+            SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                spacing: AppSpace.s8,
+                children: [
+                  AppTextField(
+                    key: const ValueKey('disabled-plain'),
+                    label: '禁用输入',
+                    hideLabel: true,
+                    enabled: false,
+                    controller: ctrl,
+                  ),
+                  AppTextField(
+                    key: const ValueKey('trailing-field'),
+                    label: '密码',
+                    hideLabel: true,
+                    controller: pwd,
+                    trailing: AppIconButton(
+                      AppIcons.eye,
+                      label: '显示密码',
+                      onPress: () {},
+                    ),
+                  ),
+                  Builder(
+                    builder: (context) => AppTextField(
+                      key: const ValueKey('tryout-field'),
+                      label: '试打',
+                      hideLabel: true,
+                      controller: pwd,
+                      radius: AppRadius.lg,
+                      fill: AppPalette.of(context).surfaceFill,
+                    ),
+                  ),
+                  AppSelect<String>(
+                    key: const ValueKey('disabled-select'),
+                    label: '词典',
+                    options: const {'a': '默认'},
+                    value: 'a',
+                    onChanged: null,
+                  ),
+                  AppSearchField(
+                    key: const ValueKey('default-search'),
+                    label: '搜索设置',
+                    controller: ctrl,
+                  ),
+                ],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final palette = AppPalette.of(
+            tester.element(find.byKey(const ValueKey('disabled-plain'))),
+          );
+          // Disabled AppTextField keeps controlBorder unless clearWhenDisabled.
+          final disabledField = tester.widget<TextField>(
+            find.descendant(
+              of: find.byKey(const ValueKey('disabled-plain')),
+              matching: find.byType(TextField),
+            ),
+          );
+          final disabledBorder =
+              (disabledField.decoration!.border! as WidgetStateInputBorder)
+                  .resolve({WidgetState.disabled});
+          expect(disabledBorder.borderSide.color, palette.controlBorder);
+
+          // Field with trailing icon button is 34 on desktop and 46 on phones.
+          expect(
+            tester.getRect(find.byKey(const ValueKey('trailing-field'))).height,
+            expectedTrailingHeight,
+          );
+
+          // Try-out overrides radius and fill.
+          final tryoutField = tester.widget<TextField>(
+            find.descendant(
+              of: find.byKey(const ValueKey('tryout-field')),
+              matching: find.byType(TextField),
+            ),
+          );
+          expect(tryoutField.decoration!.fillColor, palette.surfaceFill);
+          final tryoutBorder =
+              (tryoutField.decoration!.border! as WidgetStateInputBorder)
+                  .resolve(const <WidgetState>{});
+          expect(
+            (tryoutBorder as OutlineInputBorder).borderRadius,
+            BorderRadius.circular(AppRadius.lg),
+          );
+
+          // Disabled AppSelect chevron stays mutedControl.
+          final chevron = tester.widget<Icon>(
+            find.descendant(
+              of: find.byKey(const ValueKey('disabled-select')),
+              matching: find.byType(Icon),
+            ),
+          );
+          expect(chevron.color, palette.mutedControl);
+
+          // Default AppSearchField has no clear X button.
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('default-search')),
+              matching: find.bySemanticsLabel('清除搜索'),
+            ),
+            findsNothing,
+          );
+        }
       },
     );
   });
