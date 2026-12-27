@@ -13,7 +13,7 @@ use crate::{
         compile_theme, merge, parse_local_theme_source, parse_theme_source_yaml,
         resolve_theme_source, resolved_to_flat, ThemeSource,
     },
-    EffectiveColorScheme, UiColorScheme,
+    EffectiveColorScheme, ResolvedImeTheme, UiColorScheme,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -178,36 +178,50 @@ fn is_unchosen(theme_path: &Path, base: &Value) -> Result<bool, String> {
         return Ok(true);
     }
     let yaml = value_yaml(base)?;
-    let stored = match base.get("themeId").and_then(Value::as_str) {
-        None => None,
-        Some(CURRENT_THEME_ID) => read_source(theme_path, CURRENT_THEME_ID).ok(),
+    match base.get("themeId").and_then(Value::as_str) {
+        None => (),
+        Some(CURRENT_THEME_ID) => {
+            if let Ok(source) = read_source(theme_path, CURRENT_THEME_ID) {
+                return Ok(looks_untouched(&source) && !compiled_theme_has_manual_edits(&source, &yaml)?);
+            }
+        }
         Some(_) => return Ok(false),
-    };
-    let source = match stored {
-        Some(source) if compiled_theme_has_manual_edits(&source, &yaml)? => return Ok(false),
-        Some(source) => source,
-        None => migrate_v2_theme(&yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME)?,
-    };
-    Ok(looks_untouched(&source))
+    }
+    Ok(draws_old_default(|scheme| crate::resolve_compiled_theme_yaml(&yaml, scheme)))
 }
 
-/// The migration writes a fixed light or dark setting of then into both appearances.
 fn looks_untouched(source: &ThemeSource) -> bool {
     source.name() == MIGRATED_THEME_NAME
-        && ["auto", "light", "dark"].iter().any(|scheme| {
-            let yaml = format!("ui: {{colorScheme: {scheme}}}");
-            migrate_v2_theme(&yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME)
-                .is_ok_and(|untouched| look(source) == look(&untouched))
-        })
+        && draws_old_default(|scheme| resolve_theme_source(source, scheme))
 }
 
-/// The document to draw while nobody chose a theme. An unreadable store counts as a choice.
-pub(crate) fn unchosen_theme(theme_path: Option<&Path>, base: &Value) -> Option<Value> {
+/// A fixed light or dark setting of then was written into both appearances.
+fn draws_old_default(draw: impl Fn(EffectiveColorScheme) -> ResolvedImeTheme) -> bool {
+    const SCHEMES: [EffectiveColorScheme; 2] = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark];
+    let colors = |mut theme: ResolvedImeTheme| {
+        // The only field that stays with the appearance.
+        theme.mobile["isDark"].take();
+        json!([resolved_to_flat(&theme), theme.mobile])
+    };
+    let old = SCHEMES.map(|scheme| colors(crate::resolve_compiled_theme_yaml("", scheme)));
+    SCHEMES.into_iter().all(|scheme| old.contains(&colors(draw(scheme))))
+}
+
+/// The default look while nobody chose a theme. An unreadable store counts as a choice.
+pub(crate) fn unchosen_theme(
+    theme_path: Option<&Path>,
+    base: &Value,
+    system_scheme: EffectiveColorScheme,
+) -> Option<ResolvedImeTheme> {
     let unchosen = theme_path.map_or(Ok(true), |path| is_unchosen(path, base));
     if !unchosen.unwrap_or(false) {
         return None;
     }
-    yaml_object(&compile_theme(&built_in_theme(), &value_yaml(base).ok()?).ok()?).ok()
+    let local = crate::resolve_legacy_theme_yaml(&value_yaml(base).ok()?, system_scheme).ui;
+    let mut theme = resolve_theme_source(&built_in_theme(), local.effective_color_scheme);
+    let crate::UiTheme { accent_color, corner_radius, background_color, .. } = theme.ui;
+    theme.ui = crate::UiTheme { accent_color, corner_radius, background_color, ..local };
+    Some(theme)
 }
 
 fn system_preset_for(os: &str, desktop: &str) -> &'static str {

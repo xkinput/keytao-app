@@ -956,9 +956,11 @@ fn resolve_theme_with_pending_settings(
     let base = serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML).ok();
     if pending_settings.is_none() && (bundled.is_none() || bundled == base) {
         let user = user.as_ref().map_or(Ok(serde_json::json!({})), serde_json::to_value);
-        let unchosen = user.ok().and_then(|user| theme_store::unchosen_theme(user_theme_path, &user));
-        if let Some(unchosen) = unchosen.and_then(|theme| serde_yaml::to_value(theme).ok()) {
-            return resolve_runtime_theme([unchosen], system_scheme, None);
+        let unchosen = user
+            .ok()
+            .and_then(|user| theme_store::unchosen_theme(user_theme_path, &user, system_scheme));
+        if let Some(theme) = unchosen {
+            return theme;
         }
     }
     resolve_runtime_theme(bundled.into_iter().chain(user), system_scheme, pending_settings)
