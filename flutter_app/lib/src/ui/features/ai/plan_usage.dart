@@ -442,8 +442,7 @@ class _MeterRow extends StatelessWidget {
           excludeSemantics: true,
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
+            crossAxisAlignment: CrossAxisAlignment.center,
             spacing: AppSpace.s8,
             children: [
               Flexible(

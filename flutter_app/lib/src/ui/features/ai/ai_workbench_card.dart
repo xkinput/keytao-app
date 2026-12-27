@@ -731,7 +731,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     return ValueListenableBuilder<TextEditingValue>(
       valueListenable: _inputController,
       builder: (context, value, _) {
-        final count = value.text.runes.length;
+        final count = value.text.trim().runes.length;
         final counter = Text(
           '$count / 500',
           key: const ValueKey('ai-workbench-counter'),
