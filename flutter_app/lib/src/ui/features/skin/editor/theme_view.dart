@@ -126,8 +126,7 @@ class ThemeView {
     final field = path.split('.').last;
     const types = 'mobile.keyboard.keyTypes';
     final parent = switch (path.split('.')[3]) {
-      'space' || 'enter' || 'backspace' => 'function',
-      'shift' => 'character',
+      'space' || 'enter' || 'backspace' || 'shift' => 'function',
       _ => null,
     };
     return (parent == null ? null : jsonAt(_plain, '$types.$parent.$field')) ??
