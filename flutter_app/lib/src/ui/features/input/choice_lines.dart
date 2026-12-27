@@ -1,8 +1,75 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/status.dart' show Spinner;
+
+/// One of a few over the full width: side by side, or from a list where a text
+/// would be cut.
+class FittingChoice<T extends Object> extends StatelessWidget {
+  const FittingChoice({
+    super.key,
+    required this.label,
+    this.showLabel = false,
+    required this.options,
+    required this.value,
+    required this.onChanged,
+  });
+  final String label;
+
+  /// Also above the texts side by side. The list always shows it.
+  final bool showLabel;
+  final Map<T, String> options;
+  final T value;
+
+  /// Null means disabled.
+  final ValueChanged<T>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final style = DefaultTextStyle.of(context).style.merge(AppType.strong);
+      final widest = [
+        for (final text in options.values)
+          TextPainter.computeMaxIntrinsicWidth(
+            text: TextSpan(text: text, style: style),
+            textDirection: Directionality.of(context),
+            textScaler: MediaQuery.textScalerOf(context),
+          ),
+      ].fold(0.0, math.max);
+      // A Segmented has 4 at its ends and 12 on both sides of a text.
+      if (options.length > 4 ||
+          options.length * (widest.ceil() + 24) + 8 > box.maxWidth) {
+        return AppSelect(
+          label: label,
+          showLabel: true,
+          options: options,
+          value: value,
+          onChanged: onChanged,
+        );
+      }
+      final segments = Segmented(
+        label: label,
+        options: options,
+        value: value,
+        full: true,
+        onChanged: onChanged,
+      );
+      if (!showLabel) return segments;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AppSpace.s4,
+        children: [
+          ExcludeSemantics(child: Text(label, style: AppType.label)),
+          segments,
+        ],
+      );
+    },
+  );
+}
 
 /// One of several lines that exclude each other, with room for a button.
 class RadioLine extends StatelessWidget {

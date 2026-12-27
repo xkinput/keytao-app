@@ -5,6 +5,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../system_font_picker.dart';
 import '../../widgets.dart' show SchemaLogo;
 
@@ -22,9 +23,11 @@ class TryOut extends StatefulWidget {
 
 class _TryOutState extends State<TryOut> {
   final _text = TextEditingController();
+  final _focus = FocusNode();
 
   @override
   void dispose() {
+    _focus.dispose();
     _text.dispose();
     super.dispose();
   }
@@ -34,13 +37,23 @@ class _TryOutState extends State<TryOut> {
     const key = ValueKey('workbench-trial-card');
     const title = '输入试打';
     final children = [
-      AppTextField(
-        key: const ValueKey('workbench-trial-input'),
-        label: title,
-        hideLabel: true,
-        placeholder: AppStrings.testInput,
-        lines: widget.beside || AppDensity.of(context).isTouch ? 1 : 3,
-        controller: _text,
+      // Fields have no room of their own to touch, buttons do.
+      GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        onTap: _focus.requestFocus,
+        child: Padding(
+          padding: touchSlop(context),
+          child: AppTextField(
+            key: const ValueKey('workbench-trial-input'),
+            label: title,
+            hideLabel: true,
+            placeholder: AppStrings.testInput,
+            lines: widget.beside || AppDensity.of(context).isTouch ? 1 : 3,
+            controller: _text,
+            focusNode: _focus,
+          ),
+        ),
       ),
       ?_stage(context),
     ];

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../widgets.dart' show SchemaLogo;
 import 'package_view.dart';
 import 'scheme_view.dart';
@@ -340,10 +341,17 @@ class VariantMenu extends StatelessWidget {
                 expanded: open,
                 focusNode: focusNode,
                 onPress: onSelect == null ? null : toggle,
-                builder: (context, _) => Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  heightFactor: 1,
-                  child: child,
+                builder: (context, _) => ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight:
+                        AppDensity.of(context).control +
+                        touchSlop(context).vertical,
+                  ),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    heightFactor: 1,
+                    child: child,
+                  ),
                 ),
               ),
     );

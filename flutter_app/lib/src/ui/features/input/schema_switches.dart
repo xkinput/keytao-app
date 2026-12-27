@@ -4,6 +4,7 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import 'choice_lines.dart';
 import 'status_line.dart';
 
 /// The deployed scheme's own switches.
@@ -59,27 +60,14 @@ class SchemaSwitchesSection extends StatelessWidget {
   }
 
   Widget _choice(SchemaSwitchDto entry) {
-    final options = {
-      for (final (index, state) in entry.states.indexed) index: state,
-    };
     void save(int value) => controller.saveSchemaSwitch(entry, value);
-    final onChanged = controller.busy ? null : save;
-    final label = entry.states.join(' / ');
-    // More than four do not fit next to each other on a phone.
-    return options.length > 4
-        ? AppSelect(
-            label: label,
-            showLabel: true,
-            options: options,
-            value: entry.value,
-            onChanged: onChanged,
-          )
-        : Segmented(
-            label: label,
-            options: options,
-            value: entry.value,
-            full: true,
-            onChanged: onChanged,
-          );
+    return FittingChoice(
+      label: entry.states.join(' / '),
+      options: {
+        for (final (index, state) in entry.states.indexed) index: state,
+      },
+      value: entry.value,
+      onChanged: controller.busy ? null : save,
+    );
   }
 }

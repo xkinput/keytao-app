@@ -64,7 +64,10 @@ class _ModelSettingsState extends State<_ModelSettings> {
               AppButton(
                 '重试',
                 icon: AppIcons.refresh,
-                onPress: () => setState(() => _schemas = _load()),
+                // As a body: setState refuses a callback that returns a Future.
+                onPress: () => setState(() {
+                  _schemas = _load();
+                }),
               ),
             ],
           );

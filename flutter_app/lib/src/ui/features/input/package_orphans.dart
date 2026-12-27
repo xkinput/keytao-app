@@ -403,8 +403,10 @@ class _PackageOrphansState extends State<_PackageOrphans> {
         padding:
             indent +
             EdgeInsets.only(left: AppDensity.of(context).control + AppSpace.s4),
-        child: AppCheckbox(
+        child: GroupCheckbox(
           label: file.path.split('/').last,
+          semanticsLabel: '选择 ${file.path}',
+          strong: false,
           description: parent.path == 'legacy-backup'
               ? null
               : formatLogBytes(file.size),

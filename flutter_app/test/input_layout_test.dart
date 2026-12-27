@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -133,7 +134,7 @@ final _dialogs = <String, void Function(BuildContext page, _Controller c)>{
     ),
   ),
   '清理残留文件': showPackageOrphans,
-  '更新内容': (page, c) => showChangelog(page, c, c.changelogBody!),
+  '更新内容': (page, c) => showChangelog(page, c),
 };
 
 class _Controller extends ViewController {
@@ -171,7 +172,12 @@ class _Controller extends ViewController {
   Future<List<PackageSchemaDto>> packageSchemas(
     String key, {
     bool includeModelTranslators = false,
-  }) async => _schemas;
+  }) async {
+    if (schemasError case final error?) throw error;
+    return _schemas;
+  }
+
+  Object? schemasError;
 
   @override
   Future<PackageOrphanReportDto> packageOrphanReport() async =>
@@ -222,6 +228,22 @@ class _Controller extends ViewController {
   }
 }
 
+/// The labels of a [Segmented] that are shown with "…". One that does not fill
+/// the width is as wide as its labels need; the wide Latin letters of the test
+/// font would not fit there.
+List<String> _cut(WidgetTester tester) => [
+  for (final text in tester.renderObjectList<RenderParagraph>(
+    find.descendant(
+      of: find.byWidgetPredicate(
+        (widget) => widget is Segmented && widget.full,
+      ),
+      matching: find.byType(RichText),
+    ),
+  ))
+    if (text.size.width < text.getMaxIntrinsicWidth(double.infinity))
+      text.text.toPlainText(),
+];
+
 Future<void> _pump(
   WidgetTester tester,
   _Controller c, {
@@ -258,6 +280,7 @@ void main() {
         // As high as the whole page, so that all of it is laid out.
         await _pump(tester, c, size: Size(width, 9000));
         expect(tester.takeException(), isNull, reason: 'normal');
+        expect(_cut(tester), isEmpty);
         await showAllSchemes(tester);
         expect(tester.takeException(), isNull, reason: 'all schemes');
 
@@ -318,6 +341,7 @@ void main() {
         await settle(tester);
         expect(find.byType(DialogPane), findsOneWidget, reason: name);
         expect(tester.takeException(), isNull, reason: name);
+        expect(_cut(tester), isEmpty, reason: name);
         await tester.pumpWidget(const SizedBox.shrink());
       }
     });
@@ -428,6 +452,107 @@ void main() {
     await tester.tap(part(segment('通用字')));
     await settle(tester);
     expect(c.actions, ['traditional:1', 'charset:1']);
+  });
+
+  testWidgets('switches that do not fit side by side open a list', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final c = _Controller(BridgePlatform.ios);
+    addTearDown(c.dispose);
+    await _pump(tester, c, size: const Size(320, 9000));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(SchemaSwitchesSection),
+        matching: find.text('常用字'),
+      ),
+    );
+    await settle(tester);
+    await tester.tap(find.text('全部汉字').last);
+    await settle(tester);
+    expect(c.actions, ['charset:2']);
+  });
+
+  for (final (platform, height) in [
+    (BridgePlatform.ios, 44.0),
+    (BridgePlatform.android, 48.0),
+  ]) {
+    testWidgets('${platform.name} has $height to touch', (tester) async {
+      final c = _Controller(platform)
+        ..wanxiangGrammar = WanxiangGrammarStatusDto(
+          available: true,
+          installed: false,
+          version: '',
+          size: BigInt.zero,
+          enabledPackages: const [],
+        );
+      addTearDown(c.dispose);
+      await _pump(tester, c, size: const Size(390, 9000));
+      await showAllSchemes(tester);
+      final versions = find.byWidgetPredicate(
+        (widget) => widget is Pressable && widget.label.startsWith('切换版本，'),
+      );
+      // 星猫键道, 万象拼音 and the two models with variants.
+      expect(versions, findsNWidgets(4));
+      for (final version in versions.evaluate()) {
+        expect(version.size!.height, greaterThanOrEqualTo(height));
+      }
+
+      // The field is 44 high on both.
+      final field = tester.getRect(
+        find.byKey(const ValueKey('workbench-trial-input')),
+      );
+      expect(field.height, 44);
+      await tester.tapAt(field.center - Offset(0, height / 2 - .5));
+      await settle(tester);
+      expect(tester.testTextInput.isVisible, isTrue);
+    });
+  }
+
+  testWidgets('the model settings load again after an error', (tester) async {
+    final c = _Controller(BridgePlatform.macOs)..schemasError = '读取失败';
+    addTearDown(c.dispose);
+    await _pump(tester, c);
+    showModelSettings(tester.element(find.byType(InputPage)), c, 'keytao');
+    await settle(tester);
+    expect(find.text('读取失败'), findsOneWidget);
+    c.schemasError = null;
+    await tester.tap(find.text('重试'));
+    await settle(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.text('读取失败'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('model-schema-selector')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('every orphan file is read out with its folder', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final c = _Controller(BridgePlatform.macOs);
+    addTearDown(c.dispose);
+    await _pump(tester, c);
+    showPackageOrphans(tester.element(find.byType(InputPage)), c);
+    await settle(tester);
+    for (final folder in ['xmjd6/', 'xmjd6/opencc/']) {
+      await tester.tap(
+        find.byWidgetPredicate(
+          (widget) => widget is AppIconButton && widget.label == '展开 $folder',
+        ),
+      );
+      await settle(tester);
+    }
+    for (final path in [
+      'xmjd6/opencc/a_very_long_dictionary_name.extended.dict.yaml',
+      'old_words.txt',
+    ]) {
+      expect(
+        find.bySemanticsLabel(RegExp('^选择 ${RegExp.escape(path)}')),
+        findsOneWidget,
+      );
+    }
+    semantics.dispose();
   });
 
   testWidgets('a job that starts during the question keeps the scheme', (
