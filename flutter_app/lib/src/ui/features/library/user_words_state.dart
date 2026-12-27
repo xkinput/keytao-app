@@ -475,15 +475,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     try {
       return await _flushPendingDeletes().timeout(
         _leaveFlushTimeout,
-        onTimeout: () {
-          for (final item in List.of(_writeQueue)) {
-            widget.controller.setUserWordDeletePending(item.scheme, false);
-          }
-          if (_undoable case final item?) {
-            widget.controller.setUserWordDeletePending(item.scheme, false);
-          }
-          return true;
-        },
+        onTimeout: () => true,
       );
     } finally {
       if (!_disposed && mounted) _leaving = false;
