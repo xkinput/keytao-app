@@ -162,6 +162,43 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('a value that cannot be saved is taken back', (tester) async {
+    final app = await _open(tester, size: const Size(1440, 1200));
+    app.core.failing = 'settings';
+    double shown() => tester
+        .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview).first)
+        .theme['panel']['cornerRadius'];
+    final start = shown(), value = valueOf(tester, '圆角');
+    final thumb = find.descendant(
+      of: sliderOf('圆角'),
+      matching: find.byType(Slider),
+    );
+    final drag = await tester.startGesture(tester.getCenter(thumb));
+    await drag.moveBy(const Offset(60, 0));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(shown(), isNot(start));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(app.core.calls, ['settings']);
+    expect(shown(), start);
+    expect(valueOf(tester, '圆角'), value);
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  testWidgets('a theme that is too long for text is offered as a file', (
+    tester,
+  ) async {
+    final app = await _open(tester, size: const Size(1000, 900));
+    app.core.longShare = true;
+    for (final (answer, files) in [(AppStrings.cancel, 0), ('导出文件', 1)]) {
+      await _tap(tester, byLabel('主题库操作'));
+      await _tap(tester, find.text('复制分享串'));
+      expect(find.text('分享串超过 4000 字符'), findsOneWidget);
+      await _tap(tester, find.widgetWithText(AppButton, answer));
+      expect(app.shared, hasLength(files));
+    }
+  });
+
   testWidgets('both previews of a wide window change to the other look', (
     tester,
   ) async {

@@ -885,6 +885,31 @@ void main() {
     expect(byLabel('面板背景'), findsOneWidget);
   });
 
+  testWidgets('a setting without effect on this system says so', (
+    tester,
+  ) async {
+    await _edit(
+      tester,
+      setUp: (app) => app.core.unsupported = 'pc.candidate.separatorVisible',
+    );
+    await _open(tester, '候选');
+    final tile = find.widgetWithText(SettingTile, '显示候选分隔线');
+    await tester.ensureVisible(tile);
+    expect(
+      find.descendant(of: tile, matching: find.text('本平台不支持')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<AppSwitch>(
+            find.descendant(of: tile, matching: find.byType(AppSwitch)),
+          )
+          .onChanged,
+      isNull,
+    );
+    expect(find.text('本平台不支持'), findsOneWidget);
+  });
+
   testWidgets('a theme that cannot be read can be read again', (tester) async {
     final app = await _edit(tester, setUp: (app) => app.editorError = '格式不正确');
     expect(find.text('主题读取失败'), findsOneWidget);

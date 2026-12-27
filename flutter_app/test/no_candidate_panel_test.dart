@@ -168,15 +168,16 @@ void main() {
 
         expect(editor().onPress, isNotNull);
         await _tap(tester, find.text('候选框'));
-        expect(
-          tester.widget<Segmented<Object>>(_mode).options,
-          const {
-            PanelOrientationDto.horizontal: '横排',
-            PanelOrientationDto.vertical: '竖排',
-            '隐藏': '隐藏',
-          },
-        );
+        expect(tester.widget<Segmented<Object>>(_mode).options, const {
+          PanelOrientationDto.horizontal: '横排',
+          PanelOrientationDto.vertical: '竖排',
+          '隐藏': '隐藏',
+        });
         expectPanel(PanelOrientationDto.vertical);
+        expect(
+          find.text('托盘显示中英状态'),
+          entry.key == BridgePlatform.windows ? findsOneWidget : findsNothing,
+        );
 
         await _tap(tester, find.text('隐藏'));
         expectPanel(null);

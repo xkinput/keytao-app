@@ -57,6 +57,9 @@ class SkinCore extends ShotCore {
   /// In place of the themes, such as one that never comes.
   Future<List<ThemeSummaryDto>>? library;
 
+  /// Whether a theme is too long to share as text.
+  bool longShare = false;
+
   /// Whether an imported theme has the name of another one.
   bool conflict = false;
 
@@ -141,9 +144,11 @@ class SkinCore extends ShotCore {
             fileName: '${theme.name}.json',
             json: jsonEncode(theme.source),
             shareString: 'keytao-theme:${theme.id}',
-            useFile: false,
+            useFile: longShare,
           ),
         );
+      case #crateApiCoreSetImeUiSettings:
+        return _call('settings', () => settings!);
       case #crateApiCoreApplyTheme:
         final id = text(#id);
         return _call('apply $id', () => current = id);
@@ -226,8 +231,18 @@ class SkinCore extends ShotCore {
                 for (final field in category.fields) ...field.paths,
             ],
           }
-        : _capture['editor']['capabilities'],
+        : {
+            'platform': 'macos',
+            'supportedFields': [
+              for (final path
+                  in _capture['editor']['capabilities']['supportedFields'])
+                if (path != unsupported) path,
+            ],
+          },
   };
+
+  /// A setting that has no effect on this system.
+  String? unsupported;
 
   /// Captured on macOS, where the settings of a phone have no effect.
   bool phone = false;
@@ -365,6 +380,12 @@ class SkinController extends ShotController {
   @override
   Set<String> hiddenThemePresets() => hidden;
   final hidden = <String>{};
+
+  final shared = <String>[];
+
+  @override
+  Future<void> shareThemeFile(ThemeExportDto theme) async =>
+      shared.add(theme.fileName);
 
   @override
   Future<void> setThemePresetHidden(String id, {required bool hidden}) async {
