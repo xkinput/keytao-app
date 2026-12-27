@@ -95,14 +95,10 @@ class StatusBadge extends StatelessWidget {
     super.key,
     this.tone = Tone.neutral,
     this.icon,
-    this.leading,
   });
   final String label;
   final Tone tone;
   final IconData? icon;
-
-  /// A drawn symbol of 12 in place of [icon].
-  final Widget? leading;
 
   @override
   Widget build(BuildContext context) {
@@ -135,11 +131,6 @@ class StatusBadge extends StatelessWidget {
         spacing: AppSpace.s4,
         children: [
           if (icon case final icon?) Icon(icon, size: 12, color: ink),
-          if (leading case final leading?)
-            IconTheme.merge(
-              data: IconThemeData(size: 12, color: ink),
-              child: leading,
-            ),
           Flexible(
             child: Text(
               label,

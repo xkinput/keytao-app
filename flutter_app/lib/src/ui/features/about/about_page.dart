@@ -148,7 +148,7 @@ class AboutPage extends StatelessWidget {
         '开发者',
         'Rea',
         'https://github.com/reaink',
-        icon: AppIcons.brandGithubFilled,
+        icon: AppIcons.brandGithub,
       ),
     ],
   );
@@ -166,7 +166,7 @@ class AboutPage extends StatelessWidget {
           name,
           null,
           'https://github.com/xkinput/$name',
-          icon: AppIcons.brandGithubFilled,
+          icon: AppIcons.brandGithub,
         ),
     ],
   );
@@ -308,7 +308,7 @@ class _Hero extends StatelessWidget {
               : () => checkForUpdates(context, controller),
         ),
         AppIconButton(
-          AppIcons.brandGithubFilled,
+          AppIcons.brandGithub,
           label: '打开 KeyTao App 的 GitHub 首页',
           rank: ButtonRank.secondary,
           onPress: () => controller.open(repositoryUrl),

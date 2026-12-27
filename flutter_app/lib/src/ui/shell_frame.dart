@@ -40,7 +40,8 @@ extension PageIcon on AppPage {
     AppPage.settings => AppIcons.settings,
     AppPage.skin => AppIcons.palette,
     AppPage.library => AppIcons.books,
-    AppPage.ai || AppPage.about => AppIcons.infoCircle,
+    AppPage.ai => AppIcons.sparkles,
+    AppPage.about => AppIcons.infoCircle,
   };
 }
 
@@ -565,7 +566,7 @@ class _SideNavigation extends StatelessWidget {
               'AI',
               key: ValueKey('account-ai-badge'),
               tone: Tone.accent,
-              leading: AiSparkleIcon(size: 12),
+              icon: AppIcons.sparkles,
             )
           : AccountBadges.hasIcons(user)
           ? AccountBadges(user: user, showLevel: false, iconSize: 14)
@@ -593,7 +594,7 @@ class AccountAiDot extends StatelessWidget {
         gradient: palette.softFill,
         radius: AppRadius.full,
       ),
-      child: AiSparkleIcon(size: 12, color: palette.onAccentSoft),
+      child: Icon(AppIcons.sparkles, size: 12, color: palette.onAccentSoft),
     );
   }
 }
@@ -813,9 +814,7 @@ class _NavigationItems extends StatelessWidget {
         final symbol = Stack(
           clipBehavior: Clip.none,
           children: [
-            page == AppPage.ai
-                ? AiSparkleIcon(size: size, color: color)
-                : Icon(page.icon, size: size, color: color),
+            Icon(page.icon, size: size, color: color),
             if (note != null)
               Positioned(
                 top: -2,

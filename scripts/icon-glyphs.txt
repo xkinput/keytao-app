@@ -75,6 +75,7 @@ loader-3
 lock
 lock-open
 login
+mail
 message
 microphone
 minus
@@ -101,6 +102,7 @@ settings
 share
 shield-check
 space
+sparkles
 star
 sun
 tools

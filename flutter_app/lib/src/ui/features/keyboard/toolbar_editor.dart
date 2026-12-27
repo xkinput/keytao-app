@@ -7,7 +7,6 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../../shell_frame.dart' show LeaveGuard, openSubPage;
-import '../account/login.dart' show AiSparkleIcon;
 import 'editor_parts.dart';
 import 'key_commands.dart';
 import 'keyboard_pictures.dart';
@@ -552,17 +551,11 @@ class _RowButton extends StatelessWidget {
           child: Row(
             spacing: AppSpace.s12,
             children: [
-              switch (toolbarIcon(button)) {
-                null => AiSparkleIcon(
-                  size: AppIconSize.normal,
-                  color: palette.muted,
-                ),
-                final icon => Icon(
-                  icon,
-                  size: AppIconSize.normal,
-                  color: palette.muted,
-                ),
-              },
+              Icon(
+                toolbarIcon(button) ?? AppIcons.sparkles,
+                size: AppIconSize.normal,
+                color: palette.muted,
+              ),
               Expanded(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
