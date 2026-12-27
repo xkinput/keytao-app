@@ -532,10 +532,15 @@ class DialogPane extends StatelessWidget {
 
   final String title;
 
-  /// Shown 4 px below [title] in the muted ink of the surface.
+  /// Shown 4 px below [title] at the top of the scrolling body.
   final String? subtitle;
 
   /// Shows a close button at the top right when set.
+  ///
+  /// When the enclosing route blocks popping (such as a [PopScope] with
+  /// `canPop: false` for unsaved work), pressing the button asks through
+  /// [Navigator.maybePop] instead of calling [onClose], matching Escape and
+  /// the modal barrier.
   final VoidCallback? onClose;
 
   /// Cancel first, the main action last.
@@ -586,33 +591,33 @@ class DialogPane extends StatelessWidget {
             side,
             headerTop,
             side,
-            subtitle == null ? AppSpace.s8 : AppSpace.s12,
+            subtitle == null ? AppSpace.s8 : AppSpace.s4,
           ),
-          child: subtitle == null
-              ? titleWidget
-              : Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s4,
-                  children: [
-                    titleWidget,
-                    Text(
-                      subtitle!,
-                      style: AppType.body.copyWith(color: palette.muted),
-                    ),
-                  ],
-                ),
+          child: titleWidget,
         ),
         Flexible(
           fit: kind == _PaneKind.page ? FlexFit.tight : FlexFit.loose,
           child: SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(
-              side - (child is MenuLines ? AppSpace.s8 : 0),
-              AppSpace.s4,
-              side - (child is MenuLines ? AppSpace.s8 : 0),
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
+              subtitle == null ? AppSpace.s4 : 0,
+              side - (subtitle == null && child is MenuLines ? AppSpace.s8 : 0),
               alert && dialog ? AppSpace.s8 : AppSpace.s24,
             ),
-            child: child,
+            child: subtitle == null
+                ? child
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s16,
+                    children: [
+                      Text(
+                        subtitle!,
+                        style: AppType.body.copyWith(color: palette.muted),
+                      ),
+                      child,
+                    ],
+                  ),
           ),
         ),
         if (actions.isNotEmpty)
@@ -651,7 +656,19 @@ class DialogPane extends StatelessWidget {
           Positioned(
             top: titleCenter - density.control / 2 - slop,
             right: side - (density.control - AppIconSize.normal) / 2 - slop,
-            child: AppIconButton(AppIcons.x, label: '关闭', onPress: close),
+            child: AppIconButton(
+              AppIcons.x,
+              label: '关闭',
+              onPress: () {
+                final route = ModalRoute.of(context);
+                if (route != null &&
+                    route.popDisposition != RoutePopDisposition.pop) {
+                  unawaited(Navigator.maybePop(context));
+                  return;
+                }
+                close();
+              },
+            ),
           ),
         ],
       );
