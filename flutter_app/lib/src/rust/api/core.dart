@@ -211,6 +211,8 @@ Future<UserWordMutationDto> updateUserWord({
   required int id,
   required String expectedWord,
   required String expectedCode,
+  String? expectedWeight,
+  required bool expectedRemove,
   required String word,
   required String code,
   String? weight,
@@ -219,6 +221,8 @@ Future<UserWordMutationDto> updateUserWord({
   id: id,
   expectedWord: expectedWord,
   expectedCode: expectedCode,
+  expectedWeight: expectedWeight,
+  expectedRemove: expectedRemove,
   word: word,
   code: code,
   weight: weight,
@@ -243,11 +247,15 @@ Future<void> deleteUserWord({
   required int id,
   required String expectedWord,
   required String expectedCode,
+  String? expectedWeight,
+  required bool expectedRemove,
 }) => RustLib.instance.api.crateApiCoreDeleteUserWord(
   schemeKey: schemeKey,
   id: id,
   expectedWord: expectedWord,
   expectedCode: expectedCode,
+  expectedWeight: expectedWeight,
+  expectedRemove: expectedRemove,
 );
 
 Future<List<UserWordComparisonDto>> compareUserWords({

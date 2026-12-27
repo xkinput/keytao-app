@@ -16,7 +16,6 @@ import 'quick_add.dart';
 import 'submission.dart';
 import 'user_word_row.dart';
 import 'word_editor.dart';
-import 'word_window.dart';
 
 part 'user_words_state.dart';
 
@@ -71,7 +70,7 @@ class _UserWordsPageState extends _UserWordsLogic {
         c.busyWithoutPendingUserWordDeletes ||
         _saving ||
         _confirmingSync ||
-        _deleteCommit != null;
+        _switching;
     final blocked = editingBlocked || _loading;
     final query = _search.text.toLowerCase();
     final removed = {
@@ -122,7 +121,7 @@ class _UserWordsPageState extends _UserWordsLogic {
           c.busyWithoutPendingUserWordDeletes && c.busyOutsideDeployment ||
           _saving ||
           _confirmingSync ||
-          _deleteCommit != null,
+          _switching,
       blocked: blocked,
       cloudBlocked:
           blocked || _opening || _pendingLoading || c.syncingDictionary,
@@ -152,6 +151,25 @@ class _UserWordsPageState extends _UserWordsLogic {
             _list(context, view),
         ],
       );
+      final stacked =
+          _selected.isNotEmpty &&
+          MediaQuery.sizeOf(context).width <
+              MediaQuery.textScalerOf(context).scale(360);
+      final media = MediaQuery.of(context);
+      final floatingBar =
+          submit && !side && media.viewInsets.bottom == 0
+          ? ToastDock(
+              child: GlassSurface(
+                radius: AppRadius.lg,
+                border: AppPalette.of(context).edge,
+                raised: true,
+                child: Padding(
+                  padding: const EdgeInsets.all(AppSpace.s8),
+                  child: _bar(view, stacked: stacked),
+                ),
+              ),
+            )
+          : null;
       final page = PageScaffold(
         title: '自造词',
         onBack: () => Navigator.maybePop(context),
@@ -187,15 +205,16 @@ class _UserWordsPageState extends _UserWordsLogic {
                   ),
                 ],
               )
-            : list,
+            : SliverStickyFooter(
+                sliver: list,
+                footer: floatingBar,
+                topGap: AppSpace.s16,
+                bottomInset: media.padding.bottom + AppSpace.s8,
+              ),
       );
-      final stacked =
-          _selected.isNotEmpty &&
-          MediaQuery.sizeOf(context).width <
-              MediaQuery.textScalerOf(context).scale(360);
-      return PageWithBar(
-        bar: submit && !side ? _bar(view, stacked: stacked) : null,
-        lines: stacked ? 2 : 1,
+      return LeaveGuard(
+        dirty: () => _hasPendingDelete,
+        ask: _leave,
         child: page,
       );
     },
@@ -239,15 +258,21 @@ class _UserWordsPageState extends _UserWordsLogic {
         ? '正在核对词条'
         : null;
     return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpace.s12),
+      padding: const EdgeInsets.only(bottom: AppSpace.s16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
+        spacing: AppSpace.s16,
         children: [
-          if (WidthClass.of(context) == WidthClass.compact) ...[
-            search,
-            ActionBar(children: [scheme, conflicts, ?deploy]),
-          ] else
+          if (WidthClass.of(context) == WidthClass.compact)
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                search,
+                ActionBar(children: [scheme, conflicts, ?deploy]),
+              ],
+            )
+          else
             Row(
               spacing: AppSpace.s8,
               children: [
@@ -275,7 +300,7 @@ class _UserWordsPageState extends _UserWordsLogic {
                     // Writing a deletion reads the list again.
                     onPress: _pendingDelete == null
                         ? _load
-                        : _commitPendingDelete,
+                        : _flushPendingDeletes,
                   ),
               ],
             ),
@@ -316,15 +341,17 @@ class _UserWordsPageState extends _UserWordsLogic {
               key: index < head
                   ? null
                   : ValueKey((
+                      rows[index - head].status == 'stock',
+                      rows[index - head].entry.id,
                       wordKey(
                         rows[index - head].entry.word,
                         rows[index - head].entry.code,
                         rows[index - head].entry.remove,
                       ),
-                      rows[index - head].status == 'stock',
                     )),
               first: index == 0,
               last: index == rows.length + head - 1,
+              divider: index > 0 || !columns,
               child: index < head
                   ? UserWordsHead(ticks: ticks)
                   : _row(rows[index - head], view, columns, ticks),
@@ -341,7 +368,7 @@ class _UserWordsPageState extends _UserWordsLogic {
       return DeletedWordRow(
         word: entry.word,
         columns: columns,
-        onUndo: _deleteCommit == null ? _undoDelete : null,
+        onUndo: _isUndoableRow(row) ? _undoDelete : null,
       );
     }
     final key = wordKey(entry.word, entry.code, entry.remove);
@@ -507,7 +534,9 @@ class _UserWordsPageState extends _UserWordsLogic {
           onPress: () => widget.controller.open(keytaoWordPlatformUrl),
         ),
       ],
-      if (_contributes case final on? when view.canContribute)
+      if (_contributes case final on?
+          when view.canContribute &&
+              WidthClass.of(context) != WidthClass.compact)
         [
           MenuEntry(
             '自动创建公共词库草稿',

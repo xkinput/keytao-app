@@ -2,14 +2,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import 'library_widgets.dart';
 
 bool hasConflict(UserWordComparisonDto comparison) =>
     comparison.status == 'code_taken' || comparison.status == 'word_has_code';
 
 /// Where every line starts its word, with room for the box to tick.
-double _start(BuildContext context, bool ticks) =>
-    ticks ? AppSpace.s8 + TickBox.sizeOf(context) + AppSpace.s4 : AppSpace.s16;
+double _start(BuildContext context, bool ticks) => ticks
+    ? AppSpace.s4 + AppDensity.of(context).control + AppSpace.s4
+    : AppSpace.s16;
 
 double _actionWidth(BuildContext context) =>
     AppDensity.of(context).isTouch ? 72 : 56;
@@ -17,7 +19,8 @@ double _actionWidth(BuildContext context) =>
 double _height(BuildContext context, bool columns) =>
     columns ? AppDensity.of(context).row : AppDensity.of(context).rowTall;
 
-const _columns = (word: 5, code: 3);
+double _codeWidth(BuildContext context) =>
+    MediaQuery.textScalerOf(context).scale(120);
 
 class UserWordsHead extends StatelessWidget {
   const UserWordsHead({super.key, required this.ticks});
@@ -27,15 +30,15 @@ class UserWordsHead extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
     padding: EdgeInsets.only(
       left: _start(context, ticks),
-      right: AppSpace.s8 + _actionWidth(context) + AppSpace.s8,
+      right: AppSpace.s12 + _actionWidth(context) + AppSpace.s4,
       top: AppSpace.s8,
       bottom: AppSpace.s8,
     ),
     child: Row(
-      spacing: AppSpace.s8,
+      spacing: AppSpace.s16,
       children: [
-        Expanded(flex: _columns.word, child: const ColumnName('词语')),
-        Expanded(flex: _columns.code, child: const ColumnName('编码')),
+        const Expanded(child: ColumnName('词语')),
+        SizedBox(width: _codeWidth(context), child: const ColumnName('编码')),
       ],
     ),
   );
@@ -91,19 +94,20 @@ class UserWordRow extends StatelessWidget {
       overflow: TextOverflow.ellipsis,
       style: codeStyle(context).copyWith(color: palette.muted),
     );
+    final slop = touchSlop(context);
     final line = Padding(
       padding: EdgeInsets.fromLTRB(
-        selected == null ? _start(context, ticks) : AppSpace.s4,
+        selected == null ? _start(context, ticks) : AppSpace.s4 - slop.right,
         AppSpace.s4,
-        AppSpace.s8,
+        AppSpace.s12,
         AppSpace.s4,
       ),
       child: columns
           ? Row(
-              spacing: AppSpace.s8,
+              spacing: AppSpace.s16,
               children: [
-                Expanded(flex: _columns.word, child: word),
-                Expanded(flex: _columns.code, child: code),
+                Expanded(child: word),
+                SizedBox(width: _codeWidth(context), child: code),
               ],
             )
           : Column(
@@ -142,7 +146,7 @@ class UserWordRow extends StatelessWidget {
             children: [
               if (selected case final value?)
                 Padding(
-                  padding: const EdgeInsets.only(left: AppSpace.s8),
+                  padding: EdgeInsets.only(left: AppSpace.s4 - slop.left),
                   child: TickBox(
                     label: '选择 ${entry.word}',
                     value: value,
@@ -161,7 +165,7 @@ class UserWordRow extends StatelessWidget {
                 constraints: BoxConstraints(
                   minWidth: columns ? _actionWidth(context) : 0,
                 ),
-                margin: const EdgeInsets.only(right: AppSpace.s8),
+                margin: EdgeInsets.only(right: AppSpace.s4 - slop.right),
                 alignment: AlignmentDirectional.centerEnd,
                 // As high as the line, not as the list.
                 height: _height(context, columns),
@@ -194,7 +198,7 @@ class DeletedWordRow extends StatelessWidget {
     child: ConstrainedBox(
       constraints: BoxConstraints(minHeight: _height(context, columns)),
       child: Padding(
-        padding: const EdgeInsets.only(left: AppSpace.s16, right: AppSpace.s8),
+        padding: const EdgeInsets.only(left: AppSpace.s16, right: AppSpace.s4),
         child: Row(
           spacing: AppSpace.s8,
           children: [

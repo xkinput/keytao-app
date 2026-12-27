@@ -217,6 +217,8 @@ abstract class RustLibApi extends BaseApi {
     required int id,
     required String expectedWord,
     required String expectedCode,
+    String? expectedWeight,
+    required bool expectedRemove,
   });
 
   Future<DeployResultDto> crateApiCoreDeployActivePackage({
@@ -831,6 +833,8 @@ abstract class RustLibApi extends BaseApi {
     required int id,
     required String expectedWord,
     required String expectedCode,
+    String? expectedWeight,
+    required bool expectedRemove,
     required String word,
     required String code,
     String? weight,
@@ -2178,6 +2182,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required int id,
     required String expectedWord,
     required String expectedCode,
+    String? expectedWeight,
+    required bool expectedRemove,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2187,6 +2193,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(id, serializer);
           sse_encode_String(expectedWord, serializer);
           sse_encode_String(expectedCode, serializer);
+          sse_encode_opt_String(expectedWeight, serializer);
+          sse_encode_bool(expectedRemove, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2199,7 +2207,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiCoreDeleteUserWordConstMeta,
-        argValues: [schemeKey, id, expectedWord, expectedCode],
+        argValues: [
+          schemeKey,
+          id,
+          expectedWord,
+          expectedCode,
+          expectedWeight,
+          expectedRemove,
+        ],
         apiImpl: this,
       ),
     );
@@ -2207,7 +2222,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiCoreDeleteUserWordConstMeta => const TaskConstMeta(
     debugName: "delete_user_word",
-    argNames: ["schemeKey", "id", "expectedWord", "expectedCode"],
+    argNames: [
+      "schemeKey",
+      "id",
+      "expectedWord",
+      "expectedCode",
+      "expectedWeight",
+      "expectedRemove",
+    ],
   );
 
   @override
@@ -7528,6 +7550,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required int id,
     required String expectedWord,
     required String expectedCode,
+    String? expectedWeight,
+    required bool expectedRemove,
     required String word,
     required String code,
     String? weight,
@@ -7540,6 +7564,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(id, serializer);
           sse_encode_String(expectedWord, serializer);
           sse_encode_String(expectedCode, serializer);
+          sse_encode_opt_String(expectedWeight, serializer);
+          sse_encode_bool(expectedRemove, serializer);
           sse_encode_String(word, serializer);
           sse_encode_String(code, serializer);
           sse_encode_opt_String(weight, serializer);
@@ -7560,6 +7586,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           id,
           expectedWord,
           expectedCode,
+          expectedWeight,
+          expectedRemove,
           word,
           code,
           weight,
@@ -7576,6 +7604,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       "id",
       "expectedWord",
       "expectedCode",
+      "expectedWeight",
+      "expectedRemove",
       "word",
       "code",
       "weight",

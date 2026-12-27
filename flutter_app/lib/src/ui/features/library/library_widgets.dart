@@ -81,21 +81,108 @@ class EditorPane extends StatelessWidget {
   const EditorPane({
     super.key,
     this.window = false,
+    this.fullPage = false,
+    this.onBack,
     required this.title,
     this.actions = const [],
     required this.child,
   });
   final bool window;
+
+  /// Renders a full-page phone header with a back arrow (enabled while
+  /// [onBack] is non-null, disabled while null).
+  final bool fullPage;
+
+  /// Back callback for the full-page phone header.
+  final VoidCallback? onBack;
   final String title;
   final List<Widget> actions;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    if (!window) {
+    final phoneHeader = !window && (fullPage || onBack != null);
+    if (!window && !phoneHeader) {
       return DialogPane(title: title, actions: actions, child: child);
     }
     final palette = AppPalette.of(context);
+    if (phoneHeader) {
+      final slop = touchSlop(context);
+      return Semantics(
+        role: SemanticsRole.dialog,
+        scopesRoute: true,
+        namesRoute: true,
+        explicitChildNodes: true,
+        label: title,
+        child: DefaultTextStyle.merge(
+          style: AppType.body.copyWith(color: palette.ink),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                height: 56,
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    left: AppSpace.s4 - slop.left,
+                    right: AppSpace.s16,
+                  ),
+                  child: Row(
+                    spacing: AppSpace.s8 - slop.right,
+                    children: [
+                      AppIconButton(
+                        AppIcons.arrowLeft,
+                        label: '返回',
+                        onPress: onBack,
+                      ),
+                      Expanded(
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.pagePhone,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(
+                    AppSpace.s16,
+                    AppSpace.s4,
+                    AppSpace.s16,
+                    AppSpace.s24,
+                  ),
+                  child: child,
+                ),
+              ),
+              if (actions.isNotEmpty)
+                ToastDock(
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpace.s16,
+                      AppSpace.s12,
+                      AppSpace.s16,
+                      AppSpace.s16,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: palette.line)),
+                    ),
+                    child: Row(
+                      spacing: AppSpace.s8,
+                      children: [for (final a in actions) Expanded(child: a)],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
     return SafeArea(
       child: DefaultTextStyle.merge(
         style: AppType.body.copyWith(color: palette.ink),
@@ -237,20 +324,25 @@ class SliverCardLine extends StatelessWidget {
     super.key,
     required this.first,
     required this.last,
+    this.divider,
     required this.child,
   });
   final bool first, last;
+
+  /// Whether to draw a 1 px hairline along the top edge. Defaults to `!first`.
+  final bool? divider;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
+    final showDivider = divider ?? !first;
     final line = Container(
-      decoration: BoxDecoration(
-        border: first
-            ? null
-            : Border(top: BorderSide(color: AppPalette.of(context).line)),
-      ),
+      foregroundDecoration: showDivider
+          ? BoxDecoration(
+              border: Border(top: BorderSide(color: AppPalette.of(context).line)),
+            )
+          : null,
       child: child,
     );
     if (!first && !last) return line;
@@ -310,6 +402,197 @@ class _RenderSliverBeside extends RenderSliverSingleBoxAdapter {
     super.describeSemanticsConfiguration(config);
     // Held in place, it is no part of what scrolls.
     if (_top > 0) config.addTagForChildren(RenderViewport.excludeFromScrolling);
+  }
+}
+
+/// A sliver with a box footer that sticks to the lower edge of the viewport
+/// while the sliver is taller than the screen, and rests at the bottom of the
+/// sliver once its end is reached.
+class SliverStickyFooter extends StatelessWidget {
+  const SliverStickyFooter({
+    super.key,
+    required this.sliver,
+    required this.footer,
+    this.topGap = 0,
+    this.bottomInset = 0,
+  });
+
+  final Widget sliver;
+  final Widget? footer;
+
+  /// Extra vertical space between [sliver] and [footer] when resting at the
+  /// end of the list.
+  final double topGap;
+
+  /// Distance kept above the lower viewport edge while sticky (for example,
+  /// the system navigation bar inset).
+  final double bottomInset;
+
+  @override
+  Widget build(BuildContext context) => _SliverStickyFooter(
+    sliver: sliver,
+    footer: footer,
+    topGap: topGap,
+    bottomInset: bottomInset,
+  );
+}
+
+class _SliverStickyFooter
+    extends SlottedMultiChildRenderObjectWidget<_FooterSlot, RenderObject> {
+  const _SliverStickyFooter({
+    required this.sliver,
+    required this.footer,
+    required this.topGap,
+    required this.bottomInset,
+  });
+
+  final Widget sliver;
+  final Widget? footer;
+  final double topGap;
+  final double bottomInset;
+
+  @override
+  Iterable<_FooterSlot> get slots => _FooterSlot.values;
+
+  @override
+  Widget? childForSlot(_FooterSlot slot) => switch (slot) {
+    _FooterSlot.body => sliver,
+    _FooterSlot.footer => footer,
+  };
+
+  @override
+  _RenderSliverStickyFooter createRenderObject(BuildContext context) =>
+      _RenderSliverStickyFooter(topGap, bottomInset);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSliverStickyFooter renderObject,
+  ) {
+    renderObject
+      ..topGap = topGap
+      ..bottomInset = bottomInset;
+  }
+}
+
+enum _FooterSlot { body, footer }
+
+class _RenderSliverStickyFooter extends RenderSliver
+    with
+        RenderSliverHelpers,
+        SlottedContainerRenderObjectMixin<_FooterSlot, RenderObject> {
+  _RenderSliverStickyFooter(this._topGap, this._bottomInset);
+
+  double _topGap;
+  set topGap(double value) {
+    if (value == _topGap) return;
+    _topGap = value;
+    markNeedsLayout();
+  }
+
+  double _bottomInset;
+  set bottomInset(double value) {
+    if (value == _bottomInset) return;
+    _bottomInset = value;
+    markNeedsLayout();
+  }
+
+  RenderSliver get _body => childForSlot(_FooterSlot.body)! as RenderSliver;
+  RenderBox? get _footer => childForSlot(_FooterSlot.footer) as RenderBox?;
+
+  double _footerPosition = 0;
+
+  @override
+  void performLayout() {
+    _body.layout(constraints, parentUsesSize: true);
+    final bodyGeometry = _body.geometry!;
+    final footer = _footer;
+    if (footer == null) {
+      geometry = bodyGeometry;
+      return;
+    }
+    footer.layout(constraints.asBoxConstraints(), parentUsesSize: true);
+    final footerExtent = footer.size.height;
+    final scrollExtent = bodyGeometry.scrollExtent + _topGap + footerExtent;
+    final paintExtent = calculatePaintOffset(
+      constraints,
+      from: 0,
+      to: scrollExtent,
+    );
+    final cacheExtent = calculateCacheOffset(
+      constraints,
+      from: 0,
+      to: scrollExtent,
+    );
+    final layoutExtent = math.min(
+      paintExtent,
+      math.max(0.0, scrollExtent - constraints.scrollOffset),
+    );
+    final naturalTop =
+        bodyGeometry.scrollExtent + _topGap - constraints.scrollOffset;
+    final stickyTop =
+        constraints.remainingPaintExtent - footerExtent - _bottomInset;
+    _footerPosition = math
+        .min(naturalTop, stickyTop)
+        .clamp(0.0, math.max(0.0, paintExtent - footerExtent));
+    geometry = SliverGeometry(
+      scrollExtent: scrollExtent,
+      paintExtent: paintExtent,
+      layoutExtent: layoutExtent,
+      maxPaintExtent: scrollExtent,
+      cacheExtent: cacheExtent,
+      hasVisualOverflow:
+          bodyGeometry.hasVisualOverflow || _footerPosition < naturalTop,
+    );
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (_body.geometry!.visible) {
+      context.paintChild(_body, offset);
+    }
+    final footer = _footer;
+    if (footer != null && geometry!.visible && geometry!.paintExtent > 0) {
+      context.paintChild(footer, offset + Offset(0, _footerPosition));
+    }
+  }
+
+  @override
+  double childMainAxisPosition(RenderObject child) =>
+      identical(child, _footer) ? _footerPosition : 0.0;
+
+  @override
+  bool hitTestChildren(
+    SliverHitTestResult result, {
+    required double mainAxisPosition,
+    required double crossAxisPosition,
+  }) {
+    final footer = _footer;
+    if (footer != null &&
+        geometry!.visible &&
+        mainAxisPosition >= _footerPosition &&
+        mainAxisPosition <= _footerPosition + footer.size.height) {
+      if (hitTestBoxChild(
+        BoxHitTestResult.wrap(result),
+        footer,
+        mainAxisPosition: mainAxisPosition,
+        crossAxisPosition: crossAxisPosition,
+      )) {
+        return true;
+      }
+    }
+    return _body.hitTest(
+      result,
+      mainAxisPosition: mainAxisPosition,
+      crossAxisPosition: crossAxisPosition,
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderObject child, Matrix4 transform) {
+    if (identical(child, _footer)) {
+      applyPaintTransformForBoxChild(_footer!, transform);
+    }
   }
 }
 
@@ -376,7 +659,7 @@ class PageWithBar extends StatelessWidget {
                 bottom: safe + AppSpace.s12,
                 child: ToastDock(
                   child: GlassSurface(
-                    radius: AppRadius.xl,
+                    radius: AppRadius.lg,
                     border: AppPalette.of(context).edge,
                     raised: true,
                     child: Padding(

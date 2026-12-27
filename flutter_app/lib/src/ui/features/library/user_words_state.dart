@@ -2,6 +2,12 @@ part of 'user_words_page.dart';
 
 const _contributionOff = '请先在「Rime 词库」开启公共词库草稿';
 
+class _PendingDeletion {
+  _PendingDeletion({required this.scheme, required this.entry});
+  final String scheme;
+  final UserWordDto entry;
+}
+
 /// What the page knows and does. Its look is in user_words_page.dart.
 abstract class _UserWordsLogic extends State<UserWordsPage> {
   final _search = TextEditingController();
@@ -33,9 +39,15 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   final Set<WordKey> _pending = {};
   final Set<WordKey> _submitted = {};
   final Set<WordKey> _published = {};
-  UserWordDto? _pendingDelete;
-  Future<bool>? _deleteCommit;
-  Timer? _deleteTimer;
+  UserWordDto? get _pendingDelete => _undoable?.entry;
+  _PendingDeletion? _undoable;
+  Timer? _undoTimer;
+  final List<_PendingDeletion> _writeQueue = [];
+  Future<bool>? _drainFuture;
+  bool _needsReloadAfterDeletes = false;
+  bool _switching = false;
+  bool _leaving = false;
+  bool _disposed = false;
 
   /// Whether 自动创建公共词库草稿 is on. Null while nobody knows.
   bool? _contributes;
@@ -57,9 +69,10 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
 
   @override
   void dispose() {
+    _disposed = true;
     widget.controller.removeListener(_controllerChanged);
     widget.controller.userWordsPageScheme = _previousPageScheme;
-    unawaited(_commitPendingDelete());
+    unawaited(_flushPendingDeletes());
     _stockDebounce?.cancel();
     if (_usedStockCache && _pendingStockRequests == 0) {
       unawaited(core.releaseUserWordsStockCache());
@@ -88,7 +101,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     if (!widget.controller.busyOutsideDeployment &&
         !_loading &&
         !_saving &&
-        _pendingDelete == null &&
+        !_hasPendingDelete &&
         _loadedRevision != widget.controller.userWordsRevision) {
       unawaited(_load());
     }
@@ -328,7 +341,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<void> _setRemoved(UserWordDto entry, bool remove) async {
-    if (!await _commitPendingDelete() || !mounted) return;
+    if (!await _flushPendingDeletes() || !mounted) return;
     final scheme = _scheme;
     setState(() {
       _saving = true;
@@ -363,141 +376,227 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<void> _openEditor(UserWordDto? entry) async {
-    if (!await _commitPendingDelete() || !mounted) return;
     final scheme = _scheme;
-    if (entry != null) {
-      entry = _current(entry);
-    } else {
-      final controller = widget.controller;
-      final package = _wordPackage;
-      final schema =
-          package == controller.activeIsolatedPackageKey ||
-              scheme == controller.activeSchemeKey
-          ? controller.currentSchemaId
-          : null;
-      if (controller.isIos) {
-        await showQuickAddUserWordDialog(
-          context,
-          controller,
-          packageKey: package,
-          schemaId: schema,
+    Future<UserWordComparisonDto> lookup(String word, String code) =>
+        _trackStockRequest(
+          core.lookupUserWord(schemeKey: scheme, word: word, code: code),
         );
-        if (mounted) await _load();
-        return;
+    if (entry != null) {
+      if (!await _flushPendingDeletes() || !mounted || _leaving) return;
+      final UserWordDto target;
+      if (_loadError == null) {
+        final matches = [
+          for (final row in _entries)
+            if (_sameEntry(row.entry, entry)) row.entry,
+        ];
+        if (matches.isEmpty) {
+          setState(() => _error = '词条已变更，已刷新');
+          return;
+        }
+        target = matches.reduce(
+          (a, b) => (a.id - entry.id).abs() <= (b.id - entry.id).abs() ? a : b,
+        );
+      } else {
+        target = entry;
       }
-      if (await openWordActionWindow(
-        controller,
-        package: package,
-        schema: schema,
-      )) {
-        return;
-      }
+      final changed = await showWordEditor(
+        context,
+        widget.controller,
+        schemeKey: scheme,
+        entry: target,
+        lookup: lookup,
+      );
       if (!mounted) return;
+      if (changed == true) _controllerChanged();
+      if (changed == false) {
+        await _load();
+        if (mounted) setState(() => _error = '词条已变更，已刷新');
+      }
+      return;
     }
-    final changed = await showWordEditor(
+    if (!await _flushPendingDeletes() || !mounted) return;
+    final controller = widget.controller;
+    final package = _wordPackage;
+    final schema =
+        package == controller.activeIsolatedPackageKey ||
+            scheme == controller.activeSchemeKey
+        ? controller.currentSchemaId
+        : null;
+    await showQuickAddUserWordDialog(
       context,
-      widget.controller,
-      schemeKey: scheme,
-      entry: entry,
-      lookup: (word, code) => _trackStockRequest(
-        core.lookupUserWord(schemeKey: scheme, word: word, code: code),
-      ),
+      controller,
+      packageKey: package,
+      schemaId: schema,
+      lookup: lookup,
     );
-    if (!mounted) return;
-    if (changed == true) _controllerChanged();
-    if (changed == false) {
-      await _load();
-      if (mounted) setState(() => _error = '词条已变更，已刷新');
+    if (mounted) await _load();
+  }
+
+  /// Whether [row] waits for its undo. Exact match so sibling rows with the
+  /// same word and code (for example, another weight) stay untouched.
+  bool _isUndoableRow(UserWordComparisonDto row) =>
+      row.status != 'stock' &&
+      _undoable != null &&
+      _undoable!.scheme == _scheme &&
+      _undoable!.entry == row.entry;
+
+  bool _isPendingDelete(UserWordComparisonDto row) =>
+      _isUndoableRow(row) ||
+      (row.status != 'stock' &&
+          _writeQueue.any((d) => d.scheme == _scheme && d.entry == row.entry));
+
+  bool _sameEntry(UserWordDto a, UserWordDto b) =>
+      a.word == b.word &&
+      a.code == b.code &&
+      a.weight == b.weight &&
+      a.remove == b.remove;
+
+  bool get _hasPendingDelete =>
+      _undoable != null || _writeQueue.isNotEmpty || _drainFuture != null;
+
+  int _pendingCount(String scheme) =>
+      (_undoable?.scheme == scheme ? 1 : 0) +
+      _writeQueue.where((d) => d.scheme == scheme).length;
+
+  void _syncSchemePending(String scheme) =>
+      widget.controller.setUserWordDeletePending(
+        scheme,
+        _pendingCount(scheme) > 0,
+      );
+
+  Future<bool> _leave() async {
+    _leaving = true;
+    try {
+      return await _flushPendingDeletes();
+    } finally {
+      if (!_disposed && mounted) _leaving = false;
     }
   }
 
-  /// Whether [row] waits for its undo. By name: the deletion before it read the
-  /// list again, with new objects.
-  bool _isPendingDelete(UserWordComparisonDto row) => switch (_pendingDelete) {
-    final word? => row.status != 'stock' && _sameWord(row.entry, word),
-    null => false,
-  };
-
-  bool _sameWord(UserWordDto a, UserWordDto b) =>
-      wordKey(a.word, a.code, a.remove) == wordKey(b.word, b.code, b.remove);
-
-  /// [word] as the list has it now. The id of a word is its line, and a
-  /// deletion moves the lines below it.
-  UserWordDto _current(UserWordDto word) {
-    final found = [
-      for (final row in _entries)
-        if (_sameWord(row.entry, word)) row.entry,
-    ];
-    return found.contains(word) ? word : found.firstOrNull ?? word;
-  }
-
-  Future<void> _delete(UserWordDto entry) async {
-    if (!await _commitPendingDelete() || !mounted) return;
-    setState(() => _pendingDelete = entry);
-    widget.controller.setUserWordDeletePending(_scheme, true);
-    _deleteTimer = Timer(
-      const Duration(seconds: 4),
-      () => unawaited(_commitPendingDelete()),
-    );
+  void _delete(UserWordDto entry) {
+    if (_leaving || _disposed || _switching) return;
+    if ((_undoable != null &&
+            _undoable!.scheme == _scheme &&
+            _undoable!.entry == entry) ||
+        _writeQueue.any((d) => d.scheme == _scheme && d.entry == entry)) {
+      return;
+    }
+    _enqueueUndoable();
+    final deletion = _PendingDeletion(scheme: _scheme, entry: entry);
+    setState(() => _undoable = deletion);
+    _syncSchemePending(deletion.scheme);
+    _undoTimer = Timer(const Duration(seconds: 4), _enqueueUndoable);
   }
 
   void _undoDelete() {
-    if (_deleteCommit != null || _pendingDelete == null) return;
-    _deleteTimer?.cancel();
-    setState(() => _pendingDelete = null);
-    widget.controller.setUserWordDeletePending(_scheme, false);
-  }
-
-  Future<bool> _commitPendingDelete() {
-    final entry = _pendingDelete;
-    if (entry == null) return Future.value(true);
-    return _deleteCommit ??= _persistDelete(_current(entry), _scheme);
-  }
-
-  Future<bool> _persistDelete(UserWordDto entry, String scheme) async {
-    final c = widget.controller;
-    _deleteTimer?.cancel();
-    String? failureMessage;
-    try {
-      // Defer the write until undo expires, or flush before the next action.
-      await core.deleteUserWord(
-        schemeKey: scheme,
-        id: entry.id,
-        expectedWord: entry.word,
-        expectedCode: entry.code,
-      );
-      c.markUserWordsChanged(scheme);
-    } catch (failure) {
-      final message = errorText(failure);
-      failureMessage = message.contains('Stale user word')
-          ? '词条已变更，已刷新'
-          : message;
-      c.error = failureMessage;
-      c.addOperationLogs(['[ERROR] $failureMessage']);
-    } finally {
-      c.setUserWordDeletePending(scheme, false);
+    final item = _undoable;
+    if (item == null) return;
+    _undoTimer?.cancel();
+    _undoTimer = null;
+    setState(() => _undoable = null);
+    _syncSchemePending(item.scheme);
+    if (_needsReloadAfterDeletes &&
+        _writeQueue.isEmpty &&
+        !_disposed &&
+        mounted) {
+      _needsReloadAfterDeletes = false;
+      unawaited(_load());
     }
-    _pendingDelete = null;
-    if (mounted) {
-      setState(() {
-        if (failureMessage == null) {
-          _entries = [
-            for (final row in _entries)
-              if (row.entry != entry) row,
-          ];
+  }
+
+  void _enqueueUndoable() {
+    _undoTimer?.cancel();
+    _undoTimer = null;
+    final item = _undoable;
+    if (item == null) return;
+    _undoable = null;
+    _writeQueue.add(item);
+    if (!_disposed && mounted) setState(() {});
+    _startDrain();
+  }
+
+  void _startDrain() {
+    if (_drainFuture != null || _writeQueue.isEmpty) return;
+    _drainFuture = _drainLoop();
+  }
+
+  Future<bool> _flushPendingDeletes() async {
+    _enqueueUndoable();
+    var ok = true;
+    while (_drainFuture != null) {
+      if (!await _drainFuture!) ok = false;
+      _enqueueUndoable();
+    }
+    return ok;
+  }
+
+  Future<bool> _drainLoop() async {
+    final c = widget.controller;
+    var allSucceeded = true;
+    var wroteForCurrentScheme = false;
+    String? lastFailure;
+    try {
+      while (_writeQueue.isNotEmpty) {
+        final item = _writeQueue.first;
+        String? failureMessage;
+        try {
+          await core.deleteUserWord(
+            schemeKey: item.scheme,
+            id: item.entry.id,
+            expectedWord: item.entry.word,
+            expectedCode: item.entry.code,
+            expectedWeight: item.entry.weight,
+            expectedRemove: item.entry.remove,
+          );
+          c.markUserWordsChanged(item.scheme);
+          if (item.scheme == _scheme) wroteForCurrentScheme = true;
+        } catch (failure) {
+          allSucceeded = false;
+          final message = errorText(failure);
+          failureMessage = message.contains('Stale user word')
+              ? '词条已变更，已刷新'
+              : message;
+          lastFailure = failureMessage;
+          c.error = failureMessage;
+          c.addOperationLogs(['[ERROR] $failureMessage']);
+          if (item.scheme == _scheme) wroteForCurrentScheme = true;
+        } finally {
+          _writeQueue.removeAt(0);
+          _syncSchemePending(item.scheme);
         }
-      });
-      await _load();
-      if (mounted && failureMessage != null) {
-        setState(() => _error = failureMessage);
+        if (!_disposed && mounted) {
+          setState(() {
+            if (failureMessage == null && item.scheme == _scheme) {
+              _entries = [
+                for (final row in _entries)
+                  if (row.entry != item.entry) row,
+              ];
+            }
+            if (failureMessage != null) _error = failureMessage;
+          });
+        }
+      }
+    } finally {
+      _drainFuture = null;
+    }
+    if (!_disposed && mounted) {
+      if (_undoable != null || _writeQueue.isNotEmpty) {
+        if (wroteForCurrentScheme) _needsReloadAfterDeletes = true;
+      } else if ((!_leaving && !_switching || !allSucceeded) &&
+          wroteForCurrentScheme) {
+        _needsReloadAfterDeletes = false;
+        await _load();
+        if (!_disposed && mounted && lastFailure != null) {
+          setState(() => _error = lastFailure);
+        }
       }
     }
-    _deleteCommit = null;
-    return failureMessage == null;
+    if (_writeQueue.isNotEmpty) _startDrain();
+    return allSucceeded;
   }
 
   Future<void> _deploy() async {
-    if (!await _commitPendingDelete() || !mounted) return;
+    if (!await _flushPendingDeletes() || !mounted) return;
     setState(() => _saving = true);
     final result = await widget.controller.deployActivePackage(
       schemeKey: _scheme,
@@ -515,7 +614,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     final visit = _schemeVisit;
     bool current() =>
         mounted && visit == _schemeVisit && c.accountUser?.id == account;
-    if (!await _commitPendingDelete() ||
+    if (!await _flushPendingDeletes() ||
         !current() ||
         account == null ||
         !c.isKeytaoScheme(_scheme) ||
@@ -545,7 +644,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     final c = widget.controller;
     final account = c.accountUser?.id;
     try {
-      if (!await _commitPendingDelete() || !mounted) return;
+      if (!await _flushPendingDeletes() || !mounted) return;
       if (_editing ||
           account == null ||
           !c.isKeytaoScheme(_scheme) ||
@@ -579,7 +678,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     final accountId = c.accountUser?.id;
     final scheme = _scheme;
     final package = _wordPackage;
-    if (!await _commitPendingDelete() || !mounted) return;
+    if (!await _flushPendingDeletes() || !mounted) return;
     var confirmed = false;
     bool isCurrent() =>
         c.accountUser?.id == accountId &&
@@ -700,7 +799,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   Future<void> _draftSelected() async {
     final account = widget.controller.accountUser;
     if (account == null || _saving) return;
-    if (!await _commitPendingDelete() || !mounted) return;
+    if (!await _flushPendingDeletes() || !mounted) return;
     final entries = [
       for (final row in _entries)
         if (_canSubmit(row) &&
@@ -731,8 +830,16 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   }
 
   Future<void> _switchScheme(String key) async {
-    if (key == _scheme || !await _commitPendingDelete() || !mounted) return;
+    if (key == _scheme || _switching) return;
+    setState(() => _switching = true);
+    final flushed = await _flushPendingDeletes();
+    if (!mounted || _disposed) return;
+    if (!flushed) {
+      setState(() => _switching = false);
+      return;
+    }
     setState(() {
+      _switching = false;
       _scheme = key;
       _entries = [];
       _loadedRevision = -1;

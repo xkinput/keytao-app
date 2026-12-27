@@ -177,6 +177,8 @@ void main() {
       #id: _entry.id,
       #expectedWord: _entry.word,
       #expectedCode: _entry.code,
+      #expectedWeight: _entry.weight,
+      #expectedRemove: _entry.remove,
     });
     expect(controller.busy, isFalse);
   });
@@ -323,7 +325,7 @@ void main() {
     expect(core.deleted, hasLength(1));
     expect(find.text(_entry.word), findsOneWidget);
     expect(find.textContaining('删除失败'), findsOneWidget);
-    expect(find.text('添加自造词'), findsNothing);
+    expect(find.text('快捷添加自造词'), findsNothing);
     expect(controller.busy, isFalse);
   });
 

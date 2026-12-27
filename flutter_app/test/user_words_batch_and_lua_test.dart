@@ -32,8 +32,21 @@ class _BatchLuaCore extends FakeCore {
   final drafts = <(int, String, Object?)>[];
   bool automaticDrafts = false;
   bool failDraft = false;
+  Object? prepareDeployFailure;
   Completer<void>? saveGate;
   LuaActionDto? pendingLuaAction;
+
+  @override
+  Future<void> crateApiCorePrepareQuickAddDeploy({
+    required String packageKey,
+    required List<UserWordDto> words,
+  }) async {
+    if (prepareDeployFailure case final failure?) throw failure;
+    await super.crateApiCorePrepareQuickAddDeploy(
+      packageKey: packageKey,
+      words: words,
+    );
+  }
 
   @override
   Future<UserWordComparisonDto> crateApiCoreLookupUserWord({
@@ -520,4 +533,50 @@ void main() {
     expect(find.text('自动提交到 KeyTao 加词网站'), findsNothing);
     expect(find.text('添加并部署'), findsOneWidget);
   });
+
+  testWidgets(
+    'quick add during a running deployment explains the word was not added yet',
+    (tester) async {
+      await openQuickAdd(tester);
+      await tester.enterText(find.byType(EditableText).at(0), '并发词');
+      await tester.enterText(find.byType(EditableText).at(1), 'bfc');
+      controller.busy = true;
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+
+      expect(core.addedSingles, isEmpty);
+      expect(find.textContaining('词条尚未添加'), findsOneWidget);
+      expect(find.text('添加并部署'), findsOneWidget);
+
+      controller.busy = false;
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+      expect(core.addedSingles, [('keytao', '并发词', 'bfc')]);
+      expect(core.calls.where((c) => c == 'deployActivePackage'), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'prepareQuickAddDeploy failure tells user the word was saved and retries deploy',
+    (tester) async {
+      core.prepareDeployFailure = StateError('runtime locked');
+      await openQuickAdd(tester);
+      await tester.enterText(find.byType(EditableText).at(0), '保留词');
+      await tester.enterText(find.byType(EditableText).at(1), 'blc');
+      await tester.tap(find.text('添加并部署'));
+      await tester.pumpAndSettle();
+
+      expect(core.addedSingles, [('keytao', '保留词', 'blc')]);
+      expect(find.textContaining('词条已保存到本地'), findsOneWidget);
+      expect(find.textContaining('runtime locked'), findsOneWidget);
+      expect(find.text('重试部署'), findsOneWidget);
+
+      core.prepareDeployFailure = null;
+      await tester.tap(find.text('重试部署'));
+      await tester.pumpAndSettle();
+      expect(core.addedSingles, [('keytao', '保留词', 'blc')]);
+      expect(core.calls.where((c) => c == 'deployActivePackage'), hasLength(1));
+      expect(find.text('快捷添加自造词'), findsNothing);
+    },
+  );
 }

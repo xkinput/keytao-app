@@ -364,6 +364,19 @@ void main() {
     expect(c.preedit, 'v');
   });
 
+  testWidgets('on a phone, the IME warning line stays empty', (tester) async {
+    useWideWindow(tester, const Size(390, 844));
+    final c = _LearningTestController(BridgePlatform.android);
+    await _open(tester, c);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyV, character: '主');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyV);
+    await tester.pump();
+    expect(find.textContaining('检测到中文输入法正在拦截按键'), findsNothing);
+    expect(c.preedit, isEmpty);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('Space presses the button that has the focus', (tester) async {
     useWideWindow(tester, const Size(960, 820));
     final c = _LearningTestController();

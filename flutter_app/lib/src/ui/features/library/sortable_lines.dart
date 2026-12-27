@@ -74,7 +74,7 @@ class _SortableLinesState extends State<SortableLines> {
         right: AppSpace.s4,
       ),
       child: Row(
-        spacing: AppSpace.s4,
+        spacing: AppSpace.s8,
         children: [
           if (sorted)
             ReorderableDragStartListener(
@@ -97,7 +97,7 @@ class _SortableLinesState extends State<SortableLines> {
                       dimension: density.control,
                       child: Icon(
                         AppIcons.gripVertical,
-                        size: AppIconSize.small,
+                        size: AppIconSize.normal,
                         color: palette.muted,
                       ),
                     ),

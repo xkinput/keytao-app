@@ -12,6 +12,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/features/library/learning_page.dart';
+import 'package:keytao/src/ui/features/library/phrases_dialog.dart';
 import 'package:keytao/src/ui/features/library/user_words_page.dart';
 import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/shell_frame.dart' show ShellFrame;
@@ -216,19 +217,21 @@ class _Core extends ShotCore {
       case #crateApiCoreLearningRuntimeInfo:
         return Future.value(
           jsonEncode({
-            'activeSchemaId': 'keytao',
-            'activeSchemaName': '键道6',
+            'activeSchemaId': codes ? 'keytao' : 'flypy_local',
+            'activeSchemaName': codes ? '键道6' : '小鹤双拼',
             'schemas': [
               {'id': 'keytao', 'name': '键道6'},
               {'id': 'xmjd', 'name': '星猫键道·顶功'},
+              {'id': 'txjx', 'name': '天行键'},
+              {'id': 'flypy_local', 'name': '小鹤双拼'},
             ],
           }),
         );
       case #crateApiCorePlanLearningSentence:
         return Future.value(
           jsonEncode({
-            'schemaId': 'keytao',
-            'schemaName': '键道6',
+            'schemaId': codes ? 'keytao' : 'flypy_local',
+            'schemaName': codes ? '键道6' : '小鹤双拼',
             'segments': [
               if (codes)
                 for (final (text, code) in _sentence)
@@ -388,6 +391,7 @@ ShotController _app(
   if (signedIn) {
     c
       ..signIn()
+      ..followAccountSync = true
       ..lastSchemeSyncAt = '2026-12-26T21:40:08'
       ..cloudPackages = [
         for (final (id, name, version, size, date) in const [
@@ -451,8 +455,14 @@ Future<void> _overview(Shots s) async {
   await s.shoot('library-notice');
   _core.userWords = all;
 
-  await open(platform: s.phone ? null : BridgePlatform.android);
-  await s.tap(find.text('常用短语'));
+  if (s.phone) {
+    await open();
+    await s.tap(find.text('常用短语'));
+  } else {
+    final c = await open();
+    unawaited(showPhrasesDialog(_page(s), c));
+    await s.settle();
+  }
   await s.shoot('library-phrases');
 
   if (s.phone) return;
@@ -580,7 +590,7 @@ Future<void> _dictionary(Shots s) async {
   await search('ekekov');
   await s.tap(_row('实事'));
   await s.shoot('library-dict-editor');
-  await s.tap(find.bySemanticsLabel('编辑 实事'));
+  await s.tap(find.bySemanticsLabel('编辑 时事'));
   await s.shoot('library-dict-editor-menu');
   await open(signedIn: false);
   await search('xbjkoo');
@@ -593,8 +603,22 @@ Future<void> _dictionary(Shots s) async {
   await s.tap(find.text('保存并部署'));
   await search('');
   await s.shoot('library-dict-failed');
-  await open();
+  final synced = await open();
   await s.shoot('library-dict-signed-in');
+  synced.pendingDictionarySync = UserDictionarySyncDto(
+    fileName: 'keytao',
+    count: BigInt.from(4),
+    message: '',
+    pending: true,
+    localDeletions: const [
+      UserDictionaryDeletionDto(word: '对齐一下', code: 'dqyx'),
+      UserDictionaryDeletionDto(word: '特种兵旅游', code: 'tfby'),
+    ],
+    serverDeletions: const [
+      UserDictionaryDeletionDto(word: '小步快跑', code: 'xbkp'),
+      UserDictionaryDeletionDto(word: '长明灯', code: 'jmd', remove: true),
+    ],
+  );
   await s.tap(find.bySemanticsLabel('同步与草稿 (1)').first);
   await s.shoot('library-dict-sync');
   await _escape(s);
@@ -609,7 +633,19 @@ Future<void> _dictionary(Shots s) async {
   await s.tester.pump(const Duration(milliseconds: 300));
   await s.shoot('library-dict-none');
   _core.schemas = false;
-  await open();
+  final noDict = _app(s, signedIn: false)
+    ..installedPackages = const [
+      InstalledPackageDto(
+        schemeKey: 'flypy_local',
+        source: 'local',
+        displayName: '小鹤双拼',
+        active: true,
+        hasPackageZip: true,
+      ),
+    ];
+  await s.open(noDict, page: AppPage.library);
+  unawaited(openDictionaryEditor(_page(s), noDict));
+  await s.settle();
   await s.shoot('library-dict-no-dictionary');
   _core
     ..schemas = true
@@ -634,6 +670,7 @@ Future<void> _learning(Shots s) async {
   await s.tap(key('y'));
   await s.tap(key('e'));
   await s.shoot('library-learning-typing');
+  await open();
   await s.tester.sendKeyDownEvent(LogicalKeyboardKey.keyS, character: '是');
   await s.tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
   await s.shoot('library-learning-ime');

@@ -1614,6 +1614,36 @@ pub fn add_user_words_batch(
     })
 }
 
+fn resolve_user_word_line(
+    dictionary: &Dictionary,
+    id: u32,
+    expected_word: &str,
+    expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
+) -> Result<usize, CoreError> {
+    let entries = dictionary.entries();
+    let matches = |entry: &UserWord| {
+        entry.word == expected_word
+            && entry.code == expected_code
+            && entry.weight.as_deref() == expected_weight
+            && entry.remove == expected_remove
+    };
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.id == id && matches(entry))
+    {
+        return Ok(entry.id as usize);
+    }
+    entries
+        .iter()
+        .filter(|entry| matches(entry))
+        .min_by_key(|entry| (entry.id.abs_diff(id), entry.id))
+        .map(|entry| entry.id as usize)
+        .ok_or_else(|| CoreError::Other("Stale user word; reload the list".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_user_word(
     core: &Core,
     scheme: &str,
@@ -1621,6 +1651,8 @@ pub fn update_user_word(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
     word: &str,
     code: &str,
     weight: Option<String>,
@@ -1633,15 +1665,16 @@ pub fn update_user_word(
     let package = package_data(&mut state, core, scheme)?;
     let path = user_path(core, &package, root, true)?;
     let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
-    if !dictionary
-        .entries()
-        .iter()
-        .any(|entry| entry.id == id && entry.word == expected_word && entry.code == expected_code)
-    {
-        return Err(CoreError::Other("Stale user word; reload the list".into()));
-    }
-    dictionary.lines[id as usize] = dictionary.row(
-        Some(&dictionary.lines[id as usize]),
+    let line = resolve_user_word_line(
+        &dictionary,
+        id,
+        expected_word,
+        expected_code,
+        expected_weight,
+        expected_remove,
+    )?;
+    dictionary.lines[line] = dictionary.row(
+        Some(&dictionary.lines[line]),
         word,
         code,
         weight.as_deref(),
@@ -1653,6 +1686,7 @@ pub fn update_user_word(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn delete_user_word(
     core: &Core,
     scheme: &str,
@@ -1660,6 +1694,8 @@ pub fn delete_user_word(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
 ) -> Result<(), CoreError> {
     let mut state = core
         .user_words
@@ -1673,9 +1709,12 @@ pub fn delete_user_word(
         id,
         expected_word,
         expected_code,
+        expected_weight,
+        expected_remove,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_user_word_locked(
     core: &Core,
     state: &mut UserWordsState,
@@ -1684,18 +1723,21 @@ pub(crate) fn delete_user_word_locked(
     id: u32,
     expected_word: &str,
     expected_code: &str,
+    expected_weight: Option<&str>,
+    expected_remove: bool,
 ) -> Result<(), CoreError> {
     let package = package_data(state, core, scheme)?;
     let path = user_path(core, &package, root, true)?;
     let mut dictionary = Dictionary::parse(&fs::read(&path)?)?;
-    if !dictionary
-        .entries()
-        .iter()
-        .any(|entry| entry.id == id && entry.word == expected_word && entry.code == expected_code)
-    {
-        return Err(CoreError::Other("Stale user word; reload the list".into()));
-    }
-    dictionary.lines.remove(id as usize);
+    let line = resolve_user_word_line(
+        &dictionary,
+        id,
+        expected_word,
+        expected_code,
+        expected_weight,
+        expected_remove,
+    )?;
+    dictionary.lines.remove(line);
     dictionary.write(&path)?;
     Ok(())
 }
@@ -1908,7 +1950,17 @@ mod tests {
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].word, "自造词");
         assert_eq!(list_user_words(&core, "keytao", &root).unwrap(), words);
-        delete_user_word(&core, "keytao-bj", &root, words[0].id, "自造词", "zici").unwrap();
+        delete_user_word(
+            &core,
+            "keytao-bj",
+            &root,
+            words[0].id,
+            "自造词",
+            "zici",
+            words[0].weight.as_deref(),
+            words[0].remove,
+        )
+        .unwrap();
         assert!(list_user_words(&core, "keytao-dz", &root).unwrap().is_empty());
     }
 
@@ -2389,19 +2441,88 @@ mod tests {
         let entry = list_user_words(&core, "keytao", dir.path())
             .unwrap()
             .remove(0);
+
+        // Inserted line before the target moves its id: delete finds the nearest full match.
         for inserted in ["other\tabc", "old\txyz"] {
             let shifted = format!("{header}{inserted}\nold\tabc\nother\txyz\n");
             fs::write(&path, &shifted).unwrap();
-            let result = delete_user_word(
+            delete_user_word(
                 &core,
                 "keytao",
                 dir.path(),
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{header}{inserted}\nother\txyz\n")
             );
-            assert_eq!(fs::read(&path).unwrap(), shifted.as_bytes());
+        }
+
+        // Removed line before the target moves its id down: delete finds it without touching another weight.
+        fs::write(
+            &path,
+            format!("{header}first\taaa\nsame\tcc\t100\nsame\tcc\t200\n"),
+        )
+        .unwrap();
+        let listed = list_user_words(&core, "keytao", dir.path()).unwrap();
+        let w100 = &listed[1];
+        fs::write(&path, format!("{header}same\tcc\t100\nsame\tcc\t200\n")).unwrap();
+        delete_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            w100.id,
+            &w100.word,
+            &w100.code,
+            w100.weight.as_deref(),
+            w100.remove,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}same\tcc\t200\n")
+        );
+
+        // Two fully equal lines: deleting one removes the nearest matching line and keeps the other.
+        fs::write(&path, format!("{header}dup\tdd\t5\nmid\tmm\ndup\tdd\t5\n")).unwrap();
+        let dup_list = list_user_words(&core, "keytao", dir.path()).unwrap();
+        delete_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            dup_list[2].id,
+            &dup_list[2].word,
+            &dup_list[2].code,
+            dup_list[2].weight.as_deref(),
+            dup_list[2].remove,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}dup\tdd\t5\nmid\tmm\n")
+        );
+
+        // Nothing fits (different weight, different remove mark, or already gone): stale, file untouched.
+        let untouched = format!("{header}same\tcc\t200\n-same\tcc\n");
+        fs::write(&path, &untouched).unwrap();
+        for (weight, remove) in [(Some("100"), false), (Some("200"), true), (None, false)] {
+            let result = delete_user_word(
+                &core,
+                "keytao",
+                dir.path(),
+                3,
+                "same",
+                "cc",
+                weight,
+                remove,
+            );
             assert!(result.unwrap_err().to_string().contains("Stale user word"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), untouched);
         }
     }
 
@@ -2414,22 +2535,100 @@ mod tests {
         let entry = list_user_words(&core, "keytao", dir.path())
             .unwrap()
             .remove(0);
+
+        // Inserted line before the target moves its id: update finds the nearest full match.
         for inserted in ["other\tabc", "old\txyz"] {
             let shifted = format!("{header}{inserted}\nold\tabc\nother\txyz\n");
             fs::write(&path, &shifted).unwrap();
-            let result = update_user_word(
+            update_user_word(
                 &core,
                 "keytao",
                 dir.path(),
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
+                "new",
+                "def",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{header}{inserted}\nnew\tdef\nother\txyz\n")
+            );
+        }
+
+        // Removed line before the target with two weights: update edits only the matching weight.
+        fs::write(
+            &path,
+            format!("{header}first\taaa\nsame\tcc\t100\nsame\tcc\t200\n"),
+        )
+        .unwrap();
+        let listed = list_user_words(&core, "keytao", dir.path()).unwrap();
+        let w100 = &listed[1];
+        fs::write(&path, format!("{header}same\tcc\t100\nsame\tcc\t200\n")).unwrap();
+        update_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            w100.id,
+            &w100.word,
+            &w100.code,
+            w100.weight.as_deref(),
+            w100.remove,
+            "edited",
+            "ed",
+            Some("100".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}edited\ted\t100\nsame\tcc\t200\n")
+        );
+
+        // Two fully equal lines: updating one updates the nearest matching line and keeps the other.
+        fs::write(&path, format!("{header}dup\tdd\t5\nmid\tmm\ndup\tdd\t5\n")).unwrap();
+        let dup_list = list_user_words(&core, "keytao", dir.path()).unwrap();
+        update_user_word(
+            &core,
+            "keytao",
+            dir.path(),
+            dup_list[2].id,
+            &dup_list[2].word,
+            &dup_list[2].code,
+            dup_list[2].weight.as_deref(),
+            dup_list[2].remove,
+            "dup2",
+            "dd",
+            Some("5".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{header}dup\tdd\t5\nmid\tmm\ndup2\tdd\t5\n")
+        );
+
+        // Nothing fits: stale, file untouched.
+        let untouched = format!("{header}same\tcc\t200\n");
+        fs::write(&path, &untouched).unwrap();
+        for (weight, remove) in [(Some("100"), false), (Some("200"), true), (None, false)] {
+            let result = update_user_word(
+                &core,
+                "keytao",
+                dir.path(),
+                3,
+                "same",
+                "cc",
+                weight,
+                remove,
                 "new",
                 "def",
                 None,
             );
-            assert_eq!(fs::read(&path).unwrap(), shifted.as_bytes());
             assert!(result.unwrap_err().to_string().contains("Stale user word"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), untouched);
         }
     }
 
@@ -2447,6 +2646,8 @@ mod tests {
             entries[0].id,
             &entries[0].word,
             &entries[0].code,
+            entries[0].weight.as_deref(),
+            entries[0].remove,
             "new",
             "def",
             Some("30".into()),
@@ -2520,6 +2721,8 @@ mod tests {
                     id,
                     "old",
                     "abc",
+                    None,
+                    false,
                     word,
                     code,
                     None
@@ -2750,6 +2953,8 @@ mod tests {
                 id,
                 "old",
                 "abc",
+                None,
+                false,
                 " #tag",
                 "abc",
                 None
@@ -2783,7 +2988,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         let id = list_user_words(&core, "keytao", dir.path()).unwrap()[0].id;
-        delete_user_word(&core, "keytao", dir.path(), id, "old", "abc").unwrap();
+        delete_user_word(&core, "keytao", dir.path(), id, "old", "abc", None, false).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "---\nname: keytao.user\n...\n# keep\nother\txyz"
@@ -2809,6 +3014,8 @@ mod tests {
                 entry.id,
                 &entry.word,
                 &entry.code,
+                entry.weight.as_deref(),
+                entry.remove,
             )
             .unwrap();
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -2886,6 +3093,8 @@ mod tests {
                     4,
                     "official",
                     "abc",
+                    None,
+                    false,
                     "custom",
                     "xyz",
                     None,
@@ -2895,9 +3104,18 @@ mod tests {
                 "该方案不支持自造词"
             );
             assert_eq!(
-                delete_user_word(&core, scheme, dir.path(), 4, "official", "abc")
-                    .unwrap_err()
-                    .to_string(),
+                delete_user_word(
+                    &core,
+                    scheme,
+                    dir.path(),
+                    4,
+                    "official",
+                    "abc",
+                    None,
+                    false,
+                )
+                .unwrap_err()
+                .to_string(),
                 "该方案不支持自造词"
             );
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());

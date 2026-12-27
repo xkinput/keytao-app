@@ -519,11 +519,14 @@ pub async fn add_user_word(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_user_word(
     scheme_key: String,
     id: u32,
     expected_word: String,
     expected_code: String,
+    expected_weight: Option<String>,
+    expected_remove: bool,
     word: String,
     code: String,
     weight: Option<String>,
@@ -538,6 +541,8 @@ pub async fn update_user_word(
             id,
             &expected_word,
             &expected_code,
+            expected_weight.as_deref(),
+            expected_remove,
             &word,
             &code,
             weight,
@@ -611,6 +616,8 @@ pub async fn delete_user_word(
     id: u32,
     expected_word: String,
     expected_code: String,
+    expected_weight: Option<String>,
+    expected_remove: bool,
 ) -> Result<(), String> {
     let state = runtime::state()?;
     let _guard = state.install_lock.lock().await;
@@ -621,6 +628,8 @@ pub async fn delete_user_word(
         id,
         &expected_word,
         &expected_code,
+        expected_weight.as_deref(),
+        expected_remove,
     )
     .map_err(|error| error.to_string())
 }

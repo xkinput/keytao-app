@@ -163,7 +163,7 @@ class _CloudPackageTransferDialogState
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: AppSpace.s12,
+            spacing: AppSpace.s8,
             children: [
               if (_loading) AppProgress(label: name),
               if (_error case final error?)
