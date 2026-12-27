@@ -253,7 +253,9 @@ class _AppTextFieldState extends State<AppTextField> {
             onChange: _changed,
           ),
           style: FTextFieldStyleDelta.delta(
-            color: FVariants.all(palette.fieldFill),
+            color: FVariants.all(
+              widget.enabled ? palette.fieldFill : const Color(0x00000000),
+            ),
             contentTextStyle: FVariants(
               text.copyWith(color: palette.ink),
               variants: {
@@ -301,7 +303,7 @@ class _AppTextFieldState extends State<AppTextField> {
                 ),
           suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
           expands: expands,
-          textAlignVertical: expands ? TextAlignVertical.top : null,
+          textAlignVertical: multiline ? TextAlignVertical.top : null,
           minLines: multiline && !expands ? lines : null,
           maxLines: expands
               ? null
