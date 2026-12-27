@@ -268,7 +268,11 @@ Future<void> _pump(
 }
 
 void main() {
-  for (final platform in [BridgePlatform.ios, BridgePlatform.macOs]) {
+  for (final platform in [
+    BridgePlatform.ios,
+    BridgePlatform.android,
+    BridgePlatform.macOs,
+  ]) {
     for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0]) {
       testWidgets('${platform.name} fits in $width with large text', (
         tester,

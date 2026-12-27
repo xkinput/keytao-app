@@ -180,7 +180,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
       touch,
       short: width < scaler.scale(touch ? 348 : 408),
     );
-    final beside = width >= scaler.scale(touch ? 178 : 268);
+    final beside = width >= scaler.scale(touch ? 196 : 268);
     return PageSection(
       title: '方案库',
       trailing: beside ? toolbar : const [],
