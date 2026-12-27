@@ -962,8 +962,9 @@ class MobileKeyboardPreview extends StatelessWidget {
           action == 'shift' &&
           (shifted || path == 'mobile.keyboard.keyStates.shiftOn.background');
       final icon = switch ((action, spec.icon)) {
+        ('enter', 'label') => null,
         ('enter', _)
-            when spec.label == '↵' ||
+            when const {'↵', '↩', '⏎'}.contains(label) ||
                 keyboard['enterIcon'] == true &&
                     const {'换行', 'Return'}.contains(label) =>
           AppIcons.cornerDownLeft,
@@ -1678,16 +1679,30 @@ class MobileKeyboardPreview extends StatelessWidget {
       '$toolbarPath${active ? 'activeBackground' : 'buttonBackground'}',
       '工具栏按钮底色',
     );
-    Widget toolbarIcon(IconData icon, String label, {bool active = false}) {
+    const keyboardHideIcon = IconData(0xec7f, fontFamily: 'KeyTaoIcons');
+    final editingPlainToolbar = switch (toolbarField) {
+      'buttonBackground' ||
+      'buttonBorderColor' ||
+      'buttonBorderWidth' ||
+      'buttonCornerRadius' => true,
+      _ => false,
+    };
+    Widget toolbarIcon(
+      IconData icon,
+      String label, {
+      bool active = true,
+      double width = 46,
+      double iconSize = 22,
+    }) {
       final activeSample = icon == AppIcons.gridDots;
       final plainSample = icon == AppIcons.layoutSidebar;
       return SizedBox(
-        width: 46,
+        width: width,
         child: tile(
           edit(
             Icon(
               icon,
-              size: 22,
+              size: iconSize,
               color: _color(
                 toolbar,
                 activeSample && toolbarField == 'selectedForeground'
@@ -1698,7 +1713,7 @@ class MobileKeyboardPreview extends StatelessWidget {
             '${toolbarPath}foreground',
             '$label 图标字色',
           ),
-          active: active,
+          active: plainSample && editingPlainToolbar ? false : active,
           background:
               activeSample &&
                   (toolbarField == 'selectedBackground' ||
@@ -2098,239 +2113,245 @@ class MobileKeyboardPreview extends StatelessWidget {
                 '候选栏背景',
               )
             else if (showToolbar)
-              edit(
-                Container(
-                  height: barHeight,
-                  decoration: BoxDecoration(
-                    color: _color(toolbar, 'background'),
+              () {
+                Widget buildLanguageTile(double tileWidth) => SizedBox(
+                  width: tileWidth,
+                  child: tile(
+                    edit(
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: tileWidth < 44 ? 3 : 5,
+                        children: [
+                          Text(
+                            '中',
+                            textScaler: TextScaler.noScaling,
+                            style: textStyle(
+                              14,
+                              _color(toolbar, 'foreground'),
+                              _weight(baseKey['fontWeight']),
+                            ),
+                          ),
+                          Text(
+                            'En',
+                            textScaler: TextScaler.noScaling,
+                            style: textStyle(
+                              12,
+                              _color(
+                                toolbar,
+                                'foreground',
+                              ).withValues(alpha: 0.68),
+                              _weight(baseKey['fontWeight']),
+                            ),
+                          ),
+                        ],
+                      ),
+                      '${toolbarPath}foreground',
+                      '中英切换字色',
+                    ),
+                    active: true,
                   ),
-                  foregroundDecoration: BoxDecoration(
-                    border: themePreviewBorder(toolbarField == 'background'),
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Row(
-                    spacing: 8,
-                    children: [
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            spacing: 6,
-                            children: () {
-                              Widget buildLanguageTile() => SizedBox(
-                                width: 58,
-                                child: tile(
-                                  edit(
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      spacing: 5,
-                                      children: [
-                                        Text(
-                                          '中',
-                                          textScaler: TextScaler.noScaling,
-                                          style: textStyle(
-                                            14,
-                                            _color(toolbar, 'foreground'),
-                                            _weight(baseKey['fontWeight']),
-                                          ),
-                                        ),
-                                        Text(
-                                          'En',
-                                          textScaler: TextScaler.noScaling,
-                                          style: textStyle(
-                                            12,
-                                            _color(
-                                              toolbar,
-                                              'foreground',
-                                            ).withValues(alpha: 0.68),
-                                            _weight(baseKey['fontWeight']),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    '${toolbarPath}foreground',
-                                    '中英切换字色',
-                                  ),
-                                  active: true,
-                                ),
-                              );
-                              Widget buildTextChip(String text) =>
-                                  ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      minWidth: 38,
-                                    ),
-                                    child: tile(
-                                      Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                        ),
-                                        child: Text(
-                                          text,
-                                          maxLines: 1,
-                                          textScaler: TextScaler.noScaling,
-                                          style: textStyle(
-                                            12,
-                                            _color(toolbar, 'foreground'),
-                                            _weight(baseKey['fontWeight']),
-                                          ),
-                                        ),
-                                      ),
-                                      active: true,
-                                    ),
-                                  );
-                              final rawCustom =
-                                  (toolbarButtonsOverride != null &&
-                                      toolbarButtonsOverride!.isNotEmpty)
-                                  ? toolbarButtonsOverride
-                                  : layout?['toolbarButtons'];
-                              if (rawCustom is List && rawCustom.isNotEmpty) {
-                                final items = <Widget>[];
-                                for (final entry in rawCustom) {
-                                  if (entry is! Map) continue;
-                                  if (entry['enabled'] == false) continue;
-                                  final id =
-                                      (entry['id'] as String?)?.trim() ?? '';
-                                  if (id.isEmpty) continue;
-                                  final label =
-                                      (entry['label'] as String?)?.trim() ?? '';
-                                  final action = entry['action'];
-                                  if (action is! Map) {
-                                    switch (id) {
-                                      case 'rime':
-                                        items.add(
-                                          label.isNotEmpty
-                                              ? buildTextChip(label)
-                                              : toolbarIcon(
-                                                  AppIcons.gridDots,
-                                                  '方案',
-                                                  active: true,
-                                                ),
-                                        );
-                                      case 'language':
-                                        items.add(
-                                          label.isNotEmpty
-                                              ? buildTextChip(label)
-                                              : buildLanguageTile(),
-                                        );
-                                      case 'ai':
-                                        items.add(
-                                          label.isNotEmpty
-                                              ? buildTextChip(label)
-                                              : toolbarIcon(
-                                                  Icons.auto_awesome,
-                                                  'AI',
-                                                ),
-                                        );
-                                      case 'editor':
-                                        items.add(
-                                          label.isNotEmpty
-                                              ? buildTextChip(label)
-                                              : toolbarIcon(
-                                                  AppIcons.cursorText,
-                                                  '选择',
-                                                  active: true,
-                                                ),
-                                        );
-                                      case 'clipboard':
-                                        if (keyboardSettings
-                                                ?.clipboardHistoryEnabled !=
-                                            false) {
-                                          items.add(
-                                            label.isNotEmpty
-                                                ? buildTextChip(label)
-                                                : toolbarIcon(
-                                                    AppIcons.clipboard,
-                                                    '剪贴板',
-                                                    active: true,
-                                                  ),
-                                          );
-                                        }
-                                      case 'emoji':
-                                        items.add(
-                                          label.isNotEmpty
-                                              ? buildTextChip(label)
-                                              : toolbarIcon(
-                                                  AppIcons.moodSmile,
-                                                  '表情',
-                                                  active: true,
-                                                ),
-                                        );
-                                      case 'layout':
-                                        items.add(
-                                          toolbarIcon(
-                                            AppIcons.layoutSidebar,
-                                            '布局',
-                                          ),
-                                        );
-                                        if (Theme.of(context).platform ==
-                                            TargetPlatform.android) {
-                                          items.add(
-                                            toolbarIcon(
-                                              AppIcons.pictureInPicture,
-                                              '悬浮',
-                                            ),
-                                          );
-                                        }
-                                      case 'phrases':
-                                        items.add(
-                                          buildTextChip(
-                                            label.isNotEmpty ? label : '短语',
-                                          ),
-                                        );
-                                    }
-                                    continue;
-                                  }
-                                  final display = label.isNotEmpty
-                                      ? label
-                                      : ((action['value'] as String?) ??
-                                            (action['type'] as String?) ??
-                                            id);
-                                  items.add(buildTextChip(display));
-                                }
-                                return items;
-                              }
-                              return <Widget>[
-                                toolbarIcon(
-                                  AppIcons.gridDots,
-                                  '方案',
-                                  active: true,
-                                ),
-                                buildLanguageTile(),
-                                toolbarIcon(Icons.auto_awesome, 'AI'),
-                                toolbarIcon(
-                                  AppIcons.cursorText,
-                                  '选择',
-                                  active: true,
-                                ),
-                                if (keyboardSettings?.clipboardHistoryEnabled !=
-                                    false)
-                                  toolbarIcon(
-                                    AppIcons.clipboard,
-                                    '剪贴板',
-                                    active: true,
-                                  ),
-                                toolbarIcon(
-                                  AppIcons.moodSmile,
-                                  '表情',
-                                  active: true,
-                                ),
-                                toolbarIcon(AppIcons.layoutSidebar, '布局'),
-                                if (Theme.of(context).platform ==
-                                    TargetPlatform.android)
-                                  toolbarIcon(AppIcons.pictureInPicture, '悬浮'),
-                              ];
-                            }(),
+                );
+                Widget buildTextChip(String text, double minWidth) =>
+                    ConstrainedBox(
+                      constraints: BoxConstraints(minWidth: minWidth),
+                      child: tile(
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Text(
+                            text,
+                            maxLines: 1,
+                            textScaler: TextScaler.noScaling,
+                            style: textStyle(
+                              12,
+                              _color(toolbar, 'foreground'),
+                              _weight(baseKey['fontWeight']),
+                            ),
                           ),
                         ),
+                        active: true,
                       ),
-                      if (logo != null)
-                        SizedBox.square(dimension: 30, child: logo),
-                    ],
+                    );
+                double textChipNaturalWidth(String text) =>
+                    math.max(38.0, text.length * 12.0 + 16.0);
+                final specs =
+                    <
+                      ({
+                        double width,
+                        bool fixed,
+                        Widget Function(double) build,
+                      })
+                    >[];
+                void addIcon(IconData icon, String label) => specs.add((
+                  width: 46.0,
+                  fixed: true,
+                  build: (w) => toolbarIcon(icon, label, width: w),
+                ));
+                void addLanguage() => specs.add((
+                  width: 58.0,
+                  fixed: true,
+                  build: buildLanguageTile,
+                ));
+                void addText(String text) => specs.add((
+                  width: textChipNaturalWidth(text),
+                  fixed: false,
+                  build: (w) => buildTextChip(text, w),
+                ));
+                final rawCustom =
+                    (toolbarButtonsOverride != null &&
+                        toolbarButtonsOverride!.isNotEmpty)
+                    ? toolbarButtonsOverride
+                    : layout?['toolbarButtons'];
+                if (rawCustom is List && rawCustom.isNotEmpty) {
+                  for (final entry in rawCustom) {
+                    if (entry is! Map) continue;
+                    if (entry['enabled'] == false) continue;
+                    final id = (entry['id'] as String?)?.trim() ?? '';
+                    if (id.isEmpty) continue;
+                    final label = (entry['label'] as String?)?.trim() ?? '';
+                    final action = entry['action'];
+                    if (action is! Map) {
+                      switch (id) {
+                        case 'rime':
+                          if (label.isNotEmpty) {
+                            addText(label);
+                          } else {
+                            addIcon(AppIcons.gridDots, '方案');
+                          }
+                        case 'language':
+                          if (label.isNotEmpty) {
+                            addText(label);
+                          } else {
+                            addLanguage();
+                          }
+                        case 'ai':
+                          if (label.isNotEmpty) {
+                            addText(label);
+                          } else {
+                            addIcon(AppIcons.sparkles, 'AI');
+                          }
+                        case 'editor':
+                          if (label.isNotEmpty) {
+                            addText(label);
+                          } else {
+                            addIcon(AppIcons.cursorText, '选择');
+                          }
+                        case 'clipboard':
+                          if (keyboardSettings?.clipboardHistoryEnabled !=
+                              false) {
+                            if (label.isNotEmpty) {
+                              addText(label);
+                            } else {
+                              addIcon(AppIcons.clipboard, '剪贴板');
+                            }
+                          }
+                        case 'emoji':
+                          if (label.isNotEmpty) {
+                            addText(label);
+                          } else {
+                            addIcon(AppIcons.moodSmile, '表情');
+                          }
+                        case 'layout':
+                          addIcon(AppIcons.layoutSidebar, '布局');
+                          if (android) {
+                            addIcon(AppIcons.pictureInPicture, '悬浮');
+                          }
+                        case 'phrases':
+                          addText(label.isNotEmpty ? label : '短语');
+                      }
+                      continue;
+                    }
+                    final display = label.isNotEmpty
+                        ? label
+                        : ((action['value'] as String?) ??
+                              (action['type'] as String?) ??
+                              id);
+                    addText(display);
+                  }
+                } else {
+                  addIcon(AppIcons.gridDots, '方案');
+                  addLanguage();
+                  addIcon(AppIcons.sparkles, 'AI');
+                  addIcon(AppIcons.cursorText, '选择');
+                  if (keyboardSettings?.clipboardHistoryEnabled != false) {
+                    addIcon(AppIcons.clipboard, '剪贴板');
+                  }
+                  addIcon(AppIcons.moodSmile, '表情');
+                  addIcon(AppIcons.layoutSidebar, '布局');
+                  if (android) {
+                    addIcon(AppIcons.pictureInPicture, '悬浮');
+                  }
+                }
+                final gapCount = math.max(0, specs.length - 1);
+                final naturalChips =
+                    specs.fold(0.0, (sum, item) => sum + item.width) +
+                    6.0 * gapCount;
+                final trailingWidth = ios ? 44.0 : (logo != null ? 38.0 : 0.0);
+                final availableWidth = math.max(
+                  0.0,
+                  width - 16.0 - (ios ? trailingWidth : 0.0),
+                );
+                final naturalTotal = naturalChips + (ios ? 0.0 : trailingWidth);
+                final compression = naturalTotal > 0
+                    ? (availableWidth / naturalTotal).clamp(0.85, 1.0)
+                    : 1.0;
+                final chipGap = ios
+                    ? 6.0 * compression
+                    : math.max(2.0, 6.0 * compression);
+                final logoSize = math.max(18.0, 30.0 * compression);
+                final logoGap = ios ? 4.0 : math.max(2.0, 8.0 * compression);
+                return edit(
+                  Container(
+                    height: barHeight,
+                    decoration: BoxDecoration(
+                      color: _color(toolbar, 'background'),
+                    ),
+                    foregroundDecoration: BoxDecoration(
+                      border: themePreviewBorder(toolbarField == 'background'),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      spacing: logoGap,
+                      children: [
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              spacing: chipGap,
+                              children: [
+                                for (final item in specs)
+                                  item.build(
+                                    ios && item.fixed
+                                        ? math.max(
+                                            44.0,
+                                            item.width * compression,
+                                          )
+                                        : item.fixed
+                                        ? item.width * compression
+                                        : math.min(
+                                            38.0,
+                                            item.width * compression,
+                                          ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (ios)
+                          toolbarIcon(
+                            keyboardHideIcon,
+                            '收起键盘',
+                            width: 36,
+                            iconSize: 18,
+                          )
+                        else if (logo != null)
+                          SizedBox.square(dimension: logoSize, child: logo),
+                      ],
+                    ),
                   ),
-                ),
-                '${toolbarPath}background',
-                '工具栏背景',
-              ),
+                  '${toolbarPath}background',
+                  '工具栏背景',
+                );
+              }(),
             if (candidateField == 'expandedBackground')
               Expanded(
                 child: edit(
