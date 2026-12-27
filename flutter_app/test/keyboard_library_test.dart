@@ -410,7 +410,7 @@ void main() {
   );
 
   testWidgets(
-    'skin page manages keyboards and input settings use the selected layout',
+    'skin page manages keyboards and shows the mnemonic switch of the selected layout',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(420, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -468,8 +468,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(c.appliedIds, ['keytao.keytao30']);
 
-      await tester.pumpWidget(_testApp(InputSettingsPage(controller: c)));
-      await tester.pumpAndSettle();
+      // Set with the keyboard here, no longer on the settings page.
       expect(find.text('开启键盘助记'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -591,6 +590,13 @@ void main() {
       await tester.pumpWidget(_testApp(InputSettingsPage(controller: c)));
       await tester.pumpAndSettle();
 
+      final tools = find.byKey(
+        const ValueKey('settings-page-工具栏、剪贴板与语音'),
+      );
+      await tester.ensureVisible(tools);
+      await tester.pumpAndSettle();
+      await tester.tap(tools);
+      await tester.pumpAndSettle();
       final openToolbarBtn = find.byKey(
         const ValueKey('mobile-toolbar-editor-button'),
       );

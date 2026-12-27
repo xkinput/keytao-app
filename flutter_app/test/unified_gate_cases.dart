@@ -185,19 +185,22 @@ void unifiedGateCases(BridgePlatform platform) {
             if (platform == BridgePlatform.windows) {
               expect(find.text(AppStrings.windowsIme), findsOneWidget);
               expect(
-                find.text(AppStrings.windowsPackage(true)),
+                find.bySemanticsLabel(AppStrings.windowsPackage(true)),
                 findsOneWidget,
               );
-              expect(find.text(AppStrings.embedded), findsOneWidget);
+              expect(find.text('候选设置'), findsOneWidget);
             }
             if (platform == BridgePlatform.linux) {
               expect(find.text(AppStrings.linuxIme), findsOneWidget);
-              expect(find.text(AppStrings.kdeProcesses(1)), findsOneWidget);
-              expect(find.text(AppStrings.embedded), findsOneWidget);
+              expect(
+                find.bySemanticsLabel(AppStrings.kdeProcesses(1)),
+                findsOneWidget,
+              );
+              expect(find.text('候选设置'), findsOneWidget);
             }
             if (platform == BridgePlatform.ios) {
               expect(find.text(AppStrings.iosOnboarding), findsOneWidget);
-              expect(find.text('候选与键盘'), findsOneWidget);
+              expect(find.text('输入与候选'), findsOneWidget);
               expect(find.text(AppStrings.candidateFontSize), findsNothing);
               expect(find.text(AppStrings.openStoragePermission), findsNothing);
               expect(find.text(AppStrings.chooseKeytao), findsNothing);

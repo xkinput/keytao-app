@@ -265,7 +265,10 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('nav-settings')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('settings-about')));
+      final about = find.byKey(const ValueKey('settings-about'));
+      await tester.ensureVisible(about);
+      await tester.pumpAndSettle();
+      await tester.tap(about);
       await tester.pumpAndSettle();
       expect(find.byKey(const PageStorageKey('about')), findsOneWidget);
       // The page lies above the bar, which has no place for it.
@@ -665,7 +668,10 @@ void main() {
       final controller = await mountShell(tester, BridgePlatform.android);
       await tester.tap(find.byKey(const ValueKey('nav-settings')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('settings-about')));
+      final about = find.byKey(const ValueKey('settings-about'));
+      await tester.ensureVisible(about);
+      await tester.pumpAndSettle();
+      await tester.tap(about);
       await tester.pumpAndSettle();
       final row = find.byKey(const ValueKey('about-logs'));
       await tester.ensureVisible(row);

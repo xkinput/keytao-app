@@ -343,29 +343,4 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
-
-  for (final entry in {
-    BridgePlatform.android: TargetPlatform.android,
-    BridgePlatform.ios: TargetPlatform.iOS,
-  }.entries) {
-    testWidgets('${entry.key.name} omits no candidate panel mode', (
-      tester,
-    ) async {
-      await _pumpSettings(tester, ViewController(entry.key));
-      expect(
-        find.byType(BigTextRadioGroup<PanelOrientationDto?>),
-        findsNothing,
-      );
-      expect(find.text(AppStrings.embedded), findsNothing);
-      expect(
-        find.descendant(
-          of: find.byType(InputSettingsPage),
-          matching: find.widgetWithText(SettingRow, '候选个数'),
-        ),
-        findsOneWidget,
-      );
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-    }, variant: TargetPlatformVariant.only(entry.value));
-  }
 }

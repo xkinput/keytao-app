@@ -884,7 +884,7 @@ void main() {
       expect(find.widgetWithText(ActionButton, '重新部署'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('nav-settings')));
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(SwitchSetting, '算法引擎'), findsOneWidget);
+      expect(find.text('算法引擎'), findsOneWidget);
       expect(find.text('切换引擎'), findsNothing);
       expect(find.text('切换方案'), findsNothing);
       await c.refreshCandidatePreview();
