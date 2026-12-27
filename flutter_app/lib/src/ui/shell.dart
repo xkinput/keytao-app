@@ -9,8 +9,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/controller.dart';
 import '../app/options.dart';
-import 'ai_page.dart';
-import 'ai_subscription_dialog.dart';
+import 'features/ai/ai_page.dart';
+import 'features/ai/plans.dart';
 import 'components/components.dart';
 import 'features/about/about_page.dart';
 import 'features/input/input_page.dart';

@@ -6,7 +6,7 @@ import '../../../app/controller.dart';
 import '../../../app/strings.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
-import '../../ai_subscription_dialog.dart' show AiCurrentPlanCard;
+import '../ai/plans.dart' show AiCurrentPlanCard;
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'account_badges.dart';

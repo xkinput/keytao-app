@@ -3,10 +3,10 @@ import 'dart:math' as math;
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../app/controller.dart';
-import '../rust/api/types.dart';
-import 'app_icons.dart';
-import 'theme.dart';
+import '../../../app/controller.dart';
+import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
+import '../../theme.dart';
 
 enum _DemoKind {
   desktopPredict,
@@ -181,7 +181,9 @@ class AiFeatureShowcase extends StatelessWidget {
                   children: [
                     Text(
                       'AI 功能介绍与动态演示',
-                      style: typography.sm.copyWith(fontWeight: FontWeight.w600),
+                      style: typography.sm.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     Text(
                       isMobile
@@ -307,7 +309,10 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
 
   int get _activeStage {
     if (_canAutoPlay && !_manualPaused) {
-      return (_controller.value * _stageCount).floor().clamp(0, _stageCount - 1);
+      return (_controller.value * _stageCount).floor().clamp(
+        0,
+        _stageCount - 1,
+      );
     }
     return _manualStage;
   }
@@ -427,10 +432,7 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: 6,
                   children: [
-                    _DemoStageViewport(
-                      kind: spec.demo,
-                      stage: stage,
-                    ),
+                    _DemoStageViewport(kind: spec.demo, stage: stage),
                     Row(
                       children: [
                         Expanded(
@@ -446,7 +448,9 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                                     key: ValueKey('demo-step-${spec.id}-$i'),
                                     onTap: () => _selectStage(i),
                                     child: AnimatedContainer(
-                                      duration: const Duration(milliseconds: 180),
+                                      duration: const Duration(
+                                        milliseconds: 180,
+                                      ),
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 6,
                                         vertical: 2,
@@ -457,7 +461,9 @@ class _FeatureDemoCardState extends State<_FeatureDemoCard>
                                                 alpha: 0.14,
                                               )
                                             : Colors.transparent,
-                                        borderRadius: BorderRadius.circular(999),
+                                        borderRadius: BorderRadius.circular(
+                                          999,
+                                        ),
                                       ),
                                       child: Text(
                                         '${i + 1}.${spec.stageLabels[i]}',
@@ -540,8 +546,9 @@ class _DemoStageViewport extends StatelessWidget {
         child: switch (kind) {
           _DemoKind.desktopPredict => _buildDesktopPredict(context),
           _DemoKind.desktopCorrection => _buildDesktopCorrection(context),
-          _DemoKind.desktopPreeditCorrection =>
-            _buildDesktopPreeditCorrection(context),
+          _DemoKind.desktopPreeditCorrection => _buildDesktopPreeditCorrection(
+            context,
+          ),
           _DemoKind.desktopAssistant => _buildDesktopAssistant(context),
           _DemoKind.mobileLiveTranslate => _buildMobileLiveTranslate(context),
           _DemoKind.mobileTransform => _buildMobileTransform(context),
@@ -579,10 +586,7 @@ class _DemoStageViewport extends StatelessWidget {
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
           child: switch (stage) {
-            1 => const _CloudCapsule(
-              key: ValueKey('loading'),
-              loading: true,
-            ),
+            1 => const _CloudCapsule(key: ValueKey('loading'), loading: true),
             2 => _CloudCapsule(
               key: const ValueKey('items'),
               showTabKeycap: true,
@@ -926,9 +930,7 @@ class _DemoStageViewport extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 7,
           children: [
-            const _EditorLine(
-              children: [TextSpan(text: '麻烦尽快帮我看下这个')],
-            ),
+            const _EditorLine(children: [TextSpan(text: '麻烦尽快帮我看下这个')]),
             _MobileBarMock(
               children: [
                 _MiniPill('剪贴板'),
@@ -1027,8 +1029,14 @@ class _DemoStageViewport extends StatelessWidget {
             1 => _MobileBarMock(
               key: const ValueKey('mp-1'),
               children: [
-                Text('K', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
-                Text('中', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Text(
+                  'K',
+                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                ),
+                Text(
+                  '中',
+                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                ),
                 _AiSparkleIndicator(
                   key: const ValueKey('ai-sparkle-loading'),
                   color: colors.primary,
@@ -1041,7 +1049,11 @@ class _DemoStageViewport extends StatelessWidget {
             2 => _MobileBarMock(
               key: const ValueKey('mp-2'),
               children: [
-                _AiSparkleIndicator(color: colors.primary, loading: false, size: 15),
+                _AiSparkleIndicator(
+                  color: colors.primary,
+                  loading: false,
+                  size: 15,
+                ),
                 _CandidateChip('哪玩'),
                 _CandidateChip('露营', selected: true),
                 _CandidateChip('看电影'),
@@ -1104,8 +1116,14 @@ class _DemoStageViewport extends StatelessWidget {
             1 => _MobileBarMock(
               key: const ValueKey('mc-1'),
               children: [
-                Text('K', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
-                Text('中', style: TextStyle(fontSize: 11, color: colors.mutedForeground)),
+                Text(
+                  'K',
+                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                ),
+                Text(
+                  '中',
+                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                ),
                 _AiSparkleIndicator(
                   color: colors.primary,
                   loading: true,
@@ -1117,7 +1135,11 @@ class _DemoStageViewport extends StatelessWidget {
             2 => _MobileBarMock(
               key: const ValueKey('mc-2'),
               children: [
-                _AiSparkleIndicator(color: colors.primary, loading: false, size: 15),
+                _AiSparkleIndicator(
+                  color: colors.primary,
+                  loading: false,
+                  size: 15,
+                ),
                 _CorrectionChip(wrong: '吃反', fixed: '吃饭'),
               ],
             ),
@@ -1220,7 +1242,10 @@ class _CloudCapsule extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.theme.colors;
     return Container(
-      padding: EdgeInsets.symmetric(horizontal: child == null ? 9 : 8, vertical: 5),
+      padding: EdgeInsets.symmetric(
+        horizontal: child == null ? 9 : 8,
+        vertical: 5,
+      ),
       decoration: BoxDecoration(
         color: colors.card,
         border: Border.all(color: colors.primary.withValues(alpha: 0.28)),
@@ -1534,7 +1559,9 @@ class _AiSparkleIndicatorState extends State<_AiSparkleIndicator>
         size: Size.square(widget.size),
         painter: _AiSparklePainter(
           color: widget.color,
-          loadingPhase: widget.loading ? (_canAnimate ? _controller.value : 0.5) : null,
+          loadingPhase: widget.loading
+              ? (_canAnimate ? _controller.value : 0.5)
+              : null,
         ),
       ),
     );
@@ -1592,7 +1619,14 @@ class _AiSparklePainter extends CustomPainter {
       );
     }
 
-    void drawStar(double sx, double sy, double baseR, double insetRatio, double scale, double alpha) {
+    void drawStar(
+      double sx,
+      double sy,
+      double baseR,
+      double insetRatio,
+      double scale,
+      double alpha,
+    ) {
       final r = baseR * unit * scale;
       if (r <= 0.1) return;
       final i = r * insetRatio;

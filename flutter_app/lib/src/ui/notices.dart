@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/controller.dart';
 import '../app/options.dart';
 import '../rust/api/types.dart';
-import 'ai_subscription_dialog.dart';
+import 'features/ai/plans.dart';
 import 'app_icons.dart';
 import 'components/components.dart';
 

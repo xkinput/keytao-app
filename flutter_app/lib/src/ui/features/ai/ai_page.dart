@@ -4,17 +4,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 
-import '../app/controller.dart';
-import '../app/options.dart';
-import '../platform/ime_accessibility.dart';
-import '../rust/api/types.dart';
-import 'ai_feature_showcase.dart';
-import 'ai_subscription_dialog.dart';
-import 'app_icons.dart';
-import 'login.dart';
-import 'onboarding.dart' show AiSetupGuide;
-import 'theme.dart';
-import 'widgets.dart';
+import '../../../app/controller.dart';
+import '../../../app/options.dart';
+import '../../../platform/ime_accessibility.dart';
+import '../../../rust/api/types.dart';
+import 'showcase.dart';
+import 'plans.dart';
+import '../../app_icons.dart';
+import '../../login.dart';
+import '../../onboarding.dart' show AiSetupGuide;
+import '../../theme.dart';
+import '../../widgets.dart';
 
 class AiPage extends StatelessWidget {
   const AiPage({super.key, required this.controller});
@@ -67,8 +67,7 @@ class _AiServiceSectionState extends State<AiServiceSection> {
         c.accountUser != null &&
         c.aiEntitlement != null &&
         !c.aiEntitlement!.canUsePredict;
-    final canTogglePredict =
-        editable && (settings.enabled || !predictBlocked);
+    final canTogglePredict = editable && (settings.enabled || !predictBlocked);
     final notice = c.aiQuotaNotice;
     final reason = notice?.reason ?? AiSubscriptionEntryReason.general;
     final exhaustion = notice?.title;
@@ -234,9 +233,7 @@ class _AiServiceSectionState extends State<AiServiceSection> {
                   ),
                 Text(
                   '开启后，最近上屏文字与下划线预编辑候选会发送到 KeyTao 服务器生成实时联想与错别字纠错（已覆盖 macOS / Windows / Linux / iOS / Android）。',
-                  style: typography.xs.copyWith(
-                    color: colors.mutedForeground,
-                  ),
+                  style: typography.xs.copyWith(color: colors.mutedForeground),
                 ),
                 if (c.accountUser == null)
                   Container(
@@ -357,19 +354,18 @@ class _AiServiceSectionState extends State<AiServiceSection> {
         _AiTransformWorkbenchCard(controller: c),
         AiFeatureShowcase(controller: c),
         AiSetupGuide(
-            controller: c,
-            enablePrediction: editable
-                ? () => c.saveCloudPrediction(enabled: true)
-                : null,
-            accessibilityBuilder: isMacOs
-                ? (onEffectiveChanged) => ImeAccessibilityCard(
-                    onEffectiveChanged: onEffectiveChanged,
-                  )
-                : null,
-            onOpenPlan: () => c.accountUser == null && c.bridgeReady
-                ? showAccountDialog(context, c)
-                : showAiSubscriptionDialog(context, c, reason: reason),
-          ),
+          controller: c,
+          enablePrediction: editable
+              ? () => c.saveCloudPrediction(enabled: true)
+              : null,
+          accessibilityBuilder: isMacOs
+              ? (onEffectiveChanged) =>
+                    ImeAccessibilityCard(onEffectiveChanged: onEffectiveChanged)
+              : null,
+          onOpenPlan: () => c.accountUser == null && c.bridgeReady
+              ? showAccountDialog(context, c)
+              : showAiSubscriptionDialog(context, c, reason: reason),
+        ),
       ],
     );
   }
@@ -845,7 +841,8 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
 
   void _onInputChanged(String value) {
     _liveDebounce?.cancel();
-    if (!_liveMode || widget.controller.aiTransformBlockedNotice != null) return;
+    if (!_liveMode || widget.controller.aiTransformBlockedNotice != null)
+      return;
     if (value.trim().isEmpty) {
       setState(() {
         _loading = false;
@@ -902,9 +899,7 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
     setState(() {
       _loading = false;
       if (outcome.result != null) {
-        _output = !_translate && outcome.result == text
-            ? null
-            : outcome.result;
+        _output = !_translate && outcome.result == text ? null : outcome.result;
         _error = !_translate && outcome.result == text
             ? '当前表达已很通顺，无需修改。'
             : null;
@@ -946,7 +941,11 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
     final dark = colors.brightness == Brightness.dark;
     const amber = Color(0xFFD97706);
 
-    Widget chip(String label, {required bool selected, required VoidCallback onTap}) {
+    Widget chip(
+      String label, {
+      required bool selected,
+      required VoidCallback onTap,
+    }) {
       return MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
@@ -1154,7 +1153,10 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
             ),
             if (_loading || _output != null || _error != null)
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
                 decoration: BoxDecoration(
                   color: colors.secondary.withValues(alpha: 0.6),
                   border: Border.all(color: colors.border),
@@ -1230,7 +1232,9 @@ class _AiTransformWorkbenchCardState extends State<_AiTransformWorkbenchCard> {
                       _translate ? '立即翻译' : '立即润色',
                       primary: true,
                       compact: true,
-                      onPress: workbenchEnabled && !_loading ? _runTransform : null,
+                      onPress: workbenchEnabled && !_loading
+                          ? _runTransform
+                          : null,
                     ),
                   ],
                 ),

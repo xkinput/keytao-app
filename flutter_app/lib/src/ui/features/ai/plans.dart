@@ -3,13 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
 
-import '../app/controller.dart';
-import '../app/options.dart' show keytaoWordPlatformUrl;
-import '../billing/billing_service.dart'
+import '../../../app/controller.dart';
+import '../../../app/options.dart' show keytaoWordPlatformUrl;
+import '../../../billing/billing_service.dart'
     show DirectBillingService, StoreBillingService;
-import 'app_icons.dart';
-import 'login.dart';
-import 'widgets.dart';
+import '../../app_icons.dart';
+import '../../login.dart';
+import '../../widgets.dart';
 
 Future<void>? _activeDialog;
 
@@ -131,7 +131,12 @@ class AiCurrentPlanCard extends StatelessWidget {
                       child: Text(plan),
                     ),
                     if (expiryLabel != null && showUsage)
-                      Text(expiryLabel, style: typography.xs.copyWith(color: colors.mutedForeground)),
+                      Text(
+                        expiryLabel,
+                        style: typography.xs.copyWith(
+                          color: colors.mutedForeground,
+                        ),
+                      ),
                   ],
                 ),
                 Row(
@@ -147,7 +152,12 @@ class AiCurrentPlanCard extends StatelessWidget {
                         tooltip: '刷新额度',
                         onPress: controller.refreshAiEntitlement,
                       ),
-                    ActionButton(action, primary: true, compact: true, onPress: open),
+                    ActionButton(
+                      action,
+                      primary: true,
+                      compact: true,
+                      onPress: open,
+                    ),
                   ],
                 ),
               ],
@@ -376,7 +386,8 @@ class _AiUsageSummaryState extends State<AiUsageSummary> {
       String? exhaustedMessage,
     }) {
       final denominator =
-          planLimit + (bonusUsed > 0 ? bonusRemaining + bonusUsed : bonusRemaining);
+          planLimit +
+          (bonusUsed > 0 ? bonusRemaining + bonusUsed : bonusRemaining);
       final ratio = denominator > 0
           ? (totalAvailable / denominator).clamp(0.0, 1.0)
           : 0.0;
@@ -448,7 +459,12 @@ class _AiUsageSummaryState extends State<AiUsageSummary> {
       );
     }
 
-    String? exhaustedHint(String period, String label, bool isDaily, int avail) {
+    String? exhaustedHint(
+      String period,
+      String label,
+      bool isDaily,
+      int avail,
+    ) {
       if (avail > 0) return null;
       if (isDaily && hasPlan && reset != null) {
         return '$period$label额度已用完，${format.formatCompactDate(reset.toLocal())} '
@@ -901,7 +917,9 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
             horizontal: stacked ? 14 : 16,
             vertical: stacked ? 11 : 14,
           ),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+          ),
         ),
         onPressed: _busy ? null : () => setState(() => _tier = tier),
         child: Column(
@@ -1178,10 +1196,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                     spacing: 12,
                     runSpacing: 4,
                     children: [
-                      Text(
-                        '一次性购买，不自动续费；用量或周期用完即停，按需再买。',
-                        style: muted,
-                      ),
+                      Text('一次性购买，不自动续费；用量或周期用完即停，按需再买。', style: muted),
                       Wrap(
                         spacing: 4,
                         children: [
@@ -1213,7 +1228,8 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                 ] else
                   ..._webManagedActions(
                     context,
-                    canRedeem: channels == null || channels['redeemCode'] == true,
+                    canRedeem:
+                        channels == null || channels['redeemCode'] == true,
                   ),
                 if (_notice case final notice?)
                   DecoratedBox(
