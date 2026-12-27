@@ -701,6 +701,31 @@ void main() {
       );
     });
 
+    testWidgets('a banner that comes or goes leaves the page as it is', (
+      tester,
+    ) async {
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      Future<void> page({Widget? banner}) => show(
+        tester,
+        PageScaffold(
+          title: '试打',
+          banner: banner,
+          children: [AppTextField(label: '试打', controller: controller)],
+        ),
+      );
+      await page();
+      final field = find.byType(EditableText);
+      final state = tester.state<EditableTextState>(field);
+      await tester.showKeyboard(field);
+      for (final banner in [const NoticeBanner(title: '提示'), null]) {
+        await page(banner: banner);
+        await settle(tester);
+        expect(tester.state(field), same(state));
+        expect(state.widget.focusNode.hasFocus, isTrue);
+      }
+    });
+
     testWidgets('a low window does not pin the stage', (tester) async {
       window(tester, const Size(844, 390));
       await tester.pumpWidget(galleryApp(phone: true));

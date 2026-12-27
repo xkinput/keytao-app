@@ -89,6 +89,7 @@ class SettingTile extends StatelessWidget {
     this.enabled = true,
   }) : onPress = null,
        chevron = false,
+       endIcon = null,
        danger = false,
        below = null;
 
@@ -101,6 +102,7 @@ class SettingTile extends StatelessWidget {
     this.leading,
     this.value,
     this.chevron = true,
+    this.endIcon,
     this.danger = false,
     required this.onPress,
   }) : control = null,
@@ -120,6 +122,7 @@ class SettingTile extends StatelessWidget {
        control = null,
        onPress = null,
        chevron = false,
+       endIcon = null,
        danger = false,
        enabled = true;
 
@@ -133,6 +136,9 @@ class SettingTile extends StatelessWidget {
 
   /// Off for a line that only opens a dialog.
   final bool chevron;
+
+  /// In place of the chevron, for a line that leaves the App.
+  final IconData? endIcon;
   final bool danger;
   final bool enabled;
   final VoidCallback? onPress;
@@ -217,7 +223,7 @@ class SettingTile extends StatelessWidget {
         value == null ? Flexible(child: control) : control,
       if (chevron)
         Icon(
-          AppIcons.chevronRight,
+          endIcon ?? AppIcons.chevronRight,
           size: AppIconSize.small,
           color: palette.muted,
         ),

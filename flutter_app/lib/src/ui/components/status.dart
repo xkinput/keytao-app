@@ -95,10 +95,14 @@ class StatusBadge extends StatelessWidget {
     super.key,
     this.tone = Tone.neutral,
     this.icon,
+    this.leading,
   });
   final String label;
   final Tone tone;
   final IconData? icon;
+
+  /// A drawn symbol of 12 in place of [icon].
+  final Widget? leading;
 
   @override
   Widget build(BuildContext context) {
@@ -131,6 +135,11 @@ class StatusBadge extends StatelessWidget {
         spacing: AppSpace.s4,
         children: [
           if (icon case final icon?) Icon(icon, size: 12, color: ink),
+          if (leading case final leading?)
+            IconTheme.merge(
+              data: IconThemeData(size: 12, color: ink),
+              child: leading,
+            ),
           Flexible(
             child: Text(
               label,
@@ -191,6 +200,7 @@ class NoticeBanner extends StatelessWidget {
     this.actions = const [],
     this.onDismiss,
     this.dismissLabel = '关闭提示',
+    this.dismissKey,
   });
 
   final Tone tone;
@@ -203,6 +213,7 @@ class NoticeBanner extends StatelessWidget {
   final List<Widget> actions;
   final VoidCallback? onDismiss;
   final String dismissLabel;
+  final Key? dismissKey;
 
   @override
   Widget build(BuildContext context) {
@@ -272,6 +283,7 @@ class NoticeBanner extends StatelessWidget {
                   ),
                   child: AppIconButton(
                     AppIcons.x,
+                    key: dismissKey,
                     label: dismissLabel,
                     color: palette.ink,
                     onPress: onDismiss,
@@ -288,8 +300,23 @@ class NoticeBanner extends StatelessWidget {
     builder: (context, constraints) {
       if (actions.isEmpty) return text;
       final bar = ActionBar(children: actions);
-      // The text keeps 200; a button with two words takes 76.
-      return constraints.maxWidth >= 216 + 76 * actions.length
+      final touch = AppDensity.of(context).isTouch;
+      var room = 200.0 + AppSpace.s8;
+      for (final action in actions) {
+        // As wide as a button with Chinese characters.
+        room += action is AppButton
+            ? AppSpace.s8 +
+                  14 * action.label.length +
+                  (touch ? 32 : 24) +
+                  (action.icon == null
+                      ? 0
+                      : touch
+                      ? 28
+                      : 24)
+            : 76;
+      }
+      // The text keeps 200.
+      return constraints.maxWidth >= room
           ? Row(
               spacing: AppSpace.s16,
               children: [

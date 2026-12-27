@@ -109,18 +109,25 @@ class _PageScaffoldState extends State<PageScaffold> {
   Widget build(BuildContext context) {
     final width = WidthClass.of(context);
     final phone = width == WidthClass.compact;
-    final bar = phone ? 56.0 : 72.0;
-    final inset = MediaQuery.paddingOf(context);
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    var inset = MediaQuery.paddingOf(context);
+    // The keyboard covers the bottom navigation.
+    if (keyboard > 0) inset = inset.copyWith(bottom: 0);
     return SafeArea(
       top: false,
       bottom: false,
       // The page ends above the keyboard of a phone.
       child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
+        padding: EdgeInsets.only(bottom: keyboard),
         child: LayoutBuilder(
           builder: (context, box) {
+            // Next to a keyboard in landscape the field matters more.
+            final squeezed = keyboard > 0 && box.maxHeight < 160;
+            final bar = squeezed
+                ? 0.0
+                : phone
+                ? 56.0
+                : 72.0;
             final side = math.max(
               width.margin,
               (box.maxWidth - AppWidth.page) / 2,
@@ -148,23 +155,24 @@ class _PageScaffoldState extends State<PageScaffold> {
                     ),
                   ),
                 ),
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  child: ListenableBuilder(
-                    listenable: Listenable.merge([_scrolled, _collapse]),
-                    builder: (context, _) => _header(
-                      context,
-                      bar: bar,
-                      side: side,
-                      top: inset.top,
-                      phone: phone,
-                      // Closes the gap above a pinned stage.
-                      foot: pinned ? AppSpace.s8 : 0,
+                if (!squeezed)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([_scrolled, _collapse]),
+                      builder: (context, _) => _header(
+                        context,
+                        bar: bar,
+                        side: side,
+                        top: inset.top,
+                        phone: phone,
+                        // Closes the gap above a pinned stage.
+                        foot: pinned ? AppSpace.s8 : 0,
+                      ),
                     ),
                   ),
-                ),
               ],
             );
           },
@@ -210,6 +218,8 @@ class _PageScaffoldState extends State<PageScaffold> {
             ? PinnedHeaderSliver(child: stage)
             : SliverToBoxAdapter(child: stage),
       SliverPadding(
+        // A banner that comes or goes must not build the page anew.
+        key: const ValueKey('page-content'),
         padding: EdgeInsets.fromLTRB(
           side,
           stage != null

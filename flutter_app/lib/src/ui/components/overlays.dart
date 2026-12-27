@@ -584,7 +584,7 @@ class DialogPane extends StatelessWidget {
 Future<bool> confirm(
   BuildContext context, {
   required String title,
-  required String text,
+  String? text,
   String ok = '确定',
   String cancel = '取消',
   bool danger = false,
@@ -607,7 +607,7 @@ Future<bool> confirm(
             onPress: () => Navigator.pop(context, true),
           ),
         ],
-        child: Text(text),
+        child: text == null ? const SizedBox.shrink() : Text(text),
       ),
     ) ??
     false;

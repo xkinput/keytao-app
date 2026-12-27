@@ -313,6 +313,7 @@ class AppIconButton extends StatelessWidget {
     this.toggled,
     this.expanded,
     this.color,
+    this.badge,
     this.focusNode,
     required this.onPress,
   });
@@ -333,6 +334,9 @@ class AppIconButton extends StatelessWidget {
 
   /// Replaces the icon colour, for the star button.
   final Color? color;
+
+  /// In the top right corner. Say what it means in [label].
+  final Widget? badge;
   final FocusNode? focusNode;
   final VoidCallback? onPress;
 
@@ -364,26 +368,34 @@ class AppIconButton extends StatelessWidget {
                         (rank == ButtonRank.ghost && state == PressState.idle
                             ? palette.muted
                             : _buttonInk(palette, rank));
+              final button = AnimatedContainer(
+                duration: AppMotion.of(context, AppMotion.fast),
+                curve: AppMotion.ease,
+                width: size,
+                height: size,
+                alignment: Alignment.center,
+                decoration: _buttonLook(
+                  palette,
+                  rank,
+                  state,
+                  radius,
+                  busy: busy,
+                  toggled: toggled ?? false,
+                ),
+                child: busy
+                    ? Spinner(size: iconSize, color: ink)
+                    : Icon(icon, size: iconSize, color: ink),
+              );
               return Padding(
                 padding: touchSlop(context),
-                child: AnimatedContainer(
-                  duration: AppMotion.of(context, AppMotion.fast),
-                  curve: AppMotion.ease,
-                  width: size,
-                  height: size,
-                  alignment: Alignment.center,
-                  decoration: _buttonLook(
-                    palette,
-                    rank,
-                    state,
-                    radius,
-                    busy: busy,
-                    toggled: toggled ?? false,
-                  ),
-                  child: busy
-                      ? Spinner(size: iconSize, color: ink)
-                      : Icon(icon, size: iconSize, color: ink),
-                ),
+                child: badge == null
+                    ? button
+                    : Stack(
+                        children: [
+                          button,
+                          Positioned(top: 2, right: 2, child: badge!),
+                        ],
+                      ),
               );
             },
           ),
