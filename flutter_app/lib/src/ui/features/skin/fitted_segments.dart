@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../components/components.dart';
@@ -22,24 +24,39 @@ class FittedSegments<T extends Object> extends StatelessWidget {
   /// Fills the width with equal parts where every name fits into its part.
   final bool full;
 
-  /// What [Segmented] puts around a name and around all of them.
-  static const _around = AppSpace.s12 * 2, _ends = AppSpace.s4 * 2;
-
-  double _longest(BuildContext context) {
+  /// The parts of [names] in a [Segmented], with the room around each name.
+  static List<double> _parts(BuildContext context, Iterable<String> names) {
     final style = DefaultTextStyle.of(context).style.merge(AppType.strong);
     final scaler = MediaQuery.textScalerOf(context);
-    var longest = 0.0;
-    for (final name in options.values) {
-      final text = TextPainter(
-        text: TextSpan(text: name, style: style),
-        textDirection: TextDirection.ltr,
-        textScaler: scaler,
-      )..layout();
-      if (text.width > longest) longest = text.width;
-      text.dispose();
-    }
-    return longest;
+    return [
+      for (final name in names)
+        math.max(
+          48,
+          TextPainter.computeWidth(
+                text: TextSpan(text: name, style: style),
+                textDirection: TextDirection.ltr,
+                textScaler: scaler,
+              ) +
+              AppSpace.s12 * 2,
+        ),
+    ];
   }
+
+  /// Around all of them.
+  static const _ends = AppSpace.s4 * 2;
+
+  /// Whether [names] keep their size at the end of a [SettingTile] that is
+  /// [width] wide, with [beside] for a button in front of them. Elsewhere they
+  /// belong below the label.
+  static bool fitTile(
+    BuildContext context,
+    double width,
+    Iterable<String> names, {
+    double beside = 0,
+  }) =>
+      // The tile gives its control 70 % of the line.
+      (width - AppSpace.s16 * 2) * .7 >=
+      _parts(context, names).reduce((a, b) => a + b) + _ends + beside;
 
   Widget _segments({required bool full}) => Segmented<T>(
     label: label,
@@ -57,7 +74,8 @@ class FittedSegments<T extends Object> extends StatelessWidget {
       child: _segments(full: false),
     );
     if (!full) return fitted;
-    final equal = (_longest(context) + _around) * options.length + _ends;
+    final parts = _parts(context, options.values);
+    final equal = parts.reduce(math.max) * parts.length + _ends;
     return LayoutBuilder(
       builder: (context, box) =>
           box.maxWidth >= equal ? _segments(full: true) : fitted,

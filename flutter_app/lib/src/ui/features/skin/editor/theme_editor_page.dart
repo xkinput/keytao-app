@@ -178,6 +178,8 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
   Future<void> _rename() => _act(() async {
     final id = await _draft.libraryId();
     if (!mounted) return;
+    // It was edited by hand and has no file of its own yet.
+    if (id.startsWith('keytao.')) throw StateError('内置主题不能重命名');
     await renameTheme(context, _draft.controller, id: id, name: _draft.name);
   });
 

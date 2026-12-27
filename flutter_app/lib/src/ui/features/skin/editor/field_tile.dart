@@ -24,7 +24,7 @@ class ThemeFieldTile extends StatelessWidget {
   Widget build(BuildContext context) => switch (field.kind) {
     FieldKind.color => _ColorCell(draft: draft, field: field),
     FieldKind.opacity || FieldKind.number => _number(context),
-    FieldKind.choice => _row(_choice()),
+    FieldKind.choice => _choice(),
     FieldKind.toggle => _row(
       AppSwitch(
         label: field.label,
@@ -49,7 +49,7 @@ class ThemeFieldTile extends StatelessWidget {
     FieldKind.image => ImageBlock(draft: draft, field: field),
     FieldKind.gradient => GradientBlock(draft: draft, field: field),
     FieldKind.padding => PaddingBlock(draft: draft, field: field),
-    FieldKind.tempo => _row(_tempo()),
+    FieldKind.tempo => _tempo(),
   };
 
   Widget _row(Widget control) => SettingTile(
@@ -138,19 +138,48 @@ class ThemeFieldTile extends StatelessWidget {
     final onChanged = _on
         ? (String value) => draft.set({field.path: value})
         : null;
-    return options.length <= 3
-        ? FittedSegments(
-            label: field.label,
-            options: options,
-            value: value,
-            onChanged: onChanged,
-          )
-        : AppSelect(
-            label: field.label,
-            options: options,
-            value: value,
-            onChanged: onChanged,
-          );
+    if (options.length <= 3) return _options(options, value, onChanged);
+    return _row(
+      AppSelect(
+        label: field.label,
+        options: options,
+        value: value,
+        onChanged: onChanged,
+      ),
+    );
+  }
+
+  /// Next to the label, or below it where they would get too small as soon as
+  /// 恢复默认 shows.
+  Widget _options(
+    Map<String, String> options,
+    String? value,
+    ValueChanged<String>? onChanged,
+  ) {
+    Widget segments({bool full = false}) => FittedSegments(
+      label: field.label,
+      full: full,
+      options: options,
+      value: value,
+      onChanged: onChanged,
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final reset = AppDensity.of(context).control + AppSpace.s4;
+        return FittedSegments.fitTile(
+              context,
+              box.maxWidth,
+              options.values,
+              beside: reset,
+            )
+            ? _row(segments())
+            : FieldBlock(
+                draft: draft,
+                field: field,
+                child: segments(full: true),
+              );
+      },
+    );
   }
 
   /// The weights that the font does not have are off.
@@ -182,16 +211,15 @@ class ThemeFieldTile extends StatelessWidget {
       for (final (index, path) in tempoPaths.indexed)
         draft.number(path, usual[index]),
     ];
-    return FittedSegments<String>(
-      label: field.label,
-      options: {for (final name in tempos.keys) name: name},
-      value: tempos.entries
+    return _options(
+      {for (final name in tempos.keys) name: name},
+      tempos.entries
           .where(
             (tempo) => tempo.value.indexed.every((it) => now[it.$1] == it.$2),
           )
           .firstOrNull
           ?.key,
-      onChanged: _on
+      _on
           ? (name) => draft.set(Map.fromIterables(tempoPaths, tempos[name]!))
           : null,
     );

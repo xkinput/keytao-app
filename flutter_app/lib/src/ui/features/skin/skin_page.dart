@@ -201,31 +201,42 @@ class _SkinPageState extends State<SkinPage> {
   /// The look of the App. Input themes only take light or dark from it.
   Widget _appGroup() {
     final c = _controller;
+    const options = {
+      UiColorSchemeDto.auto: '自动',
+      UiColorSchemeDto.light: '浅色',
+      UiColorSchemeDto.dark: '深色',
+    };
     return SettingGroup(
       title: 'KeyTao 应用',
       children: [
-        SettingTile(
-          label: '外观',
-          control: FittedSegments<UiColorSchemeDto>(
-            key: const ValueKey('skin-appearance'),
-            label: '外观',
-            options: const {
-              UiColorSchemeDto.auto: '自动',
-              UiColorSchemeDto.light: '浅色',
-              UiColorSchemeDto.dark: '深色',
-            },
-            value: _values.colorScheme,
-            onChanged: c.canSaveTheme && c.uiSettings != null
-                ? (scheme) {
-                    // The previews show what was chosen.
-                    _scheme = null;
-                    ThemeReveal.run(
-                      context,
-                      () => _values.save(SkinValue.colorScheme, scheme),
-                    );
-                  }
-                : null,
-          ),
+        LayoutBuilder(
+          builder: (context, box) {
+            final beside = FittedSegments.fitTile(
+              context,
+              box.maxWidth,
+              options.values,
+            );
+            final segments = FittedSegments<UiColorSchemeDto>(
+              key: const ValueKey('skin-appearance'),
+              label: '外观',
+              full: !beside,
+              options: options,
+              value: _values.colorScheme,
+              onChanged: c.canSaveTheme && c.uiSettings != null
+                  ? (scheme) {
+                      // The previews show what was chosen.
+                      _scheme = null;
+                      ThemeReveal.run(
+                        context,
+                        () => _values.save(SkinValue.colorScheme, scheme),
+                      );
+                    }
+                  : null,
+            );
+            return beside
+                ? SettingTile(label: '外观', control: segments)
+                : SettingTile.stacked(label: '外观', below: segments);
+          },
         ),
       ],
     );

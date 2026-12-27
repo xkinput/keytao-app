@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -404,6 +405,15 @@ List<String> cutSegments(WidgetTester tester) => [
     if (text.getMaxIntrinsicWidth(double.infinity) > text.size.width + .5)
       text.text.toPlainText(),
 ];
+
+/// How small the smallest [Segmented] is shown. 1 is its own size.
+double smallestSegments(WidgetTester tester) => [
+  1.0,
+  for (final element
+      in find.byWidgetPredicate((widget) => widget is Segmented).evaluate())
+    tester.getRect(find.byElementPredicate((e) => e == element)).height /
+        element.size!.height,
+].reduce(math.min);
 
 /// The App with [core] behind its theme pages.
 class SkinController extends ShotController {

@@ -304,6 +304,20 @@ void main() {
     expect(app.core.theme.name, '晨雾');
   });
 
+  testWidgets('a theme of the App keeps its name after a hand edit', (
+    tester,
+  ) async {
+    final app = await _edit(
+      tester,
+      setUp: (app) => app.core.editByHand('pc.panel.borderWidth', 3),
+    );
+    await _tap(tester, byLabel('主题，更多'));
+    await _tap(tester, byLabel('重命名'));
+    expect(find.text('主题名'), findsNothing);
+    expect(find.text('内置主题不能重命名'), findsOneWidget);
+    expect(app.core.calls, isEmpty);
+  });
+
   testWidgets('a theme.yaml that was edited by hand can be edited and saved', (
     tester,
   ) async {
@@ -1083,6 +1097,37 @@ void main() {
     expect(byLabel('面板背景'), findsOneWidget);
   });
 
+  for (final width in [320.0, 390.0, 700.0, 840.0, 900.0, 1200.0]) {
+    testWidgets('恢复默认 takes no room from the options at $width', (
+      tester,
+    ) async {
+      await _edit(
+        tester,
+        platform: width < 600 ? BridgePlatform.ios : BridgePlatform.windows,
+        size: Size(width, 900),
+      );
+      Rect options() => tester.getRect(
+        find.byWidgetPredicate(
+          (widget) => widget is Segmented && widget.label == '背景材质',
+        ),
+      );
+      await _tap(tester, find.text('PC'));
+      await _open(tester, '背景与材质');
+      final before = options();
+      await _tap(tester, find.text('磨砂玻璃'));
+      expect(byLabel('背景材质：恢复默认'), findsOneWidget);
+      expect(options().size, before.size);
+      expect(cutSegments(tester), isEmpty);
+      expect(smallestSegments(tester), greaterThan(.9));
+
+      await _tap(tester, find.text('移动端'));
+      await _open(tester, '动效与特效');
+      await _tap(tester, find.text('利落'));
+      expect(cutSegments(tester), isEmpty);
+      expect(smallestSegments(tester), greaterThan(.9));
+    });
+  }
+
   for (final (width, scale) in [
     // 900 is the first size of the window on macOS.
     for (final width in [320.0, 390.0, 700.0, 840.0, 900.0, 1000.0, 1440.0])
@@ -1106,6 +1151,9 @@ void main() {
           await _open(tester, category);
           expect(tester.takeException(), isNull, reason: category);
           expect(cutSegments(tester), isEmpty, reason: category);
+          if (scale == 1) {
+            expect(smallestSegments(tester), greaterThan(.9), reason: category);
+          }
         }
       }
     });

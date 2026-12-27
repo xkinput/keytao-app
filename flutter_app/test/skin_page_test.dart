@@ -306,6 +306,9 @@ void main() {
         await _tap(tester, find.text(tab.label));
         expect(tester.takeException(), isNull, reason: tab.label);
         expect(cutSegments(tester), isEmpty, reason: tab.label);
+        if (scale == 1) {
+          expect(smallestSegments(tester), greaterThan(.9), reason: tab.label);
+        }
       }
       await _tap(tester, find.text(SkinTab.theme.label));
       // The groups of the library, its menus and the pickers.
