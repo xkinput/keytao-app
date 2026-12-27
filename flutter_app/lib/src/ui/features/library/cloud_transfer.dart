@@ -1,10 +1,11 @@
-import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
-import '../../app_icons.dart';
-import '../../widgets.dart';
+import '../../components/components.dart';
+import 'library_widgets.dart';
 
+/// Uploads a scheme after its files were shown, or downloads [packageId] at
+/// once. True: done.
 Future<bool?> showCloudPackageTransfer(
   BuildContext context,
   AppController controller, {
@@ -13,15 +14,14 @@ Future<bool?> showCloudPackageTransfer(
   int totalBytes = 0,
 }) {
   FocusManager.instance.primaryFocus?.unfocus();
-  return showFDialog<bool>(
-    context: context,
-    barrierDismissible: false,
-    builder: (context, _, animation) => _CloudPackageTransferDialog(
+  return showAppDialog<bool>(
+    context,
+    dismissible: false,
+    builder: (_) => _CloudPackageTransferDialog(
       controller: controller,
       schemeKey: schemeKey,
       packageId: packageId,
       totalBytes: totalBytes,
-      animation: animation,
     ),
   );
 }
@@ -32,14 +32,12 @@ class _CloudPackageTransferDialog extends StatefulWidget {
     required this.schemeKey,
     required this.packageId,
     required this.totalBytes,
-    required this.animation,
   });
 
   final AppController controller;
   final String schemeKey;
   final String? packageId;
   final int totalBytes;
-  final Animation<double> animation;
 
   @override
   State<_CloudPackageTransferDialog> createState() =>
@@ -143,57 +141,60 @@ class _CloudPackageTransferDialogState
       final fraction = total > BigInt.zero
           ? (sent.toDouble() / total.toDouble()).clamp(0.0, 1.0)
           : 0.0;
+      final name = widget.controller.packageDisplayName(widget.schemeKey);
+      final muted = AppType.body
+          .merge(AppType.tabular)
+          .copyWith(color: AppPalette.of(context).muted);
       final canClose = !_loading && !_transferring && !_succeeded;
-      return PopScope(
-        canPop: canClose,
-        child: AppDialog(
+      final files = (_preview?['files'] as List?)?.cast<String>();
+      return EditGuard(
+        dirty: false,
+        locked: !canClose,
+        child: DialogPane(
           title: _upload ? '上传方案' : '下载方案',
-          animation: widget.animation,
           actions: [
             if (canClose && _error != null)
-              ActionButton('关闭', onPress: () => Navigator.pop(context, false))
+              AppButton('关闭', onPress: () => Navigator.pop(context, false))
             else if (canClose) ...[
-              ActionButton('取消', onPress: () => Navigator.pop(context, false)),
-              ActionButton('确认上传', primary: true, onPress: _transfer),
+              AppButton('取消', onPress: () => Navigator.pop(context, false)),
+              AppButton('确认上传', rank: ButtonRank.primary, onPress: _transfer),
             ],
           ],
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s12,
             children: [
-              if (_loading) const FProgress(),
-              if (_error case final error?) ErrorMessage(error),
+              if (_loading) AppProgress(label: name),
+              if (_error case final error?)
+                NoticeBanner(tone: Tone.error, title: error),
               if (_succeeded)
-                StatusMessage(
-                  _upload ? '上传成功' : '下载成功',
-                  icon: AppIcons.circleCheck,
-                  color: successColor(context),
+                NoticeBanner(
+                  tone: Tone.success,
+                  title: _upload ? '上传成功' : '下载成功',
                 ),
               if (_transferring || _succeeded) ...[
-                FDeterminateProgress(value: fraction),
-                const SizedBox(height: 8),
+                // Rounded down: 100% means done.
+                AppProgress(
+                  label: name,
+                  value: (fraction * 100).floorToDouble() / 100,
+                ),
                 Semantics(
                   liveRegion: true,
                   child: Text(
-                    '${formatLogBytes(sent)} / ${formatLogBytes(total)} · '
-                    '${(fraction * 100).floor()}%',
+                    '${formatLogBytes(sent)} / ${formatLogBytes(total)}',
+                    style: muted,
                   ),
                 ),
               ],
-              if (canClose && _error == null && _preview != null) ...[
+              if (canClose && _error == null && files != null) ...[
+                Text(name, style: AppType.strong),
                 Text(
-                  '${(_preview!['files'] as List).length} 个文件 · '
+                  '${files.length} 个文件 · '
                   '${(total.toDouble() / (1024 * 1024)).toStringAsFixed(2)} MB',
+                  style: muted,
                 ),
-                const SizedBox(height: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 280),
-                  child: SingleChildScrollView(
-                    child: SelectableText(
-                      (_preview!['files'] as List).cast<String>().join('\n'),
-                    ),
-                  ),
-                ),
+                SelectionArea(child: Text(files.join('\n'))),
               ],
             ],
           ),

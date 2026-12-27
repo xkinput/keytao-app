@@ -1,208 +1,218 @@
-import 'package:forui/forui.dart';
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
+import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
-import '../../dictionary_editor.dart';
-import '../../user_words.dart';
-import '../../widgets.dart';
+import '../../components/components.dart';
+import '../../shell_page.dart';
 import 'account_card.dart';
+import 'dictionary_page.dart';
+import 'learning_page.dart';
+import 'my_words_card.dart';
+import 'phrases_dialog.dart';
+import 'user_words_notice.dart';
+import 'user_words_page.dart';
+import 'word_editor.dart';
 
-class LibraryPage extends StatelessWidget {
+const _learning = '键位编码学习';
+const _browse = '浏览与编辑';
+
+/// 词库: the words of the user first, then everything else about words.
+class LibraryPage extends StatefulWidget {
   const LibraryPage({super.key, required this.controller});
   final AppController controller;
 
   @override
+  State<LibraryPage> createState() => _LibraryPageState();
+}
+
+class _LibraryPageState extends State<LibraryPage> {
+  /// The words of a scheme, without those that hide a word of it. Null while
+  /// nobody knows them.
+  ({String scheme, int count, List<UserWordDto> first})? _words;
+  (int, String)? _loaded;
+  bool _inFront = false;
+
+  AppController get c => widget.controller;
+  bool get _ready =>
+      !c.busyOutsideDeployment &&
+      (c.installedPackages.isNotEmpty || c.local?.installed == true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _inFront = ModalRoute.isCurrentOf(context) ?? true;
+    unawaited(_load());
+  }
+
+  /// The shell builds this page again whenever the controller has news.
+  @override
+  void didUpdateWidget(covariant LibraryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    unawaited(_load());
+  }
+
+  /// The bridge writes an empty user dictionary where there is none. So only
+  /// the scheme in use is read, and only when the user looks at this page.
+  Future<void> _load() async {
+    final scheme = c.activeSchemeKey;
+    final key = (c.userWordsRevision, scheme);
+    if (!_inFront || c.activePage != AppPage.library || !_ready) return;
+    if (key == _loaded) return;
+    _loaded = key;
+    ({String scheme, int count, List<UserWordDto> first})? words;
+    try {
+      final all = (await core.listUserWords(schemeKey: scheme))
+          .where((word) => !word.remove)
+          .toList();
+      words = (
+        scheme: scheme,
+        count: all.length,
+        first: all.take(MyWordsCard.shown).toList(),
+      );
+    } catch (_) {
+      // The page of the words tells what is wrong. Here no number is shown.
+    }
+    if (mounted && key == _loaded) setState(() => _words = words);
+  }
+
+  Future<void> _edit(UserWordDto word) async {
+    final scheme = c.activeSchemeKey;
+    final changed = await showWordEditor(
+      context,
+      c,
+      schemeKey: scheme,
+      entry: word,
+      lookup: (word, code) =>
+          core.lookupUserWord(schemeKey: scheme, word: word, code: code),
+    );
+    if (changed != false || !mounted) return;
+    c.showToast('词条已变更，已刷新');
+    _loaded = null;
+    await _load();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final c = controller;
-    return AppPageBody(
+    final wide = WidthClass.of(context) >= WidthClass.expanded;
+    // Not those of the scheme that was in use before.
+    final known = _words?.scheme == c.activeSchemeKey ? _words : null;
+    final words = MyWordsCard(
+      controller: c,
+      count: known?.count,
+      words: known?.first ?? const [],
+      onOpen: _ready
+          ? (scheme) => openUserWords(context, c, schemeKey: scheme)
+          : null,
+      onEdit: _ready ? _edit : null,
+    );
+    final account = AccountCard(controller: c);
+    // A computer has an explanation to read, a phone and a tablet only lines.
+    final cards = wide && !c.isMobile;
+    return ShellPage(
       controller: c,
       page: AppPage.library,
-      fullWidth: true,
-      spacing: 0,
+      form: !wide,
       children: [
-        HairlineGridSection(
-          children: [
-            HairlineGridCell(
-              child: Section(
-                title: '自造词',
-                trailing: ActionButton(
-                  '查看自造词',
-                  icon: AppIcons.book,
-                  onPress:
-                      c.busyOutsideDeployment ||
-                          (c.installedPackages.isEmpty &&
-                              c.local?.installed != true)
-                      ? null
-                      : () => openUserWords(context, c),
-                ),
-                children: [],
-              ),
-            ),
-            if (c.isMobile)
-              HairlineGridCell(
-                child: Section(
-                  title: '自定义短语',
-                  children: [
-                    SettingRow(
-                      AppStrings.phrases,
-                      child: ActionButton(
-                        '编辑',
-                        onPress: !c.busyOutsideDeployment && c.androidSettings != null
-                            ? () => showFDialog<void>(
-                                context: context,
-                                barrierDismissible: false,
-                                builder: (_, _, animation) => _PhrasesEditor(
-                                  controller: c,
-                                  animation: animation,
-                                ),
-                              )
-                            : null,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            HairlineGridCell(
-              child: Section(
-                title: 'Rime 词库',
-                trailing: ActionButton(
-                  '浏览与编辑',
-                  icon: AppIcons.book,
-                  onPress: c.busyOutsideDeployment || (c.installedPackages.isEmpty && c.local?.installed != true)
-                      ? null
-                      : () => openDictionaryEditor(context, c),
-                ),
-                children: [
-                  if (!c.isMobile)
-                    Text(
-                      '右键点击候选词可置顶、隐藏、修改或插入词条。键道6等已接入的 Rime 方案也支持选中候选词后按 Ctrl+Shift+E 编辑。',
-                      style: context.theme.typography.body.sm.copyWith(
-                        color: context.theme.colors.mutedForeground,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            HairlineGridCell(child: AccountCard(controller: c)),
-            if (c.userWordsReport != null || c.userWordsReportError != null)
-              UserWordsNotice(controller: c),
+        _groups([
+          if (UserWordsNotice.any(c)) UserWordsNotice(controller: c),
+          if (wide)
+            PageColumns(
+              flex: const [7, 5],
+              children: [
+                _groups([
+                  words,
+                  if (cards && c.accountUser != null) _learningCard(context),
+                ]),
+                _groups([
+                  if (cards) _dictionaryCard(context) else _links(context),
+                  if (cards && c.accountUser == null) _learningCard(context),
+                  account,
+                ]),
+              ],
+            )
+          else ...[
+            words,
+            _links(context),
+            account,
           ],
+        ]),
+      ],
+    );
+  }
+
+  Widget _groups(List<Widget> children) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: AppSpace.s24,
+    children: children,
+  );
+
+  VoidCallback? get _openDictionary =>
+      _ready ? () => openDictionaryEditor(context, c) : null;
+
+  static const _tip =
+      '右键点击候选词可置顶、隐藏、修改或插入词条。'
+      '键道6等已接入的 Rime 方案也支持选中候选词后按 Ctrl+Shift+E 编辑。';
+
+  Widget _dictionaryCard(BuildContext context) => AppCard(
+    icon: AppIcons.books,
+    title: 'Rime 词库',
+    actions: [
+      AppButton(
+        _browse,
+        semanticsLabel: 'Rime 词库，$_browse',
+        onPress: _openDictionary,
+      ),
+    ],
+    children: [
+      Text(
+        _tip,
+        style: AppType.body.copyWith(color: AppPalette.of(context).muted),
+      ),
+    ],
+  );
+
+  Widget _learningCard(BuildContext context) => AppCard(
+    icon: AppIcons.keyboard,
+    title: _learning,
+    trailing: [
+      AppButton(
+        '开始练习',
+        onPress: () => showLearningPage(context, controller: c),
+      ),
+    ],
+  );
+
+  Widget _links(BuildContext context) {
+    final phrases = c.androidSettings?.phrases;
+    return SettingGroup(
+      children: [
+        SettingTile.action(
+          icon: AppIcons.books,
+          label: 'Rime 词库',
+          description: c.isMobile ? _browse : _tip,
+          onPress: _openDictionary,
+        ),
+        if (c.isMobile)
+          SettingTile.action(
+            icon: AppIcons.message,
+            label: AppStrings.phrases,
+            value: phrases == null ? null : '${phrases.length} 条',
+            onPress: c.busyOutsideDeployment || phrases == null
+                ? null
+                : () => showPhrasesDialog(context, c),
+          ),
+        SettingTile.action(
+          icon: AppIcons.keyboard,
+          label: _learning,
+          onPress: () => showLearningPage(context, controller: c),
         ),
       ],
     );
   }
-}
-
-class _PhrasesEditor extends StatefulWidget {
-  const _PhrasesEditor({required this.controller, required this.animation});
-  final AppController controller;
-  final Animation<double> animation;
-
-  @override
-  State<_PhrasesEditor> createState() => _PhrasesEditorState();
-}
-
-class _PhrasesEditorState extends State<_PhrasesEditor> {
-  late final _phrases = [...widget.controller.androidSettings!.phrases];
-  final _text = TextEditingController();
-  bool _saving = false;
-  String? _error;
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  void _add() {
-    final phrase = _text.text.trim();
-    if (phrase.isEmpty) return;
-    setState(() => _phrases.add(phrase));
-    _text.clear();
-  }
-
-  Future<void> _save() async {
-    setState(() => _saving = true);
-    final saved = await widget.controller.saveAndroid({'phrases': _phrases});
-    if (!mounted) return;
-    if (saved) {
-      Navigator.pop(context);
-    } else {
-      setState(() {
-        _saving = false;
-        _error = widget.controller.error ?? '保存失败';
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !_saving,
-    child: AppDialog(
-      title: AppStrings.phrases,
-      animation: widget.animation,
-      actions: [
-        ActionButton(
-          AppStrings.cancel,
-          onPress: _saving ? null : () => Navigator.pop(context),
-        ),
-        ActionButton('保存', primary: true, onPress: _saving ? null : _save),
-      ],
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 12,
-        children: [
-          SizedBox(
-            height: 220,
-            child: ReorderableListView.builder(
-              itemCount: _phrases.length,
-              onReorderItem: (from, to) {
-                if (_saving) return;
-                setState(() {
-                  _phrases.insert(to, _phrases.removeAt(from));
-                });
-              },
-              itemBuilder: (context, index) => Padding(
-                key: ValueKey('$index:${_phrases[index]}'),
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    const Icon(
-                      AppIcons.gripVertical,
-                      size: 18,
-                      semanticLabel: '拖动排序',
-                    ),
-                    Expanded(child: Text(_phrases[index])),
-                    FButton.icon(
-                      variant: FButtonVariant.ghost,
-                      onPress: _saving
-                          ? null
-                          : () => setState(() => _phrases.removeAt(index)),
-                      child: const Icon(
-                        AppIcons.trash,
-                        size: 18,
-                        semanticLabel: '移除短语',
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          FTextField(
-            label: const Text('添加短语'),
-            control: FTextFieldControl.managed(controller: _text),
-            enabled: !_saving,
-            onSubmit: (_) => _add(),
-          ),
-          ActionButton('添加', onPress: _saving ? null : _add),
-          if (_error case final error?) ErrorMessage(error),
-        ],
-      ),
-    ),
-  );
 }

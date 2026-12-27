@@ -9,10 +9,12 @@ import 'package:keytao/src/app/options.dart' show keytaoWordPlatformUrl;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart';
-import 'package:keytao/src/ui/widgets.dart';
+import 'package:keytao/src/ui/features/library/user_words_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
+import 'package:keytao/src/ui/components/components.dart';
 
 import 'user_words_live_sync_test.dart' show FakeLiveSyncCore;
+import 'words_fixture.dart';
 
 class _PageCore extends FakeLiveSyncCore {
   late final pending = Completer<String>();
@@ -105,13 +107,14 @@ void main() {
   });
 
   Future<void> open(WidgetTester tester, String scheme) async {
+    useWideWindow(tester);
     await tester.pumpWidget(
       KeyTaoTheme(
         platform: BridgePlatform.macOs,
         home: UserWordsPage(controller: controller, schemeKey: scheme),
       ),
     );
-    await tester.pumpAndSettle();
+    await pumpAWhile(tester);
   }
 
   Future<void> saveWhileSyncing(WidgetTester tester) async {
@@ -123,15 +126,15 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(quickAddChannel, null),
     );
-    final add = find.widgetWithText(ActionButton, '添加');
-    expect(tester.widget<ActionButton>(add).onPress, isNotNull);
+    final add = find.widgetWithText(AppButton, '添加');
+    expect(tester.widget<AppButton>(add).onPress, isNotNull);
     await tester.tap(add);
-    await tester.pumpAndSettle();
+    await pumpAWhile(tester);
     final fields = find.byType(EditableText);
     await tester.enterText(fields.at(1), '新词');
     await tester.enterText(fields.at(2), 'new');
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await pumpAWhile(tester);
     expect(core.words.single.word, '新词');
     expect(find.text('新词'), findsOneWidget);
   }
@@ -144,14 +147,14 @@ void main() {
       controller.scheduleUserDictionaryPull();
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('星猫本地词'), findsOneWidget);
-      final wordPlatform = find.widgetWithText(ActionButton, '加词平台');
+      final wordPlatform = find.bySemanticsLabel('打开加词平台');
       expect(wordPlatform, findsNothing);
       expect(core.calls, isEmpty);
       expect(core.sessionReads, 0);
 
       controller.accountUser = null;
-      await tester.tap(find.text('键道6'));
-      await tester.pumpAndSettle();
+      await pick(tester, '方案', '键道6');
+      await pumpAWhile(tester);
       await tester.tap(wordPlatform);
       await tester.pumpAndSettle(const Duration(milliseconds: 120));
       expect(browserOpens.single.$1, 'open');
@@ -170,16 +173,20 @@ void main() {
       await saveWhileSyncing(tester);
 
       sync.complete();
-      await tester.pumpAndSettle();
+      await pumpAWhile(tester);
       expect(core.calls, contains('pendingWords'));
-      final add = find.widgetWithText(ActionButton, '添加');
-      expect(tester.widget<ActionButton>(add).onPress, isNotNull);
+      final add = find.widgetWithText(AppButton, '添加');
+      expect(tester.widget<AppButton>(add).onPress, isNotNull);
       final accountReads = core.sessionReads;
-      await tester.tap(find.text(controller.packageDisplayName('xmjd')));
-      await tester.pumpAndSettle();
+      await pick(
+        tester,
+        '方案',
+        controller.packageDisplayName('xmjd'),
+      );
+      await pumpAWhile(tester);
       expect(find.text('星猫本地词'), findsOneWidget);
       core.pending.completeError(StateError('old remote response'));
-      await tester.pumpAndSettle();
+      await pumpAWhile(tester);
       expect(find.textContaining('old remote response'), findsNothing);
       expect(core.sessionReads, accountReads);
       controller.onPause();
@@ -194,14 +201,18 @@ void main() {
       await open(tester, 'keytao');
       final sync = core.syncGate = Completer<void>();
       await tester.tap(find.text('同步'));
-      await tester.pumpAndSettle();
+      await pumpAWhile(tester);
       expect(find.text('同步中…'), findsOneWidget);
       await saveWhileSyncing(tester);
-      await tester.tap(find.text(controller.packageDisplayName('xmjd')));
-      await tester.pumpAndSettle();
+      await pick(
+        tester,
+        '方案',
+        controller.packageDisplayName('xmjd'),
+      );
+      await pumpAWhile(tester);
       core.syncFailure = 'old sync failed';
       sync.complete();
-      await tester.pumpAndSettle();
+      await pumpAWhile(tester);
       expect(find.textContaining('old sync failed'), findsNothing);
       expect(find.text('星猫本地词'), findsOneWidget);
       controller.onPause();

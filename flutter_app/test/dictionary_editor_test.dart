@@ -5,11 +5,12 @@ import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/dictionary_editor.dart';
+import 'package:keytao/src/ui/features/library/dictionary_page.dart';
+import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/user_words.dart' show quickAddChannel;
 
 import 'controller_parity_test.dart' show FakeCore, installedLocal;
+import 'words_fixture.dart' show expectCodeField;
 
 class EditorCore extends FakeCore {
   EditorCore({this.package = 'keytao', this.selected = true});
@@ -276,6 +277,7 @@ void main() {
       final field = find.descendant(of: find.byKey(const ValueKey('candidate-word')), matching: find.byType(EditableText));
       expect(tester.widget<EditableText>(field).controller.text, insert ? '' : '不敢想');
       if (insert) {
+        expectCodeField(tester, find.byKey(const ValueKey('insertion-code')));
         final code = find.descendant(of: find.byKey(const ValueKey('insertion-code')), matching: find.byType(EditableText));
         expect(tester.widget<EditableText>(code).controller.text, sourceCode);
         expect(find.text(action == 'insert from a generated word' ? '第 1 位' : '第 3 位 · 在「不敢想」之后'), findsOneWidget);
@@ -346,7 +348,7 @@ void main() {
       initialWord: '不敢想', initialCode: 'bgx', shortcut: true,
     )));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('编辑 不敢想'));
+    await tester.tap(find.bySemanticsLabel('编辑 不敢想'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('置顶'));
     await tester.pumpAndSettle();
@@ -388,7 +390,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('同码词条 · bgx'), findsOneWidget);
     expect(find.text('Rime 词库'), findsNothing);
-    await tester.tap(find.byTooltip('编辑 不敢想'));
+    await tester.tap(find.bySemanticsLabel('编辑 不敢想'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('置顶'));
     await tester.pumpAndSettle();
@@ -421,10 +423,9 @@ void main() {
     });
     await tester.pumpWidget(KeyTaoTheme(platform: c.info.platform, home: DictionaryEditor(controller: c)));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('不敢想'));
-    await tester.tap(find.text('不敢想'));
+    await tester.tap(find.bySemanticsLabel(RegExp('^不敢想，')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('编辑 不敢想'));
+    await tester.tap(find.bySemanticsLabel('编辑 不敢想'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('置顶'));
     await tester.pumpAndSettle();
@@ -439,6 +440,8 @@ void main() {
     expect(core.saved, isNull);
     expect(core.calls, isNot(contains('deployActivePackage')));
     expect(find.textContaining('账号已切换'), findsOneWidget);
+    // The form stays open with its changes.
+    expect(find.text('保存并部署'), findsOneWidget);
   });
 
   testWidgets('a local package reusing a KeyTao schema only edits locally', (tester) async {
@@ -458,12 +461,11 @@ void main() {
     });
     await tester.pumpWidget(KeyTaoTheme(platform: c.info.platform, home: DictionaryEditor(controller: c)));
     await tester.pumpAndSettle();
-    expect(find.text('自动创建公共词库草稿'), findsNothing);
-    await tester.ensureVisible(find.text('不敢想'));
-    await tester.tap(find.text('不敢想'));
+    expect(find.text('同步与草稿'), findsNothing);
+    await tester.tap(find.bySemanticsLabel(RegExp('^不敢想，')));
     await tester.pumpAndSettle();
     expect(find.text('纳入公共词库草稿'), findsNothing);
-    await tester.tap(find.byTooltip('编辑 不敢想'));
+    await tester.tap(find.bySemanticsLabel('编辑 不敢想'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('置顶'));
     await tester.pumpAndSettle();
@@ -504,10 +506,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('登录或注册'), findsOneWidget);
       expect(find.text('自动创建公共词库草稿'), findsNothing);
-      await tester.ensureVisible(find.text('不敢想'));
-      await tester.tap(find.text('不敢想'));
+      await tester.tap(find.bySemanticsLabel(RegExp('^不敢想，')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('编辑 不敢想'));
+      await tester.tap(find.bySemanticsLabel('编辑 不敢想'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('置顶'));
       await tester.pumpAndSettle();
@@ -516,10 +517,9 @@ void main() {
       expect(core.saved, ['不敢想', '不高兴']);
       expect(core.calls.where((v) => v == 'deployActivePackage'), hasLength(1));
 
-      await tester.ensureVisible(find.text('不高兴'));
-      await tester.tap(find.text('不高兴'));
+      await tester.tap(find.bySemanticsLabel(RegExp('^不高兴，')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('编辑 不高兴'));
+      await tester.tap(find.bySemanticsLabel('编辑 不高兴'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('修改编码'));
       await tester.pumpAndSettle();

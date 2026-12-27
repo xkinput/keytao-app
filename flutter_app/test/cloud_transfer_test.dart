@@ -3,9 +3,9 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/settings.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
@@ -61,7 +61,7 @@ Future<void> _open(
       platform: BridgePlatform.android,
       home: Builder(
         builder: (context) => FScaffold(
-          child: ActionButton(
+          child: AppButton(
             '开始',
             onPress: () => showCloudPackageTransfer(
               context,
@@ -89,28 +89,30 @@ void main() {
     await _open(tester, c);
     expect(find.text('确认上传'), findsOneWidget);
     expect(find.textContaining('2 个文件'), findsOneWidget);
-    final dialog = tester.element(find.byType(AppDialog));
+    final dialog = tester.element(find.byType(DialogPane));
     await tester.tap(find.text('确认上传'));
     await tester.pump();
     expect(c.expectedSha256, 'confirmed-digest');
-    expect(tester.element(find.byType(AppDialog)), same(dialog));
+    expect(tester.element(find.byType(DialogPane)), same(dialog));
     expect(find.text('取消'), findsNothing);
     expect(find.text('关闭'), findsNothing);
     c.emitProgress('upload', 50);
     await tester.pump();
-    expect(find.text('50 B / 100 B · 50%'), findsOneWidget);
+    expect(find.text('50 B / 100 B'), findsOneWidget);
+    expect(find.text('50%'), findsOneWidget);
     await tester.tapAt(const Offset(5, 5));
     await tester.pump();
     await tester.binding.handlePopRoute();
     await tester.pump();
-    expect(find.byType(AppDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
     c.completion.complete(true);
     await tester.pump();
     expect(find.text('上传成功'), findsOneWidget);
-    expect(find.text('100 B / 100 B · 100%'), findsOneWidget);
+    expect(find.text('100 B / 100 B'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 701));
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsNothing);
+    expect(find.byType(DialogPane), findsNothing);
   });
 
   testWidgets('upload errors remain in the modal until closed', (tester) async {
@@ -127,7 +129,7 @@ void main() {
     expect(find.text('上传成功'), findsNothing);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsNothing);
+    expect(find.byType(DialogPane), findsNothing);
   });
 
   testWidgets('download displays byte progress and active scheme error', (
@@ -140,10 +142,11 @@ void main() {
     expect(find.text('确认上传'), findsNothing);
     c.emitProgress('download', 25);
     await tester.pump();
-    expect(find.text('25 B / 100 B · 25%'), findsOneWidget);
+    expect(find.text('25 B / 100 B'), findsOneWidget);
+    expect(find.text('25%'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pump();
-    expect(find.byType(AppDialog), findsOneWidget);
+    expect(find.byType(DialogPane), findsOneWidget);
     c.cloudTransferError = '请先切换到其他方案';
     c.completion.complete(false);
     await tester.pumpAndSettle();
@@ -162,7 +165,7 @@ void main() {
     expect(find.text('下载成功'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 701));
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsNothing);
+    expect(find.byType(DialogPane), findsNothing);
   });
 
   testWidgets('preview failures can be closed without starting an upload', (
@@ -176,6 +179,6 @@ void main() {
     expect(c.expectedSha256, isNull);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsNothing);
+    expect(find.byType(DialogPane), findsNothing);
   });
 }
