@@ -47,6 +47,8 @@ class SkinCore extends ShotCore {
   final themes = [
     for (final theme in _capture['themes'] as List) SkinTheme._preset(theme),
   ];
+
+  /// A theme without values of its own, so every field can be told apart.
   String current = 'keytao.default';
 
   /// The calls that change a theme, such as `apply keytao.calm`.
@@ -200,7 +202,7 @@ class SkinCore extends ShotCore {
         final id = text(#id);
         return _call('delete $id', () {
           themes.removeWhere((theme) => theme.id == id);
-          if (current == id) current = 'keytao.default';
+          if (current == id) current = 'keytao.standard';
         });
       case #crateApiCoreGetImeUiSettings:
         final now = settings!;

@@ -19,29 +19,16 @@ import 'shots.dart';
 /// The themes that the prototype shows: its default one, the presets that it
 /// had, and two of the user.
 SkinCore _prototype() {
-  final core = SkinCore();
-  final standard = core.find('keytao.default');
-  core.themes
-    ..removeWhere(
-      (theme) => const {
-        'keytao.art-dune',
-        'keytao.art-moss',
-        'keytao.art-pearl',
-        'keytao.art-amethyst',
-        'keytao.art-cyanotype',
-      }.contains(theme.id),
-    )
-    ..insertAll(8, [
-      for (final (id, name) in const [
-        ('keytao.old', '默认（旧版）'),
-        ('keytao.material-you', 'Material You'),
-      ])
-        SkinTheme(id, name, standard.source, standard.looks),
-    ]);
-  standard.name = 'KeyTao 默认';
-  for (final look in standard.looks.values) {
-    look['panel']['cornerRadius'] = 12.0;
-  }
+  final core = SkinCore()..current = 'keytao.standard';
+  core.themes.removeWhere(
+    (theme) => const {
+      'keytao.art-dune',
+      'keytao.art-moss',
+      'keytao.art-pearl',
+      'keytao.art-amethyst',
+      'keytao.art-cyanotype',
+    }.contains(theme.id),
+  );
   for (final (id, name, from, accent) in const [
     ('my.celadon', '青瓷 · 夏', 'keytao.celadon', '#0B7F73'),
     ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32'),

@@ -81,6 +81,7 @@ class PhoneKeyboardPreview extends StatelessWidget {
         showKeyboardCandidates: true,
         candidates: c.candidatePreviewCandidates,
         keyboardSettings: s,
+        pressedKey: s.keyPreviewEnabled ? 'g' : null,
         keyboardLayoutJsonOverride: split,
         keyboardSchemeName: previewSchemeName(c),
         spaceVoiceAvailable: c.previewSpaceVoiceAvailable,

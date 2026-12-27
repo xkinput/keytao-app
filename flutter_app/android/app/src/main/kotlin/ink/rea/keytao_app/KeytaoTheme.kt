@@ -76,6 +76,40 @@ private fun JSONObject.hasPressFx(): Boolean {
     return false
 }
 
+/** A gradient beside a solid color, with the angles of CSS: 180 runs down, 90 to the right. */
+class KeytaoGradient(stops: IntArray, val angle: Float) {
+    // One unit shader for every size: from (0, -0.5) to (0, 0.5), placed with a matrix when it is drawn.
+    val shader = LinearGradient(0f, -0.5f, 0f, 0.5f, stops, null, Shader.TileMode.CLAMP)
+}
+
+private fun JSONObject.themeGradient(field: String): KeytaoGradient? {
+    val stops = optJSONArray("${field}Gradient")?.takeIf { it.length() in 2..3 } ?: return null
+    val colors = runCatching { IntArray(stops.length()) { stops.getJSONObject(it).toKeytaoColor().toArgb() } }.getOrNull()
+        ?: return null
+    return KeytaoGradient(colors, optDouble("${field}GradientAngle", 180.0).toFloat())
+}
+
+/** The bubble above a pressed key. A width or height of 0 follows the key. */
+internal class KeytaoBubble(json: JSONObject) {
+    val background = json.themeColor("background")
+    val gradient = json.themeGradient("background")
+    val foreground = json.themeColor("foreground")
+    val borderColor = json.themeColor("borderColor")
+    val cornerRadius = json.clampedFloat("cornerRadius", 0.0, 64.0)
+    val width = json.clampedFloat("width", 0.0, 96.0)
+    val height = json.clampedFloat("height", 0.0, 96.0)
+    val gap = json.clampedFloat("gap", -12.0, 16.0)
+    val fontSize = json.optDouble("fontSize", 28.0).toFloat()
+
+    /** Color, offset down and blur of each layer, all in dp. */
+    val shadows = json.optJSONArray("shadowLayers")?.let { layers ->
+        List(layers.length()) { index ->
+            val layer = layers.getJSONObject(index)
+            Triple(layer.themeColor("color"), layer.clampedFloat("offsetY", 0.0, 32.0), layer.clampedFloat("blurRadius", 0.0, 64.0))
+        }
+    }.orEmpty()
+}
+
 private fun themeTypeface(weight: String, family: Typeface): Typeface {
     val fontWeight = when (weight) {
         "ultralight" -> 100
@@ -277,10 +311,25 @@ class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
     val modeHintChineseText = modeHint.getString("chineseText")
     val modeHintEnglishText = modeHint.getString("englishText")
     val candidateFontScale = candidateBar.getDouble("fontScale").toFloat()
+    val candidateSelectedGradient = candidateBar.themeGradient("selectedBackground")
+    val candidateSeparatorColor = candidateBar.optJSONObject("separatorColor")?.toKeytaoColor()
+    private val candidateLabelSuffix = candidateBar.optString("labelSuffix").takeIf { candidateBar.has("labelSuffix") }
+    private val panelLabelSuffix = root.getJSONObject("candidate").optString("labelSuffix")
+    val candidateLabelFontSize = candidateBar.optDouble("labelFontSize", 14.0).toFloat()
+    val keyInsetXDp = keyboard.clampedFloat("keyInsetX", 0.0, 4.0)
+    val keyInsetYDp = keyboard.clampedFloat("keyInsetY", 0.0, 4.0)
+    val enterIcon = keyboard.optBoolean("enterIcon")
+    internal val bubble = keyboard.optJSONObject("bubble")?.let { runCatching { KeytaoBubble(it) }.getOrNull() }
     val candidateCommentFontSize = candidateBar.optDouble("commentFontSize").toFloat()
         .takeIf { it.isFinite() && it > 0f }
     val showComment = candidateBar.getBoolean("showComment")
     val commentBelow = candidateBar.optString("commentPosition") == "below"
+
+    /** The label of a candidate in the bar. The runtime builds it for the panel of a desktop. */
+    fun candidateLabel(label: String): String =
+        candidateLabelSuffix?.let { label.removeSuffix(panelLabelSuffix) + it } ?: label
+
+    fun candidateLabel(index: Int): String = "${index + 1}${candidateLabelSuffix ?: "."}"
 
     private data class KeyStyleCacheKey(
         var type: String,
@@ -336,7 +385,7 @@ class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
                 source.keys().forEach { field ->
                     if (!colorsOnly ||
                         (source.opt(field) is JSONObject && (!hasPressFx || field !in pressMotionFields)) ||
-                        field == "backgroundGradient"
+                        field == "backgroundGradient" || field == "backgroundGradientAngle"
                     ) {
                         style.put(field, if (hasPressFx) source.opt(field) else source.get(field))
                     }

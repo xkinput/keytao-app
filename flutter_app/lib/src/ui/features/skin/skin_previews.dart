@@ -31,8 +31,16 @@ Map<String, dynamic> skinTheme(
 
 /// The keyboard of a phone in the current theme, for a `PreviewStage`.
 class SkinKeyboard extends StatelessWidget {
-  const SkinKeyboard({super.key, required this.values, this.scheme});
+  const SkinKeyboard({
+    super.key,
+    required this.values,
+    this.scheme,
+    this.bubble = false,
+  });
   final SkinValues values;
+
+  /// Shows a pressed key with its bubble, when the bubble is on.
+  final bool bubble;
 
   /// Replaces the saved choice of light and dark.
   final UiColorSchemeDto? scheme;
@@ -57,6 +65,9 @@ class SkinKeyboard extends StatelessWidget {
       showKeyboardCandidates: true,
       editorPreview: true,
       keyboardSettings: c.androidSettings,
+      pressedKey: bubble && (c.androidSettings?.keyPreviewEnabled ?? true)
+          ? 'g'
+          : null,
       keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
       keyboardMnemonicHintsOverride: c.isMobile
           ? null
@@ -116,9 +127,10 @@ class SkinSwitchedStage extends StatefulWidget {
     super.key,
     required this.values,
     required this.loading,
+    this.bubble = false,
   });
   final SkinValues values;
-  final bool loading;
+  final bool loading, bubble;
 
   @override
   State<SkinSwitchedStage> createState() => _SkinSwitchedStageState();
@@ -161,7 +173,11 @@ class _SkinSwitchedStageState extends State<SkinSwitchedStage> {
     // It fills the width it gets: here that of a phone.
     Widget board([UiColorSchemeDto? scheme]) => SizedBox(
       width: 400,
-      child: SkinKeyboard(values: values, scheme: scheme),
+      child: SkinKeyboard(
+        values: values,
+        scheme: scheme,
+        bubble: widget.bubble,
+      ),
     );
     final hidden = values.controller.uiSettings?.hideCandidatePanel ?? false;
     final (axis, children) = switch (_see) {
