@@ -246,11 +246,11 @@ class SliverCardLine extends StatelessWidget {
   Widget build(BuildContext context) {
     const round = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
     final line = Container(
-      decoration: BoxDecoration(
-        border: first
-            ? null
-            : Border(top: BorderSide(color: AppPalette.of(context).line)),
-      ),
+      foregroundDecoration: first
+          ? null
+          : BoxDecoration(
+              border: Border(top: BorderSide(color: AppPalette.of(context).line)),
+            ),
       child: child,
     );
     if (!first && !last) return line;
@@ -376,7 +376,7 @@ class PageWithBar extends StatelessWidget {
                 bottom: safe + AppSpace.s12,
                 child: ToastDock(
                   child: GlassSurface(
-                    radius: AppRadius.xl,
+                    radius: AppRadius.lg,
                     border: AppPalette.of(context).edge,
                     raised: true,
                     child: Padding(

@@ -243,15 +243,21 @@ class _UserWordsPageState extends _UserWordsLogic {
         ? '正在核对词条'
         : null;
     return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpace.s12),
+      padding: const EdgeInsets.only(bottom: AppSpace.s16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
+        spacing: AppSpace.s16,
         children: [
-          if (WidthClass.of(context) == WidthClass.compact) ...[
-            search,
-            ActionBar(children: [scheme, conflicts, ?deploy]),
-          ] else
+          if (WidthClass.of(context) == WidthClass.compact)
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                search,
+                ActionBar(children: [scheme, conflicts, ?deploy]),
+              ],
+            )
+          else
             Row(
               spacing: AppSpace.s8,
               children: [
@@ -512,14 +518,6 @@ class _UserWordsPageState extends _UserWordsLogic {
           onPress: () => widget.controller.open(keytaoWordPlatformUrl),
         ),
       ],
-      if (_contributes case final on? when view.canContribute)
-        [
-          MenuEntry(
-            '自动创建公共词库草稿',
-            checked: on,
-            onPress: view.blocked ? null : () => _setContribution(!on),
-          ),
-        ],
     ],
   );
 }

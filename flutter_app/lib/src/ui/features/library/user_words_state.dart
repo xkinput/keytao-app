@@ -367,53 +367,44 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
 
   Future<void> _openEditor(UserWordDto? entry) async {
     final scheme = _scheme;
+    Future<UserWordComparisonDto> lookup(String word, String code) =>
+        _trackStockRequest(
+          core.lookupUserWord(schemeKey: scheme, word: word, code: code),
+        );
     if (entry != null) {
       final target = await _resolveAfterCommit(entry);
       if (target == null || !mounted) return;
-      entry = target;
-    } else {
-      if (!await _commitPendingDelete() || !mounted) return;
-      final controller = widget.controller;
-      final package = _wordPackage;
-      final schema =
-          package == controller.activeIsolatedPackageKey ||
-              scheme == controller.activeSchemeKey
-          ? controller.currentSchemaId
-          : null;
-      if (controller.isIos) {
-        await showQuickAddUserWordDialog(
-          context,
-          controller,
-          packageKey: package,
-          schemaId: schema,
-        );
-        if (mounted) await _load();
-        return;
-      }
-      if (await openWordActionWindow(
-        controller,
-        package: package,
-        schema: schema,
-      )) {
-        return;
-      }
+      final changed = await showWordEditor(
+        context,
+        widget.controller,
+        schemeKey: scheme,
+        entry: target,
+        lookup: lookup,
+      );
       if (!mounted) return;
+      if (changed == true) _controllerChanged();
+      if (changed == false) {
+        await _load();
+        if (mounted) setState(() => _error = '词条已变更，已刷新');
+      }
+      return;
     }
-    final changed = await showWordEditor(
+    if (!await _commitPendingDelete() || !mounted) return;
+    final controller = widget.controller;
+    final package = _wordPackage;
+    final schema =
+        package == controller.activeIsolatedPackageKey ||
+            scheme == controller.activeSchemeKey
+        ? controller.currentSchemaId
+        : null;
+    await showQuickAddUserWordDialog(
       context,
-      widget.controller,
-      schemeKey: scheme,
-      entry: entry,
-      lookup: (word, code) => _trackStockRequest(
-        core.lookupUserWord(schemeKey: scheme, word: word, code: code),
-      ),
+      controller,
+      packageKey: package,
+      schemaId: schema,
+      lookup: lookup,
     );
-    if (!mounted) return;
-    if (changed == true) _controllerChanged();
-    if (changed == false) {
-      await _load();
-      if (mounted) setState(() => _error = '词条已变更，已刷新');
-    }
+    if (mounted) await _load();
   }
 
   /// Whether [row] waits for its undo. Exact match so sibling rows with the

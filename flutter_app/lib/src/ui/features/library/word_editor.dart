@@ -530,7 +530,12 @@ class _WordEditorState extends State<WordEditor> {
   Widget _fields(BuildContext context, bool canEdit) {
     final muted = AppPalette.of(context).muted;
     final schema = widget.schemaId;
+    final targetId = schema != null && schema.isNotEmpty
+        ? schema
+        : widget.schemeKey;
     final preview = _batchMode ? _previewRimeDictText(_batch.text) : null;
+    final narrow =
+        largeText(context) || MediaQuery.sizeOf(context).width < 340;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: AppSpace.s16,
@@ -538,21 +543,16 @@ class _WordEditorState extends State<WordEditor> {
         if (widget.quickAdd)
           Text(
             '目标方案：${widget.controller.packageDisplayName(widget.schemeKey)}'
-            '${schema != null && schema.isNotEmpty ? '（$schema）' : ''}',
+            '（$targetId）',
             style: AppType.body.copyWith(color: muted),
           ),
         if (widget.entry == null)
           Segmented<bool>(
             label: '添加方式',
             full: true,
-            options: switch ((
-              WidthClass.of(context) == WidthClass.compact,
-              largeText(context),
-            )) {
-              (true, true) => const {false: '单个', true: '批量'},
-              (false, false) => const {false: '单个添加', true: '批量添加（Rime 格式）'},
-              _ => const {false: '单个添加', true: '批量添加'},
-            },
+            options: narrow
+                ? const {false: '单个', true: '批量'}
+                : const {false: '单个添加', true: '批量添加（Rime 格式）'},
             value: _batchMode,
             onChanged: canEdit
                 ? (batch) => setState(() {
@@ -563,7 +563,7 @@ class _WordEditorState extends State<WordEditor> {
                   })
                 : null,
           ),
-        if (_batchMode)
+        if (_batchMode) ...[
           AppTextField(
             key: const ValueKey('batch'),
             label: 'Rime 词库文本',
@@ -571,14 +571,16 @@ class _WordEditorState extends State<WordEditor> {
             controller: _batch,
             autofocus: true,
             enabled: canEdit,
-            lines: 5,
+            lines: 6,
             error: _submitted ? _batchError : null,
-            note: preview == null || _batch.text.trim().isEmpty
-                ? null
-                : '已识别 ${preview.valid} 条词条'
-                      '${preview.invalid > 0 ? '，${preview.invalid} 行格式无效将被忽略' : ''}',
-          )
-        else ...[
+          ),
+          if (preview != null && _batch.text.trim().isNotEmpty)
+            Text(
+              '已识别 ${preview.valid} 条词条'
+              '${preview.invalid > 0 ? '，${preview.invalid} 行格式无效将被忽略' : ''}',
+              style: AppType.caption.copyWith(color: muted),
+            ),
+        ] else ...[
           _wordAndCode(canEdit),
           if (_hint case final hint?)
             Text(hint, style: AppType.caption.copyWith(color: muted)),
@@ -631,7 +633,7 @@ class _WordEditorState extends State<WordEditor> {
             )
           : Row(
               crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: AppSpace.s12,
+              spacing: AppSpace.s16,
               children: [
                 Expanded(child: word),
                 Expanded(child: code),

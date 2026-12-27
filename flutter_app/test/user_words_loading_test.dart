@@ -71,7 +71,20 @@ void main() {
 
   setUp(() {
     browserOpens = [];
-    core = _PageCore();
+    core = _PageCore()
+      ..packages = const [
+        InstalledPackageDto(
+          schemeKey: 'keytao',
+          active: true,
+          hasPackageZip: true,
+          source: 'official',
+        ),
+        InstalledPackageDto(
+          schemeKey: 'xmjd',
+          active: false,
+          hasPackageZip: true,
+        ),
+      ];
     RustLib.initMock(api: core);
     controller =
         AppController(
@@ -86,19 +99,7 @@ void main() {
             ),
           )
           ..accountUser = core.account
-          ..installedPackages = const [
-            InstalledPackageDto(
-              schemeKey: 'keytao',
-              active: true,
-              hasPackageZip: true,
-              source: 'official',
-            ),
-            InstalledPackageDto(
-              schemeKey: 'xmjd',
-              active: false,
-              hasPackageZip: true,
-            ),
-          ];
+          ..installedPackages = core.packages;
   });
 
   tearDown(() {
@@ -133,9 +134,10 @@ void main() {
     final fields = find.byType(EditableText);
     await tester.enterText(fields.at(1), '新词');
     await tester.enterText(fields.at(2), 'new');
-    await tester.tap(find.text('保存'));
+    await tester.tap(find.text('添加并部署'));
     await pumpAWhile(tester);
     expect(core.words.single.word, '新词');
+    expect(core.calls, contains('deployActivePackage'));
     expect(find.text('新词'), findsOneWidget);
   }
 
