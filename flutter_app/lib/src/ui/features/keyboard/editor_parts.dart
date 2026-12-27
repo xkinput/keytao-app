@@ -4,9 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
-import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../shell_frame.dart';
 
 /// A text field on a value that lives elsewhere. It takes a new [value] when
@@ -128,84 +126,6 @@ class FieldGrid extends StatelessWidget {
               ],
             ),
         ],
-      );
-    },
-  );
-}
-
-/// A menu behind a button with text.
-class TextMenu extends StatelessWidget {
-  const TextMenu(
-    this.text, {
-    super.key,
-    this.label,
-    this.icon,
-    this.enabled = true,
-    required this.groups,
-  });
-  final String text;
-
-  /// When [text] alone does not say what the menu is for.
-  final String? label;
-  final IconData? icon;
-  final bool enabled;
-  final List<List<MenuEntry>> groups;
-
-  @override
-  Widget build(BuildContext context) => AppMenu(
-    groups: groups,
-    trigger: (context, {required open, required toggle, required focusNode}) {
-      final density = AppDensity.of(context);
-      return Pressable(
-        label: label ?? text,
-        radius: density.controlRadius,
-        expanded: open,
-        focusNode: focusNode,
-        onPress: enabled ? toggle : null,
-        builder: (context, state) {
-          final palette = AppPalette.of(context);
-          final ink = state == PressState.disabled
-              ? palette.unselected
-              : palette.ink;
-          return Padding(
-            padding: touchSlop(context),
-            child: Container(
-              constraints: BoxConstraints(minHeight: density.control),
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.s12),
-              decoration: AppDecoration(
-                color: palette.tinted
-                    ? palette.tint
-                    : open || state == PressState.hovered
-                    ? palette.controlHover
-                    : palette.control,
-                radius: density.controlRadius,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: AppSpace.s8,
-                children: [
-                  if (icon case final icon?)
-                    Icon(icon, size: density.icon, color: ink),
-                  Flexible(
-                    child: Text(
-                      text,
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppType.strong.copyWith(color: ink),
-                    ),
-                  ),
-                  if (icon == null)
-                    Icon(
-                      AppIcons.chevronDown,
-                      size: AppIconSize.small,
-                      color: ink,
-                    ),
-                ],
-              ),
-            ),
-          );
-        },
       );
     },
   );

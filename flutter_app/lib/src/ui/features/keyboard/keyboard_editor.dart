@@ -648,6 +648,7 @@ class _JsonPaneState extends State<_JsonPane> {
         label: '布局 JSON',
         hideLabel: true,
         controller: _text,
+        autocorrect: false,
         lines: 16,
         error: _error,
       ),

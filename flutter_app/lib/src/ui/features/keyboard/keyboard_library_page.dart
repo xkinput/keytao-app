@@ -6,7 +6,6 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/status.dart' show LoadingPulse;
 import '../../shell_frame.dart';
-import 'editor_parts.dart';
 import 'keyboard_actions.dart';
 import 'keyboard_editor.dart';
 import 'keyboard_pictures.dart';
@@ -93,11 +92,17 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
       title: '键盘方案',
       onBack: () => Navigator.maybePop(context),
       actions: [
-        TextMenu(
-          '导入',
+        AppMenu(
           key: const ValueKey('keyboard-import-button'),
-          icon: AppIcons.download,
-          enabled: free,
+          trigger:
+              (context, {required open, required toggle, required focusNode}) =>
+                  AppButton(
+                    '导入',
+                    icon: AppIcons.download,
+                    focusNode: focusNode,
+                    expanded: open,
+                    onPress: free ? toggle : null,
+                  ),
           groups: [
             [
               MenuEntry(

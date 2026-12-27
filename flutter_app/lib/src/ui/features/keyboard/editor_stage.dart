@@ -8,7 +8,6 @@ import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show focusRing;
 import '../../mobile_keyboard_preview.dart';
-import 'editor_parts.dart';
 import 'keyboard_actions.dart';
 import 'keyboard_draft.dart';
 import 'keyboard_pictures.dart';
@@ -114,11 +113,19 @@ class _EditorStageState extends State<EditorStage> {
     return [
       ConstrainedBox(
         constraints: BoxConstraints(maxWidth: menuWidth),
-        child: TextMenu(
-          layerLabel(draft.layer),
+        child: AppMenu(
           key: const ValueKey('keyboard-layer-menu'),
-          label: '键盘层：${layerLabel(draft.layer)}',
           groups: _layers(context, draft),
+          trigger:
+              (context, {required open, required toggle, required focusNode}) =>
+                  AppButton(
+                    layerLabel(draft.layer),
+                    semanticsLabel: '键盘层：${layerLabel(draft.layer)}',
+                    iconEnd: AppIcons.chevronDown,
+                    focusNode: focusNode,
+                    expanded: open,
+                    onPress: toggle,
+                  ),
         ),
       ),
       if (language)

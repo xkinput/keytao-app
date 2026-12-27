@@ -250,17 +250,13 @@ class CommandRow extends StatelessWidget {
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      MergeSemantics(
-        child: Semantics(
-          expanded: open,
-          child: SettingTile.action(
-            icon: icon,
-            label: label,
-            value: fields.choices.describe(fields.command, none: says),
-            endIcon: open ? AppIcons.chevronUp : AppIcons.chevronDown,
-            onPress: onOpen,
-          ),
-        ),
+      SettingTile.action(
+        icon: icon,
+        label: label,
+        value: fields.choices.describe(fields.command, none: says),
+        endIcon: open ? AppIcons.chevronUp : AppIcons.chevronDown,
+        expanded: open,
+        onPress: onOpen,
       ),
       if (open)
         Padding(
