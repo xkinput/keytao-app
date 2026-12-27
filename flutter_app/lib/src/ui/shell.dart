@@ -186,11 +186,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               ? Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s8,
+                  spacing: AppSpace.s16,
                   children: [
                     const Text('检测到账号云端保存的输入方案、外观与输入设置与当前设备不同。'),
                     if (cloudScheme != null && cloudScheme.isNotEmpty)
-                      Text('云端当前方案：${c.packageDisplayName(cloudScheme)}'),
+                      Text(
+                        '云端当前方案：${c.packageDisplayName(cloudScheme)}',
+                        style: AppType.strong,
+                      ),
                     const Text('点击「下载并应用」将用云端配置更新本机设置；点击「暂不应用」将保留当前设备设置。'),
                   ],
                 )

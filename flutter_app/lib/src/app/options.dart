@@ -71,8 +71,8 @@ String schemeDisplayName(String key) {
       ? key.substring('builtin/'.length)
       : key;
   return switch (normalized) {
-    'xmjd' => '星猫键道 · 顶功',
-    'xmjd-feiding' => '星猫键道 · 非顶',
+    'xmjd' => '星猫键道·顶功',
+    'xmjd-feiding' => '星猫键道·非顶',
     'easy_en' => 'Easy English',
     'wanxiang' => AppStrings.wanxiang,
     'rime_ice' => AppStrings.rimeIce,

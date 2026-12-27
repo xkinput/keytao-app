@@ -556,9 +556,7 @@ class _SideNavigation extends StatelessWidget {
           ? controller.accountName ?? (user == null ? '账号' : '我的')
           : null,
       badge: user != null || wide ? null : const AccountAiDot(),
-      onPress: controller.bridgeReady
-          ? () => showAccountDialog(context, controller)
-          : null,
+      onPress: () => showAccountDialog(context, controller),
       trailing: user == null
           ? const StatusBadge(
               'AI',

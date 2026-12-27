@@ -238,7 +238,7 @@ class KeyTaoTheme extends StatelessWidget {
             bodySmall: textTheme.bodySmall!.copyWith(fontSize: 12),
             titleMedium: textTheme.titleMedium!.copyWith(fontSize: 15),
           ),
-      iconTheme: const IconThemeData(size: 20),
+      iconTheme: IconThemeData(size: 20, color: palette.ink),
       visualDensity: touch ? VisualDensity.standard : VisualDensity.compact,
       materialTapTargetSize: touch
           ? MaterialTapTargetSize.padded

@@ -46,7 +46,7 @@ class ShellPage extends StatelessWidget {
       actions: onBack != null
           ? const []
           : [
-              if (controller.bridgeReady) _star(context),
+              _star(context),
               if (WidthClass.of(context) == WidthClass.compact)
                 AppIconButton(
                   AppIcons.user,
@@ -54,9 +54,7 @@ class ShellPage extends StatelessWidget {
                   badge: controller.accountUser == null
                       ? const AccountAiDot()
                       : null,
-                  onPress: controller.bridgeReady
-                      ? () => showAccountDialog(context, controller)
-                      : null,
+                  onPress: () => showAccountDialog(context, controller),
                 ),
             ],
       banner: notices == null
