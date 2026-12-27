@@ -135,6 +135,7 @@ Future<void> _page(_Skin skin) async {
 Future<void> _dialogs(_Skin skin) async {
   final s = skin.s, tester = skin.tester;
   await skin.open();
+  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
   await skin.press('青瓷 主题操作');
   await s.shoot('skin-menu');
   await skin.open();
