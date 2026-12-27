@@ -3771,5 +3771,50 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'one-line desktop NoticeBanner aligns title at top 13 and AppProgress supports compact gap',
+      (tester) async {
+        window(tester, const Size(1200, 800));
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          SizedBox(
+            width: 600,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s16,
+              children: [
+                NoticeBanner(
+                  tone: Tone.error,
+                  title: '保存候选工具栏失败',
+                  onDismiss: () {},
+                ),
+                const AppProgress(
+                  key: ValueKey('compact-progress'),
+                  label: '正在下载…',
+                  value: .4,
+                  gap: AppSpace.s4,
+                ),
+              ],
+            ),
+          ),
+        );
+        final banner = tester.getRect(find.byType(NoticeBanner));
+        final title = tester.getRect(find.text('保存候选工具栏失败'));
+        expect(banner.height, 50);
+        // 1 px border + 12 px top padding = 13 px from top edge.
+        expect(title.top - banner.top, closeTo(13, .5));
+
+        final label = tester.getRect(find.text('正在下载…'));
+        final bar = tester.getRect(
+          find.descendant(
+            of: find.byKey(const ValueKey('compact-progress')),
+            matching: find.byType(SizedBox),
+          ),
+        );
+        expect(bar.top - label.bottom, closeTo(AppSpace.s4, .5));
+      },
+    );
   });
 }

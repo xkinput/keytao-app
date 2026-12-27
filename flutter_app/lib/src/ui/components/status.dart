@@ -244,19 +244,36 @@ class NoticeBanner extends StatelessWidget {
             spacing: AppSpace.s12,
             children: [
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: AppSpace.s12),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: AppSpace.s12,
-                    children: [
-                      Icon(
-                        icon ?? symbol,
-                        size: AppIconSize.normal,
-                        color: ink,
+                child: ConstrainedBox(
+                  // `.k-banner` keeps its icon and title at top 12 even when
+                  // the centred desktop close button makes a one-line banner
+                  // 48 px tall (`base.css:302, 306, 419`).
+                  constraints: BoxConstraints(
+                    minHeight:
+                        onDismiss != null && !AppDensity.of(context).isTouch
+                        ? 48
+                        : 0,
+                  ),
+                  child: Align(
+                    alignment: AlignmentDirectional.topStart,
+                    heightFactor: 1,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: AppSpace.s12,
                       ),
-                      Expanded(child: _content(text)),
-                    ],
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: AppSpace.s12,
+                        children: [
+                          Icon(
+                            icon ?? symbol,
+                            size: AppIconSize.normal,
+                            color: ink,
+                          ),
+                          Expanded(child: _content(text)),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -408,9 +425,17 @@ class Skeleton extends StatelessWidget {
 
 /// Work with a name. [value] is 0 to 1, or null while the end is unknown.
 class AppProgress extends StatelessWidget {
-  const AppProgress({super.key, required this.label, this.value});
+  const AppProgress({
+    super.key,
+    required this.label,
+    this.value,
+    this.gap = AppSpace.s8,
+  });
   final String label;
   final double? value;
+
+  /// Space between the label row and the bar (4 in compact rows).
+  final double gap;
 
   @override
   Widget build(BuildContext context) {
@@ -428,7 +453,7 @@ class AppProgress extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s8,
+          spacing: gap,
           children: [
             Row(
               spacing: AppSpace.s12,
