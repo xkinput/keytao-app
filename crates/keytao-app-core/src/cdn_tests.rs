@@ -324,10 +324,7 @@ async fn a_failing_cdn_gives_a_clear_error_and_no_other_host_is_asked() {
         ] {
             cdn.manifest(changed(change));
             forget_manifests().await;
-            assert_all(
-                all_errors(&host).await,
-                "下载服务器上的文件信息无效，请稍后重试",
-            );
+            assert_all(all_errors(&host).await, crate::cdn::INVALID_FILE);
         }
     })
     .await;
@@ -424,6 +421,48 @@ async fn a_retry_after_a_failure_installs_from_the_cdn() {
     })
     .await;
     assert_only_the_cdn_was_contacted();
+}
+
+#[tokio::test]
+#[ignore = "downloads about 12 MB from the public CDN"]
+async fn the_public_cdn_serves_the_built_in_content() {
+    let _operations = addon_operations();
+    let dir = tempfile::tempdir().unwrap();
+    let host = AddonHost::new(dir.path());
+    let core = &*host.core;
+    let root = dir.path().join("rime");
+    std::fs::create_dir_all(&root).unwrap();
+    with_test_cdn_base(DEFAULT_CDN_BASE_URL, async {
+        for key in crate::scheme::BUILTIN_SCHEMES {
+            crate::packages::check_scheme_updates(core, Some(key))
+                .await
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+        }
+        for id in ADDONS {
+            crate::packages::latest_addon_version(id, "").await.unwrap();
+        }
+        for key in ["keytao", "keydo", "local-rime-wubi86"] {
+            crate::packages::download_scheme_package(core, key, &root)
+                .await
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+            let updates = crate::packages::check_scheme_updates(core, Some(key));
+            assert!(!updates.await.unwrap()[0].has_update, "{key}");
+        }
+        crate::rime_lssp::reinstall_store_only(core, &root)
+            .await
+            .unwrap();
+        let spec = crate::grammar_models::downloadable_spec("metasequoia-4m").unwrap();
+        let mut cancel = core.download_cancel.subscribe();
+        crate::grammar_models::download_spec_model(core, &root, spec, &mut cancel)
+            .await
+            .unwrap();
+        assert!(!app_release_index().await.unwrap().releases.is_empty());
+    })
+    .await;
+    let hosts = CONTACTED_HOSTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(!hosts.is_empty() && hosts.iter().all(|host| host == "dl.keytao.rea.ink"));
 }
 
 #[tokio::test]

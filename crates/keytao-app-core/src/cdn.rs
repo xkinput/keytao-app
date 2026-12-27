@@ -20,6 +20,7 @@ pub const DEFAULT_CDN_BASE_URL: &str = "https://dl.keytao.rea.ink";
 pub const APP_RELEASE_INDEX_PATH: &str = "releases/app/index.json";
 pub const SCHEMES_MANIFEST_PATH: &str = "schemes/manifest.json";
 pub(crate) const DIGEST_MISMATCH: &str = "下载文件校验失败，请重试";
+pub(crate) const INVALID_FILE: &str = "下载失败：服务器上的文件信息无效，请稍后重试";
 const MISSING_ENTRY: &str = "下载服务器上暂时没有这个文件，请稍后重试";
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -49,13 +50,12 @@ impl CdnFile {
 
     /// The one way to request a file: it must be on the CDN and carry a size and a digest.
     pub(crate) fn request(&self) -> Result<reqwest::RequestBuilder, String> {
-        let base = base_url()?;
-        if !is_allowed_cdn_asset_url(&self.url, &base)
+        if !is_cdn_url(&self.url)?
             || self.size.is_none_or(|size| size == 0)
             || self.sha256.as_deref().and_then(parse_sha256_hex).is_none()
         {
             tracing::warn!(url = %self.url, "CDN manifest entry has no usable file");
-            return Err("下载服务器上的文件信息无效，请稍后重试".into());
+            return Err(INVALID_FILE.into());
         }
         Ok(client(FILE_TIMEOUT)?.get(&self.url))
     }
@@ -226,6 +226,10 @@ fn is_allowed_cdn_asset_url(asset_url: &str, cdn_base: &str) -> bool {
         && asset.password().is_none()
 }
 
+pub(crate) fn is_cdn_url(url: &str) -> Result<bool, String> {
+    Ok(is_allowed_cdn_asset_url(url, &base_url()?))
+}
+
 /// Redirects are refused, so a CDN request cannot reach another host.
 fn client(timeout: Duration) -> Result<Client, String> {
     cached_client(ClientProfile::Cdn { timeout }, || {
@@ -321,8 +325,13 @@ pub(crate) async fn schemes_manifest() -> Result<SchemesManifest, String> {
 
 /// A failed download may come from an outdated manifest; the retry reads a new one.
 pub(crate) async fn forget_manifests() {
-    SCHEMES_CACHE.lock().await.clear();
-    RELEASES_CACHE.lock().await.clear();
+    let Ok(base) = base_url() else { return };
+    if let Some(entry) = SCHEMES_CACHE.lock().await.get_mut(&base) {
+        entry.snapshot = None;
+    }
+    if let Some(entry) = RELEASES_CACHE.lock().await.get_mut(&base) {
+        entry.snapshot = None;
+    }
 }
 
 pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {

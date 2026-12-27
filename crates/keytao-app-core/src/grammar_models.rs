@@ -1052,7 +1052,9 @@ mod tests {
         let contains_filter = || fs::read_dir(&runtime).unwrap().filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".custom.yaml")
                 && fs::read_to_string(entry.path()).unwrap().contains("ime_lm_filter"));
-        let overview = manage_model(&host.core, RERANKER_ID, true, &host).await.unwrap();
+        let install = manage_model(&host.core, RERANKER_ID, true, &host);
+        let overview = crate::cdn::with_test_cdn_base(crate::cdn::DEFAULT_CDN_BASE_URL, install)
+            .await.unwrap();
         assert!(overview.models.iter().any(|m| m.id == RERANKER_ID && m.installed));
         assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
         assert!(!contains_filter());

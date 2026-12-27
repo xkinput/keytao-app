@@ -38,6 +38,11 @@ pub async fn download_to_temp(core: &Core, url: String) -> Result<String, CoreEr
     let mut cancel = core.download_cancel.subscribe();
     cancel.borrow_and_update();
     let result: Result<_, String> = async {
+        emit_progress(core, "downloading", 0, "正在下载...");
+        if !crate::cdn::is_cdn_url(&url)? {
+            crate::cdn::forget_manifests().await;
+            return Err(crate::cdn::INVALID_FILE.into());
+        }
         let manifest = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(DOWNLOAD_CANCELLED.to_string()),
@@ -360,7 +365,10 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let download = tokio::spawn({
             let core = core.clone();
-            async move { with_test_cdn_base(&url, download_to_temp(&core, String::new())).await }
+            async move {
+                let archive = format!("{url}/scheme.zip");
+                with_test_cdn_base(&url, download_to_temp(&core, archive)).await
+            }
         });
         let (_connection, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
@@ -374,6 +382,19 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.to_string(), DOWNLOAD_CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn an_address_outside_the_cdn_is_refused_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(dir.path());
+        let cdn = TestCdn::start().await;
+        let url = "https://github.com/xkinput/KeyTao/releases/download/v1/keytao-v1.zip";
+        let error = with_test_cdn_base(&cdn.base, download_to_temp(&core, url.into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::cdn::INVALID_FILE);
+        assert!(cdn.requests().is_empty());
     }
 
     #[tokio::test]

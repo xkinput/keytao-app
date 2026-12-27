@@ -615,7 +615,7 @@ mod tests {
             json!({"sha256": "ab"}),
             json!({"url": "https://github.com/xkinput/keytao-app/package.apk"}),
         ] {
-            assert_eq!(error(change).await, "下载服务器上的文件信息无效，请稍后重试");
+            assert_eq!(error(change).await, crate::cdn::INVALID_FILE);
         }
         assert!(cdn.requests().is_empty());
         assert_eq!(error(json!({"sha256": "ab".repeat(32)})).await, crate::cdn::DIGEST_MISMATCH);
