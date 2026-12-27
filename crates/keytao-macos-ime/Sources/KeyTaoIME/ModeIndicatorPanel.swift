@@ -131,6 +131,8 @@ final class ModeIndicatorPanel: NSPanel {
         backdrop.apply(theme.panel.backgroundImage, fill: theme.modeHint.background, material: theme.panel.material,
                        radius: theme.modeHint.cornerRadius, scheme: needsDarkGlass ? .dark : theme.ui.effectiveColorScheme,
                        showsGlassRim: theme.modeHint.borderWidth == 0, strongGlassTint: needsDarkGlass)
+        backdrop.finish(ThemeGradient(theme.modeHint.backgroundGradient, theme.modeHint.backgroundGradientAngle),
+                        highlight: theme.modeHint.highlightColor, radius: theme.modeHint.cornerRadius, borderWidth: theme.modeHint.borderWidth)
         let shadow = theme.modeHint.shadowStyle
         shadowBackdrop.configure(style: shadow, enabled: theme.modeHint.shadow, liquidGlassScheme: backdrop.nativeGlassScheme)
         containerView.layer?.masksToBounds = !backdrop.usesNativeGlass

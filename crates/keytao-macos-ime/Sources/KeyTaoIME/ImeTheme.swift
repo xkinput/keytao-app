@@ -28,7 +28,7 @@ enum EffectiveThemeColorScheme: String, Codable {
     case dark
 }
 
-struct ThemeColor: Codable {
+struct ThemeColor: Codable, Equatable {
     var red: Int
     var green: Int
     var blue: Int
@@ -48,12 +48,50 @@ struct ThemeColor: Codable {
     }
 }
 
+/// A gradient beside a solid color, with the angles of CSS: 180 runs down, 90 to the right.
+struct ThemeGradient: Equatable {
+    var stops: [ThemeColor]
+    var angle: CGFloat
+
+    init?(_ stops: [ThemeColor]?, _ angle: CGFloat?) {
+        guard let stops, stops.count > 1 else { return nil }
+        self.stops = stops
+        self.angle = angle ?? 180
+    }
+
+    /// Fills a rounded rectangle. The y axis of `context` points up.
+    func fill(_ rect: CGRect, radius: CGFloat, in context: CGContext) {
+        guard !rect.isEmpty, let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops.map(\.cgColor) as CFArray, locations: nil
+        ) else { return }
+        let turn = angle * .pi / 180
+        let reach = (abs(rect.width * sin(turn)) + abs(rect.height * cos(turn))) / 2
+        let way = CGPoint(x: sin(turn) * reach, y: cos(turn) * reach)
+        let corner = max(0, min(radius, rect.width / 2, rect.height / 2))
+        context.saveGState()
+        context.addPath(CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil))
+        context.clip()
+        context.drawLinearGradient(gradient, start: CGPoint(x: rect.midX - way.x, y: rect.midY - way.y),
+                                   end: CGPoint(x: rect.midX + way.x, y: rect.midY + way.y),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        context.restoreGState()
+    }
+}
+
 struct ImeTheme: Codable {
+    struct ShadowLayer: Codable {
+        var color: ThemeColor
+        var offsetY: CGFloat
+        var blurRadius: CGFloat
+    }
+
     struct ShadowStyle: Codable {
         var color: ThemeColor
         var offsetY: CGFloat
         var blurRadius: CGFloat
         var margin: CGFloat
+        /// The smaller second layer close to the panel.
+        var contact: ShadowLayer?
     }
 
     struct Ui: Codable {
@@ -82,6 +120,9 @@ struct ImeTheme: Codable {
     struct Panel: Codable {
         var orientation: CandidatePanelOrientation
         var background: ThemeColor
+        var backgroundGradient: [ThemeColor]?
+        var backgroundGradientAngle: CGFloat?
+        var highlightColor: ThemeColor?
         var backgroundImage: String?
         var material: CandidatePanelMaterial?
         var borderColor: ThemeColor
@@ -110,6 +151,8 @@ struct ImeTheme: Codable {
         var pressedForeground: ThemeColor
         var preeditCaretColor: ThemeColor
         var selectedBackground: ThemeColor
+        var selectedBackgroundGradient: [ThemeColor]?
+        var selectedBackgroundGradientAngle: CGFloat?
         var foreground: ThemeColor
         var selectedForeground: ThemeColor
         var labelColor: ThemeColor
@@ -154,6 +197,9 @@ struct ImeTheme: Codable {
 
     struct ModeHint: Codable {
         var background: ThemeColor
+        var backgroundGradient: [ThemeColor]?
+        var backgroundGradientAngle: CGFloat?
+        var highlightColor: ThemeColor?
         var foreground: ThemeColor
         var textOutlineColor: ThemeColor?
         var borderColor: ThemeColor
