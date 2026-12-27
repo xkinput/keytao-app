@@ -9,8 +9,12 @@ import 'package:keytao/src/ui/theme.dart';
 /// Every component once, in the order of the prototype's demo page, with
 /// stand-ins for the parts of the shell.
 class ComponentGallery extends StatefulWidget {
-  const ComponentGallery({super.key, this.loading = false});
-  final bool loading;
+  const ComponentGallery({
+    super.key,
+    this.loading = false,
+    this.signedIn = false,
+  });
+  final bool loading, signedIn;
 
   @override
   State<ComponentGallery> createState() => ComponentGalleryState();
@@ -38,7 +42,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
   final _repo = TextEditingController();
   final _branch = TextEditingController(text: 'main');
   final _filters = {'我的', '键道'};
-  bool _vertical = false, _auto = true;
+  bool _vertical = false, _auto = true, _cloud = false;
   int _count = 6;
   double _size = 18;
   late bool loading = widget.loading;
@@ -53,6 +57,30 @@ class ComponentGalleryState extends State<ComponentGallery> {
   }
 
   void toast() => showToast(context, '已复制链接');
+  void reload() => setState(() => loading = !loading);
+
+  Future<void> changes() => Navigator.of(context).push(
+    PageRouteBuilder<void>(
+      pageBuilder: (context, _, _) => _framed(
+        PageScaffold(
+          title: '更新内容',
+          onBack: () => Navigator.pop(context),
+          form: true,
+          actions: [AppButton('复制', icon: AppIcons.copy, onPress: toast)],
+          children: [
+            SettingGroup(
+              title: '2026.09.26',
+              children: [
+                for (final label in const ['新增 128 个词条', '修正 6 处编码', '调整重码顺序'])
+                  SettingTile(icon: AppIcons.check, label: label),
+              ],
+            ),
+          ],
+        ),
+        bar: false,
+      ),
+    ),
+  );
 
   Future<void> ask() async {
     if (await confirm(
@@ -129,7 +157,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
         icon: AppIcons.refresh,
         onPress: () => showToast(context, '已是最新版本'),
       ),
-      MenuEntry('更新内容', icon: AppIcons.fileDescription, onPress: () {}),
+      MenuEntry('更新内容', icon: AppIcons.fileDescription, onPress: changes),
     ],
     [
       const MenuEntry('导出', icon: AppIcons.upload, onPress: null),
@@ -343,14 +371,16 @@ class ComponentGalleryState extends State<ComponentGallery> {
                         onChanged: (value) => setState(() => _auto = value),
                       ),
                     ),
-                    const SettingTile(
+                    SettingTile(
                       label: '云端联想',
                       description: '登录后可用',
-                      enabled: false,
+                      enabled: widget.signedIn,
                       control: AppSwitch(
                         label: '云端联想',
-                        value: false,
-                        onChanged: null,
+                        value: _cloud,
+                        onChanged: widget.signedIn
+                            ? (value) => setState(() => _cloud = value)
+                            : null,
                       ),
                     ),
                   ],
@@ -368,7 +398,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                       label: '更新内容',
                       description: '2026.09.26',
                       value: '3 项',
-                      onPress: () {},
+                      onPress: changes,
                     ),
                     SettingTile.action(
                       icon: AppIcons.trash,
@@ -394,7 +424,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                         StatusBadge(
                           '会员',
                           tone: Tone.accent,
-                          icon: AppIcons.star,
+                          icon: AppIcons.sparkles,
                         ),
                         StatusBadge('已同步', tone: Tone.success),
                         StatusBadge('可更新', tone: Tone.warning),
@@ -428,7 +458,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                         AppButton('部署中', busy: true, onPress: () {}),
                         const AppButton('不可用', onPress: null),
                         AppIconButton(
-                          AppIcons.lock,
+                          AppIcons.pin,
                           label: '固定',
                           toggled: true,
                           onPress: () {},
@@ -456,7 +486,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
                 ),
                 AppTextField(
                   label: '邮箱',
-                  icon: AppIcons.user,
+                  icon: AppIcons.mail,
                   error: '邮箱格式不正确',
                   controller: _mail,
                 ),
@@ -466,19 +496,24 @@ class ComponentGalleryState extends State<ComponentGallery> {
         ),
       ],
     );
-    return AmbientGround(
-      child: PageChrome(
-        collapse: _collapse,
-        child: phone ? _withBar(page) : _withSidebar(page),
-      ),
-    );
+    return _framed(page);
   }
 
-  Widget get _reload => AppIconButton(
-    AppIcons.refresh,
-    label: '重新加载预览',
-    onPress: () => setState(() => loading = !loading),
+  Widget _framed(Widget page, {bool bar = true}) => AmbientGround(
+    child: PageChrome(
+      collapse: _collapse,
+      child: Builder(
+        builder: (context) => WidthClass.of(context) != WidthClass.compact
+            ? _withSidebar(page)
+            : bar
+            ? _withBar(page)
+            : page,
+      ),
+    ),
   );
+
+  Widget get _reload =>
+      AppIconButton(AppIcons.refresh, label: '重新加载预览', onPress: reload);
 
   /// Stand-in for the bottom navigation of the shell.
   Widget _withBar(Widget page) => Stack(
@@ -534,7 +569,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
     children: [
       Builder(
         builder: (context) => Container(
-          width: 200,
+          width: WidthClass.of(context) >= WidthClass.expanded ? 200 : 72,
           decoration: BoxDecoration(
             color: AppPalette.of(context).surfaceFill,
             border: Border(

@@ -1,51 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/about/logs_page.dart';
-import 'package:keytao/src/ui/shell.dart';
-import 'package:keytao/src/ui/theme.dart';
 
-import '../view_fixture.dart';
-
-final _directory =
-    Platform.environment['SCREENSHOTS_DIR'] ?? '../target/ui-shots';
-final _enabled = Platform.environment['SCREENSHOTS'] == '1';
-const _capture = ValueKey('shell-screenshot');
-
-Future<void> _load(String family, List<String> paths) async {
-  final file = paths.map(File.new).firstWhere((file) => file.existsSync());
-  final bytes = await file.readAsBytes();
-  await (FontLoader(
-    family,
-  )..addFont(Future.value(ByteData.sublistView(bytes)))).load();
-}
-
-Future<void> _loadFonts() async {
-  final manifest =
-      jsonDecode(await rootBundle.loadString('FontManifest.json')) as List;
-  for (final entry in manifest) {
-    final loader = FontLoader(entry['family'] as String);
-    for (final font in entry['fonts'] as List) {
-      loader.addFont(rootBundle.load(font['asset'] as String));
-    }
-    await loader.load();
-  }
-  await _load('PingFang SC', [
-    '/System/Library/Fonts/PingFang.ttc',
-    '/System/Library/Fonts/Hiragino Sans GB.ttc',
-  ]);
-  await _load('Menlo', ['/System/Library/Fonts/Menlo.ttc']);
-}
+import 'shots.dart';
 
 /// The list that the App reads at its start. Tests do not.
 Stream<LicenseEntry> _licences() async* {
@@ -60,61 +26,91 @@ Stream<LicenseEntry> _licences() async* {
   }
 }
 
-/// The state that the prototype shows.
-class _Controller extends ViewController {
-  _Controller(super.platform) : super(appVersion: '3.0.4') {
-    appUpdate = null;
-    versions = ComponentVersionsDto(
-      appVersion: '3.0.4',
-      librimeVersion: '1.18.0',
-      openccVersion: '1.4.2',
-      dataDir: defaultDir,
-    );
-    libjd = const LibjdStatusDto(available: true, installedVersion: '0.14.0');
-    logSettings = RuntimeLogSettingsDto(
-      enabled: true,
-      level: RuntimeLogLevelDto.info,
-      logDir: '/Users/user/Library/keytao/log',
-      files: [
-        for (final (name, size) in const [
-          ('keytao-runtime.log', 24),
-          ('keytao-ime.log', 8),
-          ('keytao-app.log', 6),
-        ])
-          RuntimeLogFileInfoDto(name: name, size: BigInt.from(size * 1024)),
+/// The three runtime logs of the prototype.
+const _runtime = {
+  LogSource.runtime: [
+    '08:12:22 [INFO] 输入法已启动',
+    '08:12:22 [VERBOSE] 读取设置 keyboard.yaml 3.1 ms',
+    '08:12:23 [INFO] 方案 keytao 已加载',
+    '08:12:46 [INFO] 部署完成',
+    '08:12:46 [VERBOSE] 会话重建 18.4 ms',
+    '08:30:05 [INFO] 切换方案 keytao → easy_en',
+    '08:30:41 [INFO] 切换方案 easy_en → keytao',
+    '08:55:19 [VERBOSE] 候选刷新 2.4 ms',
+    '09:12:07 [INFO] 剪贴板历史已整理，保留 50 条',
+    '09:40:51 [INFO] 输入法已启动',
+    '09:40:52 [INFO] 方案 keytao 已加载',
+    '09:41:06 [INFO] 部署完成',
+    '09:41:06 [VERBOSE] 会话重建 17.9 ms',
+    '09:52:13 [WARN] 下载重试 3 次后停止',
+    '09:53:40 [INFO] 部署完成',
+    '09:53:41 [INFO] 词典 keytao.extended 已加载，共 186,402 条',
+  ],
+  LogSource.ime: [
+    '08:12:22 [INFO] KeyTao input method ready',
+    '08:12:47 [INFO] librime session refreshed after reload stamp change',
+    '08:55:19 [VERBOSE] candidate panel shown 6.2 ms',
+    '09:40:51 [INFO] KeyTao input method ready',
+    '09:41:07 [INFO] librime session refreshed after reload stamp change',
+    '09:47:22 [VERBOSE] candidate panel shown 5.8 ms',
+    '09:53:41 [INFO] librime session refreshed after reload stamp change',
+  ],
+  LogSource.app: [
+    '08:12:20 [INFO] Settings loaded',
+    '08:12:21 [VERBOSE] theme keytao resolved 1.8 ms',
+    '08:12:46 [INFO] deploy finished in 7.9 s',
+    '09:40:49 [INFO] Settings loaded',
+    '09:41:06 [INFO] deploy finished in 8.2 s',
+    '09:52:13 [ERROR] download failed: operation timed out',
+    '09:53:40 [INFO] deploy finished in 10.6 s',
+  ],
+};
+
+class _Controller extends ShotController {
+  _Controller(super.platform);
+
+  AppUpdateAction? _action;
+  AiQuotaNotice? _notice;
+
+  @override
+  AppUpdateAction get appUpdateAction => _action ?? super.appUpdateAction;
+
+  @override
+  AiQuotaNotice? get aiQuotaNotice => _notice ?? super.aiQuotaNotice;
+
+  @override
+  Future<AppUpdateDto?> checkAppUpdateNow() async => appUpdate;
+
+  @override
+  Future<bool> refreshLogs() async => true;
+
+  void readLogs({bool verbose = false}) {
+    DebugLogFileDto read(LogSource kind) => DebugLogFileDto(
+      lines: [
+        for (final line in _runtime[kind]!)
+          if (verbose || !line.contains('VERBOSE')) '2026-12-27 $line',
       ],
-      fileCount: 3,
-      totalBytes: BigInt.from(38 * 1024),
+      truncated: verbose,
     );
-    operationLogs
-      ..clear()
-      ..addAll([
-        '08:12:30 [INSTALL] Easy English 已写入用户目录',
-        '08:12:31 [MERGED] default.custom.yaml',
-        '08:12:31 [MERGED] keytao.custom.yaml',
-        '08:12:33 [RENAMED] user.yaml → user.yaml.bak',
-        '08:12:38 [DEPLOY] Easy English 部署完成',
-        '08:12:46 [DEPLOY] 键道6 部署完成',
-        '09:40:52 [MERGED] default.custom.yaml',
-        '09:40:58 [DEPLOY] Easy English 部署完成',
-        '09:41:04 [WARN] 自造词 2 条编码无法识别，已跳过',
-        '09:41:06 [DEPLOY] 键道6 部署完成',
-        '09:52:13 [ERROR] 下载 keytao-extended 失败：连接超时',
-        '09:53:28 [INSTALL] 键道6 词组 已写入用户目录',
-        '09:53:29 [MERGED] keytao.extended.dict.yaml',
-        '09:53:40 [DEPLOY] 键道6 词组 部署完成',
-      ]);
+    runtimeLog = read(LogSource.runtime);
+    systemLogs = DebugLogsDto(
+      ime: read(LogSource.ime),
+      app: read(LogSource.app),
+    );
   }
 
-  void findUpdates({bool uninstall = false}) {
+  /// One of the update states that the prototype can show.
+  void update(String state) {
+    final blocked = state == 'uninstall' || state == 'blocked';
     appUpdate = AppUpdateDto(
       hasUpdate: true,
       latestVersion: '3.1.0',
       currentVersion: '3.0.4',
       releaseUrl: 'https://example.invalid/release',
-      installMode: uninstall ? 'uninstall_required' : 'restart',
-      requiresUninstall: uninstall,
-      currentRuntime: uninstall ? 'exact' : 'flutter',
+      installMode: blocked ? 'uninstall_required' : 'restart',
+      requiresUninstall: blocked,
+      currentRuntime: state == 'uninstall' ? 'exact' : 'flutter',
+      runtime: state == 'blocked' ? 'exact' : 'flutter',
     );
     schemeUpdates = const [
       SchemeUpdateDto(
@@ -124,205 +120,274 @@ class _Controller extends ViewController {
         hasUpdate: true,
       ),
     ];
+    _action = switch (state) {
+      'opening' || 'openPackage' => AppUpdateAction.openPackage,
+      'openLink' => AppUpdateAction.openLink,
+      'restart' || 'installing' || 'installError' => AppUpdateAction.restart,
+      _ when blocked => AppUpdateAction.uninstallRequired,
+      _ => AppUpdateAction.download,
+    };
+    appUpdateBusy = const {'busy', 'opening', 'installing'}.contains(state);
+    if (state == 'busy') {
+      appUpdateProgress = const InstallProgressDto(
+        stage: 'downloading',
+        percent: 40,
+        message: '正在下载升级包…',
+      );
+    }
+    appUpdateActionError = switch (state) {
+      'downloadError' => '下载升级包失败：网络连接超时',
+      'installError' => '安装升级包失败：安装包校验不通过',
+      _ => null,
+    };
   }
 
-  /// The downloaded package could not be opened: the state with most buttons.
-  void failUpdate() {
-    findUpdates();
-    appUpdateActionError = '没有可以打开升级包的应用';
-  }
-
-  @override
-  AppUpdateAction get appUpdateAction => appUpdateActionError == null
-      ? super.appUpdateAction
-      : AppUpdateAction.openPackage;
-
-  void useUpTrial() {
-    const none = {'dailyPredict': 0, 'dailyTransform': 0};
-    const limits = {'dailyPredict': 300, 'dailyTransform': 20};
-    accountUser = const AccountUserDto(id: 1, nickname: '键友');
-    aiEntitlement = AiEntitlementState(
-      jsonEncode({
-        'status': 'TRIAL',
-        'usage': {
-          'remaining': {...none, 'monthlyPredict': 0, 'monthlyTransform': 0},
-          'limits': {...limits, 'monthlyPredict': 300, 'monthlyTransform': 20},
-          'bonus': {'predict': 0, 'transform': 0},
-        },
-      }),
+  void quota(AiSubscriptionEntryReason reason) {
+    signIn();
+    final (title, detail, action) = switch (reason) {
+      AiSubscriptionEntryReason.trialExhausted => (
+        'AI 体验用量已用完',
+        '云端联想与纠错已暂停，订阅会员后可继续使用',
+        '继续订阅',
+      ),
+      AiSubscriptionEntryReason.trialExpired => (
+        '3 天免费体验已结束',
+        '云端联想与纠错已暂停，订阅会员后可继续使用',
+        '继续订阅',
+      ),
+      AiSubscriptionEntryReason.dailyQuotaExceeded => (
+        '今日 AI 额度已用完',
+        '云端联想与纠错今日已达上限，次日重置或升级额度后继续使用',
+        '升级额度',
+      ),
+      AiSubscriptionEntryReason.monthlyQuotaExceeded => (
+        '本月 AI 额度已用完',
+        '云端联想与纠错当前周期已达上限，升级或购买额度包后继续使用',
+        '升级额度',
+      ),
+      _ => ('AI 订阅已到期', '云端联想与纠错已暂停，续费或购买额度包后继续使用', '前往订阅'),
+    };
+    _notice = AiQuotaNotice(
+      reason: reason,
+      title: title,
+      detail: detail,
+      actionLabel: action,
     );
   }
+}
 
-  @override
-  Future<AppUpdateDto?> checkAppUpdateNow() async => appUpdate;
+Future<void> _about(Shots s) async {
+  Future<_Controller> open([void Function(_Controller c)? change]) async {
+    final c = _Controller(s.platform)..readLogs();
+    change?.call(c);
+    await s.open(c, page: s.phone ? AppPage.settings : AppPage.about);
+    if (s.phone) await s.tap(find.byKey(const ValueKey('settings-about')));
+    return c;
+  }
+
+  final check = find.byKey(const ValueKey('check-app-update'));
+  await open();
+  await s.shoot('about-window');
+  await s.shootFull('about');
+  s.scroll.jumpTo(40);
+  await s.settle();
+  s.scroll.jumpTo(30);
+  await s.shoot('about-scrolled');
+  await open((c) => c.checkingAppUpdate = true);
+  await s.shootFull('about-checking');
+  final c = await open();
+  c.showToast('已是最新版本');
+  await s.shoot('about-latest');
+
+  for (final state in const [
+    'download',
+    'downloadError',
+    'busy',
+    'opening',
+    'openPackage',
+    'openLink',
+    'restart',
+    'installing',
+    'installError',
+    'uninstall',
+    'blocked',
+  ]) {
+    final c = await open();
+    c.update(state);
+    // The button is off while an update is running: what is open stays open.
+    final busy = c.appUpdateBusy;
+    c.appUpdateBusy = false;
+    await s.settle();
+    await s.tap(check);
+    c
+      ..appUpdateBusy = busy
+      ..dismissSchemeUpdate(c.schemeUpdates.single);
+    await s.shoot(switch (state) {
+      'download' => 'about-update',
+      'blocked' => 'about-blocked',
+      _ => 'about-update-$state',
+    });
+  }
+
+  await open();
+  await s.tap(find.text('librime').last);
+  await s.load();
+  await s.shoot('about-licence');
+  if (!s.phone) {
+    // Opens the question only. Never confirm it here.
+    await open();
+    await s.tap(find.byKey(const ValueKey('uninstall-keytao')));
+    await s.shoot('about-uninstall');
+    await s.tap(find.byType(AppCheckbox));
+    await s.tap(find.text('继续'));
+    await s.shoot('about-wipe');
+    await s.tap(find.byType(AppCheckbox));
+    await s.shoot('about-wipe-sure');
+  }
+
+  await open();
+  await s.tap(find.text('全部开源许可'));
+  await s.load();
+  await s.shoot('licences-window');
+  await s.shootFull('licences');
+  if (s.size.width < 840) {
+    await s.tap(find.text('forui'));
+    await s.shoot('licences-package');
+  }
+}
+
+Future<void> _logs(Shots s) async {
+  Future<_Controller> open([
+    LogSource source = LogSource.operation,
+    void Function(_Controller c)? change,
+  ]) async {
+    final c = _Controller(s.platform)..readLogs();
+    change?.call(c);
+    await s.open(c, page: s.phone ? AppPage.settings : AppPage.about);
+    openLogs(
+      s.tester.element(find.byType(PageScaffold).first),
+      c,
+      source: source,
+    );
+    await s.settle();
+    return c;
+  }
+
+  await open();
+  await s.shoot('logs-window');
+  await s.shootFull('logs');
+  await open(LogSource.runtime);
+  await s.shootFull('logs-runtime');
+  await open(LogSource.ime);
+  await s.shootFull('logs-ime');
+  await open(LogSource.app);
+  await s.shootFull('logs-app');
+  await open(
+    LogSource.runtime,
+    (c) => c
+      ..readLogs(verbose: true)
+      ..logSettings = RuntimeLogSettingsDto(
+        enabled: true,
+        level: RuntimeLogLevelDto.verbose,
+        logDir: c.logSettings!.logDir,
+        files: c.logSettings!.files,
+        fileCount: 3,
+        totalBytes: c.logSettings!.totalBytes,
+      ),
+  );
+  await s.shootFull('logs-verbose');
+  await open(LogSource.ime, (c) => c.logsLoading = true);
+  await s.shootFull('logs-loading');
+  await open(
+    LogSource.operation,
+    (c) => c.logSettings = RuntimeLogSettingsDto(
+      enabled: false,
+      level: RuntimeLogLevelDto.info,
+      logDir: c.logSettings!.logDir,
+      files: c.logSettings!.files,
+      fileCount: 3,
+      totalBytes: c.logSettings!.totalBytes,
+    ),
+  );
+  await s.shootFull('logs-off');
+  await open(LogSource.runtime);
+  await s.tap(find.byIcon(AppIcons.trash));
+  await s.shoot('logs-clear');
+  await open();
+  await s.tap(find.byIcon(AppIcons.trash));
+  await s.shoot('logs-clear-ops');
+  await open(LogSource.operation, (c) {
+    c.operationLogs.clear();
+    c.logSettings = RuntimeLogSettingsDto(
+      enabled: true,
+      level: RuntimeLogLevelDto.info,
+      logDir: c.logSettings!.logDir,
+      files: const [],
+      fileCount: 0,
+      totalBytes: BigInt.zero,
+    );
+  });
+  await s.shootFull('logs-empty');
+}
+
+Future<void> _frame(Shots s) async {
+  Future<_Controller> open({
+    AppPage page = AppPage.settings,
+    void Function(_Controller c)? change,
+  }) async {
+    final c = _Controller(s.platform);
+    change?.call(c);
+    await s.open(c, page: page);
+    return c;
+  }
+
+  for (final page in AppPage.values) {
+    if (page == AppPage.scheme || page == AppPage.about && s.phone) continue;
+    await open(page: page);
+    await s.shoot('shell-${page == AppPage.input ? 'input' : page.id}');
+  }
+  await open(change: (c) => c.signIn());
+  await s.shoot('shell-signed-in');
+  await open();
+  s.scroll.jumpTo(48);
+  await s.shoot('shell-scrolled');
+  for (final reason in AiSubscriptionEntryReason.values) {
+    if (reason == AiSubscriptionEntryReason.general) continue;
+    await open(change: (c) => c.quota(reason));
+    await s.shoot('shell-quota-${reason.name}');
+  }
+  for (final state in const [
+    'download',
+    'downloadError',
+    'busy',
+    'openPackage',
+    'opening',
+    'openLink',
+    'restart',
+    'installing',
+    'installError',
+    'uninstall',
+  ]) {
+    await open(change: (c) => c.update(state));
+    await s.shoot('shell-update-$state');
+  }
+  await open(
+    change: (c) => c
+      ..update('download')
+      ..busy = true
+      ..installingSchemeKey = 'keytao'
+      ..installProgress = const InstallProgressDto(
+        stage: 'downloading',
+        percent: 40,
+        message: '更新中…',
+      ),
+  );
+  await s.shoot('shell-scheme-busy');
 }
 
 void main() {
-  setUpAll(() async {
-    if (!_enabled) return;
-    await _loadFonts();
-    LicenseRegistry.addLicense(_licences);
-    await Directory(_directory).create(recursive: true);
-  });
-
-  for (final (device, size, platform) in const [
-    ('phone-390', Size(390, 844), BridgePlatform.ios),
-    ('medium-700', Size(700, 860), BridgePlatform.macOs),
-    ('desktop-1200', Size(1200, 820), BridgePlatform.macOs),
-  ]) {
-    for (final brightness in Brightness.values) {
-      testWidgets('$device ${brightness.name}', (tester) async {
-        debugDisableShadows = false;
-        addTearDown(() => debugDisableShadows = true);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        final phone = platform == BridgePlatform.ios;
-
-        // Progress and skeletons never settle.
-        Future<void> settle() async {
-          for (var i = 0; i < 10; i++) {
-            await tester.pump(const Duration(milliseconds: 60));
-          }
-        }
-
-        Future<void> shoot(String page) async {
-          await settle();
-          final boundary = tester.renderObject<RenderRepaintBoundary>(
-            find.byKey(_capture),
-          );
-          await tester.runAsync(() async {
-            final image = await boundary.toImage();
-            final png = (await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!;
-            image.dispose();
-            await File('$_directory/$device-$page-${brightness.name}.png')
-                .writeAsBytes(png.buffer.asUint8List());
-          });
-        }
-
-        Future<_Controller> open({
-          AppPage page = AppPage.input,
-          double? height,
-          void Function(_Controller)? change,
-        }) async {
-          tester.view.physicalSize = Size(size.width, height ?? size.height);
-          await tester.pumpWidget(const SizedBox());
-          // Its futures belong to the zone of the test before.
-          rootBundle.clear();
-          final c = _Controller(platform);
-          addTearDown(c.dispose);
-          change?.call(c);
-          c.activePage = page == AppPage.about && phone
-              ? AppPage.settings
-              : page;
-          await tester.pumpWidget(
-            RepaintBoundary(
-              key: _capture,
-              child: KeyTaoTheme(
-                platform: platform,
-                scheme: brightness == Brightness.dark
-                    ? UiColorSchemeDto.dark
-                    : UiColorSchemeDto.light,
-                home: AppShell(controller: c),
-              ),
-            ),
-          );
-          await tester.runAsync(
-            () => precacheImage(
-              const AssetImage(logoAsset),
-              tester.element(find.byType(AppShell)),
-            ),
-          );
-          await settle();
-          if (page == AppPage.about && phone) {
-            final about = find.byKey(const ValueKey('settings-about'));
-            await tester.ensureVisible(about);
-            await settle();
-            await tester.tap(about);
-            await settle();
-          }
-          return c;
-        }
-
-        Future<void> tap(Finder finder) async {
-          await tester.ensureVisible(finder);
-          await settle();
-          await tester.tap(finder);
-        }
-
-        await open(page: AppPage.about);
-        await shoot('about');
-        final page = find
-            .descendant(
-              of: find.byType(PageScaffold).hitTestable(),
-              matching: find.byType(Scrollable),
-            )
-            .first;
-        final scroll = tester.state<ScrollableState>(page).position;
-        final full = scroll.maxScrollExtent + scroll.viewportDimension;
-        scroll.jumpTo(40);
-        await settle();
-        scroll.jumpTo(30);
-        await shoot('about-scrolled');
-        await tap(find.text('librime').last);
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 200)),
-        );
-        await shoot('about-licence');
-        await open(page: AppPage.about, height: full);
-        await shoot('about-full');
-
-        final check = find.byKey(const ValueKey('check-app-update'));
-        await open(page: AppPage.about, change: (c) => c.findUpdates());
-        await tester.tap(check);
-        await shoot('about-update-dialog');
-        await open(page: AppPage.about, change: (c) => c.failUpdate());
-        await tester.tap(check);
-        await shoot('about-update-failed-dialog');
-        await open(
-          page: AppPage.about,
-          change: (c) => c.findUpdates(uninstall: true),
-        );
-        await shoot('about-uninstall-required');
-        await tester.tap(check);
-        await shoot('about-uninstall-required-dialog');
-        if (!phone) {
-          await open(page: AppPage.about);
-          // Opens the question only. Never confirm it here.
-          await tap(find.byKey(const ValueKey('uninstall-keytao')));
-          await shoot('about-uninstall');
-        }
-
-        for (final (name, height) in [('logs', null), ('logs-full', 966.0)]) {
-          final c = await open(height: height);
-          openLogs(tester.element(find.byType(PageScaffold).first), c);
-          await shoot(name);
-        }
-
-        await open(page: AppPage.about);
-        await tap(find.text('全部开源许可'));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(seconds: 1)),
-        );
-        await shoot('licences');
-
-        await open(
-          change: (c) => c
-            ..useUpTrial()
-            ..findUpdates(),
-        );
-        await shoot('shell-banners');
-        for (final page in AppPage.values) {
-          if (page == AppPage.about || page == AppPage.scheme) continue;
-          await open(page: page);
-          await shoot('shell-${page == AppPage.input ? 'input' : page.id}');
-        }
-
-        await tester.pumpWidget(const SizedBox());
-        await tester.pump(const Duration(seconds: 5));
-        debugDisableShadows = true;
-      }, skip: !_enabled);
-    }
-  }
+  setUpAll(() => LicenseRegistry.addLicense(_licences));
+  group('about', () => shots(_about));
+  group('logs', () => shots(_logs));
+  group('frame', () => shots(_frame));
 }
