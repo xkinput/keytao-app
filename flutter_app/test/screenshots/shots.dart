@@ -49,6 +49,17 @@ const _system = '.AppleSystemUIFont';
 final _library = jsonDecode(
   File('test/fixtures/input_library.json').readAsStringSync(),
 ) as Map<String, dynamic>;
+final _standardTheme =
+    ((jsonDecode(
+              utf8.decode(
+                gzip.decode(
+                  File('test/fixtures/themes.json.gz').readAsBytesSync(),
+                ),
+              ),
+            ) as Map<String, dynamic>)['themes']
+            as List)
+        .cast<Map<String, dynamic>>()
+        .firstWhere((theme) => theme['id'] == 'keytao.standard');
 
 /// The core behind the pages. Extend it for calls that a page makes itself.
 class ShotCore implements RustLibApi {
@@ -344,14 +355,61 @@ class ShotController extends ViewController {
     required double fontSize,
     required bool systemDark,
   }) {
-    final theme = super.resolveCandidatePanelPreview(
-      colorScheme: colorScheme,
-      accentColor: accentColor,
-      cornerRadius: cornerRadius,
-      backgroundColor: backgroundColor,
-      fontSize: fontSize,
-      systemDark: systemDark,
-    );
+    previewAccent = accentColor;
+    final dark =
+        colorScheme == UiColorSchemeDto.dark ||
+        (colorScheme == UiColorSchemeDto.auto && systemDark);
+    final theme = jsonDecode(
+      jsonEncode(_standardTheme[dark ? 'dark' : 'light']),
+    ) as Map<String, dynamic>;
+    (theme['ui'] as Map<String, dynamic>)['colorScheme'] = colorScheme.name;
+    final accent = int.parse(accentColor.substring(1, 7), radix: 16);
+    theme['ui']['accentColor'] = {
+      'red': (accent >> 16) & 255,
+      'green': (accent >> 8) & 255,
+      'blue': accent & 255,
+      'alpha': 255,
+    };
+    if (cornerRadius != null) {
+      final radius = cornerRadius.clamp(0, 28).toDouble();
+      theme['panel']['cornerRadius'] = radius;
+      theme['mobile']['keyboard']['key']['cornerRadius'] = radius / 2;
+    }
+    if (backgroundColor.isNotEmpty) {
+      final rgb = int.parse(backgroundColor.substring(1, 7), radix: 16);
+      final background = theme['panel']['background'] as Map<String, dynamic>;
+      background['red'] = (rgb >> 16) & 255;
+      background['green'] = (rgb >> 8) & 255;
+      background['blue'] = rgb & 255;
+    }
+    final baseSize = (theme['font']['size'] as num).toDouble();
+    final scale = fontSize / baseSize;
+    if ((scale - 1).abs() > 0.001) {
+      final font = theme['font'] as Map<String, dynamic>;
+      font['size'] = fontSize;
+      for (final field in ['labelSize', 'commentSize', 'preeditSize']) {
+        font[field] = (font[field] as num) * scale;
+      }
+      for (final entry in {
+        'panel': [
+          'paddingX',
+          'paddingY',
+          'paddingTop',
+          'paddingRight',
+          'paddingBottom',
+          'paddingLeft',
+          'gap',
+          'preeditGap',
+        ],
+        'candidate': ['paddingX', 'paddingY', 'inlineGap', 'minHeight'],
+        'navigation': ['buttonSize'],
+      }.entries) {
+        final section = theme[entry.key] as Map<String, dynamic>;
+        for (final field in entry.value) {
+          section[field] = (section[field] as num) * scale;
+        }
+      }
+    }
     // Tests have no system font: a theme without its own shows squares.
     if (!isMobile) theme['font']['effectiveFamily'] ??= _system;
     return theme;
