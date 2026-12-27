@@ -1046,7 +1046,7 @@ void main() {
       // While deletion 1 is writing, delete 共词 and switch to xmjd.
       await tester.tap(find.bySemanticsLabel('删除 共词'));
       await tester.pump();
-      await pick(tester, '方案', '星猫键道 · 顶功');
+      await pick(tester, '方案', '星猫键道·顶功');
       await tester.pump();
 
       core.deleteGate!.complete();
@@ -1259,7 +1259,7 @@ void main() {
           } else if (action == 6) {
             // Switch scheme while undo/write may be pending.
             final next = currentScheme == 'keytao' ? 'xmjd' : 'keytao';
-            final nextLabel = next == 'keytao' ? '键道6' : '星猫键道 · 顶功';
+            final nextLabel = next == 'keytao' ? '键道6' : '星猫键道·顶功';
             if (undoable != null) {
               queued.add(undoable);
               undoable = null;
