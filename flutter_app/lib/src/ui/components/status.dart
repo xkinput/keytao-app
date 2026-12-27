@@ -221,15 +221,13 @@ class NoticeBanner extends StatelessWidget {
         ?child,
       ],
     );
-    final actionSlop = rowSlop(context, actions);
-    final dismissSlop = onDismiss == null ? 0.0 : touchSlop(context).left;
     return Semantics(
       container: true,
       liveRegion: true,
       child: Container(
         padding: EdgeInsets.only(
           left: AppSpace.s16,
-          right: onDismiss == null ? AppSpace.s16 : AppSpace.s8 - dismissSlop,
+          right: onDismiss == null ? AppSpace.s16 : AppSpace.s8,
         ),
         decoration: AppDecoration(
           color: fill,
@@ -246,10 +244,37 @@ class NoticeBanner extends StatelessWidget {
             spacing: AppSpace.s12,
             children: [
               Expanded(
-                child: _body(
-                  Icon(icon ?? symbol, size: AppIconSize.normal, color: ink),
-                  text,
-                  actionSlop,
+                child: ConstrainedBox(
+                  // `.k-banner` keeps its icon and title at top 12 even when
+                  // the centred desktop close button makes a one-line banner
+                  // 48 px tall (`base.css:302, 306, 419`).
+                  constraints: BoxConstraints(
+                    minHeight:
+                        onDismiss != null && !AppDensity.of(context).isTouch
+                        ? 48
+                        : 0,
+                  ),
+                  child: Align(
+                    alignment: AlignmentDirectional.topStart,
+                    heightFactor: 1,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: AppSpace.s12,
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: AppSpace.s12,
+                        children: [
+                          Icon(
+                            icon ?? symbol,
+                            size: AppIconSize.normal,
+                            color: ink,
+                          ),
+                          Expanded(child: _content(text)),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
               if (onDismiss case final onDismiss?)
@@ -273,87 +298,42 @@ class NoticeBanner extends StatelessWidget {
     );
   }
 
-  Widget _body(Widget leadingIcon, Widget text, double actionSlop) =>
-      LayoutBuilder(
-        builder: (context, constraints) {
-          if (actions.isEmpty) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: AppSpace.s12),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: AppSpace.s12,
-                children: [
-                  leadingIcon,
-                  Expanded(child: text),
-                ],
-              ),
-            );
-          }
-          final bar = ActionBar(children: actions);
-          final touch = AppDensity.of(context).isTouch;
-          // As wide as a Chinese character.
-          final em = MediaQuery.textScalerOf(context).scale(14);
-          var room = 200.0 + AppSpace.s8;
-          for (final action in actions) {
-            room += action is AppButton
-                ? AppSpace.s8 +
-                      em * action.label.length +
-                      (touch ? 32 : 24) +
-                      (action.icon == null
-                          ? 0
-                          : touch
-                          ? 28
-                          : 24)
-                : 76;
-          }
-          // The text keeps 200 (after leadingIcon + s12 gap).
-          final beside =
-              constraints.maxWidth - AppIconSize.normal - AppSpace.s12 >= room;
-          return Padding(
-            padding: EdgeInsets.only(
-              top: beside ? AppSpace.s12 - actionSlop : AppSpace.s12,
-              bottom: AppSpace.s12 - actionSlop,
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: AppSpace.s12,
+  Widget _content(Widget text) => LayoutBuilder(
+    builder: (context, constraints) {
+      if (actions.isEmpty) return text;
+      final bar = ActionBar(children: actions);
+      final touch = AppDensity.of(context).isTouch;
+      // As wide as a Chinese character.
+      final em = MediaQuery.textScalerOf(context).scale(14);
+      var room = 200.0 + AppSpace.s8;
+      for (final action in actions) {
+        room += action is AppButton
+            ? AppSpace.s8 +
+                  em * action.label.length +
+                  (touch ? 32 : 24) +
+                  (action.icon == null
+                      ? 0
+                      : touch
+                      ? 28
+                      : 24)
+            : 76;
+      }
+      // The text keeps 200.
+      return constraints.maxWidth >= room
+          ? Row(
+              spacing: AppSpace.s16,
               children: [
-                if (beside && actionSlop > 0)
-                  Padding(
-                    padding: EdgeInsets.symmetric(vertical: actionSlop),
-                    child: leadingIcon,
-                  )
-                else
-                  leadingIcon,
-                Expanded(
-                  child: beside
-                      ? Row(
-                          spacing: AppSpace.s16,
-                          children: [
-                            Expanded(
-                              child: actionSlop > 0
-                                  ? Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        vertical: actionSlop,
-                                      ),
-                                      child: text,
-                                    )
-                                  : text,
-                            ),
-                            bar,
-                          ],
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          spacing: AppSpace.s8 - actionSlop,
-                          children: [text, bar],
-                        ),
-                ),
+                Expanded(child: text),
+                bar,
               ],
-            ),
-          );
-        },
-      );
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: AppSpace.s8,
+              children: [text, bar],
+            );
+    },
+  );
 }
 
 /// What a list shows when it has nothing.
@@ -445,9 +425,17 @@ class Skeleton extends StatelessWidget {
 
 /// Work with a name. [value] is 0 to 1, or null while the end is unknown.
 class AppProgress extends StatelessWidget {
-  const AppProgress({super.key, required this.label, this.value});
+  const AppProgress({
+    super.key,
+    required this.label,
+    this.value,
+    this.gap = AppSpace.s8,
+  });
   final String label;
   final double? value;
+
+  /// Space between the label row and the bar (4 in compact rows).
+  final double gap;
 
   @override
   Widget build(BuildContext context) {
@@ -465,7 +453,7 @@ class AppProgress extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s8,
+          spacing: gap,
           children: [
             Row(
               spacing: AppSpace.s12,

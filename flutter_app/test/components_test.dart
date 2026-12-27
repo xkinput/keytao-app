@@ -8,6 +8,7 @@ import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/components/surface.dart' show FloatingSurface;
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -318,6 +319,7 @@ void main() {
     });
 
     testWidgets('select on a phone opens a sheet', (tester) async {
+      final handle = tester.ensureSemantics();
       window(tester, const Size(390, 844));
       var value = 6;
       await show(
@@ -332,8 +334,13 @@ void main() {
           ),
         ),
       );
-      expect(tester.getSize(find.byType(AppSelect<int>)).height, 48);
-      await tester.tap(find.text('6 个'));
+      final box = tester.getRect(find.byType(AppSelect<int>));
+      expect(box.height, 44);
+      expect(
+        tester.getSemantics(find.byType(AppSelect<int>)).rect.height,
+        greaterThanOrEqualTo(44),
+      );
+      await tester.tapAt(box.topCenter + const Offset(0, .5));
       await tester.pumpAndSettle();
       expect(find.text('候选个数'), findsOneWidget);
       expect(
@@ -344,6 +351,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(value, 4);
       expect(find.byType(DialogPane), findsNothing);
+      handle.dispose();
     });
 
     testWidgets('slider', (tester) async {
@@ -500,7 +508,9 @@ void main() {
     handle.dispose();
   });
 
-  testWidgets('a slider that is off is dim as a whole', (tester) async {
+  testWidgets('a disabled slider dims its track and keeps label and value ink', (
+    tester,
+  ) async {
     await show(
       tester,
       const SizedBox(
@@ -514,10 +524,16 @@ void main() {
         ),
       ),
     );
-    final off = AppPalette.of(tester.element(find.text('字号'))).unselected;
-    for (final text in ['字号', '12']) {
-      expect(tester.widget<Text>(find.text(text)).style!.color, off);
-    }
+    final palette = AppPalette.of(tester.element(find.text('字号')));
+    expect(tester.widget<Text>(find.text('字号')).style!.color, palette.ink);
+    expect(
+      tester.widget<Text>(find.text('12')).style!.color,
+      palette.mutedControl,
+    );
+    final opacity = tester.widget<Opacity>(
+      find.ancestor(of: find.byType(Slider), matching: find.byType(Opacity)),
+    );
+    expect(opacity.opacity, .4);
   });
 
   testWidgets('a switch keeps the keyboard focus while it is saved', (
@@ -794,7 +810,11 @@ void main() {
     final chosen = <String>[];
     final dragged = <double>[];
     final search = AppSearchField(label: '搜索', controller: empty);
-    final found = AppSearchField(label: '搜索结果', controller: filled);
+    final found = AppSearchField(
+      label: '搜索结果',
+      controller: filled,
+      clearButton: true,
+    );
     final field = AppTextField(
       label: '名称',
       hideLabel: true,
@@ -840,25 +860,51 @@ void main() {
         ),
       ),
     );
-    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
     Rect box(Widget of) => tester.getRect(find.byWidget(of));
-    expect(box(search).height, 48);
-    // The button that empties it moves nothing.
-    expect(box(found).height, 48);
-    expect(box(field).height, 48);
-    expect(box(segments).height, 48);
+    expect(box(search).height, 44);
+    // Trailing controls sit inside the 1 px top and bottom borders (44 + 2 = 46).
+    expect(box(found).height, 46);
+    expect(box(field).height, 46);
+    expect(box(segments).height, 44);
     for (final control in rest) {
-      expect(box(control).height, greaterThanOrEqualTo(48));
+      expect(box(control).height, greaterThanOrEqualTo(44));
     }
 
-    // The first and the last line of the 48 work as well.
-    for (final (dy, name) in [(1.0, 'b'), (47.0, 'b')]) {
+    // Every control's owning semantics node is at least 44x44 on Android.
+    for (final (name, finder) in <(String, Finder)>[
+      ('search', find.byWidget(search)),
+      ('found', find.byWidget(found)),
+      ('found-clear', find.bySemanticsLabel('清除搜索')),
+      ('field', find.byWidget(field)),
+      ('field-clear', find.bySemanticsLabel('清除')),
+      ('segment-a', find.bySemanticsLabel('横排')),
+      ('segment-b', find.bySemanticsLabel('竖排')),
+      ('slider', find.byWidget(slider)),
+      for (final control in rest)
+        ('${control.runtimeType}', find.byWidget(control)),
+    ]) {
+      final node = tester.getSemantics(finder);
+      expect(
+        node.rect.width,
+        greaterThanOrEqualTo(44),
+        reason: '$name semantics width (rect=${node.rect})',
+      );
+      expect(
+        node.rect.height,
+        greaterThanOrEqualTo(44),
+        reason: '$name semantics height (rect=${node.rect})',
+      );
+    }
+
+    // Taps inside the drawn 44 px area work; nothing outside reacts.
+    for (final (dy, name) in [(.5, 'b'), (43.5, 'b')]) {
       final place = tester.getRect(find.bySemanticsLabel('竖排'));
       await tester.tapAt(Offset(place.center.dx, box(segments).top + dy));
       expect(chosen.last, name);
     }
     expect(chosen, hasLength(2));
-    for (final (field, dy) in [(search, 1.0), (found, 47.0)]) {
+    for (final (field, dy) in [(search, .5), (found, 43.5)]) {
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pump();
       await tester.tapAt(box(field).topCenter + Offset(0, dy));
@@ -877,8 +923,8 @@ void main() {
       );
     }
     final track = tester.getRect(find.byType(Slider));
-    expect(track.height, 48);
-    await tester.tapAt(track.topRight + const Offset(-1, 1));
+    expect(track.height, 44);
+    await tester.tapAt(track.topRight + const Offset(-1, .5));
     expect(dragged.last, 32);
     await tester.pumpAndSettle();
     handle.dispose();
@@ -1818,7 +1864,12 @@ void main() {
     final told = <String>[];
     await show(
       tester,
-      AppSearchField(label: '搜索', controller: text, onChanged: told.add),
+      AppSearchField(
+        label: '搜索',
+        controller: text,
+        clearButton: true,
+        onChanged: told.add,
+      ),
     );
     await tester.tap(find.byType(EditableText));
     text.selection = const TextSelection.collapsed(offset: 0);
@@ -2055,7 +2106,7 @@ void main() {
     for (final (platform, expectedSingleTop) in const [
       (BridgePlatform.macOs, 6.0),
       (BridgePlatform.ios, 10.0),
-      (BridgePlatform.android, 12.0),
+      (BridgePlatform.android, 10.0),
     ]) {
       final single = TextEditingController();
       final multi = TextEditingController();
@@ -2117,11 +2168,22 @@ void main() {
           .widget<TextField>(find.byType(TextField).at(2))
           .decoration!;
       expect(disabledDec.fillColor, const Color(0x00000000));
-      final disabledBorder = (disabledDec.border! as WidgetStateInputBorder)
-          .resolve({WidgetState.disabled});
+      final disabledBox = tester.widget<DecoratedBox>(
+        find
+            .ancestor(
+              of: find.byType(FTextField).at(2),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      final appDec = disabledBox.decoration as AppDecoration;
       expect(
-        disabledBorder.borderSide.color,
+        appDec.border,
         AppPalette.of(tester.element(find.byType(TextField).at(2))).line,
+      );
+      expect(
+        appDec.radius,
+        platform == BridgePlatform.macOs ? AppRadius.sm : AppRadius.md,
       );
     }
   });
@@ -2129,7 +2191,9 @@ void main() {
   testWidgets('android preview stage keeps content height with play button', (
     tester,
   ) async {
-    Future<({Rect stage, Rect dots, Rect icon, Size button})> measure(
+    final handle = tester.ensureSemantics();
+    var played = 0;
+    Future<({Rect stage, Rect dots, Rect icon, Rect button})> measure(
       BridgePlatform platform,
     ) async {
       await show(
@@ -2143,7 +2207,7 @@ void main() {
               AppIconButton(
                 AppIcons.playerPlay,
                 label: '播放下一步',
-                onPress: () {},
+                onPress: () => played++,
               ),
             ],
             child: const SizedBox(width: 390, height: 268),
@@ -2158,13 +2222,20 @@ void main() {
           ),
         ),
         icon: tester.getRect(find.byIcon(AppIcons.playerPlay)),
-        button: tester.getSize(find.byType(AppIconButton)),
+        button: tester.getRect(find.byType(AppIconButton)),
       );
     }
 
     final ios = await measure(BridgePlatform.ios);
     final android = await measure(BridgePlatform.android);
-    expect(android.button, const Size(48, 48));
+    expect(android.button.size, const Size(44, 44));
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('播放下一步')).rect.size,
+      const Size(44, 44),
+    );
+    await tester.tapAt(android.button.topRight + const Offset(-.5, .5));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(played, 1);
     expect(android.dots.top - android.stage.top, ios.dots.top - ios.stage.top);
     expect(android.dots.height, ios.dots.height);
     expect(android.dots.height, 242);
@@ -2172,6 +2243,7 @@ void main() {
       android.icon.topLeft - android.stage.topLeft,
       ios.icon.topLeft - ios.stage.topLeft,
     );
+    handle.dispose();
   });
 
   testWidgets('non-sticky preview stage uses page muted colour in both modes', (
@@ -2279,7 +2351,7 @@ void main() {
     await open;
     expect(find.byType(DialogPane), findsNothing);
 
-    // Android sheet: 48 px touch target, visual box at top 14 / right 4.
+    // Android sheet: 44 px layout, touch target and semantics, matching iOS.
     window(tester, const Size(390, 844));
     await show(
       tester,
@@ -2291,12 +2363,16 @@ void main() {
         },
       ),
     );
+    var sheetClosed = 0;
     open = showAppDialog<void>(
       host,
       builder: (context) => DialogPane(
         title: 'KeyTao AI 订阅',
         subtitle: '查看当前计划、剩余额度与升级选项。',
-        onClose: () => Navigator.pop(context),
+        onClose: () {
+          sheetClosed++;
+          Navigator.pop(context);
+        },
         child: const Text('正文'),
       ),
     );
@@ -2307,13 +2383,18 @@ void main() {
     final sheetClose = tester.getRect(find.byType(AppIconButton));
     final sheetIcon = tester.getRect(find.byIcon(AppIcons.x));
     expect(sheetSubtitle.top - sheetTitle.bottom, closeTo(AppSpace.s4, .5));
-    expect(sheetClose.size, const Size(48, 48));
+    expect(sheetClose.size, const Size(44, 44));
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('关闭')).rect.size,
+      const Size(44, 44),
+    );
     expect(sheetIcon.top - sheet.top, closeTo(26, .5));
     expect(sheet.right - sheetIcon.right, closeTo(16, .5));
-    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-    Navigator.pop(host);
+    await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+    await tester.tapAt(sheetClose.topRight + const Offset(-.5, .5));
     await tester.pumpAndSettle();
     await open;
+    expect(sheetClosed, 1);
     handle.dispose();
   });
 
@@ -2420,118 +2501,81 @@ void main() {
   testWidgets(
     'android preview stage keeps prototype gaps for every control mix',
     (tester) async {
-      Rect drawnRect(
-        Finder finder, {
-        required bool hasSideSlop,
-        required bool android,
-      }) {
-        final box = tester.getRect(finder);
-        if (!android) return box;
-        return Rect.fromLTRB(
-          box.left + (hasSideSlop ? 2 : 0),
-          box.top + 2,
-          box.right - (hasSideSlop ? 2 : 0),
-          box.bottom - 2,
-        );
-      }
-
-      final cases = <String, (List<Widget> Function(), List<bool>)>{
-        'button + segmented': (
-          () => [
-            AppButton('主键', iconEnd: AppIcons.chevronDown, onPress: () {}),
-            Segmented<bool>(
-              label: '语言',
-              options: const {false: '中文', true: '英文'},
-              value: false,
-              onChanged: (_) {},
+      final cases = <String, List<Widget> Function()>{
+        'button + segmented': () => [
+          AppButton('主键', iconEnd: AppIcons.chevronDown, onPress: () {}),
+          Segmented<bool>(
+            label: '语言',
+            options: const {false: '中文', true: '英文'},
+            value: false,
+            onChanged: (_) {},
+          ),
+        ],
+        'button + select': () => [
+          AppButton('主键', onPress: () {}),
+          AppSelect<int>(
+            label: '分类',
+            options: const {0: '常规'},
+            value: 0,
+            onChanged: (_) {},
+          ),
+        ],
+        'icon + icon': () => [
+          AppIconButton(AppIcons.moon, label: '深色', onPress: () {}),
+          AppIconButton(AppIcons.book, label: '助记', onPress: () {}),
+        ],
+        'icon + segmented': () => [
+          AppIconButton(AppIcons.playerPlay, label: '试按', onPress: () {}),
+          Segmented<bool>(
+            label: '语言',
+            options: const {false: '中文', true: '英文'},
+            value: false,
+            onChanged: (_) {},
+          ),
+        ],
+        'theme editor (icon + select)': () => [
+          AppIconButton(AppIcons.playerPlay, label: '试按', onPress: () {}),
+          AppSelect<int>(
+            label: '分类',
+            options: const {0: '背景与外观'},
+            value: 0,
+            onChanged: (_) {},
+          ),
+        ],
+        'keyboard editor (button + segmented + menu)': () => [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 112),
+            child: AppButton(
+              '主键',
+              iconEnd: AppIcons.chevronDown,
+              onPress: () {},
             ),
-          ],
-          [false, false],
-        ),
-        'button + select': (
-          () => [
-            AppButton('主键', onPress: () {}),
-            AppSelect<int>(
-              label: '分类',
-              options: const {0: '常规'},
-              value: 0,
-              onChanged: (_) {},
-            ),
-          ],
-          [false, false],
-        ),
-        'icon + icon': (
-          () => [
-            AppIconButton(AppIcons.moon, label: '深色', onPress: () {}),
-            AppIconButton(AppIcons.book, label: '助记', onPress: () {}),
-          ],
-          [true, true],
-        ),
-        'icon + segmented': (
-          () => [
-            AppIconButton(AppIcons.playerPlay, label: '试按', onPress: () {}),
-            Segmented<bool>(
-              label: '语言',
-              options: const {false: '中文', true: '英文'},
-              value: false,
-              onChanged: (_) {},
-            ),
-          ],
-          [true, false],
-        ),
-        'theme editor (icon + select)': (
-          () => [
-            AppIconButton(AppIcons.playerPlay, label: '试按', onPress: () {}),
-            AppSelect<int>(
-              label: '分类',
-              options: const {0: '背景与外观'},
-              value: 0,
-              onChanged: (_) {},
-            ),
-          ],
-          [true, false],
-        ),
-        'keyboard editor (button + segmented + menu)': (
-          () => [
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 112),
-              child: AppButton(
-                '主键',
-                iconEnd: AppIcons.chevronDown,
-                onPress: () {},
-              ),
-            ),
-            Segmented<bool>(
-              label: '语言',
-              options: const {false: '中文', true: '英文'},
-              value: false,
-              onChanged: (_) {},
-            ),
-            AppMenuButton(
-              icon: AppIcons.adjustmentsHorizontal,
-              label: '预览选项',
-              groups: [
-                [MenuEntry('深色', onPress: () {})],
-              ],
-            ),
-          ],
-          [false, false, true],
-        ),
-        'skin switched (select)': (
-          () => [
-            AppSelect<int>(
-              label: '预览内容',
-              options: const {0: '候选框'},
-              value: 0,
-              onChanged: (_) {},
-            ),
-          ],
-          [false],
-        ),
+          ),
+          Segmented<bool>(
+            label: '语言',
+            options: const {false: '中文', true: '英文'},
+            value: false,
+            onChanged: (_) {},
+          ),
+          AppMenuButton(
+            icon: AppIcons.adjustmentsHorizontal,
+            label: '预览选项',
+            groups: [
+              [MenuEntry('深色', onPress: () {})],
+            ],
+          ),
+        ],
+        'skin switched (select)': () => [
+          AppSelect<int>(
+            label: '预览内容',
+            options: const {0: '候选框'},
+            value: 0,
+            onChanged: (_) {},
+          ),
+        ],
       };
 
-      for (final MapEntry(key: name, value: (buildControls, sideSlops))
-          in cases.entries) {
+      for (final MapEntry(key: name, value: buildControls) in cases.entries) {
         Future<({Rect stage, Rect dots, List<Rect> controls})> measure(
           BridgePlatform platform,
         ) async {
@@ -2548,7 +2592,6 @@ void main() {
               ),
             ),
           );
-          final android = platform == BridgePlatform.android;
           return (
             stage: tester.getRect(find.byType(PreviewStage)),
             dots: tester.getRect(
@@ -2557,12 +2600,8 @@ void main() {
               ),
             ),
             controls: [
-              for (var i = 0; i < controls.length; i++)
-                drawnRect(
-                  find.byWidget(controls[i]),
-                  hasSideSlop: sideSlops[i],
-                  android: android,
-                ),
+              for (final control in controls)
+                tester.getRect(find.byWidget(control)),
             ],
           );
         }
@@ -2738,17 +2777,6 @@ void main() {
   testWidgets(
     'Android button touch slop does not shift headers, cards, banners or sheets',
     (tester) async {
-      Rect drawn(Finder f, {bool sideSlop = false, required bool android}) {
-        final r = tester.getRect(f);
-        if (!android) return r;
-        return Rect.fromLTRB(
-          r.left + (sideSlop ? 2 : 0),
-          r.top + 2,
-          r.right - (sideSlop ? 2 : 0),
-          r.bottom - 2,
-        );
-      }
-
       Future<
         ({
           double sectionHeight,
@@ -2767,7 +2795,6 @@ void main() {
       >
       measure(BridgePlatform platform) async {
         window(tester, const Size(390, 844));
-        final android = platform == BridgePlatform.android;
         late BuildContext host;
         await show(
           tester,
@@ -2845,9 +2872,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        if (android) {
-          await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-        }
+        await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
         final section = tester.getRect(find.byType(PageSection));
         final banner = tester.getRect(find.byType(NoticeBanner));
         final card = tester.getRect(find.byType(AppCard));
@@ -2862,10 +2887,9 @@ void main() {
               ),
             )
             .shift(-section.topLeft);
-        final bannerBtn = drawn(
-          find.byKey(const ValueKey('banner-btn')),
-          android: android,
-        ).shift(-banner.topLeft);
+        final bannerBtn = tester
+            .getRect(find.byKey(const ValueKey('banner-btn')))
+            .shift(-banner.topLeft);
         final cardIcon = tester
             .getRect(
               find.descendant(
@@ -2874,14 +2898,12 @@ void main() {
               ),
             )
             .shift(-card.topLeft);
-        final cardBtn1 = drawn(
-          find.byKey(const ValueKey('card-btn-1')),
-          android: android,
-        ).shift(-card.topLeft);
-        final cardBtn2 = drawn(
-          find.byKey(const ValueKey('card-btn-2')),
-          android: android,
-        ).shift(-card.topLeft);
+        final cardBtn1 = tester
+            .getRect(find.byKey(const ValueKey('card-btn-1')))
+            .shift(-card.topLeft);
+        final cardBtn2 = tester
+            .getRect(find.byKey(const ValueKey('card-btn-2')))
+            .shift(-card.topLeft);
         final cardActionIcon = tester
             .getRect(
               find.descendant(
@@ -2907,10 +2929,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         final sheet = tester.getRect(find.byType(DialogPane));
-        final sheetBtn = drawn(
-          find.byKey(const ValueKey('sheet-cancel')),
-          android: android,
-        ).shift(-sheet.topLeft);
+        final sheetBtn = tester
+            .getRect(find.byKey(const ValueKey('sheet-cancel')))
+            .shift(-sheet.topLeft);
         Navigator.pop(host);
         await tester.pumpAndSettle();
         await open;
@@ -3114,4 +3135,718 @@ void main() {
       expect(picked, isEmpty);
     },
   );
+
+  group('Android 44 px touch targets without probing', () {
+    testWidgets(
+      'nothing outside drawn controls reacts, lists scroll flush below buttons, and tooltips meet 44x44',
+      (tester) async {
+        final handle = tester.ensureSemantics();
+        window(tester, const Size(390, 844));
+
+        // Finding 1: two buttons 2 px apart — tapping in the 2 px gap hits neither.
+        var a = 0, b = 0;
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 2,
+            children: [
+              AppIconButton(
+                AppIcons.plus,
+                key: const ValueKey('gap-a'),
+                label: '甲',
+                onPress: () => a++,
+              ),
+              AppIconButton(
+                AppIcons.minus,
+                key: const ValueKey('gap-b'),
+                label: '乙',
+                onPress: () => b++,
+              ),
+            ],
+          ),
+        );
+        final ra = tester.getRect(find.byKey(const ValueKey('gap-a')));
+        final rb = tester.getRect(find.byKey(const ValueKey('gap-b')));
+        await tester.tapAt(Offset(rb.left - 0.5, rb.center.dy));
+        await tester.tapAt(Offset(ra.right + 0.5, ra.center.dy));
+        expect((a, b), (0, 0));
+
+        // Finding 2: control behind a covering surface does not react to taps inside the cover.
+        var behind = 0;
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          SizedBox(
+            width: 200,
+            height: 120,
+            child: Stack(
+              children: [
+                Positioned(
+                  left: 20,
+                  top: 40,
+                  child: AppButton(
+                    '后面',
+                    key: const ValueKey('covered-btn'),
+                    onPress: () => behind++,
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: 52,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {},
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        final covered = tester.getRect(find.byKey(const ValueKey('covered-btn')));
+        await tester.tapAt(Offset(covered.center.dx, covered.top + 11));
+        expect(behind, 0);
+
+        // Finding 3: a ListView flush below a button scrolls from 1.5 px inside its top.
+        var btnTaps = 0;
+        final scroller = ScrollController();
+        addTearDown(scroller.dispose);
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          SizedBox(
+            width: 358,
+            height: 240,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AppButton(
+                  '上方按钮',
+                  key: const ValueKey('above-list'),
+                  onPress: () => btnTaps++,
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scroller,
+                    children: const [SizedBox(height: 600)],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        final above = tester.getRect(find.byKey(const ValueKey('above-list')));
+        await tester.dragFrom(
+          Offset(above.center.dx, above.bottom + 1.5),
+          const Offset(0, -100),
+        );
+        await tester.pumpAndSettle();
+        expect(scroller.offset, greaterThan(40));
+        expect(btnTaps, 0);
+
+        // Findings 4 & 5: FTooltip around AppButton and tightly clipped AppIconButton meet 44x44.
+        await show(
+          tester,
+          platform: BridgePlatform.android,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s8,
+            children: [
+              FTooltip(
+                tipBuilder: (context, _) => const Text('在 GitHub 点 Star'),
+                child: AppButton(
+                  'Star',
+                  icon: AppIcons.star,
+                  onPress: () {},
+                ),
+              ),
+              ClipRect(
+                child: SizedBox.square(
+                  dimension: 44,
+                  child: AppIconButton(
+                    AppIcons.refresh,
+                    label: '裁剪刷新',
+                    onPress: () {},
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+        await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+        expect(
+          tester.getSemantics(find.byType(AppButton)).rect.height,
+          greaterThanOrEqualTo(44),
+        );
+        handle.dispose();
+      },
+    );
+
+    testWidgets(
+      'Round 2 geometry scenarios and PreviewStage.controlSpacing match iOS on Android',
+      (tester) async {
+        Future<
+          ({
+            double barHeight,
+            double bannerHeight,
+            double bannerXTop,
+            double logHeaderHeight,
+            double logIconGap,
+            double wrappedChipTop,
+            double wrappedBarHeight,
+            double tabletDialogHeight,
+            double tabletBtnTop,
+            double stageGap8,
+          })
+        >
+        measure(BridgePlatform platform) async {
+          window(tester, const Size(390, 844));
+          await show(
+            tester,
+            platform: platform,
+            SizedBox(
+              width: 358,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s8,
+                  children: [
+                    ActionBar(
+                      key: const ValueKey('standalone-bar'),
+                      children: [AppButton('检查更新', onPress: () {})],
+                    ),
+                    NoticeBanner(
+                      key: const ValueKey('dismiss-banner'),
+                      title: '一句话提示',
+                      onDismiss: () {},
+                    ),
+                    SectionHeader(
+                      key: const ValueKey('log-header'),
+                      title: '运行日志',
+                      minHeight: 44,
+                      trailing: [
+                        Transform.translate(
+                          offset: const Offset(4, 0),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              AppIconButton(
+                                AppIcons.refresh,
+                                key: const ValueKey('log-a'),
+                                label: '刷新',
+                                onPress: () {},
+                              ),
+                              AppIconButton(
+                                AppIcons.trash,
+                                key: const ValueKey('log-b'),
+                                label: '清空',
+                                onPress: () {},
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    SizedBox(
+                      width: 358,
+                      child: ActionBar(
+                        key: const ValueKey('dict-filters'),
+                        children: [
+                          AppSelect<String>(
+                            label: '来源',
+                            options: const {'a': 'keytao.cizu.extended'},
+                            value: 'a',
+                            onChanged: (_) {},
+                          ),
+                          AppFilterChip(
+                            label: '仅重码',
+                            selected: false,
+                            onChanged: (_) {},
+                          ),
+                          AppFilterChip(
+                            key: const ValueKey('dict-chip'),
+                            label: '仅已修改',
+                            selected: false,
+                            onChanged: (_) {},
+                          ),
+                        ],
+                      ),
+                    ),
+                    PreviewStage.keyboard(
+                      label: '实时预览',
+                      controlSpacing: AppSpace.s8,
+                      controls: [
+                        AppButton(
+                          '主键盘',
+                          key: const ValueKey('stage-layer'),
+                          onPress: () {},
+                        ),
+                        Segmented<bool>(
+                          key: const ValueKey('stage-lang'),
+                          label: '语言',
+                          options: const {false: '中文', true: '英文'},
+                          value: false,
+                          onChanged: (_) {},
+                        ),
+                      ],
+                      child: const SizedBox(width: 390, height: 268),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+          final barHeight = tester
+              .getSize(find.byKey(const ValueKey('standalone-bar')))
+              .height;
+          final banner = tester.getRect(
+            find.byKey(const ValueKey('dismiss-banner')),
+          );
+          final bannerXTop = tester.getRect(find.byIcon(AppIcons.x)).top - banner.top;
+          final logHeaderHeight = tester
+              .getSize(find.byKey(const ValueKey('log-header')))
+              .height;
+          final logIconGap =
+              tester.getRect(find.byKey(const ValueKey('log-b'))).left -
+              tester.getRect(find.byKey(const ValueKey('log-a'))).left;
+          final dictBar = tester.getRect(
+            find.byKey(const ValueKey('dict-filters')),
+          );
+          final wrappedChipTop =
+              tester.getRect(find.byKey(const ValueKey('dict-chip'))).top -
+              dictBar.top;
+          final stageGap8 =
+              tester.getRect(find.byKey(const ValueKey('stage-lang'))).left -
+              tester.getRect(find.byKey(const ValueKey('stage-layer'))).right;
+
+          // Tablet 900 DialogPane with Row(actions) as in account_pane.dart:56.
+          window(tester, const Size(900, 700));
+          late BuildContext host;
+          await show(
+            tester,
+            platform: platform,
+            Builder(
+              builder: (context) {
+                host = context;
+                return const SizedBox();
+              },
+            ),
+          );
+          final open = showAppDialog<void>(
+            host,
+            builder: (context) => DialogPane(
+              title: '我的',
+              actions: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    AppButton(
+                      '退出登录',
+                      key: const ValueKey('tab-logout'),
+                      rank: ButtonRank.danger,
+                      onPress: () {},
+                    ),
+                    AppButton('关闭', onPress: () => Navigator.pop(context)),
+                  ],
+                ),
+              ],
+              child: const SizedBox(height: 60),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final dialog = tester.getRect(find.byType(DialogPane));
+          final btnTop =
+              tester.getRect(find.byKey(const ValueKey('tab-logout'))).top -
+              dialog.top;
+          Navigator.pop(host);
+          await tester.pumpAndSettle();
+          await open;
+
+          return (
+            barHeight: barHeight,
+            bannerHeight: banner.height,
+            bannerXTop: bannerXTop,
+            logHeaderHeight: logHeaderHeight,
+            logIconGap: logIconGap,
+            wrappedChipTop: wrappedChipTop,
+            wrappedBarHeight: dictBar.height,
+            tabletDialogHeight: dialog.height,
+            tabletBtnTop: btnTop,
+            stageGap8: stageGap8,
+          );
+        }
+
+        final ios = await measure(BridgePlatform.ios);
+        final android = await measure(BridgePlatform.android);
+        expect(android.barHeight, ios.barHeight);
+        expect(android.barHeight, 44);
+        expect(android.bannerHeight, ios.bannerHeight);
+        expect(android.bannerHeight, 46);
+        expect(android.bannerXTop, ios.bannerXTop);
+        expect(android.logHeaderHeight, ios.logHeaderHeight);
+        expect(android.logHeaderHeight, 44);
+        expect(android.logIconGap, ios.logIconGap);
+        expect(android.logIconGap, 44);
+        expect(android.wrappedChipTop, ios.wrappedChipTop);
+        expect(android.wrappedChipTop, 56);
+        expect(android.wrappedBarHeight, ios.wrappedBarHeight);
+        expect(android.wrappedBarHeight, 104);
+        expect(android.tabletDialogHeight, ios.tabletDialogHeight);
+        expect(android.tabletBtnTop, ios.tabletBtnTop);
+        expect(android.stageGap8, ios.stageGap8);
+        expect(android.stageGap8, 8);
+      },
+    );
+  });
+
+  group('wave 3 shared components', () {
+    testWidgets(
+      'full-page phone dialogs use translucent floatFill and stacked dialogs turn the lower one opaque',
+      (tester) async {
+        // Phone full-page dialog uses 90% translucent floatFill + BackdropFilter.
+        window(tester, const Size(390, 844));
+        late BuildContext phoneHost;
+        await show(
+          tester,
+          platform: BridgePlatform.ios,
+          Builder(
+            builder: (context) {
+              phoneHost = context;
+              return const SizedBox();
+            },
+          ),
+        );
+        final full = showAppDialog<void>(
+          phoneHost,
+          fullPage: true,
+          builder: (context) => const DialogPane(
+            title: '全屏弹层',
+            child: Text('内容'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final lightPalette = AppPalette.of(phoneHost).onGlass;
+        final sheetBox = tester.widget<ColoredBox>(
+          find
+              .descendant(
+                of: find.byType(FloatingSurface),
+                matching: find.byType(ColoredBox),
+              )
+              .first,
+        );
+        expect(sheetBox.color, lightPalette.floatFill);
+        expect(
+          find.descendant(
+            of: find.byType(FloatingSurface),
+            matching: find.byType(BackdropFilter),
+          ),
+          findsOneWidget,
+        );
+        Navigator.pop(phoneHost);
+        await tester.pumpAndSettle();
+        await full;
+
+        // Desktop stacked dialogs: lower dialog becomes opaque while top stays translucent.
+        window(tester, const Size(1200, 800));
+        late BuildContext deskHost;
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          Builder(
+            builder: (context) {
+              deskHost = context;
+              return const SizedBox();
+            },
+          ),
+        );
+        final first = showAppDialog<void>(
+          deskHost,
+          builder: (context) => const DialogPane(
+            title: '底层弹层',
+            child: Text('底层'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Color surfaceColor(int index) {
+          final surface = find.byType(FloatingSurface).at(index);
+          final container = tester.widget<Container>(
+            find
+                .descendant(
+                  of: surface,
+                  matching: find.byType(Container),
+                )
+                .first,
+          );
+          return (container.decoration! as AppDecoration).color!;
+        }
+
+        expect(surfaceColor(0), lightPalette.floatFill);
+        final second = showAppDialog<void>(
+          deskHost,
+          builder: (context) => const DialogPane(
+            title: '顶层弹层',
+            child: Text('顶层'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(surfaceColor(0), lightPalette.opaque.floatFill);
+        expect(surfaceColor(1), lightPalette.floatFill);
+        Navigator.pop(deskHost);
+        await tester.pumpAndSettle();
+        await second;
+        expect(surfaceColor(0), lightPalette.floatFill);
+        Navigator.pop(deskHost);
+        await tester.pumpAndSettle();
+        await first;
+      },
+    );
+
+    testWidgets(
+      'AppMenu fits the exact 8 px viewport margin without extra popover padding',
+      (tester) async {
+        window(tester, const Size(390, 844));
+        await show(
+          tester,
+          platform: BridgePlatform.ios,
+          Stack(
+            children: [
+              Positioned(
+                left: 206,
+                top: 6,
+                child: AppMenuButton(
+                  label: '更多',
+                  groups: [
+                    [
+                      MenuEntry('复制副本', onPress: () {}),
+                      MenuEntry('导出 JSON', onPress: () {}),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.tap(find.bySemanticsLabel('更多'));
+        await tester.pumpAndSettle();
+        final menuBox = tester.getRect(find.text('复制副本'));
+        // Menu stays aligned to button left (x=206) instead of flipping left to 74.
+        expect(menuBox.left, greaterThan(200));
+      },
+    );
+
+    testWidgets(
+      'disabled MenuEntry exposes tooltip and screen reader label on desktop',
+      (tester) async {
+        window(tester, const Size(1200, 800));
+        final semantics = tester.ensureSemantics();
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          Center(
+            child: AppMenuButton(
+              label: '操作',
+              groups: [
+                [
+                  const MenuEntry(
+                    '删除',
+                    tooltip: '当前正在使用，无法删除',
+                    onPress: null,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+        await tester.tap(find.bySemanticsLabel('操作'));
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsLabel('删除，当前正在使用，无法删除'), findsOneWidget);
+        final pointer = await tester.createGesture(
+          kind: ui.PointerDeviceKind.mouse,
+        );
+        await pointer.addPointer(location: Offset.zero);
+        await pointer.moveTo(tester.getCenter(find.text('删除')));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        expect(find.text('当前正在使用，无法删除'), findsOneWidget);
+        await pointer.removePointer();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'disabled fields, trailing heights, try-out overrides and default AppSearchField match prototype',
+      (tester) async {
+        final ctrl = TextEditingController(text: '搜索词');
+        final pwd = TextEditingController();
+        addTearDown(ctrl.dispose);
+        addTearDown(pwd.dispose);
+
+        for (final (platform, expectedTrailingHeight) in const [
+          (BridgePlatform.macOs, 34.0),
+          (BridgePlatform.ios, 46.0),
+        ]) {
+          await show(
+            tester,
+            platform: platform,
+            SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                spacing: AppSpace.s8,
+                children: [
+                  AppTextField(
+                    key: const ValueKey('disabled-plain'),
+                    label: '禁用输入',
+                    hideLabel: true,
+                    enabled: false,
+                    controller: ctrl,
+                  ),
+                  AppTextField(
+                    key: const ValueKey('trailing-field'),
+                    label: '密码',
+                    hideLabel: true,
+                    controller: pwd,
+                    trailing: AppIconButton(
+                      AppIcons.eye,
+                      label: '显示密码',
+                      onPress: () {},
+                    ),
+                  ),
+                  Builder(
+                    builder: (context) => AppTextField(
+                      key: const ValueKey('tryout-field'),
+                      label: '试打',
+                      hideLabel: true,
+                      controller: pwd,
+                      radius: AppRadius.lg,
+                      fill: AppPalette.of(context).surfaceFill,
+                    ),
+                  ),
+                  AppSelect<String>(
+                    key: const ValueKey('disabled-select'),
+                    label: '词典',
+                    options: const {'a': '默认'},
+                    value: 'a',
+                    onChanged: null,
+                  ),
+                  AppSearchField(
+                    key: const ValueKey('default-search'),
+                    label: '搜索设置',
+                    controller: ctrl,
+                  ),
+                ],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final palette = AppPalette.of(
+            tester.element(find.byKey(const ValueKey('disabled-plain'))),
+          );
+          // Disabled AppTextField keeps controlBorder unless clearWhenDisabled.
+          final disabledField = tester.widget<TextField>(
+            find.descendant(
+              of: find.byKey(const ValueKey('disabled-plain')),
+              matching: find.byType(TextField),
+            ),
+          );
+          final disabledBorder =
+              (disabledField.decoration!.border! as WidgetStateInputBorder)
+                  .resolve({WidgetState.disabled});
+          expect(disabledBorder.borderSide.color, palette.controlBorder);
+
+          // Field with trailing icon button is 34 on desktop and 46 on phones.
+          expect(
+            tester.getRect(find.byKey(const ValueKey('trailing-field'))).height,
+            expectedTrailingHeight,
+          );
+
+          // Try-out overrides radius and fill.
+          final tryoutField = tester.widget<TextField>(
+            find.descendant(
+              of: find.byKey(const ValueKey('tryout-field')),
+              matching: find.byType(TextField),
+            ),
+          );
+          expect(tryoutField.decoration!.fillColor, palette.surfaceFill);
+          final tryoutBorder =
+              (tryoutField.decoration!.border! as WidgetStateInputBorder)
+                  .resolve(const <WidgetState>{});
+          expect(
+            (tryoutBorder as OutlineInputBorder).borderRadius,
+            BorderRadius.circular(AppRadius.lg),
+          );
+
+          // Disabled AppSelect chevron stays mutedControl.
+          final chevron = tester.widget<Icon>(
+            find.descendant(
+              of: find.byKey(const ValueKey('disabled-select')),
+              matching: find.byType(Icon),
+            ),
+          );
+          expect(chevron.color, palette.mutedControl);
+
+          // Default AppSearchField has no clear X button.
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('default-search')),
+              matching: find.bySemanticsLabel('清除搜索'),
+            ),
+            findsNothing,
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'one-line desktop NoticeBanner aligns title at top 13 and AppProgress supports compact gap',
+      (tester) async {
+        window(tester, const Size(1200, 800));
+        await show(
+          tester,
+          platform: BridgePlatform.macOs,
+          SizedBox(
+            width: 600,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s16,
+              children: [
+                NoticeBanner(
+                  tone: Tone.error,
+                  title: '保存候选工具栏失败',
+                  onDismiss: () {},
+                ),
+                const AppProgress(
+                  key: ValueKey('compact-progress'),
+                  label: '正在下载…',
+                  value: .4,
+                  gap: AppSpace.s4,
+                ),
+              ],
+            ),
+          ),
+        );
+        final banner = tester.getRect(find.byType(NoticeBanner));
+        final title = tester.getRect(find.text('保存候选工具栏失败'));
+        expect(banner.height, 50);
+        // 1 px border + 12 px top padding = 13 px from top edge.
+        expect(title.top - banner.top, closeTo(13, .5));
+
+        final label = tester.getRect(find.text('正在下载…'));
+        final bar = tester.getRect(
+          find.descendant(
+            of: find.byKey(const ValueKey('compact-progress')),
+            matching: find.byType(SizedBox),
+          ),
+        );
+        expect(bar.top - label.bottom, closeTo(AppSpace.s4, .5));
+      },
+    );
+  });
 }

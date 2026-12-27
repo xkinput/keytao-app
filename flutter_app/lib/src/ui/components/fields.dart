@@ -56,78 +56,6 @@ class _Labelled extends StatelessWidget {
 /// What the Material field adds before and after its text.
 const _fieldGap = 4.0;
 
-/// Lies [slop] inside the field above and below: more to touch than to see,
-/// as [touchSlop] does for the buttons.
-class _FieldBorder extends OutlineInputBorder {
-  const _FieldBorder({
-    required this.slop,
-    super.borderSide,
-    super.borderRadius,
-  });
-  final double slop;
-
-  Rect _seen(Rect rect) =>
-      Rect.fromLTRB(rect.left, rect.top + slop, rect.right, rect.bottom - slop);
-
-  _FieldBorder _with(ShapeBorder? border) => border is OutlineInputBorder
-      ? _FieldBorder(
-          slop: slop,
-          borderSide: border.borderSide,
-          borderRadius: border.borderRadius,
-        )
-      : this;
-
-  @override
-  _FieldBorder copyWith({
-    BorderSide? borderSide,
-    BorderRadius? borderRadius,
-    double? gapPadding,
-  }) =>
-      _with(super.copyWith(borderSide: borderSide, borderRadius: borderRadius));
-  @override
-  _FieldBorder scale(double t) => _with(super.scale(t));
-  @override
-  ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
-      _with(super.lerpFrom(a, t));
-  @override
-  ShapeBorder? lerpTo(ShapeBorder? b, double t) => _with(super.lerpTo(b, t));
-
-  @override
-  Path getInnerPath(Rect rect, {TextDirection? textDirection}) =>
-      super.getInnerPath(_seen(rect), textDirection: textDirection);
-  @override
-  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
-      super.getOuterPath(_seen(rect), textDirection: textDirection);
-  @override
-  void paintInterior(
-    Canvas canvas,
-    Rect rect,
-    Paint paint, {
-    TextDirection? textDirection,
-  }) => super.paintInterior(
-    canvas,
-    _seen(rect),
-    paint,
-    textDirection: textDirection,
-  );
-  @override
-  void paint(
-    Canvas canvas,
-    Rect rect, {
-    double? gapStart,
-    double gapExtent = 0,
-    double gapPercentage = 0,
-    TextDirection? textDirection,
-  }) => super.paint(
-    canvas,
-    _seen(rect),
-    gapStart: gapStart,
-    gapExtent: gapExtent,
-    gapPercentage: gapPercentage,
-    textDirection: textDirection,
-  );
-}
-
 /// A text field with one line, or with [lines] lines.
 ///
 /// [onSubmitted] waits for the input method: Enter that only commits a
@@ -143,6 +71,8 @@ class AppTextField extends StatefulWidget {
     this.note,
     this.error,
     this.trailing,
+    this.radius,
+    this.fill,
     this.lines = 1,
     this.expands = false,
     this.enabled = true,
@@ -174,6 +104,12 @@ class AppTextField extends StatefulWidget {
 
   /// An [AppIconButton], such as one that shows a password.
   final Widget? trailing;
+
+  /// Overrides the density control radius, such as 16 for the try-out area.
+  final double? radius;
+
+  /// Overrides `palette.fieldFill`, such as `palette.surfaceFill` for try-out.
+  final Color? fill;
   final int lines;
 
   /// As high as its parent, whatever is typed. In place of [lines].
@@ -227,17 +163,129 @@ class _AppTextFieldState extends State<AppTextField> {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
     final multiline = lines > 1 || expands;
-    final slop = multiline ? 0.0 : touchSlop(context).top;
-    final height = density.control + 2 * slop;
+    final height = density.control;
+    final radius = widget.radius ?? density.controlRadius;
+    final clearDisabled = !widget.enabled && widget.clearWhenDisabled;
     final text = DefaultTextStyle.of(context).style.merge(density.labelStyle);
-    _FieldBorder border(Color color, [double width = 1]) => _FieldBorder(
-      slop: slop,
-      borderSide: BorderSide(color: color, width: width),
-      borderRadius: BorderRadius.circular(density.controlRadius),
-    );
+    OutlineInputBorder border(Color color, [double width = 1]) =>
+        OutlineInputBorder(
+          borderSide: BorderSide(color: color, width: width),
+          borderRadius: BorderRadius.circular(radius),
+        );
     final line = error == null ? palette.controlBorder : palette.error;
     final lineHeight = text.fontSize! * text.height!;
     const edge = AppSpace.s8 + 1;
+    Widget field = FTextField(
+      control: FTextFieldControl.managed(
+        controller: controller,
+        onChange: _changed,
+      ),
+      style: FTextFieldStyleDelta.delta(
+        color: FVariants.all(
+          clearDisabled
+              ? const Color(0x00000000)
+              : widget.fill ?? palette.fieldFill,
+        ),
+        contentTextStyle: FVariants(
+          text.copyWith(color: palette.ink),
+          variants: {
+            [FTextFieldVariant.disabled]: text.copyWith(
+              color: palette.unselected,
+            ),
+          },
+        ),
+        hintTextStyle: FVariants.all(
+          text.copyWith(color: palette.mutedControl),
+        ),
+        border: FVariants(
+          border(line),
+          variants: {
+            [FTextFieldVariant.focused]: border(palette.accentUi, 2),
+            [FTextFieldVariant.disabled]: clearDisabled
+                ? OutlineInputBorder(
+                    borderSide: BorderSide.none,
+                    borderRadius: BorderRadius.circular(radius),
+                  )
+                : border(line),
+          },
+        ),
+        cursorColor: palette.accentUi,
+        constraints: BoxConstraints(minHeight: multiline ? 80 : height),
+        contentPadding: EdgeInsetsGeometryDelta.value(
+          EdgeInsets.fromLTRB(
+            AppSpace.s12 + 1 - _fieldGap,
+            multiline ? edge : (height - lineHeight) / 2,
+            AppSpace.s12 + 1 - _fieldGap,
+            multiline
+                ? math.max(edge, 80 - edge - lines * lineHeight)
+                : (height - lineHeight) / 2,
+          ),
+        ),
+      ),
+      hint: widget.placeholder,
+      prefixBuilder: icon == null
+          ? null
+          : (context, _, _) => Padding(
+              padding: const EdgeInsetsDirectional.only(
+                start: AppSpace.s12 + 1,
+                end: AppSpace.s8 - _fieldGap,
+              ),
+              child: Icon(
+                icon,
+                size: density.icon,
+                color: palette.mutedControl,
+              ),
+            ),
+      suffixBuilder: trailing == null
+          ? null
+          : (_, _, _) => Padding(
+              // The 1 px top and bottom border sits outside the trailing control.
+              padding: const EdgeInsets.symmetric(
+                vertical: AppDecoration.borderWidth,
+              ),
+              child: trailing,
+            ),
+      expands: expands,
+      textAlignVertical: multiline ? TextAlignVertical.top : null,
+      minLines: multiline && !expands ? lines : null,
+      maxLines: expands
+          ? null
+          : multiline
+          ? lines * 2
+          : 1,
+      enabled: widget.enabled,
+      readOnly: widget.readOnly,
+      obscureText: widget.obscure,
+      autocorrect: widget.autocorrect,
+      // Android asks for both, iOS only for the first one.
+      enableSuggestions: widget.autocorrect,
+      autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
+      keyboardType:
+          widget.keyboardType ??
+          (multiline ? TextInputType.multiline : TextInputType.text),
+      textInputAction: textInputAction,
+      autofillHints: widget.enabled ? widget.autofillHints : null,
+      inputFormatters: widget.inputFormatters,
+      // Not onSubmit: the field drops the composition before it.
+      onEditingComplete: onSubmitted == null
+          ? null
+          : () {
+              if (controller.value.composing.isValid) return;
+              if (textInputAction == TextInputAction.next) {
+                FocusScope.of(context).nextFocus();
+              } else {
+                FocusManager.instance.primaryFocus?.unfocus();
+              }
+              onSubmitted(controller.text);
+            },
+    );
+    if (clearDisabled) {
+      field = DecoratedBox(
+        decoration: AppDecoration(border: palette.line, radius: radius),
+        child: field,
+      );
+    }
     return _Labelled(
       label: widget.hideLabel ? null : label,
       note: widget.note,
@@ -248,110 +296,20 @@ class _AppTextFieldState extends State<AppTextField> {
         validationResult: error == null
             ? SemanticsValidationResult.none
             : SemanticsValidationResult.invalid,
-        child: FTextField(
-          control: FTextFieldControl.managed(
-            controller: controller,
-            onChange: _changed,
-          ),
-          style: FTextFieldStyleDelta.delta(
-            color: FVariants.all(
-              !widget.enabled && widget.clearWhenDisabled
-                  ? const Color(0x00000000)
-                  : palette.fieldFill,
-            ),
-            contentTextStyle: FVariants(
-              text.copyWith(color: palette.ink),
-              variants: {
-                [FTextFieldVariant.disabled]: text.copyWith(
-                  color: palette.unselected,
-                ),
-              },
-            ),
-            hintTextStyle: FVariants.all(
-              text.copyWith(color: palette.mutedControl),
-            ),
-            border: FVariants(
-              border(line),
-              variants: {
-                [FTextFieldVariant.focused]: border(palette.accentUi, 2),
-                [FTextFieldVariant.disabled]: border(palette.line),
-              },
-            ),
-            cursorColor: palette.accentUi,
-            constraints: BoxConstraints(minHeight: multiline ? 80 : height),
-            contentPadding: EdgeInsetsGeometryDelta.value(
-              EdgeInsets.fromLTRB(
-                AppSpace.s12 + 1 - _fieldGap,
-                multiline ? edge : (height - lineHeight) / 2,
-                AppSpace.s12 + 1 - _fieldGap,
-                multiline
-                    ? math.max(edge, 80 - edge - lines * lineHeight)
-                    : (height - lineHeight) / 2,
-              ),
-            ),
-          ),
-          hint: widget.placeholder,
-          prefixBuilder: icon == null
-              ? null
-              : (context, _, _) => Padding(
-                  padding: const EdgeInsetsDirectional.only(
-                    start: AppSpace.s12 + 1,
-                    end: AppSpace.s8 - _fieldGap,
-                  ),
-                  child: Icon(
-                    icon,
-                    size: density.icon,
-                    color: palette.mutedControl,
-                  ),
-                ),
-          suffixBuilder: trailing == null ? null : (_, _, _) => trailing,
-          expands: expands,
-          textAlignVertical: multiline ? TextAlignVertical.top : null,
-          minLines: multiline && !expands ? lines : null,
-          maxLines: expands
-              ? null
-              : multiline
-              ? lines * 2
-              : 1,
-          enabled: widget.enabled,
-          readOnly: widget.readOnly,
-          obscureText: widget.obscure,
-          autocorrect: widget.autocorrect,
-          // Android asks for both, iOS only for the first one.
-          enableSuggestions: widget.autocorrect,
-          autofocus: widget.autofocus,
-          focusNode: widget.focusNode,
-          keyboardType:
-              widget.keyboardType ??
-              (multiline ? TextInputType.multiline : TextInputType.text),
-          textInputAction: textInputAction,
-          autofillHints: widget.enabled ? widget.autofillHints : null,
-          inputFormatters: widget.inputFormatters,
-          // Not onSubmit: the field drops the composition before it.
-          onEditingComplete: onSubmitted == null
-              ? null
-              : () {
-                  if (controller.value.composing.isValid) return;
-                  if (textInputAction == TextInputAction.next) {
-                    FocusScope.of(context).nextFocus();
-                  } else {
-                    FocusManager.instance.primaryFocus?.unfocus();
-                  }
-                  onSubmitted(controller.text);
-                },
-        ),
+        child: field,
       ),
     );
   }
 }
 
-/// A field that filters as you type, with a button that empties it.
+/// A field that filters as you type, with an optional button that empties it.
 class AppSearchField extends StatelessWidget {
   const AppSearchField({
     super.key,
     required this.label,
     required this.controller,
     this.enabled = true,
+    this.clearButton = false,
     this.onChanged,
     this.onSubmitted,
   });
@@ -360,15 +318,17 @@ class AppSearchField extends StatelessWidget {
   final String label;
   final TextEditingController controller;
   final bool enabled;
+
+  /// Off by default to match the prototype (`base.js`, `skin-theme-editor.js`).
+  final bool clearButton;
   final ValueChanged<String>? onChanged;
 
   /// For a search that takes longer than a filter: do it now.
   final ValueChanged<String>? onSubmitted;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller,
-    builder: (context, _) => AppTextField(
+  Widget build(BuildContext context) {
+    Widget field() => AppTextField(
       label: label,
       hideLabel: true,
       placeholder: label,
@@ -378,16 +338,18 @@ class AppSearchField extends StatelessWidget {
       textInputAction: TextInputAction.search,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
-      trailing: controller.text.isEmpty || !enabled
+      trailing: !clearButton || controller.text.isEmpty || !enabled
           ? null
           : AppIconButton(AppIcons.x, label: '清除搜索', onPress: controller.clear),
-    ),
-  );
+    );
+    return clearButton
+        ? ListenableBuilder(listenable: controller, builder: (_, _) => field())
+        : field();
+  }
 }
 
 /// One of many: a menu with a pointer, a bottom sheet on a phone.
-class AppSelect<T extends Object> extends StatelessWidget
-    implements SlopControl {
+class AppSelect<T extends Object> extends StatelessWidget {
   const AppSelect({
     super.key,
     required this.label,
@@ -409,9 +371,6 @@ class AppSelect<T extends Object> extends StatelessWidget
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
-
-  @override
-  bool get horizontalSlop => false;
 
   List<MenuEntry> _entries(void Function(T) onPick) => [
     for (final MapEntry(:key, value: text) in options.entries)
@@ -476,51 +435,48 @@ class AppSelect<T extends Object> extends StatelessWidget
       builder: (context, state) {
         final off = state == PressState.disabled;
         final active = open || state == PressState.hovered;
-        return Padding(
-          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
-          child: AnimatedContainer(
-            duration: AppMotion.of(context, AppMotion.fast),
-            curve: AppMotion.ease,
-            constraints: BoxConstraints(
-              minHeight: density.control,
-              minWidth: 96,
-              maxWidth: showLabel ? double.infinity : 200,
-            ),
-            padding: const EdgeInsets.only(
-              left: AppSpace.s12,
-              right: AppSpace.s8,
-            ),
-            decoration: AppDecoration(
-              color: palette.tinted
-                  ? palette.tint
-                  : active || state == PressState.pressed
-                  ? palette.controlHover
-                  : palette.control,
-              radius: density.controlRadius,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              spacing: AppSpace.s8,
-              children: [
-                Flexible(
-                  child: Text(
-                    text,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppType.body.copyWith(
-                      color: off ? palette.unselected : palette.ink,
-                    ),
+        return AnimatedContainer(
+          duration: AppMotion.of(context, AppMotion.fast),
+          curve: AppMotion.ease,
+          constraints: BoxConstraints(
+            minHeight: density.control,
+            minWidth: 96,
+            maxWidth: showLabel ? double.infinity : 200,
+          ),
+          padding: const EdgeInsets.only(
+            left: AppSpace.s12,
+            right: AppSpace.s8,
+          ),
+          decoration: AppDecoration(
+            color: palette.tinted
+                ? palette.tint
+                : active || state == PressState.pressed
+                ? palette.controlHover
+                : palette.control,
+            radius: density.controlRadius,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            spacing: AppSpace.s8,
+            children: [
+              Flexible(
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppType.body.copyWith(
+                    color: off ? palette.unselected : palette.ink,
                   ),
                 ),
-                Icon(
-                  AppIcons.chevronDown,
-                  size: AppIconSize.small,
-                  color: off ? palette.unselected : palette.mutedControl,
-                ),
-              ],
-            ),
+              ),
+              Icon(
+                AppIcons.chevronDown,
+                size: AppIconSize.small,
+                color: palette.mutedControl,
+              ),
+            ],
           ),
         );
       },
@@ -600,24 +556,21 @@ class _AppSliderState extends State<AppSlider> {
               Expanded(
                 child: Text(
                   widget.label,
-                  style: density.labelStyle.copyWith(
-                    color: off ? palette.unselected : palette.ink,
-                  ),
+                  style: density.labelStyle.copyWith(color: palette.ink),
                 ),
               ),
               Text(
                 widget.format(value),
                 style: AppType.body
                     .merge(AppType.tabular)
-                    .copyWith(
-                      color: off ? palette.unselected : palette.mutedControl,
-                    ),
+                    .copyWith(color: palette.mutedControl),
               ),
             ],
           ),
         ),
         MergeSemantics(
           child: Semantics(
+            container: true,
             label: widget.semanticsLabel ?? widget.label,
             child: FFocusedOutline(
               focused: _focus.hasFocus,
@@ -625,11 +578,11 @@ class _AppSliderState extends State<AppSlider> {
               child: Opacity(
                 opacity: off ? .4 : 1,
                 child: SizedBox(
-                  height: density.control + touchSlop(context).vertical,
+                  height: density.control,
                   child: SliderTheme(
                     data: SliderThemeData(
                       trackHeight: 4,
-                      trackShape: _SliderTrack(palette, touchSlop(context).top),
+                      trackShape: _SliderTrack(palette),
                       thumbShape: _SliderThumb(palette),
                       overlayShape: SliderComponentShape.noOverlay,
                       tickMarkShape: SliderTickMarkShape.noTickMark,
@@ -673,12 +626,8 @@ class _AppSliderState extends State<AppSlider> {
 const _thumbSize = 20.0;
 
 class _SliderTrack extends SliderTrackShape {
-  const _SliderTrack(this.palette, this.slop);
+  const _SliderTrack(this.palette);
   final AppPalette palette;
-
-  /// The touch area reaches this much further down than up, so that the track
-  /// keeps its distance to the label.
-  final double slop;
 
   /// Where the centre of the thumb can go.
   @override
@@ -690,7 +639,7 @@ class _SliderTrack extends SliderTrackShape {
     bool isDiscrete = false,
   }) => Rect.fromLTWH(
     offset.dx + _thumbSize / 2,
-    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2 - slop,
+    offset.dy + (parentBox.size.height - sliderTheme.trackHeight!) / 2,
     parentBox.size.width - _thumbSize,
     sliderTheme.trackHeight!,
   );

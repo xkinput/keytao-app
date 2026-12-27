@@ -67,23 +67,18 @@ class _EditorStageState extends State<EditorStage> {
           key: const ValueKey('keyboard-detail-live-preview'),
           label: '实时预览',
           showLabel: room >= 356,
+          controlSpacing: AppSpace.s8,
           controls: draft == null
               ? const []
-              : [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: AppSpace.s8,
-                    children: _controls(
-                      context,
-                      draft,
-                      language: room >= 340,
-                      toggles:
-                          room >= 420 &&
-                          WidthClass.of(context) != WidthClass.compact,
-                      menuWidth: scaler.scale(room >= 420 ? 160 : 112),
-                    ),
-                  ),
-                ],
+              : _controls(
+                  context,
+                  draft,
+                  language: room >= 340,
+                  toggles:
+                      room >= 420 &&
+                      WidthClass.of(context) != WidthClass.compact,
+                  menuWidth: scaler.scale(room >= 420 ? 160 : 112),
+                ),
           loading: draft == null,
           child: draft == null ? null : _keys(context, draft),
         ),

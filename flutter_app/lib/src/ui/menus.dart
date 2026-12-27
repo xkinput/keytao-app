@@ -170,7 +170,6 @@ class _AppErrorPresenterState extends State<AppErrorPresenter> {
       if (error != null) {
         await showAppDialog<void>(
           context,
-          alert: true,
           builder: (context) => DialogPane(
             title: '操作失败',
             actions: [

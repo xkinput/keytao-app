@@ -311,6 +311,7 @@ class KeyTaoTheme extends StatelessWidget {
         theme: material,
         themeAnimationStyle: AnimationStyle.noAnimation,
         builder: (context, child) {
+          final host = ToastHost(child: FToaster(child: child!));
           Widget body = ThemeReveal(
             brightness: brightness,
             child: FTheme(
@@ -324,9 +325,7 @@ class KeyTaoTheme extends StatelessWidget {
                 _ => FPlatformVariant.linux,
               },
               child: FTooltipGroup(
-                child: _MotionBridge(
-                  child: ToastHost(child: FToaster(child: child!)),
-                ),
+                child: _MotionBridge(child: host),
               ),
             ),
           );
