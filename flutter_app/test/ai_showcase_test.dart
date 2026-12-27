@@ -1,14 +1,17 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/ai/showcase.dart';
 import 'package:keytao/src/ui/features/ai/showcase_specs.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
+import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -277,14 +280,27 @@ void main() {
 
       // At 1500 ms timer fires and advances to step 1 (loading sparkle loops).
       await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
+      final sparkleKey = find.byKey(const ValueKey('ai-sparkle-loading'));
+      expect(sparkleKey, findsOneWidget);
       expect(_hasActiveTimer(tester), isTrue);
       expect(_hasRunningAnimation(tester), isTrue);
 
-      // Loading sparkle keeps animating past one 1 s cycle while step 1 plays.
-      await tester.pump(const Duration(milliseconds: 1100));
-      expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
-      expect(tester.binding.hasScheduledFrame, isTrue);
+      double sparkleOpacity() => tester
+          .widget<Opacity>(
+            find.descendant(of: sparkleKey, matching: find.byType(Opacity)),
+          )
+          .opacity;
+
+      // Cycle 1: 1.0 -> 0.5 at 500 ms -> 1.0 at 1000 ms.
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(sparkleOpacity(), lessThan(0.65));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(sparkleOpacity(), greaterThan(0.90));
+      // Cycle 2 (t = 1250 ms inside the 1.5 s step): must drop again; fails if
+      // _SparklePulse uses forward(from: 0) instead of repeat().
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(sparkleKey, findsOneWidget);
+      expect(sparkleOpacity(), lessThan(0.85));
 
       // Pause button stops timer and looping busy indicator immediately.
       final toggle = find.byKey(const ValueKey('ai-demo-play-toggle'));
@@ -296,15 +312,46 @@ void main() {
 
       // Even after 5 seconds, paused showcase stays on step 1.
       await tester.pump(const Duration(seconds: 5));
-      expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsOneWidget);
+      expect(sparkleKey, findsOneWidget);
       expect(_hasActiveTimer(tester), isFalse);
 
       // Pressing play advances to step 2 and resumes the timer.
       await tester.tap(toggle);
       await _drainTap(tester);
-      expect(find.byKey(const ValueKey('ai-sparkle-loading')), findsNothing);
+      expect(sparkleKey, findsNothing);
       expect(find.text('1 真不错'), findsOneWidget);
       expect(_hasActiveTimer(tester), isTrue);
+
+      // Verify _LoadingSpinner also loops past its 1 s cycle during step 1 of
+      // desktop feature 4 (AI assistant).
+      await tester.tap(
+        find.byKey(const ValueKey('ai-feature-card-desktop-assistant')),
+      );
+      await _drainTap(tester);
+      // Advance the remaining step 0 time to enter step 1 (loading spinner).
+      await tester.pump(const Duration(milliseconds: 1400));
+      final spinnerIcon = find.byIcon(AppIcons.loader2);
+      expect(spinnerIcon, findsOneWidget);
+
+      double spinnerCos() => tester
+          .widget<Transform>(
+            find
+                .ancestor(of: spinnerIcon, matching: find.byType(Transform))
+                .first,
+          )
+          .transform
+          .entry(0, 0);
+
+      // Cycle 1: 250 ms -> ~90 deg (cos ~ 0), 1000 ms -> ~360 deg (cos ~ 1).
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(spinnerCos(), lessThan(0.25));
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(spinnerCos(), greaterThan(0.85));
+      // Cycle 2 (t = 1250 ms inside step 1): must rotate past 0 again; fails if
+      // _LoadingSpinner uses forward(from: 0) instead of repeat().
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(spinnerIcon, findsOneWidget);
+      expect(spinnerCos(), lessThan(0.25));
     },
   );
 
@@ -569,13 +616,24 @@ void main() {
         }
       });
 
-      // 1. Real image themes & glass themes: verify no crashes AND text is
-      // vertically centred inside cloud/strip panels.
+      // 1. All preset image, glass, and DIY themes through all 16 steps per
+      // platform (light + dark), plus vertical centring checks on image/glass
+      // themes with real background pictures loaded from tempRoot.
+      const centredThemes = {
+        'keytao.art-ink',
+        'keytao.art-tide',
+        'keytao.frosted-glass',
+        'keytao.celadon',
+      };
       for (final themeId in const [
         'keytao.art-ink',
         'keytao.art-tide',
         'keytao.frosted-glass',
         'keytao.celadon',
+        'keytao.neon',
+        'keytao.eink',
+        'keytao.high-contrast',
+        'keytao.candy-pill',
       ]) {
         final preset = core.find(themeId);
         for (final platform in const [
@@ -599,51 +657,59 @@ void main() {
                   : UiColorSchemeDto.light,
               disableAnimations: true,
             );
-            if (platform == BridgePlatform.macOs) {
-              // Step 2: cloud candidate card with backdrop/material.
+            for (final feature in showcaseFeaturesFor(platform)) {
               await tester.tap(
-                find.byKey(const ValueKey('demo-step-desktop-predict-2')),
+                find.byKey(ValueKey('ai-feature-card-${feature.id}')),
               );
               await tester.pumpAndSettle();
-              final chipText = find.text('1 真不错');
-              final panelClip = find
-                  .ancestor(of: chipText, matching: find.byType(ClipRRect))
-                  .first;
-              final panelRect = tester.getRect(panelClip);
-              final textRect = tester.getRect(chipText);
-              expect(
-                (textRect.center.dy - panelRect.center.dy).abs(),
-                lessThanOrEqualTo(0.5),
-                reason: '$themeId $look desktop cloud text not centred',
-              );
-            } else {
-              // Phone feature 3 step 2: strip with backdrop/material.
-              await tester.tap(
-                find.byKey(const ValueKey('ai-feature-card-mobile-correction')),
-              );
-              await tester.pumpAndSettle();
-              await tester.tap(
-                find.byKey(const ValueKey('demo-step-mobile-correction-2')),
-              );
-              await tester.pumpAndSettle();
-              final chipText = find.text('吃饭');
-              final stripClip = find
-                  .ancestor(of: chipText, matching: find.byType(ClipRRect))
-                  .first;
-              final stripRect = tester.getRect(stripClip);
-              final textRect = tester.getRect(chipText);
-              expect(
-                (textRect.center.dy - stripRect.center.dy).abs(),
-                lessThanOrEqualTo(0.5),
-                reason: '$themeId $look phone strip text not centred',
-              );
+              for (var s = 0; s < feature.stepLabels.length; s++) {
+                await tester.tap(
+                  find.byKey(ValueKey('demo-step-${feature.id}-$s')),
+                );
+                await tester.pumpAndSettle();
+                expect(
+                  tester.takeException(),
+                  isNull,
+                  reason: '$themeId $platform $look ${feature.id} step $s',
+                );
+                if (centredThemes.contains(themeId)) {
+                  if (platform == BridgePlatform.macOs &&
+                      feature.id == 'desktop-predict' &&
+                      s == 2) {
+                    final chipText = find.text('1 真不错');
+                    final panelClip = find
+                        .ancestor(of: chipText, matching: find.byType(ClipRRect))
+                        .first;
+                    final panelRect = tester.getRect(panelClip);
+                    final textRect = tester.getRect(chipText);
+                    expect(
+                      (textRect.center.dy - panelRect.center.dy).abs(),
+                      lessThanOrEqualTo(0.5),
+                      reason: '$themeId $look desktop cloud text not centred',
+                    );
+                  } else if (platform == BridgePlatform.ios &&
+                      feature.id == 'mobile-correction' &&
+                      s == 2) {
+                    final chipText = find.text('吃饭');
+                    final stripClip = find
+                        .ancestor(of: chipText, matching: find.byType(ClipRRect))
+                        .first;
+                    final stripRect = tester.getRect(stripClip);
+                    final textRect = tester.getRect(chipText);
+                    expect(
+                      (textRect.center.dy - stripRect.center.dy).abs(),
+                      lessThanOrEqualTo(0.5),
+                      reason: '$themeId $look phone strip text not centred',
+                    );
+                  }
+                }
+              }
             }
-            expect(tester.takeException(), isNull);
           }
         }
       }
 
-      // 2. Malformed / mutated themes targeting mobile keyboard guard edge cases.
+      // 2. Corrupt panel themes and mutated themes targeting every guard check.
       Map<String, dynamic> validCopy() => Map<String, dynamic>.from(
         (core.find('keytao.default').looks['light'] as Map<String, dynamic>).map(
           (k, v) => MapEntry(k, v),
@@ -657,8 +723,43 @@ void main() {
               ? List.of(e.value as List)
               : e.value,
       };
+      final corruptPanel = <String, dynamic>{
+        'panel': {
+          'background': {'red': 999, 'green': -5, 'blue': 10, 'alpha': 400},
+          'cornerRadius': -10.0,
+          'borderWidth': double.nan,
+          'backgroundImage': 'nonexistent-missing-image',
+          'material': 'liquid',
+        },
+        'candidate': {'cornerRadius': double.infinity},
+        'mobile': {
+          'keyboard': {
+            'background': {'red': 0, 'green': 0, 'blue': 0, 'alpha': 0},
+            'backgroundGradient': [
+              {'red': 255, 'green': 0, 'blue': 0, 'alpha': 255},
+            ],
+            'backgroundImage':
+                'custom-0000000000000000000000000000000000000000000000000000000000000000',
+            'key': {'cornerRadius': 500.0},
+          },
+        },
+      };
       final mutations = <Map<String, dynamic>>[
         <String, dynamic>{},
+        corruptPanel,
+        deepCopy(validCopy())..['ui'] = 'not-a-map',
+        deepCopy(validCopy())..['font']['effectiveFamily'] = 12345,
+        deepCopy(validCopy())..['modeHint']['englishText'] = 42,
+        deepCopy(validCopy())..['modeHint']['chineseText'] = true,
+        deepCopy(validCopy())
+          ..['mobile']['keyboard']['backgroundGradientAngle'] = '90deg',
+        deepCopy(validCopy())
+          ..['mobile']['keyboard']['keyTypes']['enter']['backgroundGradientAngle'] =
+              'bad',
+        deepCopy(validCopy())
+          ..['mobile']['keyboard']['backgroundImage'] = 999,
+        deepCopy(validCopy())
+          ..['mobile']['candidateBar']['commentFontSize'] = 'large',
         deepCopy(validCopy())
           ..['mobile']['keyboard']['key'].remove('hintFontScale'),
         deepCopy(validCopy())
@@ -694,7 +795,17 @@ void main() {
             size: const Size(390, 900),
             disableAnimations: true,
           );
-          expect(tester.takeException(), isNull);
+          if (identical(odd, corruptPanel)) {
+            for (final feature in showcaseFeaturesFor(platform)) {
+              await tester.tap(
+                find.byKey(ValueKey('ai-feature-card-${feature.id}')),
+              );
+              await tester.pumpAndSettle();
+              expect(tester.takeException(), isNull);
+            }
+          } else {
+            expect(tester.takeException(), isNull);
+          }
         }
 
         final throwing = _ShowcaseController(platform, throwOnTheme: true);
@@ -705,6 +816,72 @@ void main() {
           disableAnimations: true,
         );
         expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'mobile keyboard fills phone mockup width with no bottom gap across window sizes',
+    (tester) async {
+      final core = SkinCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+
+      const sizes = <Size>[
+        Size(360, 800),
+        Size(390, 844),
+        Size(412, 915),
+        Size(430, 932),
+        Size(700, 860),
+        Size(768, 1024),
+        Size(844, 390),
+      ];
+      for (final platform in const [
+        BridgePlatform.ios,
+        BridgePlatform.android,
+      ]) {
+        for (final size in sizes) {
+          final controller = _ShowcaseController(platform);
+          await _mount(
+            tester,
+            controller,
+            size: size,
+            disableAnimations: true,
+          );
+          // Step 0 shows the phone mockup with MobileKeyboardPreview.
+          final step0 = find.byKey(
+            const ValueKey('demo-step-mobile-live-translate-0'),
+          );
+          await tester.ensureVisible(step0);
+          await tester.pump();
+          await tester.tap(step0);
+          await tester.pumpAndSettle();
+          final kbFinder = find.byType(MobileKeyboardPreview);
+          expect(kbFinder, findsOneWidget, reason: '$platform $size');
+          final phoneBox = find
+              .ancestor(of: kbFinder, matching: find.byType(Stack))
+              .first;
+          final phoneRect = tester.getRect(phoneBox);
+          final kbRect = tester.getRect(kbFinder);
+          expect(
+            (kbRect.left - phoneRect.left).abs(),
+            lessThanOrEqualTo(1.0),
+            reason: '$platform $size left gap=${kbRect.left - phoneRect.left}',
+          );
+          expect(
+            (phoneRect.right - kbRect.right).abs(),
+            lessThanOrEqualTo(1.0),
+            reason:
+                '$platform $size right gap=${phoneRect.right - kbRect.right}',
+          );
+          expect(
+            (phoneRect.bottom - kbRect.bottom).abs(),
+            lessThanOrEqualTo(1.0),
+            reason:
+                '$platform $size bottom gap=${phoneRect.bottom - kbRect.bottom}',
+          );
+          expect(tester.takeException(), isNull);
+        }
       }
     },
   );
@@ -811,6 +988,58 @@ void main() {
       assistResultRect.top - assistHeaderRect.bottom,
       closeTo(4.0, 1.0),
     );
+
+    // Desktop correction step 0: red wavy underline renders at ~3.33 px total
+    // height (matching Blink's 1 px wavy underline, not flattened to 1.67 px).
+    await tester.tap(
+      find.byKey(const ValueKey('ai-feature-card-desktop-correction')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('demo-step-desktop-correction-0')),
+    );
+    await tester.pumpAndSettle();
+    final wrongText = find.text('格试');
+    final wrongRect = tester.getRect(wrongText);
+    final boundary = tester.renderObject<RenderRepaintBoundary>(
+      find.ancestor(of: wrongText, matching: find.byType(RepaintBoundary)).first,
+    );
+    final boundaryTopLeft = boundary.localToGlobal(Offset.zero);
+    final localRect = wrongRect.shift(-boundaryTopLeft);
+    final waveMetrics = await tester.runAsync(() async {
+      const dpr = 3.0;
+      final image = await boundary.toImage(pixelRatio: dpr);
+      final data = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+      final w = image.width;
+      final h = image.height;
+      image.dispose();
+      final x0 = (localRect.left * dpr).floor().clamp(0, w - 1);
+      final x1 = (localRect.right * dpr).ceil().clamp(x0 + 1, w);
+      final y0 = ((localRect.top + 18) * dpr).floor().clamp(0, h - 1);
+      final y1 = ((localRect.bottom + 6) * dpr).ceil().clamp(y0 + 1, h);
+      var minY = h;
+      var maxY = -1;
+      for (var y = y0; y < y1; y++) {
+        var rowRed = 0;
+        for (var x = x0; x < x1; x++) {
+          final i = (y * w + x) * 4;
+          final r = data.getUint8(i);
+          final g = data.getUint8(i + 1);
+          if (r - g > 20) rowRed++;
+        }
+        if (rowRed >= 4) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      final heightCss = maxY >= minY ? (maxY - minY + 1) / dpr : 0.0;
+      final topOffsetCss = minY / dpr - localRect.top;
+      final bottomOffsetCss = (maxY + 1) / dpr - localRect.top;
+      return (heightCss, topOffsetCss, bottomOffsetCss);
+    });
+    expect(waveMetrics!.$1, closeTo(3.33, 0.5));
+    expect(waveMetrics.$2, closeTo(21.83, 1.0));
+    expect(waveMetrics.$3, closeTo(25.17, 1.0));
 
     // Phone at 700 wide keeps true 390:386 aspect ratio (~244.5 x 242).
     final phone = _ShowcaseController(BridgePlatform.ios);
