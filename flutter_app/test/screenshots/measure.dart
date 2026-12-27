@@ -115,15 +115,30 @@ const _previews = {
   'ThemeThumbnail',
 };
 
-/// Of a page, the glass is its header or its pinned stage.
+/// Of a page, the glass is its header, its bottom navigation bar, or a surface
+/// in the page itself (pinned stage, submit bar).
 String _glassLayer(Element glass) {
-  var layer = 'nav';
+  String? layer;
   glass.visitAncestorElements((element) {
     if (element.widget is PreviewStage) layer = 'page';
     if (element.widget is PageScaffold) layer = 'header';
-    return layer == 'nav';
+    return layer == null;
   });
-  return layer;
+  if (layer != null) return layer!;
+  var nav = false;
+  void findNav(Element element) {
+    if (nav) return;
+    final widget = element.widget;
+    if (widget.runtimeType.toString() == '_NavigationItems' ||
+        (widget is Text && widget.data == '导航')) {
+      nav = true;
+      return;
+    }
+    element.visitChildren(findNav);
+  }
+
+  glass.visitChildren(findNav);
+  return nav ? 'nav' : 'page';
 }
 
 bool _isFade(DecoratedBox box) => switch (box.decoration) {
@@ -214,6 +229,7 @@ class _Paper extends PaintingContext {
   @override
   late final _Pen canvas;
   late Rect clip;
+  final _clipRounds = <({Rect rect, double radius})>[];
   double opacity = 1;
   _Place? at;
   var _layer = 'page';
@@ -328,7 +344,9 @@ class _Paper extends PaintingContext {
     if (fill == null && image == null && border == null && shadows.isEmpty) {
       return;
     }
-    // One box in several strokes: a field paints its fill, then its border.
+    // One box in several strokes: a field paints its fill, then its border,
+    // and GlassSurface paints its shadow before its fill. Two boxes that each
+    // paint a fill or image stay two boxes.
     if (boxes.lastOrNull case final last?
         when last['layer'] == _layer &&
             (last['z']! as int) == _order - 1 &&
@@ -343,7 +361,16 @@ class _Paper extends PaintingContext {
               ('image', image),
               ('border', border),
             ].every((part) => part.$2 == null || !last.containsKey(part.$1)) &&
-            (!last.containsKey('shadow') || fill != null)) {
+            ((!last.containsKey('fill') &&
+                    !last.containsKey('image') &&
+                    !last.containsKey('border') &&
+                    last.containsKey('shadow') &&
+                    (fill != null || image != null)) ||
+                (fill == null &&
+                    image == null &&
+                    border != null &&
+                    shadows.isEmpty &&
+                    !last.containsKey('border')))) {
       last.addAll({
         if (fill != null) 'fill': _tone(fill),
         'image': ?image,
@@ -357,6 +384,21 @@ class _Paper extends PaintingContext {
       return;
     }
     final thin = place.width <= 1.01 || place.height <= 1.01;
+    var effectiveRadius =
+        radius >= 999 || radius * 2 >= rect.shortestSide && radius > 0
+        ? 999.0
+        : _round(radius * _scale);
+    if (effectiveRadius == 0) {
+      for (final rounded in _clipRounds.reversed) {
+        if ((rounded.rect.left - place.left).abs() < .6 &&
+            (rounded.rect.top - place.top).abs() < .6 &&
+            (rounded.rect.right - place.right).abs() < .6 &&
+            (rounded.rect.bottom - place.bottom).abs() < .6) {
+          effectiveRadius = rounded.radius;
+          break;
+        }
+      }
+    }
     boxes.add({
       ..._entry(place),
       if (fill != null) 'fill': _tone(fill),
@@ -367,9 +409,7 @@ class _Paper extends PaintingContext {
       },
       if (shadows.isNotEmpty) 'shadow': shadows,
       if (thin) 'line': 1,
-      'radius': radius >= 999 || radius * 2 >= rect.shortestSide && radius > 0
-          ? 999
-          : _round(radius * _scale),
+      'radius': effectiveRadius == 999.0 ? 999 : effectiveRadius,
       if (place.intersect(clip) case final part
           when part.width < place.width - .6 || part.height < place.height - .6)
         'clip': [
@@ -525,6 +565,13 @@ class _Paper extends PaintingContext {
     double? fieldLine,
     Offset shift = Offset.zero,
   }) {
+    int spanLength(InlineSpan span) => span is TextSpan
+        ? (span.text?.length ?? 0) +
+              (span.children ?? const <InlineSpan>[])
+                  .fold(0, (sum, child) => sum + spanLength(child))
+        : 1;
+    bool sameLine(Rect a, Rect b) => a.top < b.bottom && b.top < a.bottom;
+    final total = spanLength(root);
     var from = 0;
     void walk(InlineSpan span, TextStyle outer) {
       if (span is! TextSpan) {
@@ -534,7 +581,8 @@ class _Paper extends PaintingContext {
       final style = outer.merge(span.style), text = span.text ?? '';
       fonts.addAll([?style.fontFamily, ...?style.fontFamilyFallback]);
       final to = from + text.length;
-      if (text.trim().isNotEmpty) {
+      final clean = text.replaceAll(RegExp('[\u200B\u2060]'), '');
+      if (clean.trim().isNotEmpty) {
         // Word by word: the space at the end of a line takes no room.
         final all = [
           for (final word in RegExp(r'\S+').allMatches(text))
@@ -551,13 +599,62 @@ class _Paper extends PaintingContext {
           if (!rows.any((row) => (row - box.top).abs() < 3)) rows.add(box.top);
         }
         if (all.isNotEmpty) {
+          final firstWord = all.first, lastWord = all.last;
+          // Spaces at the edge of an inline span still take room when they sit
+          // next to another span on the same line.
+          if (from > 0) {
+            if (RegExp(r'^[ \t]+').firstMatch(text) case final lead?) {
+              final prev = boxes(
+                TextSelection(baseOffset: from - 1, extentOffset: from),
+              );
+              if (prev.isNotEmpty) {
+                final prevRect = prev.last.toRect();
+                for (final box in boxes(
+                  TextSelection(
+                    baseOffset: from,
+                    extentOffset: from + lead.end,
+                  ),
+                )) {
+                  final r = box.toRect();
+                  if (r.right > r.left &&
+                      sameLine(r, firstWord) &&
+                      sameLine(r, prevRect)) {
+                    all.add(r);
+                  }
+                }
+              }
+            }
+          }
+          if (to < total) {
+            if (RegExp(r'[ \t]+$').firstMatch(text) case final trail?) {
+              final next = boxes(
+                TextSelection(baseOffset: to, extentOffset: to + 1),
+              );
+              if (next.isNotEmpty) {
+                final nextRect = next.first.toRect();
+                for (final box in boxes(
+                  TextSelection(
+                    baseOffset: from + trail.start,
+                    extentOffset: to,
+                  ),
+                )) {
+                  final r = box.toRect();
+                  if (r.right > r.left &&
+                      sameLine(r, lastWord) &&
+                      sameLine(r, nextRect)) {
+                    all.add(r);
+                  }
+                }
+              }
+            }
+          }
           final size = style.fontSize ?? 14, high = size * (style.height ?? 1);
           final right = all.map((box) => box.right).reduce(math.max);
           final width = object.size.width;
           final first = rows.reduce(math.min);
           // A field keeps its lines apart itself.
           final top = fieldLine == null
-              ? first + (all.first.height - high) / 2
+              ? first + (firstWord.height - high) / 2
               : (first / fieldLine + .1).floor() * fieldLine;
           final left = all.map((box) => box.left).reduce(math.min);
           final rect = locate(
@@ -571,7 +668,9 @@ class _Paper extends PaintingContext {
           if (_seen(rect)) {
             final part = rect.intersect(clip), scale = _scale;
             texts.add({
-              't': text.replaceAll(RegExp(r'\s+'), ' ').trim(),
+              't': fieldLine != null && clean.contains('\n')
+                  ? clean.replaceAll('\r\n', '\n')
+                  : clean.replaceAll(RegExp(r'\s+'), ' ').trim(),
               ..._entry(rect),
               'x': _round(part.left),
               'w': _round(part.width),
@@ -646,7 +745,7 @@ class _Paper extends PaintingContext {
   }) {
     _within(() {
       if (clipBehavior != Clip.none) {
-        canvas.clipRect(clipRRect.outerRect.shift(offset));
+        canvas.clipRRect(clipRRect.shift(offset));
       }
       painter(this, offset);
     });
@@ -665,7 +764,7 @@ class _Paper extends PaintingContext {
   }) {
     _within(() {
       if (clipBehavior != Clip.none) {
-        canvas.clipRect(clipRSuperellipse.outerRect.shift(offset));
+        canvas.clipRSuperellipse(clipRSuperellipse.shift(offset));
       }
       painter(this, offset);
     });
@@ -751,7 +850,7 @@ class _Pen implements Canvas {
   }
   final _Paper paper;
   late final Canvas _real;
-  final _states = <(Rect, double, Rect?)>[];
+  final _states = <(Rect, double, Rect?, int)>[];
 
   /// The dot that is being filled, as for a colour to choose.
   Rect? _dot;
@@ -761,7 +860,7 @@ class _Pen implements Canvas {
   @override
   void save() {
     _real.save();
-    _states.add((paper.clip, paper.opacity, _dot));
+    _states.add((paper.clip, paper.opacity, _dot, paper._clipRounds.length));
   }
 
   @override
@@ -774,11 +873,12 @@ class _Pen implements Canvas {
   void restore() {
     if (_states.isEmpty) return;
     _real.restore();
-    final (clip, opacity, dot) = _states.removeLast();
+    final (clip, opacity, dot, clipRounds) = _states.removeLast();
     _dot = dot;
     paper
       ..clip = clip
       ..opacity = opacity;
+    paper._clipRounds.length = clipRounds;
   }
 
   @override
@@ -809,6 +909,17 @@ class _Pen implements Canvas {
 
   void _clip(Rect rect) =>
       paper.clip = paper.clip.intersect(paper.locate(rect));
+  void _clipRound(Rect rect, double radius) {
+    final placed = paper.locate(rect);
+    paper.clip = paper.clip.intersect(placed);
+    if (radius > 0) {
+      final scaled = radius >= 999 || radius * 2 >= rect.shortestSide
+          ? 999.0
+          : _Paper._round(radius * paper._scale);
+      paper._clipRounds.add((rect: placed, radius: scaled));
+    }
+  }
+
   @override
   void clipRect(
     Rect rect, {
@@ -820,10 +931,10 @@ class _Pen implements Canvas {
 
   @override
   void clipRRect(RRect rrect, {bool doAntiAlias = true}) =>
-      _clip(rrect.outerRect);
+      _clipRound(rrect.outerRect, rrect.tlRadiusX);
   @override
   void clipRSuperellipse(RSuperellipse shape, {bool doAntiAlias = true}) =>
-      _clip(shape.outerRect);
+      _clipRound(shape.outerRect, shape.tlRadiusX);
   @override
   void clipPath(Path path, {bool doAntiAlias = true}) {
     final bounds = path.getBounds();
