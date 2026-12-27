@@ -284,6 +284,8 @@ Future<void> _about(Shots s) async {
   await s.shoot('about-scrolled');
   await open((c) => c.checkingAppUpdate = true);
   await s.shootFull('about-checking');
+  await open((c) => c.update('download'));
+  await s.shootFull('about-pending');
   await open();
   showToast(s.tester.element(find.byType(PageScaffold).first), '已是最新版本');
   await s.shoot('about-latest');
