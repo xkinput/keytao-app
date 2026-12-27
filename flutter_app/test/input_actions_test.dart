@@ -1,9 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'view_fixture.dart';
@@ -78,16 +78,20 @@ void main() {
     'input actions keep their order and invoke the original handlers',
     (tester) async {
       final c = await _show(tester);
-      final actions = find.byKey(const ValueKey('current-scheme-actions'));
-      final buttons = tester.widgetList<ActionButton>(
-        find.descendant(of: actions, matching: find.byType(ActionButton)),
+      final card = find.byKey(const ValueKey('workbench-current-card'));
+      final buttons = tester.widgetList<AppButton>(
+        find.descendant(of: card, matching: find.byType(AppButton)),
       );
-      expect(buttons.map((button) => button.label), ['部署', '同步', '打开目录']);
+      expect(buttons.map((button) => button.label), ['同步', '打开目录', '部署']);
       final schema = tester.getRect(
         find.byKey(const ValueKey('current-schema-selector')),
       );
-      expect(tester.getRect(actions).top, greaterThan(schema.bottom));
-      expect(find.widgetWithText(ActionButton, '重新部署'), findsNothing);
+      for (final button in buttons) {
+        expect(
+          tester.getRect(find.byWidget(button)).top,
+          greaterThan(schema.bottom),
+        );
+      }
 
       await tester.tap(find.byKey(const ValueKey('input-deploy-button')));
       await tester.pumpAndSettle();
@@ -112,9 +116,9 @@ void main() {
       await tester.ensureVisible(add);
       await tester.tap(add);
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(ActionButton, '清理残留文件'), findsOneWidget);
+      expect(find.widgetWithText(SettingTile, '清理残留文件'), findsOneWidget);
       expect(
-        find.descendant(of: find.byType(AppDialog), matching: refresh),
+        find.descendant(of: find.byType(DialogPane), matching: refresh),
         findsNothing,
       );
       expect(tester.takeException(), isNull);
@@ -125,8 +129,8 @@ void main() {
     tester,
   ) async {
     final c = await _show(tester);
-    ActionButton button(String key) =>
-        tester.widget<ActionButton>(find.byKey(ValueKey(key)));
+    AppButton button(String key) =>
+        tester.widget<AppButton>(find.byKey(ValueKey(key)));
     c.update(() => c.busy = true);
     await tester.pumpAndSettle();
     for (final key in [
@@ -138,7 +142,7 @@ void main() {
     }
     expect(
       tester
-          .widget<FButton>(
+          .widget<AppIconButton>(
             find.byKey(const ValueKey('rime-sync-settings-button')),
           )
           .onPress,
@@ -152,7 +156,7 @@ void main() {
     expect(button('rime-sync-button').onPress, isNull);
     expect(
       tester
-          .widget<FButton>(
+          .widget<AppIconButton>(
             find.byKey(const ValueKey('rime-sync-settings-button')),
           )
           .onPress,

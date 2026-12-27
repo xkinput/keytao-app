@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/package_orphans.dart';
+import 'package:keytao/src/ui/features/input/package_orphans.dart';
 
 PackageOrphanFileDto orphan(String path, int size) =>
     PackageOrphanFileDto(path: path, sha256: 'unused', size: BigInt.from(size));

@@ -1,0 +1,76 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart';
+
+/// The card or line of one package in the library.
+Finder schemeCard(String key) => find.byKey(ValueKey('scheme-package-$key'));
+
+/// Its "…" button.
+Finder schemeMore(String key) =>
+    find.descendant(of: schemeCard(key), matching: find.byIcon(AppIcons.dots));
+
+/// A button with [label] in that card.
+Finder schemeButton(String key, String label) => find.descendant(
+  of: schemeCard(key),
+  matching: find.widgetWithText(AppButton, label),
+);
+
+Future<void> openSchemeMenu(WidgetTester tester, String key) async {
+  final more = schemeMore(key);
+  await tester.ensureVisible(more);
+  await settle(tester);
+  await tester.tap(more);
+  await settle(tester);
+}
+
+/// A menu closes on a tap beside it.
+Future<void> closeMenu(WidgetTester tester) async {
+  await tester.tapAt(const Offset(2, 2));
+  await settle(tester);
+}
+
+/// Lets menus and dialogs come and go. A running job never settles.
+Future<void> settle(WidgetTester tester) async {
+  for (var i = 0; i < 10; i++) {
+    await tester.pump(const Duration(milliseconds: 60));
+  }
+}
+
+/// A line of the open menu, which is a sheet on a phone.
+Finder menuLine(String label) => find.descendant(
+  of: find.byWidgetPredicate(
+    (widget) =>
+        widget is Pressable && widget.label == label ||
+        widget is SettingTile && widget.label == label,
+  ),
+  matching: find.text(label),
+);
+
+bool menuLineEnabled(WidgetTester tester, String label) => tester
+    .widgetList<Pressable>(
+      find.ancestor(of: menuLine(label), matching: find.byType(Pressable)),
+    )
+    .any((line) => line.onPress != null);
+
+Future<void> tapMenuLine(WidgetTester tester, String label) async {
+  await tester.ensureVisible(menuLine(label));
+  await settle(tester);
+  await tester.tap(menuLine(label));
+  await settle(tester);
+}
+
+/// Answers the question of `confirm` with [label].
+Future<void> answer(WidgetTester tester, String label) async {
+  await tester.tap(
+    find.descendant(
+      of: find.byType(DialogPane),
+      matching: find.widgetWithText(AppButton, label),
+    ),
+  );
+  await settle(tester);
+}
+
+/// One option of a [Segmented], which keeps room for its bold label with a
+/// second text.
+Finder segment(String label) => find.text(label).last;

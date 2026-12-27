@@ -1,3 +1,4 @@
+import 'package:forui/forui.dart' show FTooltipGroup;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -22,6 +23,7 @@ class SchemeCard extends StatelessWidget {
     final view = this.view(context);
     final touch = AppDensity.of(context).isTouch;
     return _PackageMenu(
+      key: ValueKey('scheme-package-${view.schemeKey}'),
       controller: controller,
       name: view.name,
       groups: view.menu,
@@ -47,7 +49,6 @@ class SchemePackageRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SchemeCard(
-    key: ValueKey('scheme-package-$schemeKey'),
     controller: controller,
     view: (context) =>
         packageView(context, controller, schemeKey, onActivate: onActivate),
@@ -383,6 +384,7 @@ class _Badges extends StatelessWidget {
 /// and on a phone a long menu opens as a sheet.
 class _PackageMenu extends StatefulWidget {
   const _PackageMenu({
+    super.key,
     required this.controller,
     required this.name,
     required this.groups,
@@ -414,31 +416,35 @@ class _PackageMenuState extends State<_PackageMenu> {
         AppDensity.of(context).isTouch &&
         WidthClass.of(context) == WidthClass.compact;
     if (sheet) _toggle = _openSheet;
-    return GestureDetector(
-      onSecondaryTap: () => _toggle?.call(),
-      child: widget.builder(
-        context,
-        sheet
-            ? AppIconButton(AppIcons.dots, label: _label, onPress: _openSheet)
-            : AppMenu(
-                groups: widget.groups,
-                trigger:
-                    (
-                      context, {
-                      required open,
-                      required toggle,
-                      required focusNode,
-                    }) {
-                      _toggle = toggle;
-                      return AppIconButton(
-                        AppIcons.dots,
-                        label: _label,
-                        expanded: open,
-                        focusNode: focusNode,
-                        onPress: toggle,
-                      );
-                    },
-              ),
+    // A slow touch opens the menu instead of the name of its button.
+    return FTooltipGroup(
+      longPress: false,
+      child: GestureDetector(
+        onSecondaryTap: () => _toggle?.call(),
+        child: widget.builder(
+          context,
+          sheet
+              ? AppIconButton(AppIcons.dots, label: _label, onPress: _openSheet)
+              : AppMenu(
+                  groups: widget.groups,
+                  trigger:
+                      (
+                        context, {
+                        required open,
+                        required toggle,
+                        required focusNode,
+                      }) {
+                        _toggle = toggle;
+                        return AppIconButton(
+                          AppIcons.dots,
+                          label: _label,
+                          expanded: open,
+                          focusNode: focusNode,
+                          onPress: toggle,
+                        );
+                      },
+                ),
+        ),
       ),
     );
   }

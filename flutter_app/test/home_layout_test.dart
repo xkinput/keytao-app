@@ -2,8 +2,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/scheme_page.dart';
-import 'package:keytao/src/ui/input_page.dart';
+import 'package:keytao/src/ui/features/input/input_page.dart';
+import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -57,18 +57,19 @@ void main() {
           );
           await tester.pumpAndSettle();
           final current = finderRect(tester, 'current-schema-selector');
-          final actions = finderRect(tester, 'current-scheme-actions');
+          final actions = finderRect(tester, 'input-deploy-button');
           final trial = finderRect(tester, 'workbench-trial-input');
           final schemeCard = finderRect(tester, 'workbench-current-card');
           final trialCard = finderRect(tester, 'workbench-trial-card');
-          if (width < 720) {
+          // The keyboard of a tablet needs the whole width.
+          if (width < 840 || c.isMobile) {
             expect(trial.top, greaterThan(current.bottom));
             expect(trialCard.top, greaterThan(schemeCard.bottom));
           } else {
             expect(trial.left, greaterThan(current.right));
             expect(schemeCard.top, trialCard.top);
             expect(schemeCard.bottom, trialCard.bottom);
-            expect(schemeCard.bottom - actions.bottom, closeTo(16, .01));
+            expect(schemeCard.bottom - actions.bottom, closeTo(17, .01));
           }
           final shelf = find.byType(SchemeLibrarySections);
           expect(shelf, findsOneWidget);
