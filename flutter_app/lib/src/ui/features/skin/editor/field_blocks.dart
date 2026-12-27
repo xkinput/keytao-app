@@ -210,15 +210,24 @@ class _Picture extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: palette.control,
                   borderRadius: corner,
+                  border: image == null
+                      ? Border.all(
+                          color: state == PressState.hovered
+                              ? palette.controlBorder
+                              : palette.line,
+                        )
+                      : null,
                 ),
-                foregroundDecoration: BoxDecoration(
-                  borderRadius: corner,
-                  border: Border.all(
-                    color: state == PressState.hovered
-                        ? palette.controlBorder
-                        : palette.line,
-                  ),
-                ),
+                foregroundDecoration: image == null
+                    ? null
+                    : BoxDecoration(
+                        borderRadius: corner,
+                        border: Border.all(
+                          color: state == PressState.hovered
+                              ? palette.controlBorder
+                              : palette.line,
+                        ),
+                      ),
                 clipBehavior: Clip.antiAlias,
                 width: double.infinity,
                 child: switch (image) {
@@ -259,7 +268,6 @@ class _Picture extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: AppType.caption.copyWith(
               color: chosen ? palette.ink : palette.muted,
-              fontWeight: chosen ? FontWeight.w600 : null,
             ),
           ),
         ],

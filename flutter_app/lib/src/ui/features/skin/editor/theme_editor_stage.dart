@@ -94,7 +94,8 @@ class ThemeEditorStage extends StatelessWidget {
         constraints: BoxConstraints(maxWidth: box.minWidth),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          spacing: AppSpace.s24,
+          // Matches `.p-skin-theme-editor .e-pc { gap: 28px }`.
+          spacing: 28,
           children: [
             CandidatePanelPreview(
               userRoot: c.info.userRoot,
