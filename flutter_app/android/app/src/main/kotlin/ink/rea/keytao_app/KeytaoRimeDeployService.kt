@@ -19,6 +19,7 @@ class KeytaoRimeDeployService : Service() {
         val receiver: ResultReceiver,
         val timeoutMs: Long,
         val testRoot: String?,
+        val hasPlan: Boolean,
     )
 
     private val deployments = KeytaoRimeDeploymentQueue<Request>()
@@ -38,6 +39,7 @@ class KeytaoRimeDeployService : Service() {
             receiver,
             intent.getLongExtra(KeytaoRimeDeployContract.keyTimeoutMs, 180_000L).coerceAtLeast(1_000L),
             intent.getStringExtra(KeytaoRimeDeployContract.extraTestRoot),
+            intent.getBooleanExtra(KeytaoRimeDeployContract.extraHasPlan, false),
         )
         if (deployments.enqueue(request)) {
             startDeploymentForeground(tag)
@@ -52,6 +54,7 @@ class KeytaoRimeDeployService : Service() {
     private fun startBatch() {
         val requests = deployments.requests
         val timeoutMs = requests.maxOf { it.timeoutMs }
+        val hasPlan = requests.any { it.hasPlan }
         deadlineMs = SystemClock.elapsedRealtime() + timeoutMs + resultGraceMs
         requests.forEach { sendWaiting(it, timeoutMs) }
         try {
@@ -59,7 +62,7 @@ class KeytaoRimeDeployService : Service() {
                 KeytaoAndroidPaths.setUserRootForTests(this, File(it))
             }
             KeytaoRimeDeployClient.runDeployment(
-                applicationContext, timeoutMs, ::completeBatch,
+                applicationContext, timeoutMs, hasPlan, ::completeBatch,
             )
         } catch (error: Throwable) {
             completeBatch(KeytaoRimeDeployClient.Result(

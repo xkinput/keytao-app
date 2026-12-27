@@ -136,7 +136,7 @@ pub(crate) const ANDROID_DEPLOY_PLAN_FILE: &str = ".keytao-android-deploy-plan.j
 /// `flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoRimeDeployService.kt`.
 #[cfg(any(target_os = "android", test))]
 pub(crate) const ANDROID_DEPLOY_BUSY_ERROR: &str = "应用正在部署，请稍后重试";
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub(crate) const ANDROID_DEPLOY_PROGRESS_FILE: &str = ".keytao-android-deploy-progress.jsonl";
 
 #[cfg(target_os = "android")]
@@ -1577,6 +1577,30 @@ async fn wait_isolated_plan_lock(
     }
 }
 
+/// Route an Android deployment request strictly by whether the caller wrote an
+/// App deployment plan (`has_plan = true`) or triggered standalone IME deploy
+/// (`has_plan = false`). Never infer ownership from file presence on disk.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn run_android_deploy_request(
+    root: &Path,
+    has_plan: bool,
+    run_plan: impl FnOnce(&Path, &Path) -> Result<String, String>,
+    run_standalone: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    if has_plan {
+        let plan = root.join(ANDROID_DEPLOY_PLAN_FILE);
+        let journal = root.join(ANDROID_DEPLOY_PROGRESS_FILE);
+        for path in [&plan, &journal] {
+            if !std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()) {
+                return Err(format!("invalid Android deployment file: {}", path.display()));
+            }
+        }
+        return run_plan(&plan, &journal);
+    }
+    run_standalone()?;
+    Ok(String::new())
+}
+
 /// Standalone Android deployment entry point used when the IME triggers
 /// `KeytaoRimeDeployClient.deploy` without the Flutter App having written an
 /// Android deploy plan (App not running, or a queued second batch after an
@@ -1611,13 +1635,20 @@ fn deploy_active_package_standalone_with(
     let plan = crate::packages::safe_path(root, ANDROID_DEPLOY_PLAN_FILE)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let plan_lock = loop {
-        if plan.try_exists().map_err(|error| error.to_string())? {
-            return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
-        }
         match try_isolated_plan_lock(root) {
-            Ok(lock) => break lock,
+            Ok(lock) => {
+                // An orphaned plan file left behind by a killed App has no lock holder;
+                // remove it under the lock so it never blocks standalone deploys forever.
+                if plan.try_exists().map_err(|error| error.to_string())? {
+                    let _ = std::fs::remove_file(&plan);
+                }
+                break lock;
+            }
             Err(PlanLockError::Busy(error)) => {
                 if plan.try_exists().map_err(|err| err.to_string())? {
+                    // Pause briefly so the App's queued deploy request can arrive in
+                    // KeytaoRimeDeployService before this batch finishes with busy.
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                     return Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned());
                 }
                 if std::time::Instant::now() >= deadline {
@@ -2360,10 +2391,122 @@ mod tests {
         writer.join().unwrap();
 
         assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "expected busy return in < 1s, took {elapsed:?}: {result:?}"
+            elapsed >= std::time::Duration::from_secs(1)
+                && elapsed < std::time::Duration::from_secs(2),
+            "expected 1s busy pause before return, took {elapsed:?}: {result:?}"
         );
         assert_eq!(result, Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned()));
+        assert!(root.join(ANDROID_DEPLOY_PLAN_FILE).is_file());
+    }
+
+    #[test]
+    fn standalone_android_deploy_removes_orphaned_plan_when_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let plan_path = root.join(ANDROID_DEPLOY_PLAN_FILE);
+        std::fs::write(&plan_path, b"[]").unwrap();
+
+        let mut ran_standalone = false;
+        let result = deploy_active_package_standalone_with(
+            &data_dir,
+            &root,
+            |_root, _shared, targets, on_progress| {
+                ran_standalone = true;
+                on_progress(DeployProgress {
+                    package_key: targets[0].package_key.clone(),
+                    package_name: targets[0].package_name.clone(),
+                    index: 1,
+                    total: 1,
+                    step: DeployStep::Done,
+                    error: None,
+                    legacy_message: None,
+                    queued_package_keys: Vec::new(),
+                });
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(ran_standalone);
+        assert!(!plan_path.exists());
+    }
+
+    #[test]
+    fn android_deploy_request_routes_by_caller_not_plan_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, root) = setup_standalone_android_fixture(dir.path());
+        let plan_path = root.join(ANDROID_DEPLOY_PLAN_FILE);
+
+        // 1. App request (has_plan=true) without plan file: error, never falls back to standalone.
+        let missing_plan = run_android_deploy_request(
+            &root,
+            true,
+            |_, _| panic!("plan handler must not run when plan file is missing"),
+            || panic!("standalone handler must not run for App plan request"),
+        );
+        assert!(
+            missing_plan
+                .as_ref()
+                .is_err_and(|err| err.contains("invalid Android deployment file")),
+            "expected invalid Android deployment file error, got {missing_plan:?}"
+        );
+
+        // 2. Plan file present + lock held + IME request (has_plan=false):
+        // returns busy after 1 s pause and leaves App's plan file untouched.
+        let plan_bytes = r#"[{"package_key":"builtin/keytao","package_name":"键道6"}]"#.as_bytes();
+        std::fs::write(&plan_path, plan_bytes).unwrap();
+        let held = isolated_plan_lock(&root).unwrap();
+        let started = std::time::Instant::now();
+        let ime_busy = run_android_deploy_request(
+            &root,
+            false,
+            |_, _| panic!("IME request must never claim App plan"),
+            || {
+                deploy_active_package_standalone_with(&data_dir, &root, |_, _, _, _| {
+                    panic!("standalone deploy must not compile while App plan is active");
+                })
+            },
+        );
+        let elapsed = started.elapsed();
+        drop(held);
+        assert_eq!(ime_busy, Err(ANDROID_DEPLOY_BUSY_ERROR.to_owned()));
+        assert!(
+            elapsed >= std::time::Duration::from_secs(1)
+                && elapsed < std::time::Duration::from_secs(2),
+            "expected ~1s pause before busy return, took {elapsed:?}"
+        );
+        assert_eq!(std::fs::read(&plan_path).unwrap(), plan_bytes);
+
+        // 3. Plan file left behind + lock free + IME request (has_plan=false):
+        // takes lock, removes orphaned plan file, and runs standalone deploy.
+        let mut ran_standalone = false;
+        let ime_orphan = run_android_deploy_request(
+            &root,
+            false,
+            |_, _| panic!("IME request must never run plan branch"),
+            || {
+                deploy_active_package_standalone_with(
+                    &data_dir,
+                    &root,
+                    |_root, _shared, targets, on_progress| {
+                        ran_standalone = true;
+                        on_progress(DeployProgress {
+                            package_key: targets[0].package_key.clone(),
+                            package_name: targets[0].package_name.clone(),
+                            index: 1,
+                            total: 1,
+                            step: DeployStep::Done,
+                            error: None,
+                            legacy_message: None,
+                            queued_package_keys: Vec::new(),
+                        });
+                        Ok(())
+                    },
+                )
+            },
+        );
+        assert_eq!(ime_orphan, Ok(String::new()));
+        assert!(ran_standalone);
+        assert!(!plan_path.exists());
     }
 
     #[tokio::test]
