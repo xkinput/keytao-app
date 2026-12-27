@@ -7,10 +7,10 @@ class _FakeClock {
   Duration _now = Duration.zero;
   final List<_FakeTimer> _timers = [];
 
-  OrderStepTimer createTimer(Duration duration, void Function() onTimeout) {
+  void Function() createTimer(Duration duration, void Function() onTimeout) {
     final timer = _FakeTimer(_now + duration, onTimeout, this);
     _timers.add(timer);
-    return timer;
+    return timer.cancel;
   }
 
   void elapse(Duration delta) {
@@ -28,7 +28,7 @@ class _FakeClock {
   int get activeTimerCount => _timers.where((t) => !t.canceled).length;
 }
 
-class _FakeTimer implements OrderStepTimer {
+class _FakeTimer {
   _FakeTimer(this.deadline, this._onTimeout, this._clock);
 
   final Duration deadline;
@@ -43,7 +43,6 @@ class _FakeTimer implements OrderStepTimer {
     }
   }
 
-  @override
   void cancel() {
     canceled = true;
     _clock._timers.remove(this);
@@ -57,7 +56,7 @@ void main() {
     var finishCalls = 0;
     var verifiedCallbacks = 0;
     final book = StoreOrderBook(
-      timerFactory: clock.createTimer,
+      startTimer: clock.createTimer,
       verify: (_) async {
         verifyCalls++;
         return OrderVerifyResult.verified;
@@ -102,7 +101,7 @@ void main() {
     var finishCalls = 0;
     final gates = <Completer<OrderVerifyResult>>[];
     final book = StoreOrderBook(
-      timerFactory: clock.createTimer,
+      startTimer: clock.createTimer,
       verify: (_) {
         verifyCalls++;
         final g = Completer<OrderVerifyResult>();
@@ -154,7 +153,7 @@ void main() {
     var finishCalls = 0;
     final finishGates = <Completer<void>>[];
     final book = StoreOrderBook(
-      timerFactory: clock.createTimer,
+      startTimer: clock.createTimer,
       verify: (_) async {
         verifyCalls++;
         return OrderVerifyResult.verified;
@@ -198,7 +197,7 @@ void main() {
     final verifyCounts = <String, int>{};
     final finished = <String>[];
     final book = StoreOrderBook(
-      timerFactory: clock.createTimer,
+      startTimer: clock.createTimer,
       verify: (entry) {
         verifyCounts[entry.id] = (verifyCounts[entry.id] ?? 0) + 1;
         if (entry.id == 'o1') return o1Gate.future;
@@ -232,7 +231,7 @@ void main() {
     var verifyCalls = 0;
     var active = false;
     final book = StoreOrderBook(
-      timerFactory: clock.createTimer,
+      startTimer: clock.createTimer,
       canVerify: () => active,
       verify: (_) {
         verifyCalls++;

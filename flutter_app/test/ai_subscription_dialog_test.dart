@@ -529,6 +529,15 @@ void main() {
         } else
           'purchaseToken': 'receipt',
       };
+      final restoreTransaction = {
+        'status': 'purchased',
+        'productId': product,
+        if (provider == 'apple') ...{
+          'transactionId': '2',
+          'signedTransaction': 'receipt',
+        } else
+          'purchaseToken': 'receipt-restore',
+      };
       messenger.setMockMethodCallHandler(native, (call) async {
         switch (call.method) {
           case 'loadProducts':
@@ -541,7 +550,7 @@ void main() {
             expect(call.arguments['productId'], product);
             return transaction;
           case 'restorePurchases':
-            return [transaction];
+            return [transaction, restoreTransaction];
           default:
             expect(call.method, finish);
             controller.billingEvents.add(finish);
@@ -590,14 +599,18 @@ void main() {
       await tester.tap(buy);
       await tester.pumpAndSettle();
       expect(controller.billingEvents, [verified, verified, finish]);
+      final verifiedRestore = provider == 'apple'
+          ? verified
+          : '$provider:receipt-restore:pro_monthly';
       await tester.ensureVisible(restore);
       await tester.tap(restore);
       await tester.pumpAndSettle();
+      // Already-finished purchase transaction is never verified again; only the unfinished restore transaction is verified & finished.
       expect(controller.billingEvents, [
         verified,
         verified,
         finish,
-        verified,
+        verifiedRestore,
         finish,
       ]);
     });
