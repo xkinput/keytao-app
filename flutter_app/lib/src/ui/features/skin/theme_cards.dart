@@ -269,11 +269,10 @@ class ThemeCard extends StatelessWidget {
             children: [
               // The picture below can have any colour.
               Container(
-                width: touch ? 28 : 24,
-                height: touch ? 28 : 24,
+                width: touch ? 28 : 20,
+                height: touch ? 28 : 20,
                 decoration: AppDecoration(
                   color: palette.opaque.surfaceFill,
-                  border: palette.line,
                   radius: AppRadius.full,
                 ),
               ),

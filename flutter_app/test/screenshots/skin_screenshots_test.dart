@@ -154,6 +154,7 @@ class _Skin {
     final core = _prototype();
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
+    app.candidatePageSize = 5;
     app.mobileKeySounds = _sounds(false);
     final thirty = app.keyboards.firstWhere(
       (board) => board.id == 'keytao.keytao30',
@@ -193,7 +194,10 @@ class _Skin {
     await text(entry);
   }
 
-  Future<void> editor({void Function(SkinController app)? setUp}) async {
+  Future<void> editor({
+    void Function(SkinController app)? setUp,
+    bool pcCandidates = false,
+  }) async {
     await open(
       setUp: (app) {
         final standard = app.core.find('keytao.standard');
@@ -206,6 +210,13 @@ class _Skin {
         };
         (standard.source['light']['pc']['panel'] as Map)['background'] =
             '#FFFFFFFF';
+        if (pcCandidates) {
+          app.candidatePreviewCandidates = const [
+            (text: '只能', comment: '~a'),
+            (text: '支持', comment: '~i'),
+            (text: '这', comment: ''),
+          ];
+        }
         setUp?.call(app);
       },
     );
@@ -515,7 +526,7 @@ Future<void> _editor(_Skin skin) async {
     await skin.text('浅色');
   }
 
-  await skin.editor();
+  await skin.editor(pcCandidates: !s.phone);
   await s.shoot('skin-theme-editor');
   await s.shootFull('skin-theme-editor-full');
   if (skin.wide) {
@@ -571,14 +582,14 @@ Future<void> _editor(_Skin skin) async {
   await skin.category('字体');
   await s.shoot('skin-editor-font');
 
-  await skin.editor();
+  await skin.editor(pcCandidates: true);
   if (s.phone) await other();
   await skin.category('面板');
   await editBothModes((_) => pickColor('面板边框', '#0F9F8FFF'));
   s.scroll.jumpTo(0);
   await s.settle();
   await s.shoot('skin-editor-panel');
-  await skin.editor();
+  await skin.editor(pcCandidates: true);
   if (s.phone) await other();
   await skin.category('字体');
   await s.shoot('skin-editor-unsupported');
@@ -587,7 +598,7 @@ Future<void> _editor(_Skin skin) async {
   await skin.category('翻页按钮');
   await s.shoot('skin-editor-paging');
 
-  await skin.editor();
+  await skin.editor(pcCandidates: !s.phone);
   await tester.enterText(find.byType(EditableText), '圆角');
   await s.settle();
   await s.shoot('skin-editor-search');

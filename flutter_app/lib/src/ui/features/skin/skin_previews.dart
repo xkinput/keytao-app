@@ -71,7 +71,8 @@ class SkinKeyboard extends StatelessWidget {
       keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
       keyboardMnemonicHintsOverride: c.isMobile
           ? null
-          : keyboard?.hasMnemonics == true,
+          : (c.androidSettings?.mnemonicHintsEnabled ?? false) &&
+                (keyboard?.hasMnemonics == true),
       spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
       keyboardSchemeName: previewSchemeName(c),
       keyboardLogo: SchemaLogo(controller: c, size: 28),

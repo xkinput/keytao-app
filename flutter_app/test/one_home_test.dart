@@ -9,7 +9,7 @@ import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'keyboard_fixture.dart' show byKey, openApp, press, sixKeyboards;
 import 'skin_fixture.dart';
 
-const _keyboard = {'键角提示', '开启键盘助记', '常驻数字行', '按键预览气泡', '自定义工具栏'};
+const _keyboard = {'键角提示', '开启键盘助记', '常驻数字行', '按键预览气泡'};
 const _feedback = {'震动', '启用按键音', '按键音量', '主音效方案', '上传音频'};
 const _candidate = {
   '候选模式',
@@ -39,11 +39,7 @@ Set<String> _settings(WidgetTester tester) {
     for (final widget in all<Segmented>()) widget.label,
     for (final widget in all<AppButton>()) widget.label,
     for (final widget in all<SettingTile>())
-      if (widget.onPress != null &&
-          !_isLink(widget) &&
-          // Opens the shared mobile toolbar editor directly (settings.js:285).
-          widget.key != const ValueKey('settings-toolbar-editor-button'))
-        ?widget.label,
+      if (widget.onPress != null && !_isLink(widget)) ?widget.label,
   };
 }
 
@@ -83,11 +79,19 @@ void main() {
             ..removeWhere((name) => name == '托盘显示中英状态' && !c.isWindows),
       };
       final all = {..._keyboard, ..._feedback, ..._candidate};
+      final onSkin = <String>{};
       for (final tab in SkinTab.of(c)) {
         openSkin(c, tab);
         await tester.pumpAndSettle();
         final home = homes[tab] ?? const <String>{};
         final found = _settings(tester);
+        onSkin.addAll(
+          found.difference(const {
+            AppStrings.resetMobileKeyboard,
+            'GitHub Star',
+            'Star',
+          }),
+        );
         expect(found, containsAll(home));
         expect(found.intersection(all.difference(home)), isEmpty);
       }
@@ -98,6 +102,7 @@ void main() {
       Future<void> check(Future<void> Function() open) async {
         await open();
         expect(_settings(tester).intersection(all), isEmpty);
+        expect(_settings(tester).intersection(onSkin), isEmpty);
         final names = [
           for (final link in tester.widgetList<SettingTile>(
             find.byWidgetPredicate(_isLink),
