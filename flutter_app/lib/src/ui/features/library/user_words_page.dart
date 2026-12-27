@@ -534,9 +534,7 @@ class _UserWordsPageState extends _UserWordsLogic {
           onPress: () => widget.controller.open(keytaoWordPlatformUrl),
         ),
       ],
-      if (_contributes case final on?
-          when view.canContribute &&
-              WidthClass.of(context) != WidthClass.compact)
+      if (_contributes case final on? when view.canContribute)
         [
           MenuEntry(
             '自动创建公共词库草稿',

@@ -506,7 +506,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(core.saves.last.installationId, 'new-desktop');
 
-      await tester.tap(find.text('选择'));
+      await tester.tap(find.bySemanticsLabel('选择 同步路径'));
       await tester.pumpAndSettle();
       expect(core.saves.last.syncDir, '/isolated/picked-sync');
       expect(pathText(), '/isolated/picked-sync');

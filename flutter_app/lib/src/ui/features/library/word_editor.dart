@@ -297,6 +297,9 @@ class _WordEditorState extends State<WordEditor> {
       final String summaryToast;
       if (_batchMode) {
         core.BatchAddUserWordsDto? batchResult;
+        if (widget.controller.busy) {
+          throw StateError('当前正在部署或执行其他操作，词条尚未添加，请稍后重试。');
+        }
         final saved = await widget.controller.run(() async {
           batchResult = await core.addUserWordsBatch(
             schemeKey: widget.schemeKey,
@@ -308,10 +311,9 @@ class _WordEditorState extends State<WordEditor> {
         });
         if (!saved || batchResult == null) {
           throw StateError(
-            widget.controller.error ??
-                (widget.controller.busy
-                    ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
-                    : '批量添加失败'),
+            widget.controller.busy
+                ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
+                : (widget.controller.error ?? '批量添加失败'),
           );
         }
         final result = batchResult!;
@@ -342,6 +344,13 @@ class _WordEditorState extends State<WordEditor> {
           if (mounted) await _close();
           return;
         }
+        if (widget.controller.busy) {
+          throw StateError(
+            entry == null
+                ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
+                : '当前正在部署或执行其他操作，修改尚未保存，请稍后重试。',
+          );
+        }
         UserWordMutationDto? result;
         final saved = await widget.controller.run(() async {
           result = entry == null
@@ -365,12 +374,11 @@ class _WordEditorState extends State<WordEditor> {
         });
         if (!saved) {
           throw StateError(
-            widget.controller.error ??
-                (widget.controller.busy
-                    ? (entry == null
-                          ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
-                          : '当前正在部署或执行其他操作，修改尚未保存，请稍后重试。')
-                    : '保存失败'),
+            widget.controller.busy
+                ? (entry == null
+                      ? '当前正在部署或执行其他操作，词条尚未添加，请稍后重试。'
+                      : '当前正在部署或执行其他操作，修改尚未保存，请稍后重试。')
+                : (widget.controller.error ?? '保存失败'),
           );
         }
         if (result!.alreadyExists) {
