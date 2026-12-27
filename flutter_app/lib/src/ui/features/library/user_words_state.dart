@@ -613,7 +613,11 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
           submissionObjects(preview['conflicts']).isNotEmpty;
       while (isCurrent()) {
         if (needsReview) {
-          if (!mounted) return;
+          if (!mounted) {
+            // Confirmed before the page closed, and now there is more to ask.
+            c.showToast('提交内容已变化，请重新提交');
+            return;
+          }
           setState(() => _submitting = false);
           if (!await confirmSubmission(context, preview)) return;
           // The dialog outlives a page that something else closed: what the
