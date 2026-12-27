@@ -145,6 +145,7 @@ fn layer(dark: bool, accent: &str, ground: Option<&str>, radius: Option<f64>) ->
 
     let glass = pick("#FFFFFF", "#BACBFF");
     let letters = [(glass, by(0.98, 0.26)), (glass, by(0.86, 0.19))];
+    let letters = calm(letters, &[&grounds]);
     let functions = if dark {
         [(glass, 0.13), (glass, 0.09)]
     } else {
@@ -460,9 +461,9 @@ mod tests {
         "#3B73D9", "#0F9F8F", "#D87A32", "#8B5CF6", "#4F46E5", "#0284C7", "#16A34A", "#E5484D",
         "#DB2777", "#475569", "#FFD400", "#101010", "#C2185B",
     ];
-    const GROUNDS: [&str; 11] = [
+    const GROUNDS: [&str; 13] = [
         "#1C1D21", "#1D2230", "#1E2924", "#272230", "#F6F5F2", "#F1ECE4", "#EDF1F6", "#EDF3EE",
-        "#F2E9D8", "#1B2A22", "#808080",
+        "#F2E9D8", "#1B2A22", "#808080", "#1963C5", "#4D7298",
     ];
 
     fn edited(accent: Option<&str>, radius: Option<f32>, ground: Option<&str>) -> ThemeSource {
