@@ -194,20 +194,28 @@ void main() {
     await pressText(tester, '取消');
     expect(byKey('mobile-toolbar-editor-page'), findsOneWidget);
 
-    goToPage(c, AppPage.settings);
-    await tester.pumpAndSettle();
-    expect(find.text('「候选工具栏」有未保存的修改。'), findsOneWidget);
-    await pressText(tester, '保存');
-    expect(
-      find.descendant(
-        of: find.byType(DialogPane),
-        matching: find.widgetWithText(NoticeBanner, '磁盘已满'),
-      ),
-      findsOneWidget,
-    );
-    c.failure = null;
-    await pressText(tester, '保存');
-    expect(find.text('「候选工具栏」有未保存的修改。'), findsNothing);
+    // The page and the work are there until the question is answered.
+    final before = c.activePage;
+    for (final failure in ['磁盘已满', null]) {
+      c.failure = failure;
+      final left = goToPage(c, AppPage.settings);
+      await tester.pumpAndSettle();
+      expect(find.text('「候选工具栏」有未保存的修改。'), findsOneWidget);
+      expect(byKey('mobile-toolbar-editor-page'), findsOneWidget);
+      expect(c.activePage, before);
+      await pressText(tester, '保存');
+      expect(find.text('「候选工具栏」有未保存的修改。'), findsNothing);
+      expect(await left, failure == null);
+      if (failure == null) continue;
+      expect(byKey('mobile-toolbar-editor-page'), findsOneWidget);
+      expect(
+        tester.widget<AppButton>(byKey('toolbar-save-button')).onPress,
+        isNotNull,
+      );
+      expect(find.widgetWithText(NoticeBanner, failure), findsOneWidget);
+    }
+    expect(byKey('mobile-toolbar-editor-page'), findsNothing);
+    expect(c.activePage, AppPage.settings);
     expect(_ids(c), [..._defaults, 'undo']);
     expect(tester.takeException(), isNull);
   });

@@ -382,21 +382,36 @@ void main() {
         c = await _open(tester);
       }
       await _type(tester, byKey('key-label-input'), 'X');
+      final before = c.activePage;
+
+      /// Goes to another page and answers the question. The page and the work
+      /// are still there while it is open.
+      Future<bool> leave(String answer) async {
+        final left = goToPage(c, AppPage.settings);
+        await tester.pumpAndSettle();
+        expect(c.activePage, before);
+        expect(byKey('keyboard-detail-page'), findsOneWidget);
+        expect(find.text('「标准 26 键」有未保存的修改。'), findsOneWidget);
+        await pressText(tester, answer);
+        expect(find.text('「标准 26 键」有未保存的修改。'), findsNothing);
+        return left;
+      }
+
+      expect(await leave('取消'), isFalse);
+      expect(_text(tester, 'key-label-input'), 'X');
+
+      // A failed save keeps the page, which says why.
       c.failure = '磁盘已满';
-      goToPage(c, AppPage.settings);
-      await tester.pumpAndSettle();
-      expect(c.activePage, AppPage.settings);
-      // The page is gone, so the question has no way back and stays open
-      // until the work is saved or dropped.
-      expect(find.text('「标准 26 键」有未保存的修改。'), findsOneWidget);
-      expect(find.text('取消'), findsNothing);
-      await pressText(tester, '保存');
+      expect(await leave('保存'), isFalse);
       expect(find.widgetWithText(NoticeBanner, '磁盘已满'), findsOneWidget);
+      expect(_text(tester, 'key-label-input'), 'X');
       expect(c.saved, isEmpty);
+
       c.failure = null;
-      await pressText(tester, '保存');
+      expect(await leave('保存'), isTrue);
+      expect(c.activePage, AppPage.settings);
+      expect(byKey('keyboard-detail-page'), findsNothing);
       expect(c.saved.single.$2['rows'][0][0]['label'], 'X');
-      expect(find.text('「标准 26 键」有未保存的修改。'), findsNothing);
       await _done(tester);
     });
   }

@@ -220,9 +220,10 @@ void main() {
     expect(find.byType(ThemeEditorPage), findsOneWidget);
     expect(byLabel('面板，已改 1'), findsOneWidget);
 
-    // The navigation takes the page away before anyone can ask.
+    // Nothing moves before the question is answered.
     await _tap(tester, find.text('关于 KeyTao'));
-    expect(app.activePage, AppPage.about);
+    expect(app.activePage, AppPage.skin);
+    expect(find.byType(ThemeEditorPage), findsOneWidget);
     expect(find.text(question), findsOneWidget);
     await _tap(tester, find.text('取消'));
     expect(app.activePage, AppPage.skin);
@@ -230,6 +231,17 @@ void main() {
     expect(byLabel('面板，已改 1'), findsOneWidget);
     expect(app.core.calls, isEmpty);
 
+    // A failed save keeps the page, which says why.
+    app.core.failAfter = 0;
+    await _tap(tester, find.text('关于 KeyTao'));
+    await _tap(tester, find.text('保存'));
+    expect(app.activePage, AppPage.skin);
+    expect(find.text('写入失败'), findsOneWidget);
+    expect(byLabel('面板，已改 1'), findsOneWidget);
+
+    app.core
+      ..failAfter = null
+      ..calls.clear();
     await _tap(tester, find.text('关于 KeyTao'));
     await _tap(tester, find.text('保存'));
     expect(app.activePage, AppPage.about);

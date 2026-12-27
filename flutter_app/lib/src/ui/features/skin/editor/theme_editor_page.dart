@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../app/controller.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
+import '../../../shell_frame.dart' show LeaveGuard;
 import '../pinned_columns.dart';
 import '../storage_missing.dart';
 import '../theme_actions.dart';
@@ -25,8 +27,8 @@ Future<bool> saveThemeDraft(BuildContext context, ThemeDraft draft) async {
   return saved;
 }
 
-/// Asks what to do with the changes before the theme is left. False means
-/// that the editor stays.
+/// Asks what to do with the changes before the theme is left. False means that
+/// the editor stays. Changes that are given up are still in the draft.
 Future<bool> leaveThemeDraft(BuildContext context, ThemeDraft draft) async {
   await draft.idle;
   if (!draft.dirty) return true;
@@ -56,15 +58,13 @@ Future<bool> leaveThemeDraft(BuildContext context, ThemeDraft draft) async {
     ),
   );
   if (save == null || !context.mounted) return false;
-  if (save) return saveThemeDraft(context, draft);
-  draft.discard();
-  return true;
+  return !save || await saveThemeDraft(context, draft);
 }
 
 /// 编辑主题: one category of settings at a time next to the preview.
 class ThemeEditorPage extends StatefulWidget {
-  const ThemeEditorPage({super.key, required this.draft});
-  final ThemeDraft draft;
+  const ThemeEditorPage({super.key, required this.controller});
+  final AppController controller;
 
   @override
   State<ThemeEditorPage> createState() => _ThemeEditorPageState();
@@ -79,7 +79,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
   /// The open category of PC and 移动端.
   final _open = {false: 0, true: 1};
 
-  ThemeDraft get _draft => widget.draft;
+  late final _draft = ThemeDraft(widget.controller);
   List<ThemeCategory> get _categories => themeCategories(mobile: _draft.mobile);
   ThemeCategory get _category => _categories[_open[_draft.mobile]!];
   String get _query => _search.text.trim().toLowerCase();
@@ -95,7 +95,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
 
   @override
   void dispose() {
-    _draft.removeListener(_showFailure);
+    _draft.dispose();
     _search.dispose();
     _focus.dispose();
     super.dispose();
@@ -158,8 +158,15 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
     }
   }
 
+  /// Saves the changes or gives them up. False when the user goes on editing.
+  Future<bool> _settle() async {
+    if (!await leaveThemeDraft(context, _draft) || !mounted) return false;
+    if (_draft.dirty) _draft.discard();
+    return true;
+  }
+
   Future<void> _switchTheme() async {
-    if (!await leaveThemeDraft(context, _draft) || !mounted) return;
+    if (!await _settle() || !mounted) return;
     await showAppDialog<void>(
       context,
       large: true,
@@ -196,23 +203,18 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
 
   /// What is shared is the saved theme.
   Future<void> _share({bool copy = false}) => _act(() async {
-    if (!await leaveThemeDraft(context, _draft)) return;
+    if (!await _settle()) return;
     final id = await _draft.libraryId();
     if (mounted) await shareTheme(context, _draft.controller, id, copy: copy);
   });
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([_draft, _search]),
-    builder: (context, _) => PopScope(
-      canPop: !_draft.dirty && !_draft.saving,
-      onPopInvokedWithResult: (popped, _) async {
-        if (popped) return;
-        final navigator = Navigator.of(context);
-        final leave = await leaveThemeDraft(context, _draft);
-        if (leave && mounted) navigator.pop();
-      },
-      child: _page(context),
+  Widget build(BuildContext context) => LeaveGuard(
+    dirty: () => _draft.dirty || _draft.saving,
+    ask: () => leaveThemeDraft(context, _draft),
+    child: ListenableBuilder(
+      listenable: Listenable.merge([_draft, _search]),
+      builder: (context, _) => _page(context),
     ),
   );
 

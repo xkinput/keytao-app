@@ -6,6 +6,7 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../shell_frame.dart' show LeaveGuard, openSubPage;
 import 'board_panel.dart';
 import 'editor_parts.dart';
 import 'editor_stage.dart';
@@ -20,12 +21,11 @@ Future<void> openKeyboardEditor(
   AppController controller, {
   String? id,
   bool fromLibrary = false,
-}) => openEditor(
+}) => openSubPage(
   context,
   controller,
-  (work) => KeyboardDetailPage(
+  (_) => KeyboardDetailPage(
     controller: controller,
-    work: work,
     initialKeyboardId: id,
     fromLibrary: fromLibrary,
   ),
@@ -39,13 +39,11 @@ class KeyboardDetailPage extends StatefulWidget {
   const KeyboardDetailPage({
     super.key,
     required this.controller,
-    this.work,
     this.initialKeyboardId,
     this.fromLibrary = false,
   });
 
   final AppController controller;
-  final UnsavedWork? work;
   final String? initialKeyboardId;
 
   /// The library lies below this page.
@@ -59,7 +57,6 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     with KeyboardActions {
   @override
   late final controller = widget.controller;
-  late final _work = (widget.work ?? UnsavedWork())..save = _save;
 
   /// The keyboard to load, also after a failure.
   late String _id =
@@ -87,8 +84,12 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
 
   bool get _isCurrent => _summary?.current ?? _doc?.current ?? false;
 
-  /// Also runs after the page is gone.
-  void _update(VoidCallback change) => mounted ? setState(change) : change();
+  bool get _dirty => _draft?.dirty ?? false;
+
+  /// The page may be left while a keyboard loads.
+  void _update(VoidCallback change) {
+    if (mounted) setState(change);
+  }
 
   /// After a save, [sent] is the layout that was saved.
   Future<void> _load(String id, {String? sent}) async {
@@ -109,7 +110,6 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
         } else {
           _draft!.rebase(doc.id, doc.layoutJson, sent: sent);
         }
-        _sync();
       });
     } catch (failure) {
       _update(() {
@@ -119,14 +119,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     }
   }
 
-  void _sync() => _work
-    ..dirty = _draft?.dirty ?? false
-    ..name = _draft?.name ?? '';
-
-  void _edit(VoidCallback change) => setState(() {
-    change();
-    _sync();
-  });
+  void _edit(VoidCallback change) => setState(change);
 
   void _select(VoidCallback change) => setState(() {
     final before = _draft!.scope;
@@ -149,7 +142,6 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
         apply: true,
       );
       draft.dirty = jsonEncode(draft.layout) != sent;
-      _sync();
       await _load(saved.id, sent: sent);
       controller.showToast(
         saved.id == id
@@ -158,17 +150,18 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       );
       return !draft.dirty;
     } catch (failure) {
-      // Without the page the question for it says what went wrong.
-      if (!mounted) rethrow;
-      setState(() => problem = errorText(failure));
+      _update(() => problem = errorText(failure));
       return false;
     } finally {
       _update(() => _saving = false);
     }
   }
 
+  Future<bool> _mayLeave() async =>
+      !_dirty || await mayLeave(context, _draft!.name, save: _save);
+
   Future<void> _duplicate() async {
-    if (!await mayLeave(context, _work) || !mounted) return;
+    if (!await _mayLeave() || !mounted) return;
     await perform(() async {
       final copy = await controller.duplicateKeyboardProfile(_id);
       if (!mounted) return;
@@ -181,18 +174,16 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     final name = await renameKeyboard(_id, _draft!.name);
     if (name != null && mounted) {
       setState(() => _draft!.layout['name'] = name);
-      _sync();
     }
   });
 
   Future<void> _delete() => perform(() async {
     if (!await deleteKeyboard(_id, _draft!.name) || !mounted) return;
-    _work.dirty = _draft!.dirty = false;
     Navigator.pop(context);
   });
 
   Future<void> _showLibrary() async {
-    if (!await mayLeave(context, _work) || !mounted) return;
+    if (!await _mayLeave() || !mounted) return;
     final navigator = Navigator.of(context)..pop();
     if (!widget.fromLibrary) {
       await openKeyboardLibrary(navigator.context, controller);
@@ -410,12 +401,9 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       value: _mode,
       onChanged: draft == null ? null : (mode) => setState(() => _mode = mode),
     );
-    return PopScope(
-      canPop: !_work.dirty,
-      onPopInvokedWithResult: (popped, _) async {
-        if (popped || !await mayLeave(context, _work)) return;
-        if (context.mounted) Navigator.pop(context);
-      },
+    return LeaveGuard(
+      dirty: () => _dirty || _saving,
+      ask: () async => !_saving && await _mayLeave(),
       child: PageScaffold(
         key: const ValueKey('keyboard-detail-page'),
         title: switch (draft?.name ?? _summary?.name) {
@@ -475,7 +463,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   }
 
   /// 未保存, 使用中, or the button that switches to this keyboard.
-  Widget _state() => _work.dirty
+  Widget _state() => _dirty
       ? const StatusBadge('未保存', tone: Tone.warning)
       : _isCurrent
       ? const StatusBadge('使用中', tone: Tone.accent)
@@ -525,7 +513,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
         key: const ValueKey('keyboard-save'),
         rank: ButtonRank.primary,
         busy: _saving,
-        onPress: _work.dirty && !working ? _save : null,
+        onPress: _dirty && !working ? _save : null,
       ),
     ];
   }

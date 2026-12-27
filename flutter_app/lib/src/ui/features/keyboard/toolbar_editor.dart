@@ -6,6 +6,7 @@ import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
+import '../../shell_frame.dart' show LeaveGuard, openSubPage;
 import '../account/login.dart' show AiSparkleIcon;
 import 'editor_parts.dart';
 import 'key_commands.dart';
@@ -18,12 +19,11 @@ Future<void> showMobileToolbarEditor(
   required AppController controller,
   Map<String, dynamic>? previewTheme,
   String? schemeName,
-}) => openEditor(
+}) => openSubPage(
   context,
   controller,
-  (work) => MobileToolbarEditorPage(
+  (_) => MobileToolbarEditorPage(
     controller: controller,
-    work: work,
     previewTheme: previewTheme,
     schemeName: schemeName,
   ),
@@ -33,13 +33,11 @@ class MobileToolbarEditorPage extends StatefulWidget {
   const MobileToolbarEditorPage({
     super.key,
     required this.controller,
-    this.work,
     this.previewTheme,
     this.schemeName,
   });
 
   final AppController controller;
-  final UnsavedWork? work;
   final Map<String, dynamic>? previewTheme;
   final String? schemeName;
 
@@ -50,13 +48,10 @@ class MobileToolbarEditorPage extends StatefulWidget {
 
 class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
   late final _controller = widget.controller;
-  late final _work = (widget.work ?? UnsavedWork())
-    ..name = '候选工具栏'
-    ..save = _save;
   late List<ToolbarButton> _buttons = _saved();
   final _grips = <String, FocusNode>{};
   String? _open;
-  bool _saving = false;
+  bool _dirty = false, _saving = false;
   String? _error;
 
   /// An empty list means the default buttons. They are shown one by one.
@@ -76,7 +71,7 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
   void _change(void Function(List<ToolbarButton> buttons) change) =>
       setState(() {
         change(_buttons = copyToolbar(_buttons));
-        _work.dirty = true;
+        _dirty = true;
         _error = null;
       });
 
@@ -86,10 +81,12 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
   void _move(int from, int to) =>
       _change((buttons) => buttons.insert(to, buttons.removeAt(from)));
 
-  /// Also runs after the page is gone.
   Future<bool> _save() async {
     if (_saving) return false;
-    void update(VoidCallback change) => mounted ? setState(change) : change();
+    void update(VoidCallback change) {
+      if (mounted) setState(change);
+    }
+
     update(() {
       _saving = true;
       _error = null;
@@ -104,13 +101,13 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
       if (identical(_buttons, sent)) {
         update(() {
           _buttons = _saved();
-          _work.dirty = false;
+          _dirty = false;
         });
       }
       _controller.showToast(
         plain ? '已恢复默认候选工具栏（对所有键盘生效）' : '已保存候选工具栏（对所有键盘生效）',
       );
-      return !_work.dirty;
+      return !_dirty;
     } catch (failure) {
       update(() => _error = errorText(failure));
       return false;
@@ -271,12 +268,10 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
         _rows(),
       ],
     );
-    return PopScope(
-      canPop: !_work.dirty,
-      onPopInvokedWithResult: (popped, _) async {
-        if (popped || !await mayLeave(context, _work)) return;
-        if (context.mounted) Navigator.pop(context);
-      },
+    return LeaveGuard(
+      dirty: () => _dirty || _saving,
+      ask: () async =>
+          !_saving && await mayLeave(context, '候选工具栏', save: _save),
       child: PageScaffold(
         key: const ValueKey('mobile-toolbar-editor-page'),
         title: '候选工具栏设置',
@@ -287,7 +282,7 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
             key: const ValueKey('toolbar-save-button'),
             rank: ButtonRank.primary,
             busy: _saving,
-            onPress: _work.dirty ? _save : null,
+            onPress: _dirty ? _save : null,
           ),
         ],
         banner: switch (_error) {

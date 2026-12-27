@@ -3,9 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../app/controller.dart';
 import '../../components/components.dart';
-import '../../shell_frame.dart';
 
 /// A text field on a value that lives elsewhere. It takes a new [value] when
 /// something else changed it, and never disturbs what is being typed.
@@ -131,97 +129,36 @@ class FieldGrid extends StatelessWidget {
   );
 }
 
-/// What an editor still holds. It outlives the page, because going to
-/// another main page takes a sub-page away without asking.
-class UnsavedWork {
-  bool dirty = false;
-  String name = '';
-
-  /// Throws or returns false when the work could not be saved.
-  Future<bool> Function()? save;
-}
-
-enum _Leave { drop, save }
-
-Future<_Leave?> _ask(
+/// Asks before the changes to [name] are lost. True when they may go, or when
+/// [save] has saved them; it shows its own failure on the page.
+Future<bool> mayLeave(
   BuildContext context,
-  UnsavedWork work, {
-  required bool canStay,
-  String? error,
-}) => showAppDialog<_Leave>(
+  String name, {
+  required Future<bool> Function() save,
+}) async => switch (await showAppDialog<bool>(
   context,
-  dismissible: canStay,
   builder: (context) => DialogPane(
     title: '保存修改？',
     actions: [
-      if (canStay) AppButton('取消', onPress: () => Navigator.pop(context)),
+      AppButton('取消', onPress: () => Navigator.pop(context)),
       AppButton(
         '放弃修改',
         rank: ButtonRank.danger,
-        onPress: () => Navigator.pop(context, _Leave.drop),
+        onPress: () => Navigator.pop(context, false),
       ),
       AppButton(
         '保存',
         rank: ButtonRank.primary,
-        onPress: () => Navigator.pop(context, _Leave.save),
+        onPress: () => Navigator.pop(context, true),
       ),
     ],
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s12,
-      children: [
-        Text('「${work.name}」有未保存的修改。'),
-        if (error != null) NoticeBanner(tone: Tone.error, title: error),
-      ],
-    ),
+    child: Text('「$name」有未保存的修改。'),
   ),
-);
-
-/// Asks before the work is lost. True when the page may go. [save] reports
-/// its own failure on the page.
-Future<bool> mayLeave(BuildContext context, UnsavedWork work) async {
-  if (!work.dirty) return true;
-  switch (await _ask(context, work, canStay: true)) {
-    case null:
-      return false;
-    case _Leave.drop:
-      work.dirty = false;
-      return true;
-    case _Leave.save:
-      return await work.save!();
-  }
-}
-
-/// Opens an editor as a sub-page. When the navigation closes it with unsaved
-/// work, the question comes afterwards.
-Future<void> openEditor(
-  BuildContext context,
-  AppController controller,
-  Widget Function(UnsavedWork work) builder,
-) async {
-  final work = UnsavedWork(), navigator = Navigator.of(context);
-  await openSubPage(context, controller, (_) => builder(work));
-  String? error;
-  while (work.dirty && navigator.mounted) {
-    // Its page is gone, so there is no way back to it.
-    final answer = await _ask(
-      // The loop checks that the navigator is still there.
-      // ignore: use_build_context_synchronously
-      navigator.context,
-      work,
-      canStay: false,
-      error: error,
-    );
-    if (answer != _Leave.save) return;
-    try {
-      if (await work.save!()) return;
-      error = controller.error ?? '保存失败';
-    } catch (failure) {
-      error = errorText(failure);
-    }
-  }
-}
+)) {
+  null => false,
+  true => await save(),
+  false => true,
+};
 
 /// One side of [PageColumns] that stays in view while the other one scrolls,
 /// like `position: sticky`. When it is taller than the window it stops as
@@ -328,25 +265,4 @@ class _RenderSticky extends RenderProxyBox {
         hitTest: (result, position) =>
             super.hitTest(result, position: position),
       );
-}
-
-/// Keeps what it shows while a page covers it. Flutter 3.50 fails to update
-/// the semantics of a scrolling page that changes below another one.
-class StillWhenCovered extends StatefulWidget {
-  const StillWhenCovered({super.key, required this.child});
-  final Widget child;
-
-  @override
-  State<StillWhenCovered> createState() => _StillWhenCoveredState();
-}
-
-class _StillWhenCoveredState extends State<StillWhenCovered> {
-  late Widget _shown = widget.child;
-
-  @override
-  Widget build(BuildContext context) {
-    // A route stops the tickers of the pages it covers.
-    if (TickerMode.valuesOf(context).enabled) _shown = widget.child;
-    return _shown;
-  }
 }

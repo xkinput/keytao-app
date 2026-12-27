@@ -27,6 +27,9 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
   bool _loading = true;
   bool _saving = false;
   bool _deploying = false;
+
+  /// The last one. Tells whether it worked.
+  Future<bool>? _deployment;
   bool _needsDeploy = false;
   String? _status;
   late final _drafts = DictionaryDrafts(c);
@@ -210,7 +213,9 @@ abstract class _DictionaryLogic extends State<DictionaryEditor> {
     _loadDrafts();
   }
 
-  Future<bool> _deploy() async {
+  Future<bool> _deploy() => _deployment = _runDeployment();
+
+  Future<bool> _runDeployment() async {
     final selected = _schemas.where((s) => s.id == _schema).firstOrNull;
     if (selected?.selected == false &&
         !(c.isUsingLibjd && c.currentSchemaId == _schema)) {

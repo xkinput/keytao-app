@@ -391,6 +391,36 @@ void main() {
     expect(find.text('重新部署词库'), findsOneWidget);
   });
 
+  testWidgets('the page is left when its deployment is done', (tester) async {
+    start();
+    useWideWindow(tester);
+    await open(tester);
+    // One that fails stays, and can be repeated here.
+    for (final (button, failure) in [
+      ('重新部署词库', 'offline deploy'),
+      ('重试部署', null),
+    ]) {
+      core
+        ..deployFailure = failure
+        ..deployGate = Completer();
+      await tester.tap(find.text(button));
+      await pumpAWhile(tester);
+      final left = goToPage(c, AppPage.about);
+      await pumpAWhile(tester);
+      expect(find.text('Rime 词库'), findsOneWidget);
+      expect(c.activePage, AppPage.input);
+      core.deployGate!.complete();
+      await tester.pumpAndSettle();
+      expect(await left, failure == null);
+      expect(
+        find.text('Rime 词库'),
+        failure == null ? findsNothing : findsOneWidget,
+      );
+    }
+    expect(c.activePage, AppPage.about);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a word list that cannot be read is reported and read again', (
     tester,
   ) async {

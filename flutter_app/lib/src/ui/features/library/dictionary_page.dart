@@ -110,8 +110,10 @@ class _DictionaryEditorState extends _DictionaryLogic {
   @override
   Widget build(BuildContext context) => widget.shortcut
       ? _shortcut(context)
-      : PopScope(
-          canPop: !_saving,
+      : LeaveGuard(
+          // A failed deployment is repeated here.
+          dirty: () => _deploying,
+          ask: () => _deployment!,
           child: ListenableBuilder(
             listenable: c,
             builder: (context, _) => _browser(context),
