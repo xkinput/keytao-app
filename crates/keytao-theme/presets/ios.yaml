@@ -9,7 +9,7 @@ common:
   font: {weight: regular}
 pc:
   font: {size: 17, labelSize: 12, commentSize: 12, preeditSize: 13}
-  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 8, paddingY: 8, gap: 2, preeditGap: 4}
+  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 8, paddingY: 8, gap: 2, preeditGap: 4, preeditPaddingX: 10, preeditMinHeight: 20.75}
   candidate:
     commentPosition: inline
     cornerRadius: 8

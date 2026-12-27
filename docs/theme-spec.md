@@ -58,6 +58,8 @@ PC 列：M = macOS，W = Windows，Lp = Linux 自绘面板（`UiCapabilities::fu
 | 内边距 | `pc.panel.paddingX`、`paddingY` | 0–32、0–28 | 10、10 | M W Lp ✓ | 已有 | P0 |
 | 候选间距 | `pc.panel.gap` | 0–24 | 4 | M W Lp ✓ | 已有 | P0 |
 | 编码与候选的间距 | `pc.panel.preeditGap` | 0–48 | 10 | M W Lp ✓ | 已有 | P1 |
+| 编码行的左右留白 | `pc.panel.preeditPaddingX` | 0–28 | 无（0） | M W Lp ✓ | 加在 `paddingX` 之内，只移动编码 | P2 |
+| 编码行的最小高度 | `pc.panel.preeditMinHeight` | 0–48 | 无（文字高度） | M W Lp ✓ | 文字垂直居中 | P2 |
 | 尺寸限制 | `pc.panel.minWidth`、`maxWidth`、`maxHeight`、`screenMargin` | 0–480、160–2400、80–1600、0–40 | `minWidth` 为 0 时按内容宽度，其他见默认文件 | M W Lp ✓ | 已有，`maxWidth` 照常保留（B.4） | P2 |
 | 面板阴影 | `pc.panel.shadow` | bool | true | M✓ W○ Lp○ | 已有，Windows 未实现 | P1 |
 | 面板阴影层 | `pc.panel.shadowLayers` | 1–2 层，每层为 `{color, offsetY, blurRadius}`，偏移 0–16、模糊 0–32 | 一层默认阴影 | M W Lp ✓ | 第一层在最上面，与 CSS 相同。`shadow: false` 时不绘制 | P2 |

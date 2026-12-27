@@ -222,6 +222,8 @@ fn source_schema(preserve_local_text: bool) -> Value {
     pc_schema["panel"]["backgroundGradient"] = json!("colorList");
     pc_schema["panel"]["backgroundGradientAngle"] = json!(0);
     pc_schema["panel"]["shadowLayers"] = json!("shadowList");
+    pc_schema["panel"]["preeditPaddingX"] = json!(0);
+    pc_schema["panel"]["preeditMinHeight"] = json!(0);
     pc_schema["panel"]["highlightColor"] = json!("color");
     pc_schema["panel"]["backgroundImage"] = json!("imageId");
     pc_schema["panel"]["material"] = json!("panelMaterial");
@@ -874,6 +876,8 @@ pub fn compile_theme(source: &ThemeSource, base_theme_yaml: &str) -> Result<Stri
         ("panel", "backgroundGradient", json!([])),
         ("panel", "highlightColor", json!("transparent")),
         ("panel", "shadowLayers", json!([])),
+        ("panel", "preeditPaddingX", json!(0)),
+        ("panel", "preeditMinHeight", json!(0)),
         ("candidate", "selectedBackgroundGradient", json!([])),
     ] {
         if root[section].get(field).is_some() && dark_flat[section].get(field).is_none() {
@@ -1278,7 +1282,8 @@ mod tests {
             {"color":"#1C306814","offsetY":2,"blurRadius":6}]);
         let source = source(json!({"pc": {
                 "panel": {"backgroundGradient":["#FFFFFF","#F0F4FC"],"backgroundGradientAngle":180,
-                    "highlightColor":"#FFFFFF","shadowLayers":shadow},
+                    "highlightColor":"#FFFFFF","shadowLayers":shadow,
+                    "preeditPaddingX":10,"preeditMinHeight":20.75},
                 "candidate": {"selectedBackgroundGradient":["#669AE142","#6E71E33D"],
                     "selectedBackgroundGradientAngle":135}},
             "mobile": {"keyboard": {"keyInsetX":1,"keyInsetY":2.5,"enterIcon":true,
@@ -1309,12 +1314,15 @@ mod tests {
     fn a_light_only_surface_does_not_leak_into_dark() {
         let source = source(json!({"light": {"pc": {
             "panel": {"backgroundGradient":["#FFFFFF","#F0F4FC"],"highlightColor":"#FFFFFF",
-                "shadowLayers":[{"color":"#000000","offsetY":1,"blurRadius":2}]},
+                "shadowLayers":[{"color":"#000000","offsetY":1,"blurRadius":2}],
+                "preeditPaddingX":10,"preeditMinHeight":20},
             "candidate": {"selectedBackgroundGradient":["#669AE142","#6E71E33D"]}}}}));
         let compiled = compile_theme(&source, "").unwrap();
         let dark = crate::resolve_compiled_theme_yaml(&compiled, EffectiveColorScheme::Dark);
         assert!(dark.panel.background_gradient.is_empty() && dark.panel.shadow_layers.is_empty());
         assert!(dark.panel.highlight_color.is_none());
+        assert_eq!(dark.panel.preedit_padding_x.unwrap_or(0.0), 0.0);
+        assert_eq!(dark.panel.preedit_min_height.unwrap_or(0.0), 0.0);
         assert!(dark.candidate.selected_background_gradient.is_empty());
         // Two themes without the new fields share the shadow that every older theme has.
         assert_eq!(crate::resolved_panel_shadow(true, &[]).unwrap().margin, 24.0);

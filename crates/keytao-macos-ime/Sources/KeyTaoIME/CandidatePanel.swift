@@ -252,8 +252,11 @@ class CandidatePanel: NSPanel {
             : NSSize(width: min(innerWidth, max(optionWidths.max() ?? 0, navInHeader ? 0 : navigationTotalWidth)),
                      height: optionHeights.reduce(candidateNavHeight, +) + distance)
         let hasCandidatesBelow = !model.candidates.isEmpty || (!navInHeader && !navigation.isEmpty)
-        let headerRowHeight = hasPreedit ? (navInHeader ? max(preeditSize.height, navigationSize) : preeditSize.height) : 0
-        let headerMinWidth = hasPreedit ? (navInHeader ? min(innerWidth, preeditSize.width + gap + navigationTotalWidth) : preeditSize.width) : 0
+        let preeditPadding = theme.panel.preeditPaddingX ?? 0
+        let preeditRowHeight = max(preeditSize.height, theme.panel.preeditMinHeight ?? 0)
+        let preeditRowWidth = min(innerWidth, preeditSize.width + 2 * preeditPadding)
+        let headerRowHeight = hasPreedit ? (navInHeader ? max(preeditRowHeight, navigationSize) : preeditRowHeight) : 0
+        let headerMinWidth = hasPreedit ? (navInHeader ? min(innerWidth, preeditRowWidth + gap + navigationTotalWidth) : preeditRowWidth) : 0
         let preeditHeight = headerRowHeight + (hasPreedit && hasCandidatesBelow ? theme.panel.preeditGap : 0)
         let naturalHeight = preeditHeight + candidateSize.height + theme.panel.paddingTop + theme.panel.paddingBottom
         let panelSize = NSSize(
@@ -308,10 +311,10 @@ class CandidatePanel: NSPanel {
         shadowBackdrop.updateGeometry(in: windowSize, rects: shadowRects, scale: scale)
         let top = panelSize.height - theme.panel.paddingTop
         let panelInnerWidth = max(1, panelSize.width - horizontalPadding)
-        let preeditWidthLimit = navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth
+        let preeditWidthLimit = max(0, (navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth) - 2 * preeditPadding)
         let preeditY = top - headerRowHeight + ((headerRowHeight - preeditSize.height) / 2).rounded()
         preeditField.frame = preeditField.frame(forAlignmentRect: NSRect(
-            x: theme.panel.paddingLeft, y: preeditY, width: min(preeditSize.width, preeditWidthLimit), height: preeditSize.height
+            x: theme.panel.paddingLeft + preeditPadding, y: preeditY, width: min(preeditSize.width, preeditWidthLimit), height: preeditSize.height
         ))
         candidateContent.frame = NSRect(
             x: theme.panel.paddingLeft, y: top - preeditHeight - candidateSize.height,

@@ -9,8 +9,7 @@ common:
   font: {weight: medium}
 pc:
   font: {size: 17, labelSize: 10, commentSize: 12, preeditSize: 13}
-  # 2.25 on every side in macOS; the code line above the candidates needs 4.5 to clear the round corner.
-  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 4.5, paddingY: 2.25, gap: 2, preeditGap: 0}
+  panel: {orientation: horizontal, borderWidth: 0.5, paddingX: 2.25, paddingY: 2.25, gap: 2, preeditGap: 0, preeditPaddingX: 8, preeditMinHeight: 20.75}
   candidate:
     commentPosition: inline
     cornerRadius: 12.75

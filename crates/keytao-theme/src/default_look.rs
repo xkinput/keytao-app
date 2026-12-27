@@ -323,7 +323,7 @@ fn source_value(controls: [Controls; 2]) -> Value {
         "pc": {
             "font": {"size": 17, "labelSize": 12, "commentSize": 13, "preeditSize": 13},
             "panel": {"orientation": "horizontal", "borderWidth": 1, "paddingX": 4, "paddingY": 4,
-                "gap": 2, "preeditGap": 2},
+                "gap": 2, "preeditGap": 2, "preeditPaddingX": 10, "preeditMinHeight": 20.75},
             "candidate": {"commentPosition": "inline", "borderWidth": 0, "paddingX": 10, "paddingY": 4,
                 "minHeight": 34, "inlineGap": 6, "labelSuffix": "", "verticalFullWidth": true,
                 "background": "transparent"},

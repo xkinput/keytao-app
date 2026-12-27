@@ -441,6 +441,11 @@ pub struct PanelTheme {
     padding_overrides: [Option<f32>; 4],
     pub gap: f32,
     pub preedit_gap: f32,
+    /// Room beside the code line, more than the panel gives, and its least height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preedit_padding_x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preedit_min_height: Option<f32>,
     pub min_width: f32,
     pub max_width: f32,
     pub max_height: f32,
@@ -449,6 +454,17 @@ pub struct PanelTheme {
     /// At most two, the widest first. Empty for the shared shadow.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shadow_layers: Vec<ShadowLayer>,
+}
+
+impl PanelTheme {
+    pub fn scale_preedit(&mut self, scale: f32) {
+        for value in [&mut self.preedit_padding_x, &mut self.preedit_min_height]
+            .into_iter()
+            .flatten()
+        {
+            *value *= scale;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -849,6 +865,7 @@ pub fn scaled_candidate_panel(theme: &ResolvedImeTheme) -> ResolvedImeTheme {
     theme.panel.padding_left *= scale;
     theme.panel.gap *= scale;
     theme.panel.preedit_gap *= scale;
+    theme.panel.scale_preedit(scale);
     theme.candidate.padding_x *= scale;
     theme.candidate.padding_y *= scale;
     theme.candidate.inline_gap *= scale;
@@ -1254,6 +1271,8 @@ impl ResolvedImeTheme {
                 padding_overrides: [None; 4],
                 gap: 3.0,
                 preedit_gap: 8.0,
+                preedit_padding_x: None,
+                preedit_min_height: None,
                 min_width: 0.0,
                 max_width: 320.0,
                 max_height: 460.0,
@@ -1523,6 +1542,9 @@ impl ResolvedImeTheme {
         }
         self.panel.gap = clamp(self.panel.gap, 0.0, 24.0);
         self.panel.preedit_gap = clamp(self.panel.preedit_gap, 0.0, 48.0);
+        let panel = &mut self.panel;
+        panel.preedit_padding_x = panel.preedit_padding_x.map(|value| clamp(value, 0.0, 28.0));
+        panel.preedit_min_height = panel.preedit_min_height.map(|value| clamp(value, 0.0, 48.0));
         self.panel.min_width = clamp(self.panel.min_width, 0.0, 480.0);
         self.panel.max_width = clamp(self.panel.max_width, 160.0, 2400.0);
         self.panel.max_height = clamp(self.panel.max_height, 80.0, 1600.0);
@@ -1659,6 +1681,8 @@ struct PartialPanelTheme {
     padding_left: Option<f32>,
     gap: Option<f32>,
     preedit_gap: Option<f32>,
+    preedit_padding_x: Option<f32>,
+    preedit_min_height: Option<f32>,
     min_width: Option<f32>,
     max_width: Option<f32>,
     max_height: Option<f32>,
@@ -1836,6 +1860,8 @@ impl PanelTheme {
         }
         assign(&mut self.gap, partial.gap);
         assign(&mut self.preedit_gap, partial.preedit_gap);
+        assign(&mut self.preedit_padding_x, partial.preedit_padding_x.map(Some));
+        assign(&mut self.preedit_min_height, partial.preedit_min_height.map(Some));
         assign(&mut self.min_width, partial.min_width);
         assign(&mut self.max_width, partial.max_width);
         assign(&mut self.max_height, partial.max_height);

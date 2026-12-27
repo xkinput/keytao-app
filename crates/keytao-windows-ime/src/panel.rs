@@ -519,11 +519,13 @@ impl PanelRenderer {
             show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
+        let preedit_padding = theme.panel.preedit_padding_x.unwrap_or(0.0);
         let header_row_height = if has_preedit {
+            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
             let base = if nav_in_header {
-                preedit_size.max(nav_button)
+                line.max(nav_button)
             } else {
-                preedit_size
+                line
             };
             if show_ai_badge && model.orientation == PanelOrientation::Vertical {
                 base.max(ai_badge_slot)
@@ -610,7 +612,7 @@ impl PanelRenderer {
         let preedit_width = model
             .preedit
             .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size))
+            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
             .unwrap_or(0.0);
         let header_width = if has_preedit {
             let mut width = preedit_width;
@@ -688,7 +690,7 @@ impl PanelRenderer {
             self.draw_text_with_caret(
                 &mut pm,
                 preedit,
-                panel_pad_left,
+                panel_pad_left + preedit_padding,
                 preedit_top + preedit_size,
                 bgra(theme.candidate.foreground),
                 preedit_size,
@@ -1527,6 +1529,7 @@ fn scale_candidate_ui_metrics(theme: &mut ResolvedImeTheme, scale: f32) -> f32 {
     theme.panel.padding_left *= scale;
     theme.panel.gap *= scale;
     theme.panel.preedit_gap *= scale;
+    theme.panel.scale_preedit(scale);
     theme.panel.min_width *= scale;
     theme.panel.max_height *= scale;
     theme.panel.screen_margin *= scale;

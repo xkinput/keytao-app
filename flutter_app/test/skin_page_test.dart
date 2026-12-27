@@ -10,6 +10,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/reset_slider.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/features/skin/theme_cards.dart';
@@ -79,6 +80,8 @@ void main() {
       Iterable<Rect> places() => [
         for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
           ...rects(find.byType(type)),
+        // The radius that the theme has.
+        ...rects(find.widgetWithText(ResetSlider, '圆角')),
       ];
       Iterable<Rect> names() => rects(find.text(app.core.theme.name));
       Future<ByteData> shoot() async => (await tester.runAsync(() async {

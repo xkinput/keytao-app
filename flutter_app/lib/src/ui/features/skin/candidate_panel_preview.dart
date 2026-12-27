@@ -966,7 +966,23 @@ class CandidatePanelPreview extends StatelessWidget {
         navCluster,
       ],
     ];
-    final preeditMeasuredWidth = measure(preeditText, preeditStyle).width;
+    final preeditPadding = (panel['preeditPaddingX'] as num? ?? 0).toDouble();
+    Widget preeditRoom(Widget child) => ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: (panel['preeditMinHeight'] as num? ?? 0).toDouble(),
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: preeditPadding),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: child,
+        ),
+      ),
+    );
+    final preeditMeasuredWidth =
+        measure(preeditText, preeditStyle).width + 2 * preeditPadding;
     final headerMinWidth = showPreedit
         ? (navInHeader
               ? preeditMeasuredWidth + gap + navTotalWidth
@@ -1018,9 +1034,7 @@ class CandidatePanelPreview extends StatelessWidget {
                         ? background
                         : null,
                     gradient: image == null ? gradient : null,
-                    boxShadow: editorPreview
-                        ? themePreviewShadows(panel['shadowStyle'])
-                        : null,
+                    boxShadow: themePreviewShadows(panel['shadowStyle']),
                     borderRadius: BorderRadius.circular(
                       _metric(panel, 'cornerRadius'),
                     ),
@@ -1061,18 +1075,22 @@ class CandidatePanelPreview extends StatelessWidget {
                                   crossAxisAlignment: CrossAxisAlignment.center,
                                   children: [
                                     Flexible(
-                                      child: themePreviewOutline(
-                                        edit(
-                                          'pc.font.preeditSize',
-                                          previewText(
-                                            preeditText,
-                                            preeditStyle,
-                                            semanticsLabel: '预编辑 $preeditText',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                                      child: preeditRoom(
+                                        themePreviewOutline(
+                                          edit(
+                                            'pc.font.preeditSize',
+                                            previewText(
+                                              preeditText,
+                                              preeditStyle,
+                                              semanticsLabel:
+                                                  '预编辑 $preeditText',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                           ),
+                                          highlightPath ==
+                                              'pc.font.preeditSize',
                                         ),
-                                        highlightPath == 'pc.font.preeditSize',
                                       ),
                                     ),
                                     SizedBox(width: gap),
@@ -1081,16 +1099,18 @@ class CandidatePanelPreview extends StatelessWidget {
                                 ),
                               )
                             else
-                              themePreviewOutline(
-                                edit(
-                                  'pc.font.preeditSize',
-                                  previewText(
-                                    preeditText,
-                                    preeditStyle,
-                                    semanticsLabel: '预编辑 $preeditText',
+                              preeditRoom(
+                                themePreviewOutline(
+                                  edit(
+                                    'pc.font.preeditSize',
+                                    previewText(
+                                      preeditText,
+                                      preeditStyle,
+                                      semanticsLabel: '预编辑 $preeditText',
+                                    ),
                                   ),
+                                  highlightPath == 'pc.font.preeditSize',
                                 ),
-                                highlightPath == 'pc.font.preeditSize',
                               ),
                             SizedBox(height: _metric(panel, 'preeditGap')),
                           ],

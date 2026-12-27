@@ -10,7 +10,7 @@ common:
 # Spacing and the smaller text sizes are written for 17 px text; every panel scales them by font.size / 17.
 pc:
   font: {size: 13.25, labelSize: 17, commentSize: 15.375, preeditSize: 15.375}
-  panel: {orientation: horizontal, borderWidth: 0, borderColor: transparent, paddingX: 5.125, paddingY: 5.125, gap: 2.5, preeditGap: 2.5}
+  panel: {orientation: horizontal, borderWidth: 0, borderColor: transparent, paddingX: 5.125, paddingY: 5.125, gap: 2.5, preeditGap: 2.5, preeditPaddingX: 7.75, preeditMinHeight: 24.625}
   candidate:
     commentPosition: inline
     cornerRadius: 5
