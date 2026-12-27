@@ -18,6 +18,10 @@ TextStyle codeStyle(BuildContext context, [TextStyle style = AppType.body]) =>
       ],
     );
 
+/// The keyboard of a phone for a code: letters it neither corrects nor
+/// completes.
+const codeInput = TextInputType.visiblePassword;
+
 /// Text so large that parts side by side go below each other.
 bool largeText(BuildContext context) =>
     MediaQuery.textScalerOf(context).scale(1) > 1.2;

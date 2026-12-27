@@ -616,6 +616,7 @@ class _WordEditorState extends State<WordEditor> {
       label: '编码',
       controller: _code,
       enabled: canEdit,
+      keyboardType: codeInput,
       textInputAction: TextInputAction.done,
       onSubmitted: (_) => _submit(),
       error: _submitted ? _codeError : null,

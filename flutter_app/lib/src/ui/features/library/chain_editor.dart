@@ -207,6 +207,7 @@ class _ChainEditorState extends State<ChainEditor> {
             ? '添加到编码 ${widget.code}'
             : '$recodeWord · 当前编码 ${widget.code}',
         label: recodeWord == null ? '词语' : '新编码',
+        code: recodeWord != null,
         check: (text) {
           if (recodeWord == null && _words.contains(text)) return '这个词已在候选列表中';
           if (recodeWord != null &&
@@ -349,6 +350,7 @@ class _ChainEditorState extends State<ChainEditor> {
         label: '目标编码',
         controller: _target,
         enabled: !_saving,
+        keyboardType: codeInput,
         error: _targetError,
         onChanged: _changeTargetCode,
       ),
@@ -511,9 +513,13 @@ class _WordInput extends StatefulWidget {
     required this.title,
     required this.about,
     required this.label,
+    required this.code,
     required this.check,
   });
   final String title, about, label;
+
+  /// A code instead of a word.
+  final bool code;
   final String? Function(String text) check;
 
   @override
@@ -562,6 +568,7 @@ class _WordInputState extends State<_WordInput> {
             label: widget.label,
             controller: _text,
             autofocus: true,
+            keyboardType: widget.code ? codeInput : null,
             textInputAction: TextInputAction.done,
             error: error,
             onChanged: (_) => setState(() {}),

@@ -213,23 +213,60 @@ void main() {
       await tester.tap(find.text('修改编码'));
       await tester.pumpAndSettle();
       expect(find.text('新编码'), findsOneWidget);
+      // A code is no word that a phone corrects.
+      expect(
+        tester.widget<EditableText>(find.byType(EditableText).last),
+        isA<EditableText>().having(
+          (field) => field.keyboardType,
+          'keyboardType',
+          TextInputType.visiblePassword,
+        ),
+      );
       expect(tester.takeException(), isNull);
     });
   }
 
-  testWidgets('Enter searches at once', (tester) async {
+  for (final key in [
+    LogicalKeyboardKey.enter,
+    LogicalKeyboardKey.numpadEnter,
+  ]) {
+    testWidgets('${key.keyLabel} searches at once', (tester) async {
+      start();
+      useWideWindow(tester);
+      await open(tester);
+      final before = core.queries.length;
+      await tester.enterText(find.byType(EditableText), 'c4');
+      await tester.pump();
+      expect(core.queries, hasLength(before));
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      expect(core.queries.skip(before), [
+        (query: 'c4', offset: 0, table: null),
+      ]);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(core.queries, hasLength(before + 1));
+      await tester.pumpAndSettle();
+    });
+  }
+
+  testWidgets('Enter that ends a composition does not search', (tester) async {
     start();
     useWideWindow(tester);
     await open(tester);
     final before = core.queries.length;
-    await tester.enterText(find.byType(EditableText), 'c4');
+    await tester.showKeyboard(find.byType(EditableText));
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: 'c4',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange(start: 0, end: 2),
+      ),
+    );
     await tester.pump();
-    expect(core.queries, hasLength(before));
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
-    expect(core.queries.skip(before), [(query: 'c4', offset: 0, table: null)]);
+    expect(core.queries, hasLength(before));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(core.queries, hasLength(before + 1));
     await tester.pumpAndSettle();
   });
 

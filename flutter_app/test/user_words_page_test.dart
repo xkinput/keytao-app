@@ -254,6 +254,18 @@ void main() {
           expect(cutTexts(tester), isEmpty);
           await tap(find.bySemanticsLabel('添加').first);
           expect(cutTexts(tester), isEmpty);
+          // A code is no word that a phone corrects.
+          expect(
+            tester
+                .widget<EditableText>(
+                  find.descendant(
+                    of: find.byKey(const ValueKey('code')),
+                    matching: find.byType(EditableText),
+                  ),
+                )
+                .keyboardType,
+            TextInputType.visiblePassword,
+          );
           await tap(find.textContaining('批量').last);
           expect(find.text('Rime 词库文本'), findsOneWidget);
           await tap(find.text('取消'));

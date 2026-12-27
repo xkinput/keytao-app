@@ -308,7 +308,8 @@ class _DictionaryEditorState extends _DictionaryLogic {
       skipTraversal: true,
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.enter) {
+            (event.logicalKey == LogicalKeyboardKey.enter ||
+                event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
           _searchNow();
         }
         return KeyEventResult.ignored;
