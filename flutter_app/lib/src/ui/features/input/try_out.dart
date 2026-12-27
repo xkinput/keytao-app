@@ -4,7 +4,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
-import '../../widgets.dart' show SchemaLogo;
+import '../../schema_logo.dart' show SchemaLogo;
 import '../skin/candidate_panel_preview.dart';
 import '../skin/system_font_picker.dart';
 

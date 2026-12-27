@@ -11,8 +11,8 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
-import 'package:keytao/src/ui/login.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/account/login.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/shell.dart';
 
 import 'shots.dart';

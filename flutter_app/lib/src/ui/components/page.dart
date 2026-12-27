@@ -525,13 +525,24 @@ class _RenderColumns extends RenderFlex {
     markNeedsLayout();
   }
 
+  /// Loose enough that Flutter does not turn a column into a relayout boundary
+  /// (tight constraints stop `markNeedsLayout` from reaching this row when a
+  /// column grows or shrinks), yet bounded so height-filling content inside a
+  /// column still expands to match the tallest column.
+  static const _relayoutSlack = 0.01;
+
   @override
   void performLayout() {
     super.performLayout();
     if (!_equal) return;
     for (final child in getChildrenAsList()) {
       child.layout(
-        BoxConstraints.tight(Size(child.size.width, size.height)),
+        BoxConstraints(
+          minWidth: child.size.width,
+          maxWidth: child.size.width,
+          minHeight: size.height,
+          maxHeight: size.height + _relayoutSlack,
+        ),
         parentUsesSize: true,
       );
     }

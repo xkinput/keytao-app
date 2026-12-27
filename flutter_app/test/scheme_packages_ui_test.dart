@@ -30,11 +30,11 @@ import 'package:keytao/src/ui/features/input/scheme_card.dart';
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/features/library/cloud_transfer.dart'
     show showCloudPackageTransfer;
-import 'package:keytao/src/ui/login.dart' show showAccountDialog;
+import 'package:keytao/src/ui/features/account/login.dart' show showAccountDialog;
 import 'package:keytao/src/ui/notices.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart' show SchemaLogo;
+import 'package:keytao/src/ui/schema_logo.dart' show SchemaLogo;
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, release;

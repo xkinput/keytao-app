@@ -7,7 +7,7 @@ import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
-import '../../widgets.dart' show AppSystemBars;
+import '../../theme.dart' show AppSystemBars;
 import 'setup_parts.dart';
 import 'setup_step_body.dart';
 

@@ -16,7 +16,7 @@ import 'package:keytao/src/ui/features/input/input_page.dart';
 import 'package:keytao/src/ui/features/input/package_orphans.dart';
 import 'package:keytao/src/ui/features/settings/settings_page.dart' show MacosImeCard;
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart' show SchemaLogo;
+import 'package:keytao/src/ui/schema_logo.dart' show SchemaLogo;
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 import 'package:forui/forui.dart';
 
@@ -323,19 +324,8 @@ class KeyTaoTheme extends StatelessWidget {
                 _ => FPlatformVariant.linux,
               },
               child: FTooltipGroup(
-                // ai_page.dart and ai_subscription_dialog.dart still import
-                // package:flutter/material.dart. Drop the bridge with them.
-                // It must stay above FToaster: that holds the root overlay,
-                // where the text menus of those fields are built.
-                // ignore: deprecated_member_use
-                child: MaterialUiCompatibilityBridge(
-                  // The bridge resets the icon theme to the Material default.
-                  child: IconTheme(
-                    data: Theme.of(context).iconTheme,
-                    child: _MotionBridge(
-                      child: ToastHost(child: FToaster(child: child!)),
-                    ),
-                  ),
+                child: _MotionBridge(
+                  child: ToastHost(child: FToaster(child: child!)),
                 ),
               ),
             ),
@@ -371,6 +361,27 @@ class _MotionBridge extends StatelessWidget {
           ? FAccessibilityMotion.reduced
           : FAccessibilityMotion.all,
     ),
+    child: child,
+  );
+}
+
+class AppSystemBars extends StatelessWidget {
+  const AppSystemBars({super.key, required this.child});
+  final Widget child;
+
+  static SystemUiOverlayStyle styleOf(BuildContext context) =>
+      (context.theme.colors.brightness == Brightness.dark
+              ? SystemUiOverlayStyle.light
+              : SystemUiOverlayStyle.dark)
+          .copyWith(
+            statusBarColor: Colors.transparent,
+            systemNavigationBarColor: Colors.transparent,
+            systemNavigationBarContrastEnforced: false,
+          );
+
+  @override
+  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
+    value: styleOf(context),
     child: child,
   );
 }

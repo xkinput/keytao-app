@@ -11,38 +11,107 @@ import 'account_pane.dart';
 export 'account_badges.dart';
 
 Future<void>? _activeAccountDialog;
+NavigatorState? _activeAccountNavigator;
+ModalRoute<dynamic>? _activeAccountRoute;
+
+/// Closes the active login / 我的 dialog route only, leaving any route above
+/// or below it untouched.
+void closeAccountDialogIfOpen() {
+  final navigator = _activeAccountNavigator;
+  final route = _activeAccountRoute;
+  if (navigator == null ||
+      !navigator.mounted ||
+      route == null ||
+      !route.isActive) {
+    return;
+  }
+  if (route.isCurrent) {
+    navigator.pop();
+  } else {
+    navigator.removeRoute(route);
+  }
+}
 
 /// Opens the login or, with an account, 我的. The one turns into the other.
+///
+/// When [onSignedIn] is provided and the user signs in, the dialog closes
+/// its own route only instead of switching to 我的 and runs [onSignedIn]
+/// afterwards. Closing without signing in does nothing.
 Future<void> showAccountDialog(
   BuildContext context,
   AppController controller, {
   String? initialUsername,
+  VoidCallback? onSignedIn,
 }) async {
   await controller.reloadAccountSession(checkSchemeProfile: false);
   if (!context.mounted) return;
   if (controller.accountUser != null) {
     unawaited(controller.refreshAiEntitlement());
+    if (onSignedIn != null) {
+      onSignedIn();
+      return;
+    }
   }
-  if (_activeAccountDialog case final active?) return active;
+  if (_activeAccountDialog case final active?
+      when _activeAccountNavigator?.mounted == true &&
+          (_activeAccountRoute?.isActive ?? true)) {
+    return active;
+  }
   controller.accountError = null;
   FocusManager.instance.primaryFocus?.unfocus();
+  final navigator = Navigator.of(context);
+  var signedIn = false;
+  ModalRoute<dynamic>? ownRoute;
   final result = showAppDialog<void>(
     context,
-    builder: (_) => ListenableBuilder(
+    builder: (dialogContext) => ListenableBuilder(
       listenable: controller,
-      builder: (_, _) => controller.accountUser == null
-          ? _LoginPane(
-              controller: controller,
-              initialUsername: initialUsername ?? '',
-            )
-          : AccountPane(controller: controller),
+      builder: (_, _) {
+        final route = ModalRoute.of(dialogContext);
+        if (route != null) {
+          ownRoute = route;
+          if (identical(_activeAccountNavigator, navigator)) {
+            _activeAccountRoute = route;
+          }
+        }
+        if (controller.accountUser != null) {
+          if (onSignedIn != null) {
+            if (!signedIn && route != null && route.isActive) {
+              signedIn = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!navigator.mounted || !route.isActive) return;
+                if (route.isCurrent) {
+                  navigator.pop();
+                } else {
+                  navigator.removeRoute(route);
+                }
+              });
+            }
+            return const SizedBox.shrink();
+          }
+          return AccountPane(controller: controller);
+        }
+        return _LoginPane(
+          controller: controller,
+          initialUsername: initialUsername ?? '',
+        );
+      },
     ),
   );
   _activeAccountDialog = result;
+  _activeAccountNavigator = navigator;
+  _activeAccountRoute = ownRoute;
   try {
-    return await result;
+    await result;
   } finally {
-    _activeAccountDialog = null;
+    if (identical(_activeAccountDialog, result)) {
+      _activeAccountDialog = null;
+      _activeAccountNavigator = null;
+      _activeAccountRoute = null;
+    }
+  }
+  if (signedIn && controller.accountUser != null) {
+    onSignedIn?.call();
   }
 }
 

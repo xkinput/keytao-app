@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
@@ -6,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
+import 'controls.dart' show TouchTrim, controlSlop, rowSlop;
 
 /// The one painter behind cards, buttons, thumbs, menus and glass.
 ///
@@ -19,6 +21,7 @@ class AppDecoration extends Decoration {
     this.gradient,
     this.glows = const [],
     this.border,
+    this.insetRing,
     this.highlight,
     this.shadows = const [],
     this.radius = 0,
@@ -33,6 +36,9 @@ class AppDecoration extends Decoration {
   /// The first glow is on top.
   final List<AppGlow> glows;
   final Color? border;
+
+  /// A 1 px ring drawn inside [border], following [radius].
+  final Color? insetRing;
   final Color? highlight;
   final List<BoxShadow> shadows;
   final double radius;
@@ -78,6 +84,7 @@ class AppDecoration extends Decoration {
             ),
       glows: (t < .5 ? a : b)?.glows ?? const [],
       border: Color.lerp(a?.border, b?.border, t),
+      insetRing: Color.lerp(a?.insetRing, b?.insetRing, t),
       highlight: Color.lerp(a?.highlight, b?.highlight, t),
       shadows: BoxShadow.lerpList(a?.shadows, b?.shadows, t) ?? const [],
       radius: ui.lerpDouble(a?.radius ?? b?.radius, b?.radius ?? a?.radius, t)!,
@@ -95,6 +102,7 @@ class AppDecoration extends Decoration {
       gradient == other.gradient &&
       listEquals(glows, other.glows) &&
       border == other.border &&
+      insetRing == other.insetRing &&
       highlight == other.highlight &&
       listEquals(shadows, other.shadows) &&
       radius == other.radius;
@@ -105,6 +113,7 @@ class AppDecoration extends Decoration {
     gradient,
     Object.hashAll(glows),
     border,
+    insetRing,
     highlight,
     Object.hashAll(shadows),
     radius,
@@ -183,6 +192,15 @@ class _AppBoxPainter extends BoxPainter {
           Paint()..color = light,
         )
         ..restore();
+    }
+    if (look.insetRing case final ring?) {
+      final inside = inner.deflate(AppDecoration.borderWidth);
+      final paint = Paint()..color = ring;
+      if (inside.width > 0 && inside.height > 0) {
+        canvas.drawDRRect(inner, inside, paint);
+      } else {
+        canvas.drawRRect(inner, paint);
+      }
     }
     if (look.border case final color?) {
       canvas.drawDRRect(shape, inner, Paint()..color = color);
@@ -537,7 +555,12 @@ class SectionHeader extends StatelessWidget {
               ],
             ),
           ),
-          ...trailing,
+          for (final child in trailing)
+            if (controlSlop(context, child) case final inset
+                when inset != EdgeInsets.zero)
+              TouchTrim(inset: inset, child: child)
+            else
+              child,
         ],
       ),
     );
@@ -621,6 +644,17 @@ class AppCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final hero = look == CardLook.hero;
+    final trailingBar =
+        actions.isEmpty && children.isNotEmpty && children.last is ActionBar
+        ? children.last as ActionBar
+        : null;
+    final body = trailingBar == null
+        ? children
+        : children.sublist(0, children.length - 1);
+    final footer = actions.isNotEmpty
+        ? ActionBar(children: actions)
+        : trailingBar;
+    final actionSlop = footer == null ? 0.0 : rowSlop(context, footer.children);
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -642,20 +676,27 @@ class AppCard extends StatelessWidget {
                 trailing: trailing,
                 minHeight: 24,
               ),
-            ...children,
+            ...body,
           ],
         ),
-        if (actions.isNotEmpty)
+        if (footer != null)
           Padding(
-            padding: const EdgeInsets.only(top: AppSpace.s4),
-            child: ActionBar(children: actions),
+            padding: EdgeInsets.only(
+              top: math.max(0, AppSpace.s4 - actionSlop),
+            ),
+            child: footer,
           ),
       ],
     );
     return Semantics(
       container: true,
       child: Container(
-        padding: const EdgeInsets.all(AppSpace.s16),
+        padding: EdgeInsets.fromLTRB(
+          AppSpace.s16,
+          AppSpace.s16,
+          AppSpace.s16,
+          AppSpace.s16 - actionSlop,
+        ),
         decoration: AppDecoration(
           color: hero ? palette.heroGround : palette.surfaceFill,
           glows: hero ? palette.heroGlows : const [],
@@ -683,13 +724,25 @@ class ActionBar extends StatelessWidget {
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => Wrap(
-    spacing: AppSpace.s8,
-    runSpacing: AppSpace.s8,
-    alignment: alignment,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: children,
-  );
+  Widget build(BuildContext context) {
+    final vSlop = rowSlop(context, children);
+    return Wrap(
+      spacing: AppSpace.s8,
+      runSpacing: math.max(0, AppSpace.s8 - 2 * vSlop),
+      alignment: alignment,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        for (final child in children)
+          if (controlSlop(context, child).left case final side when side > 0)
+            TouchTrim(
+              inset: EdgeInsets.symmetric(horizontal: side),
+              child: child,
+            )
+          else
+            child,
+      ],
+    );
+  }
 }
 
 /// A square with an icon or a short text that stands for an item.

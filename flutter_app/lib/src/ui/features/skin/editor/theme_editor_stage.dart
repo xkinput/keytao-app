@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app_icons.dart';
 import '../../../components/components.dart';
 import '../../../mobile_keyboard_preview.dart' show themePreviewOutline;
-import '../../../widgets.dart' show SchemaLogo;
+import '../../../schema_logo.dart' show SchemaLogo;
 import '../candidate_panel_preview.dart';
 import '../skin_previews.dart' show previewSchemeName;
 import '../system_font_picker.dart';
