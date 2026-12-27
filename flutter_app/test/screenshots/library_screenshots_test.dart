@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/controller.dart' show CandidateQuickAction;
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
@@ -207,6 +208,11 @@ class _Core extends ShotCore {
             }.toList()..sort(),
           ),
         );
+      case #crateApiCoreDictionaryCandidateCodes:
+        return Future.value([
+          for (final row in _sample['rows'] as List)
+            if (row[0] == named[#word]) row[1] as String,
+        ]);
       case #crateApiCoreLearningRuntimeInfo:
         return Future.value(
           jsonEncode({
@@ -654,6 +660,33 @@ Future<void> _learning(Shots s) async {
   await s.shoot('library-learning-loading');
 }
 
+/// What the candidate menu of the input method opens.
+Future<void> _candidateMenu(Shots s) async {
+  for (final (state, word, insert, quick) in const [
+    ('edit', '实事', false, null),
+    ('insert', '石狮', true, null),
+    ('code', '时', false, CandidateQuickAction.pin),
+    ('missing', '石狮', false, CandidateQuickAction.hide),
+  ]) {
+    final c = _app(s);
+    await s.open(c, page: AppPage.library);
+    unawaited(
+      showShortcutWordEditor(
+        _page(s),
+        c,
+        package: 'keytao',
+        schema: 'keytao',
+        code: 'e',
+        word: word,
+        insertAtCandidate: insert,
+        quickAction: quick,
+      ),
+    );
+    await s.settle();
+    await s.shoot('library-candidate-$state');
+  }
+}
+
 void main() {
   _Core core() => _core = _Core();
   // Without the small windows for one word the App shows its own forms.
@@ -668,4 +701,5 @@ void main() {
   group('user words', () => shots(_userWords, core: core));
   group('dictionary', () => shots(_dictionary, core: core));
   group('learning', () => shots(_learning, core: core));
+  group('candidate menu', () => shots(_candidateMenu, core: core));
 }

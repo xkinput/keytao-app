@@ -399,6 +399,9 @@ class FakeCore implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiCoreGetMobileToolbarButtons() async => '[]';
+
+  @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
       const [];
 
