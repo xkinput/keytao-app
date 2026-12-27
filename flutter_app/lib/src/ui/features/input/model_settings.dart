@@ -141,10 +141,10 @@ class _ModelSettingsState extends State<_ModelSettings> {
     final model = c.grammarModelForSchema(key, schema.id);
     final files = schema.bundledModelFiles;
     final language = schema.defaultGrammarLanguage;
-    final hasDefault =
-        (files != null && files.isNotEmpty) ||
-        language != null ||
-        model == '@off';
+    final declared =
+        files?.isNotEmpty == true || language != null || model == '@off';
+    // The core knows the files of the scheme, even if there are none.
+    final hasDefault = declared || files != null;
     final path = language == null ? null : '$language.gram';
     final canChoose = c.canToggleWanxiangGrammarOnPackages;
     final note = switch ((path, files?[path])) {
@@ -189,14 +189,14 @@ class _ModelSettingsState extends State<_ModelSettings> {
                 ),
           ],
         )
+      else if (!declared && !c.showModelLibrary)
+        Text(
+          '此输入方案未声明语法模型，也没有随包的 .gram 文件。',
+          style: TextStyle(color: AppPalette.of(context).muted),
+        )
       else if (hasDefault)
         Text(
           '$note\n当前平台未加载语法模型插件。',
-          style: TextStyle(color: AppPalette.of(context).muted),
-        )
-      else if (!c.showModelLibrary)
-        Text(
-          '此输入方案未声明语法模型，也没有随包的 .gram 文件。',
           style: TextStyle(color: AppPalette.of(context).muted),
         ),
       if (unreferenced.isNotEmpty)
