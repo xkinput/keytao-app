@@ -11,6 +11,8 @@ import 'package:keytao/src/ui/features/input/model_settings.dart';
 import 'package:keytao/src/ui/features/input/schema_selection.dart';
 import 'package:keytao/src/ui/features/input/scheme_filters.dart';
 import 'package:keytao/src/ui/features/library/cloud_transfer.dart';
+import 'package:keytao/src/ui/menus.dart';
+import 'package:keytao/src/ui/shell.dart';
 
 import '../scheme_menu.dart' hide settle;
 import 'shots.dart';
@@ -600,7 +602,14 @@ void main() => shots((s) async {
     );
   });
   await s.shootFull('input-states');
-  await page((c) => c.error = '导出方案失败：存储空间不足');
+  final failure = _Controller(s.platform)..error = '导出方案失败：存储空间不足';
+  await s.open(
+    failure,
+    home: AppErrorPresenter(
+      controller: failure,
+      child: AppShell(controller: failure),
+    ),
+  );
   await s.shoot('input-failure');
   await page((c) => c.pendingCloudProfile = {'active_scheme': 'txjx'});
   await s.shoot('input-cloud');
