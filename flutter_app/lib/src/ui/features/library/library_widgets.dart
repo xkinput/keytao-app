@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 
@@ -23,37 +25,47 @@ class EditGuard extends StatelessWidget {
     super.key,
     required this.dirty,
     this.locked = false,
+    this.onLeave,
     required this.child,
   });
   final bool dirty;
 
   /// While something is being written.
   final bool locked;
+
+  /// In place of closing the dialog, for a form that has a window of its own.
+  final VoidCallback? onLeave;
   final Widget child;
 
   static void close(BuildContext context) => Navigator.maybePop(context);
 
-  @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !dirty && !locked,
-    onPopInvokedWithResult: (popped, _) async {
-      if (popped || locked) return;
-      final route = ModalRoute.of(context);
+  Future<void> _leave(BuildContext context) async {
+    if (locked) return;
+    if (dirty) {
       final leave = await confirm(
         context,
         title: '放弃未保存的修改？',
         ok: '放弃',
         danger: true,
       );
-      if (leave && context.mounted && route?.isCurrent == true) {
-        Navigator.pop(context);
-      }
+      if (!leave || !context.mounted) return;
+    }
+    if (onLeave case final leave?) return leave();
+    if (ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !dirty && !locked && onLeave == null,
+    onPopInvokedWithResult: (popped, _) {
+      if (!popped) _leave(context);
     },
     child: CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.escape): () => close(context),
       },
-      child: child,
+      // Escape is heard here also while no field or button has the focus.
+      child: FocusScope(autofocus: true, child: child),
     ),
   );
 }
@@ -260,4 +272,57 @@ class ColumnName extends StatelessWidget {
     overflow: TextOverflow.ellipsis,
     style: AppType.label.copyWith(color: AppPalette.of(context).muted),
   );
+}
+
+/// A page with a floating bar at its lower edge that stays in reach while a
+/// long list scrolls.
+class PageWithBar extends StatelessWidget {
+  const PageWithBar({super.key, required this.bar, required this.child});
+  final Widget? bar;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    // The keyboard needs the room.
+    final bar = media.viewInsets.bottom > 0 ? null : this.bar;
+    final safe = media.padding.bottom;
+    final height = AppDensity.of(context).control + 4 + 2 * AppSpace.s8;
+    final margin = WidthClass.of(context).margin;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final side = math.max(margin, (box.maxWidth - AppWidth.page) / 2);
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            MediaQuery(
+              data: media.copyWith(
+                padding: media.padding.copyWith(
+                  bottom: safe + (bar == null ? 0 : height + AppSpace.s12),
+                ),
+              ),
+              child: child,
+            ),
+            if (bar != null)
+              Positioned(
+                left: side,
+                right: side,
+                bottom: safe + AppSpace.s12,
+                child: ToastDock(
+                  child: GlassSurface(
+                    radius: AppRadius.xl,
+                    border: AppPalette.of(context).edge,
+                    raised: true,
+                    child: Padding(
+                      padding: const EdgeInsets.all(AppSpace.s8),
+                      child: bar,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
 }

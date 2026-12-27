@@ -176,7 +176,19 @@ class _UserWordsPageState extends _UserWordsLogic {
               )
             : list,
       );
-      return submit && !side ? _withBar(context, view, page) : page;
+      return PageWithBar(
+        bar: submit && !side
+            ? Row(
+                spacing: AppSpace.s8,
+                children: [
+                  if (_selected.isNotEmpty)
+                    Expanded(child: _draftButton(view, block: true)),
+                  Expanded(child: _submitButton(view, block: true)),
+                ],
+              )
+            : null,
+        child: page,
+      );
     },
   );
 
@@ -469,49 +481,4 @@ class _UserWordsPageState extends _UserWordsLogic {
         ],
     ],
   );
-
-  /// Submitting stays in reach while a long list scrolls.
-  Widget _withBar(BuildContext context, _View view, Widget page) {
-    final media = MediaQuery.of(context);
-    // The keyboard needs the room.
-    if (media.viewInsets.bottom > 0) return page;
-    final safe = media.padding.bottom;
-    final height = AppDensity.of(context).control + 4 + 2 * AppSpace.s8;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        MediaQuery(
-          data: media.copyWith(
-            padding: media.padding.copyWith(
-              bottom: safe + height + AppSpace.s12,
-            ),
-          ),
-          child: page,
-        ),
-        Positioned(
-          left: WidthClass.of(context).margin,
-          right: WidthClass.of(context).margin,
-          bottom: safe + AppSpace.s12,
-          child: ToastDock(
-            child: GlassSurface(
-              radius: AppRadius.xl,
-              border: AppPalette.of(context).edge,
-              raised: true,
-              child: Padding(
-                padding: const EdgeInsets.all(AppSpace.s8),
-                child: Row(
-                  spacing: AppSpace.s8,
-                  children: [
-                    if (_selected.isNotEmpty)
-                      Expanded(child: _draftButton(view, block: true)),
-                    Expanded(child: _submitButton(view, block: true)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
 }
