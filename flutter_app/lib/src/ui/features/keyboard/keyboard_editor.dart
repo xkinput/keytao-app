@@ -104,10 +104,10 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     _load(_id);
   }
 
-  bool get _isCurrent =>
-      controller.keyboards.where((k) => k.id == _id).firstOrNull?.current ??
-      _doc?.current ??
-      false;
+  KeyboardSummaryDto? get _summary =>
+      controller.keyboards.where((k) => k.id == _id).firstOrNull;
+
+  bool get _isCurrent => _summary?.current ?? _doc?.current ?? false;
 
   /// Also runs after the page is gone.
   void _update(VoidCallback change) => mounted ? setState(change) : change();
@@ -442,7 +442,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       },
       child: PageScaffold(
         key: const ValueKey('keyboard-detail-page'),
-        title: switch (draft?.name) {
+        title: switch (draft?.name ?? _summary?.name) {
           null || '' => '键盘详情与编辑',
           final name => name,
         },
@@ -659,9 +659,13 @@ class _JsonPaneState extends State<_JsonPane> {
       AppButton('应用到预览', rank: ButtonRank.primary, onPress: _apply),
     ],
     child: DefaultTextStyle.merge(
-      style: const TextStyle(
-        fontFamily: 'monospace',
-        fontFamilyFallback: ['Menlo', 'Consolas'],
+      style: TextStyle(
+        fontFamily: 'Menlo',
+        fontFamilyFallback: [
+          'Consolas',
+          'monospace',
+          ...?DefaultTextStyle.of(context).style.fontFamilyFallback,
+        ],
       ),
       child: AppTextField(
         key: const ValueKey('keyboard-json'),

@@ -1,5 +1,6 @@
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -314,7 +315,6 @@ class _PictureCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    final touch = AppDensity.of(context).isTouch;
     return SizedBox(
       width: width,
       child: Stack(
@@ -365,7 +365,10 @@ class _PictureCard extends StatelessWidget {
                             const PositionedDirectional(
                               start: AppSpace.s8,
                               top: AppSpace.s8,
-                              child: StatusBadge('推荐', tone: Tone.accent),
+                              child: _Solid(
+                                radius: AppRadius.xs,
+                                child: StatusBadge('推荐', tone: Tone.accent),
+                              ),
                             ),
                         ],
                       ),
@@ -387,17 +390,74 @@ class _PictureCard extends StatelessWidget {
             ),
           ),
           Positioned(
-            right: touch ? 0 : AppSpace.s8,
-            top: touch ? 0 : AppSpace.s8,
-            child: AppIconButton(
-              AppIcons.pencil,
-              label: '$name，详情与编辑',
-              small: true,
-              rank: ButtonRank.secondary,
-              onPress: onEdit,
-            ),
+            right: AppSpace.s8,
+            top: AppSpace.s8,
+            child: _EditButton(name: name, onPress: onEdit),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Keeps what lies on a picture readable.
+class _Solid extends StatelessWidget {
+  const _Solid({required this.radius, this.shadows = const [], this.child});
+  final double radius;
+  final List<BoxShadow> shadows;
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: AppDecoration(
+      color: AppPalette.of(context).surface,
+      shadows: shadows,
+      radius: radius,
+    ),
+    child: child,
+  );
+}
+
+/// The pencil on a card: 28 to see, 44 to touch.
+class _EditButton extends StatelessWidget {
+  const _EditButton({required this.name, required this.onPress});
+  final String name;
+  final VoidCallback? onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = '$name，详情与编辑';
+    return FTooltip(
+      tipBuilder: (_, _) => Text(label),
+      child: Pressable(
+        label: label,
+        radius: AppRadius.full,
+        onPress: onPress,
+        builder: (context, state) {
+          final palette = AppPalette.of(context);
+          return SizedBox.square(
+            dimension: AppDensity.of(context).isTouch ? 44 : 28,
+            child: Align(
+              alignment: AlignmentDirectional.topEnd,
+              child: SizedBox.square(
+                dimension: 28,
+                child: _Solid(
+                  radius: AppRadius.full,
+                  shadows: palette.shadowThumb,
+                  child: Icon(
+                    AppIcons.pencil,
+                    size: AppIconSize.small,
+                    color: switch (state) {
+                      PressState.disabled => palette.unselected,
+                      PressState.idle => palette.muted,
+                      _ => palette.ink,
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

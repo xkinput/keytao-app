@@ -229,40 +229,31 @@ class _EditorStageState extends State<EditorStage> {
       keyboardPreviewTheme(context, widget.controller, dark: _dark);
 
   bool _isDark(BuildContext context) =>
-      _dark ?? _theme(context)['isDark'] == true;
+      _dark ??
+      (_theme(context)['ui'] as Map?)?['effectiveColorScheme'] == 'dark';
 
   /// A press selects a key, and so do the arrow keys.
   Widget _keys(BuildContext context, KeyboardDraft draft) {
     final palette = AppPalette.of(context);
-    final keyboard = Center(
-      widthFactor: 1,
-      heightFactor: 1,
-      child: SizedBox(
-        width: KeyboardPicture.width,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          child: MobileKeyboardPreview(
-            key: ValueKey('live-preview-${draft.id}-${draft.layer}'),
-            userRoot: widget.controller.info.userRoot,
-            theme: _theme(context),
-            schemeName:
-                widget.schemeName ?? keyboardSchemeName(widget.controller),
-            layoutOverride: draft.preview,
-            layerName: draft.layer,
-            asciiMode: draft.english,
-            shifted: _shifted,
-            spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
-            mnemonicHintsOverride: _mnemonics,
-            selectedKey: widget.picking ? draft.selected : null,
-            selectedKeyColor: palette.accentUi,
-            showToolbar: false,
-            fullHeight: true,
-            onKeyTap: widget.picking
-                ? (row, column) =>
-                      widget.onSelect(() => draft.select(row, column))
-                : null,
-          ),
-        ),
+    final keyboard = PhoneFrame(
+      child: MobileKeyboardPreview(
+        key: ValueKey('live-preview-${draft.id}-${draft.layer}'),
+        userRoot: widget.controller.info.userRoot,
+        theme: _theme(context),
+        schemeName: widget.schemeName ?? keyboardSchemeName(widget.controller),
+        layoutOverride: draft.preview,
+        layerName: draft.layer,
+        asciiMode: draft.english,
+        shifted: _shifted,
+        spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
+        mnemonicHintsOverride: _mnemonics,
+        selectedKey: widget.picking ? draft.selected : null,
+        selectedKeyColor: palette.accentUi,
+        showToolbar: false,
+        fullHeight: true,
+        onKeyTap: widget.picking
+            ? (row, column) => widget.onSelect(() => draft.select(row, column))
+            : null,
       ),
     );
     if (!widget.picking) return keyboard;

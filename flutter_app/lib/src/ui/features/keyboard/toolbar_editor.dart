@@ -213,28 +213,19 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
   Widget _stage() => PreviewStage.keyboard(
     key: const ValueKey('mobile-toolbar-live-preview'),
     label: '实时预览',
-    child: Center(
-      widthFactor: 1,
-      heightFactor: 1,
-      child: SizedBox(
-        width: KeyboardPicture.width,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          child: MobileKeyboardPreview(
-            userRoot: _controller.info.userRoot,
-            theme:
-                widget.previewTheme ??
-                keyboardPreviewTheme(context, _controller),
-            schemeName: widget.schemeName ?? keyboardSchemeName(_controller),
-            layoutJsonOverride: _controller.androidSettings?.keyboardLayoutJson,
-            keyboardSettings: _controller.androidSettings,
-            toolbarButtonsOverride: isDefaultToolbar(_buttons)
-                ? const []
-                : _buttons,
-            showToolbar: true,
-            fullHeight: true,
-          ),
-        ),
+    child: PhoneFrame(
+      child: MobileKeyboardPreview(
+        userRoot: _controller.info.userRoot,
+        theme:
+            widget.previewTheme ?? keyboardPreviewTheme(context, _controller),
+        schemeName: widget.schemeName ?? keyboardSchemeName(_controller),
+        layoutJsonOverride: _controller.androidSettings?.keyboardLayoutJson,
+        keyboardSettings: _controller.androidSettings,
+        toolbarButtonsOverride: isDefaultToolbar(_buttons)
+            ? const []
+            : _buttons,
+        showToolbar: true,
+        fullHeight: true,
       ),
     ),
   );
@@ -311,11 +302,15 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
                 slivers: [
                   // Stays while the list scrolls.
                   PinnedHeaderSliver(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: AppSpace.s24,
-                      children: [stage, presets],
+                    child: Padding(
+                      // Between it and the header of the page.
+                      padding: const EdgeInsets.only(top: AppSpace.s8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        spacing: AppSpace.s24,
+                        children: [stage, presets],
+                      ),
                     ),
                   ),
                   SliverConstrainedCrossAxis(

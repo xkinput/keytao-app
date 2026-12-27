@@ -60,8 +60,6 @@ class KeyboardPicture extends StatefulWidget {
   final String schemeName, layoutJson;
   final bool mnemonics;
 
-  static const width = 390.0;
-
   @override
   State<KeyboardPicture> createState() => _KeyboardPictureState();
 }
@@ -81,24 +79,41 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
   }
 
   @override
-  Widget build(BuildContext context) => _drawn ??= Center(
+  Widget build(BuildContext context) => _drawn ??= PhoneFrame(
+    child: RepaintBoundary(
+      child: MobileKeyboardPreview(
+        theme: widget.theme,
+        userRoot: widget.controller.info.userRoot,
+        schemeName: widget.schemeName,
+        layoutJsonOverride: widget.layoutJson,
+        spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
+        mnemonicHintsOverride: widget.mnemonics,
+        showToolbar: false,
+        fullHeight: true,
+      ),
+    ),
+  );
+}
+
+/// Draws a keyboard as on an upright phone, whatever this window is.
+class PhoneFrame extends StatelessWidget {
+  const PhoneFrame({super.key, required this.child});
+  final Widget child;
+
+  static const _phone = Size(390, 844);
+
+  @override
+  Widget build(BuildContext context) => Center(
     widthFactor: 1,
     heightFactor: 1,
     child: SizedBox(
-      width: KeyboardPicture.width,
-      child: RepaintBoundary(
+      width: _phone.width,
+      // The preview takes the height of its keys from the window.
+      child: MediaQuery(
+        data: MediaQuery.of(context).copyWith(size: _phone),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(AppRadius.md),
-          child: MobileKeyboardPreview(
-            theme: widget.theme,
-            userRoot: widget.controller.info.userRoot,
-            schemeName: widget.schemeName,
-            layoutJsonOverride: widget.layoutJson,
-            spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
-            mnemonicHintsOverride: widget.mnemonics,
-            showToolbar: false,
-            fullHeight: true,
-          ),
+          child: child,
         ),
       ),
     ),

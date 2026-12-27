@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
@@ -116,27 +118,45 @@ class KeyPanel extends StatelessWidget {
     );
   }
 
-  /// Large text on a small phone needs more room than equal parts have.
   Widget _tabs(BuildContext context, Map<KeyTab, String> tabs, KeyTab shown) {
+    const key = ValueKey('inspector-tabs'), label = '按键设置';
     final scaler = MediaQuery.textScalerOf(context);
+    double width(String text) => scaler.scale(14.0 * text.length) + 26;
+    final widths = [for (final text in tabs.values) width(text)];
+    Widget segments({required bool full}) => Segmented<KeyTab>(
+      key: key,
+      label: label,
+      full: full,
+      options: tabs,
+      value: shown,
+      onChanged: onTab,
+    );
     return LayoutBuilder(
-      builder: (context, box) => box.maxWidth < scaler.scale(72) * tabs.length
-          ? AppSelect<KeyTab>(
-              key: const ValueKey('inspector-tabs'),
-              label: '按键设置',
-              showLabel: true,
-              options: tabs,
-              value: shown,
-              onChanged: onTab,
-            )
-          : Segmented<KeyTab>(
-              key: const ValueKey('inspector-tabs'),
-              label: '按键设置',
-              full: true,
-              options: tabs,
-              value: shown,
-              onChanged: onTab,
+      builder: (context, box) {
+        final room = box.maxWidth - 8;
+        if (room >= widths.reduce(math.max) * widths.length) {
+          return segments(full: true);
+        }
+        // On a small phone every part is only as wide as its text.
+        if (room >= widths.fold(0, (sum, width) => sum + width)) {
+          return Align(
+            alignment: AlignmentDirectional.centerStart,
+            // Lays it out without a limit, which would make equal parts.
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: segments(full: false),
             ),
+          );
+        }
+        return AppSelect<KeyTab>(
+          key: key,
+          label: label,
+          showLabel: true,
+          options: tabs,
+          value: shown,
+          onChanged: onTab,
+        );
+      },
     );
   }
 
