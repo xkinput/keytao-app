@@ -55,6 +55,9 @@ class _Controller extends ViewController {
   String? redeemError;
   Completer<void>? verifyPending;
   String? verifyError;
+  Future<void> Function(String jws, String plan)? onVerifyApple;
+  Future<void> Function(String token, String product, String plan)?
+  onVerifyGoogle;
   bool loginSucceeds = true;
   final billingEvents = <String>[];
   final openedUrls = <String>[];
@@ -74,32 +77,39 @@ class _Controller extends ViewController {
   Future<void> refreshAccountProfile() async {}
 
   @override
-  Future<void> verifyApplePurchase(String jws, String plan) =>
-      trackStoreVerification(storeProductKey(plan, 'appleProductId'), () async {
-        billingEvents.add('apple:$jws:$plan');
-        if (verifyPending case final pending?) await pending.future;
-        if (failVerification) {
-          throw StateError(verifyError ?? 'verification failed');
-        }
-      });
+  Future<void> verifyApplePurchase(String jws, String plan) async {
+    billingEvents.add('apple:$jws:$plan');
+    if (onVerifyApple case final hook?) {
+      await hook(jws, plan);
+      return;
+    }
+    if (verifyPending case final pending?) await pending.future;
+    if (failVerification) {
+      throw StateError(verifyError ?? 'verification failed');
+    }
+  }
 
   @override
   Future<void> verifyGooglePurchase(
     String token,
     String product,
     String plan,
-  ) => trackStoreVerification(
-    product.isNotEmpty
-        ? product
-        : storeProductKey(plan, 'googleProductId'),
-    () async {
-      billingEvents.add('google:$token:$plan');
-      if (verifyPending case final pending?) await pending.future;
-      if (failVerification) {
-        throw StateError(verifyError ?? 'verification failed');
-      }
-    },
-  );
+  ) async {
+    billingEvents.add('google:$token:$plan');
+    if (onVerifyGoogle case final hook?) {
+      await hook(token, product, plan);
+      return;
+    }
+    if (verifyPending case final pending?) await pending.future;
+    if (failVerification) {
+      throw StateError(verifyError ?? 'verification failed');
+    }
+  }
+
+  String storeTokenFor(int accountId, {required bool apple}) {
+    final base = apple ? 'apple-account' : 'play-account';
+    return accountId == 1 ? base : '$base-$accountId';
+  }
 
   void setStatus(String status, {bool allExhausted = false}) {
     final quotas = {
@@ -108,6 +118,7 @@ class _Controller extends ViewController {
       'monthlyPredict': 6000,
       'monthlyTransform': 300,
     };
+    final id = accountUser?.id ?? 1;
     aiEntitlement = AiEntitlementState(
       jsonEncode({
         'status': status,
@@ -118,8 +129,8 @@ class _Controller extends ViewController {
         'daysRemaining': 2,
         'planName': 'Pro',
         'storeAccountTokens': {
-          'apple': 'apple-account',
-          'google': 'play-account',
+          'apple': storeTokenFor(id, apple: true),
+          'google': storeTokenFor(id, apple: false),
         },
         'plans': [
           for (final (tier, monthly, yearly) in [
@@ -2426,7 +2437,7 @@ void main() {
         contains('verification failed'),
         reason: 'delay=$delayMs',
       );
-      expect(c.hasUnverifiedStoreProducts, isTrue, reason: 'delay=$delayMs');
+      expect(c.hasUnverifiedStoreOrders, isTrue, reason: 'delay=$delayMs');
 
       // Reopen: unverified state + one-shot detail both present.
       unawaited(
@@ -2442,11 +2453,25 @@ void main() {
     }
   });
 
-  testWidgets('round3 A4: Google Play code 7 enters unverified state with 恢复购买', (
+  testWidgets('round3 A4 / round4: Google Play code 7 runs restore at once so real orders decide', (
     tester,
   ) async {
+    final prevTimeout = aiBillingPurchaseTimeout;
+    aiBillingPurchaseTimeout = const Duration(milliseconds: 40);
+    addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
+
     final messenger = tester.binding.defaultBinaryMessenger;
     const google = MethodChannel('keytao/billing/google');
+    var restoreCalls = 0;
+    var purchaseWait = Completer<Map<String, dynamic>>();
+    var restoreOrders = <Map<String, dynamic>>[
+      {
+        'status': 'purchased',
+        'productId': 'google.pro_monthly',
+        'purchaseToken': 'tok-7-fail',
+        'accountToken': 'play-account',
+      },
+    ];
     messenger.setMockMethodCallHandler(google, (call) async {
       switch (call.method) {
         case 'loadProducts':
@@ -2454,15 +2479,10 @@ void main() {
             {'productId': 'google.pro_monthly', 'price': '¥12.00'},
           ];
         case 'purchase':
-          return {'status': 'error', 'code': 7, 'message': 'ITEM_ALREADY_OWNED'};
+          return purchaseWait.future;
         case 'restorePurchases':
-          return [
-            {
-              'status': 'purchased',
-              'productId': 'google.pro_monthly',
-              'purchaseToken': 'tok-7',
-            },
-          ];
+          restoreCalls++;
+          return restoreOrders;
         case 'acknowledgePurchase':
           return null;
         default:
@@ -2474,23 +2494,56 @@ void main() {
     final c = _Controller(
       channel: BillingChannel.googlePlay,
       platform: BridgePlatform.android,
-    )..activateOnRefresh = false;
+    )
+      ..activateOnRefresh = false
+      ..failVerification = true;
     await _pump(tester, c, size: const Size(390, 844));
     await tester.tap(find.text('通过 Google Play 购买'));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('应用商店响应较慢'), findsOneWidget);
+
+    purchaseWait.complete({
+      'status': 'error',
+      'code': 7,
+      'message': 'ITEM_ALREADY_OWNED',
+    });
     await tester.pumpAndSettle();
 
+    expect(restoreCalls, 1);
     expect(find.text('应用商店购买失败，请重试。'), findsNothing);
+    expect(find.textContaining('应用商店响应较慢'), findsNothing);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsOneWidget);
-    expect(c.unverifiedStoreProductsFor(1), contains('google.pro_monthly'));
+    expect(
+      c.unverifiedStoreOrdersFor(1).map((o) => o.orderId),
+      contains('tok-7-fail'),
+    );
 
+    c.failVerification = false;
     await tester.tap(
       find
           .descendant(of: find.byType(DialogPane), matching: find.text('恢复购买'))
           .first,
     );
     await tester.pumpAndSettle();
-    expect(c.hasUnverifiedStoreProducts, isFalse);
+    expect(c.hasUnverifiedStoreOrders, isFalse);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
+
+    purchaseWait = Completer<Map<String, dynamic>>();
+    restoreOrders = [
+      {
+        'status': 'purchased',
+        'productId': 'google.pro_monthly',
+        'purchaseToken': 'tok-other',
+        'accountToken': 'play-account-99',
+      },
+    ];
+    await tester.tap(find.text('通过 Google Play 购买'));
+    await tester.pump();
+    purchaseWait.complete({'status': 'error', 'code': 7});
+    await tester.pumpAndSettle();
+    expect(c.hasUnverifiedStoreOrders, isFalse);
+    expect(find.text('这些订单属于其他账号，请登录购买时的账号后恢复。'), findsOneWidget);
     await _closeDialog(tester);
   });
 
@@ -2540,7 +2593,7 @@ void main() {
     await pushStoreUpdate('tx-restart-fail');
     await tester.pumpAndSettle();
     expect(finished, isEmpty);
-    expect(cFail.hasUnverifiedStoreProducts, isTrue);
+    expect(cFail.hasUnverifiedStoreOrders, isTrue);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsOneWidget);
     cFail.billingService.dispose();
     RustLib.dispose();
@@ -2561,7 +2614,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(okCore.verified, contains('jws-tx-restart-ok:pro_monthly'));
     expect(finished, contains('tx-restart-ok'));
-    expect(cOk.hasUnverifiedStoreProducts, isFalse);
+    expect(cOk.hasUnverifiedStoreOrders, isFalse);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
     cOk.billingService.dispose();
   });
@@ -2831,22 +2884,487 @@ void main() {
     await _closeDialog(tester);
   });
 
-  testWidgets('round3 walk: 200 fixed-seed walks preserve per-account unverified invariant', (
+  testWidgets('round4 1: older Pro restored while Lite fails keeps Lite unverified', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    final finished = <String>[];
+    var restoreOrders = <Map<String, dynamic>>[];
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return const [
+            {'productId': 'apple.lite_monthly', 'price': '¥6.00'},
+            {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+          ];
+        case 'purchase':
+          return {
+            'status': 'purchased',
+            'productId': 'apple.lite_monthly',
+            'transactionId': 'tx-lite',
+            'signedTransaction': 'jws-lite',
+            'accountToken': 'APPLE-ACCOUNT',
+          };
+        case 'restorePurchases':
+          return restoreOrders;
+        case 'finishTransaction':
+          finished.add('${(call.arguments as Map)['transactionId']}');
+          return null;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    final c = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+    )..activateOnRefresh = false;
+    c.onVerifyApple = (jws, plan) async {
+      if (jws == 'jws-lite') throw StateError('lite verify failed');
+    };
+
+    await _pump(
+      tester,
+      c,
+      size: const Size(390, 844),
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(controller: c, showUsage: true),
+      ),
+    );
+    final host = tester.element(find.byType(Scaffold).first);
+    unawaited(showAiSubscriptionDialog(host, c));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('ai-plan-lite')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pumpAndSettle();
+    expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite']);
+    expect(finished, isEmpty);
+
+    restoreOrders = [
+      {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-pro',
+        'signedTransaction': 'jws-pro',
+        'accountToken': 'APPLE-ACCOUNT',
+      },
+      {
+        'status': 'purchased',
+        'productId': 'apple.lite_monthly',
+        'transactionId': 'tx-lite',
+        'signedTransaction': 'jws-lite',
+        'accountToken': 'APPLE-ACCOUNT',
+      },
+    ];
+    await tester.tap(
+      find
+          .descendant(of: find.byType(DialogPane), matching: find.text('恢复购买'))
+          .first,
+    );
+    await tester.pumpAndSettle();
+
+    expect(finished, ['tx-pro']);
+    expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite']);
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
+    expect(find.text('已恢复 1 笔订单，另有 1 笔验证失败，请稍后重试恢复购买。'), findsOneWidget);
+    await _closeDialog(tester);
+  });
+
+  testWidgets('round4 2: restore started before a payment never clears the new order', (
     tester,
   ) async {
     final prevTimeout = aiBillingPurchaseTimeout;
-    aiBillingPurchaseTimeout = const Duration(milliseconds: 20);
+    aiBillingPurchaseTimeout = const Duration(milliseconds: 40);
     addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
 
     final messenger = tester.binding.defaultBinaryMessenger;
     const apple = MethodChannel('keytao/billing/apple');
+    final purchaseWait = Completer<Map<String, dynamic>>();
+    final restoreWait = Completer<List<Map<String, dynamic>>>();
+    final finished = <String>[];
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return const [
+            {'productId': 'apple.lite_monthly', 'price': '¥6.00'},
+            {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+          ];
+        case 'purchase':
+          return purchaseWait.future;
+        case 'restorePurchases':
+          return restoreWait.future;
+        case 'finishTransaction':
+          finished.add('${(call.arguments as Map)['transactionId']}');
+          return null;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    final c = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+    )..activateOnRefresh = false;
+    c.onVerifyApple = (jws, plan) async {
+      if (jws == 'jws-lite-new') throw StateError('lite verify failed');
+    };
+
+    await _pump(tester, c, size: const Size(390, 844));
+    await tester.tap(find.byKey(const ValueKey('ai-plan-lite')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('恢复购买'));
+    await tester.pump();
+
+    purchaseWait.complete({
+      'status': 'purchased',
+      'productId': 'apple.lite_monthly',
+      'transactionId': 'tx-lite-new',
+      'signedTransaction': 'jws-lite-new',
+      'accountToken': 'apple-account',
+    });
+    await tester.pumpAndSettle();
+    expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite-new']);
+
+    restoreWait.complete([
+      {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-pro-old',
+        'signedTransaction': 'jws-pro-old',
+        'accountToken': 'apple-account',
+      },
+    ]);
+    await tester.pumpAndSettle();
+
+    expect(finished, ['tx-pro-old']);
+    expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite-new']);
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsOneWidget);
+    await _closeDialog(tester);
+  });
+
+  testWidgets('round4 3-4: foreign order of A while B is signed in (both channels) + B order behind A', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    for (final (channelName, billingChannel, platform, tokenKey, idKey) in [
+      (
+        'keytao/billing/apple',
+        BillingChannel.appStore,
+        BridgePlatform.ios,
+        'apple',
+        'transactionId',
+      ),
+      (
+        'keytao/billing/google',
+        BillingChannel.googlePlay,
+        BridgePlatform.android,
+        'google',
+        'purchaseToken',
+      ),
+    ]) {
+      final finished = <String>[];
+      var restoreOrders = <Map<String, dynamic>>[];
+      final ch = MethodChannel(channelName);
+      messenger.setMockMethodCallHandler(ch, (call) async {
+        switch (call.method) {
+          case 'loadProducts':
+            return [
+              {'productId': '$tokenKey.pro_monthly', 'price': '¥12.00'},
+            ];
+          case 'restorePurchases':
+            return restoreOrders;
+          case 'finishTransaction':
+          case 'acknowledgePurchase':
+            finished.add('${(call.arguments as Map)[idKey]}');
+            return null;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(ch, null));
+
+      final c = _Controller(
+        channel: billingChannel,
+        platform: platform,
+        status: 'NONE',
+      )
+        ..activateOnRefresh = false
+        ..accountUser = const AccountUserDto(id: 2);
+      c.setStatus('NONE');
+
+      final tokenA = c.storeTokenFor(1, apple: tokenKey == 'apple');
+      final tokenB = c.storeTokenFor(2, apple: tokenKey == 'apple');
+
+      await _pump(
+        tester,
+        c,
+        size: const Size(390, 844),
+        body: SingleChildScrollView(
+          child: AiCurrentPlanCard(controller: c, showUsage: true),
+        ),
+      );
+      c.billingService.listenForUpdates();
+
+      const codec = StandardMethodCodec();
+      final payloadA = {
+        'status': 'purchased',
+        'productId': '$tokenKey.pro_monthly',
+        idKey: 'ord-A-$tokenKey',
+        if (tokenKey == 'apple') 'signedTransaction': 'jws-A',
+        'accountToken': tokenA.toUpperCase(),
+      };
+      await messenger.handlePlatformMessage(
+        channelName,
+        codec.encodeMethodCall(MethodCall('transactionUpdated', payloadA)),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(c.billingEvents, isEmpty, reason: channelName);
+      expect(c.hasUnverifiedStoreOrders, isFalse, reason: channelName);
+      expect(finished, isEmpty, reason: channelName);
+
+      restoreOrders = [payloadA];
+      final host = tester.element(find.byType(Scaffold).first);
+      unawaited(showAiSubscriptionDialog(host, c));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('恢复购买'));
+      await tester.pumpAndSettle();
+      expect(c.billingEvents, isEmpty, reason: channelName);
+      expect(c.hasUnverifiedStoreOrders, isFalse, reason: channelName);
+      expect(finished, isEmpty, reason: channelName);
+      expect(
+        find.text('这些订单属于其他账号，请登录购买时的账号后恢复。'),
+        findsOneWidget,
+        reason: channelName,
+      );
+
+      c.onVerifyApple = (_, _) async => throw StateError('交易与当前账号不匹配');
+      c.onVerifyGoogle = (_, _, _) async => throw StateError('交易与当前账号不匹配');
+      restoreOrders = [
+        {
+          'status': 'purchased',
+          'productId': '$tokenKey.pro_monthly',
+          idKey: 'ord-legacy-$tokenKey',
+          if (tokenKey == 'apple') 'signedTransaction': 'jws-legacy',
+        },
+      ];
+      await tester.tap(find.text('恢复购买'));
+      await tester.pumpAndSettle();
+      expect(c.hasUnverifiedStoreOrders, isFalse, reason: '$channelName legacy');
+      expect(finished, isEmpty, reason: '$channelName legacy');
+      expect(
+        find.text('这些订单属于其他账号，请登录购买时的账号后恢复。'),
+        findsOneWidget,
+        reason: '$channelName legacy',
+      );
+
+      c.onVerifyApple = null;
+      c.onVerifyGoogle = null;
+      restoreOrders = [
+        payloadA,
+        {
+          'status': 'purchased',
+          'productId': '$tokenKey.pro_monthly',
+          idKey: 'ord-B-$tokenKey',
+          if (tokenKey == 'apple') 'signedTransaction': 'jws-B',
+          'accountToken': tokenB.toUpperCase(),
+        },
+      ];
+      await tester.tap(find.text('恢复购买'));
+      await tester.pumpAndSettle();
+      expect(finished, ['ord-B-$tokenKey'], reason: '$channelName B behind A');
+      expect(c.hasUnverifiedStoreOrders, isFalse, reason: channelName);
+      await _closeDialog(tester);
+      c.billingService.dispose();
+    }
+  });
+
+  testWidgets('round4 5: iOS startUpdates re-sent after account change and signed-out order not lost', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    const codec = StandardMethodCodec();
+    var startUpdatesCalls = 0;
+    final unfinished = <Map<String, dynamic>>[
+      {
+        'status': 'purchased',
+        'productId': 'apple.pro_monthly',
+        'transactionId': 'tx-A-handover',
+        'signedTransaction': 'jws-A-handover',
+        'accountToken': 'APPLE-ACCOUNT',
+      },
+    ];
+    final finished = <String>[];
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'startUpdates':
+          startUpdatesCalls++;
+          for (final order in List.of(unfinished)) {
+            scheduleMicrotask(() {
+              unawaited(
+                messenger.handlePlatformMessage(
+                  'keytao/billing/apple',
+                  codec.encodeMethodCall(
+                    MethodCall('transactionUpdated', order),
+                  ),
+                  (_) {},
+                ),
+              );
+            });
+          }
+          return null;
+        case 'finishTransaction':
+          final id = (call.arguments as Map)['transactionId'] as String;
+          finished.add(id);
+          unfinished.removeWhere((o) => o['transactionId'] == id);
+          return null;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    final c = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+      status: 'NONE',
+    )
+      ..activateOnRefresh = false
+      ..accountUser = null
+      ..aiEntitlement = null;
+
+    await _pump(
+      tester,
+      c,
+      body: SingleChildScrollView(
+        child: AiCurrentPlanCard(controller: c, showUsage: true),
+      ),
+    );
+    c.billingService.listenForUpdates();
+
+    await messenger.handlePlatformMessage(
+      'keytao/billing/apple',
+      codec.encodeMethodCall(MethodCall('transactionUpdated', unfinished.first)),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(startUpdatesCalls, 0);
+    expect(finished, isEmpty);
+
+    c.accountUser = const AccountUserDto(id: 2);
+    c.setStatus('NONE');
+    c.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(startUpdatesCalls, 1);
+    expect(c.hasUnverifiedStoreOrders, isFalse);
+    expect(finished, isEmpty);
+
+    c.accountUser = const AccountUserDto(id: 1);
+    c.setStatus('NONE');
+    c.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(startUpdatesCalls, 2);
+    expect(finished, ['tx-A-handover']);
+    expect(c.hasUnverifiedStoreOrders, isFalse);
+    c.billingService.dispose();
+  });
+
+  testWidgets('round4 6: native pre-payment error and storekit_unverified never set lasting unverified state', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+    late PlatformException nextError;
+    messenger.setMockMethodCallHandler(apple, (call) async {
+      switch (call.method) {
+        case 'loadProducts':
+          return const [
+            {'productId': 'apple.pro_monthly', 'price': '¥12.00'},
+          ];
+        case 'purchase':
+          throw nextError;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(apple, null));
+
+    final c = _Controller(
+      channel: BillingChannel.appStore,
+      platform: BridgePlatform.ios,
+    )..activateOnRefresh = false;
+    await _pump(tester, c, size: const Size(390, 844));
+
+    nextError = PlatformException(code: 'storekit', message: '网络不可用');
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pumpAndSettle();
+    expect(c.hasUnverifiedStoreOrders, isFalse);
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
+    expect(find.textContaining('网络不可用'), findsOneWidget);
+
+    nextError = PlatformException(
+      code: 'storekit_unverified',
+      message: 'StoreKit could not verify the transaction locally.',
+    );
+    await tester.tap(find.text('通过 App Store 购买'));
+    await tester.pumpAndSettle();
+    expect(c.hasUnverifiedStoreOrders, isFalse);
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
+    expect(find.textContaining('App Store 本地验签未通过'), findsOneWidget);
+    await _closeDialog(tester);
+  });
+
+  testWidgets('round4 7: rapid open, close, open always yields one purchase window', (
+    tester,
+  ) async {
+    final c = _Controller(status: 'ACTIVE')..activateOnRefresh = false;
+    await _pump(tester, c, body: const Center(child: Text('root')));
+    final host = tester.element(find.byType(Scaffold).first);
+
+    unawaited(showAiSubscriptionDialog(host, c));
+    await tester.pump(const Duration(milliseconds: 60));
+    Navigator.of(host).pop();
+    await tester.pump(const Duration(milliseconds: 40));
+    unawaited(showAiSubscriptionDialog(host, c));
+    unawaited(showAiSubscriptionDialog(host, c));
+    await tester.pump(const Duration(milliseconds: 60));
+    unawaited(showAiSubscriptionDialog(host, c));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AiSubscriptionDialog), findsOneWidget);
+    await _closeDialog(tester);
+    expect(find.byType(AiSubscriptionDialog), findsNothing);
+  });
+
+  testWidgets('round4 walk: 200 fixed-seed walks with foreign orders, overlapping restore & verify-before-finish', (
+    tester,
+  ) async {
+    final prevTimeout = aiBillingPurchaseTimeout;
+    aiBillingPurchaseTimeout = const Duration(milliseconds: 50);
+    addTearDown(() => aiBillingPurchaseTimeout = prevTimeout);
+
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const apple = MethodChannel('keytao/billing/apple');
+
+    final storeUnfinished = <String, ({int owner, String product, String token})>{};
+    final verifiedOnServer = <String>{};
+    final finishedWithoutVerify = <String>[];
     final pendingPurchases = <({
       int account,
       String product,
       Completer<Map<String, dynamic>> completer,
     })>[];
-    var nextRestoreEmpty = false;
-    var nextRestoreFail = false;
+    var restoreShouldFailStore = false;
 
     messenger.setMockMethodCallHandler(apple, (call) async {
       switch (call.method) {
@@ -2861,17 +3379,25 @@ void main() {
           pendingPurchases.add((account: _walkAccount, product: product, completer: comp));
           return comp.future;
         case 'restorePurchases':
-          if (nextRestoreFail) throw StateError('ERR-ACCT-$_walkAccount-restore');
-          if (nextRestoreEmpty) return const <Map<String, dynamic>>[];
-          return const [
-            {
-              'status': 'purchased',
-              'productId': 'apple.pro_monthly',
-              'transactionId': 'tx-walk-restore',
-              'signedTransaction': 'jws-walk-restore',
-            },
+          if (restoreShouldFailStore) {
+            throw StateError('ERR-ACCT-$_walkAccount-restore');
+          }
+          return [
+            for (final e in storeUnfinished.entries)
+              {
+                'status': 'purchased',
+                'productId': e.value.product,
+                'transactionId': e.key,
+                'signedTransaction': 'jws-${e.key}',
+                'accountToken': e.value.token,
+              },
           ];
         case 'finishTransaction':
+          final id = (call.arguments as Map)['transactionId'] as String;
+          if (!verifiedOnServer.contains(id)) {
+            finishedWithoutVerify.add(id);
+          }
+          storeUnfinished.remove(id);
           return null;
         default:
           return null;
@@ -2885,6 +3411,19 @@ void main() {
       status: 'NONE',
     )..activateOnRefresh = false;
 
+    final failIds = <String>{};
+    c.onVerifyApple = (jws, plan) async {
+      final orderId = jws.replaceFirst('jws-', '');
+      final order = storeUnfinished[orderId];
+      if (order != null && order.owner != c.accountUser?.id) {
+        throw StateError('交易与当前账号不匹配');
+      }
+      if (failIds.contains(orderId)) {
+        throw StateError('ERR-ACCT-${c.accountUser?.id}-verify');
+      }
+      verifiedOnServer.add(orderId);
+    };
+
     await _pump(
       tester,
       c,
@@ -2895,19 +3434,30 @@ void main() {
       ),
     );
     final host = tester.element(find.byType(Scaffold).first);
-    final modelUnverified = <int, Set<String>>{1: <String>{}, 2: <String>{}};
+    final knownUnverified = <int, Set<String>>{1: <String>{}, 2: <String>{}};
     var dialogOpen = false;
+    var orderCounter = 0;
 
     void checkInvariant(int walk, int step) {
+      expect(
+        finishedWithoutVerify,
+        isEmpty,
+        reason: 'finished without verification at walk=$walk step=$step',
+      );
       final acct = c.accountUser?.id;
-      final expectedUnverified =
-          acct != null && modelUnverified[acct]!.isNotEmpty;
-      final expectedCount = expectedUnverified ? (dialogOpen ? 2 : 1) : 0;
+      final expectedMine = acct == null ? const <String>{} : knownUnverified[acct]!;
+      final actualMine = c.unverifiedStoreOrdersFor(acct).map((o) => o.orderId).toSet();
+      expect(
+        actualMine,
+        expectedMine,
+        reason:
+            'walk=$walk step=$step acct=$acct store=$storeUnfinished verified=$verifiedOnServer failIds=$failIds',
+      );
+      final expectedCount = expectedMine.isNotEmpty ? (dialogOpen ? 2 : 1) : 0;
       expect(
         find.textContaining('已支付的订单尚未完成验证'),
         findsNWidgets(expectedCount),
-        reason:
-            'walk=$walk step=$step acct=$acct open=$dialogOpen model=$modelUnverified',
+        reason: 'walk=$walk step=$step acct=$acct open=$dialogOpen',
       );
       for (final other in [1, 2]) {
         if (other != acct) {
@@ -2921,12 +3471,9 @@ void main() {
     }
 
     for (var walk = 0; walk < 200; walk++) {
-      final rng = Random(20261227 + walk);
+      final rng = Random(20261228 + walk);
       for (final item in pendingPurchases) {
-        item.completer.complete({
-          'status': 'cancelled',
-          'productId': item.product,
-        });
+        item.completer.complete({'status': 'cancelled', 'productId': item.product});
       }
       pendingPurchases.clear();
       if (dialogOpen) {
@@ -2938,22 +3485,36 @@ void main() {
         }
         dialogOpen = false;
       }
-      c.clearUnverifiedStoreProducts(1);
-      c.clearUnverifiedStoreProducts(2);
-      modelUnverified[1]!.clear();
-      modelUnverified[2]!.clear();
+      for (final acct in [1, 2]) {
+        for (final o in List.of(c.unverifiedStoreOrdersFor(acct))) {
+          c.clearUnverifiedStoreOrder(acct, o.orderId);
+        }
+        knownUnverified[acct]!.clear();
+      }
+      storeUnfinished.clear();
+      verifiedOnServer.clear();
+      failIds.clear();
+      restoreShouldFailStore = false;
       c.accountUser = const AccountUserDto(id: 1);
       _walkAccount = 1;
       c.setStatus('NONE');
-      c.failVerification = false;
       c.claimError = null;
       c.notifyListeners();
       await tester.pump();
 
-      for (var step = 0; step < 5; step++) {
+      if (rng.nextBool()) {
+        final fId = 'foreign-${++orderCounter}';
+        storeUnfinished[fId] = (
+          owner: 2,
+          product: 'apple.pro_monthly',
+          token: c.storeTokenFor(2, apple: true).toUpperCase(),
+        );
+      }
+
+      for (var step = 0; step < 6; step++) {
         final op = rng.nextInt(7);
         switch (op) {
-          case 0: // open or close purchase dialog
+          case 0:
             if (dialogOpen) {
               final panes = find.byType(DialogPane);
               if (panes.evaluate().isNotEmpty) {
@@ -2969,7 +3530,7 @@ void main() {
               dialogOpen =
                   find.byType(AiSubscriptionDialog).evaluate().isNotEmpty;
             }
-          case 1: // switch account (A=1, B=2, none=null)
+          case 1:
             final target = [1, 2, null][rng.nextInt(3)];
             _walkAccount = target ?? 0;
             c.accountUser = target == null ? null : AccountUserDto(id: target);
@@ -2980,7 +3541,7 @@ void main() {
             }
             c.notifyListeners();
             await tester.pump();
-          case 2: // start store purchase if dialog open and enabled
+          case 2:
             if (dialogOpen && c.accountUser != null) {
               final btn = find.descendant(
                 of: find.byType(DialogPane),
@@ -2998,60 +3559,53 @@ void main() {
                 }
               }
             }
-          case 3: // complete a pending purchase (ok, verify fail, cancel, or code 7)
+          case 3:
             if (pendingPurchases.isNotEmpty) {
               final item = pendingPurchases.removeAt(0);
-              final outcomeKind = rng.nextInt(4);
-              if (outcomeKind == 0) {
-                c.failVerification = false;
+              final kind = rng.nextInt(4);
+              if (kind == 0 || kind == 1) {
+                final id = 'ord-${++orderCounter}';
+                final tok = c.storeTokenFor(item.account, apple: true).toUpperCase();
+                storeUnfinished[id] = (
+                  owner: item.account,
+                  product: item.product,
+                  token: tok,
+                );
+                if (kind == 1) failIds.add(id);
                 item.completer.complete({
                   'status': 'purchased',
                   'productId': item.product,
-                  'transactionId': 'tx-$walk-$step',
-                  'signedTransaction': 'jws-$walk-$step',
+                  'transactionId': id,
+                  'signedTransaction': 'jws-$id',
+                  'accountToken': tok,
                 });
-                if (c.accountUser?.id != item.account) {
-                  modelUnverified[item.account]!.add(item.product);
-                } else {
-                  modelUnverified[item.account]!.remove(item.product);
+                if (c.accountUser?.id != item.account || kind == 1) {
+                  knownUnverified[item.account]!.add(id);
                 }
-              } else if (outcomeKind == 1) {
-                c.failVerification = true;
-                c.verifyError = 'ERR-ACCT-${item.account}-verify';
-                item.completer.complete({
-                  'status': 'purchased',
-                  'productId': item.product,
-                  'transactionId': 'tx-$walk-$step',
-                  'signedTransaction': 'jws-$walk-$step',
-                });
-                modelUnverified[item.account]!.add(item.product);
-              } else if (outcomeKind == 2) {
+              } else if (kind == 2) {
                 item.completer.complete({
                   'status': 'cancelled',
                   'productId': item.product,
                 });
               } else {
-                item.completer.complete({
-                  'status': 'error',
-                  'code': 7,
-                  'productId': item.product,
-                });
-                modelUnverified[item.account]!.add(item.product);
+                item.completer.completeError(
+                  PlatformException(code: 'storekit', message: 'offline'),
+                );
               }
-              await tester.pump();
+              for (var i = 0; i < 8; i++) {
+                await tester.pump(const Duration(milliseconds: 1));
+              }
             }
-          case 4: // trigger timeout advance while purchase in flight
+          case 4:
             if (pendingPurchases.isNotEmpty) {
-              await tester.pump(const Duration(milliseconds: 30));
+              await tester.pump(const Duration(milliseconds: 60));
             }
-          case 5: // restore (ok, empty, or fail)
-            if (c.accountUser != null && pendingPurchases.isEmpty) {
+          case 5:
+            if (c.accountUser != null) {
               final acct = c.accountUser!.id;
               _walkAccount = acct;
-              final restoreKind = rng.nextInt(3);
-              nextRestoreEmpty = restoreKind == 0;
-              nextRestoreFail = restoreKind == 2;
-              c.failVerification = false;
+              restoreShouldFailStore = rng.nextInt(4) == 0;
+              if (rng.nextBool()) failIds.clear();
               final scope = dialogOpen
                   ? find.byType(DialogPane)
                   : find.byType(AiCurrentPlanCard);
@@ -3069,13 +3623,24 @@ void main() {
                   .toList();
               if (enabled.isNotEmpty) {
                 enabled.first();
-                await tester.pump();
-                if (!nextRestoreFail) {
-                  modelUnverified[acct]!.clear();
+                for (var i = 0; i < 8; i++) {
+                  await tester.pump(const Duration(milliseconds: 1));
+                }
+                if (!restoreShouldFailStore) {
+                  for (final id in List.of(knownUnverified[acct]!)) {
+                    if (!storeUnfinished.containsKey(id)) {
+                      knownUnverified[acct]!.remove(id);
+                    }
+                  }
+                  for (final e in storeUnfinished.entries) {
+                    if (e.value.owner == acct && failIds.contains(e.key)) {
+                      knownUnverified[acct]!.add(e.key);
+                    }
+                  }
                 }
               }
             }
-          case 6: // trial claim (ok or fail)
+          case 6:
             if (c.accountUser != null && pendingPurchases.isEmpty) {
               final acct = c.accountUser!.id;
               c.claimError = rng.nextBool() ? 'ERR-ACCT-$acct-trial' : null;
@@ -3096,7 +3661,7 @@ void main() {
                   .toList();
               if (enabled.isNotEmpty) {
                 enabled.first();
-                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 1));
               }
               c.claimError = null;
             }
@@ -3105,12 +3670,8 @@ void main() {
       }
     }
 
-    // Drain any remaining pending purchases cleanly before test teardown.
     for (final item in pendingPurchases) {
-      item.completer.complete({
-        'status': 'cancelled',
-        'productId': item.product,
-      });
+      item.completer.complete({'status': 'cancelled', 'productId': item.product});
     }
     pendingPurchases.clear();
     c.accountUser = const AccountUserDto(id: 1);

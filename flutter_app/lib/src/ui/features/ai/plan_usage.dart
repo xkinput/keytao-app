@@ -7,7 +7,7 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'plan_billing_state.dart';
 
-/// Persistent banner derived from [AppController.hasUnverifiedStoreProducts].
+/// Persistent banner derived from [AppController.hasUnverifiedStoreOrders].
 /// Shown in its own slot across the purchase window, AI page card, and 我的.
 class AiUnverifiedPaymentBanner extends StatelessWidget {
   const AiUnverifiedPaymentBanner({super.key, required this.controller});
@@ -16,7 +16,7 @@ class AiUnverifiedPaymentBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!controller.hasUnverifiedStoreProducts) return const SizedBox.shrink();
+    if (!controller.hasUnverifiedStoreOrders) return const SizedBox.shrink();
     final flight = aiBillingFlightOf(controller);
     final busy = flight.action != null || controller.claimingAiTrial;
     return NoticeBanner(

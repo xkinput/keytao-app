@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
-import '../../../billing/billing_service.dart' show StoreBillingService;
+import '../../../billing/billing_service.dart'
+    show StoreBillingService, StoreRestoreReport;
 import '../../components/components.dart';
 
 enum AiBillingAction { trial, buy, restore, web, redeem }
@@ -122,13 +123,54 @@ Future<void> runAiTrialClaim(
   } catch (error) {
     flight.deliver(
       controller,
-      AiBillingOutcome(accountId: account, tone: Tone.error, message: errorText(error)),
+      AiBillingOutcome(
+        accountId: account,
+        tone: Tone.error,
+        message: errorText(error),
+      ),
       preferCard: fromCard,
     );
   } finally {
     if (flight.action == AiBillingAction.trial) flight.action = null;
     flight.notify();
   }
+}
+
+AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport report) {
+  if (report.restored > 0 && report.failed == 0) {
+    return AiBillingOutcome(
+      accountId: account,
+      tone: Tone.accent,
+      message: '购买已恢复。',
+      isToast: true,
+    );
+  }
+  if (report.restored > 0 && report.failed > 0) {
+    return AiBillingOutcome(
+      accountId: account,
+      tone: Tone.error,
+      message: '已恢复 ${report.restored} 笔订单，另有 ${report.failed} 笔验证失败，请稍后重试恢复购买。',
+    );
+  }
+  if (report.failed > 0) {
+    return AiBillingOutcome(
+      accountId: account,
+      tone: Tone.error,
+      message: '有 ${report.failed} 笔订单验证失败，请稍后重试恢复购买。',
+    );
+  }
+  if (report.foreign > 0) {
+    return AiBillingOutcome(
+      accountId: account,
+      tone: Tone.accent,
+      message: '这些订单属于其他账号，请登录购买时的账号后恢复。',
+    );
+  }
+  return AiBillingOutcome(
+    accountId: account,
+    tone: Tone.accent,
+    message: '没有可恢复的购买。',
+  );
 }
 
 Future<void> runAiStoreRestore(AppController controller) async {
@@ -160,21 +202,16 @@ Future<void> runAiStoreRestore(AppController controller) async {
     flight.notify();
   });
   try {
-    final count = await store.restorePurchases();
-    controller.clearUnverifiedStoreProducts(account);
+    final report = await store.restorePurchasesDetailed();
+    flight.deliver(controller, _restoreOutcome(account, report));
+  } catch (error) {
     flight.deliver(
       controller,
       AiBillingOutcome(
         accountId: account,
-        tone: Tone.accent,
-        message: count == 0 ? '没有可恢复的购买。' : '购买已恢复。',
-        isToast: count > 0,
+        tone: Tone.error,
+        message: errorText(error),
       ),
-    );
-  } catch (error) {
-    flight.deliver(
-      controller,
-      AiBillingOutcome(accountId: account, tone: Tone.error, message: errorText(error)),
     );
   } finally {
     timer.cancel();

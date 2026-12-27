@@ -196,7 +196,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
               ),
           ];
 
-          final unverifiedBanner = c.hasUnverifiedStoreProducts
+          final unverifiedBanner = c.hasUnverifiedStoreOrders
               ? AiUnverifiedPaymentBanner(controller: c)
               : null;
 

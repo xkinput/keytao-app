@@ -5210,35 +5210,65 @@ class AppController extends ChangeNotifier {
   DateTime? _lastAiResumeRefreshAt;
   bool _claimingAiTrial = false;
   Future<void>? _claimAiTrialFlight;
-  final Map<Object, Set<String>> _unverifiedStoreProducts = {};
+  int _unverifiedOrderSeq = 0;
+  final Map<Object, Map<String, UnverifiedStoreOrder>> _unverifiedStoreOrders =
+      {};
 
   bool get pendingWebBillingSync => _pendingWebBillingSync;
   bool get claimingAiTrial => _claimingAiTrial;
+  int get unverifiedOrderSeq => _unverifiedOrderSeq;
 
-  Set<String> unverifiedStoreProductsFor(Object? accountId) => accountId == null
-      ? const <String>{}
-      : Set<String>.unmodifiable(
-          _unverifiedStoreProducts[accountId] ?? const <String>{},
-        );
+  List<UnverifiedStoreOrder> unverifiedStoreOrdersFor(Object? accountId) =>
+      accountId == null
+          ? const <UnverifiedStoreOrder>[]
+          : List.unmodifiable(
+              _unverifiedStoreOrders[accountId]?.values ??
+                  const <UnverifiedStoreOrder>[],
+            );
 
-  bool get hasUnverifiedStoreProducts =>
-      unverifiedStoreProductsFor(accountUser?.id).isNotEmpty;
+  bool get hasUnverifiedStoreOrders =>
+      unverifiedStoreOrdersFor(accountUser?.id).isNotEmpty;
 
-  void markUnverifiedStoreProduct(Object? accountId, String product) {
-    if (accountId == null || product.isEmpty) return;
-    final set = _unverifiedStoreProducts.putIfAbsent(accountId, () => {});
-    if (set.add(product)) _changed();
+  void markUnverifiedStoreOrder(
+    Object? accountId, {
+    required String orderId,
+    required String productId,
+  }) {
+    if (accountId == null || orderId.isEmpty) return;
+    final orders = _unverifiedStoreOrders.putIfAbsent(accountId, () => {});
+    if (orders.containsKey(orderId)) return;
+    orders[orderId] = UnverifiedStoreOrder(
+      orderId: orderId,
+      productId: productId,
+      enteredSeq: ++_unverifiedOrderSeq,
+    );
+    _changed();
   }
 
-  void clearUnverifiedStoreProducts(Object? accountId, {String? product}) {
+  void clearUnverifiedStoreOrder(Object? accountId, String orderId) {
+    if (accountId == null || orderId.isEmpty) return;
+    final orders = _unverifiedStoreOrders[accountId];
+    if (orders == null || orders.remove(orderId) == null) return;
+    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
+    _changed();
+  }
+
+  void reconcileUnverifiedStoreOrders(
+    Object? accountId, {
+    required int restoreStartedSeq,
+    required Set<String> returnedOrderIds,
+  }) {
     if (accountId == null) return;
-    final changed = product == null
-        ? _unverifiedStoreProducts.remove(accountId) != null
-        : (_unverifiedStoreProducts[accountId]?.remove(product) ?? false);
-    if (_unverifiedStoreProducts[accountId]?.isEmpty ?? false) {
-      _unverifiedStoreProducts.remove(accountId);
-    }
-    if (changed) _changed();
+    final orders = _unverifiedStoreOrders[accountId];
+    if (orders == null || orders.isEmpty) return;
+    final before = orders.length;
+    orders.removeWhere(
+      (id, order) =>
+          order.enteredSeq <= restoreStartedSeq &&
+          !returnedOrderIds.contains(id),
+    );
+    if (orders.isEmpty) _unverifiedStoreOrders.remove(accountId);
+    if (orders.length != before) _changed();
   }
 
   void markPendingWebBillingSync() {
@@ -5326,47 +5356,17 @@ class AppController extends ChangeNotifier {
   Future<void> submitAiPayerNote(String orderNo, String note) =>
       core.submitBillingPayerNote(orderNo: orderNo, note: note);
 
-  String storeProductKey(String planSlug, String productField) {
-    for (final plan in aiEntitlement?.plans ?? const <Map<String, dynamic>>[]) {
-      if (plan['slug'] == planSlug && plan[productField] is String) {
-        return plan[productField] as String;
-      }
-    }
-    return planSlug.isNotEmpty ? planSlug : productField;
-  }
-
-  Future<void> trackStoreVerification(
-    String product,
-    Future<void> Function() verify,
-  ) async {
-    final accountId = accountUser?.id;
-    markUnverifiedStoreProduct(accountId, product);
-    await verify();
-    clearUnverifiedStoreProducts(accountId, product: product);
-  }
-
   Future<void> verifyApplePurchase(String signedTransaction, String plan) =>
-      trackStoreVerification(
-        storeProductKey(plan, 'appleProductId'),
-        () => core.verifyAppleIap(
-          signedTransaction: signedTransaction,
-          planSlug: plan,
-        ),
-      );
+      core.verifyAppleIap(signedTransaction: signedTransaction, planSlug: plan);
 
   Future<void> verifyGooglePurchase(
     String token,
     String productId,
     String plan,
-  ) => trackStoreVerification(
-    productId.isNotEmpty
-        ? productId
-        : storeProductKey(plan, 'googleProductId'),
-    () => core.verifyGooglePlayPurchase(
-      purchaseToken: token,
-      productId: productId,
-      planSlug: plan,
-    ),
+  ) => core.verifyGooglePlayPurchase(
+    purchaseToken: token,
+    productId: productId,
+    planSlug: plan,
   );
 
   Future<void> _refreshAccountProfileSilently() async {

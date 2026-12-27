@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -20,6 +21,7 @@ const _receiptIcon = IconData(0xedfd, fontFamily: 'KeyTaoIcons');
 Future<void>? _activeDialog;
 NavigatorState? _activeNavigator;
 ModalRoute<dynamic>? _activePurchaseRoute;
+bool _openingPurchaseDialog = false;
 
 Route<dynamic>? _topRoute(NavigatorState navigator) {
   Route<dynamic>? top;
@@ -57,21 +59,37 @@ void _closeRouteOnly(NavigatorState navigator, ModalRoute<dynamic>? route) {
   }
 }
 
-/// Opens the AI plan purchase window. Closes only 我的, the login dialog,
-/// menus, and any older purchase window; any other dialog or form stays intact
-/// with its text and the purchase window opens above it.
+/// Opens the AI plan purchase window. Single-flight across rapid open/close
+/// calls. Closes only 我的, the login dialog, menus, and any older purchase
+/// window; any other dialog or form stays intact with its text and the
+/// purchase window opens above it.
 Future<void> showAiSubscriptionDialog(
   BuildContext context,
   AppController controller, {
   AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
 }) {
+  if (_openingPurchaseDialog && _activeDialog != null) {
+    return _activeDialog!;
+  }
   if (_activeDialog case final active?
       when _activeNavigator?.mounted == true &&
-          (_activePurchaseRoute?.isCurrent ?? true)) {
+          _activePurchaseRoute != null &&
+          _activePurchaseRoute!.isActive &&
+          _activePurchaseRoute!.isCurrent) {
     return active;
   }
   final navigator = Navigator.of(context);
-  final future = _openSubscriptionDialog(navigator, controller, reason);
+  final oldNavigator = _activeNavigator;
+  final oldRoute = _activePurchaseRoute;
+  _openingPurchaseDialog = true;
+  _activePurchaseRoute = null;
+  final future = _openSubscriptionDialog(
+    navigator,
+    controller,
+    reason,
+    oldNavigator: oldNavigator,
+    oldRoute: oldRoute,
+  );
   _activeDialog = future;
   _activeNavigator = navigator;
   return future.whenComplete(() {
@@ -79,6 +97,7 @@ Future<void> showAiSubscriptionDialog(
       _activeDialog = null;
       _activeNavigator = null;
       _activePurchaseRoute = null;
+      _openingPurchaseDialog = false;
     }
   });
 }
@@ -86,26 +105,32 @@ Future<void> showAiSubscriptionDialog(
 Future<void> _openSubscriptionDialog(
   NavigatorState navigator,
   AppController controller,
-  AiSubscriptionEntryReason reason,
-) async {
-  closeAccountDialogIfOpen();
-  if (_activeNavigator case final oldNav? when oldNav.mounted) {
-    _closeRouteOnly(oldNav, _activePurchaseRoute);
+  AiSubscriptionEntryReason reason, {
+  NavigatorState? oldNavigator,
+  ModalRoute<dynamic>? oldRoute,
+}) async {
+  try {
+    closeAccountDialogIfOpen();
+    if (oldNavigator != null && oldNavigator.mounted) {
+      _closeRouteOnly(oldNavigator, oldRoute);
+    }
+    while (navigator.mounted) {
+      final top = _topRoute(navigator);
+      if (top == null || !_isMenuPopupRoute(top)) break;
+      navigator.pop();
+      if (!navigator.mounted || identical(_topRoute(navigator), top)) break;
+    }
+    if (!navigator.mounted || !navigator.context.mounted) return;
+    unawaited(controller.refreshAiEntitlement());
+    await showAppDialog<void>(
+      navigator.context,
+      large: true,
+      builder: (context) =>
+          AiSubscriptionDialog(controller: controller, entryReason: reason),
+    );
+  } finally {
+    _openingPurchaseDialog = false;
   }
-  while (navigator.mounted) {
-    final top = _topRoute(navigator);
-    if (top == null || !_isMenuPopupRoute(top)) break;
-    navigator.pop();
-    if (!navigator.mounted || identical(_topRoute(navigator), top)) break;
-  }
-  if (!navigator.mounted || !navigator.context.mounted) return;
-  unawaited(controller.refreshAiEntitlement());
-  await showAppDialog<void>(
-    navigator.context,
-    large: true,
-    builder: (context) =>
-        AiSubscriptionDialog(controller: controller, entryReason: reason),
-  );
 }
 
 class AiSubscriptionDialog extends StatefulWidget {
@@ -174,7 +199,10 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final route = ModalRoute.of(context);
-    if (route != null) _activePurchaseRoute = route;
+    if (route != null && route.isActive) {
+      _activePurchaseRoute = route;
+      _openingPurchaseDialog = false;
+    }
   }
 
   @override
@@ -351,6 +379,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     flight.notify();
 
     var timedOut = false;
+    var triggerRestoreForAlreadyOwned = false;
     final timer = Timer(aiBillingPurchaseTimeout, () {
       timedOut = true;
       if (flight.action == AiBillingAction.buy) {
@@ -373,64 +402,68 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
       final status = result['status'];
       final code = result['code'];
       if (status == 'error' && (code == 7 || code == '7')) {
-        c.markUnverifiedStoreProduct(startAccount, product);
-        if (startAccount == c.accountUser?.id &&
-            (!mounted || !isBillingRouteActive(context))) {
-          c.showToast('已支付的订单尚未完成验证，请点击「恢复购买」同步额度。');
+        triggerRestoreForAlreadyOwned = true;
+      } else {
+        switch (status) {
+          case 'purchased':
+            flight.deliver(
+              c,
+              AiBillingOutcome(
+                accountId: startAccount,
+                tone: Tone.accent,
+                message: '订阅已同步。',
+                isToast: true,
+              ),
+            );
+          case 'pending':
+            flight.deliver(
+              c,
+              AiBillingOutcome(
+                accountId: startAccount,
+                tone: Tone.accent,
+                message: '购买等待确认。',
+              ),
+            );
+          case 'cancelled':
+            flight.deliver(
+              c,
+              AiBillingOutcome(
+                accountId: startAccount,
+                tone: Tone.accent,
+                message: '购买已取消。',
+              ),
+            );
+          default:
+            flight.deliver(
+              c,
+              AiBillingOutcome(
+                accountId: startAccount,
+                tone: Tone.error,
+                message: '应用商店购买失败，请重试。',
+              ),
+            );
         }
-        return;
-      }
-      switch (status) {
-        case 'purchased':
-          c.clearUnverifiedStoreProducts(startAccount, product: product);
-          flight.deliver(
-            c,
-            AiBillingOutcome(
-              accountId: startAccount,
-              tone: Tone.accent,
-              message: '订阅已同步。',
-              isToast: true,
-            ),
-          );
-        case 'pending':
-          flight.deliver(
-            c,
-            AiBillingOutcome(
-              accountId: startAccount,
-              tone: Tone.accent,
-              message: '购买等待确认。',
-            ),
-          );
-        case 'cancelled':
-          flight.deliver(
-            c,
-            AiBillingOutcome(
-              accountId: startAccount,
-              tone: Tone.accent,
-              message: '购买已取消。',
-            ),
-          );
-        default:
-          flight.deliver(
-            c,
-            AiBillingOutcome(
-              accountId: startAccount,
-              tone: Tone.error,
-              message: '应用商店购买失败，请重试。',
-            ),
-          );
       }
     } catch (error) {
       timer.cancel();
+      if (error is PlatformException && error.code == 'storekit_unverified') {
+        flight.deliver(
+          c,
+          AiBillingOutcome(
+            accountId: startAccount,
+            tone: Tone.error,
+            message: 'App Store 本地验签未通过，暂无法确认该笔交易，请稍后重试或点击「恢复购买」。',
+          ),
+        );
+        return;
+      }
       final raw = errorText(error);
       final isAccountSwitch = raw.contains('账号已切换，请恢复购买');
-      final isKnownPrePurchase =
-          raw.contains('当前账号无法使用应用商店支付') ||
-          raw.contains('应用商店未返回购买结果');
-      if (!isKnownPrePurchase) {
-        c.markUnverifiedStoreProduct(startAccount, product);
-      }
-      final message = isAccountSwitch || isKnownPrePurchase || raw.contains('恢复购买')
+      final hasOrder =
+          startAccount != null &&
+          c.unverifiedStoreOrdersFor(startAccount).isNotEmpty;
+      final message =
+          !hasOrder || isAccountSwitch || raw.contains('恢复购买')
           ? raw
           : '$raw 如已完成扣款，请点击「恢复购买」或稍后刷新额度。';
       flight.deliver(
@@ -449,6 +482,13 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
         flight.action = null;
       }
       flight.notify();
+    }
+
+    if (triggerRestoreForAlreadyOwned) {
+      if (mounted && _notice != null) setState(() => _notice = null);
+      if (startAccount == c.accountUser?.id) {
+        await runAiStoreRestore(c);
+      }
     }
   }
 
@@ -729,7 +769,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   subtitle,
                   style: AppType.body.copyWith(color: palette.muted),
                 ),
-                if (c.hasUnverifiedStoreProducts)
+                if (c.hasUnverifiedStoreOrders)
                   AiUnverifiedPaymentBanner(controller: c),
                 if (_catalogError case final err?)
                   NoticeBanner(tone: Tone.error, title: err),
