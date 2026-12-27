@@ -467,7 +467,7 @@ void main() {
     expect(c.actions, ['traditional:1', 'charset:1']);
   });
 
-  testWidgets('switches that do not fit side by side open a list', (
+  testWidgets('switches that do not fit side by side take more lines', (
     tester,
   ) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.5;
@@ -475,14 +475,15 @@ void main() {
     final c = _Controller(BridgePlatform.ios);
     addTearDown(c.dispose);
     await _pump(tester, c, size: const Size(320, 9000));
-    await tester.tap(
-      find.descendant(
-        of: find.byType(SchemaSwitchesSection),
-        matching: find.text('常用字'),
-      ),
+    Finder option(String name) => find.descendant(
+      of: find.byType(SchemaSwitchesSection),
+      matching: segment(name),
     );
-    await settle(tester);
-    await tester.tap(find.text('全部汉字').last);
+    expect(
+      tester.getCenter(option('全部汉字')).dy,
+      greaterThan(tester.getCenter(option('常用字')).dy),
+    );
+    await tester.tap(option('全部汉字'));
     await settle(tester);
     expect(c.actions, ['charset:2']);
   });
@@ -512,12 +513,11 @@ void main() {
         expect(version.size!.height, greaterThanOrEqualTo(height));
       }
 
-      // The field is 44 high on both.
       final field = tester.getRect(
         find.byKey(const ValueKey('workbench-trial-input')),
       );
-      expect(field.height, 44);
-      await tester.tapAt(field.center - Offset(0, height / 2 - .5));
+      expect(field.height, height);
+      await tester.tapAt(field.topCenter + const Offset(0, .5));
       await settle(tester);
       expect(tester.testTextInput.isVisible, isTrue);
     });

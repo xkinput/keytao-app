@@ -11,7 +11,6 @@ import '../../components/components.dart';
 import '../library/cloud_transfer.dart';
 import 'add_scheme.dart';
 import 'addon_view.dart';
-import 'menu_button.dart';
 import 'model_shelf.dart';
 import 'package_view.dart';
 import 'schema_selection.dart';
@@ -239,13 +238,19 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     final c = _c;
     final source = downloadSources[c.source] ?? c.source;
     return [
-      MenuButton(
-        short ? source : '来源 · $source',
+      AppMenu(
         key: const ValueKey('scheme-source'),
-        semanticsLabel: '下载来源，$source',
-        rank: ButtonRank.ghost,
-        iconEnd: AppIcons.chevronDown,
-        enabled: !c.busyOutsideDeployment,
+        trigger:
+            (context, {required open, required toggle, required focusNode}) =>
+                AppButton(
+                  short ? source : '来源 · $source',
+                  semanticsLabel: '下载来源，$source',
+                  rank: ButtonRank.ghost,
+                  iconEnd: AppIcons.chevronDown,
+                  focusNode: focusNode,
+                  expanded: open,
+                  onPress: c.busyOutsideDeployment ? null : toggle,
+                ),
         groups: [
           [
             for (final entry in downloadSources.entries)

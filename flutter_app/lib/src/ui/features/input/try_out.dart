@@ -5,7 +5,6 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../candidate_panel_preview.dart';
 import '../../components/components.dart';
-import '../../components/controls.dart' show touchSlop;
 import '../../system_font_picker.dart';
 import '../../widgets.dart' show SchemaLogo;
 
@@ -20,11 +19,9 @@ class TryOut extends StatefulWidget {
 
 class _TryOutState extends State<TryOut> {
   final _text = TextEditingController();
-  final _focus = FocusNode();
 
   @override
   void dispose() {
-    _focus.dispose();
     _text.dispose();
     super.dispose();
   }
@@ -38,31 +35,18 @@ class _TryOutState extends State<TryOut> {
         stage != null &&
         !widget.controller.isMobile &&
         WidthClass.of(context) >= WidthClass.expanded;
-    // Fields have no room of their own to touch, buttons do.
-    final field = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      excludeFromSemantics: true,
-      onTap: _focus.requestFocus,
-      child: Padding(
-        padding: touchSlop(context),
-        child: AppTextField(
-          key: const ValueKey('workbench-trial-input'),
-          label: title,
-          hideLabel: true,
-          placeholder: AppStrings.testInput,
-          // ponytail: as many lines as the stage is high, which can miss it by
-          // less than one. Needs a height for AppTextField.
-          lines: beside
-              ? (PreviewStage.candidateHeight - 2 * AppSpace.s8 - 2) ~/
-                    MediaQuery.textScalerOf(context).scale(20)
-              : AppDensity.of(context).isTouch
-              ? 1
-              : 3,
-          controller: _text,
-          focusNode: _focus,
-        ),
-      ),
+    final input = AppTextField(
+      key: const ValueKey('workbench-trial-input'),
+      label: title,
+      hideLabel: true,
+      placeholder: AppStrings.testInput,
+      expands: beside,
+      lines: AppDensity.of(context).isTouch ? 1 : 3,
+      controller: _text,
     );
+    final field = beside
+        ? SizedBox(height: PreviewStage.candidateHeight, child: input)
+        : input;
     return PageSection(
       key: const ValueKey('workbench-trial-card'),
       title: title,

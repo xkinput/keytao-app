@@ -4,7 +4,6 @@ import '../../../app/controller.dart';
 import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
-import 'choice_lines.dart';
 
 /// 从 Git 添加方案. With [existing] it starts from that source; when the scheme
 /// is installed it changes where it comes from.
@@ -155,13 +154,25 @@ class _GitSchemeState extends State<_GitScheme> {
             'https://github.com/owner/repo 或 Gitee 链接',
             keyboardType: TextInputType.url,
           ),
-          FittingChoice<String>(
-            key: const ValueKey('git-scheme-mode'),
-            label: '下载方式',
-            showLabel: true,
-            options: const {'release': 'Release 发布包', 'branch': '仓库分支 Archive'},
-            value: _mode,
-            onChanged: busy ? null : (value) => setState(() => _mode = value),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s4,
+            children: [
+              const ExcludeSemantics(child: Text('下载方式', style: AppType.label)),
+              Segmented<String>(
+                key: const ValueKey('git-scheme-mode'),
+                label: '下载方式',
+                full: true,
+                options: const {
+                  'release': 'Release 发布包',
+                  'branch': '仓库分支 Archive',
+                },
+                value: _mode,
+                onChanged: busy
+                    ? null
+                    : (value) => setState(() => _mode = value),
+              ),
+            ],
           ),
           if (_mode == 'release')
             _field(

@@ -7,7 +7,6 @@ import '../../../app/options.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'git_scheme.dart';
-import 'menu_button.dart';
 import 'package_orphans.dart';
 import 'schema_selection.dart';
 
@@ -157,10 +156,21 @@ void showLocalImport(
             onPress: () => start(dialog),
           )
         else
-          MenuButton(
-            '去选择',
+          AppMenu(
             key: sourceKey,
-            rank: ButtonRank.primary,
+            trigger:
+                (
+                  context, {
+                  required open,
+                  required toggle,
+                  required focusNode,
+                }) => AppButton(
+                  '去选择',
+                  rank: ButtonRank.primary,
+                  focusNode: focusNode,
+                  expanded: open,
+                  onPress: toggle,
+                ),
             groups: [
               [
                 MenuEntry(

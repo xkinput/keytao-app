@@ -5,7 +5,6 @@ import '../../../app/strings.dart';
 import '../../../rust/api/core.dart' show GrammarModelItemDto;
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'menu_button.dart';
 import 'scheme_card.dart' show VariantMenu, lineHasRoom;
 import 'scheme_view.dart';
 
@@ -55,11 +54,21 @@ class _ModelShelfState extends State<ModelShelf> {
       title: AppStrings.grammarModelMenu,
       trailing: [
         if (!c.prefersLibjd && widget.packageKeys.isNotEmpty)
-          MenuButton(
-            '按方案设置',
+          AppMenu(
             key: const ValueKey('model-shelf-settings'),
-            icon: AppIcons.adjustmentsHorizontal,
-            enabled: !c.busyOutsideDeployment,
+            trigger:
+                (
+                  context, {
+                  required open,
+                  required toggle,
+                  required focusNode,
+                }) => AppButton(
+                  '按方案设置',
+                  icon: AppIcons.adjustmentsHorizontal,
+                  focusNode: focusNode,
+                  expanded: open,
+                  onPress: c.busyOutsideDeployment ? null : toggle,
+                ),
             groups: [
               [
                 for (final key in widget.packageKeys)

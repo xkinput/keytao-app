@@ -1,4 +1,3 @@
-import 'package:forui/forui.dart' show FTooltipGroup;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -428,35 +427,37 @@ class _PackageMenuState extends State<_PackageMenu> {
         AppDensity.of(context).isTouch &&
         WidthClass.of(context) == WidthClass.compact;
     if (sheet) _toggle = _openSheet;
-    // A slow touch opens the menu instead of the name of its button.
-    return FTooltipGroup(
-      longPress: false,
-      child: GestureDetector(
-        onSecondaryTap: () => _toggle?.call(),
-        child: widget.builder(
-          context,
-          sheet
-              ? AppIconButton(AppIcons.dots, label: _label, onPress: _openSheet)
-              : AppMenu(
-                  groups: widget.groups,
-                  trigger:
-                      (
-                        context, {
-                        required open,
-                        required toggle,
-                        required focusNode,
-                      }) {
-                        _toggle = toggle;
-                        return AppIconButton(
-                          AppIcons.dots,
-                          label: _label,
-                          expanded: open,
-                          focusNode: focusNode,
-                          onPress: toggle,
-                        );
-                      },
-                ),
-        ),
+    return GestureDetector(
+      onSecondaryTap: () => _toggle?.call(),
+      child: widget.builder(
+        context,
+        sheet
+            ? AppIconButton(
+                AppIcons.dots,
+                label: _label,
+                // A slow touch opens it too.
+                expanded: false,
+                onPress: _openSheet,
+              )
+            : AppMenu(
+                groups: widget.groups,
+                trigger:
+                    (
+                      context, {
+                      required open,
+                      required toggle,
+                      required focusNode,
+                    }) {
+                      _toggle = toggle;
+                      return AppIconButton(
+                        AppIcons.dots,
+                        label: _label,
+                        expanded: open,
+                        focusNode: focusNode,
+                        onPress: toggle,
+                      );
+                    },
+              ),
       ),
     );
   }

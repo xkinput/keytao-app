@@ -4,7 +4,6 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import 'choice_lines.dart';
 import 'status_line.dart';
 
 /// The deployed scheme's own switches.
@@ -61,13 +60,25 @@ class SchemaSwitchesSection extends StatelessWidget {
 
   Widget _choice(SchemaSwitchDto entry) {
     void save(int value) => controller.saveSchemaSwitch(entry, value);
-    return FittingChoice(
-      label: entry.states.join(' / '),
-      options: {
-        for (final (index, state) in entry.states.indexed) index: state,
-      },
-      value: entry.value,
-      onChanged: controller.busy ? null : save,
-    );
+    final label = entry.states.join(' / ');
+    final options = {
+      for (final (index, state) in entry.states.indexed) index: state,
+    };
+    final onChanged = controller.busy ? null : save;
+    return options.length > 4
+        ? AppSelect(
+            label: label,
+            showLabel: true,
+            options: options,
+            value: entry.value,
+            onChanged: onChanged,
+          )
+        : Segmented(
+            label: label,
+            full: true,
+            options: options,
+            value: entry.value,
+            onChanged: onChanged,
+          );
   }
 }
