@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../components/controls.dart' show touchSlop;
 import '../../mobile_keyboard_preview.dart';
 import '../../shell_frame.dart' show LeaveGuard, openSubPage;
 import 'editor_parts.dart';
@@ -267,6 +270,14 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
         _rows(),
       ],
     );
+    final errorBanner = switch (_error) {
+      null => null,
+      final error => NoticeBanner(
+        tone: Tone.error,
+        title: error,
+        onDismiss: () => setState(() => _error = null),
+      ),
+    };
     return LeaveGuard(
       dirty: () => _dirty || _saving,
       ask: () async =>
@@ -275,6 +286,7 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
         key: const ValueKey('mobile-toolbar-editor-page'),
         title: '候选工具栏设置',
         onBack: () => Navigator.maybePop(context),
+        gap: phone ? AppSpace.s16 : AppSpace.s24,
         actions: [
           AppButton(
             '保存',
@@ -284,37 +296,37 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
             onPress: _dirty ? _save : null,
           ),
         ],
-        banner: switch (_error) {
-          null => null,
-          final error => NoticeBanner(
-            tone: Tone.error,
-            title: error,
-            onDismiss: () => setState(() => _error = null),
-          ),
-        },
+        banner: wide ? null : errorBanner,
         sticky: wide ? null : stage,
         sliver: !wide
             ? list
-            : SliverCrossAxisGroup(
+            : SliverMainAxisGroup(
                 slivers: [
-                  // Stays while the list scrolls.
-                  PinnedHeaderSliver(
-                    child: Padding(
-                      // Between it and the header of the page.
-                      padding: const EdgeInsets.only(top: AppSpace.s8),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: AppSpace.s24,
-                        children: [stage, presets],
-                      ),
+                  if (errorBanner != null)
+                    SliverPadding(
+                      padding: const EdgeInsets.only(bottom: AppSpace.s16),
+                      sliver: SliverToBoxAdapter(child: errorBanner),
                     ),
+                  SliverCrossAxisGroup(
+                    slivers: [
+                      // Stays while the list scrolls.
+                      PinnedHeaderSliver(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: AppSpace.s32,
+                          children: [stage, presets],
+                        ),
+                      ),
+                      SliverConstrainedCrossAxis(
+                        maxExtent: width.gutter,
+                        sliver: const SliverToBoxAdapter(
+                          child: SizedBox.shrink(),
+                        ),
+                      ),
+                      list,
+                    ],
                   ),
-                  SliverConstrainedCrossAxis(
-                    maxExtent: width.gutter,
-                    sliver: const SliverToBoxAdapter(child: SizedBox.shrink()),
-                  ),
-                  list,
                 ],
               ),
         children: [if (!wide && !phone) presets],
@@ -332,25 +344,29 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
         highlight: palette.highlight,
         radius: AppRadius.lg,
       ),
-      sliver: SliverReorderableList(
-        itemCount: _buttons.length,
-        onReorderItem: _move,
-        proxyDecorator: (child, _, _) => Container(
-          decoration: AppDecoration(
-            color: palette.surface,
-            border: palette.line,
-            shadows: palette.shadowFloat,
-            radius: AppRadius.lg,
+      sliver: SliverPadding(
+        padding: const EdgeInsets.all(AppDecoration.borderWidth),
+        sliver: SliverReorderableList(
+          itemCount: _buttons.length,
+          onReorderItem: _move,
+          proxyDecorator: (child, _, _) => Container(
+            decoration: AppDecoration(
+              color: palette.surface,
+              border: palette.line,
+              shadows: palette.shadowFloat,
+              radius: AppRadius.lg,
+            ),
+            child: child,
           ),
-          child: child,
+          itemBuilder: _row,
         ),
-        itemBuilder: _row,
       ),
     );
   }
 
   Widget _row(BuildContext context, int index) {
     final palette = AppPalette.of(context);
+    final slop = touchSlop(context).left;
     final button = _buttons[index];
     final id = idOf(button), name = toolbarName(button);
     final open = _open == id;
@@ -359,19 +375,13 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (index > 0)
-          Container(
-            height: 1,
-            margin: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
-            color: palette.line,
-          ),
+        if (index > 0) Container(height: 1, color: palette.line),
         Padding(
-          padding: const EdgeInsets.only(
-            left: AppSpace.s4,
+          padding: EdgeInsets.only(
+            left: math.max(0.0, AppSpace.s4 - slop),
             right: AppSpace.s16,
           ),
           child: Row(
-            spacing: AppSpace.s8,
             children: [
               _grip(index, id, name),
               Expanded(
@@ -461,7 +471,7 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s12,
+        spacing: AppSpace.s16,
         children: [
           DraftField(
             scope: 'toolbar-label-$id',
@@ -545,9 +555,15 @@ class _RowButton extends StatelessWidget {
       builder: (context, state) {
         final palette = AppPalette.of(context);
         final density = AppDensity.of(context);
+        final slop = touchSlop(context).left;
         return Container(
           constraints: BoxConstraints(minHeight: density.rowTall),
-          padding: const EdgeInsets.symmetric(vertical: AppSpace.s4),
+          padding: EdgeInsets.fromLTRB(
+            math.max(0.0, AppSpace.s4 - slop),
+            AppSpace.s4,
+            AppSpace.s12,
+            AppSpace.s4,
+          ),
           child: Row(
             spacing: AppSpace.s12,
             children: [
@@ -566,9 +582,7 @@ class _RowButton extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: density.labelStyle.copyWith(
-                        color: isShown(button)
-                            ? palette.ink
-                            : palette.unselected,
+                        color: isShown(button) ? palette.ink : palette.muted,
                       ),
                     ),
                     if (detail != null)
