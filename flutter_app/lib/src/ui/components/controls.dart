@@ -132,6 +132,136 @@ EdgeInsets touchSlop(BuildContext context) =>
     ? const EdgeInsets.all(2)
     : EdgeInsets.zero;
 
+/// Implemented by controls that add [touchSlop] around their drawn box on
+/// Android so containers can absorb it from one shared helper.
+abstract interface class SlopControl {
+  /// Whether the control carries touch slop on its left and right edges too.
+  bool get horizontalSlop;
+}
+
+/// The Android touch margin [widget] adds around its drawn box.
+EdgeInsets controlSlop(BuildContext context, Widget widget) {
+  final slop = touchSlop(context).top;
+  if (slop == 0) return EdgeInsets.zero;
+  if (widget case final SlopControl control) {
+    return control.horizontalSlop
+        ? EdgeInsets.all(slop)
+        : EdgeInsets.symmetric(vertical: slop);
+  }
+  if (widget is SingleChildRenderObjectWidget && widget.child != null) {
+    return controlSlop(context, widget.child!);
+  }
+  return EdgeInsets.zero;
+}
+
+/// The largest vertical touch slop among [children].
+double rowSlop(BuildContext context, Iterable<Widget> children) {
+  var slop = 0.0;
+  for (final child in children) {
+    slop = math.max(slop, controlSlop(context, child).top);
+  }
+  return slop;
+}
+
+/// Trims [inset] of Android touch slop from [child]'s reported layout box while
+/// keeping [child] laid out at its full touch size.
+class TouchTrim extends SingleChildRenderObjectWidget {
+  const TouchTrim({super.key, required this.inset, required super.child});
+  final EdgeInsets inset;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderTouchTrim(inset);
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) =>
+      (renderObject as _RenderTouchTrim).inset = inset;
+}
+
+class _RenderTouchTrim extends RenderShiftedBox {
+  _RenderTouchTrim(this._inset) : super(null);
+
+  EdgeInsets _inset;
+  set inset(EdgeInsets value) {
+    if (value == _inset) return;
+    _inset = value;
+    markNeedsLayout();
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) => math.max(
+    0,
+    super.computeMinIntrinsicWidth(height + _inset.vertical) -
+        _inset.horizontal,
+  );
+
+  @override
+  double computeMaxIntrinsicWidth(double height) => math.max(
+    0,
+    super.computeMaxIntrinsicWidth(height + _inset.vertical) -
+        _inset.horizontal,
+  );
+
+  @override
+  double computeMinIntrinsicHeight(double width) => math.max(
+    0,
+    super.computeMinIntrinsicHeight(width + _inset.horizontal) -
+        _inset.vertical,
+  );
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => math.max(
+    0,
+    super.computeMaxIntrinsicHeight(width + _inset.horizontal) -
+        _inset.vertical,
+  );
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(
+      BoxConstraints(
+        minWidth: constraints.minWidth == 0
+            ? 0
+            : constraints.minWidth + _inset.horizontal,
+        maxWidth: constraints.maxWidth + _inset.horizontal,
+        minHeight: constraints.minHeight == 0
+            ? 0
+            : constraints.minHeight + _inset.vertical,
+        maxHeight: constraints.maxHeight + _inset.vertical,
+      ),
+      parentUsesSize: true,
+    );
+    (child.parentData! as BoxParentData).offset = Offset(
+      -_inset.left,
+      -_inset.top,
+    );
+    size = constraints.constrain(
+      Size(
+        math.max(0, child.size.width - _inset.horizontal),
+        math.max(0, child.size.height - _inset.vertical),
+      ),
+    );
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    final child = this.child;
+    if (child == null) return false;
+    final offset = (child.parentData! as BoxParentData).offset;
+    return result.addWithPaintOffset(
+      offset: offset,
+      position: position,
+      hitTest: (result, transformed) =>
+          child.hitTest(result, position: transformed),
+    );
+  }
+}
+
 enum ButtonRank {
   /// The main action. At most one per section or card.
   primary,
@@ -213,7 +343,7 @@ Color _buttonInk(AppPalette palette, ButtonRank rank) => switch (rank) {
   ButtonRank.secondary || ButtonRank.ghost => palette.ink,
 };
 
-class AppButton extends StatelessWidget {
+class AppButton extends StatelessWidget implements SlopControl {
   const AppButton(
     this.label, {
     super.key,
@@ -258,6 +388,9 @@ class AppButton extends StatelessWidget {
   /// When [label] alone does not say what the button does.
   final String? semanticsLabel;
   final VoidCallback? onPress;
+
+  @override
+  bool get horizontalSlop => false;
 
   @override
   Widget build(BuildContext context) {
@@ -326,7 +459,7 @@ class AppButton extends StatelessWidget {
 }
 
 /// A square button with an icon. [label] is its tooltip and its name.
-class AppIconButton extends StatelessWidget {
+class AppIconButton extends StatelessWidget implements SlopControl {
   const AppIconButton(
     this.icon, {
     super.key,
@@ -365,6 +498,9 @@ class AppIconButton extends StatelessWidget {
   final VoidCallback? onPress;
 
   @override
+  bool get horizontalSlop => true;
+
+  @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
@@ -394,7 +530,8 @@ class AppIconButton extends StatelessWidget {
                 : toggled == true
                 ? palette.onAccentSoft
                 : color ??
-                      (rank == ButtonRank.ghost && state == PressState.idle
+                      (rank == ButtonRank.ghost &&
+                              (state == PressState.idle || busy)
                           ? palette.mutedControl
                           : _buttonInk(palette, rank));
             final button = AnimatedContainer(
@@ -644,7 +781,8 @@ class AppCheckbox extends StatelessWidget {
 
 /// Two to four short options that exclude each other. For more, use
 /// `AppSelect`. Takes more lines where one is too narrow for the names.
-class Segmented<T extends Object> extends StatelessWidget {
+class Segmented<T extends Object> extends StatelessWidget
+    implements SlopControl {
   const Segmented({
     super.key,
     required this.label,
@@ -670,6 +808,9 @@ class Segmented<T extends Object> extends StatelessWidget {
 
   /// Fills the width.
   final bool full;
+
+  @override
+  bool get horizontalSlop => false;
 
   /// How wide options with these [names] are on one line.
   static double widthOf(BuildContext context, Iterable<String> names) {

@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
@@ -6,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
+import 'controls.dart' show TouchTrim, controlSlop, rowSlop;
 
 /// The one painter behind cards, buttons, thumbs, menus and glass.
 ///
@@ -553,7 +555,12 @@ class SectionHeader extends StatelessWidget {
               ],
             ),
           ),
-          ...trailing,
+          for (final child in trailing)
+            if (controlSlop(context, child) case final inset
+                when inset != EdgeInsets.zero)
+              TouchTrim(inset: inset, child: child)
+            else
+              child,
         ],
       ),
     );
@@ -637,6 +644,17 @@ class AppCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final hero = look == CardLook.hero;
+    final trailingBar =
+        actions.isEmpty && children.isNotEmpty && children.last is ActionBar
+        ? children.last as ActionBar
+        : null;
+    final body = trailingBar == null
+        ? children
+        : children.sublist(0, children.length - 1);
+    final footer = actions.isNotEmpty
+        ? ActionBar(children: actions)
+        : trailingBar;
+    final actionSlop = footer == null ? 0.0 : rowSlop(context, footer.children);
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -658,20 +676,27 @@ class AppCard extends StatelessWidget {
                 trailing: trailing,
                 minHeight: 24,
               ),
-            ...children,
+            ...body,
           ],
         ),
-        if (actions.isNotEmpty)
+        if (footer != null)
           Padding(
-            padding: const EdgeInsets.only(top: AppSpace.s4),
-            child: ActionBar(children: actions),
+            padding: EdgeInsets.only(
+              top: math.max(0, AppSpace.s4 - actionSlop),
+            ),
+            child: footer,
           ),
       ],
     );
     return Semantics(
       container: true,
       child: Container(
-        padding: const EdgeInsets.all(AppSpace.s16),
+        padding: EdgeInsets.fromLTRB(
+          AppSpace.s16,
+          AppSpace.s16,
+          AppSpace.s16,
+          AppSpace.s16 - actionSlop,
+        ),
         decoration: AppDecoration(
           color: hero ? palette.heroGround : palette.surfaceFill,
           glows: hero ? palette.heroGlows : const [],
@@ -699,13 +724,25 @@ class ActionBar extends StatelessWidget {
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => Wrap(
-    spacing: AppSpace.s8,
-    runSpacing: AppSpace.s8,
-    alignment: alignment,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: children,
-  );
+  Widget build(BuildContext context) {
+    final vSlop = rowSlop(context, children);
+    return Wrap(
+      spacing: AppSpace.s8,
+      runSpacing: math.max(0, AppSpace.s8 - 2 * vSlop),
+      alignment: alignment,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        for (final child in children)
+          if (controlSlop(context, child).left case final side when side > 0)
+            TouchTrim(
+              inset: EdgeInsets.symmetric(horizontal: side),
+              child: child,
+            )
+          else
+            child,
+      ],
+    );
+  }
 }
 
 /// A square with an icon or a short text that stands for an item.

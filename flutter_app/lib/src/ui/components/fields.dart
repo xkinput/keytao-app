@@ -386,7 +386,8 @@ class AppSearchField extends StatelessWidget {
 }
 
 /// One of many: a menu with a pointer, a bottom sheet on a phone.
-class AppSelect<T extends Object> extends StatelessWidget {
+class AppSelect<T extends Object> extends StatelessWidget
+    implements SlopControl {
   const AppSelect({
     super.key,
     required this.label,
@@ -408,6 +409,9 @@ class AppSelect<T extends Object> extends StatelessWidget {
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
+
+  @override
+  bool get horizontalSlop => false;
 
   List<MenuEntry> _entries(void Function(T) onPick) => [
     for (final MapEntry(:key, value: text) in options.entries)

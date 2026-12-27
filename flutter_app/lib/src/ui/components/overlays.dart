@@ -49,11 +49,14 @@ typedef MenuTrigger = Widget Function(
 
 /// A menu below the widget that [trigger] builds. [groups] are separated by a
 /// line; put danger last.
-class AppMenu extends StatefulWidget {
+class AppMenu extends StatefulWidget implements SlopControl {
   const AppMenu({super.key, required this.groups, required this.trigger});
 
   final List<List<MenuEntry>> groups;
   final MenuTrigger trigger;
+
+  @override
+  bool get horizontalSlop => false;
 
   @override
   State<AppMenu> createState() => _AppMenuState();
@@ -345,7 +348,7 @@ class _MenuLine extends StatelessWidget {
 }
 
 /// The "…" button with a menu.
-class AppMenuButton extends StatelessWidget {
+class AppMenuButton extends StatelessWidget implements SlopControl {
   const AppMenuButton({
     super.key,
     required this.label,
@@ -360,6 +363,9 @@ class AppMenuButton extends StatelessWidget {
   final IconData icon;
   final ButtonRank rank;
   final bool small;
+
+  @override
+  bool get horizontalSlop => true;
 
   @override
   Widget build(BuildContext context) => AppMenu(
@@ -621,28 +627,39 @@ class DialogPane extends StatelessWidget {
           ),
         ),
         if (actions.isNotEmpty)
-          ToastDock(
-            child: Container(
-              padding: dialog
-                  ? const EdgeInsets.symmetric(
-                      horizontal: AppSpace.s24,
-                      vertical: AppSpace.s16,
-                    )
-                  : const EdgeInsets.fromLTRB(
-                      AppSpace.s16,
-                      AppSpace.s12,
-                      AppSpace.s16,
-                      AppSpace.s16,
-                    ),
-              decoration: BoxDecoration(
-                border: alert
-                    ? null
-                    : Border(top: BorderSide(color: palette.line)),
-              ),
-              child: dialog
-                  ? ActionBar(alignment: WrapAlignment.end, children: actions)
-                  : _SheetActions(children: actions),
-            ),
+          Builder(
+            builder: (context) {
+              final actionSlop = rowSlop(context, actions);
+              return ToastDock(
+                child: Container(
+                  padding: dialog
+                      ? EdgeInsets.symmetric(
+                          horizontal: AppSpace.s24,
+                          vertical: AppSpace.s16 - actionSlop,
+                        )
+                      : EdgeInsets.fromLTRB(
+                          AppSpace.s16,
+                          AppSpace.s12 - actionSlop,
+                          AppSpace.s16,
+                          AppSpace.s16 - actionSlop,
+                        ),
+                  decoration: BoxDecoration(
+                    border: alert
+                        ? null
+                        : Border(top: BorderSide(color: palette.line)),
+                  ),
+                  child: dialog
+                      ? ActionBar(
+                          alignment: WrapAlignment.end,
+                          children: actions,
+                        )
+                      : _SheetActions(
+                          runSpacing: math.max(0, AppSpace.s8 - 2 * actionSlop),
+                          children: actions,
+                        ),
+                ),
+              );
+            },
           ),
       ],
     );
@@ -691,8 +708,8 @@ class DialogPane extends StatelessWidget {
 /// and every line is filled. They are equally wide unless one needs more for
 /// its text.
 class _SheetActions extends Wrap {
-  const _SheetActions({required super.children})
-    : super(spacing: AppSpace.s8, runSpacing: AppSpace.s8);
+  const _SheetActions({super.runSpacing = AppSpace.s8, required super.children})
+    : super(spacing: AppSpace.s8);
 
   @override
   RenderWrap createRenderObject(BuildContext context) => _RenderSheetActions(
