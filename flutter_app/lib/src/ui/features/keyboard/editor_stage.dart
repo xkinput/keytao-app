@@ -239,6 +239,7 @@ class _EditorStageState extends State<EditorStage> {
   Widget _keys(BuildContext context, KeyboardDraft draft) {
     final palette = AppPalette.of(context);
     final keyboard = PhoneFrame(
+      deviceHeight: true,
       child: MobileKeyboardPreview(
         key: ValueKey('live-preview-${draft.id}-${draft.layer}'),
         userRoot: widget.controller.info.userRoot,

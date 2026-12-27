@@ -127,6 +127,34 @@ class _CandidateIndicatorPainter extends CustomPainter {
       color != oldDelegate.color || paddingX != oldDelegate.paddingX;
 }
 
+class _SelectedKeyRingPainter extends CustomPainter {
+  const _SelectedKeyRingPainter({required this.color, required this.radius});
+
+  final Color color;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const offset = 2.0;
+    const width = 2.0;
+    final inflate = offset + width / 2;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        (Offset.zero & size).inflate(inflate),
+        Radius.circular(radius + inflate),
+      ),
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = width,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SelectedKeyRingPainter oldDelegate) =>
+      color != oldDelegate.color || radius != oldDelegate.radius;
+}
+
 class _KeySurfaceDecoration extends BoxDecoration {
   _KeySurfaceDecoration({
     super.color,
@@ -803,14 +831,12 @@ class MobileKeyboardPreview extends StatelessWidget {
         final child = buildKey(pressed, frame);
         if (!isSelected) return child;
         final highlight = selectedKeyColor ?? const Color(0xFF0A84FF);
-        return DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(
-              _metric(baseKey, 'cornerRadius'),
-            ),
-            border: Border.all(color: highlight, width: 2.2),
-            color: highlight.withValues(alpha: 0.14),
+        final ringRadius =
+            pressRadius > 0 ? pressRadius : _metric(baseKey, 'cornerRadius');
+        return CustomPaint(
+          foregroundPainter: _SelectedKeyRingPainter(
+            color: highlight,
+            radius: ringRadius,
           ),
           child: child,
         );
