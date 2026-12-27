@@ -913,6 +913,7 @@ void main() {
     expect(tester.widget<Pressable>(byLabel('重命名')).onPress, isNull);
     await _tap(tester, find.text('切换主题'));
     expect(find.byType(ThemeLibrarySection), findsOneWidget);
+    await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
     await _tap(tester, byLabel('应用主题 青瓷'));
     expect(app.core.calls, ['apply ${app.core.current}']);
     await _tap(tester, find.text('完成'));

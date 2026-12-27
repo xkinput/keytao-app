@@ -15,6 +15,7 @@ import 'theme_thumbnail.dart';
 
 /// Where a theme comes from.
 enum _Group {
+  system('KeyTao 与系统'),
   builtIn('内置'),
   image('图片'),
   own('我的');
@@ -22,8 +23,23 @@ enum _Group {
   const _Group(this.label);
   final String label;
 
+  /// The default of the App and the looks that follow a system.
+  static const _systemThemes = {
+    'keytao.default',
+    'keytao.material-you',
+    'keytao.system',
+    'keytao.ios',
+    'keytao.macos',
+    'keytao.android',
+    'keytao.windows',
+    'keytao.gnome',
+    'keytao.kde',
+  };
+
   static _Group of(ThemeSummaryDto theme) => !theme.builtIn
       ? own
+      : _systemThemes.contains(theme.id)
+      ? system
       : theme.category == 'image'
       ? image
       : builtIn;
@@ -140,7 +156,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
             .toList();
         if (_group == null ||
             (current != null && current.id != _lastCurrentId)) {
-          _group = current == null ? _Group.builtIn : _Group.of(current);
+          _group = current == null ? _Group.system : _Group.of(current);
         }
         _lastCurrentId = current?.id;
         _loaded = true;
@@ -477,7 +493,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   }
 
   List<Widget> _library() {
-    final group = _group ?? _Group.builtIn;
+    final group = _group ?? _Group.system;
     List<ThemeSummaryDto> themesOf(_Group group) => [
       for (final theme in _themes)
         if (_Group.of(theme) == group) theme,
@@ -536,7 +552,9 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
       children: [
         EmptyState(
           icon: AppIcons.palette,
-          title: own ? '还没有自己的主题' : '暂无${group.label}主题',
+          title: own
+              ? '还没有自己的主题'
+              : '暂无${group == _Group.image ? '图片' : '内置'}主题',
           description: own ? '复制、编辑或导入的主题会出现在这里' : '移出的主题可以从右上角菜单恢复。',
           actions: [
             if (own && current != null)

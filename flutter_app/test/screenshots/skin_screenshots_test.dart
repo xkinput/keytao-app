@@ -192,6 +192,7 @@ Future<void> _states(_Skin skin) async {
   await skin.text('我的 0');
   await s.shoot('skin-empty');
   await skin.open(setUp: (app) => app.core.failing = 'apply');
+  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
   await skin.press('应用主题 青瓷');
   await s.shoot('skin-error');
   await skin.open(

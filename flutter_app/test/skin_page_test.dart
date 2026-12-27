@@ -92,6 +92,7 @@ void main() {
         return bytes;
       }))!;
 
+      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       // Lets the logo load.
       await shoot();
       await tester.pumpAndSettle();
@@ -145,6 +146,7 @@ void main() {
         size: Size(width, 1600),
         textScale: 1.5,
       );
+      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       List<Rect> places() => [
         for (final button in [find.byType(AppButton), find.byType(ThemeCard)])
           for (final element in button.evaluate())
@@ -312,7 +314,7 @@ void main() {
       }
       await _tap(tester, find.text(SkinTab.theme.label));
       // The groups of the library, its menus and the pickers.
-      for (final group in ['图片', '我的', '内置']) {
+      for (final group in ['图片', '我的', '内置', 'KeyTao 与系统']) {
         await _tap(tester, find.textContaining(RegExp('^$group \\d+\$')));
         expect(tester.takeException(), isNull, reason: group);
       }
