@@ -22,9 +22,23 @@ class _Core extends ShotCore {
   @override
   Future<ReleaseInfoDto> crateApiCoreFetchLatestRelease() async =>
       throw '无法连接到下载服务';
+
+  @override
+  Future<RimeSyncSettingsDto> crateApiCoreGetRimeSyncSettings() async => _sync;
 }
 
 BigInt _mb(double size) => BigInt.from((size * 1024 * 1024).round());
+
+final _sync = RimeSyncSettingsDto(
+  installationId: '5f0c2a9e-3b41-4c57-9d1e-7a20c48b6f13',
+  syncDir: '',
+  effectiveSyncDir: '~/Library/Rime/sync',
+  defaultSyncDir: '~/Library/Rime/sync',
+  packageSyncDir: '',
+  lastSyncAt: BigInt.from(
+    DateTime(2026, 12, 26, 21, 40).millisecondsSinceEpoch,
+  ),
+);
 
 /// The App with the schemes of the prototype, and what the dialogs read.
 class _Controller extends ShotController {
@@ -108,16 +122,7 @@ class _Controller extends ShotController {
       version: '2026.12.08',
       englishAvailable: false,
     );
-    rimeSyncSettings = RimeSyncSettingsDto(
-      installationId: '5f0c2a9e-3b41-4c57-9d1e-7a20c48b6f13',
-      syncDir: '',
-      effectiveSyncDir: '~/Library/Rime/sync',
-      defaultSyncDir: '~/Library/Rime/sync',
-      packageSyncDir: '',
-      lastSyncAt: BigInt.from(
-        DateTime(2026, 12, 26, 21, 40).millisecondsSinceEpoch,
-      ),
-    );
+    rimeSyncSettings = _sync;
     schemas = const [SchemaDto(id: 'keytao', name: '键道6')];
     currentSchemaId = 'keytao';
     this.isolatedPackages = [
@@ -475,7 +480,9 @@ void main() => shots((s) async {
   await page((c) {
     _none(c);
     c.local = null;
-    c.starting = '正在检查方案部署';
+    c
+      ..rimeSyncSettings = null
+      ..starting = '正在检查方案部署';
   });
   await s.shootFull('input-start');
   await page((c) {
