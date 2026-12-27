@@ -165,7 +165,9 @@ Future<void> _pump(WidgetTester tester, ViewController c, Size size) async {
 }
 
 void main() {
-  testWidgets('theme card menus act on the selected card without applying it', (tester) async {
+  testWidgets('theme card menus act on the selected card without applying it', (
+    tester,
+  ) async {
     final api = _ThemePresetApi();
     RustLib.initMock(api: api);
     addTearDown(RustLib.dispose);
@@ -190,6 +192,7 @@ void main() {
       await tester.tap(target);
       await tester.pumpAndSettle();
     }
+
     const action = byLabel;
     await tap(action('默认 主题操作'));
     await tap(find.text('复制'));
@@ -239,10 +242,7 @@ void main() {
     expect(controller.uiSettings?.accentColor, '#178E73');
     final context = tester.element(library);
     // The mock saves 外观 = dark along with the theme; only that shows.
-    expect(
-      AppPalette.of(context),
-      same(AppPalette.resolve(Brightness.dark)),
-    );
+    expect(AppPalette.of(context), same(AppPalette.resolve(Brightness.dark)));
     expect(context.theme.colors.primary, ChromeAccent.defaultColor);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -258,7 +258,10 @@ void main() {
       expect(find.text(c.changelogBody!), findsOneWidget);
       await tester.tap(find.text(AppStrings.close));
       await tester.pumpAndSettle();
-      final logs = find.descendant(of: find.byKey(const PageStorageKey('ime')), matching: find.text(AppStrings.operationLogCount(c.operationLogCount)));
+      final logs = find.descendant(
+        of: find.byKey(const PageStorageKey('ime')),
+        matching: find.text(AppStrings.operationLogCount(c.operationLogCount)),
+      );
       await tester.ensureVisible(logs);
       await tester.pump();
       await tester.tap(logs);
@@ -305,9 +308,7 @@ void main() {
     await tester.pump();
     expect(
       tester
-          .widget<AppButton>(
-            find.widgetWithText(AppButton, AppStrings.apply),
-          )
+          .widget<AppButton>(find.widgetWithText(AppButton, AppStrings.apply))
           .onPress,
       isNull,
     );
