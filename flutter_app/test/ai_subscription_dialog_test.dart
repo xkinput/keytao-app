@@ -188,12 +188,13 @@ class _Controller extends ViewController {
   }
 
   @override
-  Future<void> claimAiTrial() async {
+  Future<bool> claimAiTrial() async {
     claims++;
     if (claimPending case final pending?) await pending.future;
     if (claimError case final err?) throw StateError(err);
     setStatus('TRIAL');
     notifyListeners();
+    return true;
   }
 
   @override
@@ -2433,7 +2434,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
 
-    // Restore returning empty ("nothing to restore") clears unverified state everywhere.
+    // Empty restore while verification is still failing keeps the unverified banner visible.
     restoreItems = [];
     await tester.tap(
       find
@@ -2441,8 +2442,19 @@ void main() {
           .first,
     );
     await tester.pumpAndSettle();
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
+    expect(find.text('没有可恢复的购买。'), findsNothing);
+
+    // Once verification succeeds, restore finishes the order and clears the banner everywhere.
+    c.failVerification = false;
+    await tester.tap(
+      find
+          .descendant(of: find.byType(DialogPane), matching: find.text('恢复购买'))
+          .first,
+    );
+    await tester.pumpAndSettle();
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
-    expect(find.text('没有可恢复的购买。'), findsOneWidget);
+    expect(find.text('购买已恢复。'), findsOneWidget);
     await _closeDialog(tester);
   });
 
@@ -3544,16 +3556,20 @@ void main() {
         }
         dialogOpen = false;
       }
+      failIds.clear();
+      restoreShouldFailStore = false;
       for (final acct in [1, 2]) {
-        for (final o in List.of(c.unverifiedStoreOrdersFor(acct))) {
-          c.clearUnverifiedStoreOrder(acct, o.orderId);
+        if (c.unverifiedStoreOrdersFor(acct).isNotEmpty) {
+          c.accountUser = AccountUserDto(id: acct);
+          _walkAccount = acct;
+          c.setStatus('NONE');
+          c.notifyListeners();
+          await c.billingService.restorePurchases();
         }
         knownUnverified[acct]!.clear();
       }
       storeUnfinished.clear();
       verifiedOnServer.clear();
-      failIds.clear();
-      restoreShouldFailStore = false;
       c.accountUser = const AccountUserDto(id: 1);
       _walkAccount = 1;
       c.setStatus('NONE');

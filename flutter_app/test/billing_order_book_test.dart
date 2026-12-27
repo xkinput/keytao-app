@@ -251,4 +251,127 @@ void main() {
     book.dispose();
     expect(clock.activeTimerCount, 0);
   });
+
+  test('PROBE_H2: late foreign from attempt 1 must not drop verified from attempt 2', () async {
+    final timers = <void Function()>[];
+    final vGates = <Completer<OrderVerifyResult>>[];
+    var finishCalls = 0;
+    final book = StoreOrderBook(
+      startTimer: (_, onTimeout) {
+        timers.add(onTimeout);
+        return () => timers.remove(onTimeout);
+      },
+      verify: (_) {
+        final g = Completer<OrderVerifyResult>();
+        vGates.add(g);
+        return g.future;
+      },
+      finish: (_) async {
+        finishCalls++;
+      },
+    );
+
+    book.add('o-h2', productId: 'p1', payload: {'id': 'o-h2'});
+    final r1 = book.runOrder('o-h2', stepTimeout: const Duration(seconds: 45));
+    timers.first(); // verify1 times out
+    await r1;
+
+    final r2 = book.runOrder('o-h2', stepTimeout: const Duration(seconds: 45));
+    vGates[0].complete(OrderVerifyResult.foreign);
+    await Future<void>.delayed(Duration.zero);
+    vGates[1].complete(OrderVerifyResult.verified);
+    final finalState = await r2;
+
+    expect(
+      finalState,
+      StoreOrderState.finished,
+      reason: 'late foreign from attempt 1 dropped verified credit from attempt 2; finishCalls=$finishCalls',
+    );
+    expect(finishCalls, 1);
+  });
+
+  test('alias adoption merges bare token into token:orderId once and allows later renewal', () async {
+    var verifyCalls = 0;
+    var finishCalls = 0;
+    final book = StoreOrderBook(
+      verify: (_) async {
+        verifyCalls++;
+        return OrderVerifyResult.verified;
+      },
+      finish: (_) async {
+        finishCalls++;
+      },
+    );
+
+    // 1) Bare token arrives first and finishes.
+    book.add('ptok-1', productId: 'p1', payload: {'purchaseToken': 'ptok-1'});
+    expect(await book.runOrder('ptok-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.finished);
+    expect(verifyCalls, 1);
+    expect(finishCalls, 1);
+
+    // 2) Same payment arrives with orderId -> adopted as the existing finished entry (no 2nd verify).
+    final adopted = book.add(
+      'ptok-1:GPA.1',
+      alias: 'ptok-1',
+      productId: 'p1',
+      payload: {'purchaseToken': 'ptok-1', 'orderId': 'GPA.1'},
+    );
+    expect(adopted.state, StoreOrderState.finished);
+    expect(book['ptok-1'], isNull);
+    expect(book['ptok-1:GPA.1']?.state, StoreOrderState.finished);
+    await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
+    expect(verifyCalls, 1);
+    expect(book.hasOpenOrders, isFalse);
+
+    // 3) Renewal with same token and new orderId -> distinct order, verified & finished.
+    final renewal = book.add(
+      'ptok-1:GPA.1..0',
+      alias: 'ptok-1',
+      productId: 'p1',
+      payload: {'purchaseToken': 'ptok-1', 'orderId': 'GPA.1..0'},
+    );
+    expect(renewal.state, StoreOrderState.seen);
+    await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
+    expect(verifyCalls, 2);
+    expect(finishCalls, 2);
+    expect(book['ptok-1:GPA.1..0']?.state, StoreOrderState.finished);
+  });
+
+  test('server foreign reopens on non-foreign add; token foreign stays foreign; late yes wins over both', () async {
+    final clock = _FakeClock();
+    var verifyCalls = 0;
+    var finishCalls = 0;
+    var returnForeign = true;
+    final book = StoreOrderBook(
+      startTimer: clock.createTimer,
+      verify: (_) async {
+        verifyCalls++;
+        return returnForeign
+            ? OrderVerifyResult.foreign
+            : OrderVerifyResult.verified;
+      },
+      finish: (_) async {
+        finishCalls++;
+      },
+    );
+
+    // Token-mismatched foreign stays foreign when re-added as foreign: true.
+    book.add('f-tok', productId: 'p1', payload: {'id': 'f-tok'}, foreign: true);
+    book.add('f-tok', productId: 'p1', payload: {'id': 'f-tok'}, foreign: true);
+    expect(book['f-tok']!.state, StoreOrderState.foreign);
+    await book.runAllOpen(stepTimeout: const Duration(seconds: 5));
+    expect(verifyCalls, 0);
+
+    // Legacy order rejected by server goes foreign (not open), then reopens on add(foreign: false).
+    book.add('leg-1', productId: 'p1', payload: {'id': 'leg-1'});
+    expect(await book.runOrder('leg-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.foreign);
+    expect(book.hasOpenOrders, isFalse);
+
+    returnForeign = false;
+    book.add('leg-1', productId: 'p1', payload: {'id': 'leg-1'});
+    expect(book['leg-1']!.state, StoreOrderState.seen);
+    expect(await book.runOrder('leg-1', stepTimeout: const Duration(seconds: 5)), StoreOrderState.finished);
+    expect(verifyCalls, 2);
+    expect(finishCalls, 1);
+  });
 }
