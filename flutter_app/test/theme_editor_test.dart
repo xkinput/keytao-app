@@ -882,7 +882,7 @@ void main() {
     await _settle(tester);
     expect(find.text('没有匹配的设置'), findsOneWidget);
     await _tap(tester, find.text('清除搜索'));
-    expect(byLabel('面板边框'), findsOneWidget);
+    expect(byLabel('面板背景'), findsOneWidget);
   });
 
   testWidgets('a theme that cannot be read can be read again', (tester) async {
@@ -892,7 +892,7 @@ void main() {
     app.editorError = null;
     await _tap(tester, find.text('重试'));
     expect(find.text('主题读取失败'), findsNothing);
-    expect(byLabel('面板边框'), findsOneWidget);
+    expect(byLabel('面板背景'), findsOneWidget);
   });
 
   for (final (width, scale) in [

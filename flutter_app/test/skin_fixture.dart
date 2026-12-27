@@ -24,9 +24,11 @@ class SkinTheme {
   factory SkinTheme._preset(Map<String, dynamic> theme) => SkinTheme(
     theme['id'] as String,
     theme['name'] as String,
-    theme['source'] as Map<String, dynamic>,
+    // Every test has its own.
+    _copy(theme['source'] as Map<String, dynamic>),
     {
-      for (final look in const ['light', 'dark']) look: theme[look],
+      for (final look in const ['light', 'dark'])
+        look: _copy(theme[look] as Map<String, dynamic>),
     },
   );
   final String id;
@@ -173,9 +175,10 @@ class SkinCore extends ShotCore {
             showTrayModeIndicator: now.showTrayModeIndicator,
             effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
             // Of the theme, as the core says.
-            accentColor: _hex(theme.looks['light']['ui']['accentColor'])
-                .substring(0, 7)
-                .toUpperCase(),
+            accentColor: switch (theme.looks['light']['ui']['accentColor']) {
+              null => now.accentColor,
+              final accent => _hex(accent).substring(0, 7).toUpperCase(),
+            },
             cornerRadius: now.cornerRadius,
             backgroundColor: now.backgroundColor,
             fontSize: now.fontSize,
@@ -237,7 +240,9 @@ class SkinCore extends ShotCore {
     void apply(Object? change, Map<String, dynamic> look) {
       if (change is! Map) return;
       for (final MapEntry(:key, :value) in change.entries) {
-        final old = look[key];
+        final old = value is Map
+            ? look[key as String] ??= <String, dynamic>{}
+            : look[key];
         if (value is Map && old is Map<String, dynamic> && old['red'] == null) {
           apply(value, old);
         } else if (value is String && value.startsWith('#')) {
