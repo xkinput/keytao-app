@@ -1,0 +1,1589 @@
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../app/options.dart';
+import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import '../../theme.dart';
+import '../../widgets.dart' show SchemaLogo;
+import '../skin/candidate_panel_preview.dart';
+import '../skin/system_font_picker.dart';
+import '../skin/theme_background_preview.dart';
+import 'showcase_specs.dart';
+
+/// Defensive view over the resolved input theme map so malformed user themes
+/// and image themes never throw when painting the showcase mockups.
+class ShowcaseThemeTokens {
+  const ShowcaseThemeTokens({
+    required this.raw,
+    required this.canRenderMobileKeyboard,
+    required this.fontFamily,
+    required this.panelColor,
+    required this.panelBorderColor,
+    required this.panelBorderWidth,
+    required this.panelRadius,
+    required this.panelShadow,
+    required this.panelBackdrop,
+    required this.candFg,
+    required this.candLabel,
+    required this.candComment,
+    required this.candSelBg,
+    required this.candSelFg,
+    required this.candRadius,
+    required this.enterFill,
+    required this.enterGradient,
+    required this.enterFg,
+    required this.enterRadius,
+    required this.sheetBg,
+    required this.sheetGradient,
+    required this.sheetImage,
+    required this.sheetFg,
+    required this.toolFg,
+    required this.keyFill,
+    required this.keyGradient,
+    required this.keyRadius,
+  });
+
+  final Map<String, dynamic>? raw;
+  final bool canRenderMobileKeyboard;
+  final String? fontFamily;
+  final Color panelColor;
+  final Color panelBorderColor;
+  final double panelBorderWidth;
+  final double panelRadius;
+  final List<BoxShadow> panelShadow;
+  final Widget? panelBackdrop;
+  final Color candFg;
+  final Color candLabel;
+  final Color candComment;
+  final Color candSelBg;
+  final Color candSelFg;
+  final double candRadius;
+  final Color enterFill;
+  final LinearGradient? enterGradient;
+  final Color enterFg;
+  final double enterRadius;
+  final Color sheetBg;
+  final LinearGradient? sheetGradient;
+  final Widget? sheetImage;
+  final Color sheetFg;
+  final Color toolFg;
+  final Color keyFill;
+  final LinearGradient? keyGradient;
+  final double keyRadius;
+
+  static Map<String, dynamic>? resolveRaw(
+    BuildContext context,
+    AppController controller,
+  ) {
+    final settings = controller.uiSettings;
+    final scheme = settings?.colorScheme ?? UiColorSchemeDto.auto;
+    final accent =
+        settings?.accentColor ??
+        '#${(AppPalette.accent.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
+    final rawSize = settings?.fontSize ?? 18.0;
+    final fontSize = rawSize.isFinite ? rawSize.clamp(10.0, 48.0) : 18.0;
+    try {
+      return controller.cachedCandidatePanelPreview(
+        colorScheme: scheme,
+        accentColor: accent,
+        cornerRadius: settings?.cornerRadius,
+        backgroundColor: settings?.backgroundColor ?? '',
+        fontSize: fontSize,
+        systemDark: MediaQuery.platformBrightnessOf(context) == Brightness.dark,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  factory ShowcaseThemeTokens.fromResolved(
+    Map<String, dynamic>? theme, {
+    required AppPalette palette,
+    required String? userRoot,
+  }) {
+    final panel = _map(theme?['panel']);
+    final cand = _map(theme?['candidate']);
+    final font = _map(theme?['font']);
+    final mobile = _map(theme?['mobile']);
+    final keyboard = _map(mobile?['keyboard']);
+    final baseKey = _map(keyboard?['key']);
+    final keyTypes = _map(keyboard?['keyTypes']);
+    final fnKey = _map(keyTypes?['function']);
+    final enterKey = _map(keyTypes?['enter']);
+    final toolbar = _map(keyboard?['toolbar']);
+
+    final mergedEnter = <String, dynamic>{...?baseKey, ...?fnKey, ...?enterKey};
+
+    final panelBg = _rgba(panel?['background']) ?? palette.surface;
+    final panelBorder = _rgba(panel?['borderColor']) ?? palette.hairline;
+    final panelBorderW = _finiteDouble(
+      panel?['borderWidth'],
+      1.0,
+    ).clamp(0.0, 4.0);
+    final panelR = _finiteDouble(panel?['cornerRadius'], 12.0).clamp(0.0, 14.0);
+    final shadowStyle = _map(panel?['shadowStyle']);
+    final panelShadow = panel?['shadow'] == false
+        ? const <BoxShadow>[]
+        : shadowStyle != null
+        ? [
+            BoxShadow(
+              color:
+                  _rgba(shadowStyle['color']) ??
+                  const Color(0xFF000000).withValues(alpha: 0.16),
+              blurRadius: _finiteDouble(
+                shadowStyle['blurRadius'],
+                16.0,
+              ).clamp(0.0, 32.0),
+              offset: Offset(
+                0,
+                _finiteDouble(shadowStyle['offsetY'], 8.0).clamp(-16.0, 24.0),
+              ),
+            ),
+          ]
+        : [
+            BoxShadow(
+              color: const Color(0xFF000000).withValues(alpha: 0.16),
+              blurRadius: 16,
+              offset: const Offset(0, 8),
+            ),
+          ];
+
+    final panelBackdrop = themePreviewPanelBackdrop(
+      userRoot,
+      panel?['backgroundImage'],
+      panelBg,
+      panel?['material'],
+    );
+
+    final candFg = _rgba(cand?['foreground']) ?? palette.ink;
+    final candLabel = _rgba(cand?['labelColor']) ?? palette.accentUi;
+    final candComment = _rgba(cand?['commentColor']) ?? palette.muted;
+    final candSelBg = _rgba(cand?['selectedBackground']) ?? palette.accentSoft;
+    final candSelFg = _rgba(cand?['selectedForeground']) ?? palette.ink;
+    final candR = _finiteDouble(cand?['cornerRadius'], 8.0).clamp(0.0, 10.0);
+
+    final enterFill = _rgba(mergedEnter['background']) ?? AppPalette.accent;
+    final enterGrad = _gradient(
+      mergedEnter['backgroundGradient'],
+      mergedEnter['backgroundGradientAngle'],
+    );
+    final enterFg = _rgba(mergedEnter['foreground']) ?? AppPalette.onAccent;
+    final enterR = _finiteDouble(
+      mergedEnter['cornerRadius'],
+      8.0,
+    ).clamp(0.0, 10.0);
+
+    final sheetBg = _rgba(keyboard?['background']) ?? palette.surface;
+    final sheetGrad = _gradient(
+      keyboard?['backgroundGradient'],
+      keyboard?['backgroundGradientAngle'],
+    );
+    final sheetImage = themePreviewImage(
+      userRoot,
+      keyboard?['backgroundImage'],
+      sheetBg,
+    );
+    final sheetFg = _rgba(baseKey?['foreground']) ?? palette.ink;
+    final toolFg = _rgba(toolbar?['foreground']) ?? sheetFg;
+    final keyFill = _rgba(baseKey?['background']) ?? palette.controlSurface;
+    final keyGrad = _gradient(
+      baseKey?['backgroundGradient'],
+      baseKey?['backgroundGradientAngle'],
+    );
+    final keyR = _finiteDouble(baseKey?['cornerRadius'], 10.0).clamp(0.0, 12.0);
+
+    final rawFamily = font?['effectiveFamily'];
+    final fontFamily = rawFamily is String && rawFamily.trim().isNotEmpty
+        ? rawFamily
+        : null;
+
+    return ShowcaseThemeTokens(
+      raw: theme,
+      canRenderMobileKeyboard: _isRenderableMobileTheme(theme),
+      fontFamily: fontFamily,
+      panelColor: panelBg,
+      panelBorderColor: panelBorder,
+      panelBorderWidth: panelBorderW,
+      panelRadius: panelR,
+      panelShadow: panelShadow,
+      panelBackdrop: panelBackdrop,
+      candFg: candFg,
+      candLabel: candLabel,
+      candComment: candComment,
+      candSelBg: candSelBg,
+      candSelFg: candSelFg,
+      candRadius: candR,
+      enterFill: enterFill,
+      enterGradient: enterGrad,
+      enterFg: enterFg,
+      enterRadius: enterR,
+      sheetBg: sheetBg,
+      sheetGradient: sheetGrad,
+      sheetImage: sheetImage,
+      sheetFg: sheetFg,
+      toolFg: toolFg,
+      keyFill: keyFill,
+      keyGradient: keyGrad,
+      keyRadius: keyR,
+    );
+  }
+
+  static Map<String, dynamic>? _map(Object? value) =>
+      value is Map<String, dynamic>
+      ? value
+      : value is Map
+      ? Map<String, dynamic>.from(value)
+      : null;
+
+  static double _finiteDouble(Object? value, double fallback) {
+    if (value is num && value.isFinite) return value.toDouble();
+    return fallback;
+  }
+
+  static Color? _rgba(Object? value) {
+    final map = _map(value);
+    if (map == null) return null;
+    final a = map['alpha'], r = map['red'], g = map['green'], b = map['blue'];
+    if (a is! num || r is! num || g is! num || b is! num) return null;
+    if (!a.isFinite || !r.isFinite || !g.isFinite || !b.isFinite) return null;
+    return Color.fromARGB(
+      a.round().clamp(0, 255),
+      r.round().clamp(0, 255),
+      g.round().clamp(0, 255),
+      b.round().clamp(0, 255),
+    );
+  }
+
+  static LinearGradient? _gradient(Object? stops, Object? angle) {
+    if (stops is! List || stops.length < 2) return null;
+    final colors = <Color>[];
+    for (final stop in stops) {
+      final color = _rgba(stop);
+      if (color == null) return null;
+      colors.add(color);
+    }
+    final deg = _finiteDouble(angle, 180.0);
+    final rad = deg * math.pi / 180.0;
+    final dx = math.sin(rad);
+    final dy = -math.cos(rad);
+    return LinearGradient(
+      begin: Alignment(-dx, -dy),
+      end: Alignment(dx, dy),
+      colors: colors,
+    );
+  }
+
+  /// Guards [CandidatePanelPreview] / `MobileKeyboardPreview` against missing
+  /// nested maps or corrupt values from hand-edited themes.
+  static bool _isRenderableMobileTheme(Map<String, dynamic>? theme) {
+    if (theme == null) return false;
+    final font = _map(theme['font']);
+    final mobile = _map(theme['mobile']);
+    final keyboard = _map(mobile?['keyboard']);
+    final candidateBar = _map(mobile?['candidateBar']);
+    final toolbar = _map(keyboard?['toolbar']);
+    final keyTypes = _map(keyboard?['keyTypes']);
+    final keyClasses = _map(keyboard?['keyClasses']);
+    final keyStates = _map(keyboard?['keyStates']);
+    final baseKey = _map(keyboard?['key']);
+    final modeHint = _map(theme['modeHint']);
+    if (font == null ||
+        keyboard == null ||
+        candidateBar == null ||
+        toolbar == null ||
+        keyTypes == null ||
+        keyClasses == null ||
+        keyStates == null ||
+        baseKey == null ||
+        modeHint == null) {
+      return false;
+    }
+    if (_map(keyTypes['character']) == null ||
+        _map(keyTypes['function']) == null ||
+        _map(keyClasses['accent']) == null ||
+        _map(keyStates['selected']) == null ||
+        _map(keyStates['shiftOn']) == null) {
+      return false;
+    }
+    const requiredColors = [
+      'background',
+      'foreground',
+      'hintForeground',
+      'pressedBackground',
+      'pressedForeground',
+      'borderColor',
+      'shadowColor',
+    ];
+    for (final name in requiredColors) {
+      if (_rgba(baseKey[name]) == null) return false;
+    }
+    const requiredNumbers = [
+      'fontScale',
+      'borderWidth',
+      'cornerRadius',
+      'shadowOffsetY',
+    ];
+    for (final name in requiredNumbers) {
+      if (baseKey[name] is! num || !(baseKey[name] as num).isFinite) {
+        return false;
+      }
+    }
+    if (_rgba(keyboard['background']) == null ||
+        _rgba(toolbar['background']) == null ||
+        _rgba(toolbar['foreground']) == null ||
+        _rgba(toolbar['buttonBackground']) == null ||
+        _rgba(toolbar['activeBackground']) == null ||
+        _rgba(toolbar['buttonBorderColor']) == null ||
+        _rgba(toolbar['activeBorderColor']) == null) {
+      return false;
+    }
+    if (toolbar['buttonBorderWidth'] is! num ||
+        toolbar['buttonCornerRadius'] is! num ||
+        candidateBar['fontScale'] is! num ||
+        candidateBar['showComment'] is! bool) {
+      return false;
+    }
+    return true;
+  }
+}
+
+/// Renders one desktop (`500×146`) or mobile (`390×386`) demo scene.
+class ShowcaseDemoScene extends StatelessWidget {
+  const ShowcaseDemoScene({
+    super.key,
+    required this.controller,
+    required this.spec,
+    required this.step,
+    required this.tokens,
+    required this.animate,
+  });
+
+  final AppController controller;
+  final ShowcaseFeatureSpec spec;
+  final int step;
+  final ShowcaseThemeTokens tokens;
+
+  /// True only while the showcase is actively playing (not paused, covered,
+  /// off-screen, backgrounded, or under reduced motion).
+  final bool animate;
+
+  static const _formalResult = '会议时间已调整至明天下午三点，请知悉。';
+  static const _mobileSource = '麻烦尽快帮我看下这个';
+  static const _mobileResult = '烦请您尽快协助查看此项内容，谢谢。';
+
+  @override
+  Widget build(BuildContext context) {
+    // Fixed-size graphic scaled by PreviewStage; ignore user text scaling
+    // inside the mock canvas so proportions stay exact at 1.5x scale.
+    return MediaQuery.withNoTextScaling(
+      child: switch (spec.demo) {
+        ShowcaseDemoKind.desktopPredict => _desktopFrame(
+          context,
+          _desktopPredict(context),
+        ),
+        ShowcaseDemoKind.desktopCorrection => _desktopFrame(
+          context,
+          _desktopCorrection(context),
+        ),
+        ShowcaseDemoKind.desktopPreeditCorrection => _desktopFrame(
+          context,
+          _desktopPreeditCorrection(context),
+        ),
+        ShowcaseDemoKind.desktopAssistant => _desktopFrame(
+          context,
+          _desktopAssistant(context),
+        ),
+        ShowcaseDemoKind.mobileLiveTranslate => _mobileFrame(
+          context,
+          _mobileLiveTranslate(context),
+        ),
+        ShowcaseDemoKind.mobileTransform => _mobileFrame(
+          context,
+          _mobileTransform(context),
+        ),
+        ShowcaseDemoKind.mobilePredict => _mobileFrame(
+          context,
+          _mobilePredict(context),
+        ),
+        ShowcaseDemoKind.mobileCorrection => _mobileFrame(
+          context,
+          _mobileCorrection(context),
+        ),
+      },
+    );
+  }
+
+  TextStyle _inputTextStyle(
+    BuildContext context, {
+    required double size,
+    double? height,
+    FontWeight weight = FontWeight.w400,
+    Color? color,
+  }) => DefaultTextStyle.of(context).style.copyWith(
+    fontFamily: tokens.fontFamily ?? DefaultTextStyle.of(context).style.fontFamily,
+    fontFamilyFallback: appFontFallback(context),
+    fontSize: size,
+    height: height,
+    fontWeight: weight,
+    color: color ?? tokens.candFg,
+    decoration: TextDecoration.none,
+    leadingDistribution: TextLeadingDistribution.even,
+  );
+
+  // ---------- Desktop scenes (500 x 146) ----------
+
+  Widget _desktopFrame(BuildContext context, List<Widget> children) => SizedBox(
+    width: 500,
+    height: 146,
+    child: Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 8,
+      children: children,
+    ),
+  );
+
+  List<Widget> _desktopPredict(BuildContext context) {
+    final committed = step == 3;
+    return [
+      _editor(
+        context,
+        spans: [
+          const TextSpan(text: '今天天气'),
+          if (committed) _goodSpan(context, '真不错'),
+          _caretSpan(context),
+        ],
+        tag: committed ? 'Tab 已上屏' : null,
+        tagDone: true,
+      ),
+      _floatSlot(
+        64,
+        switch (step) {
+          1 => _cloud(context),
+          2 => _cloud(
+            context,
+            showTab: true,
+            child: _chips(context, const ['1 真不错', '2 挺好的', '3 有点冷']),
+          ),
+          _ => null,
+        },
+      ),
+    ];
+  }
+
+  List<Widget> _desktopCorrection(BuildContext context) {
+    final fixed = step == 3;
+    return [
+      _floatSlot(
+        104,
+        switch (step) {
+          1 => _cloud(context),
+          2 => _cloud(
+            context,
+            showTab: true,
+            child: _fixChip(context, '格试', '格式'),
+          ),
+          _ => null,
+        },
+      ),
+      _editor(
+        context,
+        spans: [
+          const TextSpan(text: '这个接口的返回'),
+          fixed ? _goodSpan(context, '格式') : _wrongSpan(context, '格试'),
+          const TextSpan(text: '不太对'),
+          _caretSpan(context),
+        ],
+        tag: fixed ? '已修复' : null,
+        tagDone: true,
+      ),
+    ];
+  }
+
+  List<Widget> _desktopPreeditCorrection(BuildContext context) {
+    final fixed = step == 3;
+    final palette = AppPalette.of(context);
+    return [
+      _floatSlot(
+        40,
+        switch (step) {
+          1 => _cloud(context),
+          2 => _cloud(
+            context,
+            showTab: true,
+            child: _fixChip(context, 'Documetn', 'Document'),
+          ),
+          _ => null,
+        },
+      ),
+      _editor(
+        context,
+        spans: [
+          const TextSpan(text: '打开 '),
+          fixed
+              ? _goodSpan(context, 'Document')
+              : TextSpan(
+                  text: 'Documetn',
+                  style: TextStyle(
+                    decoration: TextDecoration.underline,
+                    decorationColor: palette.ink,
+                  ),
+                ),
+          _caretSpan(context),
+        ],
+        tag: fixed ? 'Tab 修正' : '预编辑中',
+        tagDone: fixed,
+      ),
+    ];
+  }
+
+  List<Widget> _desktopAssistant(BuildContext context) {
+    final isMacOs = controller.info.platform == BridgePlatform.macOs;
+    if (isMacOs) {
+      return switch (step) {
+        0 => [
+          _editor(
+            context,
+            spans: [_markSpan(context, '明天开会改到下午三点'), _caretSpan(context)],
+            tag: '⌃⌥A',
+          ),
+          const SizedBox(height: 76),
+        ],
+        1 => [
+          _editor(context, spans: [_markSpan(context, '明天开会改到下午三点')]),
+          _assistPanel(
+            context,
+            header: 'AI 润色与翻译 · 润色（正式）',
+            body: _waitLine(context, '正在按「正式」风格改写…'),
+          ),
+        ],
+        2 => [
+          _editor(context, spans: [_markSpan(context, '明天开会改到下午三点')]),
+          _assistPanel(
+            context,
+            header: 'AI 润色与翻译 · 正式',
+            body: Expanded(
+              child: Text(
+                _formalResult,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _inputTextStyle(context, size: 15, height: 22 / 15),
+              ),
+            ),
+            action: _actionPill(context, '替换原文'),
+          ),
+        ],
+        _ => [
+          _editor(
+            context,
+            spans: [_goodSpan(context, _formalResult), _caretSpan(context)],
+            tag: '已替换',
+            tagDone: true,
+          ),
+          const SizedBox(height: 76),
+        ],
+      };
+    }
+
+    return switch (step) {
+      0 => [_trayMenu(context)],
+      1 => [
+        _editor(
+          context,
+          spans: [const TextSpan(text: '明天开会改到下午三点'), _caretSpan(context)],
+        ),
+        _assistPanel(
+          context,
+          header: 'AI 润色与翻译 · 润色（正式）',
+          body: _waitLine(context, '正在按「正式」风格改写…'),
+        ),
+      ],
+      2 => [
+        _editor(context, spans: const [TextSpan(text: '明天开会改到下午三点')]),
+        _assistPanel(
+          context,
+          header: 'AI 润色与翻译 · 正式',
+          body: Expanded(
+            child: Text(
+              _formalResult,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: _inputTextStyle(context, size: 15, height: 22 / 15),
+            ),
+          ),
+          action: _actionPill(context, '复制结果'),
+        ),
+      ],
+      _ => [
+        _editor(context, spans: const [TextSpan(text: '明天开会改到下午三点')]),
+        _assistPanel(
+          context,
+          header: 'AI 润色与翻译 · 正式',
+          body: Expanded(
+            child: Text(
+              _formalResult,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: _inputTextStyle(context, size: 15, height: 22 / 15),
+            ),
+          ),
+          action: _actionPill(context, '已复制'),
+        ),
+      ],
+    };
+  }
+
+  // ---------- Phone scenes (390 x 386) ----------
+
+  Widget _mobileFrame(BuildContext context, List<Widget> children) {
+    final palette = AppPalette.of(context);
+    return Container(
+      width: 390,
+      height: 386,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: palette.controlSurface,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Stack(children: children),
+    );
+  }
+
+  List<Widget> _mobileLiveTranslate(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final editorSpans = switch (step) {
+      0 => [
+        TextSpan(
+          text: '输入消息',
+          style: TextStyle(color: palette.muted),
+        ),
+      ],
+      1 || 2 => [const TextSpan(text: '明天下午三点开会'), _caretSpan(context)],
+      _ => [
+        _goodSpan(context, 'Meeting at 3 PM tomorrow.'),
+        _caretSpan(context),
+      ],
+    };
+    return [
+      _phoneEditorPosition(
+        _editor(
+          context,
+          phone: true,
+          spans: editorSpans,
+          tag: step == 3 ? '已替换' : null,
+          tagDone: true,
+        ),
+      ),
+      if (step == 1 || step == 2)
+        _phoneStripPosition(
+          _themeSurface(
+            context,
+            height: 38,
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            child: Row(
+              spacing: 4,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3,
+                  ),
+                  child: Text(
+                    '译→EN ▾',
+                    style: _inputTextStyle(
+                      context,
+                      size: 14,
+                      height: 20 / 14,
+                      weight: FontWeight.w500,
+                      color: tokens.candComment,
+                    ),
+                  ),
+                ),
+                if (step == 1)
+                  Expanded(child: _waitLine(context, '正在译为英语…'))
+                else ...[
+                  Expanded(
+                    child: Text(
+                      'Meeting at 3 PM tomorrow.',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _inputTextStyle(
+                        context,
+                        size: 14,
+                        height: 20 / 14,
+                      ),
+                    ),
+                  ),
+                  _actionPill(context, '替换上屏'),
+                ],
+              ],
+            ),
+          ),
+        ),
+      _phoneKeyboard(context),
+    ];
+  }
+
+  List<Widget> _mobileTransform(BuildContext context) {
+    final done = step == 3;
+    return [
+      _phoneEditorPosition(
+        _editor(
+          context,
+          phone: true,
+          spans: [
+            done
+                ? _goodSpan(context, _mobileResult)
+                : const TextSpan(text: _mobileSource),
+            _caretSpan(context),
+          ],
+          tag: done ? '已替换' : null,
+          tagDone: true,
+        ),
+      ),
+      if (step == 0 || step == 3)
+        _phoneKeyboard(context)
+      else
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 106,
+          bottom: 0,
+          child: _phoneSheet(
+            context,
+            step == 1
+                ? _waitLine(
+                    context,
+                    '正在按「正式」风格润色…',
+                    textColor: tokens.sheetFg,
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    spacing: 12,
+                    children: [
+                      Text(
+                        _mobileResult,
+                        style: _inputTextStyle(
+                          context,
+                          size: 16,
+                          height: 24 / 16,
+                          color: tokens.sheetFg,
+                        ),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: _actionPill(context, '替换原文', sheet: true),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+    ];
+  }
+
+  List<Widget> _mobilePredict(BuildContext context) {
+    final done = step == 3;
+    return [
+      _phoneEditorPosition(
+        _editor(
+          context,
+          phone: true,
+          spans: [
+            const TextSpan(text: '周末去'),
+            if (done) _goodSpan(context, '露营'),
+            _caretSpan(context),
+          ],
+          tag: done ? '已补全' : null,
+          tagDone: true,
+        ),
+      ),
+      if (step == 1 || step == 2)
+        _phoneStripPosition(
+          _themeSurface(
+            context,
+            height: 38,
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            child: Row(
+              spacing: 4,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: _sparkle(busy: step == 1),
+                ),
+                if (step == 2)
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: _chips(context, const [
+                        '哪玩',
+                        '露营',
+                        '看电影',
+                      ], selectedIndex: 1),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      _phoneKeyboard(context),
+    ];
+  }
+
+  List<Widget> _mobileCorrection(BuildContext context) {
+    final done = step == 3;
+    return [
+      _phoneEditorPosition(
+        _editor(
+          context,
+          phone: true,
+          spans: [
+            const TextSpan(text: '我今天去'),
+            done ? _goodSpan(context, '吃饭') : _wrongSpan(context, '吃反'),
+            _caretSpan(context),
+          ],
+          tag: done ? '已修复' : null,
+          tagDone: true,
+        ),
+      ),
+      if (step == 1 || step == 2)
+        _phoneStripPosition(
+          _themeSurface(
+            context,
+            height: 38,
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            child: Row(
+              spacing: 4,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: _sparkle(busy: step == 1),
+                ),
+                if (step == 2) _fixChip(context, '吃反', '吃饭'),
+              ],
+            ),
+          ),
+        ),
+      _phoneKeyboard(context),
+    ];
+  }
+
+  Widget _phoneEditorPosition(Widget child) =>
+      Positioned(left: 10, right: 10, top: 10, child: child);
+
+  Widget _phoneStripPosition(Widget child) =>
+      Positioned(left: 9, right: 9, top: 62, height: 38, child: child);
+
+  Widget _phoneKeyboard(BuildContext context) {
+    final c = controller;
+    final raw = tokens.raw;
+    if (raw == null || !tokens.canRenderMobileKeyboard) {
+      return Positioned(
+        left: 0,
+        right: 0,
+        top: 106,
+        bottom: 0,
+        child: _fallbackKeyboard(context),
+      );
+    }
+    final keyboard = c.isMobile
+        ? null
+        : c.keyboards.where((k) => k.current).firstOrNull ??
+              c.keyboards.firstOrNull;
+    final schemeName =
+        c.currentSchemaName ??
+        c.installedPackageFor(c.activeSchemeKey)?.displayName ??
+        schemeDisplayName(c.activeSchemeKey);
+    final rawSettings = c.androidSettings;
+    final previewSettings = rawSettings == null
+        ? null
+        : AndroidImeInputSettingsDto(
+            hapticsEnabled: rawSettings.hapticsEnabled,
+            hapticIntensity: rawSettings.hapticIntensity,
+            enterKeyBehavior: rawSettings.enterKeyBehavior,
+            keyPreviewEnabled: rawSettings.keyPreviewEnabled,
+            longPressDelayMs: rawSettings.longPressDelayMs,
+            keyboardHeightScale: 100,
+            deleteSpeed: rawSettings.deleteSpeed,
+            englishMode: rawSettings.englishMode,
+            backspaceGestureMode: rawSettings.backspaceGestureMode,
+            keyboardHeightDp: 230,
+            candidateBarHeightDp: 50,
+            swipeThresholdDp: rawSettings.swipeThresholdDp,
+            keySoundEnabled: rawSettings.keySoundEnabled,
+            keySoundVolume: rawSettings.keySoundVolume,
+            keyHintVisible: rawSettings.keyHintVisible,
+            mnemonicHintsEnabled: rawSettings.mnemonicHintsEnabled,
+            flickKeysEnabled: rawSettings.flickKeysEnabled,
+            numberRowEnabled: false,
+            candidateFontScale: rawSettings.candidateFontScale,
+            doubleSpacePeriodEnabled: rawSettings.doubleSpacePeriodEnabled,
+            symbolAutoReturn: rawSettings.symbolAutoReturn,
+            phrases: rawSettings.phrases,
+            clipboardHistoryEnabled: rawSettings.clipboardHistoryEnabled,
+            clipboardHistoryLimit: rawSettings.clipboardHistoryLimit,
+            clipboardSuggestionEnabled: rawSettings.clipboardSuggestionEnabled,
+            clipboardSuggestionTimeoutSec:
+                rawSettings.clipboardSuggestionTimeoutSec,
+            clipboardReturnAfterPaste: rawSettings.clipboardReturnAfterPaste,
+            clipboardHideSensitive: rawSettings.clipboardHideSensitive,
+            floatingPortraitEnabled: rawSettings.floatingPortraitEnabled,
+            floatingPortraitScale: rawSettings.floatingPortraitScale,
+            floatingLandscapeEnabled: rawSettings.floatingLandscapeEnabled,
+            floatingLandscapeScale: rawSettings.floatingLandscapeScale,
+            configPath: rawSettings.configPath,
+            keyboardLayoutJson: rawSettings.keyboardLayoutJson,
+            message: rawSettings.message,
+          );
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: 106,
+      bottom: 0,
+      child: ClipRect(
+        child: FittedBox(
+          fit: BoxFit.contain,
+          alignment: Alignment.topCenter,
+          child: SizedBox(
+            width: 390,
+            child: CandidatePanelPreview(
+              userRoot: c.info.userRoot,
+              fontCatalog: SystemFontCatalog.forController(c),
+              theme: raw,
+              orientation: PanelOrientationDto.horizontal,
+              showPreedit: false,
+              candidateCount:
+                  c.candidatePageSize ?? c.candidatePreviewPageSize ?? 6,
+              candidates: c.candidatePreviewCandidates,
+              keyboard: true,
+              showKeyboardCandidates: false,
+              editorPreview: true,
+              keyboardSettings: previewSettings,
+              keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+              keyboardMnemonicHintsOverride: c.isMobile
+                  ? null
+                  : keyboard?.hasMnemonics == true,
+              spaceVoiceAvailable: c.previewSpaceVoiceAvailable,
+              keyboardSchemeName: schemeName,
+              keyboardLogo: SchemaLogo(controller: c, size: 28),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _fallbackKeyboard(BuildContext context) => Container(
+    color: tokens.sheetBg,
+    padding: const EdgeInsets.all(10),
+    child: Column(
+      spacing: 8,
+      children: [
+        for (final count in const [10, 9, 9, 5])
+          Expanded(
+            child: Row(
+              spacing: 6,
+              children: [
+                for (var i = 0; i < count; i++)
+                  Expanded(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: tokens.keyFill,
+                        borderRadius: BorderRadius.circular(tokens.keyRadius),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
+
+  Widget _phoneSheet(BuildContext context, Widget child) {
+    final content = Padding(
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: 36,
+            child: Row(
+              spacing: 6,
+              children: [
+                Icon(AppIcons.chevronLeft, size: 20, color: tokens.toolFg),
+                Expanded(
+                  child: Text(
+                    '润色 · 自然 / 正式 / 简洁 / 口语',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _inputTextStyle(
+                      context,
+                      size: 14,
+                      height: 20 / 14,
+                      weight: FontWeight.w500,
+                      color: tokens.toolFg,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: tokens.keyGradient == null ? tokens.keyFill : null,
+                gradient: tokens.keyGradient,
+                borderRadius: BorderRadius.circular(tokens.keyRadius),
+              ),
+              child: child,
+            ),
+          ),
+        ],
+      ),
+    );
+    return Container(
+      decoration: BoxDecoration(
+        color: tokens.sheetImage == null && tokens.sheetGradient == null
+            ? tokens.sheetBg
+            : null,
+        gradient: tokens.sheetImage == null ? tokens.sheetGradient : null,
+      ),
+      child: content.withThemeBackground(tokens.sheetImage),
+    );
+  }
+
+  // ---------- Shared scene primitives ----------
+
+  Widget _editor(
+    BuildContext context, {
+    required List<InlineSpan> spans,
+    String? tag,
+    bool tagDone = false,
+    bool phone = false,
+  }) {
+    final palette = AppPalette.of(context);
+    final baseStyle = TextStyle(
+      fontSize: phone ? 17 : 16,
+      height: 24 / (phone ? 17 : 16),
+      fontWeight: FontWeight.w400,
+      color: palette.ink,
+      leadingDistribution: TextLeadingDistribution.even,
+    );
+    return Container(
+      constraints: BoxConstraints(minHeight: phone ? 46 : 48),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: AppDecoration(
+        color: palette.surface,
+        border: palette.line,
+        radius: phone ? 14 : 12,
+      ),
+      child: Row(
+        spacing: 12,
+        children: [
+          Expanded(
+            child: Text.rich(
+              TextSpan(style: baseStyle, children: spans),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (tag != null)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: tagDone
+                    ? palette.successBackground
+                    : palette.controlSurface,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                tag,
+                style: AppType.label.copyWith(
+                  color: tagDone ? palette.successForeground : palette.ink,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  InlineSpan _caretSpan(BuildContext context) => WidgetSpan(
+    alignment: PlaceholderAlignment.middle,
+    child: Container(
+      width: 2,
+      height: 20,
+      margin: const EdgeInsets.only(left: 1),
+      color: AppPalette.of(context).accentUi,
+    ),
+  );
+
+  TextSpan _goodSpan(BuildContext context, String text) => TextSpan(
+    text: text,
+    style: TextStyle(
+      fontWeight: FontWeight.w600,
+      color: AppPalette.of(context).success,
+    ),
+  );
+
+  TextSpan _wrongSpan(BuildContext context, String text) => TextSpan(
+    text: text,
+    style: TextStyle(
+      fontWeight: FontWeight.w400,
+      decoration: TextDecoration.underline,
+      decorationStyle: TextDecorationStyle.wavy,
+      decorationColor: AppPalette.of(context).error,
+    ),
+  );
+
+  TextSpan _markSpan(BuildContext context, String text) {
+    final palette = AppPalette.of(context);
+    return TextSpan(
+      text: text,
+      style: TextStyle(backgroundColor: palette.accentSoft, color: palette.ink),
+    );
+  }
+
+  Widget _floatSlot(double left, Widget? child) => Container(
+    height: 42,
+    padding: EdgeInsets.only(left: left),
+    alignment: Alignment.centerLeft,
+    child: child,
+  );
+
+  Widget _themeSurface(
+    BuildContext context, {
+    double? height,
+    double? minHeight,
+    required EdgeInsets padding,
+    required Widget child,
+  }) {
+    final radius = BorderRadius.circular(tokens.panelRadius);
+    final inner = child.withThemeBackground(
+      tokens.panelBackdrop,
+      padding: padding,
+    );
+    return Container(
+      height: height,
+      constraints: minHeight == null
+          ? null
+          : BoxConstraints(minHeight: minHeight),
+      decoration: BoxDecoration(
+        color: tokens.panelBackdrop == null ? tokens.panelColor : null,
+        borderRadius: radius,
+        boxShadow: tokens.panelShadow,
+      ),
+      foregroundDecoration: tokens.panelBorderWidth > 0
+          ? BoxDecoration(
+              borderRadius: radius,
+              border: Border.all(
+                color: tokens.panelBorderColor,
+                width: tokens.panelBorderWidth,
+              ),
+            )
+          : null,
+      child: ClipRRect(borderRadius: radius, child: inner),
+    );
+  }
+
+  Widget _cloud(BuildContext context, {Widget? child, bool showTab = false}) {
+    final loading = child == null;
+    return _themeSurface(
+      context,
+      minHeight: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 6,
+        children: [
+          _sparkle(busy: loading),
+          if (!loading) ...[
+            if (showTab)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  border: Border.all(color: tokens.candComment),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  'Tab',
+                  style: _inputTextStyle(
+                    context,
+                    size: 12,
+                    height: 18 / 12,
+                    color: tokens.candComment,
+                  ),
+                ),
+              ),
+            child,
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _sparkle({required bool busy}) => _FiniteSparkle(
+    key: busy ? const ValueKey('ai-sparkle-loading') : null,
+    color: tokens.candLabel,
+    animate: busy && animate,
+  );
+
+  Widget _chips(
+    BuildContext context,
+    List<String> items, {
+    int selectedIndex = 0,
+  }) => Row(
+    mainAxisSize: MainAxisSize.min,
+    spacing: 6,
+    children: [
+      for (var i = 0; i < items.length; i++)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+          decoration: BoxDecoration(
+            color: i == selectedIndex ? tokens.candSelBg : null,
+            borderRadius: BorderRadius.circular(tokens.candRadius),
+          ),
+          child: Text(
+            items[i],
+            style: _inputTextStyle(
+              context,
+              size: 15,
+              height: 20 / 15,
+              weight: FontWeight.w500,
+              color: i == selectedIndex ? tokens.candSelFg : tokens.candFg,
+            ),
+          ),
+        ),
+    ],
+  );
+
+  Widget _fixChip(BuildContext context, String wrong, String fixed) {
+    final palette = AppPalette.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: tokens.candSelBg,
+        borderRadius: BorderRadius.circular(tokens.candRadius),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 6,
+        children: [
+          Text(
+            wrong,
+            style: _inputTextStyle(
+              context,
+              size: 15,
+              height: 20 / 15,
+              color: tokens.candSelFg,
+            ).copyWith(
+              decoration: TextDecoration.lineThrough,
+              decorationColor: palette.error,
+              decorationThickness: 2,
+            ),
+          ),
+          Text(
+            '→',
+            style: _inputTextStyle(
+              context,
+              size: 15,
+              height: 20 / 15,
+              weight: FontWeight.w500,
+              color: tokens.candSelFg,
+            ),
+          ),
+          Text(
+            fixed,
+            style: _inputTextStyle(
+              context,
+              size: 15,
+              height: 20 / 15,
+              weight: FontWeight.w500,
+              color: tokens.candSelFg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _actionPill(
+    BuildContext context,
+    String label, {
+    bool sheet = false,
+  }) => Container(
+    padding: EdgeInsets.symmetric(
+      horizontal: sheet ? 14 : 12,
+      vertical: sheet ? 7 : 4,
+    ),
+    decoration: BoxDecoration(
+      color: tokens.enterGradient == null ? tokens.enterFill : null,
+      gradient: tokens.enterGradient,
+      borderRadius: BorderRadius.circular(tokens.enterRadius),
+    ),
+    child: Text(
+      label,
+      style: _inputTextStyle(
+        context,
+        size: sheet ? 15 : 14,
+        height: 20 / (sheet ? 15 : 14),
+        weight: FontWeight.w600,
+        color: tokens.enterFg,
+      ),
+    ),
+  );
+
+  Widget _waitLine(BuildContext context, String text, {Color? textColor}) {
+    final color = textColor ?? tokens.candComment;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        _FiniteSpinner(size: 16, color: color, animate: animate),
+        Flexible(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: _inputTextStyle(
+              context,
+              size: 14,
+              height: 20 / 14,
+              color: color,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _assistPanel(
+    BuildContext context, {
+    required String header,
+    required Widget body,
+    Widget? action,
+  }) => _themeSurface(
+    context,
+    height: 76,
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          header,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: _inputTextStyle(
+            context,
+            size: 12,
+            height: 18 / 12,
+            color: tokens.candComment,
+          ),
+        ),
+        SizedBox(
+          height: 32,
+          child: Row(spacing: 12, children: [body, ?action]),
+        ),
+      ],
+    ),
+  );
+
+  Widget _trayMenu(BuildContext context) {
+    final palette = AppPalette.of(context);
+    const entries = ['AI 润色与翻译', '边输边译', '边输边润色'];
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 8,
+        children: [
+          Container(
+            width: 176,
+            padding: const EdgeInsets.all(4),
+            decoration: AppDecoration(
+              color: palette.floatFill,
+              shadows: palette.shadowFloat,
+              radius: 12,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < entries.length; i++)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: i == 0 ? palette.accentSoft : null,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      entries[i],
+                      style: AppType.body.copyWith(
+                        color: i == 0 ? palette.onAccentSoft : palette.ink,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Container(
+            width: 32,
+            height: 28,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: palette.controlSurface,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Image.asset(
+              logoAsset,
+              width: 20,
+              height: 20,
+              filterQuality: FilterQuality.medium,
+              excludeFromSemantics: true,
+              errorBuilder: (_, _, _) => Icon(
+                AppIcons.keyboard,
+                size: 16,
+                color: palette.accentUi,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Finite single-pulse sparkle icon; still when paused or inactive.
+class _FiniteSparkle extends StatefulWidget {
+  const _FiniteSparkle({super.key, required this.color, required this.animate});
+
+  final Color color;
+  final bool animate;
+
+  @override
+  State<_FiniteSparkle> createState() => _FiniteSparkleState();
+}
+
+class _FiniteSparkleState extends State<_FiniteSparkle>
+    with SingleTickerProviderStateMixin {
+  static const _duration = Duration(milliseconds: 800);
+  AnimationController? _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_FiniteSparkle old) {
+    super.didUpdateWidget(old);
+    if (old.animate != widget.animate) _sync();
+  }
+
+  void _sync() {
+    if (widget.animate) {
+      (_controller ??= AnimationController(vsync: this, duration: _duration))
+          .forward(from: 0);
+    } else {
+      _controller?.stop();
+      _controller?.value = 1;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = Icon(AppIcons.sparkles, size: 18, color: widget.color);
+    final controller = _controller;
+    if (controller == null || !widget.animate) return icon;
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (_, child) {
+        final wave = Curves.easeInOut.transform(
+          1 - (2 * controller.value - 1).abs(),
+        );
+        return Opacity(opacity: 1 - 0.5 * wave, child: child);
+      },
+      child: icon,
+    );
+  }
+}
+
+/// Finite one-turn loader icon; still when paused or inactive.
+class _FiniteSpinner extends StatefulWidget {
+  const _FiniteSpinner({
+    required this.size,
+    required this.color,
+    required this.animate,
+  });
+
+  final double size;
+  final Color color;
+  final bool animate;
+
+  @override
+  State<_FiniteSpinner> createState() => _FiniteSpinnerState();
+}
+
+class _FiniteSpinnerState extends State<_FiniteSpinner>
+    with SingleTickerProviderStateMixin {
+  static const _duration = Duration(milliseconds: 800);
+  AnimationController? _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_FiniteSpinner old) {
+    super.didUpdateWidget(old);
+    if (old.animate != widget.animate) _sync();
+  }
+
+  void _sync() {
+    if (widget.animate) {
+      (_controller ??= AnimationController(vsync: this, duration: _duration))
+          .forward(from: 0);
+    } else {
+      _controller?.stop();
+      _controller?.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = Icon(AppIcons.loader2, size: widget.size, color: widget.color);
+    final controller = _controller;
+    if (controller == null || !widget.animate) return icon;
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (_, child) =>
+          Transform.rotate(angle: controller.value * math.pi * 2, child: child),
+      child: icon,
+    );
+  }
+}
