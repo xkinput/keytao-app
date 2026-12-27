@@ -200,6 +200,13 @@ class KeyTaoTheme extends StatelessWidget {
     );
     final theme = ThemeData(
       brightness: brightness,
+      platform: switch (platform) {
+        BridgePlatform.macOs => TargetPlatform.macOS,
+        BridgePlatform.android => TargetPlatform.android,
+        BridgePlatform.ios => TargetPlatform.iOS,
+        BridgePlatform.windows => TargetPlatform.windows,
+        _ => TargetPlatform.linux,
+      },
       fontFamily: _fontFamily,
       fontFamilyFallback: platformFontFallback(platform),
       scaffoldBackgroundColor: palette.ground,

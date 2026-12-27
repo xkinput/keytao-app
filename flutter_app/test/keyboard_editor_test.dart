@@ -726,4 +726,86 @@ void main() {
     expect(byKey('keyboard-detail-page'), findsNothing);
     await _done(tester);
   });
+
+  testWidgets(
+    'a 300 dp board on an 844 phone gives 229 in live preview and 300 on card',
+    (tester) async {
+      const phone844 = Size(390, 844);
+      final c = KeyboardController(BridgePlatform.ios);
+      final baseLayout =
+          jsonDecode(c.keyboards.first.previewLayoutJson)
+              as Map<String, dynamic>;
+      final lsspLayout = {
+        ...baseLayout,
+        'id': 'keytao.lssp_3x5',
+        'name': '李氏三拼 3×5',
+        'height': 300,
+        'candidateBarHeight': 50,
+        'rows': [
+          for (var r = 0; r < 5; r++)
+            [
+              for (final ch in const ['a', 'b', 'c', 'd', 'e'])
+                {'label': '$ch$r', 'value': '$ch$r'},
+            ],
+        ],
+      };
+      final lsspJson = jsonEncode(lsspLayout);
+      c.documents['keytao.lssp_3x5'] = lsspJson;
+      final lsspSummary = KeyboardSummaryDto(
+        id: 'keytao.lssp_3x5',
+        name: '李氏三拼 3×5',
+        builtIn: true,
+        current: false,
+        hasMnemonics: false,
+        recommendedSchemas: const ['triple_pinyin_lssp'],
+        previewLayoutJson: lsspJson,
+      );
+      c.keyboards = [
+        lsspSummary,
+        ...c.keyboards.where((k) => k.id != 'keytao.lssp_3x5'),
+      ];
+
+      // Card thumbnail keeps the board's own 300 dp height on an 844 phone.
+      await openSections(tester, c, phone844);
+      final cardPreview = find.descendant(
+        of: byKey('keyboard-card-keytao.lssp_3x5'),
+        matching: find.byType(MobileKeyboardPreview),
+      );
+      final cardAspect = tester
+          .widget<AspectRatio>(
+            find.descendant(of: cardPreview, matching: find.byType(AspectRatio)),
+          )
+          .aspectRatio;
+      expect(390 / cardAspect, closeTo(300, 0.5));
+
+      // Live preview in the editor adapts to the 844 phone (229 dp).
+      await press(tester, button('李氏三拼 3×5，详情与编辑'));
+      final liveStage = byKey('keyboard-detail-live-preview');
+      final liveAspect = tester
+          .widget<AspectRatio>(
+            find.descendant(of: liveStage, matching: find.byType(AspectRatio)),
+          )
+          .aspectRatio;
+      expect(390 / liveAspect, closeTo(229, 0.5));
+      final lsspStageSize = tester.getSize(liveStage);
+      await press(tester, button('返回'));
+
+      // Stage keeps the same fixed size for both 4-row boards.
+      final firstBoard = c.keyboards[1];
+      final secondBoard = c.keyboards[2];
+      await tester.ensureVisible(button('${firstBoard.name}，详情与编辑'));
+      await tester.pumpAndSettle();
+      await press(tester, button('${firstBoard.name}，详情与编辑'));
+      final firstStageSize = tester.getSize(liveStage);
+      await press(tester, button('返回'));
+
+      await tester.ensureVisible(button('${secondBoard.name}，详情与编辑'));
+      await tester.pumpAndSettle();
+      await press(tester, button('${secondBoard.name}，详情与编辑'));
+      final secondStageSize = tester.getSize(liveStage);
+      expect(firstStageSize, secondStageSize);
+      expect(lsspStageSize, firstStageSize);
+      await _done(tester);
+    },
+  );
 }
