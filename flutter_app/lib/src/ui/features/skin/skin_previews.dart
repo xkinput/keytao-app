@@ -158,8 +158,11 @@ class _SkinSwitchedStageState extends State<SkinSwitchedStage> {
   Widget _content() {
     final values = widget.values;
     const pair = [UiColorSchemeDto.light, UiColorSchemeDto.dark];
-    Widget board([UiColorSchemeDto? scheme]) =>
-        SkinKeyboard(values: values, scheme: scheme);
+    // It fills the width it gets: here that of a phone.
+    Widget board([UiColorSchemeDto? scheme]) => SizedBox(
+      width: 400,
+      child: SkinKeyboard(values: values, scheme: scheme),
+    );
     final hidden = values.controller.uiSettings?.hideCandidatePanel ?? false;
     final (axis, children) = switch (_see) {
       _See.candidates when hidden => (
