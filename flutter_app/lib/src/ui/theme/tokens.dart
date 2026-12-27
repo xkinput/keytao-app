@@ -51,6 +51,8 @@ abstract final class AppWidth {
 
 /// Text styles without a colour or a family: both come from the
 /// [DefaultTextStyle] of the App theme.
+///
+/// Large sizes name their optical size: Flutter does not derive it.
 abstract final class AppType {
   static const caption = TextStyle(
     fontSize: 12,
@@ -99,6 +101,7 @@ abstract final class AppType {
     height: 28 / 20,
     fontWeight: FontWeight.w600,
     letterSpacing: 0,
+    fontVariations: [FontVariation('opsz', 20)],
     leadingDistribution: TextLeadingDistribution.even,
   );
   static const page = TextStyle(
@@ -106,6 +109,7 @@ abstract final class AppType {
     height: 32 / 24,
     fontWeight: FontWeight.w600,
     letterSpacing: 0,
+    fontVariations: [FontVariation('opsz', 24)],
     leadingDistribution: TextLeadingDistribution.even,
   );
 
@@ -115,6 +119,7 @@ abstract final class AppType {
     height: 40 / 32,
     fontWeight: FontWeight.w700,
     letterSpacing: -.32,
+    fontVariations: [FontVariation('opsz', 32)],
     leadingDistribution: TextLeadingDistribution.even,
   );
 
