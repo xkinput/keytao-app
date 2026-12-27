@@ -121,9 +121,11 @@ class _StatsState extends State<_Stats> {
   }
 
   @override
-  Widget build(BuildContext context) => PageSection(
-    title: '数据统计',
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: AppSpace.s12,
     children: [
+      Semantics(header: true, child: const Text('数据统计', style: AppType.title)),
       FutureBuilder<AccountStatsDto>(
         future: _stats,
         builder: (context, snapshot) {

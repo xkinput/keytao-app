@@ -253,13 +253,30 @@ void main() => shots((s) async {
     await s.settle();
   }
 
+  Future<void> resetShowcase() async {
+    final step0 = find.byKey(
+      ValueKey(
+        s.phone
+            ? 'demo-step-mobile-live-translate-0'
+            : 'demo-step-desktop-predict-0',
+      ),
+    );
+    if (step0.evaluate().isEmpty) return;
+    await s.tap(step0);
+  }
+
+  Future<void> shootAi(String name) async {
+    await resetShowcase();
+    await s.shootFull(name);
+  }
+
   // `ai`: signed-out state (390, 700, 1200).
   _setAccessibilityStatus(s.tester, denied);
   await s.open(
     _AiShotController(s.platform, signedIn: false),
     page: AppPage.ai,
   );
-  await s.shootFull('ai');
+  await shootAi('ai');
 
   // The remaining parity states are exported for 390 and 1200.
   if (s.size.width == 700) return;
@@ -267,7 +284,7 @@ void main() => shots((s) async {
   // `ai-signed-in`: Pro active, guide incomplete on macOS.
   await s.open(_AiShotController(s.platform), page: AppPage.ai);
   await fillSample();
-  await s.shootFull('ai-signed-in');
+  await shootAi('ai-signed-in');
 
   // `ai-new`: signed in, trial claimable, zero stats.
   await s.open(
@@ -287,7 +304,7 @@ void main() => shots((s) async {
     ),
     page: AppPage.ai,
   );
-  await s.shootFull('ai-new');
+  await shootAi('ai-new');
 
   // `ai-trial`: active 3-day trial.
   await s.open(
@@ -310,7 +327,7 @@ void main() => shots((s) async {
     page: AppPage.ai,
   );
   await fillSample();
-  await s.shootFull('ai-trial');
+  await shootAi('ai-trial');
 
   // `ai-pack`: bonus quota pack only.
   await s.open(
@@ -331,16 +348,16 @@ void main() => shots((s) async {
     page: AppPage.ai,
   );
   await fillSample();
-  await s.shootFull('ai-pack');
+  await shootAi('ai-pack');
 
   // `ai-unlimited`: unlimited plan, all setup done (guide collapsed at bottom).
   _setAccessibilityStatus(s.tester, effective);
   await s.open(
-    _AiShotController(s.platform, unlimited: true),
+    _AiShotController(s.platform, unlimited: true, planName: 'AI 会员'),
     page: AppPage.ai,
   );
   await fillSample();
-  await s.shootFull('ai-unlimited');
+  await shootAi('ai-unlimited');
 
   // `ai-offline`: entitlement load failed.
   _setAccessibilityStatus(s.tester, denied);
@@ -349,7 +366,7 @@ void main() => shots((s) async {
     page: AppPage.ai,
   );
   await fillSample();
-  await s.shootFull('ai-offline');
+  await shootAi('ai-offline');
 
   // `ai-daily`: Lite plan with today transform exhausted.
   await s.open(
@@ -368,7 +385,7 @@ void main() => shots((s) async {
     ),
     page: AppPage.ai,
   );
-  await s.shootFull('ai-daily');
+  await shootAi('ai-daily');
 
   // `ai-upgrade`: upgradeRequired banner.
   await s.open(
@@ -376,29 +393,30 @@ void main() => shots((s) async {
     page: AppPage.ai,
   );
   await fillSample();
-  await s.shootFull('ai-upgrade');
+  await shootAi('ai-upgrade');
 
   // `ai-polish` and `ai-translate`: workbench results.
   await s.open(_AiShotController(s.platform), page: AppPage.ai);
   await fillSample();
   await s.tap(find.byKey(const ValueKey('ai-workbench-submit')));
-  await s.shootFull('ai-polish');
+  await shootAi('ai-polish');
 
   await s.tap(find.text('翻译').last);
   await s.tap(find.byKey(const ValueKey('ai-workbench-live-switch')));
-  await s.shootFull('ai-translate');
+  await shootAi('ai-translate');
 
   // `ai-tuning`: advanced prediction expanded + usage details expanded.
   await s.open(_AiShotController(s.platform), page: AppPage.ai);
   await fillSample();
+  await s.tap(find.byKey(const ValueKey('ai-quota-detail-toggle')));
   if (s.phone) {
     await s.tap(find.byKey(const ValueKey('ai-prediction-advanced-toggle')));
   }
-  await s.shootFull('ai-tuning');
+  await shootAi('ai-tuning');
 
   // `ai-ready`: macOS accessibility effective -> guide collapsed at bottom.
   _setAccessibilityStatus(s.tester, effective);
   await s.open(_AiShotController(s.platform), page: AppPage.ai);
   await fillSample();
-  await s.shootFull('ai-ready');
+  await shootAi('ai-ready');
 });

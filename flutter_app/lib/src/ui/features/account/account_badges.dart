@@ -14,7 +14,8 @@ class AccountBadges extends StatelessWidget {
     this.iconSize = 15,
   });
 
-  static const sponsorHeartColor = Color(0xFFF472B6);
+  static Color sponsorHeartColorOf(BuildContext context) =>
+      AppPalette.of(context).error;
 
   final AccountUserDto user;
   final bool showLevel;
@@ -49,7 +50,7 @@ class AccountBadges extends StatelessWidget {
                   : AppIcons.shieldCheck,
               size: iconSize,
               color: badge.key == 'sponsor'
-                  ? sponsorHeartColor
+                  ? sponsorHeartColorOf(context)
                   : AppPalette.of(context).muted,
               semanticLabel: badge.name,
             ),
