@@ -182,6 +182,32 @@ void main() {
     await _done(tester);
   });
 
+  testWidgets('a text that is not finished outlives the first save', (
+    tester,
+  ) async {
+    final c = await _open(tester, size: const Size(1200, 2400));
+    await press(tester, find.bySemanticsLabel('整体布局'));
+    await _type(tester, byKey('board-name'), '新键盘');
+    final gate = Completer<void>();
+    c.gate = gate.future;
+    await tester.tap(byKey('keyboard-save'));
+    await tester.pump();
+    const field = 'group-row1-light-background';
+    await tester.enterText(byKey(field), '#1234');
+    await tester.pump();
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('保存为自定义'), findsNothing);
+    expect(_text(tester, field), '#1234');
+    expect(find.text('颜色格式不正确'), findsOneWidget);
+    await _type(tester, byKey(field), '#123456');
+    await _save(tester);
+    final (id, layout) = c.saved.last;
+    expect(id, 'my.qwerty26');
+    expect(layout['keyGroups']['row1']['light']['background'], '#123456');
+    await _done(tester);
+  });
+
   testWidgets('English letters can be emptied without coming back', (
     tester,
   ) async {

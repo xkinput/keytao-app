@@ -20,11 +20,13 @@ String layerLabel(String layer) => builtInLayers[layer] ?? layer;
 /// every change to them.
 class KeyboardDraft {
   KeyboardDraft(this.id, String layoutJson, {this._english = false})
-    : layout = jsonDecode(layoutJson) as Map<String, dynamic> {
+    : _opened = id,
+      layout = jsonDecode(layoutJson) as Map<String, dynamic> {
     _selectFirst();
   }
 
   String id;
+  final String _opened;
   Map<String, dynamic> layout;
   bool dirty = false;
 
@@ -108,9 +110,14 @@ class KeyboardDraft {
     return rows[at.$1][at.$2];
   }
 
+  /// Names a text field on [what]. The first save of a built-in keyboard
+  /// changes the [id], but not what is being typed.
+  String scopeOf(String what) => '$_opened-$what';
+
   /// Names the selected key for the text fields that edit it.
-  String get scope =>
-      '$id-$_layer-${english ? 'en' : 'zh'}-${_selected?.$1}-${_selected?.$2}';
+  String get scope => scopeOf(
+    '$_layer-${english ? 'en' : 'zh'}-${_selected?.$1}-${_selected?.$2}',
+  );
 
   /// The English letters are a layout of their own, apart from the Chinese
   /// ones.

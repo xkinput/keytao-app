@@ -57,7 +57,7 @@ class BoardPanel extends StatelessWidget {
       String? placeholder,
       required ValueChanged<String> onChanged,
     }) => DraftField(
-      scope: '${draft.id}-board-$field',
+      scope: draft.scopeOf('board-$field'),
       inputKey: ValueKey('board-$field'),
       label: label,
       value: value,
@@ -206,7 +206,7 @@ class BoardPanel extends StatelessWidget {
           ])
             _ColorField(
               key: ValueKey('group-$group-$mode-$field'),
-              scope: '${draft.id}-$group-$mode-$field',
+              scope: draft.scopeOf('$group-$mode-$field'),
               label: label,
               color: draft.groupColor(group, mode, field),
               onChanged: (color) =>
