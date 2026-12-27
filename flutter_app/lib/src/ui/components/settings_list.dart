@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
@@ -284,18 +287,29 @@ class SettingTile extends StatelessWidget {
                   color: danger && !off ? palette.error : palette.mutedControl,
                 ),
               ?leading,
-              Expanded(child: _text(context, off: off)),
-              if (trailing.isNotEmpty)
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: constraints.maxWidth * .7,
+              if (control case final AppSwitch toggle
+                  when value == null && !chevron)
+                Expanded(
+                  child: _SwitchRow(
+                    gap: AppSpace.s12,
+                    text: _text(context, off: off),
+                    control: toggle,
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: AppSpace.s8,
-                    children: trailing,
+                )
+              else ...[
+                Expanded(child: _text(context, off: off)),
+                if (trailing.isNotEmpty)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: constraints.maxWidth * .7,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: AppSpace.s8,
+                      children: trailing,
+                    ),
                   ),
-                ),
+              ],
             ],
           ),
         ),
@@ -314,6 +328,7 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
     required this.options,
     required this.value,
     this.disabled = const {},
+    this.compact = false,
     required this.onChanged,
   });
   final String label;
@@ -323,6 +338,10 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
 
   /// Options that cannot be chosen now.
   final Set<T> disabled;
+
+  /// Omits the extra touch row padding (`base.css:231`) instead of the 8 px
+  /// settings/about/ai segmented row padding (`settings.css:65`).
+  final bool compact;
 
   /// Null means disabled.
   final ValueChanged<T>? onChanged;
@@ -350,7 +369,7 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
               // Keeps the tray off the lines of its row.
               control: Padding(
                 padding: EdgeInsets.symmetric(
-                  vertical: touch ? AppSpace.s4 : 0,
+                  vertical: touch && !compact ? AppSpace.s4 : 0,
                 ),
                 child: segmented,
               ),
@@ -363,4 +382,105 @@ class SegmentedTile<T extends Object> extends StatelessWidget {
             );
     },
   );
+}
+
+/// Text and switch side by side, letting the switch's flex box shrink into the
+/// gap when a long description overflows (`base.css:235, 238`), while keeping
+/// the switch pinned to the trailing edge without overlapping the text.
+class _SwitchRow extends MultiChildRenderObjectWidget {
+  _SwitchRow({
+    required this.gap,
+    required Widget text,
+    required Widget control,
+  }) : super(children: [text, control]);
+
+  final double gap;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSwitchRow(gap, Directionality.of(context));
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSwitchRow renderObject,
+  ) {
+    renderObject
+      ..gap = gap
+      ..textDirection = Directionality.of(context);
+  }
+}
+
+class _SwitchRowParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderSwitchRow extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _SwitchRowParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _SwitchRowParentData> {
+  _RenderSwitchRow(this._gap, this._textDirection);
+
+  double _gap;
+  set gap(double value) {
+    if (value == _gap) return;
+    _gap = value;
+    markNeedsLayout();
+  }
+
+  TextDirection _textDirection;
+  set textDirection(TextDirection value) {
+    if (value == _textDirection) return;
+    _textDirection = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _SwitchRowParentData) {
+      child.parentData = _SwitchRowParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final text = firstChild!;
+    final control = childAfter(text)!;
+    final width = constraints.maxWidth;
+    control.layout(BoxConstraints(maxWidth: width * .7), parentUsesSize: true);
+    final ew = control.size.width;
+    final baseRoom = math.max(0.0, width - _gap - ew);
+    final natural = text.getMaxIntrinsicWidth(double.infinity);
+    final overflow = natural - baseRoom;
+    final shrink = overflow > 0 && natural + ew > 0
+        ? (overflow * ew / (natural + ew)).clamp(
+            0.0,
+            math.max(0.0, _gap - AppSpace.s4),
+          )
+        : 0.0;
+    final textRoom = math.max(0.0, baseRoom + shrink);
+    text.layout(
+      BoxConstraints(minWidth: textRoom, maxWidth: textRoom),
+      parentUsesSize: true,
+    );
+    final height = math.max(text.size.height, control.size.height);
+    size = constraints.constrain(Size(width, height));
+    final textData = text.parentData! as _SwitchRowParentData;
+    final controlData = control.parentData! as _SwitchRowParentData;
+    final ltr = _textDirection == TextDirection.ltr;
+    textData.offset = Offset(
+      ltr ? 0 : size.width - text.size.width,
+      (size.height - text.size.height) / 2,
+    );
+    controlData.offset = Offset(
+      ltr ? size.width - ew : 0,
+      (size.height - control.size.height) / 2,
+    );
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
 }
