@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -13,15 +15,32 @@ import 'setup_parts.dart';
 String setupStepTitle(SetupStep step) =>
     step == SetupStep.storage ? AppStrings.grantStorage : step.title;
 
+final _invisibleBreaks = RegExp(r'[\u200B\u2060]');
+
+/// Keeps Unix paths together after breaking before the leading slash, matching
+/// Chromium line breaking without changing the spoken or copied path.
+String _breakPath(String text) {
+  final slash = text.indexOf('/');
+  if (slash < 0) return text;
+  final end = text.indexOf(RegExp(r'\s'), slash);
+  final pathEnd = end < 0 ? text.length : end;
+  final path = text.substring(slash, pathEnd).replaceAll('/', '/\u2060');
+  return '${text.substring(0, slash)}\u200B$path${text.substring(pathEnd)}';
+}
+
 /// What to do in one step, its state and its buttons.
 class SetupStepBody extends StatelessWidget {
   const SetupStepBody({
     super.key,
     required this.controller,
     required this.step,
+    this.iosAccessProbed = false,
+    this.onIosSettingsOpened,
   });
   final AppController controller;
   final SetupStep step;
+  final bool iosAccessProbed;
+  final VoidCallback? onIosSettingsOpened;
 
   bool get _done => step.isComplete(controller);
   bool get _works => step == SetupStep.install || step == SetupStep.deploy;
@@ -33,6 +52,10 @@ class SetupStepBody extends StatelessWidget {
     final messages = [
       if (c.isAndroid) ...[c.imeMessage, c.storage?['message'] as String?],
     ];
+    final localError =
+        !c.isMobile && _works && c.local == null && c.error?.isNotEmpty == true
+        ? c.error
+        : null;
     final errors = {
       if (c.isMobile)
         c.error
@@ -53,7 +76,15 @@ class SetupStepBody extends StatelessWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: AppSpace.s4,
-              children: [for (final line in _guide) Text(line)],
+              children: [
+                for (final line in _guide)
+                  step == SetupStep.storage
+                      ? _PlainCopyText(
+                          display: _breakPath(line),
+                          plain: line,
+                        )
+                      : Text(line),
+              ],
             ),
             if (step == SetupStep.component)
               SetupBox(
@@ -70,6 +101,11 @@ class SetupStepBody extends StatelessWidget {
                   ),
                 ],
               ),
+            if (step == SetupStep.fullAccess &&
+                c.isIos &&
+                iosAccessProbed &&
+                !_done)
+              _KeyboardProbe(c),
             if (step == SetupStep.install) SetupSchemePicker(controller: c),
             for (final message in messages)
               if (message?.isNotEmpty == true)
@@ -79,6 +115,20 @@ class SetupStepBody extends StatelessWidget {
                     color: AppPalette.of(context).muted,
                   ),
                 ),
+            if (localError != null && !errors.contains(localError))
+              SelectionArea(
+                child: NoticeBanner(
+                  tone: Tone.error,
+                  title: localError,
+                  actions: [
+                    AppButton(
+                      '重试',
+                      icon: AppIcons.refresh,
+                      onPress: c.busy ? null : c.refreshState,
+                    ),
+                  ],
+                ),
+              ),
             for (final error in errors)
               if (error?.isNotEmpty == true)
                 SelectionArea(
@@ -214,18 +264,31 @@ class SetupStepBody extends StatelessWidget {
       String label, {
       IconData? icon,
       bool busy = false,
+      ButtonRank? rank,
       required VoidCallback? onPress,
     }) => AppButton(
       label,
       icon: icon,
       busy: busy,
-      rank: _done ? ButtonRank.secondary : ButtonRank.primary,
+      rank: rank ?? (_done ? ButtonRank.secondary : ButtonRank.primary),
       onPress: onPress,
     );
     return switch (step) {
-      SetupStep.enable || SetupStep.fullAccess => button(
+      SetupStep.enable => button(
         AppStrings.openSystemSettings,
         onPress: c.busy ? null : c.openInputMethodSettings,
+      ),
+      SetupStep.fullAccess => button(
+        AppStrings.openSystemSettings,
+        rank: _done || iosAccessProbed
+            ? ButtonRank.secondary
+            : ButtonRank.primary,
+        onPress: c.busy
+            ? null
+            : () {
+                onIosSettingsOpened?.call();
+                c.openInputMethodSettings();
+              },
       ),
       SetupStep.select => button(
         AppStrings.chooseKeytao,
@@ -245,7 +308,7 @@ class SetupStepBody extends StatelessWidget {
         onPress: c.busy ? null : () => c.open('$repositoryUrl/releases'),
       ),
       SetupStep.install => button(
-        c.isInstalling && c.installProgress?.stage == 'download'
+        c.isInstalling && c.installProgress?.stage == 'downloading'
             ? '下载中…'
             : c.installButtonTitle,
         icon: AppIcons.download,
@@ -262,55 +325,243 @@ class SetupStepBody extends StatelessWidget {
     };
   }
 
-  /// Opens the operation logs dialog above onboarding.
+  /// Opens the live operation logs dialog above onboarding.
   void _openLogs(BuildContext context) {
-    final c = controller;
     unawaited(
       showAppDialog<void>(
         context,
-        builder: (context) {
-          final palette = AppPalette.of(context);
-          final entries = c.operationLogs;
-          return DialogPane(
-            title: AppStrings.operationLogs,
-            actions: [
-              AppButton(
-                AppStrings.close,
-                onPress: () => Navigator.pop(context),
+        builder: (_) => _OperationLogsDialog(controller: controller),
+      ),
+    );
+  }
+}
+
+/// Renders [display] for layout while preserving [plain] for semantics and copy.
+class _PlainCopyText extends StatefulWidget {
+  const _PlainCopyText({required this.display, required this.plain});
+  final String display;
+  final String plain;
+
+  @override
+  State<_PlainCopyText> createState() => _PlainCopyTextState();
+}
+
+class _PlainCopyTextState extends State<_PlainCopyText> {
+  final _delegate = _PlainCopyDelegate();
+
+  @override
+  void dispose() {
+    _delegate.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Text(widget.display, semanticsLabel: widget.plain);
+    if (SelectionContainer.maybeOf(context) == null) return text;
+    return SelectionContainer(delegate: _delegate, child: text);
+  }
+}
+
+class _PlainCopyDelegate extends MultiSelectableSelectionContainerDelegate {
+  @override
+  void ensureChildUpdated(Selectable selectable) {}
+
+  @override
+  SelectedContent? getSelectedContent() {
+    final content = super.getSelectedContent();
+    if (content == null) return null;
+    return SelectedContent(
+      plainText: content.plainText.replaceAll(_invisibleBreaks, ''),
+    );
+  }
+}
+
+/// iOS reports the full access of the keyboard only once it is typed with.
+class _KeyboardProbe extends StatefulWidget {
+  const _KeyboardProbe(this.controller);
+  final AppController controller;
+
+  @override
+  State<_KeyboardProbe> createState() => _KeyboardProbeState();
+}
+
+class _KeyboardProbeState extends State<_KeyboardProbe> {
+  final _text = TextEditingController();
+  Timer? _timer;
+  bool _checking = false;
+
+  void _onFocus(bool focused) {
+    _timer?.cancel();
+    if (!focused) return;
+    _timer = Timer.periodic(const Duration(milliseconds: 500), (_) => _check());
+  }
+
+  Future<void> _check() async {
+    if (_checking) return;
+    _checking = true;
+    try {
+      await widget.controller.refreshIosKeyboardStatus();
+    } finally {
+      _checking = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: AppSpace.s8,
+    children: [
+      const Text('长按地球键切换到 KeyTao，然后随意输入。'),
+      Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: _onFocus,
+        child: AppTextField(
+          label: AppStrings.testInput,
+          hideLabel: true,
+          placeholder: AppStrings.testInput,
+          controller: _text,
+          onChanged: (_) => _check(),
+          onSubmitted: (_) => _check(),
+        ),
+      ),
+    ],
+  );
+}
+
+class _OperationLogsDialog extends StatefulWidget {
+  const _OperationLogsDialog({required this.controller});
+  final AppController controller;
+
+  @override
+  State<_OperationLogsDialog> createState() => _OperationLogsDialogState();
+}
+
+class _OperationLogsDialogState extends State<_OperationLogsDialog> {
+  static const _eagerLimit = 12;
+  final _scroll = ScrollController();
+  final _tailKey = GlobalKey();
+  late int _anchor = widget.controller.operationLogs.length;
+  int _lastCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastCount = widget.controller.operationLogs.length;
+    widget.controller.addListener(_onLogsChanged);
+  }
+
+  void _onLogsChanged() {
+    final count = widget.controller.operationLogs.length;
+    final atBottom =
+        !_scroll.hasClients ||
+        _scroll.position.pixels >= _scroll.position.maxScrollExtent - 2;
+    if (count < _anchor) _anchor = count;
+    if (_lastCount <= _eagerLimit && count > _eagerLimit) _anchor = count;
+    final grew = count > _lastCount;
+    _lastCount = count;
+    setState(() {});
+    if (grew && atBottom && count > _eagerLimit) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scroll.hasClients) return;
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onLogsChanged);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Widget _line(AppPalette palette, String text) => Text(
+    text,
+    style: AppType.body.merge(AppType.tabular).copyWith(
+      color: text.contains('ERROR') || text.contains('失败')
+          ? palette.error
+          : text.contains('部署完成')
+          ? palette.success
+          : palette.ink,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final entries = widget.controller.operationLogs;
+    final Widget body;
+    if (entries.isEmpty) {
+      body = Text(
+        AppStrings.noLogs,
+        style: AppType.body.copyWith(color: palette.muted),
+      );
+    } else if (entries.length <= _eagerLimit) {
+      body = SelectionArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s8,
+          children: [for (final line in entries) _line(palette, line)],
+        ),
+      );
+    } else {
+      final anchor = _anchor.clamp(0, entries.length);
+      final tail = entries.length - anchor;
+      final height = math.min(MediaQuery.sizeOf(context).height * 0.5, 360.0);
+      body = SizedBox(
+        height: height,
+        child: SelectionArea(
+          child: CustomScrollView(
+            controller: _scroll,
+            anchor: 1.0,
+            center: _tailKey,
+            slivers: [
+              SliverList.builder(
+                itemCount: anchor,
+                itemBuilder: (context, index) {
+                  final i = anchor - 1 - index;
+                  return Padding(
+                    padding: EdgeInsets.only(
+                      bottom: i == entries.length - 1 ? 0 : AppSpace.s8,
+                    ),
+                    child: _line(palette, entries[i]),
+                  );
+                },
+              ),
+              SliverList.builder(
+                key: _tailKey,
+                itemCount: tail,
+                itemBuilder: (context, index) {
+                  final i = anchor + index;
+                  return Padding(
+                    padding: EdgeInsets.only(
+                      bottom: i == entries.length - 1 ? 0 : AppSpace.s8,
+                    ),
+                    child: _line(palette, entries[i]),
+                  );
+                },
               ),
             ],
-            child: entries.isEmpty
-                ? Text(
-                    AppStrings.noLogs,
-                    style: AppType.body.copyWith(color: palette.muted),
-                  )
-                : SelectionArea(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: AppSpace.s8,
-                      children: [
-                        for (final line in entries)
-                          Text(
-                            line,
-                            style: AppType.body
-                                .merge(AppType.tabular)
-                                .copyWith(
-                                  color:
-                                      line.contains('ERROR') ||
-                                          line.contains('失败')
-                                      ? palette.error
-                                      : line.contains('部署完成')
-                                      ? palette.success
-                                      : palette.ink,
-                                ),
-                          ),
-                      ],
-                    ),
-                  ),
-          );
-        },
-      ),
+          ),
+        ),
+      );
+    }
+    return DialogPane(
+      title: AppStrings.operationLogs,
+      actions: [
+        AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
+      ],
+      child: body,
     );
   }
 }

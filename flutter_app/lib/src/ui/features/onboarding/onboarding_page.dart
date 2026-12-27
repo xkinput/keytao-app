@@ -32,6 +32,7 @@ class _OnboardingPageState extends State<OnboardingPage>
   int _index = 0;
   bool _finished = false;
   bool _retargetPending = false;
+  bool _iosAccessProbed = false;
   Set<SetupStep> _detectedSteps = {};
   late final AppLifecycleListener _lifecycle;
   final _open = GlobalKey();
@@ -77,6 +78,7 @@ class _OnboardingPageState extends State<OnboardingPage>
       _detectedSteps = _steps.where(_done).toSet();
       _retargetPending = widget.controller.busy;
       _finished = false;
+      _iosAccessProbed = false;
       widget.controller.setWindowTitle(_steps[_index].title);
     }
   }
@@ -495,6 +497,8 @@ class _OnboardingPageState extends State<OnboardingPage>
       key: ValueKey('setup-${step.name}'),
       controller: widget.controller,
       step: step,
+      iosAccessProbed: _iosAccessProbed,
+      onIosSettingsOpened: () => setState(() => _iosAccessProbed = true),
     );
   }
 

@@ -146,6 +146,9 @@ class _Setup extends ShotController {
   }
 
   @override
+  Future<bool> openInputMethodSettings() async => true;
+
+  @override
   String? latestSchemeVersionFor(String key) => const {
     'keytao': '2026.12.20',
     'xmjd': '2026.11.08',
@@ -218,6 +221,8 @@ Future<void> _onboarding(Shots s) async {
         ..iosKeyboardEnabled = true
         ..iosKeyboardFullAccess = false,
     );
+    await s.tap(find.text(AppStrings.openSystemSettings));
+    await s.shoot('onboarding-ios-access-probe');
     return;
   }
 
@@ -261,7 +266,7 @@ Future<void> _onboarding(Shots s) async {
         '[09:41:06] [DEPLOY] 键道6 部署完成',
       ])
       ..installProgress = const InstallProgressDto(
-        stage: 'download',
+        stage: 'downloading',
         percent: 40,
         message: '正在下载键道6',
       );
