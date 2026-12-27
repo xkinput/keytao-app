@@ -2,11 +2,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/features/skin/theme_library.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/theme_library.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'skin_fixture.dart' show byLabel;
 import 'view_fixture.dart';
 
 class _CategoryApi implements RustLibApi {
@@ -22,7 +23,7 @@ class _CategoryApi implements RustLibApi {
 }
 
 void main() {
-  testWidgets('ThemeLibrarySection groups themes into 纯色 / 图片 / DIY', (
+  testWidgets('ThemeLibrarySection groups themes into 内置 / 图片 / 我的', (
     tester,
   ) async {
     const preview = ThemePreviewColorsDto(
@@ -50,9 +51,9 @@ void main() {
         dark: preview,
       ),
       ThemeSummaryDto(
-        id: 'keytao.nebula',
+        id: 'my.nebula',
         name: '星云',
-        builtIn: true,
+        builtIn: false,
         category: 'diy',
         current: true,
         light: preview,
@@ -72,36 +73,37 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    Finder action(String label) => find.byWidgetPredicate(
-      (widget) => widget is Icon && widget.semanticLabel == label,
-    );
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder.hitTestable());
+      await tester.pumpAndSettle();
+    }
 
-    // The active built-in opens the DIY tab automatically.
-    expect(find.byKey(const ValueKey('theme-category-bar')), findsOneWidget);
-    expect(action('星云 主题操作'), findsOneWidget);
-    expect(action('重命名'), findsNothing);
+    // The group of the current theme is open.
+    expect(byLabel('星云 主题操作'), findsOneWidget);
     expect(find.text('默认'), findsNothing);
     expect(find.text('示例图片'), findsNothing);
 
-    await tester.tap(find.byKey(const ValueKey('theme-category-solid')));
-    await tester.pumpAndSettle();
+    await tap(find.text('内置 1'));
     expect(find.text('默认'), findsOneWidget);
     expect(find.text('示例图片'), findsNothing);
-    expect(action('星云 主题操作'), findsNothing);
-
-    await tester.tap(find.byKey(const ValueKey('theme-category-image')));
-    await tester.pumpAndSettle();
-    expect(find.text('示例图片'), findsOneWidget);
-    expect(find.text('默认'), findsNothing);
-    expect(action('星云 主题操作'), findsNothing);
-
-    await tester.tap(find.byKey(const ValueKey('theme-category-diy')));
-    await tester.pumpAndSettle();
-    await tester.tap(action('星云 主题操作'));
-    await tester.pumpAndSettle();
+    expect(byLabel('星云 主题操作'), findsNothing);
+    await tap(byLabel('默认 主题操作'));
     expect(find.text('移出主题库'), findsOneWidget);
     expect(find.text('删除'), findsNothing);
     expect(find.text('重命名'), findsNothing);
+    await tester.tapAt(const Offset(5, 595));
+    await tester.pumpAndSettle();
+
+    await tap(find.text('图片 1'));
+    expect(find.text('示例图片'), findsOneWidget);
+    expect(find.text('默认'), findsNothing);
+    expect(byLabel('星云 主题操作'), findsNothing);
+
+    await tap(find.text('我的 1'));
+    await tap(byLabel('星云 主题操作'));
+    expect(find.text('移出主题库'), findsNothing);
+    expect(find.text('删除'), findsOneWidget);
+    expect(find.text('重命名'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 

@@ -10,7 +10,8 @@ import 'package:keytao/src/ui/input_page.dart';
 import 'package:keytao/src/ui/keyboard_editor_page.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/shell.dart';
-import 'package:keytao/src/ui/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -431,6 +432,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.text('键盘').hitTestable());
+      await tester.pumpAndSettle();
 
       // Compact cards show names, recommendation tag on recommended card, and 更多键盘 button.
       expect(
@@ -509,6 +512,8 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('键盘').hitTestable());
       await tester.pumpAndSettle();
 
       // Open keyboard detail page via 更多键盘.
@@ -897,8 +902,10 @@ void main() {
   testWidgets(
     'desktop skin page exposes mobile keyboard library, editor, and preview switcher',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.reset);
 
       final c = _KeyboardTestController(BridgePlatform.macOs);
       c.keyboards = _sixKeyboards(currentId: 'keytao.qwerty26');
@@ -917,28 +924,30 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Desktop skin page shows preview mode switcher & mobile keyboard library.
-      expect(
-        find.byKey(const ValueKey('desktop-skin-preview-mode')),
-        findsOneWidget,
-      );
+      // A wide window has room for both previews.
+      expect(find.byType(SkinCandidates), findsOneWidget);
+      expect(find.byType(MobileKeyboardPreview), findsOneWidget);
+
+      // A smaller one switches between them.
+      tester.view.physicalSize = const Size(700, 900);
+      await tester.pumpAndSettle();
+      expect(find.byType(SkinCandidates), findsNWidgets(2));
+      expect(find.byType(MobileKeyboardPreview), findsNothing);
+      await tester.tap(find.text('移动端键盘').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byType(SkinCandidates), findsNothing);
+      expect(find.byType(MobileKeyboardPreview), findsNWidgets(2));
+      await tester.tap(find.text('双端预览').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byType(SkinCandidates), findsOneWidget);
+      expect(find.byType(MobileKeyboardPreview), findsOneWidget);
+
+      tester.view.physicalSize = const Size(1280, 900);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('键盘').hitTestable());
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('mobile-keyboard-library')),
-        findsOneWidget,
-      );
-      expect(find.byType(MobileKeyboardPreview), findsNothing);
-
-      // Switch to mobile keyboard preview mode on PC.
-      await tester.tap(find.text('移动端键盘'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MobileKeyboardPreview), findsWidgets);
-
-      // Switch to dual preview mode (desktop + mobile together).
-      await tester.tap(find.text('双端预览'));
-      await tester.pumpAndSettle();
-      expect(find.byType(MobileKeyboardPreview), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('candidate-preview-stage')),
         findsOneWidget,
       );
 

@@ -1,12 +1,287 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 
+import '../skin_fixture.dart';
 import 'shots.dart';
 
-void main() => shots((s) async {
-  await s.open(ShotController(s.platform), page: AppPage.skin);
+/// A user directory with the pictures of the presets.
+final _root = (Directory('/tmp/keytao-shots')..createSync()).path;
+
+void main() {
+  final pictures = Link('$_root/theme-backgrounds');
+  setUpAll(() {
+    if (pictures.existsSync()) pictures.deleteSync();
+    pictures.createSync(
+      Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+    );
+  });
+  group('page', () => _shots(_page));
+  group('dialogs', () => _shots(_dialogs));
+  group('states', () => _shots(_states));
+  group('editor', () => _shots(_editor));
+}
+
+void _shots(Future<void> Function(_Skin skin) body) => shots((s) async {
+  // The keyboard preview is as wide as a phone only outside of phones.
+  debugDefaultTargetPlatformOverride = s.phone
+      ? TargetPlatform.iOS
+      : TargetPlatform.macOS;
+  // What is read in the test zone never ends.
+  await s.tester.pumpWidget(const SizedBox());
+  await s.tester.runAsync(() async {
+    final context = s.tester.element(find.byType(SizedBox));
+    for (final id in themeBackgroundPresets.keys) {
+      final image = themeBackgroundImage(_root, id)!;
+      await precacheImage(image, context);
+      if (context.mounted) {
+        await precacheImage(ResizeImage(image, width: 320), context);
+      }
+    }
+  });
+  await body(_Skin(s));
+  debugDefaultTargetPlatformOverride = null;
+});
+
+class _Skin {
+  _Skin(this.s);
+  final Shots s;
+  late SkinController app;
+
+  WidgetTester get tester => s.tester;
+  bool get wide => s.size.width >= 840;
+
+  /// Starts the App anew on [tab].
+  Future<SkinController> open({
+    SkinTab tab = SkinTab.theme,
+    void Function(SkinController app)? setUp,
+    BridgePlatform? platform,
+  }) async {
+    RustLib.dispose();
+    final core = SkinCore();
+    RustLib.initMock(api: core);
+    app = SkinController(platform ?? s.platform, core, userRoot: _root);
+    setUp?.call(app);
+    openSkin(app, tab);
+    await s.open(app, page: AppPage.skin);
+    return app;
+  }
+
+  Future<void> press(String label) => tap(byLabel(label));
+  Future<void> text(String text) => tap(find.text(text));
+
+  /// A pinned preview may cover what [Shots.tap] scrolls to the top.
+  Future<void> tap(Finder finder) async {
+    final shown = finder.hitTestable();
+    if (shown.evaluate().isEmpty) return s.tap(finder.last);
+    await tester.tap(shown.last);
+    await s.settle();
+  }
+
+  Future<void> menu(String label, String entry) async {
+    await press(label);
+    await text(entry);
+  }
+
+  Future<void> editor({void Function(SkinController app)? setUp}) async {
+    await open(setUp: setUp);
+    await press('编辑主题');
+  }
+
+  /// Opens a category of the editor.
+  Future<void> category(String name) async {
+    if (wide) return text(name);
+    await press('设置分类');
+    await text(name);
+  }
+}
+
+Future<void> _page(_Skin skin) async {
+  final s = skin.s;
+  await skin.open();
   await s.shoot('skin');
   await s.shootFull('skin-full');
-  await s.tap(find.text('编辑主题'));
+  if (!s.phone) {
+    await skin.open(tab: SkinTab.candidate);
+    await s.shoot('skin-candidates');
+    await s.shootFull('skin-candidates-full');
+  }
+  if (!s.phone && !skin.wide) {
+    // One preview for both.
+    await skin.text('移动端键盘');
+    await s.shoot('skin-see-keyboard');
+    await skin.text('双端预览');
+    await s.shoot('skin-see-both');
+  }
+  await skin.open(tab: SkinTab.keyboard);
+  await s.shoot('skin-keyboard');
+  await s.shootFull('skin-keyboard-full');
+  if (s.phone) {
+    await skin.open(tab: SkinTab.feedback);
+    await s.shoot('skin-sound');
+    await s.shootFull('skin-sound-full');
+  }
+}
+
+Future<void> _dialogs(_Skin skin) async {
+  final s = skin.s, tester = skin.tester;
+  await skin.open();
+  await skin.press('青瓷 主题操作');
+  await s.shoot('skin-menu');
+  await skin.open();
+  await skin.press('主题库操作');
+  await s.shoot('skin-files');
+  await skin.open();
+  await skin.press(AppStrings.chooseAccentColor);
+  await s.shoot('skin-colour');
+  await skin.open();
+  await skin.tap(find.text('字体'));
+  await s.shoot('skin-font');
+
+  void clipboard(SkinController app) =>
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? {'text': 'theme'} : null,
+      );
+  addTearDown(
+    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      null,
+    ),
+  );
+  await skin.open(setUp: clipboard);
+  await skin.menu('主题库操作', '粘贴导入');
+  await s.shoot('skin-imported');
+  await skin.open(
+    setUp: (app) {
+      clipboard(app);
+      app.core.conflict = true;
+    },
+  );
+  await skin.menu('主题库操作', '粘贴导入');
+  await s.shoot('skin-clash');
+  await skin.open(setUp: _own);
+  await skin.menu('夜航 主题操作', '删除');
+  await s.shoot('skin-remove');
+  await skin.open(setUp: _own);
+  await skin.menu('夜航 主题操作', '重命名');
+  await s.shoot('skin-rename');
+}
+
+void _own(SkinController app) {
+  final core = app.core;
+  core.current = core.fork(core.find('keytao.calm'), name: '夜航').id;
+  app.activeThemeId = core.current;
+}
+
+Future<void> _states(_Skin skin) async {
+  final s = skin.s;
+  await skin.open();
+  await skin.tap(find.textContaining(RegExp(r'^图片 \d')));
+  await s.shoot('skin-builtin');
+  await skin.text('我的 0');
+  await s.shoot('skin-empty');
+  await skin.open(setUp: (app) => app.core.failing = 'apply');
+  await skin.press('应用主题 青瓷');
+  await s.shoot('skin-error');
+  await skin.open(
+    setUp: (app) =>
+        app.core.library = Completer<List<ThemeSummaryDto>>().future,
+  );
+  await s.shoot('skin-load');
+  await skin.open(setUp: (app) => app.uiSettings = null);
+  await s.shoot('skin-fail');
+  if (s.phone) {
+    await skin.open(
+      platform: BridgePlatform.android,
+      setUp: (app) => app.files = false,
+    );
+    await s.shoot('skin-storage');
+  } else {
+    await skin.open(
+      platform: BridgePlatform.linux,
+      setUp: (app) => app.desktop = 'GNOME',
+    );
+    await s.shoot('skin-ibus');
+  }
+}
+
+Future<void> _editor(_Skin skin) async {
+  final s = skin.s, tester = skin.tester;
+  Future<void> other() => skin.text(s.phone ? 'PC' : '移动端');
+
+  await skin.editor();
   await s.shoot('skin-theme-editor');
-});
+  await s.shootFull('skin-theme-editor-full');
+  if (skin.wide) {
+    // The first size of the window on macOS.
+    tester.view.physicalSize = const Size(900, 680);
+    await s.shoot('skin-theme-editor-window');
+    tester.view.physicalSize = s.size;
+    await s.settle();
+  }
+
+  if (!s.phone) await other();
+  await skin.category('功能键');
+  await s.shoot('skin-editor-colours');
+  await skin.category('背景与纹理');
+  await skin.text('双色');
+  await skin.press('键盘纹理');
+  await skin.text('点阵');
+  s.scroll.jumpTo(0);
+  await s.shoot('skin-editor-background');
+  await s.shootFull('skin-editor-background-full');
+  await skin.category('动效与特效');
+  await s.shoot('skin-editor-motion');
+  await skin.category('工具栏');
+  await s.shoot('skin-editor-toolbar');
+  await skin.category('按键细节');
+  await s.shootFull('skin-editor-key-full');
+  await skin.category('字体');
+  await s.shoot('skin-editor-font');
+
+  await skin.editor();
+  if (s.phone) await other();
+  await skin.category('面板');
+  await skin.press('面板阴影');
+  s.scroll.jumpTo(0);
+  await s.shoot('skin-editor-panel');
+  await skin.category('候选');
+  await s.shoot('skin-editor-candidate');
+  await skin.category('翻页按钮');
+  await s.shoot('skin-editor-paging');
+  await tester.enterText(find.byType(EditableText), '圆角');
+  await s.shoot('skin-editor-search');
+  await tester.enterText(find.byType(EditableText), '透明度调节');
+  await s.shoot('skin-editor-nothing');
+
+  await skin.editor();
+  await skin.category(s.phone ? '全局与按键' : '全局与布局');
+  await skin.tap(find.text('强调色'));
+  await s.shoot('skin-editor-colour');
+
+  await skin.editor(setUp: (app) => app.core.failing = 'update');
+  await skin.category(s.phone ? '候选栏' : '面板');
+  await skin.press(s.phone ? '显示注释' : '面板阴影');
+  await skin.text('保存');
+  await s.shoot('skin-editor-refused');
+  await skin.press('返回');
+  await s.shoot('skin-editor-guard');
+
+  await skin.editor();
+  await skin.menu('主题，更多', '切换主题');
+  await s.shoot('skin-editor-library');
+
+  await skin.editor(setUp: (app) => app.editorError = '主题文件第 12 行格式不正确');
+  await s.shoot('skin-editor-fail');
+}

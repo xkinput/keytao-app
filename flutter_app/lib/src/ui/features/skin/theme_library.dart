@@ -1,0 +1,554 @@
+import 'dart:async';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import 'fitted_segments.dart';
+import 'theme_actions.dart';
+import 'theme_cards.dart';
+import 'theme_thumbnail.dart';
+
+/// Where a theme comes from.
+enum _Group {
+  builtIn('内置'),
+  image('图片'),
+  own('我的');
+
+  const _Group(this.label);
+  final String label;
+
+  static _Group of(ThemeSummaryDto theme) => !theme.builtIn
+      ? own
+      : theme.category == 'image'
+      ? image
+      : builtIn;
+}
+
+/// 输入主题: every theme of the input method and the current one.
+class ThemeLibrarySection extends StatefulWidget {
+  const ThemeLibrarySection({
+    super.key,
+    required this.controller,
+    this.quickSwitch = false,
+    this.onEdit,
+  });
+  final AppController controller;
+
+  /// On the page. Otherwise the section is the content of a dialog.
+  final bool quickSwitch;
+
+  /// Adds 编辑主题.
+  final VoidCallback? onEdit;
+
+  @override
+  State<ThemeLibrarySection> createState() => _ThemeLibrarySectionState();
+}
+
+class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
+  List<ThemeSummaryDto> _themes = [];
+  List<ThemeSummaryDto> _hiddenThemes = [];
+  _Group? _group;
+  String? _lastCurrentId;
+  late int _revision;
+  ImeUiSettingsDto? _settings;
+  bool _storageReady = false;
+  bool _savingTheme = false;
+  bool _canSaveTheme = false;
+  bool _reloadPending = true;
+  bool _loading = false;
+  bool _loaded = false;
+  bool _working = false;
+  String? _applyingId;
+  String? _error;
+
+  /// What an import changed: the title and one line per change.
+  (String, List<String>)? _imported;
+
+  AppController get _controller => widget.controller;
+  bool get _ready => !_controller.isAndroid || _controller.storageReady;
+  bool get _enabled =>
+      _ready && !_controller.savingTheme && !_loading && !_working;
+  bool get _canSave => _enabled && _controller.canSaveTheme;
+  ThemeSummaryDto? get _current =>
+      _themes.where((theme) => theme.current).firstOrNull;
+
+  @override
+  void initState() {
+    super.initState();
+    _settings = _controller.uiSettings;
+    _revision = _controller.themeLibraryRevision;
+    _storageReady = _ready;
+    _savingTheme = _controller.savingTheme;
+    _canSaveTheme = _controller.canSaveTheme;
+    _controller.addListener(_controllerChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_controllerChanged);
+    super.dispose();
+  }
+
+  void _controllerChanged() {
+    final reloadNeeded =
+        _settings != _controller.uiSettings ||
+        _storageReady != _ready ||
+        _revision != _controller.themeLibraryRevision;
+    final uiChanged =
+        reloadNeeded ||
+        _savingTheme != _controller.savingTheme ||
+        _canSaveTheme != _controller.canSaveTheme;
+    _settings = _controller.uiSettings;
+    _revision = _controller.themeLibraryRevision;
+    _storageReady = _ready;
+    _savingTheme = _controller.savingTheme;
+    _canSaveTheme = _controller.canSaveTheme;
+    if (reloadNeeded) _reloadPending = true;
+    if (_reloadPending && !_working && !_loading && !_controller.savingTheme) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    }
+    if (uiChanged && mounted) setState(() {});
+  }
+
+  Future<void> _load() async {
+    if (!mounted || !_ready || _loading || _controller.savingTheme) return;
+    _reloadPending = false;
+    setState(() => _loading = true);
+    try {
+      final themes = await core.getThemeLibrary();
+      final hidden = _controller.hiddenThemePresets();
+      if (!mounted) return;
+      final visible = themes
+          .where((theme) => theme.current || !hidden.contains(theme.id))
+          .toList();
+      final current = visible.where((theme) => theme.current).firstOrNull;
+      // Every change of a theme leads here, and presets do not change.
+      ThemePictures.of(_controller).changed([
+        for (final theme in themes)
+          if (!theme.builtIn || theme.current) theme.id,
+      ]);
+      setState(() {
+        _themes = visible;
+        _hiddenThemes = themes
+            .where((theme) => hidden.contains(theme.id))
+            .toList();
+        if (_group == null ||
+            (current != null && current.id != _lastCurrentId)) {
+          _group = current == null ? _Group.builtIn : _Group.of(current);
+        }
+        _lastCurrentId = current?.id;
+        _loaded = true;
+      });
+    } catch (failure) {
+      if (mounted) setState(() => _error = errorText(failure));
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+        if (_reloadPending) unawaited(_load());
+      }
+    }
+  }
+
+  void _notice(String message) {
+    if (mounted) showToast(context, message);
+  }
+
+  Future<void> _perform(Future<void> Function() action) async {
+    if (!_enabled) return;
+    setState(() {
+      _working = true;
+      _error = null;
+      _imported = null;
+    });
+    try {
+      await action();
+    } catch (failure) {
+      if (mounted) setState(() => _error = errorText(failure));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _working = false;
+          _applyingId = null;
+        });
+        await _load();
+      }
+    }
+  }
+
+  Future<void> _apply(ThemeSummaryDto theme) => _perform(() async {
+    setState(() => _applyingId = theme.id);
+    await _controller.themeLibraryAction(
+      () => core.applyTheme(id: theme.id),
+      refresh: true,
+      appliedThemeId: theme.id,
+    );
+  });
+
+  Future<void> _duplicate(ThemeSummaryDto theme) => _perform(() async {
+    await _controller.themeLibraryAction(
+      () => core.duplicateTheme(id: theme.id),
+      libraryChanged: true,
+    );
+    _notice('已复制 ${theme.name}（已加入「我的」）');
+  });
+
+  Future<void> _rename(ThemeSummaryDto theme) => _perform(
+    () => renameTheme(context, _controller, id: theme.id, name: theme.name),
+  );
+
+  Future<void> _delete(ThemeSummaryDto theme) async {
+    if (!_enabled) return;
+    final remaining = _themes.where((other) => other.id != theme.id);
+    final fallback =
+        remaining.where((other) => other.id == 'keytao.default').firstOrNull ??
+        remaining.firstOrNull;
+    if (theme.builtIn && theme.current && fallback == null) return;
+    final confirmed = await confirm(
+      context,
+      title: theme.builtIn ? '移出内置主题' : '删除主题',
+      text: [
+        theme.name,
+        if (theme.current) '将切换到${theme.builtIn ? fallback!.name : '默认'}主题。',
+        theme.builtIn ? '之后可在主题库中恢复。' : '删除后无法恢复。',
+      ].join('\n'),
+      ok: theme.builtIn ? '移出主题库' : '删除',
+      danger: !theme.builtIn,
+    );
+    if (!confirmed || !mounted) return;
+    await _perform(() async {
+      await _controller.themeLibraryAction(
+        () async {
+          if (theme.builtIn) {
+            await _controller.setThemePresetHidden(theme.id, hidden: true);
+            if (theme.current) {
+              try {
+                await core.applyTheme(id: fallback!.id);
+              } catch (_) {
+                await _controller.setThemePresetHidden(theme.id, hidden: false);
+                rethrow;
+              }
+            }
+          } else {
+            if (theme.current &&
+                _hiddenThemes.any((other) => other.id == 'keytao.default')) {
+              await _controller.setThemePresetHidden(
+                'keytao.default',
+                hidden: false,
+              );
+            }
+            await core.deleteTheme(id: theme.id);
+          }
+        },
+        refresh: theme.current,
+        libraryChanged: true,
+        appliedThemeId: theme.current
+            ? (theme.builtIn ? fallback?.id : 'keytao.default')
+            : null,
+      );
+      _notice('${theme.builtIn ? '已移出' : '已删除'} ${theme.name}');
+    });
+  }
+
+  Future<void> _restore(ThemeSummaryDto theme) => _perform(() async {
+    await _controller.themeLibraryAction(
+      () => _controller.setThemePresetHidden(theme.id, hidden: false),
+      libraryChanged: true,
+    );
+    _notice('已恢复 ${theme.name}');
+  });
+
+  Future<void> _export(String id, {bool copy = false}) =>
+      _perform(() => shareTheme(context, _controller, id, copy: copy));
+
+  Future<void> _paste() => _perform(() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.trim().isEmpty) {
+      throw StateError('剪贴板为空');
+    }
+    await _import(text);
+  });
+
+  Future<void> _openFile() => _perform(() async {
+    final file = await openFile();
+    if (file == null) return;
+    if (await file.length() > 96 * 1024) {
+      throw StateError('主题文件超过大小上限');
+    }
+    await _import(await file.readAsString());
+  });
+
+  Future<void> _import(String text) async {
+    final preview = await core.previewThemeImport(text: text);
+    if (!mounted) return;
+    var overwrite = false;
+    if (preview.conflict && preview.canOverwrite) {
+      final choice = await askThemeOverwrite(context, preview.name);
+      if (choice == null) return;
+      overwrite = choice;
+    }
+    final result = await _controller.themeLibraryAction(
+      () => core.importTheme(text: text, overwrite: overwrite),
+      refresh: true,
+    );
+    if (!mounted) return;
+    setState(() => _group = _Group.own);
+    final status = switch (result.disposition) {
+      'alreadyInstalled' => '已安装，内容相同，已跳过',
+      'copied' => '已另存为副本',
+      'overwritten' => '已覆盖',
+      _ => '已导入',
+    };
+    final title = '$status ${result.name}';
+    final changes = [
+      if (result.renamedFrom case final original?)
+        '$original → ${result.id}（主题 ID 冲突）',
+      ...result.dropped.map((field) => '已丢弃 $field'),
+      ...result.clamped.map((field) => '已调整 $field'),
+      ...result.unknown.map((field) => '已忽略 $field'),
+      ...result.warnings,
+    ];
+    if (changes.isEmpty) {
+      _notice(title);
+    } else {
+      setState(() => _imported = (title, changes));
+    }
+  }
+
+  List<List<MenuEntry>> _menu() {
+    final current = _current;
+    return [
+      [
+        MenuEntry(
+          '粘贴导入',
+          icon: AppIcons.clipboard,
+          onPress: _canSave ? _paste : null,
+        ),
+        MenuEntry(
+          '导入文件',
+          icon: AppIcons.download,
+          onPress: _canSave ? _openFile : null,
+        ),
+      ],
+      [
+        MenuEntry(
+          '复制分享串',
+          icon: AppIcons.copy,
+          onPress: _enabled && current != null
+              ? () => _export(current.id, copy: true)
+              : null,
+        ),
+        MenuEntry(
+          '导出文件',
+          icon: AppIcons.upload,
+          onPress: _enabled && current != null
+              ? () => _export(current.id)
+              : null,
+        ),
+      ],
+      if (_hiddenThemes.isNotEmpty)
+        [
+          for (final theme in _hiddenThemes)
+            MenuEntry(
+              '恢复 ${theme.name}',
+              icon: AppIcons.arrowBackUp,
+              onPress: _canSave ? () => _restore(theme) : null,
+            ),
+        ],
+    ];
+  }
+
+  List<List<MenuEntry>> _cardMenu(ThemeSummaryDto theme) => [
+    [
+      MenuEntry(
+        '复制',
+        icon: AppIcons.copy,
+        onPress: _canSave ? () => _duplicate(theme) : null,
+      ),
+      if (!theme.builtIn)
+        MenuEntry(
+          '重命名',
+          icon: AppIcons.pencil,
+          onPress: _canSave ? () => _rename(theme) : null,
+        ),
+    ],
+    [
+      MenuEntry(
+        '复制分享串',
+        icon: AppIcons.clipboard,
+        onPress: _enabled ? () => _export(theme.id, copy: true) : null,
+      ),
+      MenuEntry(
+        '导出',
+        icon: AppIcons.upload,
+        onPress: _enabled ? () => _export(theme.id) : null,
+      ),
+    ],
+    [
+      MenuEntry(
+        theme.builtIn ? '移出主题库' : '删除',
+        icon: theme.builtIn ? AppIcons.eyeOff : AppIcons.trash,
+        danger: !theme.builtIn,
+        onPress:
+            _canSave && !(theme.builtIn && theme.current && _themes.length == 1)
+            ? () => _delete(theme)
+            : null,
+      ),
+    ],
+  ];
+
+  /// As in [PageSection], but a long name of a theme does not make it higher:
+  /// the cards below would move when a theme is applied.
+  Widget _header(BuildContext context) {
+    final page = widget.quickSwitch;
+    final name = Text(
+      _current?.name ?? ' ',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: page
+          ? AppType.caption.copyWith(color: AppPalette.of(context).muted)
+          : AppType.title,
+    );
+    return Row(
+      spacing: AppSpace.s8,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // A dialog has its own title.
+              Semantics(
+                header: true,
+                child: page ? const Text('输入主题', style: AppType.title) : name,
+              ),
+              if (page) name,
+            ],
+          ),
+        ),
+        if (widget.onEdit case final onEdit?)
+          AppButton('编辑主题', icon: AppIcons.pencil, onPress: onEdit),
+        AppMenuButton(label: '主题库操作', groups: _menu()),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
+      children: [
+        _header(context),
+        if (_error case final error?)
+          NoticeBanner(
+            tone: Tone.error,
+            title: error,
+            actions: [
+              if (!_loaded && !_loading)
+                AppButton(
+                  '重试',
+                  onPress: () {
+                    setState(() => _error = null);
+                    _load();
+                  },
+                ),
+            ],
+            onDismiss: _loaded ? () => setState(() => _error = null) : null,
+          ),
+        if (_imported case (final title, final changes)?)
+          NoticeBanner(
+            title: title,
+            description: changes.join('\n'),
+            onDismiss: () => setState(() => _imported = null),
+          ),
+        if (!_loaded && _error == null)
+          _cards(6, (_, _) => const ThemeCardSkeleton())
+        else if (_loaded)
+          ..._library(),
+      ],
+    );
+  }
+
+  List<Widget> _library() {
+    final group = _group ?? _Group.builtIn;
+    List<ThemeSummaryDto> themesOf(_Group group) => [
+      for (final theme in _themes)
+        if (_Group.of(theme) == group) theme,
+    ];
+    final themes = themesOf(group);
+    return [
+      FittedSegments<_Group>(
+        key: const ValueKey('theme-groups'),
+        label: '主题分组',
+        full: true,
+        options: {
+          for (final group in _Group.values)
+            group: '${group.label} ${themesOf(group).length}',
+        },
+        value: group,
+        onChanged: (group) => setState(() => _group = group),
+      ),
+      if (themes.isEmpty)
+        _empty(group)
+      else
+        KeyedSubtree(
+          key: ValueKey(group),
+          child: _cards(
+            themes.length,
+            (_, index) => ThemeCard(
+              key: ValueKey('theme-${themes[index].id}'),
+              controller: _controller,
+              theme: themes[index],
+              working: _applyingId == themes[index].id,
+              menu: _cardMenu(themes[index]),
+              onApply: _canSave && !themes[index].current
+                  ? () => _apply(themes[index])
+                  : null,
+            ),
+            current: themes.indexWhere((theme) => theme.current),
+          ),
+        ),
+    ];
+  }
+
+  Widget _cards(int count, IndexedWidgetBuilder card, {int current = -1}) =>
+      widget.quickSwitch &&
+          AppDensity.of(context).isTouch &&
+          WidthClass.of(context) == WidthClass.compact
+      ? ThemeStrip(count: count, current: current, card: card)
+      : ThemeGrid(
+          count: count,
+          current: current,
+          whole: !widget.quickSwitch,
+          card: card,
+        );
+
+  Widget _empty(_Group group) {
+    final own = group == _Group.own, current = _current;
+    return AppCard(
+      children: [
+        EmptyState(
+          icon: AppIcons.palette,
+          title: own ? '还没有自己的主题' : '暂无${group.label}主题',
+          description: own ? '复制、编辑或导入的主题会出现在这里' : '移出的主题可以从右上角菜单恢复。',
+          actions: [
+            if (own && current != null)
+              AppButton(
+                '复制当前主题',
+                icon: AppIcons.copy,
+                onPress: _canSave ? () => _duplicate(current) : null,
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}

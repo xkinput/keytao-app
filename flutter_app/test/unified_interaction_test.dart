@@ -6,13 +6,15 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/settings/android_settings.dart';
-import 'package:keytao/src/ui/color_picker.dart';
 import 'package:keytao/src/ui/app_icons.dart';
+import 'package:keytao/src/ui/components/components.dart' show AppButton;
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/theme_library.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/theme_library.dart';
 import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'skin_fixture.dart' show byLabel;
 import 'view_fixture.dart';
 
 class _EditingController extends ViewController {
@@ -177,7 +179,12 @@ void main() {
       KeyTaoTheme(
         platform: BridgePlatform.macOs,
         home: FScaffold(
-          child: ThemeLibrarySection(controller: controller, quickSwitch: true),
+          child: SingleChildScrollView(
+            child: ThemeLibrarySection(
+              controller: controller,
+              quickSwitch: true,
+            ),
+          ),
         ),
       ),
     );
@@ -187,9 +194,7 @@ void main() {
       await tester.tap(target);
       await tester.pumpAndSettle();
     }
-    Finder action(String label) => find.byWidgetPredicate(
-      (widget) => widget is Icon && widget.semanticLabel == label,
-    );
+    const action = byLabel;
     await tap(action('默认 主题操作'));
     await tap(find.text('复制'));
     await tap(action('薄荷 主题操作'));
@@ -200,12 +205,13 @@ void main() {
     expect(controller.exports, ['mint']);
     await tap(action('薄荷 主题操作'));
     await tap(find.text('移出主题库'));
-    expect(find.byType(FProgress), findsNothing);
+    // Asks first.
+    expect(find.text('移出内置主题'), findsOneWidget);
     expect(controller.hidden, isEmpty);
-    await tap(find.text('移出主题库'));
+    await tap(find.widgetWithText(AppButton, '移出主题库'));
     expect(controller.hidden, {'mint'});
     expect(action('薄荷 主题操作'), findsNothing);
-    await tap(action('恢复内置主题'));
+    await tap(action('主题库操作'));
     await tap(find.text('恢复 薄荷'));
     expect(action('薄荷 主题操作'), findsOneWidget);
     expect(api.current, 'default');
@@ -337,23 +343,24 @@ void main() {
       ..activePage = AppPage.skin;
     await _pump(tester, c, const Size(720, 520));
     final picker = find.descendant(
-      of: find.byType(AccentPicker),
-      matching: find.byIcon(AppIcons.colorPicker),
+      of: find.byType(AccentPicker, skipOffstage: false),
+      matching: find.byIcon(AppIcons.colorPicker, skipOffstage: false),
+      skipOffstage: false,
     );
     await tester.ensureVisible(picker);
-    await tester.pump();
+    await tester.pumpAndSettle();
     await tester.tap(picker);
     await tester.pumpAndSettle();
     final field = find.descendant(
-      of: find.widgetWithText(FTextField, 'HEX'),
+      of: find.byKey(const ValueKey('theme-color-popup')),
       matching: find.byType(EditableText),
     );
     await tester.enterText(field, '#GGGGGG');
     await tester.pump();
     expect(
       tester
-          .widget<FButton>(
-            find.widgetWithText(FButton, AppStrings.apply),
+          .widget<AppButton>(
+            find.widgetWithText(AppButton, AppStrings.apply),
           )
           .onPress,
       isNull,

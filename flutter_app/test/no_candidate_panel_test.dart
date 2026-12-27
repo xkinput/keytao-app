@@ -1,15 +1,15 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:forui/forui.dart';
+import 'package:forui/forui.dart' show FScaffold;
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/candidate_panel_preview.dart';
-import 'package:keytao/src/ui/color_picker.dart';
-import 'package:keytao/src/ui/input_page.dart';
-import 'package:keytao/src/ui/skin_page.dart';
+import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'skin_fixture.dart' show sliderOf;
 import 'view_fixture.dart';
 
 class _PanelController extends ViewController {
@@ -88,35 +88,42 @@ class _PanelController extends ViewController {
   }
 }
 
-Future<void> _pumpSettings(
-  WidgetTester tester,
-  ViewController controller,
-) async {
+Future<void> _pumpSkin(WidgetTester tester, ViewController controller) async {
   tester.view.devicePixelRatio = 1;
-  tester.view.physicalSize = const Size(720, 1000);
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  tester.view.physicalSize = const Size(1200, 1000);
+  addTearDown(tester.view.reset);
   addTearDown(controller.dispose);
   await tester.pumpWidget(
     KeyTaoTheme(
       platform: controller.info.platform,
-      home: FScaffold(
-        child: ListenableBuilder(
-          listenable: controller,
-          builder: (_, _) => controller.isMobile
-              ? InputSettingsPage(controller: controller)
-              : Column(
-                  children: [
-                    Expanded(child: InputSettingsPage(controller: controller)),
-                    Expanded(child: SkinPage(controller: controller)),
-                  ],
-                ),
-        ),
-      ),
+      home: FScaffold(child: SkinPage(controller: controller)),
     ),
   );
   await tester.pumpAndSettle();
 }
+
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  await tester.tap(finder.hitTestable());
+  await tester.pumpAndSettle();
+}
+
+final _mode = find.byWidgetPredicate(
+  (widget) => widget is Segmented<Object> && widget.label == '候选模式',
+);
+Object? _chosen(WidgetTester tester) =>
+    tester.widget<Segmented<Object>>(_mode).value;
+AppSwitch _embedded(WidgetTester tester) => tester.widget(
+  find.byWidgetPredicate(
+    (widget) => widget is AppSwitch && widget.label == AppStrings.embedded,
+  ),
+);
+AppSlider _slider(WidgetTester tester, String label) =>
+    tester.widget(sliderOf(label));
+
+/// The candidate box. The other preview is the keyboard of a phone.
+final _box = find.byWidgetPredicate(
+  (widget) => widget is CandidatePanelPreview && !widget.keyboard,
+);
 
 void main() {
   for (final entry in {
@@ -132,120 +139,61 @@ void main() {
             hide: false,
             orientation: PanelOrientationDto.vertical,
           );
-        await _pumpSettings(tester, controller);
-        final mode = find.byType(BigTextRadioGroup<PanelOrientationDto?>);
-        final embedded = find.widgetWithText(
-          SwitchSetting,
-          AppStrings.embedded,
-        );
-        final font = find.widgetWithText(
-          SliderSetting,
-          AppStrings.candidateFontSize,
-        );
-        final hidden = find.descendant(of: mode, matching: find.text('隐藏'));
-        final editor = find.widgetWithText(FButton, '编辑主题');
-        final pageSize = find.widgetWithText(SettingRow, '候选个数');
-        final isMacOs = entry.key == BridgePlatform.macOs;
-        final candidatePage = find.byType(isMacOs ? SkinPage : InputSettingsPage);
-        final otherPage = find.byType(isMacOs ? InputSettingsPage : SkinPage);
-
-        for (final control in [mode, pageSize, embedded]) {
-          expect(
-            find.descendant(of: candidatePage, matching: control),
-            findsOneWidget,
-          );
-          expect(
-            find.descendant(of: otherPage, matching: control),
-            findsNothing,
-          );
+        await _pumpSkin(tester, controller);
+        AppButton editor() =>
+            tester.widget(find.widgetWithText(AppButton, '编辑主题'));
+        void expectPanel(PanelOrientationDto? orientation) {
+          final shown = orientation != null;
+          expect(_chosen(tester), orientation ?? '隐藏');
+          expect(_embedded(tester).value, !shown);
+          expect(_embedded(tester).onChanged, shown ? isNotNull : isNull);
+          for (final slider in [
+            AppStrings.candidateFontSize,
+            AppStrings.candidatePanelMaxWidth,
+          ]) {
+            expect(
+              _slider(tester, slider).onChanged,
+              shown ? isNotNull : isNull,
+            );
+          }
+          expect(find.text('候选个数'), findsOneWidget);
+          expect(_box, shown ? findsOneWidget : findsNothing);
+          expect(find.text('候选框已隐藏'), shown ? findsNothing : findsOneWidget);
+          // The theme is that of the phone keyboard, too.
+          expect(find.byType(AccentPicker), findsOneWidget);
+          expect(find.byKey(const ValueKey('skin-appearance')), findsOneWidget);
+          expect(controller.uiSettings!.hideCandidatePanel, !shown);
+          expect(controller.uiSettings!.embeddedComposition, isFalse);
         }
+
+        expect(editor().onPress, isNotNull);
+        await _tap(tester, find.text('候选框'));
+        expect(tester.widget<Segmented<Object>>(_mode).options, const {
+          PanelOrientationDto.horizontal: '横排',
+          PanelOrientationDto.vertical: '竖排',
+          '隐藏': '隐藏',
+        });
+        expectPanel(PanelOrientationDto.vertical);
         expect(
-          tester.widget<BigTextRadioGroup<PanelOrientationDto?>>(mode).options,
-          const {
-            PanelOrientationDto.horizontal: '横排',
-            PanelOrientationDto.vertical: '竖排',
-            null: '隐藏',
-          },
-        );
-        expect(tester.widget<SwitchSetting>(embedded).value, isFalse);
-        expect(tester.widget<SwitchSetting>(embedded).onChanged, isNotNull);
-        expect(font, findsOneWidget);
-        expect(find.byType(AccentPicker), findsOneWidget);
-        expect(
-          find.byType(CandidatePanelPreview),
-          findsNWidgets(entry.key == BridgePlatform.macOs ? 1 : 2),
-        );
-        expect(editor, findsOneWidget);
-        expect(tester.widget<FButton>(editor).onPress, isNotNull);
-        expect(mode, findsOneWidget);
-        expect(
-          tester.widget<BigTextRadioGroup<PanelOrientationDto?>>(mode).value,
-          PanelOrientationDto.vertical,
-        );
-        expect(
-          find.byType(BigTextRadioGroup<UiColorSchemeDto>),
-          findsOneWidget,
+          find.text('托盘显示中英状态'),
+          entry.key == BridgePlatform.windows ? findsOneWidget : findsNothing,
         );
 
-        await tester.ensureVisible(hidden);
-        await tester.pump();
-        await tester.tap(hidden);
-        await tester.pumpAndSettle();
-
-        expect(controller.uiSettings!.hideCandidatePanel, isTrue);
+        await _tap(tester, find.text('隐藏'));
+        expectPanel(null);
         expect(
           controller.uiSettings!.orientation,
           PanelOrientationDto.vertical,
         );
         expect(controller.savedOrientations, isEmpty);
-        expect(controller.uiSettings!.embeddedComposition, isFalse);
-        expect(tester.widget<SwitchSetting>(embedded).value, isTrue);
-        expect(tester.widget<SwitchSetting>(embedded).onChanged, isNull);
-        expect(font, findsNothing);
-        expect(find.byType(AccentPicker), findsNothing);
-        expect(find.byType(CandidatePanelPreview), findsNothing);
-        expect(editor, findsOneWidget);
-        expect(tester.widget<FButton>(editor).onPress, isNotNull);
-        expect(mode, findsOneWidget);
-        expect(
-          tester.widget<BigTextRadioGroup<PanelOrientationDto?>>(mode).value,
-          isNull,
-        );
-        expect(
-          find.byType(BigTextRadioGroup<UiColorSchemeDto>),
-          findsOneWidget,
-        );
-        expect(find.text(AppStrings.englishMode), findsOneWidget);
+        await _tap(tester, find.text('主题'));
+        expect(editor().onPress, isNotNull);
 
-        final horizontal = find.text('横排');
-        await tester.ensureVisible(horizontal);
-        await tester.pump();
-        await tester.tap(horizontal);
-        await tester.pumpAndSettle();
-
+        await _tap(tester, find.text('候选框'));
+        await _tap(tester, find.text('横排'));
         expect(controller.savedValues, [true]);
         expect(controller.savedOrientations, [PanelOrientationDto.horizontal]);
-        expect(controller.uiSettings!.hideCandidatePanel, isFalse);
-        expect(
-          controller.uiSettings!.orientation,
-          PanelOrientationDto.horizontal,
-        );
-        expect(controller.uiSettings!.embeddedComposition, isFalse);
-        expect(tester.widget<SwitchSetting>(embedded).value, isFalse);
-        expect(tester.widget<SwitchSetting>(embedded).onChanged, isNotNull);
-        expect(font, findsOneWidget);
-        expect(find.byType(AccentPicker), findsOneWidget);
-        expect(
-          find.byType(CandidatePanelPreview),
-          findsNWidgets(entry.key == BridgePlatform.macOs ? 1 : 2),
-        );
-        expect(editor, findsOneWidget);
-        expect(tester.widget<FButton>(editor).onPress, isNotNull);
-        expect(mode, findsOneWidget);
-        expect(
-          tester.widget<BigTextRadioGroup<PanelOrientationDto?>>(mode).value,
-          PanelOrientationDto.horizontal,
-        );
+        expectPanel(PanelOrientationDto.horizontal);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },
@@ -257,85 +205,48 @@ void main() {
     'macOs skin saves candidate count and retains embedded preference when hidden',
     (tester) async {
       final controller = _PanelController(BridgePlatform.macOs);
-      await _pumpSettings(tester, controller);
-      final skin = find.byType(SkinPage);
-      final pageSize = find.descendant(
-        of: skin,
-        matching: find.byWidgetPredicate((widget) => widget is FSelect<int>),
+      await _pumpSkin(tester, controller);
+      await _tap(tester, find.text('候选框'));
+      final toggle = find.byWidgetPredicate(
+        (widget) => widget is AppSwitch && widget.label == AppStrings.embedded,
       );
-      final embedded = find.descendant(
-        of: skin,
-        matching: find.widgetWithText(SwitchSetting, AppStrings.embedded),
-      );
-      final toggle = find.descendant(
-        of: embedded,
-        matching: find.byType(FSwitch),
-      );
-
+      AppSelect<int> pageSize() => tester.widget(find.byType(AppSelect<int>));
+      expect(pageSize().options, {
+        0: '跟随方案',
+        for (var size = 1; size <= 10; size++) size: '$size 个',
+      });
       for (final size in <int?>[10, 1, null]) {
-        await tester.ensureVisible(pageSize);
-        await tester.pump();
-        await tester.tap(pageSize);
-        await tester.pumpAndSettle();
-        final options = find.byWidgetPredicate(
-          (widget) => widget is FSelectItem<int>,
-        );
-        expect(options, findsNWidgets(11));
-        for (final label in ['跟随方案', ...List.generate(10, (i) => '${i + 1}')]) {
-          expect(
-            find.descendant(of: options, matching: find.text(label)),
-            findsOneWidget,
-          );
-        }
-        final option = find.descendant(
-          of: options,
-          matching: find.text(size?.toString() ?? '跟随方案'),
-        );
+        await _tap(tester, find.byType(AppSelect<int>));
+        final option = find.text(pageSize().options[size ?? 0]!).last;
         await tester.ensureVisible(option);
-        await tester.pump();
+        await tester.pumpAndSettle();
         await tester.tap(option);
         await tester.pumpAndSettle();
         expect(controller.candidatePageSize, size);
       }
       expect(controller.savedPageSizes, [10, 1, null]);
 
-      await tester.ensureVisible(toggle);
-      await tester.pump();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
+      await _tap(tester, toggle);
       expect(controller.savedEmbedded, [true]);
       expect(controller.uiSettings!.embeddedComposition, isTrue);
 
-      final hidden = find.descendant(of: skin, matching: find.text('隐藏'));
-      await tester.ensureVisible(hidden);
-      await tester.pump();
-      await tester.tap(hidden);
-      await tester.pumpAndSettle();
+      await _tap(tester, find.text('隐藏'));
       expect(controller.uiSettings!.hideCandidatePanel, isTrue);
-      expect(tester.widget<SwitchSetting>(embedded).value, isTrue);
-      expect(tester.widget<SwitchSetting>(embedded).onChanged, isNull);
-      expect(pageSize, findsOneWidget);
-      await tester.ensureVisible(toggle);
-      await tester.pump();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
+      expect(_embedded(tester).value, isTrue);
+      expect(_embedded(tester).onChanged, isNull);
+      expect(pageSize().onChanged, isNotNull);
+      await _tap(tester, toggle);
       expect(controller.savedEmbedded, [true]);
 
-      await tester.ensureVisible(find.text('竖排'));
-      await tester.pump();
-      await tester.tap(find.text('竖排'));
-      await tester.pumpAndSettle();
+      await _tap(tester, find.text('竖排'));
       expect(controller.savedValues, [true]);
       expect(controller.savedOrientations, [PanelOrientationDto.vertical]);
       expect(controller.uiSettings!.hideCandidatePanel, isFalse);
       expect(controller.uiSettings!.embeddedComposition, isTrue);
-      expect(tester.widget<SwitchSetting>(embedded).value, isTrue);
-      expect(tester.widget<SwitchSetting>(embedded).onChanged, isNotNull);
+      expect(_embedded(tester).value, isTrue);
+      expect(_embedded(tester).onChanged, isNotNull);
 
-      await tester.ensureVisible(toggle);
-      await tester.pump();
-      await tester.tap(toggle);
-      await tester.pumpAndSettle();
+      await _tap(tester, toggle);
       expect(controller.savedEmbedded, [true, false]);
       expect(controller.uiSettings!.effectiveEmbeddedComposition, isFalse);
       expect(tester.takeException(), isNull);
@@ -351,19 +262,13 @@ void main() {
     testWidgets('${entry.key.name} omits no candidate panel mode', (
       tester,
     ) async {
-      await _pumpSettings(tester, ViewController(entry.key));
-      expect(
-        find.byType(BigTextRadioGroup<PanelOrientationDto?>),
-        findsNothing,
-      );
-      expect(find.text(AppStrings.embedded), findsNothing);
-      expect(
-        find.descendant(
-          of: find.byType(InputSettingsPage),
-          matching: find.widgetWithText(SettingRow, '候选个数'),
-        ),
-        findsOneWidget,
-      );
+      await _pumpSkin(tester, ViewController(entry.key));
+      expect(find.text('候选框'), findsNothing);
+      for (final tab in ['主题', '键盘', '声音与触感']) {
+        await _tap(tester, find.text(tab));
+        expect(_mode, findsNothing);
+        expect(find.text(AppStrings.embedded), findsNothing);
+      }
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(entry.value));

@@ -300,14 +300,26 @@ void main() {
     final controller = await mountShell(tester, _desktopPlatform);
     await tester.tap(find.byKey(const ValueKey('nav-skin')));
     await tester.pumpAndSettle();
-    final editable = find.byWidgetPredicate(
-      (widget) =>
-          widget is EditableText &&
-          widget.controller.text == controller.uiSettings!.themePath,
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = call.arguments['text'] as String;
+        }
+        return null;
+      },
     );
-    await tester.ensureVisible(editable);
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final path = find.text(controller.uiSettings!.themePath!);
+    await tester.ensureVisible(path);
     await tester.pumpAndSettle();
-    final bounds = tester.getRect(editable);
+    final bounds = tester.getRect(path);
     final drag = await tester.startGesture(
       Offset(bounds.left + 75, bounds.center.dy),
       kind: PointerDeviceKind.mouse,
@@ -321,10 +333,15 @@ void main() {
     expect(offsetOf(tester, 'skin'), 0);
     await drag.up();
     await tester.pumpAndSettle();
-    expect(
-      tester.widget<EditableText>(editable).controller.selection.isCollapsed,
-      isFalse,
-    );
+    final command = _desktopPlatform == BridgePlatform.macOs
+        ? LogicalKeyboardKey.meta
+        : LogicalKeyboardKey.control;
+    await tester.sendKeyDownEvent(command);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(command);
+    await tester.pump();
+    expect(copied, isNotEmpty);
+    expect(controller.uiSettings!.themePath, contains(copied));
     expect(controller.activePage, AppPage.skin);
   }, variant: _desktopPlatforms);
 

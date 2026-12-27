@@ -1,0 +1,297 @@
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import '../../components/status.dart' show LoadingPulse, Spinner;
+import 'theme_thumbnail.dart';
+
+/// Cards in a grid of equal columns.
+class ThemeGrid extends StatefulWidget {
+  const ThemeGrid({
+    super.key,
+    required this.count,
+    required this.card,
+    this.current = -1,
+    this.whole = false,
+  });
+  final int count;
+  final IndexedWidgetBuilder card;
+
+  /// The current theme, which has to be in sight.
+  final int current;
+
+  /// Shows every card at once.
+  final bool whole;
+
+  @override
+  State<ThemeGrid> createState() => _ThemeGridState();
+}
+
+class _ThemeGridState extends State<ThemeGrid> {
+  /// Stays on: applying a theme must not close the grid again.
+  late bool _all = widget.whole;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      const gap = AppSpace.s12;
+      final columns = ((box.maxWidth + gap) / (120 + gap)).floor().clamp(2, 4);
+      final first = columns * (columns == 4 ? 2 : 3);
+      if (widget.current >= first) _all = true;
+      final shown = _all ? widget.count : math.min(first, widget.count);
+      final width = (box.maxWidth - gap * (columns - 1)) / columns;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: gap,
+        children: [
+          Wrap(
+            spacing: gap,
+            runSpacing: gap,
+            children: [
+              for (var index = 0; index < shown; index++)
+                SizedBox(
+                  // A hair less: rounding must not start a new line.
+                  width: width - .01,
+                  child: widget.card(context, index),
+                ),
+            ],
+          ),
+          if (shown < widget.count)
+            AppButton(
+              '显示全部 ${widget.count} 套',
+              icon: AppIcons.chevronDown,
+              rank: ButtonRank.ghost,
+              onPress: () => setState(() => _all = true),
+            ),
+        ],
+      );
+    },
+  );
+}
+
+/// Cards in two lines that scroll sideways, for a phone.
+class ThemeStrip extends StatefulWidget {
+  const ThemeStrip({
+    super.key,
+    required this.count,
+    required this.card,
+    this.current = -1,
+  });
+  final int count;
+  final IndexedWidgetBuilder card;
+  final int current;
+
+  static const _width = 152.0;
+
+  @override
+  State<ThemeStrip> createState() => _ThemeStripState();
+}
+
+class _ThemeStripState extends State<ThemeStrip> {
+  int get _rows => widget.count > 2 ? 2 : 1;
+
+  /// Opens at the current theme.
+  late final _scroll = ScrollController(
+    initialScrollOffset:
+        math.max(0, widget.current ~/ _rows) *
+        (ThemeStrip._width + AppSpace.s12),
+  );
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height:
+        _rows * ThemeCard.heightOf(context, ThemeStrip._width) +
+        (_rows - 1) * AppSpace.s12,
+    child: GridView.builder(
+      controller: _scroll,
+      scrollDirection: Axis.horizontal,
+      padding: EdgeInsets.zero,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: _rows,
+        mainAxisExtent: ThemeStrip._width,
+        crossAxisSpacing: AppSpace.s12,
+        mainAxisSpacing: AppSpace.s12,
+      ),
+      itemCount: widget.count,
+      itemBuilder: widget.card,
+    ),
+  );
+}
+
+/// One theme: its picture, its name and a menu. The size does not depend on
+/// the theme or on whether it is the current one.
+class ThemeCard extends StatelessWidget {
+  const ThemeCard({
+    super.key,
+    required this.controller,
+    required this.theme,
+    required this.working,
+    required this.menu,
+    required this.onApply,
+  });
+  final AppController controller;
+  final ThemeSummaryDto theme;
+
+  /// This theme is being applied.
+  final bool working;
+  final List<List<MenuEntry>> menu;
+
+  /// Null for the current theme and while nothing can be saved.
+  final VoidCallback? onApply;
+
+  /// Two lines of text.
+  static double _nameHeight(BuildContext context) {
+    final density = AppDensity.of(context), style = density.labelStyle;
+    final line = MediaQuery.textScalerOf(context).scale(style.fontSize!);
+    return math.max(
+      density.isTouch ? 56 : 48,
+      line * style.height! * 2 + AppSpace.s4,
+    );
+  }
+
+  static double heightOf(BuildContext context, double width) {
+    const borders = 2 * AppDecoration.borderWidth;
+    return (width - borders) / ThemeThumbnail.ratio +
+        _nameHeight(context) +
+        borders;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context), density = AppDensity.of(context);
+    final touch = density.isTouch, current = theme.current;
+    const corner = Radius.circular(AppRadius.md);
+    return Stack(
+      children: [
+        Pressable(
+          label: '应用主题 ${theme.name}',
+          radius: AppRadius.md,
+          checked: current,
+          exclusive: true,
+          onPress: onApply,
+          builder: (context, state) => Container(
+            decoration: AppDecoration(
+              color: palette.surfaceFill,
+              gradient: current ? palette.softFill : null,
+              border: palette.line,
+              highlight: palette.highlight,
+              radius: AppRadius.md,
+            ),
+            foregroundDecoration: BoxDecoration(
+              borderRadius: const BorderRadius.all(corner),
+              border: current
+                  ? Border.all(color: palette.accentUi, width: 2)
+                  : state == PressState.hovered || state == PressState.pressed
+                  ? Border.all(color: palette.controlBorder)
+                  : null,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ClipRRect(
+                  borderRadius: const BorderRadius.vertical(top: corner),
+                  child: ThemeThumbnail(controller: controller, theme: theme),
+                ),
+                Container(
+                  height: _nameHeight(context),
+                  alignment: AlignmentDirectional.centerStart,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: touch ? AppSpace.s12 : AppSpace.s8,
+                  ),
+                  child: Text(
+                    theme.name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: density.labelStyle.copyWith(
+                      color: current ? palette.onAccentSoft : palette.ink,
+                      fontWeight: current ? FontWeight.w600 : null,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (current || working)
+          Positioned(
+            right: AppSpace.s8,
+            bottom: _nameHeight(context) + AppSpace.s8,
+            child: IgnorePointer(
+              child: Container(
+                width: 20,
+                height: 20,
+                alignment: Alignment.center,
+                decoration: AppDecoration(
+                  gradient: AppPalette.accentFill,
+                  radius: AppRadius.full,
+                ),
+                child: working
+                    ? Spinner(size: 14, color: AppPalette.onAccent)
+                    : Icon(
+                        AppIcons.check,
+                        size: 14,
+                        color: AppPalette.onAccent,
+                      ),
+              ),
+            ),
+          ),
+        Positioned(
+          right: touch ? 0 : AppSpace.s4,
+          top: touch ? 0 : AppSpace.s4,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              // The picture below can have any colour.
+              Container(
+                width: touch ? 28 : 24,
+                height: touch ? 28 : 24,
+                decoration: AppDecoration(
+                  color: palette.opaque.surfaceFill,
+                  border: palette.line,
+                  radius: AppRadius.full,
+                ),
+              ),
+              AppMenuButton(
+                label: '${theme.name} 主题操作',
+                groups: menu,
+                small: true,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// The place of a [ThemeCard] while the library loads.
+class ThemeCardSkeleton extends StatelessWidget {
+  const ThemeCardSkeleton({super.key});
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: LoadingPulse(
+      child: LayoutBuilder(
+        builder: (context, box) => Container(
+          height: ThemeCard.heightOf(context, box.maxWidth),
+          decoration: AppDecoration(
+            color: AppPalette.of(context).control,
+            radius: AppRadius.md,
+          ),
+        ),
+      ),
+    ),
+  );
+}
