@@ -415,6 +415,12 @@ class CandidatePanelPreview extends StatelessWidget {
   final bool showPreedit;
   final String? preedit;
 
+  static const _editorCandidates = [
+    (text: '只能', comment: '~a'),
+    (text: '支持', comment: '~i'),
+    (text: '这', comment: ''),
+  ];
+
   static const _candidates = [
     '这',
     '之',
@@ -631,15 +637,11 @@ class CandidatePanelPreview extends StatelessWidget {
                 ? sourceCount > candidateCount
                 : sourceCount >= candidateCount));
     final previewCandidates = List.generate(visibleCount, (index) {
-      final candidate = usesSample
-          ? (text: _candidates[index], comment: _comments[index])
-          : this.candidates[index];
-      final comment =
-          editorPreview &&
-              (candidate.comment.isEmpty || candidate.comment == '🚫')
-          ? '注释'
-          : candidate.comment;
-      return (text: candidate.text, comment: comment);
+      if (!usesSample) return this.candidates[index];
+      if (editorPreview && index < _editorCandidates.length) {
+        return _editorCandidates[index];
+      }
+      return (text: _candidates[index], comment: _comments[index]);
     });
     final commentsBelow = option['commentPosition'] == 'below';
     final verticalFullWidth = vertical && option['verticalFullWidth'] == true;
