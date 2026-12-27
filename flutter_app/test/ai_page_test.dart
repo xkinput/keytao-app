@@ -938,7 +938,10 @@ void main() {
       );
       await _pumpPage(tester, controller, size: const Size(1200, 1200));
       expect(
-        find.text(expectedTitle),
+        find.descendant(
+          of: find.byKey(const ValueKey('ai-workbench-quota-blocked')),
+          matching: find.text(expectedTitle),
+        ),
         findsOneWidget,
         reason: 'status=$status canClaim=$canClaimTrial',
       );

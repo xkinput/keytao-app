@@ -13,11 +13,6 @@ import '../account/login.dart';
 import 'plan_billing_state.dart';
 import 'plan_usage.dart';
 
-// Glyphs already bundled in KeyTaoIcons (scripts/icon-glyphs.txt), requested
-// for addition to app_icons.dart under shared_requests.
-const _giftIcon = IconData(0xeb68, fontFamily: 'KeyTaoIcons');
-const _receiptIcon = IconData(0xedfd, fontFamily: 'KeyTaoIcons');
-
 Future<void>? _activeDialog;
 NavigatorState? _activeNavigator;
 ModalRoute<dynamic>? _activePurchaseRoute;
@@ -648,10 +643,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
     builder: (context, _) {
       final entitlement = c.aiEntitlement;
       final (title, subtitle) = _headerCopy(entitlement);
-      final palette = AppPalette.of(context);
-      final density = AppDensity.of(context);
       final compact = WidthClass.of(context) == WidthClass.compact;
-      final phoneSheet = density.isTouch && compact;
       final store = _store;
       final signedOut = c.accountUser == null;
       final canClaimFresh =
@@ -755,72 +747,57 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
       final refreshFailedWithData =
           !signedOut && entitlement != null && c.aiEntitlementError != null;
 
-      return Stack(
-        children: [
-          DialogPane(
-            title: title,
-            actions: footerActions,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s16,
-              children: [
-                Text(
-                  key: _topAnchor,
-                  subtitle,
-                  style: AppType.body.copyWith(color: palette.muted),
-                ),
-                if (c.hasUnverifiedStoreOrders)
-                  AiUnverifiedPaymentBanner(controller: c),
-                if (_catalogError case final err?)
-                  NoticeBanner(tone: Tone.error, title: err),
-                if (_notice case (final tone, final text))
-                  NoticeBanner(tone: tone, title: text),
-                if (productStillPending &&
-                    _busyAction != AiBillingAction.buy &&
-                    _notice == null)
-                  const NoticeBanner(
-                    tone: Tone.accent,
-                    title: '该方案购买正在等待应用商店响应，可切换其他操作或稍后点击「恢复购买」。',
-                  ),
-                if (refreshFailedWithData)
-                  NoticeBanner(
-                    tone: Tone.error,
-                    title: c.aiEntitlementError!,
-                    actions: [
-                      AppButton(
-                        '刷新用量',
-                        icon: AppIcons.refresh,
-                        busy: _refreshingEntitlement,
-                        onPress: _busy ? null : _refreshEntitlement,
-                      ),
-                    ],
-                  ),
-                _buildUsageBlock(context, entitlement),
-                _buildPlansSection(
-                  context,
-                  entitlement: entitlement,
-                  orderedTiers: orderedTiers,
-                  cyclePlans: cyclePlans,
-                  monthlyPlans: monthlyPlans,
-                  hasMissingStorePrice: hasMissingStorePrice,
-                  canRedeem: canRedeem,
-                ),
-              ],
-            ),
-          ),
-          Positioned(
-            top: phoneSheet ? 14 : 20,
-            right: phoneSheet ? 4 : 18,
-            child: AppIconButton(
-              AppIcons.x,
-              label: '关闭',
-              onPress: () => _closeRouteOnly(
-                Navigator.of(context),
-                ModalRoute.of(context),
+      return DialogPane(
+        title: title,
+        subtitle: subtitle,
+        onClose: () => _closeRouteOnly(
+          Navigator.of(context),
+          ModalRoute.of(context),
+        ),
+        actions: footerActions,
+        child: Column(
+          key: _topAnchor,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s16,
+          children: [
+            if (c.hasUnverifiedStoreOrders)
+              AiUnverifiedPaymentBanner(controller: c),
+            if (_catalogError case final err?)
+              NoticeBanner(tone: Tone.error, title: err),
+            if (_notice case (final tone, final text))
+              NoticeBanner(tone: tone, title: text),
+            if (productStillPending &&
+                _busyAction != AiBillingAction.buy &&
+                _notice == null)
+              const NoticeBanner(
+                tone: Tone.accent,
+                title: '该方案购买正在等待应用商店响应，可切换其他操作或稍后点击「恢复购买」。',
               ),
+            if (refreshFailedWithData)
+              NoticeBanner(
+                tone: Tone.error,
+                title: c.aiEntitlementError!,
+                actions: [
+                  AppButton(
+                    '刷新用量',
+                    icon: AppIcons.refresh,
+                    busy: _refreshingEntitlement,
+                    onPress: _busy ? null : _refreshEntitlement,
+                  ),
+                ],
+              ),
+            _buildUsageBlock(context, entitlement),
+            _buildPlansSection(
+              context,
+              entitlement: entitlement,
+              orderedTiers: orderedTiers,
+              cyclePlans: cyclePlans,
+              monthlyPlans: monthlyPlans,
+              hasMissingStorePrice: hasMissingStorePrice,
+              canRedeem: canRedeem,
             ),
-          ),
-        ],
+          ],
+        ),
       );
     },
   );
@@ -834,7 +811,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
 
     if (c.accountUser == null) {
       return _OfferBox(
-        icon: _giftIcon,
+        icon: AppIcons.gift,
         title: '登录领取 3 天免费试用',
         action: AppButton(
           '登录',
@@ -869,7 +846,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
 
     if (entitlement.canClaimTrial && !entitlement.hasBonusHistory) {
       return _OfferBox(
-        icon: _giftIcon,
+        icon: AppIcons.gift,
         title: '免费开启 ${entitlement.trialDays} 天试用',
         subtitle:
             '${entitlement.data['trialPredictTotal']} 次联想 + '
@@ -922,7 +899,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
           ),
           if (entitlement.canClaimTrial)
             _OfferBox(
-              icon: _giftIcon,
+              icon: AppIcons.gift,
               title: '免费开启 ${entitlement.trialDays} 天试用',
               subtitle:
                   '${entitlement.data['trialPredictTotal']} 次联想 + '
@@ -1080,7 +1057,7 @@ class _AiSubscriptionDialogState extends State<AiSubscriptionDialog> {
                   child: AppButton(
                     _redeemExpanded ? '收起兑换码' : '兑换码激活',
                     key: const ValueKey('redeem-toggle'),
-                    icon: _receiptIcon,
+                    icon: AppIcons.receipt,
                     rank: ButtonRank.ghost,
                     expanded: _redeemExpanded,
                     onPress: _busy ? null : _toggleRedeem,
@@ -1576,20 +1553,13 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
             color: basePalette.surfaceFill,
             gradient: selected ? basePalette.softFill : null,
             border: border,
+            insetRing: selected ? basePalette.accentUi : null,
             highlight: selected ? null : basePalette.highlight,
             radius: AppRadius.md,
           ),
-          child: DecoratedBox(
-            decoration: selected
-                ? BoxDecoration(
-                    border: Border.all(color: basePalette.accentUi, width: 1),
-                    borderRadius: BorderRadius.circular(AppRadius.md - 1),
-                  )
-                : const BoxDecoration(),
-            child: Padding(
-              padding: const EdgeInsets.all(AppSpace.s12),
-              child: inner,
-            ),
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpace.s12),
+            child: inner,
           ),
         );
       },

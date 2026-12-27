@@ -585,6 +585,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
           lines: bare ? 2 : 4,
           expands: true,
           enabled: !stopped,
+          clearWhenDisabled: true,
           placeholder: hint,
           onSubmitted: (_) =>
               unawaited(_startTransform(force: true, validateEmpty: true)),

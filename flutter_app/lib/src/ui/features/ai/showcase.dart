@@ -11,10 +11,6 @@ import '../../components/fields.dart' show paintBar;
 import 'showcase_scenes.dart';
 import 'showcase_specs.dart';
 
-/// Tabler `player-stop` glyph already bundled in `keytao_icons.ttf`; exposed
-/// locally until `AppIcons.playerStop` is added in `app_icons.dart`.
-const _playerStopIcon = IconData(0xed4a, fontFamily: 'KeyTaoIcons');
-
 /// Interactive AI feature showcase: feature list, fixed-height stage drawn
 /// with the active input theme, step controls, and usage copy.
 class AiFeatureShowcase extends StatefulWidget {
@@ -350,7 +346,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
 
     final controls = [
       AppIconButton(
-        playing ? _playerStopIcon : AppIcons.playerPlay,
+        playing ? AppIcons.playerStop : AppIcons.playerPlay,
         key: const ValueKey('ai-demo-play-toggle'),
         label: playing ? '暂停演示' : '播放下一步',
         onPress: _togglePlay,
