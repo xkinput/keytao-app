@@ -13,6 +13,7 @@ import 'package:keytao/src/rust/api/core.dart'
     show AddonStatusDto, WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -138,6 +139,29 @@ class ShotController extends ViewController {
       dataDir: defaultDir,
     );
     libjd = const LibjdStatusDto(available: true, installedVersion: '0.14.0');
+    androidSettings = patchAndroidSettings(androidSettings!, const {
+      'englishMode': 'schema',
+      'keySoundEnabled': false,
+    });
+    desktopSchemaEnglishSwitchKeys = const ['Shift_L'];
+    desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+    windowsIme = windowsImeOf('registered');
+    linuxIme = const LinuxImeStatusDto(
+      kdeSession: true,
+      kdeConfigured: true,
+      running: true,
+      managedPid: 2184,
+      command: '/usr/bin/keytao-ime',
+      kdeNativeProcesses: 1,
+      fallbackProcesses: 2,
+      message: '',
+    );
+    deploySteps
+      ..clear()
+      ..addAll(const [
+        DeployStep('键道6', DeployStepState.ok),
+        DeployStep('Easy English', DeployStepState.ok),
+      ]);
     logSettings = RuntimeLogSettingsDto(
       enabled: true,
       level: RuntimeLogLevelDto.info,
@@ -225,6 +249,23 @@ class ShotController extends ViewController {
         if (keyboard.recommendedSchemas.contains('keytao')) keyboard,
     ];
   }
+
+  static WindowsImeStatusDto windowsImeOf(String state) => WindowsImeStatusDto(
+    packaged: true,
+    registered: state == 'registered',
+    registeredDll: state == 'registered',
+    profileEnabled: state != 'repair_failed',
+    registrationBusy: false,
+    registrationState: state,
+    runtimeDir: r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+    registeredPath: switch (state) {
+      'registered' => r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+      'partial' => r'C:\Program Files (x86)\KeyTao\ime\keytao_tsf.dll',
+      _ => null,
+    },
+    profileStatus: '',
+    message: '',
+  );
 
   static const _operations = [
     '08:12:30 [INSTALL] Easy English 已写入用户目录',
@@ -370,9 +411,19 @@ class Shots {
   Future<void> shoot(String name) async {
     if (parity != null) {
       final state = _state(name);
-      if (state == null) return;
+      if (state == null) return settle();
+      final json = jsonDecode(_reference(state).readAsStringSync()) as Map;
+      // As high as the page of the prototype: a longer one is cut off there.
+      final height = ((json['size'] as List).last as num).toDouble();
+      final window = tester.view.physicalSize;
+      if (height != window.height) {
+        tester.view.physicalSize = Size(size.width, height);
+        await settle();
+        if (height > window.height) scroll.jumpTo(0);
+      }
       // The prototype is measured at rest, without a focus ring.
-      FocusManager.instance.primaryFocus?.unfocus();
+      final focus = FocusManager.instance.primaryFocus;
+      focus?.unfocus();
       await settle();
       expect(tester.takeException(), isNull, reason: '$device $name');
       final boundary = tester.renderObject<RenderRepaintBoundary>(
@@ -386,6 +437,11 @@ class Shots {
       File('$path.json').writeAsStringSync(
         jsonEncode(measure(find.byKey(_capture).evaluate().single, boundary)),
       );
+      if (height != window.height) {
+        tester.view.physicalSize = window;
+      }
+      if (focus?.context?.mounted == true) focus!.requestFocus();
+      await settle();
       return;
     }
     await settle();
@@ -406,7 +462,8 @@ class Shots {
 
   /// What the prototype calls the state [name], if it has it at this width.
   String? _state(String name) {
-    final state = parityStates[name] ?? name;
+    final state =
+        parityStates[name] ?? name.replaceFirst(RegExp(r'-full$'), '');
     return _areas!.containsKey(state) && _reference(state).existsSync()
         ? state
         : null;
@@ -419,22 +476,7 @@ class Shots {
 
   /// The page in front from its top to its end.
   Future<void> shootFull(String name) async {
-    if (parity != null) {
-      final state = _state(name);
-      if (state == null) return;
-      // As high as the page of the prototype: a longer one is cut off there.
-      final json = jsonDecode(_reference(state).readAsStringSync()) as Map;
-      tester.view.physicalSize = Size(
-        size.width,
-        ((json['size'] as List).last as num).toDouble(),
-      );
-      await settle();
-      scroll.jumpTo(0);
-      await shoot(name);
-      tester.view.physicalSize = size;
-      await settle();
-      return;
-    }
+    if (parity != null) return shoot(name);
     scroll.jumpTo(0);
     await settle();
     // Below a navigation bar, or while it is built lazily, the end moves.
@@ -457,7 +499,7 @@ class Shots {
 void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
   setUpAll(() async {
     if (!shotsEnabled) return;
-    await loadShotFonts();
+    await (_fonts ??= loadShotFonts());
     if (parity == null) {
       await Directory(shotsDirectory).create(recursive: true);
     }
@@ -502,11 +544,14 @@ void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
   }
 }
 
+Future<void>? _fonts;
+
 /// The fonts of the App in a test. The files of the comparison folder, if
 /// there is one, are the ones that the pictures of the prototype use too.
 /// macOS keeps PingFang out of reach and its Hiragino file starts with a light
 /// face, so titles look thin without them.
 Future<void> loadShotFonts() async {
+  final folder = parity == null ? null : '$parity/fonts';
   final manifest =
       jsonDecode(await rootBundle.loadString('FontManifest.json')) as List;
   for (final entry in manifest) {
@@ -518,12 +563,15 @@ Future<void> loadShotFonts() async {
       if (family == _latin) ...['Microsoft YaHei UI', 'Segoe UI Emoji'],
     ]) {
       await _load(name, [
-        for (final font in entry['fonts'] as List)
-          rootBundle.load(font['asset'] as String),
+        if (folder != null && family == _latin)
+          // The prototype has one font for all systems.
+          _read(['$folder/latin.ttf'])
+        else
+          for (final font in entry['fonts'] as List)
+            rootBundle.load(font['asset'] as String),
       ]);
     }
   }
-  final folder = parity == null ? null : '$parity/fonts';
   const system = '/System/Library/Fonts';
   Future<ByteData> file(String own, String fallback) =>
       _read([if (folder != null) '$folder/$own', '$system/$fallback']);
