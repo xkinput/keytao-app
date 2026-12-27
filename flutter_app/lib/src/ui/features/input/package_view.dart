@@ -59,9 +59,10 @@ SchemeView packageView(
   );
   final deployFailed = failedSteps.isNotEmpty;
   final needsDeploy =
+      active &&
       !c.prefersLibjd &&
       !c.isDeploying &&
-      (deployFailed || (active && current && local?.deployed == false));
+      (deployFailed || (current && local?.deployed == false));
   final deployError = c.packageDeployError(key);
   final removing = c.removingSchemeKey == key;
   final download = removing ? null : schemeDownload(c, key);
@@ -103,7 +104,10 @@ SchemeView packageView(
       )
     else if (active || package.hasPackageZip)
       action(
-        c.prefersLibjd && !c.usesImportedLibjd(key) ? AppStrings.deploy : '使用',
+        // Makes it the active one, which also deploys or converts it.
+        (c.prefersLibjd ? !c.usesImportedLibjd(key) : deployFailed)
+            ? AppStrings.deploy
+            : '使用',
         AppIcons.playerPlay,
         onActivate ?? () => c.activateSchemePackage(key),
       )

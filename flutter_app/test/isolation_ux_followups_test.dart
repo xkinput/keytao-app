@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/app.dart';
@@ -21,6 +22,32 @@ import 'package:material_ui/material_ui.dart';
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
 import 'scheme_menu.dart';
 import 'view_fixture.dart';
+
+/// Rime itself also switches to the package it is told to.
+class _ActivatingCore extends _FollowupsCore {
+  @override
+  Future<void> crateApiCoreSwitchPackage({
+    required String packageKey,
+    String? schemaId,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    calls.add('switchPackage:$packageKey:${schemaId ?? ''}');
+    customInstalledPackages = [
+      for (final package in customInstalledPackages!)
+        InstalledPackageDto(
+          schemeKey: package.schemeKey,
+          active: package.schemeKey == packageKey,
+          hasPackageZip: true,
+        ),
+    ];
+    local = LocalSchemaDto(
+      installed: true,
+      deployed: true,
+      installedScheme: packageKey,
+      schemas: [packageKey],
+    );
+  }
+}
 
 class _FollowupsCore extends FakeCore {
   _FollowupsCore() {
@@ -716,6 +743,76 @@ void main() {
       expect(api.calls, contains('deployDefault'));
     },
   );
+
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.android]) {
+    testWidgets('${platform.name}: 部署 after a failed deployment activates '
+        'the scheme', (tester) async {
+      final api = _ActivatingCore()
+        ..customInstalledPackages = const [
+          InstalledPackageDto(
+            schemeKey: 'keytao',
+            active: true,
+            hasPackageZip: true,
+          ),
+          InstalledPackageDto(
+            schemeKey: 'xmjd',
+            active: false,
+            hasPackageZip: true,
+          ),
+        ];
+      RustLib.initMock(api: api);
+      const channel = MethodChannel('keytao/android');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => {'granted': true, 'writable': true},
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final c =
+          AppController(
+              info: BridgeInfo(
+                platform: platform,
+                appVersion: '3.0.4',
+                userRoot: '/rime',
+              ),
+            )
+            ..local = deployedLocal
+            ..installedPackages = api.customInstalledPackages!;
+      c.deploySteps.add(
+        const DeployStep(
+          '星猫键道 部署失败',
+          DeployStepState.failed,
+          packageKey: 'xmjd',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: c,
+              builder: (_, _) =>
+                  SchemePackageRow(controller: c, schemeKey: 'xmjd'),
+            ),
+          ),
+        ),
+      );
+      expect(c.activeSchemeKey, 'keytao');
+      expect(find.text('部署失败'), findsOneWidget);
+      await tester.tap(schemeButton('xmjd', '部署'));
+      await tester.pumpAndSettle();
+      expect(
+        api.calls.where(RegExp('^(switchPackage|deploy)').hasMatch),
+        ['switchPackage:xmjd:'],
+      );
+      expect(c.activeSchemeKey, 'xmjd');
+    });
+  }
 
   testWidgets(
     'ime-jd import shows dictionary progress only on its card and then shows active state',
