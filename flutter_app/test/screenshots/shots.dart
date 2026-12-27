@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -13,6 +14,7 @@ import 'package:keytao/src/rust/api/core.dart'
     show AddonStatusDto, WanxiangGrammarStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -121,6 +123,9 @@ class ShotCore implements RustLibApi {
   );
 }
 
+/// The number and symbol rows that every keyboard of the core comes with.
+final keyboardLayers = _library['layers'] as Map<String, dynamic>;
+
 /// The App in daily use: a few schemes, all keyboards, no account.
 class ShotController extends ViewController {
   ShotController(super.platform)
@@ -131,6 +136,22 @@ class ShotController extends ViewController {
         ),
       ) {
     appUpdate = null;
+    uiSettings = ImeUiSettingsDto(
+      colorScheme: UiColorSchemeDto.auto,
+      effectiveColorScheme: EffectiveColorSchemeDto.light,
+      orientation: PanelOrientationDto.horizontal,
+      embeddedComposition: false,
+      hideCandidatePanel: false,
+      showTrayModeIndicator: true,
+      candidatePanelMaxWidth: 640,
+      effectiveEmbeddedComposition: false,
+      accentColor: uiSettings!.accentColor,
+      backgroundColor: '',
+      fontSize: 17,
+      themeExists: true,
+      themePath: '~/Library/Rime/keytao/theme.yaml',
+      message: '',
+    );
     versions = ComponentVersionsDto(
       appVersion: '3.0.4',
       librimeVersion: '1.18.0',
@@ -138,6 +159,29 @@ class ShotController extends ViewController {
       dataDir: defaultDir,
     );
     libjd = const LibjdStatusDto(available: true, installedVersion: '0.14.0');
+    androidSettings = patchAndroidSettings(androidSettings!, const {
+      'englishMode': 'schema',
+      'keySoundEnabled': false,
+    });
+    desktopSchemaEnglishSwitchKeys = const ['Shift_L'];
+    desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+    windowsIme = windowsImeOf('registered');
+    linuxIme = const LinuxImeStatusDto(
+      kdeSession: true,
+      kdeConfigured: true,
+      running: true,
+      managedPid: 2184,
+      command: '/usr/bin/keytao-ime',
+      kdeNativeProcesses: 1,
+      fallbackProcesses: 2,
+      message: '',
+    );
+    deploySteps
+      ..clear()
+      ..addAll(const [
+        DeployStep('键道6', DeployStepState.ok),
+        DeployStep('Easy English', DeployStepState.ok),
+      ]);
     logSettings = RuntimeLogSettingsDto(
       enabled: true,
       level: RuntimeLogLevelDto.info,
@@ -208,7 +252,7 @@ class ShotController extends ViewController {
       enabledPackages: const [],
     );
     keyboards = [
-      for (final keyboard in _library['keyboards'] as List)
+      for (final keyboard in _keyboards)
         KeyboardSummaryDto(
           id: keyboard['id'] as String,
           name: keyboard['name'] as String,
@@ -225,6 +269,23 @@ class ShotController extends ViewController {
         if (keyboard.recommendedSchemas.contains('keytao')) keyboard,
     ];
   }
+
+  static WindowsImeStatusDto windowsImeOf(String state) => WindowsImeStatusDto(
+    packaged: true,
+    registered: state == 'registered',
+    registeredDll: state == 'registered',
+    profileEnabled: state != 'repair_failed',
+    registrationBusy: false,
+    registrationState: state,
+    runtimeDir: r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+    registeredPath: switch (state) {
+      'registered' => r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
+      'partial' => r'C:\Program Files (x86)\KeyTao\ime\keytao_tsf.dll',
+      _ => null,
+    },
+    profileStatus: '',
+    message: '',
+  );
 
   static const _operations = [
     '08:12:30 [INSTALL] Easy English 已写入用户目录',
@@ -248,6 +309,21 @@ class ShotController extends ViewController {
     words: ['测试'],
     codes: [],
   );
+
+  /// In the order of the prototype. The core has 九键拼音键盘 second.
+  static final List<dynamic> _keyboards = () {
+    final all = _library['keyboards'] as List;
+    int place(String id) => const [
+      'keytao.qwerty26',
+      'keytao.keytao26',
+      'keytao.keytao30',
+      'keytao.keydo30',
+      'keytao.lssp_3x5',
+      'keytao.lssp_4x4',
+      'keytao.pinyin9',
+    ].indexOf(id);
+    return [...all]..sort((a, b) => place(a['id']) - place(b['id']));
+  }();
   static final _logo = File('assets/logo.png').absolute.path;
   static bool _isCurrent(dynamic keyboard) =>
       keyboard['id'] == 'keytao.keytao26';
@@ -345,6 +421,12 @@ class Shots {
   }
 
   Future<void> tap(Finder finder) async {
+    // A long list is built as it comes into view.
+    for (var end = false; finder.evaluate().isEmpty && !end;) {
+      end = scroll.pixels >= scroll.maxScrollExtent;
+      scroll.jumpTo(min(scroll.pixels + 300, scroll.maxScrollExtent));
+      await settle();
+    }
     if (finder.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(finder);
       await settle();
@@ -367,13 +449,26 @@ class Shots {
 
   /// Writes `<device>-<name>-<light|dark>.png`, or for the comparison
   /// `<area>/<state>.<width>.<light|dark>.png` and its measurements.
-  Future<void> shoot(String name) async {
+  ///
+  /// What goes by itself is shown by [last], just before the picture.
+  Future<void> shoot(String name, {Finder? last}) async {
     if (parity != null) {
       final state = _state(name);
-      if (state == null) return;
+      if (state == null) return settle();
+      final json = jsonDecode(_reference(state).readAsStringSync()) as Map;
+      // As high as the page of the prototype: a longer one is cut off there.
+      final height = ((json['size'] as List).last as num).toDouble();
+      final window = tester.view.physicalSize;
+      if (height != window.height) {
+        tester.view.physicalSize = Size(size.width, height);
+        await settle();
+        if (height > window.height) scroll.jumpTo(0);
+      }
       // The prototype is measured at rest, without a focus ring.
-      FocusManager.instance.primaryFocus?.unfocus();
+      final focus = FocusManager.instance.primaryFocus;
+      focus?.unfocus();
       await settle();
+      await _press(last);
       expect(tester.takeException(), isNull, reason: '$device $name');
       final boundary = tester.renderObject<RenderRepaintBoundary>(
         find.byKey(_capture),
@@ -386,14 +481,28 @@ class Shots {
       File('$path.json').writeAsStringSync(
         jsonEncode(measure(find.byKey(_capture).evaluate().single, boundary)),
       );
+      if (height != window.height) {
+        tester.view.physicalSize = window;
+      }
+      if (focus?.context?.mounted == true) focus!.requestFocus();
+      await settle();
       return;
     }
     await settle();
+    await _press(last);
     expect(tester.takeException(), isNull, reason: '$device $name');
     await _write(
       tester.renderObject(find.byKey(_capture)),
       '$shotsDirectory/$device-$name-${brightness.name}',
     );
+  }
+
+  Future<void> _press(Finder? last) async {
+    if (last == null) return;
+    await tester.tap(last);
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
   }
 
   Future<void> _write(RenderRepaintBoundary boundary, String path) =>
@@ -406,7 +515,8 @@ class Shots {
 
   /// What the prototype calls the state [name], if it has it at this width.
   String? _state(String name) {
-    final state = parityStates[name] ?? name;
+    final state =
+        parityStates[name] ?? name.replaceFirst(RegExp(r'-full$'), '');
     return _areas!.containsKey(state) && _reference(state).existsSync()
         ? state
         : null;
@@ -419,22 +529,7 @@ class Shots {
 
   /// The page in front from its top to its end.
   Future<void> shootFull(String name) async {
-    if (parity != null) {
-      final state = _state(name);
-      if (state == null) return;
-      // As high as the page of the prototype: a longer one is cut off there.
-      final json = jsonDecode(_reference(state).readAsStringSync()) as Map;
-      tester.view.physicalSize = Size(
-        size.width,
-        ((json['size'] as List).last as num).toDouble(),
-      );
-      await settle();
-      scroll.jumpTo(0);
-      await shoot(name);
-      tester.view.physicalSize = size;
-      await settle();
-      return;
-    }
+    if (parity != null) return shoot(name);
     scroll.jumpTo(0);
     await settle();
     // Below a navigation bar, or while it is built lazily, the end moves.
@@ -457,7 +552,7 @@ class Shots {
 void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
   setUpAll(() async {
     if (!shotsEnabled) return;
-    await loadShotFonts();
+    await (_fonts ??= loadShotFonts());
     if (parity == null) {
       await Directory(shotsDirectory).create(recursive: true);
     }
@@ -502,11 +597,14 @@ void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
   }
 }
 
+Future<void>? _fonts;
+
 /// The fonts of the App in a test. The files of the comparison folder, if
 /// there is one, are the ones that the pictures of the prototype use too.
 /// macOS keeps PingFang out of reach and its Hiragino file starts with a light
 /// face, so titles look thin without them.
 Future<void> loadShotFonts() async {
+  final folder = parity == null ? null : '$parity/fonts';
   final manifest =
       jsonDecode(await rootBundle.loadString('FontManifest.json')) as List;
   for (final entry in manifest) {
@@ -518,12 +616,15 @@ Future<void> loadShotFonts() async {
       if (family == _latin) ...['Microsoft YaHei UI', 'Segoe UI Emoji'],
     ]) {
       await _load(name, [
-        for (final font in entry['fonts'] as List)
-          rootBundle.load(font['asset'] as String),
+        if (folder != null && family == _latin)
+          // The prototype has one font for all systems.
+          _read(['$folder/latin.ttf'])
+        else
+          for (final font in entry['fonts'] as List)
+            rootBundle.load(font['asset'] as String),
       ]);
     }
   }
-  final folder = parity == null ? null : '$parity/fonts';
   const system = '/System/Library/Fonts';
   Future<ByteData> file(String own, String fallback) =>
       _read([if (folder != null) '$folder/$own', '$system/$fallback']);

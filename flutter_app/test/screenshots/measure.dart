@@ -42,8 +42,10 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
     preview =
         preview ||
         _previews.contains(type) ||
-        // What a stage shows, scaled to fit.
+        // What a stage shows, scaled to fit. A segment in its bar scales its
+        // name too.
         type == 'FittedBox' &&
+            (element.widget as FittedBox).child is ConstrainedBox &&
             element.findAncestorWidgetOfExactType<PreviewStage>() != null &&
             element.findAncestorWidgetOfExactType<LoadingPulse>() == null;
     if (element is RenderObjectElement) {
@@ -742,14 +744,17 @@ class _Pen implements Canvas {
   }
   final _Paper paper;
   late final Canvas _real;
-  final _states = <(Rect, double)>[];
+  final _states = <(Rect, double, Rect?)>[];
+
+  /// The dot that is being filled, as for a colour to choose.
+  Rect? _dot;
 
   Matrix4 get matrix => Matrix4.fromFloat64List(_real.getTransform());
 
   @override
   void save() {
     _real.save();
-    _states.add((paper.clip, paper.opacity));
+    _states.add((paper.clip, paper.opacity, _dot));
   }
 
   @override
@@ -762,7 +767,8 @@ class _Pen implements Canvas {
   void restore() {
     if (_states.isEmpty) return;
     _real.restore();
-    final (clip, opacity) = _states.removeLast();
+    final (clip, opacity, dot) = _states.removeLast();
+    _dot = dot;
     paper
       ..clip = clip
       ..opacity = opacity;
@@ -812,8 +818,16 @@ class _Pen implements Canvas {
   void clipRSuperellipse(RSuperellipse shape, {bool doAntiAlias = true}) =>
       _clip(shape.outerRect);
   @override
-  void clipPath(Path path, {bool doAntiAlias = true}) =>
-      _clip(path.getBounds());
+  void clipPath(Path path, {bool doAntiAlias = true}) {
+    final bounds = path.getBounds();
+    _clip(bounds);
+    if (!path.contains(bounds.topLeft + const Offset(1, 1))) _dot = bounds;
+  }
+
+  @override
+  void drawColor(Color color, BlendMode blendMode) {
+    if (_dot case final dot?) _shape(dot, Paint()..color = color, 999);
+  }
 
   void _shape(Rect rect, Paint paint, double radius) {
     // Its decoration is noted already.
@@ -832,7 +846,11 @@ class _Pen implements Canvas {
   }
 
   @override
-  void drawRect(Rect rect, Paint paint) => _shape(rect, paint, 0);
+  void drawRect(Rect rect, Paint paint) {
+    // The pattern behind a translucent dot is no box.
+    if (_dot == null) _shape(rect, paint, 0);
+  }
+
   @override
   void drawRRect(RRect rrect, Paint paint) =>
       _shape(rrect.outerRect, paint, rrect.tlRadiusX);

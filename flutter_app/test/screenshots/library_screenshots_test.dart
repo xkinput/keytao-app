@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/features/library/learning_page.dart';
 import 'package:keytao/src/ui/features/library/user_words_page.dart';
@@ -15,37 +17,25 @@ import 'package:keytao/src/ui/shell_frame.dart' show ShellFrame;
 
 import 'shots.dart';
 
-const _words = {
-  '词库同步': 'cktb',
-  '语法模型': 'yfmx',
-  '生椰拿铁': 'eynt',
-  '苏堤春晓': 'sdjx',
-  '葱油拌面': 'cybm',
-  '灰度发布': 'hdfb',
-  '需求评审': 'xqpe',
-  '回滚方案': 'hgfx',
-  '城市漫步': 'jemb',
-  '多维表格': 'dwbg',
-  '对齐一下': 'dqyx',
-  '情绪价值': 'qxjf',
-};
+/// The words and the dictionary that the prototype shows, taken out of it.
+final _sample = jsonDecode(
+  File('test/fixtures/prototype_words.json').readAsStringSync(),
+) as Map<String, dynamic>;
+final _own = [for (final row in _sample['words'] as List) _Own(row as List)];
 
-const _phrases = [
-  ('又', 'a'),
-  ('宾', 'bb'),
-  ('并不比', 'bbb'),
-  ('彬彬', 'bbbb'),
-  ('并不表示', 'bbbe'),
-  ('宾部', 'bbbj'),
-  ('不卑不亢', 'bbbk'),
-  ('并不曾', 'bbc'),
-  ('宾词', 'bbck'),
-  ('步骤', 'bjfd'),
-  ('不敢想', 'bgx'),
-  ('不高兴', 'bgx'),
-  ('比', 'bk'),
-  ('笔画', 'bkhq'),
-];
+/// Of the user: word, code, new/same/taken/off, sent for review, and the words
+/// that have the code already.
+class _Own {
+  _Own(List row)
+    : word = row[0] as String,
+      code = row[1] as String,
+      status = row[2] as String,
+      waiting = row[3] == 'wait',
+      others = (row[4] as List).cast();
+  final String word, code, status;
+  final bool waiting;
+  final List<String> others;
+}
 
 const _sentence = [
   ('夜色', 'yese'),
@@ -54,23 +44,32 @@ const _sentence = [
   ('时', 'ek'),
   ('，', ''),
   ('桌前', 'flqm'),
-  ('只', 'fk'),
+  ('只', 'fko'),
   ('剩下', 'erxs'),
+  ('屏幕', 'pgmj'),
+  ('的', 'd'),
+  ('光', 'gx'),
+  ('和', 'h'),
+  ('键盘', 'jmpf'),
+  ('轻微', 'qgww'),
+  ('的', 'd'),
+  ('回声', 'hberi'),
+  ('。', ''),
 ];
 
 class _Core extends ShotCore {
   List<UserWordDto> userWords = [
-    for (final MapEntry(key: word, value: code) in _words.entries)
+    for (final (index, own) in _own.indexed)
       UserWordDto(
-        id: _words.keys.toList().indexOf(word),
-        word: word,
-        code: code,
+        id: index,
+        word: own.word,
+        code: own.code,
+        remove: own.status == 'off',
       ),
   ];
   Completer<void>? wordsGate;
   Object? wordsFailure, dictionaryFailure;
   bool codes = true, schemas = true;
-  Completer<void>? planGate;
   String typed = '';
 
   Future<T> _answer<T>(T value, Object? failure) async {
@@ -84,23 +83,34 @@ class _Core extends ShotCore {
     final named = invocation.namedArguments;
     switch (invocation.memberName) {
       case #crateApiCoreListUserWords:
-        return _answer(
-          named[#schemeKey] == 'xmjd'
-              ? userWords.take(5).toList()
-              : named[#schemeKey] == 'local-custom'
-              ? <UserWordDto>[]
-              : userWords,
-          wordsFailure,
-        );
+        return _answer(switch (named[#schemeKey]) {
+          'xmjd' => [
+            for (final (index, row) in (_sample['xmjd'] as List).indexed)
+              UserWordDto(
+                id: index,
+                word: row[0] as String,
+                code: row[1] as String,
+              ),
+          ],
+          'keytao' => userWords,
+          _ => <UserWordDto>[],
+        }, wordsFailure);
       case #crateApiCoreCompareUserWords:
         return _answer([
-          for (final word in userWords)
-            UserWordComparisonDto(
-              entry: word,
-              status: word.id % 5 == 0 ? 'code_taken' : 'new',
-              words: [if (word.id % 5 == 0) '测试'],
-              codes: const [],
-            ),
+          for (final word
+              in named[#schemeKey] == 'keytao' ? userWords : <UserWordDto>[])
+            if (_own.where((own) => own.word == word.word).firstOrNull
+                case final own)
+              UserWordComparisonDto(
+                entry: word,
+                status: switch (own?.status) {
+                  'taken' => 'code_taken',
+                  'same' => 'identical',
+                  _ => 'new',
+                },
+                words: own?.others ?? const [],
+                codes: const [],
+              ),
         ], wordsFailure);
       case #crateApiCoreLookupUserWord:
         return Future.value(
@@ -111,7 +121,7 @@ class _Core extends ShotCore {
               code: named[#code] as String,
             ),
             status: 'code_taken',
-            words: const ['测试'],
+            words: const ['后缀'],
             codes: const [],
           ),
         );
@@ -131,8 +141,8 @@ class _Core extends ShotCore {
       case #crateApiCoreAccountPendingWords:
         return Future.value(
           jsonEncode([
-            for (final word in ['苏堤春晓', '城市漫步'])
-              {'word': word, 'code': _words[word]},
+            for (final own in _own)
+              if (own.waiting) {'word': own.word, 'code': own.code},
           ]),
         );
       case #crateApiCoreDeleteUserWord ||
@@ -145,7 +155,7 @@ class _Core extends ShotCore {
           jsonEncode([
             {
               'items': [
-                for (final word in ['词库同步', '语法模型', '生椰拿铁']) {'word': word},
+                for (final word in ['版本回退', '键道入门']) {'word': word},
               ],
             },
           ]),
@@ -160,29 +170,41 @@ class _Core extends ShotCore {
         if (dictionaryFailure case final failure?) {
           return Future<DictionaryPageDto>.error(failure);
         }
-        final query = named[#query] as String;
-        final rows = [
-          for (final (word, code) in _phrases)
-            if (named[#exactCode] as bool
-                ? code == query
-                : code.startsWith(query) || word.contains(query))
-              DictionaryRowDto(
-                word: word,
-                code: code,
-                weight: word.length == 1 ? '10' : '100',
-                table: word.length == 1 ? 'keytao.single' : 'keytao.phrase',
-                overridden: word == '不敢想',
-              ),
+        final query = named[#query] as String, table = named[#table] as String?;
+        final found = [
+          for (final row in _sample['rows'] as List)
+            if (row case [
+              final String word,
+              final String code,
+              final int weight,
+              final String source,
+              final int same,
+              final int edited,
+            ])
+              if ((named[#exactCode] as bool
+                      ? code == query
+                      : code.startsWith(query) || word.contains(query)) &&
+                  (table == null || table == source) &&
+                  (same == 1 || named[#homographsOnly] != true) &&
+                  (edited == 1 || named[#modifiedOnly] != true))
+                DictionaryRowDto(
+                  word: word,
+                  code: code,
+                  weight: '$weight',
+                  table: source,
+                  overridden: edited == 1,
+                ),
         ];
-        // As many as a full page, with more behind it.
-        final many = query.isEmpty && (named[#offset] as int) < 200;
         return Future.value(
           DictionaryPageDto(
-            rows: many
-                ? [for (var i = 0; i < 40; i++) rows[i % rows.length]]
-                : rows,
-            total: many ? 213 : rows.length,
-            tables: const ['keytao.phrase', 'keytao.single'],
+            rows: found
+                .skip(named[#offset] as int)
+                .take(named[#limit] as int)
+                .toList(),
+            total: found.length,
+            tables: {
+              for (final row in _sample['rows'] as List) row[3] as String,
+            }.toList()..sort(),
           ),
         );
       case #crateApiCoreLearningRuntimeInfo:
@@ -197,8 +219,8 @@ class _Core extends ShotCore {
           }),
         );
       case #crateApiCorePlanLearningSentence:
-        return (planGate?.future ?? Future<void>.value()).then(
-          (_) => jsonEncode({
+        return Future.value(
+          jsonEncode({
             'schemaId': 'keytao',
             'schemaName': '键道6',
             'segments': [
@@ -222,6 +244,7 @@ class _Core extends ShotCore {
             'account_id': 1,
             'items': [
               entry,
+              {'word': '新质生产力', 'code': 'xfel'},
               {'word': '生椰拿铁', 'code': 'eynt'},
             ],
             'already_pending': <Object>[],
@@ -229,13 +252,13 @@ class _Core extends ShotCore {
             'order_weights': {'灰度发布': 101},
             'conflicts': [
               {
-                'word': '情绪价值',
-                'code': 'qxjf',
-                'message': '词条「情绪价值」在编码「qxjf」的组合已存在',
+                'word': '新质生产力',
+                'code': 'xfel',
+                'message': '词条 "新质生产力" 与编码 "xfel" 的组合已存在，不能重复添加',
               },
             ],
             'warnings': [
-              {...entry, 'message': '编码「hdfb」已被词条「后缀」占用，将创建重码'},
+              {...entry, 'message': '编码 "hdfb" 已被词条 "后缀" 占用，将创建重码（建议权重: 101）'},
             ],
           }),
         );
@@ -259,7 +282,7 @@ class _Core extends ShotCore {
                 for (final (i, (text, comment)) in const [
                   ('也', ''),
                   ('夜色', '~se'),
-                  ('业', '~aiaa'),
+                  ('也', '~aiaa'),
                 ].indexed)
                   {'label': '${i + 1}', 'text': text, 'comment': comment},
             ],
@@ -278,6 +301,8 @@ class _Core extends ShotCore {
             ),
           ),
         );
+      case #crateApiCoreFetchLearningSentences:
+        return Completer<String>().future;
       case #crateApiCoreLearningCloseSession:
         return Future<void>.value();
       default:
@@ -310,7 +335,7 @@ class _Controller extends ShotController {
     String? dictionaryPackage,
     String? dictionarySchema,
   }) async {
-    error = '词典文件正被占用';
+    error = '请在当前操作完成后重试';
     return false;
   }
 
@@ -343,15 +368,17 @@ ShotController _app(
   c.installedPackages = [
     for (final package in c.installedPackages)
       InstalledPackageDto(
-        schemeKey: package.schemeKey,
+        schemeKey: package.source == 'local' ? 'txjx' : package.schemeKey,
         version: package.version,
-        source: package.schemeKey == 'keytao' ? 'official' : package.source,
-        displayName: package.displayName,
+        source: package.schemeKey == 'keytao' ? 'official' : null,
         active: package.active,
         hasPackageZip: true,
         logoPath: package.logoPath,
       ),
   ];
+  c.androidSettings = patchAndroidSettings(c.androidSettings!, {
+    'phrases': [for (final text in _sample['phrases'] as List) text as String],
+  });
   if (signedIn) {
     c
       ..signIn()
@@ -401,13 +428,22 @@ Future<void> _overview(Shots s) async {
   await s.shoot('library-download');
 
   final c = _app(s)
-    ..userWordsReport = const UserWordsReportDto(
-      removed: [UserWordDto(id: 1, word: '词库同步', code: 'cktb')],
-      conflicts: [ShotController.conflict],
+    ..userWordsReport = UserWordsReportDto(
+      removed: [
+        for (final id in [1, 2])
+          UserWordDto(id: id, word: '词$id', code: 'c$id'),
+      ],
+      conflicts: List.filled(6, ShotController.conflict),
     )
     ..userWordsReportScheme = 'keytao';
+  final all = _core.userWords;
+  _core.userWords = [
+    for (final word in all)
+      if (word.word != '群公告' && word.word != '梗图') word,
+  ];
   await s.open(c, page: AppPage.library);
   await s.shoot('library-notice');
+  _core.userWords = all;
 
   await open(platform: s.phone ? null : BridgePlatform.android);
   await s.tap(find.text('常用短语'));
@@ -439,12 +475,12 @@ Future<void> _userWords(Shots s) async {
   await s.tap(find.textContaining('批量添加').last);
   await s.tester.enterText(
     find.byKey(const ValueKey('batch')),
-    '锁空秩序\tdsg\n一行没有编码',
+    '低空经济\tdkjj\n提示词\tdec\n一行没有编码',
   );
   await s.shoot('library-words-batch');
   await _escape(s);
   await s.tap(find.text('放弃'));
-  await s.tap(_row('词库同步'));
+  await s.tap(_row('灰度发布'));
   await s.shoot('library-words-edit');
 
   await open();
@@ -484,21 +520,24 @@ Future<void> _userWords(Shots s) async {
   final c = await open();
   c.pendingDictionarySync = UserDictionarySyncDto(
     fileName: 'keytao',
-    count: BigInt.two,
+    count: BigInt.from(4),
     message: '',
     pending: true,
     localDeletions: const [
-      UserDictionaryDeletionDto(word: '词库同步', code: 'cktb'),
+      UserDictionaryDeletionDto(word: '对齐一下', code: 'dqyx'),
+      UserDictionaryDeletionDto(word: '特种兵旅游', code: 'tfby'),
     ],
     serverDeletions: const [
-      UserDictionaryDeletionDto(word: '语法模型', code: 'yfmx'),
+      UserDictionaryDeletionDto(word: '小步快跑', code: 'xbkp'),
+      UserDictionaryDeletionDto(word: '长明灯', code: 'jmd', remove: true),
     ],
   );
   c.showToast('');
   await s.shoot('library-words-deletions');
 
-  _core.userWords = [];
-  await open();
+  await open(signedIn: false);
+  await s.tap(find.byKey(const ValueKey('words-scheme')));
+  await s.tap(find.text('天行键').last);
   await s.shoot('library-words-empty');
   _core.wordsFailure = StateError('无法读取自造词文件');
   await open();
@@ -521,31 +560,43 @@ Future<void> _dictionary(Shots s) async {
     return c;
   }
 
+  Future<void> search(String text) async {
+    await s.tester.enterText(find.byType(EditableText).first, text);
+    await s.tester.pump(const Duration(milliseconds: 300));
+    await s.settle();
+  }
+
   await open(signedIn: false);
   await s.shoot('library-dict');
   await s.shootFull('library-dict-full');
+  await s.tap(find.text('仅重码'));
+  await s.shoot('library-dict-same');
+  await search('ekekov');
+  await s.tap(_row('实事'));
+  await s.shoot('library-dict-editor');
+  await s.tap(find.bySemanticsLabel('编辑 实事'));
+  await s.shoot('library-dict-editor-menu');
+  await open(signedIn: false);
+  await search('xbjkoo');
+  await s.tap(_row('心计'));
+  await s.tap(find.text('还原此编码'));
+  await s.shoot('library-dict-restore');
+  await _escape(s);
+  await s.tap(find.bySemanticsLabel('编辑 心悸'));
+  await s.tap(find.text('置顶'));
+  await s.tap(find.text('保存并部署'));
+  await search('');
+  await s.shoot('library-dict-failed');
   await open();
   await s.shoot('library-dict-signed-in');
   await s.tap(find.bySemanticsLabel('同步与草稿 (1)').first);
   await s.shoot('library-dict-sync');
   await _escape(s);
-  await s.tester.enterText(find.byType(EditableText), 'bgx');
-  await s.tester.pump(const Duration(milliseconds: 300));
-  await s.shoot('library-dict-same');
-  await s.tap(_row('不敢想'));
-  await s.shoot('library-dict-editor');
-  await s.tap(find.text('还原此编码'));
-  await s.shoot('library-dict-restore');
-  await _escape(s);
-  await s.tap(find.bySemanticsLabel('编辑 不敢想'));
-  await s.shoot('library-dict-editor-menu');
+  await search('xbjkoo');
+  await s.tap(_row('心计'));
+  await s.tap(find.bySemanticsLabel('编辑 心计'));
   await s.tap(find.text('修改编码'));
   await s.shoot('library-dict-recode');
-  await _escape(s);
-  await s.tap(find.bySemanticsLabel('编辑 不高兴'));
-  await s.tap(find.text('置顶'));
-  await s.tap(find.text('保存并部署'));
-  await s.shoot('library-dict-failed');
 
   await open();
   await s.tester.enterText(find.byType(EditableText), '没有');
@@ -573,24 +624,34 @@ Future<void> _learning(Shots s) async {
 
   await open();
   await s.shoot('library-learning');
+  await s.shootFull('library-learning-full');
   await s.tap(key('y'));
   await s.tap(key('e'));
   await s.shoot('library-learning-typing');
-  await s.shootFull('library-learning-full');
   await s.tester.sendKeyDownEvent(LogicalKeyboardKey.keyS, character: '是');
   await s.tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
   await s.shoot('library-learning-ime');
   await s.tester.pump(const Duration(seconds: 4));
   await s.tap(find.text('自定义'));
   await s.shoot('library-learning-custom');
+  await open();
+  await s.tap(key('y'));
+  await s.shoot('library-learning-wrong', last: key('q'));
+  await open();
+  final letters = [for (final (_, code) in _sentence) ...code.split('')];
+  final last = letters.removeLast();
+  for (final letter in letters) {
+    await s.tester.tap(key(letter));
+    await s.tester.pump();
+  }
+  await s.shoot('library-learning-done', last: key(last));
   _core.codes = false;
   await open();
   await s.shoot('library-learning-no-codes');
-  _core.planGate = Completer();
+  _core.codes = true;
   await open();
+  await s.tap(find.byKey(const ValueKey('learning-fetch-remote')));
   await s.shoot('library-learning-loading');
-  _core.planGate!.complete();
-  await s.settle();
 }
 
 void main() {

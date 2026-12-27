@@ -224,6 +224,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     func setNeedsDisplay(_ rect: CGRect) {}
     func layoutKeyGlass() {}
     func keyDrawingBounds(_ rect: CGRect) -> CGRect { rect }
+    func bubbleDrawingBounds(_ rect: CGRect) -> CGRect { rect }
     func keyPreviewRect(for key: KeyRect) -> CGRect { key.rect }
     func previewText(for touch: ActiveTouch) -> String? { nil }
     func invalidateKeyTouchFeedback(_ touch: ActiveTouch) {}

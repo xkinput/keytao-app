@@ -206,11 +206,13 @@ class ModeHintBadge extends StatelessWidget {
     Color color(String key) => _rgbaColor(hint[key] as Map<String, dynamic>);
     final size = metric('fontSize');
     final background = color('background');
+    final gradient = themePreviewGradient(hint);
     final image = themePreviewPanelBackdrop(
       userRoot,
       theme['panel']['backgroundImage'],
       background,
       theme['panel']['material'],
+      gradient: gradient,
       fit: BoxFit.none,
     );
     final shadow = hint['shadowStyle'] as Map<String, dynamic>?;
@@ -231,28 +233,26 @@ class ModeHintBadge extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: image == null ? background : null,
+        color: image == null && gradient == null ? background : null,
+        gradient: image == null ? gradient : null,
         borderRadius: radius,
-        boxShadow: shadow == null || hint['shadow'] != true
-            ? null
-            : [
-                BoxShadow(
-                  color: _rgbaColor(shadow['color'] as Map<String, dynamic>),
-                  blurRadius: (shadow['blurRadius'] as num).toDouble(),
-                  offset: Offset(0, (shadow['offsetY'] as num).toDouble()),
-                ),
-              ],
+        boxShadow: hint['shadow'] == true ? themePreviewShadows(shadow) : null,
       ),
       foregroundDecoration: borderWidth > 0
           ? BoxDecoration(
               borderRadius: radius,
-              border: Border.all(color: color('borderColor'), width: borderWidth),
+              border: Border.all(
+                color: color('borderColor'),
+                width: borderWidth,
+              ),
             )
           : null,
       child: Stack(
         alignment: Alignment.center,
         children: [
           if (image != null) Positioned.fill(child: image),
+          if (_topLight(hint) case final light?)
+            Positioned.fill(child: CustomPaint(painter: light)),
           Padding(
             padding: EdgeInsets.all(size / 6),
             child: themePreviewEditTarget(
@@ -275,9 +275,10 @@ Widget _modeHintPreviewText(
   final foreground = _rgbaColor(hint['foreground'] as Map<String, dynamic>);
   final outline = switch (hint['textOutlineColor']) {
     final Map<String, dynamic> value => _rgbaColor(value),
-    _ => foreground.computeLuminance() >= .18
-        ? const Color(0xF0101010)
-        : Colors.white,
+    _ =>
+      foreground.computeLuminance() >= .18
+          ? const Color(0xF0101010)
+          : Colors.white,
   };
   return Stack(
     children: [
@@ -315,12 +316,49 @@ FontWeight _themeFontWeight(Object? weight) => switch (weight) {
   _ => FontWeight.w400,
 };
 
-Color _rgbaColor(Map<String, dynamic> value) => Color.fromARGB(
-  value['alpha'] as int,
-  value['red'] as int,
-  value['green'] as int,
-  value['blue'] as int,
-);
+Color _rgbaColor(Map<String, dynamic> value) => themePreviewColor(value);
+
+/// The light line inside the top border. It follows the corners and fades out
+/// on them.
+class _TopLightPainter extends CustomPainter {
+  const _TopLightPainter(this.color, this.radius, this.border);
+
+  final Color color;
+  final double radius;
+  final double border;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final inset = math.max(1, border) + .5;
+    final inner = math.max(1.0, radius - inset);
+    final line = (Offset.zero & size).deflate(inset);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(line, Radius.circular(inner)),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [color, color.withValues(alpha: 0)],
+        ).createShader(line.topLeft & Size(line.width, inner)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_TopLightPainter old) =>
+      color != old.color || radius != old.radius || border != old.border;
+}
+
+CustomPainter? _topLight(Map<String, dynamic> section) =>
+    switch (section['highlightColor']) {
+      final Map<String, dynamic> color when color['alpha'] != 0 =>
+        _TopLightPainter(
+          _rgbaColor(color),
+          (section['cornerRadius'] as num).toDouble(),
+          (section['borderWidth'] as num).toDouble(),
+        ),
+      _ => null,
+    };
 
 class CandidatePanelPreview extends StatelessWidget {
   const CandidatePanelPreview({
@@ -348,6 +386,7 @@ class CandidatePanelPreview extends StatelessWidget {
     this.pressFxDemoNonce = 0,
     this.focusedPreviewKey,
     this.onFocusPreviewKey,
+    this.pressedKey,
   }) : assert(candidateCount >= 1 && candidateCount <= 255);
 
   final Map<String, dynamic> theme;
@@ -371,6 +410,7 @@ class CandidatePanelPreview extends StatelessWidget {
   final int pressFxDemoNonce;
   final (int, int)? focusedPreviewKey;
   final void Function(int row, int col)? onFocusPreviewKey;
+  final String? pressedKey;
   // The IME shows the preedit in the panel only when it is not embedded.
   final bool showPreedit;
   final String? preedit;
@@ -445,18 +485,22 @@ class CandidatePanelPreview extends StatelessWidget {
         pressFxDemoNonce: pressFxDemoNonce,
         focusedPreviewKey: focusedPreviewKey,
         onFocusPreviewKey: onFocusPreviewKey,
+        pressedKey: pressedKey,
       );
     }
     final font = theme['font'] as Map<String, dynamic>;
     final panel = theme['panel'] as Map<String, dynamic>;
     final background = _color(panel, 'background');
+    final gradient = themePreviewGradient(panel);
     final image = themePreviewPanelBackdrop(
       userRoot,
       panel['backgroundImage'],
       background,
       panel['material'],
+      gradient: gradient,
     );
     final option = theme['candidate'] as Map<String, dynamic>;
+    final selectedGradient = themePreviewGradient(option, 'selectedBackground');
     final navigation = theme['navigation'] as Map<String, dynamic>;
     Widget edit(String path, Widget child) =>
         themePreviewEditTarget(child, path, onEditField);
@@ -508,6 +552,7 @@ class CandidatePanelPreview extends StatelessWidget {
         overflow: overflow,
       );
     }
+
     Size measure(String text, TextStyle style) {
       final painter = TextPainter(
         text: span(text, style),
@@ -528,8 +573,9 @@ class CandidatePanelPreview extends StatelessWidget {
     final gap = _metric(panel, 'gap');
     final inlineGap = _metric(option, 'inlineGap');
     final foreground = _color(option, 'foreground');
-    final preeditText =
-        (preedit != null && preedit!.isNotEmpty) ? preedit! : 'f';
+    final preeditText = (preedit != null && preedit!.isNotEmpty)
+        ? preedit!
+        : 'f';
     final preeditStyle = style(
       _metric(font, 'preeditSize'),
       foreground,
@@ -598,19 +644,22 @@ class CandidatePanelPreview extends StatelessWidget {
         !vertical &&
         commentsBelow &&
         previewCandidates.any((candidate) => candidate.comment.isNotEmpty);
-    final measured = <({
-      bool selected,
-      String label,
-      ({String text, String comment}) candidate,
-      String comment,
-      TextStyle labelStyle,
-      TextStyle textStyle,
-      TextStyle commentStyle,
-      bool stacked,
-      Size labelSize,
-      Size wordSize,
-      double width,
-    })>[];
+    final measured =
+        <
+          ({
+            bool selected,
+            String label,
+            ({String text, String comment}) candidate,
+            String comment,
+            TextStyle labelStyle,
+            TextStyle textStyle,
+            TextStyle commentStyle,
+            bool stacked,
+            Size labelSize,
+            Size wordSize,
+            double width,
+          })
+        >[];
     for (var index = 0; index < previewCandidates.length; index++) {
       final selected = index == 0;
       final label = '${index + 1}${option['labelSuffix']}';
@@ -619,7 +668,7 @@ class CandidatePanelPreview extends StatelessWidget {
       final labelStyle = style(
         _metric(font, 'labelSize'),
         _color(option, selected ? 'selectedLabelColor' : 'labelColor'),
-        FontWeight.w600,
+        FontWeight.w400,
       );
       final textStyle = style(
         fontSize,
@@ -698,10 +747,7 @@ class CandidatePanelPreview extends StatelessWidget {
         },
       );
       final annotation = themePreviewOutline(
-        edit(
-          'pc.font.commentSize',
-          previewText(comment, commentStyle),
-        ),
+        edit('pc.font.commentSize', previewText(comment, commentStyle)),
         switch (highlightPath) {
           'pc.candidate.commentColor' => index == 1 || visibleCount == 1,
           'pc.candidate.selectedCommentColor' ||
@@ -761,14 +807,17 @@ class CandidatePanelPreview extends StatelessWidget {
                     minHeight: _metric(option, 'minHeight'),
                   ),
                   decoration: BoxDecoration(
-                    color: _color(
-                      option,
-                      selected
-                          ? 'selectedBackground'
-                          : editorPreview && index == 1
-                          ? 'hoverBackground'
-                          : 'background',
-                    ),
+                    color: selected && selectedGradient != null
+                        ? null
+                        : _color(
+                            option,
+                            selected
+                                ? 'selectedBackground'
+                                : editorPreview && index == 1
+                                ? 'hoverBackground'
+                                : 'background',
+                          ),
+                    gradient: selected ? selectedGradient : null,
                     borderRadius: BorderRadius.circular(
                       _metric(option, 'cornerRadius'),
                     ),
@@ -860,8 +909,7 @@ class CandidatePanelPreview extends StatelessWidget {
     final showSeparators = option['separatorVisible'] == true;
     final navCount = (showPrevious ? 1 : 0) + (showNext ? 1 : 0);
     final navInHeader = vertical && showPreedit && navCount > 0;
-    final navTotalWidth =
-        navSize * navCount + gap * math.max(0, navCount - 1);
+    final navTotalWidth = navSize * navCount + gap * math.max(0, navCount - 1);
     final separatorCount = showSeparators ? math.max(0, visibleCount - 1) : 0;
     final candidateWidth = vertical
         ? math.max(maxOptionWidth, navInHeader ? 0.0 : navTotalWidth)
@@ -918,7 +966,23 @@ class CandidatePanelPreview extends StatelessWidget {
         navCluster,
       ],
     ];
-    final preeditMeasuredWidth = measure(preeditText, preeditStyle).width;
+    final preeditPadding = (panel['preeditPaddingX'] as num? ?? 0).toDouble();
+    Widget preeditRoom(Widget child) => ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: (panel['preeditMinHeight'] as num? ?? 0).toDouble(),
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: preeditPadding),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: child,
+        ),
+      ),
+    );
+    final preeditMeasuredWidth =
+        measure(preeditText, preeditStyle).width + 2 * preeditPadding;
     final headerMinWidth = showPreedit
         ? (navInHeader
               ? preeditMeasuredWidth + gap + navTotalWidth
@@ -966,22 +1030,11 @@ class CandidatePanelPreview extends StatelessWidget {
                   ),
                   clipBehavior: Clip.antiAlias,
                   decoration: BoxDecoration(
-                    color: image == null ? background : null,
-                    boxShadow: editorPreview && panel['shadowStyle'] != null
-                        ? [
-                            BoxShadow(
-                              color: _color(panel['shadowStyle'], 'color'),
-                              blurRadius: _metric(
-                                panel['shadowStyle'],
-                                'blurRadius',
-                              ),
-                              offset: Offset(
-                                0,
-                                _metric(panel['shadowStyle'], 'offsetY'),
-                              ),
-                            ),
-                          ]
+                    color: image == null && gradient == null
+                        ? background
                         : null,
+                    gradient: image == null ? gradient : null,
+                    boxShadow: themePreviewShadows(panel['shadowStyle']),
                     borderRadius: BorderRadius.circular(
                       _metric(panel, 'cornerRadius'),
                     ),
@@ -1003,63 +1056,72 @@ class CandidatePanelPreview extends StatelessWidget {
                               )
                             : null),
                   ),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.topLeft,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (showPreedit) ...[
-                          if (navInHeader && navCluster != null)
-                            SizedBox(
-                              width: naturalWidth,
-                              child: Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                children: [
-                                  Flexible(
-                                    child: themePreviewOutline(
-                                      edit(
-                                        'pc.font.preeditSize',
-                                        previewText(
-                                          preeditText,
-                                          preeditStyle,
-                                          semanticsLabel: '预编辑 $preeditText',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
+                  child: CustomPaint(
+                    painter: _topLight(panel),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.topLeft,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (showPreedit) ...[
+                            if (navInHeader && navCluster != null)
+                              SizedBox(
+                                width: naturalWidth,
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Flexible(
+                                      child: preeditRoom(
+                                        themePreviewOutline(
+                                          edit(
+                                            'pc.font.preeditSize',
+                                            previewText(
+                                              preeditText,
+                                              preeditStyle,
+                                              semanticsLabel:
+                                                  '预编辑 $preeditText',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          highlightPath ==
+                                              'pc.font.preeditSize',
                                         ),
                                       ),
-                                      highlightPath == 'pc.font.preeditSize',
+                                    ),
+                                    SizedBox(width: gap),
+                                    navCluster,
+                                  ],
+                                ),
+                              )
+                            else
+                              preeditRoom(
+                                themePreviewOutline(
+                                  edit(
+                                    'pc.font.preeditSize',
+                                    previewText(
+                                      preeditText,
+                                      preeditStyle,
+                                      semanticsLabel: '预编辑 $preeditText',
                                     ),
                                   ),
-                                  SizedBox(width: gap),
-                                  navCluster,
-                                ],
-                              ),
-                            )
-                          else
-                            themePreviewOutline(
-                              edit(
-                                'pc.font.preeditSize',
-                                previewText(
-                                  preeditText,
-                                  preeditStyle,
-                                  semanticsLabel: '预编辑 $preeditText',
+                                  highlightPath == 'pc.font.preeditSize',
                                 ),
                               ),
-                              highlightPath == 'pc.font.preeditSize',
-                            ),
-                          SizedBox(height: _metric(panel, 'preeditGap')),
+                            SizedBox(height: _metric(panel, 'preeditGap')),
+                          ],
+                          if (alignStackedRow)
+                            IntrinsicHeight(child: candidateList)
+                          else
+                            candidateList,
                         ],
-                        if (alignStackedRow)
-                          IntrinsicHeight(child: candidateList)
-                        else
-                          candidateList,
-                      ],
-                    ),
-                  ).withThemeBackground(image, padding: padding),
+                      ),
+                    ).withThemeBackground(image, padding: padding),
+                  ),
                 ),
               ),
             );

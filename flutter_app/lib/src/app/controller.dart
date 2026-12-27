@@ -321,7 +321,6 @@ LogLineKind operationLogKind(String line) {
 }
 
 String formatLogBytes(BigInt bytes) {
-  if (bytes < BigInt.from(1024)) return '$bytes B';
   if (bytes < BigInt.from(1024 * 1024)) {
     return '${(bytes.toDouble() / 1024).toStringAsFixed(1)} KB';
   }
@@ -8201,8 +8200,9 @@ class AppController extends ChangeNotifier {
     String failurePrefix,
     Future<void> Function() action, {
     String? notice,
+    bool whileReading = false,
   }) async {
-    if (_disposed || !canEditLogs) return false;
+    if (_disposed || _editingLogs || logsLoading && !whileReading) return false;
     _editingLogs = true;
     debugError = null;
     debugNotice = null;
@@ -8253,12 +8253,12 @@ class AppController extends ChangeNotifier {
         } catch (_) {
           await _shareLogs();
         }
-      });
+      }, whileReading: true);
   Future<bool> copyLogDirectory() =>
       _logAction(AppStrings.copyPathFailure, () async {
         if (logDirectory == null) return;
         await Clipboard.setData(ClipboardData(text: logDirectory!));
-      }, notice: AppStrings.logPathCopied);
+      }, notice: AppStrings.logPathCopied, whileReading: true);
 
   @override
   void dispose() {

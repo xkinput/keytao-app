@@ -10,6 +10,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
+import 'package:keytao/src/ui/features/skin/reset_slider.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
 import 'package:keytao/src/ui/features/skin/theme_cards.dart';
@@ -79,6 +80,8 @@ void main() {
       Iterable<Rect> places() => [
         for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
           ...rects(find.byType(type)),
+        // The radius that the theme has.
+        ...rects(find.widgetWithText(ResetSlider, '圆角')),
       ];
       Iterable<Rect> names() => rects(find.text(app.core.theme.name));
       Future<ByteData> shoot() async => (await tester.runAsync(() async {
@@ -118,6 +121,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(app.core.current, other.theme.id);
       expect(app.uiSettings!.accentColor, isNot('#3B73D9'));
+      final radius =
+          app.core.resolve(
+                app.core.theme.source,
+                false,
+              )['panel']['cornerRadius']
+              as num;
+      expect(
+        tester
+            .widget<AppSlider>(find.widgetWithText(AppSlider, '圆角').first)
+            .value,
+        radius.round(),
+      );
 
       expect(places(), before);
       final second = await shoot();

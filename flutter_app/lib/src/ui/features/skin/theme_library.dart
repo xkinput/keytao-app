@@ -25,7 +25,7 @@ enum _Group {
 
   /// The default of the App and the looks that follow a system.
   static const _systemThemes = {
-    'keytao.default',
+    'keytao.standard',
     'keytao.material-you',
     'keytao.system',
     'keytao.ios',
@@ -222,7 +222,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     if (!_enabled) return;
     final remaining = _themes.where((other) => other.id != theme.id);
     final fallback =
-        remaining.where((other) => other.id == 'keytao.default').firstOrNull ??
+        remaining.where((other) => other.id == 'keytao.standard').firstOrNull ??
         remaining.firstOrNull;
     if (theme.builtIn && theme.current && fallback == null) return;
     final confirmed = await confirm(
@@ -252,9 +252,9 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
             }
           } else {
             if (theme.current &&
-                _hiddenThemes.any((other) => other.id == 'keytao.default')) {
+                _hiddenThemes.any((other) => other.id == 'keytao.standard')) {
               await _controller.setThemePresetHidden(
-                'keytao.default',
+                'keytao.standard',
                 hidden: false,
               );
             }
@@ -264,7 +264,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         refresh: theme.current,
         libraryChanged: true,
         appliedThemeId: theme.current
-            ? (theme.builtIn ? fallback?.id : 'keytao.default')
+            ? (theme.builtIn ? fallback?.id : 'keytao.standard')
             : null,
       );
       _notice('${theme.builtIn ? '已移出' : '已删除'} ${theme.name}');

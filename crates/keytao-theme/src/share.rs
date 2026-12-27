@@ -340,9 +340,14 @@ pub fn resolve_import_conflict(
     overwrite: bool,
 ) -> Result<ThemeImportResolution, String> {
     let portable = parse_theme_source_json(&export_theme_source_json(incoming)?)?;
+    let builtin = portable.id().starts_with("keytao.");
     let existing = installed.iter().find(|source| source.id() == portable.id());
     if let Some(existing) = existing {
-        let existing = parse_theme_source_json(&export_theme_source_json(existing)?)?;
+        let mut existing = parse_theme_source_json(&export_theme_source_json(existing)?)?;
+        if builtin {
+            // KeyTao names these, and an earlier version may have used another name.
+            existing.value["meta"]["name"] = portable.value["meta"]["name"].clone();
+        }
         if theme_source_hash(&existing)? == theme_source_hash(&portable)? {
             return Ok(ThemeImportResolution {
                 disposition: ThemeImportDisposition::AlreadyInstalled,
@@ -350,7 +355,6 @@ pub fn resolve_import_conflict(
             });
         }
     }
-    let builtin = portable.id().starts_with("keytao.");
     if existing.is_none() && !builtin {
         return Ok(ThemeImportResolution {
             disposition: ThemeImportDisposition::Install,

@@ -11,7 +11,7 @@ fn empty_sections_do_not_block_refresh_or_create_manual_backups() {
     let dir = std::env::temp_dir().join(format!("null-sections-{}-{nonce}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let theme_path = dir.join("theme.yaml");
-    let yaml = "ui:\npanel:\nlight:\n  font:\ndark:\n  candidate:\n  mobile:\n    keyboard:\n      key:\n      keyTypes:\n        function:\n      toolbar:\n    candidateBar:\nnight:\nkeyboard:\n  floating:\n    portrait:\n  layers:\nresolvedUi:\n  light:\n  dark:\n";
+    let yaml = "font:\n  size: 21\nui:\npanel:\nlight:\n  font:\ndark:\n  candidate:\n  mobile:\n    keyboard:\n      key:\n      keyTypes:\n        function:\n      toolbar:\n    candidateBar:\nnight:\nkeyboard:\n  floating:\n    portrait:\n  layers:\nresolvedUi:\n  light:\n  dark:\n";
     fs::write(&theme_path, yaml).unwrap();
 
     let base: Value = serde_json::to_value(read_theme_for_update(&theme_path).unwrap()).unwrap();

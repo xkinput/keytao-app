@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/app_icons.dart';
@@ -30,9 +31,20 @@ const _voice = <String, dynamic>{
   'engineInstalled': true,
   'engineSelected': false,
   'permissionGranted': false,
-  'preferredEngineComponent': 'com.example.speech/.RecognitionService',
+  'preferredEngineComponent': 'none',
   'engines': [
-    {'label': '离线识别', 'component': 'com.example.speech/.RecognitionService'},
+    {
+      'label': '讯飞语记',
+      'component': 'com.iflytek.vnote/.speech.RecognitionService',
+    },
+    {
+      'label': 'Google 语音服务',
+      'component': 'com.google.android.tts/.RecognitionService',
+    },
+    {
+      'label': 'Sherpa 离线识别',
+      'component': 'com.k2fsa.sherpa.onnx/.RecognitionService',
+    },
   ],
 };
 
@@ -40,8 +52,7 @@ const _voice = <String, dynamic>{
 class _Phone extends ShotController {
   _Phone(super.platform) {
     candidatePageSize = 6;
-    iosKeyboardEnabled = true;
-    iosKeyboardFullAccess = true;
+    iosKeyboardEnabled = false;
     if (isAndroid) voiceInput = {..._voice};
   }
 
@@ -65,9 +76,11 @@ class _Core extends ShotCore {
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
-      invocation.memberName == #crateApiCoreGetAccountStats
-      ? stats()
-      : super.noSuchMethod(invocation);
+      switch (invocation.memberName) {
+        #crateApiCoreGetAccountStats => stats(),
+        #crateApiCoreCompleteOnboarding => Future<void>.value(),
+        _ => super.noSuchMethod(invocation),
+      };
 }
 
 /// Signs in only on demand and keeps what the shot sets.
@@ -96,27 +109,55 @@ class _Account extends ShotController {
       jsonEncode({
         'status': 'ACTIVE',
         'planName': 'Pro',
-        'daysRemaining': 21,
+        'expiresAt': '2027-01-18',
         'plans': const [],
         'channels': const {},
         'usage': {
           'bonus': {'predict': 0, 'transform': 0},
           'remaining': {
-            'dailyPredict': 212,
-            'dailyTransform': 31,
-            'monthlyPredict': 4380,
-            'monthlyTransform': 402,
+            'dailyPredict': 932,
+            'dailyTransform': 68,
+            'monthlyPredict': 19158,
+            'monthlyTransform': 986,
           },
           'limits': {
-            'dailyPredict': 300,
-            'dailyTransform': 50,
-            'monthlyPredict': 6000,
-            'monthlyTransform': 600,
+            'dailyPredict': 1200,
+            'dailyTransform': 80,
+            'monthlyPredict': 25000,
+            'monthlyTransform': 1200,
           },
         },
       }),
     );
   }
+}
+
+/// Knows the releases of the prototype.
+class _Setup extends ShotController {
+  _Setup(super.platform) {
+    const version = '2026.12.20';
+    latestRelease = ReleaseInfoDto(
+      version: version,
+      name: version,
+      publishedAt: version,
+      body: '- 新增 128 个词条\n- 修正 6 处编码\n- 调整重码顺序',
+      gitee: PlatformReleaseDto(
+        version: version,
+        downloadUrls: DownloadUrlsDto(
+          macos: 'https://dl.keytao.rea.ink/keytao-mac.zip',
+        ),
+      ),
+    );
+  }
+
+  @override
+  String? latestSchemeVersionFor(String key) => const {
+    'keytao': '2026.12.20',
+    'xmjd': '2026.11.08',
+    'txjx': '2026.10.30',
+    'keydo': '2026.09.14',
+    'snow_jiandao': '2026.08.02',
+  }[key];
 }
 
 /// Shows [page] in place of the App, which keeps a controller of its own.
@@ -139,7 +180,7 @@ Future<void> _onboarding(Shots s) async {
     String name, [
     void Function(ShotController c)? change,
   ]) async {
-    final c = ShotController(platform)
+    final c = _Setup(platform)
       ..operationLogs.clear()
       ..deploySteps.clear();
     change?.call(c);
@@ -164,6 +205,10 @@ Future<void> _onboarding(Shots s) async {
       (c) => android(c, chosen: false),
     );
     await open(BridgePlatform.android, 'android-storage', android);
+    await open(BridgePlatform.android, 'android-ready', (c) {
+      android(c);
+      c.storage = {...c.storage!, 'granted': true, 'writable': true};
+    });
     await open(BridgePlatform.android, 'android-error', (c) {
       android(c);
       c
@@ -196,6 +241,8 @@ Future<void> _onboarding(Shots s) async {
   const mac = BridgePlatform.macOs;
   await open(mac, 'component', missing);
   await open(mac, 'install', (c) => missing(c, scheme: true));
+  await s.tap(find.text('更新内容'));
+  await s.shoot('onboarding-changelog');
   await open(mac, 'install-xmjd', (c) {
     missing(c, scheme: true);
     c.scheme = 'xmjd';
@@ -249,7 +296,7 @@ Future<void> _onboarding(Shots s) async {
 Future<void> _account(Shots s) async {
   final platform = s.phone ? BridgePlatform.ios : BridgePlatform.macOs;
   Future<void> open(_Account c, {String? name}) async {
-    await s.open(c, page: AppPage.library);
+    await s.open(c, page: AppPage.settings);
     unawaited(
       showAccountDialog(
         s.tester.element(find.byType(AppShell)),
@@ -268,13 +315,16 @@ Future<void> _account(Shots s) async {
   var c = _Account(platform);
   await open(c);
   await s.shoot('account-login');
+  await s.tap(find.text('或使用账号密码直接登录'));
+  await s.shoot('account-form');
+  await s.tap(find.text('收起账号密码直接登录'));
   await s.tap(find.byKey(const ValueKey('login-browser-button')));
   await s.shoot('account-waiting');
   await close();
   c = _Account(platform);
   await open(c, name: 'jianyou');
   c
-    ..accountError = '用户名或密码错误。'
+    ..accountError = '请输入用户名和密码。'
     ..rebuild();
   await s.shoot('account-password');
   c
@@ -331,12 +381,16 @@ Future<void> _guide(Shots s) async {
   }
 }
 
-void main() => shots(core: _Core.new, (s) async {
-  final page = AppPage.settings;
-  await _onboarding(s);
-  await _account(s);
-  await _guide(s);
+void main() {
+  group('onboarding', () => shots(_onboarding, core: _Core.new));
+  group('account', () => shots(_account, core: _Core.new));
+  group('guide', () => shots(_guide, core: _Core.new));
+  group('settings', () => shots(_settings, core: _Core.new));
+}
+
+Future<void> _settings(Shots s) async {
   if (s.phone) return _phone(s);
+  const page = AppPage.settings;
 
   Future<void> shoot(
     BridgePlatform platform,
@@ -357,9 +411,14 @@ void main() => shots(core: _Core.new, (s) async {
       ..macosIme = const MacosImeStatusDto(installed: false, message: '')
       ..macosImeError = '未找到 KeyTao.app，请重新安装';
   });
+  await shoot(
+    BridgePlatform.windows,
+    'settings-windows-partial',
+    (c) => c.windowsIme = ShotController.windowsImeOf('partial'),
+  );
   await shoot(BridgePlatform.windows, 'settings-windows-failed', (c) {
     c
-      ..windowsIme = _windowsFailed
+      ..windowsIme = ShotController.windowsImeOf('repair_failed')
       ..windowsImeError = '注册 KeyTao TSF 失败：拒绝访问 (0x80070005)';
   });
   await shoot(BridgePlatform.windows, 'settings-windows-checking', (c) {
@@ -372,10 +431,7 @@ void main() => shots(core: _Core.new, (s) async {
   });
   await shoot(BridgePlatform.macOs, 'settings-busy', (c) => c.busy = true);
 
-  final c = ShotController(BridgePlatform.macOs)
-    ..desktopSchemaEnglishSwitchKeys = const ['Shift_L']
-    ..desktopSchemaSwitcherHotkeys = const ['Control+grave'];
-  await s.open(c, page: page);
+  await s.open(ShotController(BridgePlatform.macOs), page: page);
   await s.tap(find.bySemanticsLabel('切换中英键：跟随方案'));
   await s.shoot('settings-keys');
   await s.tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -392,7 +448,7 @@ void main() => shots(core: _Core.new, (s) async {
   await s.tap(find.byKey(const ValueKey('switcher-hotkey-record-button')));
   await s.tester.sendKeyEvent(LogicalKeyboardKey.keyA);
   await s.shoot('settings-recorder-error');
-});
+}
 
 Finder _switch(String field) => find.descendant(
   of: find.byKey(ValueKey('mobile-toggle-$field')),
@@ -422,9 +478,17 @@ Future<void> _phone(Shots s) async {
       await s.shootFull('settings-$name-$page-full');
     }
 
-    await open('display');
+    await open(
+      'display',
+      fresh()
+        ..androidSettings = patchAndroidSettings(
+          fresh().androidSettings!,
+          const {'floatingPortraitScale': 80},
+        ),
+    );
     await s.tap(_switch('floatingPortraitEnabled'));
     await s.shoot('settings-$name-display-portrait');
+    await open('display');
     await s.tap(_switch('floatingLandscapeEnabled'));
     await s.shoot('settings-$name-display-landscape-full');
     await s.tap(_switch('floatingLandscapeEnabled'));
@@ -434,8 +498,27 @@ Future<void> _phone(Shots s) async {
     await s.shoot('settings-$name-reset');
 
     if (platform == BridgePlatform.ios) {
-      await open(null, fresh()..iosKeyboardEnabled = false);
-      await s.shoot('settings-ios-off');
+      await open('input');
+      await s.tap(find.byType(AppSelect<int>));
+      await s.shoot('settings-ios-count');
+      await open(
+        'input',
+        fresh()
+          ..addon = const AddonStatusDto(
+            installed: false,
+            deployed: false,
+            version: '',
+            englishAvailable: false,
+          ),
+      );
+      await s.shoot('settings-ios-no-english');
+      await open(
+        null,
+        fresh()
+          ..iosKeyboardEnabled = true
+          ..iosKeyboardFullAccess = true,
+      );
+      await s.shoot('settings-ios-ready');
       await open(
         null,
         fresh()
@@ -457,17 +540,17 @@ Future<void> _phone(Shots s) async {
     await open('tools');
     await s.tap(find.text('当前语音引擎'));
     await s.shoot('settings-android-engine');
+    await open(
+      'tools',
+      fresh()
+        ..voiceInput = {
+          ..._voice,
+          'engineSelected': true,
+          'selectedEngineName': 'Sherpa 离线识别',
+          'permissionGranted': true,
+          'ready': true,
+        },
+    );
+    await s.shoot('settings-android-voice');
   }
 }
-
-const _windowsFailed = WindowsImeStatusDto(
-  registrationBusy: false,
-  registrationState: 'repair_failed',
-  packaged: true,
-  registered: false,
-  registeredDll: false,
-  profileEnabled: false,
-  runtimeDir: r'C:\Program Files\KeyTao\ime\keytao_tsf.dll',
-  profileStatus: '',
-  message: '',
-);

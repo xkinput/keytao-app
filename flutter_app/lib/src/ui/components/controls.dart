@@ -125,7 +125,8 @@ class Pressable extends StatelessWidget {
 
 enum PressState { idle, hovered, pressed, disabled }
 
-/// Android asks for 48 to touch; the control stays 44 to see.
+/// Android asks for 48 to touch; the control stays 44 to see. Controls that are
+/// always wider than 48 need the vertical part only.
 EdgeInsets touchSlop(BuildContext context) =>
     context.platformVariant == FPlatformVariant.android
     ? const EdgeInsets.all(2)
@@ -276,7 +277,7 @@ class AppButton extends StatelessWidget {
         final off = state == PressState.disabled && !busy;
         final ink = off ? palette.unselected : _buttonInk(palette, rank);
         return Padding(
-          padding: touchSlop(context),
+          padding: EdgeInsets.symmetric(vertical: touchSlop(context).top),
           child: AnimatedContainer(
             duration: AppMotion.of(context, AppMotion.fast),
             curve: AppMotion.ease,

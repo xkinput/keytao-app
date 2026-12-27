@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -8,11 +9,70 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 
 import '../skin_fixture.dart';
 import 'shots.dart';
+
+/// The themes that the prototype shows: its default one, the presets that it
+/// had, and two of the user.
+SkinCore _prototype() {
+  final core = SkinCore()..current = 'keytao.standard';
+  core.themes.removeWhere(
+    (theme) => const {
+      'keytao.art-dune',
+      'keytao.art-moss',
+      'keytao.art-pearl',
+      'keytao.art-amethyst',
+      'keytao.art-cyanotype',
+    }.contains(theme.id),
+  );
+  for (final (id, name, from, accent) in const [
+    ('my.celadon', '青瓷 · 夏', 'keytao.celadon', '#0B7F73'),
+    ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32'),
+  ]) {
+    final base = core.find(from);
+    core.themes.add(
+      SkinTheme(
+        id,
+        name,
+        jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
+          ..['meta']['id'] = id
+          ..['common'] = {
+            ...?base.source['common'] as Map?,
+            'accentColor': accent,
+            if (id == 'my.celadon') 'cornerRadius': 18,
+          },
+        base.looks,
+        builtIn: false,
+      ),
+    );
+  }
+  return core;
+}
+
+MobileKeySoundSettingsDto _sounds(bool own, {bool bell = false}) =>
+    MobileKeySoundSettingsDto(
+      enabled: own,
+      volume: 100,
+      profile: own ? 'mechanical_blue' : 'system',
+      customReturn: bell ? 'builtin:typewriter:return' : null,
+      library_: [
+        for (final (name, size) in const [
+          ('typing-soft.wav', 86),
+          ('木鱼.mp3', 142),
+        ])
+          KeySoundLibraryItemDto(
+            filename: name,
+            name: name,
+            sizeBytes: BigInt.from(size * 1024),
+          ),
+      ],
+      soundsDir: '',
+      message: '',
+    );
 
 /// A user directory with the pictures of the presets.
 final _root = (Directory('/tmp/keytao-shots')..createSync()).path;
@@ -67,9 +127,10 @@ class _Skin {
     BridgePlatform? platform,
   }) async {
     RustLib.dispose();
-    final core = SkinCore();
+    final core = _prototype();
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
+    app.mobileKeySounds = _sounds(false);
     setUp?.call(app);
     openSkin(app, tab);
     await s.open(app, page: AppPage.skin);
@@ -125,19 +186,65 @@ Future<void> _page(_Skin skin) async {
   await skin.open(tab: SkinTab.keyboard);
   await s.shoot('skin-keyboard');
   await s.shootFull('skin-keyboard-full');
-  if (s.phone) {
-    await skin.open(tab: SkinTab.feedback);
-    await s.shoot('skin-sound');
-    await s.shootFull('skin-sound-full');
+  await skin.open(tab: SkinTab.keyboard, setUp: _keydo);
+  await s.shootFull('skin-nine');
+  if (skin.wide) {
+    await skin.open();
+    await skin.press(s.brightness == Brightness.dark ? '预览浅色' : '预览深色');
+    await s.shoot('skin-dark-half');
   }
+  if (!s.phone) return;
+  await skin.open(
+    tab: SkinTab.feedback,
+    setUp: (app) => app
+      ..mobileKeySounds = _sounds(true, bell: true)
+      ..androidSettings = patchAndroidSettings(app.androidSettings!, const {
+        'keySoundEnabled': true,
+      }),
+  );
+  await s.shoot('skin-sound');
+  await s.shootFull('skin-sound-full');
+  await skin.open(
+    tab: SkinTab.feedback,
+    setUp: (app) => app.mobileKeySounds = _sounds(true),
+  );
+  await skin.press('退格键音效');
+  await s.shoot('skin-slot');
+  await skin.open(tab: SkinTab.keyboard);
+  await skin.text('恢复移动端键盘默认设置');
+  await s.shoot('skin-reset');
+}
+
+/// 键道·我流 with everything that a key can show.
+void _keydo(SkinController app) {
+  app
+    ..keyboards = [
+      for (final keyboard in app.keyboards)
+        KeyboardSummaryDto(
+          id: keyboard.id,
+          name: keyboard.name,
+          description: keyboard.description,
+          builtIn: keyboard.builtIn,
+          current: keyboard.id == 'keytao.keydo30',
+          hasMnemonics: keyboard.hasMnemonics,
+          recommendedSchemas: keyboard.recommendedSchemas,
+          previewLayoutJson: keyboard.previewLayoutJson,
+        ),
+    ]
+    ..androidSettings = patchAndroidSettings(app.androidSettings!, const {
+      'mnemonicHintsEnabled': true,
+      'numberRowEnabled': true,
+    });
 }
 
 Future<void> _dialogs(_Skin skin) async {
   final s = skin.s, tester = skin.tester;
   await skin.open();
-  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
-  await skin.press('青瓷 主题操作');
+  await skin.press('KeyTao 默认 主题操作');
   await s.shoot('skin-menu');
+  await skin.open();
+  await skin.menu('KeyTao 默认 主题操作', '移出主题库');
+  await s.shoot('skin-hide');
   await skin.open();
   await skin.press('主题库操作');
   await s.shoot('skin-files');
@@ -171,27 +278,50 @@ Future<void> _dialogs(_Skin skin) async {
   );
   await skin.menu('主题库操作', '粘贴导入');
   await s.shoot('skin-clash');
-  await skin.open(setUp: _own);
-  await skin.menu('夜航 主题操作', '删除');
+  await skin.open();
+  await skin.text('我的 2');
+  await skin.menu('夜航（副本） 主题操作', '删除');
   await s.shoot('skin-remove');
-  await skin.open(setUp: _own);
-  await skin.menu('夜航 主题操作', '重命名');
+  await skin.open();
+  await skin.text('我的 2');
+  await skin.menu('夜航（副本） 主题操作', '重命名');
   await s.shoot('skin-rename');
-}
-
-void _own(SkinController app) {
-  final core = app.core;
-  core.current = core.fork(core.find('keytao.calm'), name: '夜航').id;
-  app.activeThemeId = core.current;
 }
 
 Future<void> _states(_Skin skin) async {
   final s = skin.s;
   await skin.open();
-  await skin.tap(find.textContaining(RegExp(r'^图片 \d')));
-  await s.shoot('skin-builtin');
+  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
+  await s.shootFull('skin-builtin');
+  await skin.open(
+    setUp: (app) => app.core.themes.removeWhere((theme) => !theme.builtIn),
+  );
   await skin.text('我的 0');
-  await s.shoot('skin-empty');
+  await s.shootFull('skin-empty');
+  await skin.open(
+    setUp: (app) => app.activeThemeId = app.core.current = 'my.night',
+  );
+  await skin.text('我的 2');
+  await s.shootFull('skin-mine');
+  await skin.open();
+  await skin.press('草绿 #16A34A');
+  await s.shootFull('skin-tweaked');
+  await skin.open(
+    setUp: (app) => app.core
+      ..failing = 'import'
+      ..failure = '主题文件超过大小上限',
+  );
+  skin.tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (call) async =>
+        call.method == 'Clipboard.getData' ? {'text': 'theme'} : null,
+  );
+  await skin.menu('主题库操作', '粘贴导入');
+  skin.tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    null,
+  );
+  await s.shootFull('skin-big');
   await skin.open(setUp: (app) => app.core.failing = 'apply');
   await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
   await skin.press('应用主题 青瓷');
@@ -243,6 +373,8 @@ Future<void> _editor(_Skin skin) async {
   s.scroll.jumpTo(0);
   await s.shoot('skin-editor-background');
   await s.shootFull('skin-editor-background-full');
+  await skin.editor();
+  if (!s.phone) await other();
   await skin.category('动效与特效');
   await s.shoot('skin-editor-motion');
   await skin.category('工具栏');
@@ -258,6 +390,10 @@ Future<void> _editor(_Skin skin) async {
   await skin.press('面板阴影');
   s.scroll.jumpTo(0);
   await s.shoot('skin-editor-panel');
+  await skin.editor();
+  if (s.phone) await other();
+  await skin.category('字体');
+  await s.shoot('skin-editor-unsupported');
   await skin.category('候选');
   await s.shoot('skin-editor-candidate');
   await skin.category('翻页按钮');
@@ -281,7 +417,9 @@ Future<void> _editor(_Skin skin) async {
   await s.shoot('skin-editor-guard');
 
   await skin.editor();
-  await skin.menu('主题，更多', '切换主题');
+  await skin.press('主题，更多');
+  await s.shoot('skin-editor-more');
+  await skin.text('切换主题');
   await s.shoot('skin-editor-library');
 
   await skin.editor(setUp: (app) => app.editorError = '主题文件第 12 行格式不正确');

@@ -56,6 +56,7 @@ Widget? themePreviewPanelBackdrop(
   Object? id,
   Color background,
   Object? material, {
+  Gradient? gradient,
   BoxFit fit = BoxFit.cover,
 }) {
   final image = themePreviewImage(root, id, background, fit: fit);
@@ -72,7 +73,13 @@ Widget? themePreviewPanelBackdrop(
       child: Stack(
         fit: StackFit.expand,
         children: [
-          image ?? ColoredBox(color: background),
+          image ??
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: gradient == null ? background : null,
+                  gradient: gradient,
+                ),
+              ),
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(

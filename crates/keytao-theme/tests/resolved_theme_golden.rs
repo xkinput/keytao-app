@@ -1,5 +1,6 @@
 use keytao_theme::{
-    resolved_renderer_theme_json, resolved_theme_json, source::*, EffectiveColorScheme,
+    resolve_theme_from_paths_with_system_scheme, resolved_renderer_theme_json, resolved_theme_json,
+    source::*, EffectiveColorScheme,
 };
 use serde_json::Value;
 
@@ -38,19 +39,31 @@ fn default_resolved_json_matches_renderer_contract_in_both_appearances() {
     }
 }
 
+/// What KeyTao looks like until somebody chooses a theme.
 #[test]
-fn emergency_renderer_fallbacks_match_rust_defaults() {
+fn the_look_without_a_theme_matches_its_contract_in_both_appearances() {
+    for (scheme, golden) in [
+        (EffectiveColorScheme::Light, include_str!("fixtures/standard-light.json")),
+        (EffectiveColorScheme::Dark, include_str!("fixtures/standard-dark.json")),
+    ] {
+        let theme = resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+        let actual: Value =
+            serde_json::from_str(&resolved_renderer_theme_json(&theme).unwrap()).unwrap();
+        assert_eq!(actual, serde_json::from_str::<Value>(golden).unwrap(), "{scheme:?}");
+    }
+}
+
+#[test]
+fn emergency_renderer_fallbacks_match_the_look_without_a_theme() {
     let expected: Value =
-        serde_json::from_str(include_str!("fixtures/default-light.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/standard-light.json")).unwrap();
     let android =
         include_str!("../../../flutter_app/android/app/src/main/assets/keytao-default-theme.json");
     assert_eq!(serde_json::from_str::<Value>(android).unwrap(), expected);
     let ios = include_str!(
         "../../keytao-ios-ime/Sources/KeyTaoIOSIME/Resources/default-theme-light.json"
     );
-    let ios_expected: Value =
-        serde_json::from_str(include_str!("fixtures/default-ios-light.json")).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(ios).unwrap(), ios_expected);
+    assert_eq!(serde_json::from_str::<Value>(ios).unwrap(), expected);
     let swift = include_str!("../../keytao-macos-ime/Sources/KeyTaoIME/ImeTheme.swift");
     let fallback = swift
         .split_once("private static let fallbackJSON = #\"")
