@@ -584,6 +584,29 @@ void main() {
     },
   );
 
+  test('a theme without keyTypes.shift shows the character colour for shift', () {
+    final view = ThemeView(
+      <String, dynamic>{},
+      'light',
+      ({required source, required dark}) => {
+        'mobile': {
+          'keyboard': {
+            'key': {'background': '#111111FF'},
+            'keyTypes': {
+              'character': {'background': '#223344FF'},
+              'function': {'background': '#AABBCCFF'},
+              'shift': <String, dynamic>{},
+            },
+          },
+        },
+      },
+    );
+    expect(
+      view.color('mobile.keyboard.keyTypes.shift.background', mobile: true),
+      '#223344FF',
+    );
+  });
+
   testWidgets('linked sides move together and are saved at once', (
     tester,
   ) async {
