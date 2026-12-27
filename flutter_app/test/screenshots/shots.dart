@@ -97,6 +97,7 @@ class ShotCore implements RustLibApi {
         #crateApiCoreGetKeyboardDocument => Future.value(
           _document(invocation.namedArguments[#id] as String),
         ),
+        #crateApiCoreDismissSchemeUpdate => Future<void>.value(),
         _ => throw StateError('No screenshot data: ${invocation.memberName}'),
       };
 
@@ -478,8 +479,19 @@ class Shots {
           '.${brightness.name}';
       Directory(path).parent.createSync(recursive: true);
       await _write(boundary, path);
-      File('$path.json').writeAsStringSync(
-        jsonEncode(measure(find.byKey(_capture).evaluate().single, boundary)),
+      final seen = measure(find.byKey(_capture).evaluate().single, boundary);
+      File('$path.json').writeAsStringSync(jsonEncode(seen));
+      // What the App never shows: a failure of these tests, and squares, as a
+      // family that is not there has them for some characters.
+      expect(
+        (seen['texts']! as List).map((text) => (text as Map)['t']),
+        everyElement(isNot(contains('No screenshot data'))),
+        reason: '$device $name',
+      );
+      expect(
+        (seen['fonts']! as List).toSet().difference(_loaded),
+        isEmpty,
+        reason: '$device $name',
       );
       if (height != window.height) {
         tester.view.physicalSize = window;
@@ -598,6 +610,7 @@ void shots(Future<void> Function(Shots s) body, {ShotCore Function()? core}) {
 }
 
 Future<void>? _fonts;
+final _loaded = <String>{};
 
 /// The fonts of the App in a test. The files of the comparison folder, if
 /// there is one, are the ones that the pictures of the prototype use too.
@@ -628,33 +641,67 @@ Future<void> loadShotFonts() async {
   const system = '/System/Library/Fonts';
   Future<ByteData> file(String own, String fallback) =>
       _read([if (folder != null) '$folder/$own', '$system/$fallback']);
-  for (final family in const ['.AppleSystemUIFont', 'CupertinoSystemText']) {
-    await _load(family, [file('latin.ttf', 'SFNS.ttf')]);
+  final latin = file('latin.ttf', 'SFNS.ttf');
+  final mono = file('mono.ttf', 'SFNSMono.ttf');
+  for (final family in const [
+    '.AppleSystemUIFont',
+    'CupertinoSystemText',
+    // Prototype font picker Latin faces and mobile serif fallback.
+    'Avenir Next',
+    'Helvetica Neue',
+    'JetBrains Mono',
+    'Georgia',
+    'serif',
+  ]) {
+    await _load(family, [latin]);
   }
-  for (final family in const ['.AppleSystemUIFontMonospaced', 'Menlo']) {
-    await _load(family, [file('mono.ttf', 'SFNSMono.ttf')]);
+  // The last two stand behind the first one and have no Chinese either.
+  for (final family in const [
+    '.AppleSystemUIFontMonospaced',
+    'Menlo',
+    'Consolas',
+    'monospace',
+  ]) {
+    await _load(family, [mono]);
   }
   await _load('Apple Color Emoji', [
     _read(['$system/Apple Color Emoji.ttc']),
   ]);
-  // What the App falls back to on Apple systems, Windows, Linux and Android.
+  // What the App falls back to on Apple systems, Windows, Linux and Android,
+  // and what the list of system fonts shows.
+  final cjk = folder != null && File('$folder/cjk-400.otf').existsSync()
+      ? [
+          for (final weight in const [400, 600, 700])
+            _read(['$folder/cjk-$weight.otf']),
+        ]
+      : [
+          _read(['$system/PingFang.ttc', '$system/Hiragino Sans GB.ttc']),
+        ];
   for (final family in const [
     'PingFang SC',
-    'Microsoft YaHei',
+    'Heiti SC',
+    'Songti SC',
+    'Kaiti SC',
+    'Yuanti SC',
+    'Hiragino Sans GB',
+    'LXGW WenKai',
     'Noto Sans CJK SC',
+    'Noto Serif CJK SC',
+    'Microsoft YaHei',
     'Noto Color Emoji',
   ]) {
-    await _load(family, [
-      if (folder == null)
-        _read(['$system/PingFang.ttc', '$system/Hiragino Sans GB.ttc'])
-      else
-        for (final weight in const [400, 600, 700])
-          _read(['$folder/cjk-$weight.otf']),
-    ]);
+    await _load(family, cjk);
+  }
+  // The rest stands behind these and is asked for a rare sign only.
+  for (final family in BridgePlatform.values.expand(platformFontFallback)) {
+    if (!_loaded.contains(family)) {
+      await _load(family, [latin]);
+    }
   }
 }
 
 Future<void> _load(String family, List<Future<ByteData>> files) async {
+  _loaded.add(family);
   final loader = FontLoader(family);
   files.forEach(loader.addFont);
   await loader.load();

@@ -17,13 +17,7 @@ class SetupBrand extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = controller;
     final size = stacked ? 64.0 : 48.0;
-    final logo = Image.asset(
-      logoAsset,
-      width: size,
-      height: size,
-      filterQuality: FilterQuality.medium,
-      excludeFromSemantics: true,
-    );
+    final logo = AppLogo(size: size);
     final name = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

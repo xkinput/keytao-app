@@ -13,6 +13,7 @@ import 'package:keytao/src/rust/api/core.dart'
         AddonStatusDto,
         BatchAddUserWordsDto,
         DesktopEnglishSwitchKeyDto,
+        DesktopSwitcherHotkeyDto,
         GrammarModelItemDto,
         GrammarModelsOverviewDto,
         LuaActionDto,
@@ -127,6 +128,7 @@ class FakeCore implements RustLibApi {
   String? addonPublicWarning;
   String? installFailure;
   final logFailures = <String>{};
+  Completer<void>? logGate;
   Completer<void>? deployGate;
   final deployStarted = Completer<void>();
   String? deployFailure;
@@ -398,6 +400,9 @@ class FakeCore implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiCoreGetMobileToolbarButtons() async => '[]';
+
+  @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
       const [];
 
@@ -424,6 +429,27 @@ class FakeCore implements RustLibApi {
     return DesktopEnglishSwitchKeyDto(
       key: desktopSwitchKey,
       schemaKeys: desktopSchemaSwitchKeys,
+    );
+  }
+
+  String desktopSwitcherHotkey = 'schema';
+  List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+
+  @override
+  Future<DesktopSwitcherHotkeyDto>
+  crateApiCoreGetDesktopSwitcherHotkey() async => DesktopSwitcherHotkeyDto(
+    key: desktopSwitcherHotkey,
+    schemaKeys: desktopSchemaSwitcherHotkeys,
+  );
+
+  @override
+  Future<DesktopSwitcherHotkeyDto> crateApiCoreSetDesktopSwitcherHotkey({
+    required String key,
+  }) async {
+    desktopSwitcherHotkey = key;
+    return DesktopSwitcherHotkeyDto(
+      key: desktopSwitcherHotkey,
+      schemaKeys: desktopSchemaSwitcherHotkeys,
     );
   }
 
@@ -684,6 +710,7 @@ class FakeCore implements RustLibApi {
   Future<DebugLogFileDto> crateApiCoreReadRuntimeLog({int? maxLines}) async {
     calls.add('runtime');
     expect(maxLines, isNull);
+    await logGate?.future;
     if (logFailures.contains('runtime')) throw StateError('runtime');
     return const DebugLogFileDto(lines: ['runtime'], truncated: true);
   }
@@ -1935,6 +1962,35 @@ void main() {
       await running;
     },
   );
+
+  test('a folder that cannot be opened is told after the logs are read', () async {
+    controller.dispose();
+    controller = AppController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.macOs,
+        appVersion: 'test',
+        userRoot: '/isolated/keytao',
+      ),
+      runDesktopOpen: (_, _) async => ProcessResult(0, 1, '', '没有这个目录'),
+    );
+    for (final failure in [null, 'runtime']) {
+      await controller.refreshLogs();
+      expect(controller.debugError, isNull);
+      core
+        ..logGate = Completer()
+        ..logFailures.addAll([?failure]);
+      final reading = controller.refreshLogs();
+      expect(await controller.openLogDirectory(), isFalse);
+      expect(controller.logsLoading, isTrue);
+      core.logGate!.complete();
+      await reading;
+      expect(controller.debugError, contains('没有这个目录'));
+      if (failure != null) expect(controller.debugError, contains(failure));
+      core
+        ..logGate = null
+        ..logFailures.clear();
+    }
+  });
 
   test('AndroidHost forwards native progress through a cancellable broadcast stream', () async {
     const host = AndroidHost();
