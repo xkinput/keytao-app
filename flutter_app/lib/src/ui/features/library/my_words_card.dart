@@ -86,7 +86,7 @@ class MyWordsCard extends StatelessWidget {
                     children: [
                       Text(
                         c.packageDisplayName(active),
-                        style: compact ? AppType.pagePhone : AppType.page,
+                        style: AppType.pagePhone,
                       ),
                       if (count case final count?)
                         Text(
@@ -147,22 +147,30 @@ class MyWordsCard extends StatelessWidget {
           borderRadius: const BorderRadius.vertical(
             bottom: Radius.circular(AppRadius.xl - AppDecoration.borderWidth),
           ),
-          child: Column(
-            children: [
-              for (final (index, scheme) in others.indexed) ...[
-                Container(
-                  height: 1,
-                  margin: EdgeInsets.symmetric(
-                    horizontal: index == 0 ? 0 : AppSpace.s16,
+          child: PaletteScope(
+            palette: palette.onGlass,
+            child: Column(
+              children: [
+                if (others.isNotEmpty)
+                  Container(height: 1, color: palette.line),
+                for (final (index, scheme) in others.indexed)
+                  Stack(
+                    children: [
+                      SettingTile.action(
+                        label: c.packageDisplayName(scheme),
+                        onPress: open == null ? null : () => open(scheme),
+                      ),
+                      if (index > 0)
+                        Positioned(
+                          top: 0,
+                          left: AppSpace.s16,
+                          right: AppSpace.s16,
+                          child: Container(height: 1, color: palette.line),
+                        ),
+                    ],
                   ),
-                  color: palette.line,
-                ),
-                SettingTile.action(
-                  label: c.packageDisplayName(scheme),
-                  onPress: open == null ? null : () => open(scheme),
-                ),
               ],
-            ],
+            ),
           ),
         ),
       ],

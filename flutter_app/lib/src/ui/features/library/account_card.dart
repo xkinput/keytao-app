@@ -109,7 +109,8 @@ class AccountCard extends StatelessWidget {
             child: ActionBar(
               alignment: WrapAlignment.end,
               children: [
-                if (AccountBadges.hasAny(user)) AccountBadges(user: user),
+                if (AccountBadges.hasAny(user))
+                  AccountBadges(user: user, iconSize: AppIconSize.normal),
                 AppButton('我的', onPress: () => showAccountDialog(context, c)),
               ],
             ),
@@ -187,7 +188,7 @@ class AccountCard extends StatelessWidget {
       ].join(' · '),
       control: Row(
         mainAxisSize: MainAxisSize.min,
-        spacing: AppSpace.s4,
+        spacing: AppSpace.s8,
         children: [
           Flexible(
             child: AppButton(

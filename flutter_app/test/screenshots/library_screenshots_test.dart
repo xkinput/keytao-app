@@ -11,6 +11,7 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/settings/android_settings.dart';
 import 'package:keytao/src/ui/features/library/dictionary_page.dart';
 import 'package:keytao/src/ui/features/library/learning_page.dart';
+import 'package:keytao/src/ui/features/library/phrases_dialog.dart';
 import 'package:keytao/src/ui/features/library/user_words_page.dart';
 import 'package:keytao/src/ui/features/library/word_window.dart';
 import 'package:keytao/src/ui/shell_frame.dart' show ShellFrame;
@@ -382,6 +383,7 @@ ShotController _app(
   if (signedIn) {
     c
       ..signIn()
+      ..followAccountSync = true
       ..lastSchemeSyncAt = '2026-12-26T21:40:08'
       ..cloudPackages = [
         for (final (id, name, version, size, date) in const [
@@ -445,8 +447,14 @@ Future<void> _overview(Shots s) async {
   await s.shoot('library-notice');
   _core.userWords = all;
 
-  await open(platform: s.phone ? null : BridgePlatform.android);
-  await s.tap(find.text('常用短语'));
+  if (s.phone) {
+    await open();
+    await s.tap(find.text('常用短语'));
+  } else {
+    final c = await open();
+    unawaited(showPhrasesDialog(_page(s), c));
+    await s.settle();
+  }
   await s.shoot('library-phrases');
 
   if (s.phone) return;

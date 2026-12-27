@@ -24,7 +24,7 @@ class UserWordsNotice extends StatelessWidget {
     return NoticeBanner(
       tone: error == null ? Tone.accent : Tone.error,
       icon: error == null ? AppIcons.book : null,
-      title: scheme == null ? '自造词' : '${c.packageDisplayName(scheme)} · 自造词',
+      title: '自造词',
       description: [
         if (report != null)
           '已移除重复 ${report.removed.length} 条，冲突 ${report.conflicts.length} 条',
