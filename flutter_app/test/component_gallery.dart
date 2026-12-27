@@ -576,6 +576,7 @@ class ComponentGalleryState extends State<ComponentGallery> {
           child: child!,
         ),
         child: ToastDock(
+          gap: AppSpace.s16,
           child: Builder(
             builder: (context) => GlassSurface(
               radius: AppRadius.xl,
