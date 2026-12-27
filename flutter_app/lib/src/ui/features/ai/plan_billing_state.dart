@@ -8,6 +8,7 @@ import '../../../billing/billing_service.dart'
         StoreBillingService,
         StorePurchaseResult,
         StorePurchaseStatus,
+        StoreRestoreNotice,
         StoreRestoreReport,
         StoreRestoreTimeoutException;
 import '../../components/components.dart';
@@ -45,13 +46,14 @@ class AiBillingFlight implements Listenable {
 
   AiBillingAction? action;
   final Set<String> activeProducts = {};
-  bool restoreInFlight = false;
-  int _restoreRunId = 0;
   final Map<Object, AiBillingOutcome> _pending = {};
   final Set<VoidCallback> listeners = {};
   bool Function(AiBillingOutcome)? onDialogOutcome;
   final List<bool Function(AiBillingOutcome)> cardHandlers = [];
   VoidCallback? onRedeemSuccess;
+  StreamSubscription<StoreRestoreNotice>? _restoreSub;
+
+  bool get restoreInFlight => action == AiBillingAction.restore;
 
   @override
   void addListener(VoidCallback listener) => listeners.add(listener);
@@ -60,6 +62,12 @@ class AiBillingFlight implements Listenable {
   void removeListener(VoidCallback listener) => listeners.remove(listener);
 
   Object _key(Object? accountId) => accountId ?? _signedOutKey;
+
+  void bindStore(AppController controller, StoreBillingService store) {
+    _restoreSub ??= store.restoreNotices.listen((notice) {
+      deliver(controller, _restoreOutcome(notice.accountId, notice.report));
+    });
+  }
 
   void notify() {
     for (final listener in List.of(listeners)) {
@@ -121,7 +129,8 @@ Future<void> runAiTrialClaim(
       if (account != controller.accountUser?.id) return;
       if (controller.aiEntitlement case final e? when !e.canClaimTrial) return;
     }
-    await controller.claimAiTrial();
+    if (!await controller.claimAiTrial()) return;
+    if (account != controller.accountUser?.id) return;
     flight.deliver(
       controller,
       AiBillingOutcome(
@@ -190,42 +199,37 @@ AiBillingOutcome storePurchaseOutcome(
   ),
 };
 
-AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport report) {
-  if (report.restored > 0 && report.failed == 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.accent,
-      message: '购买已恢复。',
-      isToast: true,
-    );
-  }
-  if (report.restored > 0 && report.failed > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.error,
-      message: '已恢复 ${report.restored} 笔订单，另有 ${report.failed} 笔验证失败，请稍后重试恢复购买。',
-    );
-  }
-  if (report.failed > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.error,
-      message: '有 ${report.failed} 笔订单验证失败，请稍后重试恢复购买。',
-    );
-  }
-  if (report.foreign > 0) {
-    return AiBillingOutcome(
-      accountId: account,
-      tone: Tone.accent,
-      message: '这些订单属于其他账号，请登录购买时的账号后恢复。',
-    );
-  }
-  return AiBillingOutcome(
-    accountId: account,
-    tone: Tone.accent,
-    message: '没有可恢复的购买。',
-  );
-}
+AiBillingOutcome _restoreOutcome(Object account, StoreRestoreReport r) =>
+    r.failed > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.error,
+            message: '有 ${r.failed} 笔订单验证失败，请稍后重试恢复购买。',
+          )
+        : r.foreign > 0 && r.restored > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。',
+          )
+        : r.foreign > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '这些订单属于其他账号，请登录购买时的账号后恢复。',
+          )
+        : r.restored > 0
+        ? AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '购买已恢复。',
+            isToast: true,
+          )
+        : AiBillingOutcome(
+            accountId: account,
+            tone: Tone.accent,
+            message: '没有可恢复的购买。',
+          );
 
 Future<void> runAiStoreRestore(AppController controller) async {
   final store = controller.billingService;
@@ -234,69 +238,35 @@ Future<void> runAiStoreRestore(AppController controller) async {
   if (store is! StoreBillingService ||
       account == null ||
       flight.action != null ||
-      flight.restoreInFlight ||
       controller.claimingAiTrial) {
     return;
   }
-  final runId = ++flight._restoreRunId;
+  flight.bindStore(controller, store);
   flight.action = AiBillingAction.restore;
-  flight.restoreInFlight = true;
   flight.notify();
-  var timedOut = false;
-  final timer = Timer(aiBillingPurchaseTimeout, () {
-    timedOut = true;
-    if (flight._restoreRunId == runId) {
-      flight.restoreInFlight = false;
-      if (flight.action == AiBillingAction.restore) flight.action = null;
-    }
+  try {
+    await store.restorePurchasesDetailed(timeout: aiBillingPurchaseTimeout);
+  } on StoreRestoreTimeoutException catch (error) {
     flight.deliver(
       controller,
       AiBillingOutcome(
         accountId: account,
         tone: Tone.accent,
-        message: '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
+        message: error.message ?? '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
       ),
     );
-    flight.notify();
-  });
-  try {
-    final report = await store.restorePurchasesDetailed(
-      timeout: aiBillingPurchaseTimeout,
-      onLateReport: (lateReport) {
-        flight.deliver(controller, _restoreOutcome(account, lateReport));
-      },
-    );
-    flight.deliver(controller, _restoreOutcome(account, report));
-  } on StoreRestoreTimeoutException catch (error) {
-    if (!timedOut) {
-      timedOut = true;
-      flight.deliver(
-        controller,
-        AiBillingOutcome(
-          accountId: account,
-          tone: Tone.accent,
-          message: error.message ?? '应用商店响应较慢，可切换其他操作或稍后重试恢复购买。',
-        ),
-      );
-    }
   } catch (error) {
-    if (!timedOut || flight._restoreRunId == runId) {
-      flight.deliver(
-        controller,
-        AiBillingOutcome(
-          accountId: account,
-          tone: Tone.error,
-          message: errorText(error),
-        ),
-      );
-    }
+    flight.deliver(
+      controller,
+      AiBillingOutcome(
+        accountId: account,
+        tone: Tone.error,
+        message: errorText(error),
+      ),
+    );
   } finally {
-    timer.cancel();
-    if (flight._restoreRunId == runId) {
-      flight.restoreInFlight = false;
-      if (flight.action == AiBillingAction.restore) {
-        flight.action = null;
-      }
+    if (flight.action == AiBillingAction.restore) {
+      flight.action = null;
     }
     flight.notify();
   }

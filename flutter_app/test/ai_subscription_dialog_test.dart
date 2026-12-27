@@ -188,12 +188,13 @@ class _Controller extends ViewController {
   }
 
   @override
-  Future<void> claimAiTrial() async {
+  Future<bool> claimAiTrial() async {
     claims++;
     if (claimPending case final pending?) await pending.future;
     if (claimError case final err?) throw StateError(err);
     setStatus('TRIAL');
     notifyListeners();
+    return true;
   }
 
   @override
@@ -529,6 +530,15 @@ void main() {
         } else
           'purchaseToken': 'receipt',
       };
+      final restoreTransaction = {
+        'status': 'purchased',
+        'productId': product,
+        if (provider == 'apple') ...{
+          'transactionId': '2',
+          'signedTransaction': 'receipt',
+        } else
+          'purchaseToken': 'receipt-restore',
+      };
       messenger.setMockMethodCallHandler(native, (call) async {
         switch (call.method) {
           case 'loadProducts':
@@ -541,7 +551,7 @@ void main() {
             expect(call.arguments['productId'], product);
             return transaction;
           case 'restorePurchases':
-            return [transaction];
+            return [transaction, restoreTransaction];
           default:
             expect(call.method, finish);
             controller.billingEvents.add(finish);
@@ -590,14 +600,18 @@ void main() {
       await tester.tap(buy);
       await tester.pumpAndSettle();
       expect(controller.billingEvents, [verified, verified, finish]);
+      final verifiedRestore = provider == 'apple'
+          ? verified
+          : '$provider:receipt-restore:pro_monthly';
       await tester.ensureVisible(restore);
       await tester.tap(restore);
       await tester.pumpAndSettle();
+      // Already-finished purchase transaction is never verified again; only the unfinished restore transaction is verified & finished.
       expect(controller.billingEvents, [
         verified,
         verified,
         finish,
-        verified,
+        verifiedRestore,
         finish,
       ]);
     });
@@ -2420,7 +2434,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
 
-    // Restore returning empty ("nothing to restore") clears unverified state everywhere.
+    // Empty restore while verification is still failing keeps the unverified banner visible.
     restoreItems = [];
     await tester.tap(
       find
@@ -2428,8 +2442,19 @@ void main() {
           .first,
     );
     await tester.pumpAndSettle();
+    expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
+    expect(find.text('没有可恢复的购买。'), findsNothing);
+
+    // Once verification succeeds, restore finishes the order and clears the banner everywhere.
+    c.failVerification = false;
+    await tester.tap(
+      find
+          .descendant(of: find.byType(DialogPane), matching: find.text('恢复购买'))
+          .first,
+    );
+    await tester.pumpAndSettle();
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNothing);
-    expect(find.text('没有可恢复的购买。'), findsOneWidget);
+    expect(find.text('购买已恢复。'), findsOneWidget);
     await _closeDialog(tester);
   });
 
@@ -2588,7 +2613,10 @@ void main() {
     purchaseWait.complete({'status': 'error', 'code': 7});
     await tester.pumpAndSettle();
     expect(c.hasUnverifiedStoreOrders, isFalse);
-    expect(find.text('这些订单属于其他账号，请登录购买时的账号后恢复。'), findsOneWidget);
+    expect(
+      find.text('购买已恢复。另有订单属于其他账号，请登录购买时的账号后恢复。'),
+      findsOneWidget,
+    );
     await _closeDialog(tester);
   });
 
@@ -3016,7 +3044,7 @@ void main() {
     expect(finished, ['tx-pro']);
     expect(c.unverifiedStoreOrdersFor(1).map((o) => o.orderId), ['tx-lite']);
     expect(find.textContaining('已支付的订单尚未完成验证'), findsNWidgets(2));
-    expect(find.text('已恢复 1 笔订单，另有 1 笔验证失败，请稍后重试恢复购买。'), findsOneWidget);
+    expect(find.text('有 1 笔订单验证失败，请稍后重试恢复购买。'), findsOneWidget);
     await _closeDialog(tester);
   });
 
@@ -3531,16 +3559,20 @@ void main() {
         }
         dialogOpen = false;
       }
+      failIds.clear();
+      restoreShouldFailStore = false;
       for (final acct in [1, 2]) {
-        for (final o in List.of(c.unverifiedStoreOrdersFor(acct))) {
-          c.clearUnverifiedStoreOrder(acct, o.orderId);
+        if (c.unverifiedStoreOrdersFor(acct).isNotEmpty) {
+          c.accountUser = AccountUserDto(id: acct);
+          _walkAccount = acct;
+          c.setStatus('NONE');
+          c.notifyListeners();
+          await c.billingService.restorePurchases();
         }
         knownUnverified[acct]!.clear();
       }
       storeUnfinished.clear();
       verifiedOnServer.clear();
-      failIds.clear();
-      restoreShouldFailStore = false;
       c.accountUser = const AccountUserDto(id: 1);
       _walkAccount = 1;
       c.setStatus('NONE');

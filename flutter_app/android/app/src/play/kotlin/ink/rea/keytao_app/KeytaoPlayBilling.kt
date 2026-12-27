@@ -76,6 +76,66 @@ internal object PlayBillingQueryMerge {
     }
 }
 
+internal class OpenChannelResults {
+    private val open = linkedSetOf<Slot>()
+    private var closed = false
+
+    private inner class Slot(private val raw: MethodChannel.Result) : MethodChannel.Result {
+        private var answered = false
+
+        private fun take(): Boolean = synchronized(this@OpenChannelResults) {
+            if (answered) return false
+            answered = true
+            open.remove(this)
+            true
+        }
+
+        override fun success(result: Any?) {
+            if (take()) raw.success(result)
+        }
+
+        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+            if (take()) raw.error(errorCode, errorMessage, errorDetails)
+        }
+
+        override fun notImplemented() {
+            if (take()) raw.notImplemented()
+        }
+    }
+
+    fun track(raw: MethodChannel.Result): MethodChannel.Result {
+        val slot = synchronized(this) {
+            if (closed) null else Slot(raw).also { open.add(it) }
+        }
+        if (slot == null) {
+            raw.error("play_billing", "Google Play connection closed", null)
+            return NO_OP
+        }
+        return slot
+    }
+
+    fun closeAll(
+        code: String = "play_billing",
+        message: String = "Google Play connection closed",
+    ) {
+        val snapshot = synchronized(this) {
+            closed = true
+            open.toList().also { open.clear() }
+        }
+        for (slot in snapshot) {
+            slot.error(code, message, null)
+        }
+    }
+
+    companion object {
+        val NO_OP: MethodChannel.Result = object : MethodChannel.Result {
+            override fun success(result: Any?) = Unit
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = Unit
+            override fun notImplemented() = Unit
+        }
+    }
+}
+
 internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessenger) {
     private data class LoadedProduct(
         val details: ProductDetails,
@@ -84,6 +144,7 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
     )
 
     private val channel = MethodChannel(messenger, "keytao/billing/google")
+    private val openResults = OpenChannelResults()
     private val products = mutableMapOf<String, LoadedProduct>()
     private val knownPurchases = mutableMapOf<String, Pair<Purchase, String?>>()
     private var pending: Pair<String, MethodChannel.Result>? = null
@@ -124,11 +185,9 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
         .build()
 
     init {
-        channel.setMethodCallHandler { call, result ->
-            if (disposed) {
-                result.error("play_billing", "Google Play connection closed", null)
-                return@setMethodCallHandler
-            }
+        channel.setMethodCallHandler { call, rawResult ->
+            val result = openResults.track(rawResult)
+            if (disposed) return@setMethodCallHandler
             when (call.method) {
                 "startUpdates" -> {
                     updatesEnabled = true
@@ -158,10 +217,7 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
     }
 
     private fun connected(result: MethodChannel.Result, action: () -> Unit) {
-        if (disposed) {
-            result.error("play_billing", "Google Play connection closed", null)
-            return
-        }
+        if (disposed) return
         if (client.isReady) {
             action()
             return
@@ -425,12 +481,7 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
 
     fun resume() {
         if (disposed || !updatesEnabled || pending != null) return
-        val reply = object : MethodChannel.Result {
-            override fun success(result: Any?) = Unit
-            override fun error(code: String, message: String?, details: Any?) = Unit
-            override fun notImplemented() = Unit
-        }
-        connected(reply) {
+        connected(OpenChannelResults.NO_OP) {
             queryAllActivePurchases { query ->
                 if (!disposed && updatesEnabled) {
                     for ((purchase, type) in query.purchases.filter { (p, t) ->
@@ -451,7 +502,8 @@ internal class KeytaoPlayBilling(activity: MainActivity, messenger: BinaryMessen
         channel.setMethodCallHandler(null)
         pending?.second?.error("play_billing", "Google Play purchase interrupted", null)
         pending = null
-        for ((reply, _) in drain()) reply.error("play_billing", "Google Play connection closed", null)
+        drain()
+        openResults.closeAll()
         client.endConnection()
     }
 }
