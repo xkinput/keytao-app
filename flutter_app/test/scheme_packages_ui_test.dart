@@ -2210,9 +2210,9 @@ void main() {
     expect(find.text('20261104'), findsOneWidget);
     expect(find.text('20261103'), findsNothing);
     expect(find.text('非顶'), findsNothing);
-    await tester.ensureVisible(find.text('星猫键道·顶功'));
+    await tester.ensureVisible(title('星猫键道·顶功'));
     await tester.pump();
-    await tester.tap(find.text('星猫键道·顶功'));
+    await tester.tap(title('星猫键道·顶功'));
     await tester.pumpAndSettle();
     expect(find.text('顶功'), findsOneWidget);
     await tester.tap(find.text('非顶'));
