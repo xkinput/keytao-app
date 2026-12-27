@@ -76,7 +76,9 @@ class SetupStepBody extends StatelessWidget {
             ),
         for (final error in errors)
           if (error?.isNotEmpty == true)
-            NoticeBanner(tone: Tone.error, title: error!),
+            SelectionArea(
+              child: NoticeBanner(tone: Tone.error, title: error!),
+            ),
         if (c.checkingStorage || _works && c.isInstalling)
           AppProgress(
             label:

@@ -87,7 +87,9 @@ class SetupSchemePicker extends StatelessWidget {
           ],
         ),
         if (c.releaseError case final error?)
-          NoticeBanner(tone: Tone.error, title: error),
+          SelectionArea(
+            child: NoticeBanner(tone: Tone.error, title: error),
+          ),
       ],
     );
   }
