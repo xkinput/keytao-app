@@ -119,7 +119,6 @@ prepare_librime_source() {
     git -C "$source_dir" fetch --depth 1 origin "$LIBRIME_REF" >&2
     git -C "$source_dir" checkout --detach FETCH_HEAD >&2
     git -C "$source_dir" submodule update --init --depth 1 \
-        deps/spdlog \
         deps/leveldb \
         deps/marisa-trie \
         deps/opencc \
@@ -241,10 +240,11 @@ build_target() {
     if [ "$CLEAN" = true ]; then
         rm -rf "$work"
     fi
+    rm -rf "$sdk_dir"
     mkdir -p "$prefix/include" "$prefix/lib" "$install_dir" "$sdk_dir/lib"
 
     note "Preparing Boost for $runtime"
-    # librime 1.17 and librime-lua only use header-only Boost.
+    # librime and its merged plugins use header-only Boost.
     cp -R "$boost_source/boost" "$prefix/include/"
 
     local -a common
@@ -287,13 +287,15 @@ build_target() {
     build_ime_lm_ffi "$CACHE_ROOT/src/chinese-ime-lm" "$target" "$BUILD_ROOT/ime-lm-cargo"
     local ffi="$BUILD_ROOT/ime-lm-cargo/$target/release/libchinese_ime_lm_ffi.a"
     rm -rf "$work/build/librime" "$install_dir"
+    # librime looks for a Boost CMake package first; CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY keeps
+    # package search inside $prefix without hiding host build programs (make, ninja).
     "$cmake_bin" -S "$source_dir" -B "$work/build/librime" \
         "${common[@]}" \
         -DCMAKE_INSTALL_PREFIX="$install_dir" \
         -DCIMELM_FFI_LIBRARY="$ffi" \
         -DCIMELM_FFI_INCLUDE_DIR="$CACHE_ROOT/src/chinese-ime-lm/reference/ffi/include" \
-        -DBoost_NO_SYSTEM_PATHS=ON \
-        -DBoost_NO_BOOST_CMAKE=ON \
+        -DCMAKE_FIND_ROOT_PATH="$prefix" \
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
         -DBoost_ROOT="$prefix" \
         -DBoost_INCLUDE_DIR="$prefix/include" \
         -DBoost_INCLUDE_DIRS="$prefix/include" \
@@ -326,11 +328,6 @@ build_target() {
     cp "$install_dir/include"/rime*.h "$sdk_dir/include/"
     cp "$install_dir/lib/librime.a" "$sdk_dir/lib/librime.a"
     cp "$ffi" "$sdk_dir/lib/libchinese_ime_lm_ffi.a"
-    local spdlog
-    spdlog="$(find "$work/build/librime" -name libspdlog.a)"
-    [[ -f "$spdlog" ]] || die "missing built spdlog archive for $target"
-    cp "$spdlog" "$sdk_dir/lib/libspdlog.a"
-    rm -f "$sdk_dir/lib/libglog.a"
     for static_lib in \
         libleveldb.a \
         libmarisa.a \

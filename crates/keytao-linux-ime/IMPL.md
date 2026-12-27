@@ -437,7 +437,7 @@ kwinrc [Wayland] InputMethod=keytao-wayland-launcher.desktop
 - deb/rpm 还通过打包脚本安装 `/usr/share/ibus/component/keytao.xml`；`scripts/verify-linux-bundles.sh` 会校验它在两种包里都存在。
 - runtime 必须包含单个 stripped `librime.so.1`（合并 Lua 和静态依赖）、OpenCC 数据和基础 `rime-data`，不包含独立 Lua 插件；Snappy 保留为系统运行依赖，以兼容已有压缩 userdb。
 - 打包时设置 RUNPATH：App 使用 `$ORIGIN/lib`，IME 使用 `$ORIGIN/runtime/lib`，Flutter native library 使用 `$ORIGIN:$ORIGIN/../runtime/lib`；安装目录为 `/usr/lib/KeyTao`。
-- 构建镜像保持 `ubuntu:24.04`，通过 `scripts/build-linux-librime.sh` 从源码构建 `scripts/librime-versions.env` 固定的 librime、librime-lua 及其 thirdparty，不使用 apt librime。glog、LevelDB（启用 Snappy）、marisa、OpenCC 和 yaml-cpp 以 PIC 静态链接进 librime；脚本检查 LevelDB 的 `HAVE_SNAPPY 1`，缺失时构建失败。用户安装 deb/rpm 后不依赖系统预装 `librime` 或 `opencc`。
+- 构建镜像保持 `ubuntu:24.04`，通过 `scripts/build-linux-librime.sh` 从源码构建 `scripts/librime-versions.env` 固定的 librime、librime-lua 及其 thirdparty，不使用 apt librime。LevelDB（启用 Snappy）、marisa、OpenCC 和 yaml-cpp 以 PIC 静态链接进 librime；脚本检查 LevelDB 的 `HAVE_SNAPPY 1`，缺失时构建失败。用户安装 deb/rpm 后不依赖系统预装 `librime` 或 `opencc`。
 - 开发时也可以直接运行 `cargo build -p keytao-linux-ime --release`。
 
 ## 测试

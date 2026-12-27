@@ -500,26 +500,12 @@ endif()
 $sourceCmake = Join-Path $sourceDir "src\CMakeLists.txt"
 $cmakeText = Get-Content -LiteralPath $sourceCmake -Raw
 if ($Arch -eq "arm64" -and $cmakeText -notmatch 'OUTPUT_NAME\s+"rime-arm64"') {
-    $needle = '    DEFINE_SYMBOL "RIME_EXPORTS"'
+    $needle = 'DEFINE_SYMBOL "RIME_EXPORTS"'
     if (-not $cmakeText.Contains($needle)) {
         throw "Unable to patch librime output name in $sourceCmake."
     }
-    $cmakeText = $cmakeText.Replace(
-        $needle,
-        "$needle`r`n    OUTPUT_NAME `"rime-arm64`""
-    )
+    $cmakeText = $cmakeText.Replace($needle, "$needle OUTPUT_NAME `"rime-arm64`"")
     Set-Content -LiteralPath $sourceCmake -Encoding UTF8 -NoNewline -Value $cmakeText
-}
-
-$buildConfig = Join-Path $sourceDir "src\rime\build_config.h.in"
-$buildConfigText = Get-Content -LiteralPath $buildConfig -Raw
-if ($buildConfigText -cnotmatch '(?m)^#include <rime_api\.h>\r?$') {
-    $guardLine = '(?m)^(#define RIME_BUILD_CONFIG_H_)(\r?\n)'
-    if ($buildConfigText -cnotmatch $guardLine) {
-        throw "Unable to patch the librime build configuration in $buildConfig."
-    }
-    $buildConfigText = $buildConfigText -creplace $guardLine, '$1$2#include <rime_api.h>$2'
-    Set-Content -LiteralPath $buildConfig -Encoding UTF8 -NoNewline -Value $buildConfigText
 }
 
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $buildDir, $distDir

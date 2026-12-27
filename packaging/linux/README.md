@@ -31,7 +31,7 @@ reloads after success.
 
 - deb: `libegl1, libgl1, procps` plus the direct shared-library dependencies
   computed by `dpkg-shlibdeps`.
-- rpm: `gtk3, libEGL.so.1()(64bit), libGL.so.1()(64bit), procps-ng` (see
+- rpm: `gtk3, libEGL.so.1()(64bit), libGL.so.1()(64bit), (procps-ng or procps)` (see
   `key-tao.spec`), plus directly linked libraries.
 
 ## Versions
