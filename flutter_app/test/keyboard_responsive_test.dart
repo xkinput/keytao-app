@@ -17,7 +17,7 @@ import 'keyboard_fixture.dart';
 void main() {
   for (final platform in [BridgePlatform.android, BridgePlatform.macOs]) {
     for (final width in [320.0, 390.0, 700.0, 1000.0, 1440.0]) {
-      for (final scale in [1.0, 1.5]) {
+      for (final scale in [1.0, 1.5, if (width == 320.0) 2.0]) {
         testWidgets('${platform.name} ${width.toInt()} text $scale', (
           tester,
         ) async {

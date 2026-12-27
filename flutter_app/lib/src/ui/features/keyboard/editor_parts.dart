@@ -82,51 +82,57 @@ class _DraftFieldState extends State<DraftField> {
   );
 }
 
-/// Fields side by side, as many as fit. A last one that stands alone in two
-/// columns takes both.
+/// Fields side by side, matching `.kb-fields`: 2 columns on compact and
+/// expanded (with a lone last item spanning full width), 3 columns on medium.
+/// Pass explicit [columns] for `.kb-two` / `.kb-three`.
 class FieldGrid extends StatelessWidget {
   const FieldGrid({
     super.key,
-    this.columns = 3,
+    this.columns,
     this.minWidth = 132,
     required this.children,
   });
 
-  /// At most.
-  final int columns;
+  /// Explicit column cap, or null for responsive `.kb-fields` (2 / 3 / 2).
+  final int? columns;
   final double minWidth;
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) {
-      const gap = AppSpace.s12;
-      final least = MediaQuery.textScalerOf(context).scale(minWidth);
-      final count = ((box.maxWidth + gap) / (least + gap)).floor().clamp(
-        1,
-        columns,
-      );
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: gap,
-        children: [
-          for (var start = 0; start < children.length; start += count)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: gap,
-              children: [
-                for (var i = start; i < start + count; i++)
-                  if (i < children.length)
-                    Expanded(child: children[i])
-                  else if (count > 2)
-                    const Spacer(),
-              ],
-            ),
-        ],
-      );
-    },
-  );
+  Widget build(BuildContext context) {
+    final width = WidthClass.of(context);
+    final maxColumns = columns ?? (width == WidthClass.medium ? 3 : 2);
+    final spanLastOdd = columns == null && width != WidthClass.medium;
+    return LayoutBuilder(
+      builder: (context, box) {
+        const gap = AppSpace.s12;
+        final least = MediaQuery.textScalerOf(context).scale(minWidth);
+        final count = ((box.maxWidth + gap) / (least + gap)).floor().clamp(
+          1,
+          maxColumns,
+        );
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: gap,
+          children: [
+            for (var start = 0; start < children.length; start += count)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: gap,
+                children: [
+                  for (var i = start; i < start + count; i++)
+                    if (i < children.length)
+                      Expanded(child: children[i])
+                    else if (!spanLastOdd || count > 2)
+                      const Spacer(),
+                ],
+              ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 /// Asks before the changes to [name] are lost. True when they may go, or when

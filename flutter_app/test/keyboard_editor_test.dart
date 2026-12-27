@@ -589,6 +589,9 @@ void main() {
 
   testWidgets('the raw text must be a layout', (tester) async {
     await _open(tester);
+    await _tab(tester, KeyTab.act);
+    await press(tester, byKey('key-command-action'));
+    expect(_select('action-type'), findsOneWidget);
     await press(tester, byKey('keyboard-more'));
     await press(tester, entry('原始 JSON'));
     for (final (text, error) in const [
@@ -605,6 +608,9 @@ void main() {
     );
     await pressText(tester, '应用到预览');
     expect(byKey('keyboard-json'), findsNothing);
+    // Applying raw JSON closes any open command or alternate row.
+    expect(_select('action-type'), findsNothing);
+    await _tab(tester, KeyTab.show);
     expect(_text(tester, 'key-label-input'), 'Z');
     expect(find.text('未保存'), findsOneWidget);
   });
@@ -647,6 +653,77 @@ void main() {
     await pressText(tester, '删除');
     expect(byKey('keyboard-detail-page'), findsNothing);
     expect(c.keyboards, hasLength(6));
+    await _done(tester);
+  });
+
+  testWidgets('unknown JSON fields survive editing and saving', (tester) async {
+    final c = await _open(
+      tester,
+      size: _wide,
+      change: (layout) {
+        layout['unknownTop'] = {'nested': [1, 2, 3]};
+        (layout['rows'][0][0] as Map<String, dynamic>)['unknownKeyProp'] =
+            'preserved';
+      },
+    );
+    await _type(tester, byKey('key-label-input'), 'Q!');
+    await _save(tester);
+    final saved = c.saved.single.$2;
+    expect(saved['unknownTop'], {'nested': [1, 2, 3]});
+    expect(saved['rows'][0][0]['unknownKeyProp'], 'preserved');
+    expect(saved['rows'][0][0]['label'], 'Q!');
+    await _done(tester);
+  });
+
+  testWidgets('mnemonics start off when opening a keyboard and can toggle on', (
+    tester,
+  ) async {
+    await _open(
+      tester,
+      size: _wide,
+      change: (layout) {
+        layout['hasMnemonics'] = true;
+        (layout['rows'][0][0] as Map<String, dynamic>)['mnemonic'] = {
+          'top': 'zh',
+          'bottomLines': ['iu ua'],
+        };
+      },
+    );
+    bool mnemonicsOn() => tester
+        .widget<MobileKeyboardPreview>(find.byType(MobileKeyboardPreview))
+        .mnemonicHintsOverride!;
+    expect(mnemonicsOn(), isFalse);
+    await press(tester, button('助记'));
+    expect(mnemonicsOn(), isTrue);
+    await _done(tester);
+  });
+
+  testWidgets('unsaved changes ask on back gesture and window close', (
+    tester,
+  ) async {
+    final c = await _open(tester, size: _wide);
+    await _type(tester, byKey('key-label-input'), 'Z');
+
+    // Back gesture / Escape pop route.
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('「标准 26 键」有未保存的修改。'), findsOneWidget);
+    await pressText(tester, '取消');
+    expect(byKey('keyboard-detail-page'), findsOneWidget);
+
+    // Window close.
+    final closing = mayCloseWindow(c);
+    await tester.pumpAndSettle();
+    expect(find.text('「标准 26 键」有未保存的修改。'), findsOneWidget);
+    await pressText(tester, '取消');
+    expect(await closing, isFalse);
+    expect(byKey('keyboard-detail-page'), findsOneWidget);
+
+    final closingDrop = mayCloseWindow(c);
+    await tester.pumpAndSettle();
+    await pressText(tester, '放弃修改');
+    expect(await closingDrop, isTrue);
+    expect(byKey('keyboard-detail-page'), findsNothing);
     await _done(tester);
   });
 }

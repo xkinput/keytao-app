@@ -148,4 +148,43 @@ void main() {
     expect(draft.hasMnemonics, isFalse);
     expect(draft.key!.containsKey('mnemonic'), isFalse);
   });
+
+  test('unknown JSON fields survive editing', () {
+    final draft = _draft({
+      'id': 'custom.future',
+      'name': 'Future',
+      'futureVersion': 42,
+      'futureMeta': {'author': 'user', 'flags': ['a', 'b']},
+      'keyGroups': {
+        'g1': {
+          'light': {'background': '#FFFFFF', 'customTone': 'warm'},
+          'extraGroupProp': true,
+        },
+      },
+      'rows': [
+        [
+          _key('q', {
+            'customKeyTag': 'keep-me',
+            'slots': {'topLeft': '1', 'customSlot': 'x'},
+            'mnemonic': {'top': 'zh', 'customMnemonic': 'y'},
+          }),
+        ],
+      ],
+    });
+    draft
+      ..setBoard('height', 260)
+      ..setValue('label', 'Q')
+      ..setPart('slots', 'topCenter', '2')
+      ..setGroupColor('g1', 'light', 'foreground', '#112233');
+    final encoded =
+        jsonDecode(jsonEncode(draft.layout)) as Map<String, dynamic>;
+    expect(encoded['futureVersion'], 42);
+    expect(encoded['futureMeta'], {'author': 'user', 'flags': ['a', 'b']});
+    expect(encoded['keyGroups']['g1']['extraGroupProp'], isTrue);
+    expect(encoded['keyGroups']['g1']['light']['customTone'], 'warm');
+    expect(encoded['rows'][0][0]['label'], 'Q');
+    expect(encoded['rows'][0][0]['customKeyTag'], 'keep-me');
+    expect(encoded['rows'][0][0]['slots']['customSlot'], 'x');
+    expect(encoded['rows'][0][0]['mnemonic']['customMnemonic'], 'y');
+  });
 }

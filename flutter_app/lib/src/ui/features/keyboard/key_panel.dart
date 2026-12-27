@@ -59,66 +59,97 @@ class KeyPanel extends StatelessWidget {
     };
     final shown = tabs.containsKey(tab) ? tab : KeyTab.show;
     final palette = AppPalette.of(context);
-    return SettingGroup(
+    return SurfaceCard(
       key: const ValueKey('keyboard-key-inspector'),
       children: [
         Padding(
-          padding: const EdgeInsets.all(AppSpace.s16),
+          padding: const EdgeInsets.symmetric(vertical: AppSpace.s16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: AppSpace.s12,
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Semantics(
-                          header: true,
-                          child: Text(
-                            '第 ${row + 1} 行 · 第 ${column + 1} 键'
-                            '「${key['label'] ?? ''}」',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppType.title,
+              Padding(
+                padding: EdgeInsets.only(
+                  left: AppSpace.s16,
+                  right: tools.isEmpty ? AppSpace.s16 : AppSpace.s4,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              '第 ${row + 1} 行 · 第 ${column + 1} 键'
+                              '「${key['label'] ?? ''}」',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppType.title,
+                            ),
                           ),
-                        ),
-                        Text(
-                          '行内 ${draft.rows[row].length} 键',
-                          style: AppType.caption.copyWith(color: palette.muted),
-                        ),
-                      ],
+                          Text(
+                            '行内 ${draft.rows[row].length} 键',
+                            style: AppType.caption.copyWith(
+                              color: palette.muted,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  ...tools,
-                ],
+                    ...tools,
+                  ],
+                ),
               ),
-              Segmented<KeyTab>(
-                key: const ValueKey('inspector-tabs'),
-                label: '按键设置',
-                full: true,
-                options: tabs,
-                value: shown,
-                onChanged: onTab,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
+                child: Segmented<KeyTab>(
+                  key: const ValueKey('inspector-tabs'),
+                  label: '按键设置',
+                  full: true,
+                  options: tabs,
+                  value: shown,
+                  onChanged: onTab,
+                ),
               ),
-              if (shown == KeyTab.show) _faces(key),
             ],
           ),
         ),
         ...switch (shown) {
-          KeyTab.show => _looks(key),
-          KeyTab.act => actionRows(
-            draft: draft,
-            edit: edit,
-            open: open,
-            onOpen: onOpen,
+          KeyTab.show => [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpace.s16,
+                0,
+                AppSpace.s16,
+                AppSpace.s16,
+              ),
+              child: _faces(key),
+            ),
+            Container(height: 1, color: palette.line),
+            ..._withInsetDividers(palette, _looks(key)),
+          ],
+          KeyTab.act => commandRowList(
+            palette,
+            actionRows(
+              draft: draft,
+              edit: edit,
+              open: open,
+              onOpen: onOpen,
+            ),
           ),
-          KeyTab.hold => _alternates(),
-          KeyTab.more => [_slots(key), _mnemonic(key), _symbols(key)],
+          KeyTab.hold => _alternates(palette),
+          KeyTab.more => [
+            _slots(key),
+            Container(height: 1, color: palette.line),
+            _mnemonic(key),
+            Container(height: 1, color: palette.line),
+            _symbols(key),
+            ..._symbolHeight(key),
+          ],
         },
-        if (shown == KeyTab.more) ..._symbolHeight(key),
       ],
     );
   }
@@ -229,7 +260,7 @@ class KeyPanel extends StatelessWidget {
 
   // --------------------------------------------------------------- 长按候选
 
-  List<Widget> _alternates() {
+  List<Widget> _alternates(AppPalette palette) {
     final items = [
       if (draft.value('alternates') case final List list)
         for (final item in list)
@@ -240,10 +271,11 @@ class KeyPanel extends StatelessWidget {
       onOpen(open);
     }
 
-    final add = AppButton(
+    Widget addButton({required bool block}) => AppButton(
       '添加候选',
       key: const ValueKey('alt-add'),
       icon: AppIcons.plus,
+      block: block,
       onPress: () => save([
         ...items,
         {
@@ -254,20 +286,27 @@ class KeyPanel extends StatelessWidget {
     );
     if (items.isEmpty) {
       return [
-        EmptyState(icon: AppIcons.handFinger, title: '未配置长按候选', actions: [add]),
+        EmptyState(
+          icon: AppIcons.handFinger,
+          title: '未配置长按候选',
+          actions: [addButton(block: false)],
+        ),
       ];
     }
     return [
-      for (final (index, item) in items.indexed)
-        _alternate(items, index, item, save),
+      ...commandRowList(palette, [
+        for (final (index, item) in items.indexed)
+          _alternate(items, index, item, save),
+      ]),
+      Container(height: 1, color: palette.line),
       Padding(
         padding: const EdgeInsets.all(AppSpace.s16),
-        child: Align(alignment: AlignmentDirectional.centerStart, child: add),
+        child: addButton(block: true),
       ),
     ];
   }
 
-  Widget _alternate(
+  CommandRow _alternate(
     List<Map<String, dynamic>> items,
     int index,
     Map<String, dynamic> item,
@@ -319,7 +358,7 @@ class KeyPanel extends StatelessWidget {
         onChanged: (text) => replace({...item, 'label': text}),
       ),
       foot: Row(
-        spacing: AppSpace.s4,
+        spacing: AppSpace.s8,
         children: [
           AppIconButton(
             AppIcons.chevronUp,
@@ -347,29 +386,42 @@ class KeyPanel extends StatelessWidget {
 
   // --------------------------------------------------------------- 槽位助记
 
-  Widget _part(String title, List<Widget> children, {Widget? trailing}) =>
-      Padding(
-        padding: const EdgeInsets.all(AppSpace.s16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s12,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    child: Text(title, style: AppType.strong),
-                  ),
+  Widget _part(
+    String title,
+    List<Widget> children, {
+    Widget? trailing,
+    double topPadding = AppSpace.s16,
+  }) => Padding(
+    padding: EdgeInsets.fromLTRB(
+      AppSpace.s16,
+      topPadding,
+      AppSpace.s16,
+      AppSpace.s16,
+    ),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s12,
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 32),
+          child: Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(title, style: AppType.strong),
                 ),
-                ?trailing,
-              ],
-            ),
-            ...children,
-          ],
+              ),
+              ?trailing,
+            ],
+          ),
         ),
-      );
+        ...children,
+      ],
+    ),
+  );
 
   Widget _slots(Map<String, dynamic> key) {
     final slots = key['slots'] is Map ? key['slots'] as Map : const {};
@@ -380,20 +432,25 @@ class KeyPanel extends StatelessWidget {
       value: (slots[field] as String?) ?? '',
       onChanged: (text) => edit(() => draft.setPart('slots', field, text)),
     );
-    return _part(_shared('多槽位显示'), [
-      FieldGrid(
-        minWidth: 88,
-        children: [
-          field('topLeft', '左上'),
-          field('topCenter', '中上'),
-          field('topRight', '右上'),
-        ],
-      ),
-      FieldGrid(
-        columns: 2,
-        children: [field('labelSub', '副标题'), field('bottomCenter', '底部文字')],
-      ),
-    ]);
+    return _part(
+      _shared('多槽位显示'),
+      topPadding: 0,
+      [
+        FieldGrid(
+          columns: 3,
+          minWidth: 88,
+          children: [
+            field('topLeft', '左上'),
+            field('topCenter', '中上'),
+            field('topRight', '右上'),
+          ],
+        ),
+        FieldGrid(
+          columns: 2,
+          children: [field('labelSub', '副标题'), field('bottomCenter', '底部文字')],
+        ),
+      ],
+    );
   }
 
   Widget _mnemonic(Map<String, dynamic> key) {
@@ -521,12 +578,80 @@ class KeyPanel extends StatelessWidget {
   }
 }
 
+/// A rounded surface card for panel sections with explicit divider control.
+class SurfaceCard extends StatelessWidget {
+  const SurfaceCard({super.key, required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      decoration: AppDecoration(
+        color: palette.surfaceFill,
+        border: palette.line,
+        highlight: palette.highlight,
+        radius: AppRadius.lg,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(
+          AppRadius.lg - AppDecoration.borderWidth,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
+      ),
+    );
+  }
+}
+
+List<Widget> _withInsetDividers(AppPalette palette, List<Widget> children) => [
+  for (final (index, child) in children.indexed)
+    index == 0
+        ? child
+        : Stack(
+            children: [
+              child,
+              Positioned(
+                left: AppSpace.s16,
+                right: AppSpace.s16,
+                top: 0,
+                height: 1,
+                child: ColoredBox(color: palette.line),
+              ),
+            ],
+          ),
+];
+
+/// Places inset hairlines between closed rows and edge-to-edge hairlines after
+/// an open [CommandRow], matching `.kb-open + .k-row`.
+List<Widget> commandRowList(AppPalette palette, List<CommandRow> rows) => [
+  for (var i = 0; i < rows.length; i++)
+    if (i == 0)
+      rows[i]
+    else
+      Stack(
+        children: [
+          rows[i],
+          Positioned(
+            left: rows[i - 1].open ? 0 : AppSpace.s16,
+            right: rows[i - 1].open ? 0 : AppSpace.s16,
+            top: 0,
+            height: 1,
+            child: ColoredBox(color: palette.line),
+          ),
+        ],
+      ),
+];
+
 CommandChoices keyChoices(KeyboardDraft draft) => CommandChoices.forKeys({
   for (final layer in draft.layers) layer: layerLabel(layer),
 });
 
 /// What a press, a long press and each swipe on the key do.
-List<Widget> actionRows({
+List<CommandRow> actionRows({
   required KeyboardDraft draft,
   required DraftEdit edit,
   required String? open,
@@ -535,7 +660,7 @@ List<Widget> actionRows({
   final key = draft.key;
   if (key == null) return const [];
   final choices = keyChoices(draft);
-  Widget row(
+  CommandRow row(
     String field,
     String label,
     IconData icon, {

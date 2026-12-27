@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -51,13 +54,27 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
     }
   });
 
-  Future<void> _import(Future<String?> Function() read) => perform(() async {
-    _warning = null;
-    final text = await read();
-    if (text == null || !mounted) return;
-    setState(() => _importing = true);
+  Future<void> _import(Future<String?> Function() read) async {
+    if (working || controller.busy) return;
+    setState(() {
+      working = true;
+      problem = null;
+      _warning = null;
+    });
     try {
-      final result = await importKeyboard(text);
+      final text = await read();
+      if (text == null || !mounted) return;
+      final result = await importKeyboard(
+        text,
+        onBusy: (busy) {
+          if (mounted) {
+            setState(() {
+              _importing = busy;
+              working = busy;
+            });
+          }
+        },
+      );
       if (result == null || !mounted) return;
       final done = switch (result.disposition) {
         'copied' => '已另存为副本 ${result.name}',
@@ -68,10 +85,17 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
       setState(
         () => _warning = (title: done, text: result.warnings.join('\n')),
       );
+    } catch (failure) {
+      if (mounted) setState(() => problem = errorText(failure));
     } finally {
-      if (mounted) setState(() => _importing = false);
+      if (mounted) {
+        setState(() {
+          _importing = false;
+          working = false;
+        });
+      }
     }
-  });
+  }
 
   Future<void> _duplicate(KeyboardSummaryDto keyboard) => perform(() async {
     final copy = await controller.duplicateKeyboardProfile(keyboard.id);
@@ -87,10 +111,22 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
     };
     final theme = keyboardPreviewTheme(context, controller);
     final schemeName = keyboardSchemeName(controller);
+    final notice =
+        problemBanner ??
+        switch (_warning) {
+          null => null,
+          final warning => NoticeBanner(
+            tone: Tone.warning,
+            title: warning.title,
+            description: warning.text,
+            onDismiss: () => setState(() => _warning = null),
+          ),
+        };
     return PageScaffold(
       key: const ValueKey('keyboard-library-page'),
       title: '键盘方案',
       onBack: () => Navigator.maybePop(context),
+      gap: AppSpace.s16,
       actions: [
         AppMenu(
           key: const ValueKey('keyboard-import-button'),
@@ -119,32 +155,23 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
           ],
         ),
       ],
-      banner:
-          problemBanner ??
-          switch (_warning) {
-            null => null,
-            final warning => NoticeBanner(
-              tone: Tone.warning,
-              title: warning.title,
-              description: warning.text,
-              onDismiss: () => setState(() => _warning = null),
-            ),
-          },
       children: [
+        ?notice,
         if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
-        Masonry(
-          minColumnWidth: 264,
-          maxColumns: 3,
+        _LibraryGrid(
           children: [
             if (keyboards.isEmpty)
               for (var i = 0; i < 6; i++)
-                const _KeyboardCard(
-                  picture: _BlankPicture(),
-                  title: Skeleton(lines: 2, label: '正在加载键盘方案…'),
+                (width) => _KeyboardCard(
+                  key: ValueKey('keyboard-skeleton-$i'),
+                  width: width,
+                  picture: const _BlankPicture(),
+                  title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
                 ),
             for (final keyboard in keyboards)
-              _card(
+              (width) => _card(
                 keyboard,
+                width: width,
                 theme: theme,
                 schemeName: schemeName,
                 recommended: recommended.contains(keyboard.id),
@@ -158,6 +185,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
 
   Widget _card(
     KeyboardSummaryDto keyboard, {
+    required double width,
     required Map<String, dynamic> theme,
     required String schemeName,
     required bool recommended,
@@ -168,6 +196,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
         openKeyboardEditor(context, controller, id: id, fromLibrary: true);
     return _KeyboardCard(
       key: ValueKey('keyboard-library-card-$id'),
+      width: width,
       selected: current,
       picture: KeyboardThumb(
         controller: controller,
@@ -231,6 +260,120 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   }
 }
 
+/// Row-major grid matching `.kb-lib`: 1 column on phones (12 gap), 2 on
+/// medium, 3 on expanded (gutter gap), with equal row heights. Every card is
+/// a direct child so its [Key] keeps state (such as an open menu) across
+/// reorders.
+class _LibraryGrid extends StatelessWidget {
+  const _LibraryGrid({required this.children});
+  final List<Widget Function(double width)> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = WidthClass.of(context);
+    final columns = switch (width) {
+      WidthClass.compact => 1,
+      WidthClass.medium => 2,
+      WidthClass.expanded || WidthClass.large => 3,
+    };
+    final gap = width == WidthClass.compact ? AppSpace.s12 : width.gutter;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final cellWidth = (box.maxWidth - gap * (columns - 1)) / columns;
+        return _RowGrid(
+          columns: columns,
+          gap: gap,
+          children: [for (final build in children) build(cellWidth)],
+        );
+      },
+    );
+  }
+}
+
+class _RowGrid extends MultiChildRenderObjectWidget {
+  const _RowGrid({
+    required this.columns,
+    required this.gap,
+    required super.children,
+  });
+  final int columns;
+  final double gap;
+
+  @override
+  _RenderRowGrid createRenderObject(BuildContext context) =>
+      _RenderRowGrid(columns, gap);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderRowGrid renderObject) =>
+      renderObject.update(columns, gap);
+}
+
+class _RowGridParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderRowGrid extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _RowGridParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _RowGridParentData> {
+  _RenderRowGrid(this._columns, this._gap);
+  int _columns;
+  double _gap;
+
+  void update(int columns, double gap) {
+    if (_columns == columns && _gap == gap) return;
+    _columns = columns;
+    _gap = gap;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _RowGridParentData) {
+      child.parentData = _RowGridParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final width = constraints.maxWidth;
+    final cellWidth = (width - _gap * (_columns - 1)) / _columns;
+    final children = getChildrenAsList();
+    var y = 0.0;
+    for (var start = 0; start < children.length; start += _columns) {
+      final end = math.min(start + _columns, children.length);
+      var rowHeight = 0.0;
+      for (var i = start; i < end; i++) {
+        children[i].layout(
+          BoxConstraints.tightFor(width: cellWidth),
+          parentUsesSize: true,
+        );
+        rowHeight = math.max(rowHeight, children[i].size.height);
+      }
+      for (var i = start; i < end; i++) {
+        if (children[i].size.height < rowHeight) {
+          children[i].layout(
+            BoxConstraints.tight(Size(cellWidth, rowHeight)),
+            parentUsesSize: true,
+          );
+        }
+        (children[i].parentData! as _RowGridParentData).offset = Offset(
+          (i - start) * (cellWidth + _gap),
+          y,
+        );
+      }
+      y += rowHeight + (end < children.length ? _gap : 0);
+    }
+    size = constraints.constrain(Size(width, y));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
+}
+
 /// The "…" menu of a keyboard. Built-in ones keep their name and stay.
 List<List<MenuEntry>> keyboardMenu({
   required bool free,
@@ -271,6 +414,7 @@ List<List<MenuEntry>> keyboardMenu({
 class _KeyboardCard extends StatelessWidget {
   const _KeyboardCard({
     super.key,
+    required this.width,
     this.selected = false,
     required this.picture,
     required this.title,
@@ -278,96 +422,167 @@ class _KeyboardCard extends StatelessWidget {
     this.actions = const [],
     this.more,
   });
+  final double width;
   final bool selected;
   final Widget picture, title;
   final List<Widget> tags, actions;
   final Widget? more;
 
   @override
-  Widget build(BuildContext context) => AppCard(
-    look: selected ? CardLook.selected : CardLook.plain,
-    children: [
-      LayoutBuilder(
-        builder: (context, box) {
-          final scaler = MediaQuery.textScalerOf(context);
-          final beside =
-              WidthClass.of(context) == WidthClass.compact &&
-              box.maxWidth >= scaler.scale(300);
-          final thumb = ClipRRect(
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            child: SizedBox(
-              width: beside ? 128 : double.infinity,
-              height: beside ? 100 : 176,
-              child: picture,
-            ),
-          );
-          final buttons = more == null
-              ? null
-              : Row(
-                  children: [
-                    Expanded(
-                      child: Wrap(
-                        spacing: beside ? AppSpace.s4 : AppSpace.s8,
-                        runSpacing: AppSpace.s4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: actions,
-                      ),
-                    ),
-                    more!,
-                  ],
-                );
-          final badges = tags.isEmpty
-              ? null
-              : Wrap(
-                  spacing: AppSpace.s4,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final beside =
+        WidthClass.of(context) == WidthClass.compact &&
+        width >= scaler.scale(300);
+    final padding = beside ? AppSpace.s12 : AppSpace.s16;
+    final innerWidth = width - 2 * padding - 2 * AppDecoration.borderWidth;
+    final thumb = ClipRRect(
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: SizedBox(
+        width: beside ? 128 : double.infinity,
+        height: beside ? 100 : 176,
+        child: picture,
+      ),
+    );
+    final buttons = more == null
+        ? null
+        : Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: beside ? AppSpace.s4 : AppSpace.s8,
                   runSpacing: AppSpace.s4,
-                  children: tags,
-                );
-          if (!beside) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s12,
-              children: [
-                thumb,
-                if (box.maxWidth >= scaler.scale(230))
-                  Row(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: actions,
+                ),
+              ),
+              more!,
+            ],
+          );
+    final Widget body;
+    if (!beside) {
+      final badges = tags.isEmpty
+          ? null
+          : innerWidth >= scaler.scale(230)
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: AppSpace.s4,
+              children: tags,
+            )
+          : Wrap(spacing: AppSpace.s4, runSpacing: AppSpace.s4, children: tags);
+      body = Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AppSpace.s12,
+        children: [
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s12,
+            children: [
+              thumb,
+              if (more == null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 76),
+                  child: Center(child: title),
+                )
+              else if (innerWidth >= scaler.scale(230))
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 24),
+                  child: Row(
                     spacing: AppSpace.s8,
                     children: [
                       Expanded(child: title),
                       ?badges,
                     ],
-                  )
-                else ...[
-                  title,
-                  ?badges,
-                ],
-                ?buttons,
+                  ),
+                )
+              else ...[
+                title,
+                ?badges,
               ],
-            );
-          }
-          return Row(
-            spacing: AppSpace.s12,
-            children: [
-              thumb,
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s4,
-                  children: [title, ?badges, ?buttons],
-                ),
-              ),
             ],
-          );
-        },
+          ),
+          ?buttons,
+        ],
+      );
+    } else {
+      body = Row(
+        spacing: AppSpace.s12,
+        children: [
+          thumb,
+          Expanded(
+            child: more == null
+                ? ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 100),
+                    child: Center(child: title),
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s4,
+                    children: [
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 24),
+                        child: Align(
+                          alignment: AlignmentDirectional.bottomStart,
+                          child: title,
+                        ),
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 24),
+                        child: Wrap(
+                          spacing: AppSpace.s4,
+                          runSpacing: AppSpace.s4,
+                          children: [
+                            for (final tag in tags)
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minHeight: 24,
+                                ),
+                                child: tag,
+                              ),
+                          ],
+                        ),
+                      ),
+                      ?buttons,
+                    ],
+                  ),
+          ),
+        ],
+      );
+    }
+    return Semantics(
+      container: true,
+      child: Container(
+        padding: EdgeInsets.all(padding),
+        decoration: AppDecoration(
+          color: palette.surfaceFill,
+          gradient: selected ? palette.softFill : null,
+          border: selected ? palette.accentUi : palette.line,
+          highlight: palette.highlight,
+          radius: AppRadius.lg,
+        ),
+        child: selected
+            ? PaletteScope(palette: palette.onTint, child: body)
+            : body,
       ),
-    ],
-  );
+    );
+  }
 }
 
 class _BlankPicture extends StatelessWidget {
   const _BlankPicture();
 
   @override
-  Widget build(BuildContext context) =>
-      LoadingPulse(child: ColoredBox(color: AppPalette.of(context).control));
+  Widget build(BuildContext context) => LoadingPulse(
+    child: DecoratedBox(
+      decoration: AppDecoration(
+        color: AppPalette.of(context).control,
+        radius: AppRadius.md,
+      ),
+    ),
+  );
 }

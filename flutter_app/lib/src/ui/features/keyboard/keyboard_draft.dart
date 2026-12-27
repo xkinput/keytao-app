@@ -98,8 +98,7 @@ class KeyboardDraft {
   List<String> get groups =>
       ((layout['keyGroups'] as Map?)?.keys ?? const <dynamic>[])
           .map((name) => name.toString())
-          .toList()
-        ..sort();
+          .toList();
 
   Map<String, dynamic>? get key {
     final at = _selected;

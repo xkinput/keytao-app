@@ -262,7 +262,7 @@ class CommandRow extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(
             AppSpace.s16,
-            AppSpace.s4,
+            0,
             AppSpace.s16,
             AppSpace.s16,
           ),

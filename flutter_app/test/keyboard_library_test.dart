@@ -457,6 +457,59 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 5));
     });
+
+    testWidgets('importing progress hides during conflict question and returns', (
+      tester,
+    ) async {
+      _clipboard(tester, text: 'x');
+      final c = await open(tester);
+      final own = c.keyboards.last;
+      c.importPreview = KeyboardCalls.importOf(own, conflict: true);
+      await paste(tester);
+      expect(find.text('同名键盘配置已存在'), findsOneWidget);
+      expect(find.text('正在导入'), findsNothing);
+
+      final gate = Completer<void>();
+      c.gate = gate.future;
+      await tapText(tester, '覆盖');
+      expect(find.text('正在导入'), findsOneWidget);
+      // Applying or editing stays off while the import writes keyboard state.
+      expect(
+        tester.widget<AppButton>(byKey('keyboard-use-keytao.keytao30')).onPress,
+        isNull,
+      );
+      gate.complete();
+      c.gate = null;
+      await tester.pumpAndSettle();
+      expect(find.text('正在导入'), findsNothing);
+      expect(find.text('已覆盖 自用键盘'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('an open card menu stays with its card across grid reorders', (
+      tester,
+    ) async {
+      final c = KeyboardController(BridgePlatform.macOs);
+      c.keyboards = [
+        ...c.keyboards,
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.own',
+          name: '自用键盘',
+          builtIn: false,
+          current: false,
+        ),
+      ];
+      await openSections(tester, c, const Size(1200, 860));
+      await press(tester, byKey('keyboard-library-more-button'));
+      await press(tester, byKey('keyboard-more-my.own'));
+      expect(entry('重命名'), findsOneWidget);
+      // Reverse the list so my.own moves from row 2 col 0 to row 0 col 0.
+      c.keyboards = c.keyboards.reversed.toList();
+      c.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(entry('重命名'), findsOneWidget);
+    });
   });
 
   testWidgets('the shell offers the recommended keyboards with a preview', (
