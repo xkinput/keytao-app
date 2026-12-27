@@ -172,12 +172,38 @@ Future<void> _page(_Skin skin) async {
   await s.shoot('skin');
   await s.shootFull('skin-full');
   if (!s.phone) {
-    await skin.open(tab: SkinTab.candidate);
+    await skin.open(
+      tab: SkinTab.candidate,
+      setUp: (app) {
+        app.candidatePageSize = 9;
+        final current = app.uiSettings!;
+        app.uiSettings = ImeUiSettingsDto(
+          colorScheme: current.colorScheme,
+          effectiveColorScheme: current.effectiveColorScheme,
+          orientation: PanelOrientationDto.vertical,
+          embeddedComposition: current.embeddedComposition,
+          hideCandidatePanel: current.hideCandidatePanel,
+          showTrayModeIndicator: current.showTrayModeIndicator,
+          effectiveEmbeddedComposition: current.effectiveEmbeddedComposition,
+          accentColor: current.accentColor,
+          accentColorOverride: current.accentColorOverride,
+          fontSize: current.fontSize,
+          cornerRadius: current.cornerRadius,
+          backgroundColor: current.backgroundColor,
+          candidatePanelMaxWidth: current.candidatePanelMaxWidth,
+          themeExists: current.themeExists,
+          themePath: current.themePath,
+          message: current.message,
+        );
+        app.core.settings = app.uiSettings;
+      },
+    );
     await s.shoot('skin-candidates');
     await s.shootFull('skin-candidates-full');
   }
   if (!s.phone && !skin.wide) {
     // One preview for both.
+    await skin.open();
     await skin.text('移动端键盘');
     await s.shoot('skin-see-keyboard');
     await skin.text('双端预览');
@@ -190,7 +216,9 @@ Future<void> _page(_Skin skin) async {
   await s.shootFull('skin-nine');
   if (skin.wide) {
     await skin.open();
-    await skin.press(s.brightness == Brightness.dark ? '预览浅色' : '预览深色');
+    if (s.brightness == Brightness.light) {
+      await skin.press('预览深色');
+    }
     await s.shoot('skin-dark-half');
   }
   if (!s.phone) return;
@@ -251,7 +279,30 @@ Future<void> _dialogs(_Skin skin) async {
   await skin.open();
   await skin.press(AppStrings.chooseAccentColor);
   await s.shoot('skin-colour');
-  await skin.open();
+  await skin.open(
+    setUp: (app) => app.systemFonts = [
+      for (final (display, family) in const [
+        ('苹方-简', 'PingFang SC'),
+        ('黑体-简', 'Heiti SC'),
+        ('宋体-简', 'Songti SC'),
+        ('楷体-简', 'Kaiti SC'),
+        ('圆体-简', 'Yuanti SC'),
+        ('冬青黑体', 'Hiragino Sans GB'),
+        ('霞鹜文楷', 'LXGW WenKai'),
+        ('思源黑体', 'Noto Sans CJK SC'),
+        ('思源宋体', 'Noto Serif CJK SC'),
+        ('Avenir Next', 'Avenir Next'),
+        ('Helvetica Neue', 'Helvetica Neue'),
+        ('JetBrains Mono', 'JetBrains Mono'),
+        ('Menlo', 'Menlo'),
+      ])
+        SystemFontFamilyDto(
+          family: family,
+          displayName: display,
+          weights: ['regular', 'medium', 'semibold', 'bold'],
+        ),
+    ],
+  );
   await skin.tap(find.text('字体'));
   await s.shoot('skin-font');
 
@@ -267,13 +318,30 @@ Future<void> _dialogs(_Skin skin) async {
       null,
     ),
   );
-  await skin.open(setUp: clipboard);
+  await skin.open(
+    setUp: (app) {
+      clipboard(app);
+      app.core
+        ..importId = 'rain-sky-2'
+        ..importName = '雨过天青'
+        ..importBaseId = 'keytao.celadon'
+        ..importAccent = '#0284C7'
+        ..importRadius = 12
+        ..importRenamedFrom = 'rain-sky'
+        ..importDropped = const ['candidate.shadowBlur']
+        ..importClamped = const ['圆角']
+        ..importUnknown = const ['keyboard.glow'];
+    },
+  );
   await skin.menu('主题库操作', '粘贴导入');
   await s.shoot('skin-imported');
   await skin.open(
     setUp: (app) {
       clipboard(app);
-      app.core.conflict = true;
+      app.core
+        ..conflict = true
+        ..importId = 'my.celadon'
+        ..importName = '青瓷 · 夏';
     },
   );
   await skin.menu('主题库操作', '粘贴导入');
@@ -331,7 +399,11 @@ Future<void> _states(_Skin skin) async {
         app.core.library = Completer<List<ThemeSummaryDto>>().future,
   );
   await s.shoot('skin-load');
-  await skin.open(setUp: (app) => app.uiSettings = null);
+  await skin.open(
+    setUp: (app) => app
+      ..uiSettings = null
+      ..error = 'theme.yaml 第 12 行格式不正确',
+  );
   await s.shoot('skin-fail');
   if (s.phone) {
     await skin.open(

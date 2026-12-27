@@ -139,12 +139,16 @@ class ThemeCard extends StatelessWidget {
     required this.working,
     required this.menu,
     required this.onApply,
+    this.base = false,
   });
   final AppController controller;
   final ThemeSummaryDto theme;
 
   /// This theme is being applied.
   final bool working;
+
+  /// The built-in theme that the current custom theme was forked from.
+  final bool base;
   final List<List<MenuEntry>> menu;
 
   /// Null for the current theme and while nothing can be saved.
@@ -152,7 +156,8 @@ class ThemeCard extends StatelessWidget {
 
   /// Two lines of text.
   static double _nameHeight(BuildContext context) {
-    final density = AppDensity.of(context), style = density.labelStyle;
+    final density = AppDensity.of(context);
+    const style = AppType.body;
     final line = MediaQuery.textScalerOf(context).scale(style.fontSize!);
     return math.max(
       density.isTouch ? 56 : 48,
@@ -171,6 +176,7 @@ class ThemeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context), density = AppDensity.of(context);
     final touch = density.isTouch, current = theme.current;
+    final outlined = current || base;
     const corner = Radius.circular(AppRadius.md);
     return Stack(
       children: [
@@ -190,7 +196,7 @@ class ThemeCard extends StatelessWidget {
             ),
             foregroundDecoration: BoxDecoration(
               borderRadius: const BorderRadius.all(corner),
-              border: current
+              border: outlined
                   ? Border.all(color: palette.accentUi, width: 2)
                   : state == PressState.hovered || state == PressState.pressed
                   ? Border.all(color: palette.controlBorder)
@@ -214,7 +220,7 @@ class ThemeCard extends StatelessWidget {
                     theme.name,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: density.labelStyle.copyWith(
+                    style: AppType.body.copyWith(
                       color: current ? palette.onAccentSoft : palette.ink,
                       fontWeight: current ? FontWeight.w600 : null,
                     ),
@@ -224,25 +230,29 @@ class ThemeCard extends StatelessWidget {
             ),
           ),
         ),
-        if (current || working)
+        if (current || base || working)
           Positioned(
             right: AppSpace.s8,
-            bottom: _nameHeight(context) + AppSpace.s8,
+            bottom: _nameHeight(context) + AppSpace.s8 + AppDecoration.borderWidth,
             child: IgnorePointer(
               child: Container(
                 width: 20,
                 height: 20,
                 alignment: Alignment.center,
                 decoration: AppDecoration(
-                  gradient: AppPalette.accentFill,
+                  color: base && !current ? palette.opaque.surfaceFill : null,
+                  gradient: base && !current ? null : AppPalette.accentFill,
+                  shadows: palette.shadowThumb,
                   radius: AppRadius.full,
                 ),
                 child: working
                     ? Spinner(size: 14, color: AppPalette.onAccent)
                     : Icon(
-                        AppIcons.check,
-                        size: 14,
-                        color: AppPalette.onAccent,
+                        base && !current ? AppIcons.pencil : AppIcons.check,
+                        size: AppIconSize.small,
+                        color: base && !current
+                            ? palette.accentUi
+                            : AppPalette.onAccent,
                       ),
               ),
             ),
@@ -283,13 +293,11 @@ class ThemeCardSkeleton extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExcludeSemantics(
     child: LoadingPulse(
-      child: LayoutBuilder(
-        builder: (context, box) => Container(
-          height: ThemeCard.heightOf(context, box.maxWidth),
-          decoration: AppDecoration(
-            color: AppPalette.of(context).control,
-            radius: AppRadius.md,
-          ),
+      child: Container(
+        height: 112,
+        decoration: AppDecoration(
+          color: AppPalette.of(context).control,
+          radius: AppRadius.md,
         ),
       ),
     ),

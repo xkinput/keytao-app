@@ -71,7 +71,10 @@ class CandidateSettings extends StatelessWidget {
                   : null,
               onChangeEnd: (value) => values.save(SkinValue.maxWidth, value),
             ),
-            onReset: enabled && width != null
+            onReset:
+                enabled &&
+                    width != null &&
+                    width != candidatePanelMaxWidthDefault
                 ? () => values.save(SkinValue.maxWidth, null)
                 : null,
           ),

@@ -35,8 +35,15 @@ class SkinValues extends ChangeNotifier {
   T _value<T>(SkinValue value, T saved) =>
       _pending.containsKey(value) ? _pending[value] as T : saved;
 
-  String get accent =>
-      _value(SkinValue.accent, _saved?.accentColor ?? themeAccents.keys.first);
+  String get accent {
+    final pending = _pending[SkinValue.accent] as String?;
+    if (_pending.containsKey(SkinValue.accent) &&
+        pending != null &&
+        pending.isNotEmpty) {
+      return pending;
+    }
+    return _saved?.accentColor ?? themeAccents.keys.first;
+  }
   String get background =>
       _value(SkinValue.background, _saved?.backgroundColor ?? '');
 
@@ -103,7 +110,10 @@ class SkinValues extends ChangeNotifier {
     notifyListeners();
     final c = controller;
     final saved = await switch (value) {
-      SkinValue.accent => c.saveUi(accentColor: next! as String),
+      SkinValue.accent =>
+        next == null || (next is String && next.isEmpty)
+            ? c.saveUi(resetAccentColor: true)
+            : c.saveUi(accentColor: next as String),
       SkinValue.background => c.saveUi(backgroundColor: next! as String),
       SkinValue.radius => c.saveUi(
         cornerRadius: next as double?,

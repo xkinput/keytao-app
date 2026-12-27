@@ -13,7 +13,6 @@ import 'candidate_settings.dart';
 import 'pinned_columns.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
-import 'storage_missing.dart';
 import 'style_group.dart';
 import 'theme_editor.dart';
 import 'theme_library.dart';
@@ -99,24 +98,18 @@ class _SkinPageState extends State<SkinPage> {
         onChanged: (tab) => _tab(c).value = tab,
       ),
       switch (tab) {
-        SkinTab.theme =>
-          storage
-              ? ThemeLibrarySection(
-                  controller: c,
-                  quickSwitch: true,
-                  onEdit: () => showThemeEditorDialog(context, controller: c),
-                )
-              : PageSection(
-                  title: '输入主题',
-                  children: [StorageMissing(controller: c)],
-                ),
+        SkinTab.theme => ThemeLibrarySection(
+          controller: c,
+          quickSwitch: true,
+          onEdit: () => showThemeEditorDialog(context, controller: c),
+        ),
         SkinTab.candidate => CandidateSettings(values: _values),
         SkinTab.keyboard => KeyboardSection(controller: c),
         SkinTab.feedback => FeedbackSection(controller: c),
       },
     ];
     final style = [
-      if (c.uiSettings != null) SkinStyleGroup(values: _values),
+      if (c.uiSettings != null && storage) SkinStyleGroup(values: _values),
       if (!c.isMobile && c.uiSettings?.themePath != null) _themeFile(),
       _appGroup(),
     ];
@@ -269,16 +262,17 @@ class _SkinPageState extends State<SkinPage> {
         NoticeBanner(
           tone: busy ? Tone.accent : Tone.error,
           title: busy ? AppStrings.checking : '主题设置读取失败',
+          description: busy ? null : c.error,
           actions: [
             AppButton(
               AppStrings.recheck,
+              icon: AppIcons.refresh,
               busy: busy,
               onPress: busy ? null : c.refreshWorkspace,
             ),
           ],
         ),
         KeyboardSection(controller: c),
-        if (c.isMobile) FeedbackSection(controller: c),
         _appGroup(),
       ],
     );

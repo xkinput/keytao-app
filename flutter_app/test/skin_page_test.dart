@@ -80,7 +80,8 @@ void main() {
       Iterable<Rect> places() => [
         for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
           ...rects(find.byType(type)),
-        // The radius that the theme has.
+        // The accent reset and radius that the theme has.
+        ...rects(byLabel('主题色：恢复默认')),
         ...rects(find.widgetWithText(ResetSlider, '圆角')),
       ];
       Iterable<Rect> names() => rects(find.text(app.core.theme.name));
@@ -185,6 +186,34 @@ void main() {
       expect(places(), before);
     });
   }
+
+  testWidgets('resetting 主题色 removes the accent override', (tester) async {
+    final app = await _open(
+      tester,
+      size: const Size(1200, 1600),
+      setUp: (app) {
+        app.core.current = app.activeThemeId = 'keytao.standard';
+      },
+    );
+    expect(
+      tester
+          .widget<Pressable>(byLabel('主题色：恢复默认'))
+          .onPress,
+      isNull,
+    );
+    await _tap(tester, byLabel('草绿 #16A34A'));
+    expect(app.uiSettings!.accentColorOverride, '#16A34A');
+    expect(
+      tester
+          .widget<Pressable>(byLabel('主题色：恢复默认'))
+          .onPress,
+      isNotNull,
+    );
+    await _tap(tester, byLabel('主题色：恢复默认'));
+    expect(app.core.calls, contains('update light common.accentColor null'));
+    expect(app.core.calls, contains('update dark common.accentColor null'));
+    expect(app.uiSettings!.accentColorOverride, isNull);
+  });
 
   testWidgets('a new font keeps the weight of each appearance', (tester) async {
     final app = await _open(

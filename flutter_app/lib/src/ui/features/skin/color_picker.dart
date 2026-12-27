@@ -71,10 +71,10 @@ class ThemeColorSwatch extends StatelessWidget {
             : Icon(
                 icon,
                 size: AppIconSize.small,
-                // White wherever it has a contrast of 3.
-                color: color.computeLuminance() > .3
-                    ? const Color(0xFF000000)
-                    : const Color(0xFFFFFFFF),
+                // Matches KT.color.foreground (4.5:1 against white).
+                color: 1.05 / (color.computeLuminance() + 0.05) >= 4.5
+                    ? const Color(0xFFFFFFFF)
+                    : const Color(0xFF000000),
               ),
       ),
     );
@@ -166,6 +166,8 @@ class AccentPicker extends StatelessWidget {
     }
     final saved = await (background
         ? controller.saveUi(backgroundColor: value)
+        : value.isEmpty
+        ? controller.saveUi(resetAccentColor: true)
         : controller.saveUi(accentColor: value));
     if (!saved) onPreview?.call(_selected);
   }
@@ -283,58 +285,61 @@ class AccentPicker extends StatelessWidget {
       padding: EdgeInsets.only(left: inset),
       child: Text(_name, style: AppDensity.of(context).labelStyle),
     );
-    final reset = !background
-        ? null
-        : AppIconButton(
-            AppIcons.arrowBackUp,
-            label: '$_name：恢复默认',
-            onPress: canSave && chosen.isNotEmpty ? () => _save('') : null,
-          );
+    final hasOverride = background
+        ? chosen.isNotEmpty
+        : controller.uiSettings!.accentColorOverride != null;
+    final reset = AppIconButton(
+      AppIcons.arrowBackUp,
+      label: '$_name：恢复默认',
+      onPress: canSave && hasOverride ? () => _save('') : null,
+    );
     return Semantics(
       container: true,
       explicitChildNodes: true,
       label: _name,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          AppSpace.s16 - inset,
-          AppSpace.s4,
-          AppSpace.s8,
-          AppSpace.s4,
-        ),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            // All dots next to the name when they fit on one line.
-            if (box.maxWidth >= size * (presets.length + 2) + 120) {
-              return Row(
-                children: [
-                  Expanded(child: label),
-                  swatches,
-                  // The dots of both rows end at the same place.
-                  reset ?? SizedBox(width: AppDensity.of(context).control),
-                ],
-              );
-            }
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  height: math.max(
-                    AppDensity.of(context).control,
-                    MediaQuery.textScalerOf(context).scale(24),
-                  ),
-                  child: Row(
+      child: LayoutBuilder(
+        builder: (context, box) {
+          // All dots next to the name when they fit on one line.
+          final oneLine =
+              box.maxWidth - (AppSpace.s16 - inset + AppSpace.s8) >=
+              size * (presets.length + 2) + 120;
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              AppSpace.s16 - inset,
+              oneLine ? AppSpace.s4 : AppSpace.s8,
+              AppSpace.s8,
+              oneLine ? AppSpace.s4 : AppSpace.s8,
+            ),
+            child: oneLine
+                ? Row(
                     children: [
                       Expanded(child: label),
-                      ?reset,
+                      swatches,
+                      const SizedBox(width: AppSpace.s8),
+                      reset,
+                    ],
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        height: math.max(
+                          AppDensity.of(context).control,
+                          MediaQuery.textScalerOf(context).scale(24),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(child: label),
+                            reset,
+                          ],
+                        ),
+                      ),
+                      swatches,
                     ],
                   ),
-                ),
-                swatches,
-              ],
-            );
-          },
-        ),
+          );
+        },
       ),
     );
   }

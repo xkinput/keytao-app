@@ -7559,6 +7559,7 @@ class AppController extends ChangeNotifier {
     PanelOrientationDto? orientation,
     bool? hideCandidatePanel,
     String? accentColor,
+    bool resetAccentColor = false,
     double? cornerRadius,
     bool resetCornerRadius = false,
     String? backgroundColor,
@@ -7587,6 +7588,17 @@ class AppController extends ChangeNotifier {
       return false;
     }
     return _saveAppearance(() async {
+      if (resetAccentColor) {
+        for (final target in const ['light', 'dark']) {
+          await core.updateThemeEditor(
+            target: target,
+            path: 'common.accentColor',
+            valueJson: null,
+          );
+        }
+        uiSettings = await core.getImeUiSettings();
+        return;
+      }
       final current = await core.getImeUiSettings();
       uiSettings = await core.setImeUiSettings(
         colorScheme: colorScheme ?? current.colorScheme,
