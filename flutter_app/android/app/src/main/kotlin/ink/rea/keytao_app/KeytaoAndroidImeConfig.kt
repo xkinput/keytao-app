@@ -405,6 +405,7 @@ data class KeytaoAndroidImeConfig(
             "34475509153894fcd8e53f5d21b1f6d0852b800731d670e9cfe7694cdf64df2c",
             "eb7d1c456fcd78bc8505aed56ad4dad2d491327f1fbe7fce90fe1a1d438b0a09",
             "6d6dd33d7c28255a08bb7a5baa170a8fd58c58a45c60441b6c00af2aec25d1b4",
+            "857d930fe2ac0ef2df587a2550fe421c27def0e9bce3ab7ea7abd9ed8382877d",
         )
 
         private var cachedSignature: String? = null
@@ -1194,8 +1195,8 @@ data class KeytaoAndroidImeConfig(
          */
         private fun resolvedUserKeyboard(userKeyboard: File?): JSONObject? {
             return runCatching {
-                if (userKeyboard == null || !userKeyboard.isFile) return@runCatching null
-                val json = KeytaoNativeBridge.resolveKeyboardJson(null, userKeyboard.absolutePath)
+                val path = userKeyboard?.takeIf { it.isFile }?.absolutePath
+                val json = KeytaoNativeBridge.resolveKeyboardJson(null, path)
                     ?: return@runCatching null
                 JSONObject(json)
             }.getOrNull()
@@ -1583,7 +1584,22 @@ data class KeytaoAndroidImeConfig(
                 letterKey("p", "0"),
             ),
             listOf(
-                letterKey("a", "@"),
+                letterKey(
+                    label = "a",
+                    hint = "☑",
+                    swipeUp = KeyCommand.input("@"),
+                    longPress = KeyCommand.edit("selectAll"),
+                    asciiAlternates = listOf(
+                        KeyAlternate("全选", action = KeyCommand.edit("selectAll"), hasExplicitAction = true),
+                        KeyAlternate("@", "@"),
+                        KeyAlternate("á", "á"),
+                        KeyAlternate("à", "à"),
+                        KeyAlternate("â", "â"),
+                        KeyAlternate("ä", "ä"),
+                        KeyAlternate("ã", "ã"),
+                        KeyAlternate("å", "å"),
+                    ),
+                ),
                 letterKey("s", "#"),
                 letterKey("d", "$"),
                 letterKey("f", "%"),
@@ -1595,9 +1611,19 @@ data class KeytaoAndroidImeConfig(
             ),
             listOf(
                 letterKey("z", "-"),
-                letterKey("x", "/"),
-                letterKey("c", ":"),
-                letterKey("v", ";"),
+                letterKey("x", "✂", swipeUp = KeyCommand.input("/"), longPress = KeyCommand.edit("cut")),
+                letterKey(
+                    label = "c",
+                    hint = "❐",
+                    swipeUp = KeyCommand.input(":"),
+                    longPress = KeyCommand.edit("copy"),
+                    asciiAlternates = listOf(
+                        KeyAlternate("复制", action = KeyCommand.edit("copy"), hasExplicitAction = true),
+                        KeyAlternate(":", ":"),
+                        KeyAlternate("ç", "ç"),
+                    ),
+                ),
+                letterKey("v", "▣", swipeUp = KeyCommand.input(";"), longPress = KeyCommand.edit("paste")),
                 letterKey("b", "\""),
                 letterKey("n", "'"),
                 letterKey("m", "="),
@@ -1736,12 +1762,16 @@ data class KeytaoAndroidImeConfig(
         private fun letterKey(
             label: String,
             hint: String,
+            swipeUp: KeyCommand? = null,
             longPress: KeyCommand = KeyCommand.input(hint),
+            asciiAlternates: List<KeyAlternate> = emptyList(),
         ) = KeySpec(
             label = label,
             value = label,
             hint = hint,
+            swipeUp = swipeUp,
             longPress = longPress,
+            asciiAlternates = asciiAlternates,
         )
 
         private val builtInLayers = setOf("letters", "numbers", "symbols")

@@ -302,8 +302,8 @@ class MobileKeyboardPreview extends StatelessWidget {
 
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
-    ('asdfghjkl', r'@#$%&*()_'),
-    ('zxcvbnm', "-/:;\"'="),
+    ('asdfghjkl', r'☑#$%&*()_'),
+    ('zxcvbnm', "-✂❐▣\"'="),
   ];
   static const _candidates = [
     (text: '这', comment: 'zhè'),

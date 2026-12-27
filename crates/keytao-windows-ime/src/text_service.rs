@@ -404,6 +404,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.client_id = 0;
             st.activation_flags = 0;
             st.thread_mgr_flags = 0;
+            st.host_allows_ui_window = true;
             st.display_attribute_atom = None;
             st.converted_display_attribute_atom = None;
             drop(st);

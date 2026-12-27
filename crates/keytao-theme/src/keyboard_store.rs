@@ -307,6 +307,14 @@ fn keyboard_source_hash(value: &Value) -> Result<String, String> {
     Ok(hash[..16].to_owned())
 }
 
+pub(crate) fn default_builtin_yaml() -> &'static str {
+    BUILT_IN_KEYBOARDS
+        .iter()
+        .find(|(key, _)| *key == DEFAULT_KEYBOARD_ID)
+        .expect("default built-in keyboard must exist")
+        .1
+}
+
 pub(crate) fn current_compiled_builtin(source: &str) -> Option<&'static str> {
     if !source.contains("keyboardHash") {
         return None;
@@ -1030,6 +1038,281 @@ mod tests {
     }
 
     #[test]
+    fn edit_long_press_table_over_all_bundled_layouts() {
+        use crate::mobile_layout::{
+            resolve_mobile_layout_from_paths, MobileCommand, MobileKey, DEFAULT_MOBILE_LAYOUT_YAML,
+        };
+
+        let (dir, path) = temp_keyboard_path("edit-long-press");
+        let shared_default = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
+        let shared_rows_json = serde_json::to_value(&shared_default.rows).unwrap();
+
+        let edit_cmd = |verb: &str| MobileCommand {
+            command_type: "edit".into(),
+            value: Some(verb.into()),
+            fallback_value: None,
+        };
+        let input_cmd = |value: &str| MobileCommand {
+            command_type: "input".into(),
+            value: Some(value.into()),
+            fallback_value: None,
+        };
+
+        let expected_edit_specs: &[(&str, &str, &str, &str)] = &[
+            ("a", "☑", "selectAll", "@"),
+            ("x", "✂", "cut", "/"),
+            ("c", "❐", "copy", ":"),
+            ("v", "▣", "paste", ";"),
+        ];
+
+        fn find_key<'a>(rows: &'a [Vec<MobileKey>], value: &str) -> &'a MobileKey {
+            rows.iter()
+                .flatten()
+                .find(|k| k.value.as_deref() == Some(value) && k.label == value)
+                .unwrap_or_else(|| panic!("missing key {value}"))
+        }
+
+        let strip_acxv = |rows: &[Vec<MobileKey>]| -> Vec<Vec<Value>> {
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .filter(|k| !matches!(k.label.as_str(), "a" | "c" | "x" | "v"))
+                        .map(|k| serde_json::to_value(k).unwrap())
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Table over every bundled layout: (id, zh_has_acxv_edit, en_has_acxv_edit, zh_swipe_is_symbol)
+        let cases: &[(&str, bool, bool, bool)] = &[
+            ("keytao.qwerty26", true, true, true),
+            ("keytao.keytao26", true, true, true),
+            ("keytao.keytao30", true, true, false),
+            ("keytao.keydo30", false, false, false),
+            ("keytao.pinyin9", false, false, false),
+            ("keytao.lssp_3x5", false, false, false),
+            ("keytao.lssp_4x4", false, false, false),
+        ];
+        assert_eq!(
+            cases.len(),
+            BUILT_IN_KEYBOARDS.len(),
+            "table must cover every bundled keyboard"
+        );
+
+        let check_acxv_edit = |id: &str, mode: &str, rows: &[Vec<MobileKey>], swipe_is_symbol: bool| {
+            for &(letter, hint, verb, symbol) in expected_edit_specs {
+                let key = find_key(rows, letter);
+                assert_eq!(key.hint.as_deref(), Some(hint), "{id} {mode} {letter} hint");
+                assert_eq!(
+                    key.long_press.as_ref(),
+                    Some(&edit_cmd(verb)),
+                    "{id} {mode} {letter} longPress"
+                );
+                let expected_swipe = if swipe_is_symbol {
+                    input_cmd(symbol)
+                } else {
+                    edit_cmd(verb)
+                };
+                assert_eq!(
+                    key.swipe_up.as_ref(),
+                    Some(&expected_swipe),
+                    "{id} {mode} {letter} swipeUp"
+                );
+            }
+            if swipe_is_symbol {
+                let a = find_key(rows, "a");
+                assert_eq!(a.ascii_alternates.len(), 8, "{id} {mode} a asciiAlternates len");
+                assert_eq!(a.ascii_alternates[0].label, "全选");
+                assert_eq!(a.ascii_alternates[0].action.as_ref(), Some(&edit_cmd("selectAll")));
+                assert_eq!(
+                    a.ascii_alternates[1..]
+                        .iter()
+                        .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        ("@", Some("@")),
+                        ("á", Some("á")),
+                        ("à", Some("à")),
+                        ("â", Some("â")),
+                        ("ä", Some("ä")),
+                        ("ã", Some("ã")),
+                        ("å", Some("å")),
+                    ],
+                    "{id} {mode} a asciiAlternates tail"
+                );
+
+                let c = find_key(rows, "c");
+                assert_eq!(c.ascii_alternates.len(), 3, "{id} {mode} c asciiAlternates len");
+                assert_eq!(c.ascii_alternates[0].label, "复制");
+                assert_eq!(c.ascii_alternates[0].action.as_ref(), Some(&edit_cmd("copy")));
+                assert_eq!(
+                    c.ascii_alternates[1..]
+                        .iter()
+                        .map(|alt| (alt.label.as_str(), alt.value.as_deref()))
+                        .collect::<Vec<_>>(),
+                    vec![(":", Some(":")), ("ç", Some("ç"))],
+                    "{id} {mode} c asciiAlternates tail"
+                );
+            }
+        };
+
+        for &(id, zh_edit, en_edit, zh_swipe_is_symbol) in cases {
+            let yaml = BUILT_IN_KEYBOARDS
+                .iter()
+                .find(|(bid, _)| *bid == id)
+                .unwrap_or_else(|| panic!("missing builtin {id}"))
+                .1;
+            fs::write(&path, compile_keyboard_yaml(id, yaml).unwrap()).unwrap();
+            let from_yaml = resolve_mobile_layout_from_yaml(yaml);
+            let from_ime = resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+            assert_eq!(
+                serde_json::to_value(&from_yaml).unwrap(),
+                serde_json::to_value(&from_ime).unwrap(),
+                "{id}: yaml and IME resolved layouts must match"
+            );
+
+            if zh_edit {
+                check_acxv_edit(id, "zh", &from_yaml.rows, zh_swipe_is_symbol);
+            }
+            if en_edit {
+                check_acxv_edit(id, "en", &from_yaml.ascii_rows, true);
+                assert_eq!(
+                    strip_acxv(&from_yaml.ascii_rows),
+                    strip_acxv(&shared_default.rows),
+                    "{id}: non-a/c/x/v keys in asciiRows must match shared default"
+                );
+                if id == "keytao.qwerty26" {
+                    assert_eq!(
+                        strip_acxv(&from_yaml.rows),
+                        strip_acxv(&shared_default.rows),
+                        "{id}: non-a/c/x/v keys in rows must match shared default"
+                    );
+                }
+            } else {
+                // Other layouts keep the shared default English rows unchanged (no edit longPress on a/c/x/v).
+                assert_eq!(
+                    serde_json::to_value(&from_yaml.ascii_rows).unwrap(),
+                    shared_rows_json,
+                    "{id}: asciiRows must remain unchanged"
+                );
+            }
+        }
+
+        // Custom user keyboards inheriting default layers must also remain unchanged.
+        let custom = resolve_mobile_layout_from_yaml(
+            "version: 2\nmeta:\n  id: my.custom\n  name: Custom\ninheritsDefaultLayers: true\n",
+        );
+        assert_eq!(serde_json::to_value(&custom.rows).unwrap(), shared_rows_json);
+        assert_eq!(serde_json::to_value(&custom.ascii_rows).unwrap(), shared_rows_json);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seeded_default_missing_and_none_paths_resolve_to_qwerty26_while_edited_keeps_old_rows() {
+        use crate::mobile_layout::{
+            resolve_mobile_layout_from_paths, MobileCommand, DEFAULT_MOBILE_LAYOUT_YAML,
+        };
+
+        let (dir, seeded_path) = temp_keyboard_path("seeded-default");
+        let missing_path = dir.join("missing.yaml");
+        let edited_path = dir.join("edited.yaml");
+
+        let qwerty26 = resolve_mobile_layout_from_yaml(
+            BUILT_IN_KEYBOARDS
+                .iter()
+                .find(|(id, _)| *id == DEFAULT_KEYBOARD_ID)
+                .unwrap()
+                .1,
+        );
+        let qwerty26_json = serde_json::to_value(&qwerty26).unwrap();
+
+        fs::write(&seeded_path, DEFAULT_MOBILE_LAYOUT_YAML).unwrap();
+
+        for (label, resolved) in [
+            (
+                "seeded default-keyboard.yaml",
+                resolve_mobile_layout_from_paths(None, Some(&seeded_path)).unwrap(),
+            ),
+            (
+                "missing file",
+                resolve_mobile_layout_from_paths(None, Some(&missing_path)).unwrap(),
+            ),
+            (
+                "None paths",
+                resolve_mobile_layout_from_paths(None, None).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&resolved).unwrap(),
+                qwerty26_json,
+                "{label} must resolve equal to chosen keytao.qwerty26"
+            );
+            for (mode, rows) in [("zh", &resolved.rows), ("en", &resolved.ascii_rows)] {
+                for (letter, verb) in [
+                    ("a", "selectAll"),
+                    ("x", "cut"),
+                    ("c", "copy"),
+                    ("v", "paste"),
+                ] {
+                    let key = rows
+                        .iter()
+                        .flatten()
+                        .find(|k| k.label == letter)
+                        .unwrap();
+                    assert_eq!(
+                        key.long_press.as_ref(),
+                        Some(&MobileCommand {
+                            command_type: "edit".into(),
+                            value: Some(verb.into()),
+                            fallback_value: None,
+                        }),
+                        "{label} {mode} {letter}"
+                    );
+                }
+            }
+        }
+
+        // Default content plus one change of the user keeps the old rows and the change.
+        let edited_yaml = DEFAULT_MOBILE_LAYOUT_YAML.replacen("height: 238", "height: 260", 1);
+        assert_ne!(edited_yaml, DEFAULT_MOBILE_LAYOUT_YAML);
+        fs::write(&edited_path, &edited_yaml).unwrap();
+        let edited = resolve_mobile_layout_from_paths(None, Some(&edited_path)).unwrap();
+        let shared_default = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
+        assert_eq!(edited.height, 260.0);
+        assert_eq!(
+            serde_json::to_value(&edited.rows).unwrap(),
+            serde_json::to_value(&shared_default.rows).unwrap(),
+            "edited default file must keep old rows"
+        );
+        assert_eq!(
+            serde_json::to_value(&edited.ascii_rows).unwrap(),
+            serde_json::to_value(&shared_default.ascii_rows).unwrap(),
+            "edited default file must keep old asciiRows"
+        );
+
+        // A custom keyboard file with inheritsDefaultLayers: true also keeps default-keyboard.yaml rows.
+        let custom_path = dir.join("custom.yaml");
+        fs::write(
+            &custom_path,
+            "version: 2\nmeta:\n  id: my.custom\n  name: Custom\ninheritsDefaultLayers: true\n",
+        )
+        .unwrap();
+        let custom = resolve_mobile_layout_from_paths(None, Some(&custom_path)).unwrap();
+        assert_eq!(custom.id, "my.custom");
+        assert_eq!(
+            serde_json::to_value(&custom.rows).unwrap(),
+            serde_json::to_value(&shared_default.rows).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&custom.ascii_rows).unwrap(),
+            serde_json::to_value(&shared_default.ascii_rows).unwrap()
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_writes_ascii_rows_only_when_changed_and_round_trips_hint_fields() {
         let (dir, path) = temp_keyboard_path("ascii-save");
         let source =
@@ -1038,18 +1321,30 @@ mod tests {
             serde_json::from_str(&get_keyboard_document(&path, id).unwrap().layout_json).unwrap()
         };
 
-        // A Chinese-only edit, including the ⇧/⌫ icons sanitize copies into the English rows.
-        let mut layout = document("keytao.keytao30");
+        // A Chinese-only edit on a keyboard inheriting default English rows, including the
+        // ⇧/⌫ icons sanitize copies into the English rows, does not materialize asciiRows.
+        let mut layout = document("keytao.keydo30");
         layout["rows"][0][0]["label"] = "Q!".into();
         layout["rows"][2][0]["icon"] = "filled".into();
         layout["rows"][2][8]["icon"] = "label".into();
         layout["rows"][2][8]["label"] = "删".into();
         let saved =
-            save_keyboard_document(&path, "keytao.keytao30", &layout.to_string(), false).unwrap();
+            save_keyboard_document(&path, "keytao.keydo30", &layout.to_string(), false).unwrap();
         assert!(
             !source(&saved.id).contains("asciiRows"),
             "unmodified asciiRows was written"
         );
+
+        // A Chinese-only edit on keytao30 preserves its custom English edit-action rows.
+        let mut k30 = document("keytao.keytao30");
+        k30["rows"][0][0]["label"] = "Q!".into();
+        let saved_k30 =
+            save_keyboard_document(&path, "keytao.keytao30", &k30.to_string(), false).unwrap();
+        assert!(
+            source(&saved_k30.id).contains("asciiRows"),
+            "custom asciiRows on keytao30 was dropped"
+        );
+        assert_eq!(document(&saved_k30.id)["asciiRows"], k30["asciiRows"]);
 
         // An English edit is written and resolves back identically on the editor and IME paths.
         let mut edited = document(&saved.id);

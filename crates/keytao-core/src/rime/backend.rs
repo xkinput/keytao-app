@@ -49,9 +49,36 @@ pub struct RimeBackend {
 unsafe impl Send for RimeBackend {}
 unsafe impl Sync for RimeBackend {}
 
+/// The session whose last commit librime may still hold in an open user
+/// dictionary transaction, or 0. Only used while `RIME_API_LOCK` is held.
+pub(super) static LAST_COMMIT_SESSION: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Since 1.19 librime writes a learned word only once the session that
+/// committed it goes on, no longer when another one does. Pass that session a
+/// key nothing binds, so that a kill after the user moved to another field
+/// does not lose the word.
+pub(super) fn save_commit_of_other_session(current: librime_sys::RimeSessionId) {
+    const XK_VOID_SYMBOL: i32 = 0xff_ffff;
+    let last = LAST_COMMIT_SESSION.load(Ordering::Relaxed);
+    if last == 0 || last == current {
+        return;
+    }
+    LAST_COMMIT_SESSION.store(0, Ordering::Relaxed);
+    // SAFETY: callers hold the librime lock; librime ignores a session id
+    // that no longer exists.
+    unsafe {
+        let api = rime_get_api();
+        if let Some(process_key) = rime_api_member!(api, process_key) {
+            process_key(last, XK_VOID_SYMBOL, 0);
+        }
+    }
+}
+
 impl Drop for RimeBackend {
     fn drop(&mut self) {
         let _rime = rime_api_lock();
+        save_commit_of_other_session(self.session.session_id);
         // SAFETY: `session` is initialized in `new_with_user_data_dir` and
         // dropped exactly once, here, while the librime lock is held.
         unsafe { ManuallyDrop::drop(&mut self.session) };
@@ -452,6 +479,7 @@ impl ImeBackend for RimeBackend {
     fn process_key_result(&self, keycode: u32, mask: u32) -> KeyProcessResult {
         let started = runtime_log::enabled(Level::Info).then(Instant::now);
         let _rime = rime_api_lock();
+        save_commit_of_other_session(self.session.session_id);
         // The editor may commit punctuation, so test paging before sending
         // an unbound symbol through the processor chain.
         let (keycode, mask, paged) = match self.paging_symbol_locked(keycode, mask) {

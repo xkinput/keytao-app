@@ -375,6 +375,7 @@ pub fn resolve_mobile_layout_from_paths(
     user_layout_path: Option<&Path>,
 ) -> std::io::Result<MobileLayout> {
     let mut layout = bundled_layout(true);
+    let mut loaded_any = false;
     for path in [default_layout_path, user_layout_path]
         .into_iter()
         .flatten()
@@ -384,8 +385,20 @@ pub fn resolve_mobile_layout_from_paths(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let source = crate::keyboard_store::current_compiled_builtin(&content).unwrap_or(&content);
+        loaded_any = true;
+        let source = if content == DEFAULT_MOBILE_LAYOUT_YAML {
+            crate::keyboard_store::default_builtin_yaml()
+        } else {
+            crate::keyboard_store::current_compiled_builtin(&content).unwrap_or(&content)
+        };
         if let Some(partial) = parse_mobile_layout_yaml(source) {
+            layout.apply(partial);
+        }
+    }
+    if !loaded_any {
+        if let Some(partial) =
+            parse_mobile_layout_yaml(crate::keyboard_store::default_builtin_yaml())
+        {
             layout.apply(partial);
         }
     }
@@ -807,7 +820,7 @@ mod tests {
 
     #[test]
     fn scheme_layouts_keep_their_own_rows_and_share_english_qwerty() {
-        let standard = resolve_mobile_layout_from_paths(None, None).unwrap();
+        let standard = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
         let expected: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&standard.rows).unwrap()).unwrap();
         let letters: String = standard
@@ -861,7 +874,7 @@ mod tests {
     }
 
     fn default_rows_json() -> serde_json::Value {
-        let layout = resolve_mobile_layout_from_paths(None, None).unwrap();
+        let layout = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
         serde_json::from_str::<serde_json::Value>(&mobile_layout_json(&layout).unwrap()).unwrap()
             ["rows"]
             .take()

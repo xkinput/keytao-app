@@ -975,4 +975,57 @@ void main() {
       await tester.pumpAndSettle();
     });
   });
+
+  testWidgets(
+    'librime licence dialog lists shipped components without spdlog or fmt',
+    (tester) async {
+      final core = _AboutCore();
+      RustLib.initMock(api: core);
+      addTearDown(RustLib.dispose);
+      final controller = _AboutController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: '1',
+          userRoot: '/isolated/keytao',
+        ),
+      );
+      addTearDown(controller.dispose);
+      await _mount(tester, controller);
+
+      final row = find.byWidgetPredicate(
+        (widget) =>
+            widget is SettingTile &&
+            widget.label == 'librime' &&
+            widget.value == 'BSD-3-Clause',
+      );
+      await _tap(tester, row);
+
+      expect(_dialog, findsOneWidget);
+      expect(
+        find.descendant(of: _dialog, matching: find.text('读取许可失败')),
+        findsNothing,
+      );
+      final text = tester
+          .widgetList<Text>(
+            find.descendant(of: _dialog, matching: find.byType(Text)),
+          )
+          .map((widget) => widget.data ?? '')
+          .join('\n');
+      for (final component in const [
+        'chinese-ime-lm',
+        'librime-lua',
+        'Lua',
+        'librime-octagram',
+        'librime-predict',
+        'leveldb',
+        'marisa-trie',
+        'yaml-cpp',
+      ]) {
+        expect(text, contains('$component · '));
+      }
+      expect(text, isNot(contains('spdlog')));
+      expect(text, isNot(contains('fmt · ')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

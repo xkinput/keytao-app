@@ -34,7 +34,7 @@
       { "label": "p", "hint": "0", "value": "p", "longPress": { "type": "input", "value": "0" } }
     ],
     [
-      { "label": "a", "hint": "@", "value": "a", "longPress": { "type": "input", "value": "@" } },
+      { "label": "a", "hint": "☑", "value": "a", "swipeUp": { "type": "input", "value": "@" }, "longPress": { "type": "edit", "value": "selectAll" }, "asciiAlternates": [ { "label": "全选", "action": { "type": "edit", "value": "selectAll" } }, { "label": "@", "value": "@" }, { "label": "á", "value": "á" }, { "label": "à", "value": "à" }, { "label": "â", "value": "â" }, { "label": "ä", "value": "ä" }, { "label": "ã", "value": "ã" }, { "label": "å", "value": "å" } ] },
       { "label": "s", "hint": "#", "value": "s", "longPress": { "type": "input", "value": "#" } },
       { "label": "d", "hint": "$", "value": "d", "longPress": { "type": "input", "value": "$" } },
       { "label": "f", "hint": "%", "value": "f", "longPress": { "type": "input", "value": "%" } },
@@ -47,9 +47,9 @@
     [
       { "label": "⇧", "weight": 1.3, "action": { "type": "shift" } },
       { "label": "z", "hint": "-", "value": "z", "longPress": { "type": "input", "value": "-" } },
-      { "label": "x", "hint": "/", "value": "x", "longPress": { "type": "input", "value": "/" } },
-      { "label": "c", "hint": ":", "value": "c", "longPress": { "type": "input", "value": ":" } },
-      { "label": "v", "hint": ";", "value": "v", "longPress": { "type": "input", "value": ";" } },
+      { "label": "x", "hint": "✂", "value": "x", "swipeUp": { "type": "input", "value": "/" }, "longPress": { "type": "edit", "value": "cut" } },
+      { "label": "c", "hint": "❐", "value": "c", "swipeUp": { "type": "input", "value": ":" }, "longPress": { "type": "edit", "value": "copy" }, "asciiAlternates": [ { "label": "复制", "action": { "type": "edit", "value": "copy" } }, { "label": ":", "value": ":" }, { "label": "ç", "value": "ç" } ] },
+      { "label": "v", "hint": "▣", "value": "v", "swipeUp": { "type": "input", "value": ";" }, "longPress": { "type": "edit", "value": "paste" } },
       { "label": "b", "hint": "\"", "value": "b", "longPress": { "type": "input", "value": "\"" } },
       { "label": "n", "hint": "'", "value": "n", "longPress": { "type": "input", "value": "'" } },
       { "label": "m", "hint": "=", "value": "m", "longPress": { "type": "input", "value": "=" } },
