@@ -239,7 +239,16 @@ pub(crate) fn convert(
         }
     };
 
-    let dictionaries = collect_tables(&dictionary, &files, &runtime, root, &manifest, &resets)?;
+    let account_files_follow_control_root = core.env().platform == crate::Platform::Android;
+    let dictionaries = collect_tables(
+        &dictionary,
+        &files,
+        &runtime,
+        root,
+        &manifest,
+        &resets,
+        account_files_follow_control_root,
+    )?;
     let removals: BTreeSet<(String, String)> =
         if matches!(id.as_str(), "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl") {
             crate::user_words::read_user_word_removals(root)?
@@ -364,6 +373,7 @@ fn collect_tables<'a>(
     control_root: &Path,
     manifest: &crate::runtime_materialize::Manifest,
     resets: &BTreeMap<String, String>,
+    account_files_follow_control_root: bool,
 ) -> Result<Vec<Table<'a>>, CoreError> {
     let mut all = Vec::new();
     let mut completed = BTreeSet::new();
@@ -397,7 +407,11 @@ fn collect_tables<'a>(
             (Some(live), Some(hash)) => sha256_reader(live.open(MAX_DICTIONARY_BYTES)?)? != *hash,
             _ => false,
         };
-        if !modified {
+        if account_files_follow_control_root && relative == crate::account::USER_DICTIONARY {
+            if let Some(root_source) = runtime_source(control_root, &relative)? {
+                live = Some(root_source);
+            }
+        } else if !modified {
             if is_user {
                 live = runtime_source(control_root, &relative)?.or(live);
             } else if stored.is_some()
@@ -590,18 +604,22 @@ mod tests {
         fn emit(&self, _: CoreEvent) {}
     }
 
-    fn core(root: &Path) -> Arc<Core> {
+    fn core_for_platform(root: &Path, platform: Platform) -> Arc<Core> {
         Core::new(
             AppEnv {
                 data_dir: root.join("app"),
                 cache_dir: root.join("cache"),
                 resource_dir: root.join("resources"),
                 app_version: "test".into(),
-                platform: Platform::Android,
+                platform,
             },
             Arc::new(Sink),
         )
         .unwrap()
+    }
+
+    fn core(root: &Path) -> Arc<Core> {
+        core_for_platform(root, Platform::Android)
     }
 
     #[cfg(target_os = "macos")]
@@ -902,7 +920,8 @@ mod tests {
                     root,
                     root,
                     &Default::default(),
-                    &BTreeMap::new()
+                    &BTreeMap::new(),
+                    false,
                 )
                 .is_err()
             );
@@ -1046,6 +1065,106 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["乙", "甲", "丁"]
             );
+        }
+    }
+
+    #[test]
+    fn android_detached_runtime_user_dict_reads_control_root_without_healing_while_desktop_keeps_manual_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let android_core = core_for_platform(root, Platform::Android);
+        let bundled = root.join("bundled");
+        fs::create_dir_all(&bundled).unwrap();
+
+        let schema = "schema: {schema_id: keytao}\ntranslator: {dictionary: keytao.extended}\n";
+        let extended = "---\nname: keytao.extended\nimport_tables:\n  - keytao.base\n  - keytao.user\n...\n";
+        let base = "---\nname: keytao.base\n...\n保留基词\tbljc\n已删基词\tysjc\n";
+        let files: Vec<_> = [
+            ("keytao.schema.yaml", schema),
+            ("keytao.extended.dict.yaml", extended),
+            ("keytao.base.dict.yaml", base),
+        ]
+        .into_iter()
+        .map(|(name, content)| (name.into(), content.as_bytes().to_vec()))
+        .collect();
+        let archive = packages::archive_from_files(&files).unwrap();
+        packages::store_cloud_archive(
+            &android_core,
+            "keytao",
+            Some("v1"),
+            "official",
+            None,
+            &archive,
+            root,
+        )
+        .unwrap();
+
+        let initial_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n已删词\tysc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), initial_dict).unwrap();
+        fs::write(root.join(crate::account::USER_WORD_REMOVALS), "已删基词\tysjc\n").unwrap();
+
+        // Create a detached runtime copy (recorded as runtime_overrides, like a broken v3.0.4 Android device).
+        let desktop_core = core_for_platform(root, Platform::MacOs);
+        runtime_materialize::materialize_installed_package(&desktop_core, root, &bundled, "keytao")
+            .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(root, "keytao").unwrap();
+        let detached_runtime_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n已删词\tysc\n手改词\tsgc\n";
+        fs::write(
+            runtime.join(crate::account::USER_DICTIONARY),
+            detached_runtime_dict,
+        )
+        .unwrap();
+        runtime_materialize::materialize_installed_package(&desktop_core, root, &bundled, "keytao")
+            .unwrap();
+        assert!(
+            runtime_materialize::current_manifest(&runtime, "keytao")
+                .unwrap()
+                .manually_edited(crate::account::USER_DICTIONARY)
+        );
+
+        // App deletes 已删词 from control root; IME popup adds 弹窗新词 (root-only).
+        let after_app_delete = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n保留词\tblc\n";
+        fs::write(root.join(crate::account::USER_DICTIONARY), after_app_delete).unwrap();
+        crate::user_words::quick_add_ime_user_word(
+            root,
+            Some("keytao"),
+            Some("keytao"),
+            "弹窗新词",
+            "tcxc",
+        )
+        .unwrap();
+
+        // Android ime-jd convert (and a second refresh) must read control root, leave runtime untouched,
+        // and never resurrect 已删词 or merge 手改词 into control root.
+        for _ in 0..2 {
+            let converted = convert(&android_core, root, "keytao", Some("keytao"), |_, _| {}).unwrap();
+            let text = String::from_utf8(converted.text).unwrap();
+            assert!(text.contains("弹窗新词\ttcxc\n"), "missing popup word:\n{text}");
+            assert!(text.contains("保留词\tblc\n"), "missing kept word:\n{text}");
+            assert!(!text.contains("已删词\tysc\n"), "deleted word leaked:\n{text}");
+            assert!(!text.contains("已删基词\tysjc\n"), "removed stock word leaked:\n{text}");
+            assert!(!text.contains("手改词\tsgc\n"), "detached runtime word leaked:\n{text}");
+            assert_eq!(
+                fs::read_to_string(runtime.join(crate::account::USER_DICTIONARY)).unwrap(),
+                detached_runtime_dict
+            );
+            assert!(
+                !fs::read_to_string(root.join(crate::account::USER_DICTIONARY))
+                    .unwrap()
+                    .contains("已删词")
+            );
+        }
+
+        // Windows, macOS, and Linux still honor the hand-edited runtime file.
+        for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            let core = core_for_platform(root, platform);
+            let converted = convert(&core, root, "keytao", Some("keytao"), |_, _| {}).unwrap();
+            let text = String::from_utf8(converted.text).unwrap();
+            assert!(
+                text.contains("手改词\tsgc\n"),
+                "{platform:?} should keep hand-edited runtime dictionary:\n{text}"
+            );
+            assert!(!text.contains("弹窗新词\ttcxc\n"));
         }
     }
 }
