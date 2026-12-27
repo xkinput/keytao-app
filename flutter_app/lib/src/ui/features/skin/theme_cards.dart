@@ -262,8 +262,8 @@ class ThemeCard extends StatelessWidget {
             ),
           ),
         Positioned(
-          right: touch ? 0 : AppSpace.s4,
-          top: touch ? 0 : AppSpace.s4,
+          right: touch ? 1 : 5,
+          top: touch ? 1 : 5,
           child: Stack(
             alignment: Alignment.center,
             children: [

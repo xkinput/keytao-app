@@ -236,7 +236,15 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             onDismiss: failed ? null : draft.clearError,
           );
     final fields = [
-      AppSearchField(key: _top, label: '搜索设置', controller: _search),
+      AppTextField(
+        key: _top,
+        label: '搜索设置',
+        hideLabel: true,
+        placeholder: '搜索设置',
+        icon: AppIcons.search,
+        controller: _search,
+        textInputAction: TextInputAction.search,
+      ),
       if (loaded)
         _stack(_fields(), AppSpace.s24)
       else

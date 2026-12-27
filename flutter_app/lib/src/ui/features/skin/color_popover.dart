@@ -415,16 +415,16 @@ class _ColorFieldState extends State<_ColorField> {
                           child: Container(
                             width: 20,
                             height: 20,
-                            decoration: AppDecoration(
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
                               color: color.withAlpha(1).toColor(),
-                              border: _white,
-                              shadows: [
+                              border: Border.all(color: _white, width: 2),
+                              boxShadow: [
                                 BoxShadow(
                                   color: _black.withValues(alpha: .5),
                                   spreadRadius: 1,
                                 ),
                               ],
-                              radius: AppRadius.full,
                             ),
                           ),
                         ),

@@ -9,7 +9,7 @@ import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'keyboard_fixture.dart' show byKey, openApp, press, sixKeyboards;
 import 'skin_fixture.dart';
 
-const _keyboard = {'键角提示', '开启键盘助记', '常驻数字行', '按键预览气泡', '候选工具栏'};
+const _keyboard = {'键角提示', '开启键盘助记', '常驻数字行', '按键预览气泡', '自定义工具栏'};
 const _feedback = {'震动', '启用按键音', '按键音量', '主音效方案', '上传音频'};
 const _candidate = {
   '候选模式',

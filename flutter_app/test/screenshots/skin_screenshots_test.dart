@@ -21,6 +21,22 @@ import 'shots.dart';
 /// had, and two of the user.
 SkinCore _prototype() {
   final core = SkinCore()..current = 'keytao.standard';
+  final standard = core.find('keytao.standard');
+  // Match the prototype's sample defaults where the core can hold them.
+  for (final look in const ['light', 'dark']) {
+    final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
+    key['fontScale'] = 1.0;
+    key['pressEffectColor'] = standard.looks[look]['ui']['accentColor'];
+    standard.looks[look]['mobile']['keyboard']['backgroundTextureColor'] = {
+      'red': look == 'dark' ? 238 : 22,
+      'green': look == 'dark' ? 242 : 29,
+      'blue': look == 'dark' ? 252 : 46,
+      'alpha': 36,
+    };
+    final sourceKey =
+        standard.source[look]?['mobile']?['keyboard']?['key'] as Map?;
+    if (sourceKey != null) sourceKey['fontScale'] = 1.0;
+  }
   core.themes.removeWhere(
     (theme) => const {
       'keytao.art-dune',
@@ -139,6 +155,22 @@ class _Skin {
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
     app.mobileKeySounds = _sounds(false);
+    final thirty = app.keyboards.firstWhere(
+      (board) => board.id == 'keytao.keytao30',
+    );
+    app.keyboards = [
+      ...app.keyboards,
+      KeyboardSummaryDto(
+        id: 'custom.1',
+        name: '键道6 分号键盘（自定义）',
+        description: thirty.description,
+        builtIn: false,
+        current: false,
+        hasMnemonics: thirty.hasMnemonics,
+        recommendedSchemas: const [],
+        previewLayoutJson: thirty.previewLayoutJson,
+      ),
+    ];
     setUp?.call(app);
     openSkin(app, tab);
     await s.open(app, page: AppPage.skin);
@@ -162,7 +194,21 @@ class _Skin {
   }
 
   Future<void> editor({void Function(SkinController app)? setUp}) async {
-    await open(setUp: setUp);
+    await open(
+      setUp: (app) {
+        final standard = app.core.find('keytao.standard');
+        // The prototype editor shows the first gradient stop (#FFFFFF) of panel.fill.
+        standard.looks['light']['panel']['background'] = {
+          'red': 255,
+          'green': 255,
+          'blue': 255,
+          'alpha': 255,
+        };
+        (standard.source['light']['pc']['panel'] as Map)['background'] =
+            '#FFFFFFFF';
+        setUp?.call(app);
+      },
+    );
     await press('编辑主题');
   }
 
@@ -483,8 +529,8 @@ Future<void> _editor(_Skin skin) async {
   if (!s.phone) await other();
   await skin.category('功能键');
   await editBothModes((dark) async {
-    await pickColor('功能键底色', dark ? '#1F4F48' : '#CFE7E2');
-    await pickColor('回车底色', '#0F9F8F');
+    await pickColor('功能键底色', dark ? '#1F4F48FF' : '#CFE7E2FF');
+    await pickColor('回车底色', '#0F9F8FFF');
   });
   s.scroll.jumpTo(0);
   await s.settle();
@@ -528,7 +574,7 @@ Future<void> _editor(_Skin skin) async {
   await skin.editor();
   if (s.phone) await other();
   await skin.category('面板');
-  await editBothModes((_) => pickColor('面板边框', '#0F9F8F'));
+  await editBothModes((_) => pickColor('面板边框', '#0F9F8FFF'));
   s.scroll.jumpTo(0);
   await s.settle();
   await s.shoot('skin-editor-panel');

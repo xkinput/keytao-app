@@ -210,24 +210,43 @@ class _SkinPageState extends State<SkinPage> {
       UiColorSchemeDto.light: '浅色',
       UiColorSchemeDto.dark: '深色',
     };
+    final onChanged = c.canSaveTheme && c.uiSettings != null
+        ? (UiColorSchemeDto scheme) {
+            // The previews show what was chosen.
+            _scheme = null;
+            ThemeReveal.run(
+              context,
+              () => _values.save(SkinValue.colorScheme, scheme),
+            );
+          }
+        : null;
     return SettingGroup(
       title: 'KeyTao 应用',
       children: [
-        SegmentedTile<UiColorSchemeDto>(
+        LayoutBuilder(
           key: const ValueKey('skin-appearance'),
-          label: '外观',
-          options: options,
-          value: _values.colorScheme,
-          onChanged: c.canSaveTheme && c.uiSettings != null
-              ? (scheme) {
-                  // The previews show what was chosen.
-                  _scheme = null;
-                  ThemeReveal.run(
-                    context,
-                    () => _values.save(SkinValue.colorScheme, scheme),
-                  );
-                }
-              : null,
+          builder: (context, box) {
+            final beside = SettingTile.hasRoom(
+              context,
+              box.maxWidth,
+              '外观',
+              options.values,
+            );
+            final control = Segmented<UiColorSchemeDto>(
+              label: '外观',
+              full: !beside,
+              options: options,
+              value: _values.colorScheme,
+              onChanged: onChanged,
+            );
+            return beside
+                ? SettingTile(
+                    label: '外观',
+                    enabled: onChanged != null,
+                    control: control,
+                  )
+                : SettingTile.stacked(label: '外观', below: control);
+          },
         ),
       ],
     );
@@ -262,21 +281,23 @@ class _SkinPageState extends State<SkinPage> {
       page: AppPage.skin,
       form: true,
       children: [
-        NoticeBanner(
-          tone: busy ? Tone.accent : Tone.error,
-          title: busy ? AppStrings.checking : '主题设置读取失败',
-          description: busy ? null : (c.imeUiError ?? c.error),
-          actions: [
-            AppButton(
-              AppStrings.recheck,
-              icon: AppIcons.refresh,
-              busy: busy,
-              onPress: busy ? null : c.refreshWorkspace,
-            ),
-          ],
-        ),
-        KeyboardSection(controller: c),
-        _appGroup(),
+        _stack([
+          NoticeBanner(
+            tone: busy ? Tone.accent : Tone.error,
+            title: busy ? AppStrings.checking : '主题设置读取失败',
+            description: busy ? null : (c.imeUiError ?? c.error),
+            actions: [
+              AppButton(
+                AppStrings.recheck,
+                icon: AppIcons.refresh,
+                busy: busy,
+                onPress: busy ? null : c.refreshWorkspace,
+              ),
+            ],
+          ),
+          KeyboardSection(controller: c, boardsOnly: true),
+          _appGroup(),
+        ]),
       ],
     );
   }
@@ -287,10 +308,12 @@ class _SkinPageState extends State<SkinPage> {
     page: AppPage.skin,
     form: true,
     children: [
-      const NoticeBanner(title: AppStrings.ibusThemeUnsupported),
-      CandidateSettings(values: _values),
-      KeyboardSection(controller: _controller),
-      _appGroup(),
+      _stack([
+        const NoticeBanner(title: AppStrings.ibusThemeUnsupported),
+        CandidateSettings(values: _values),
+        KeyboardSection(controller: _controller, boardsOnly: true),
+        _appGroup(),
+      ]),
     ],
   );
 }

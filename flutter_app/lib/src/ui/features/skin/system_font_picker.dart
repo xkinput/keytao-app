@@ -179,6 +179,9 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
       ringInside: true,
       onPress: () => Navigator.pop(context, family),
       builder: (context, state) => Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: AppDensity.of(context).isTouch ? AppSpace.s4 : 0,
+        ),
         decoration: AppDecoration(
           color: state == PressState.hovered || state == PressState.pressed
               ? palette.control

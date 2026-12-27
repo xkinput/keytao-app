@@ -46,19 +46,51 @@ class ThemeFieldTile extends StatelessWidget {
     FieldKind.tempo => _tempo(),
   };
 
-  Widget _row(Widget control) => SettingTile(
-    label: field.label,
-    description: _supported ? null : unsupportedText,
-    enabled: _supported,
-    control: Row(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.end,
-      spacing: AppSpace.s8,
-      children: [
-        FieldReset(draft: draft, field: field),
-        Flexible(child: control),
-      ],
-    ),
+  Widget _row(Widget control) => Builder(
+    builder: (context) {
+      final palette = AppPalette.of(context), density = AppDensity.of(context);
+      final hasReset =
+          draft.supports(field.at) && draft.overrides(field.paths);
+      return ConstrainedBox(
+        constraints: BoxConstraints(minHeight: density.row),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
+          child: LayoutBuilder(
+            builder: (context, box) => Row(
+              spacing: AppSpace.s8,
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        field.label,
+                        style: density.labelStyle.copyWith(
+                          color: _supported ? palette.ink : palette.unselected,
+                        ),
+                      ),
+                      if (!_supported) const UnsupportedNote(),
+                    ],
+                  ),
+                ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth * .7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: AppSpace.s8,
+                    children: [
+                      if (hasReset) FieldReset(draft: draft, field: field),
+                      Flexible(child: control),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 
   Widget _number(BuildContext context) {
