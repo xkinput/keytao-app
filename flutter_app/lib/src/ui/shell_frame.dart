@@ -12,10 +12,10 @@ import '../rust/api/types.dart';
 import 'app_icons.dart';
 import 'components/components.dart';
 import 'features/about/logs_page.dart';
-import 'login.dart';
+import 'features/account/login.dart';
 import 'menus.dart';
 import 'shell_cover.dart';
-import 'widgets.dart';
+import 'theme.dart' show AppSystemBars;
 
 extension PageIcon on AppPage {
   String get heading => switch (this) {

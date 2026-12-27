@@ -5,7 +5,7 @@ import '../app/controller.dart';
 import '../app/options.dart';
 import 'app_icons.dart';
 import 'components/components.dart';
-import 'login.dart';
+import 'features/account/login.dart';
 import 'notices.dart';
 import 'shell_frame.dart';
 

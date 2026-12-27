@@ -4,7 +4,7 @@ import '../../../app/controller.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/controls.dart' show touchSlop;
-import '../../widgets.dart' show SchemaLogo;
+import '../../schema_logo.dart' show SchemaLogo;
 import 'scheme_view.dart';
 import 'status_line.dart';
 

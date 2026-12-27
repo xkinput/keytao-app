@@ -2,7 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/types.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/onboarding/onboarding_page.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'unified_gate_cases.dart';

@@ -2,7 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
-import 'package:keytao/src/ui/login.dart';
+import 'package:keytao/src/ui/features/account/login.dart';
 import 'package:keytao/src/ui/theme.dart';
 
 Widget _wrap(Widget child) => KeyTaoTheme(

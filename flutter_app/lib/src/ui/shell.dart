@@ -18,7 +18,7 @@ import 'features/keyboard/recommended_keyboard_dialog.dart';
 import 'features/library/library_page.dart';
 import 'features/settings/settings_page.dart';
 import 'features/skin/skin_page.dart';
-import 'login.dart';
+import 'features/account/login.dart';
 import 'shell_cover.dart';
 import 'shell_frame.dart';
 import 'shell_page.dart';

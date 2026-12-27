@@ -8,7 +8,7 @@ import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../theme.dart';
-import '../../widgets.dart' show SchemaLogo;
+import '../../schema_logo.dart' show SchemaLogo;
 import '../skin/candidate_panel_preview.dart';
 import '../skin/system_font_picker.dart';
 import '../skin/theme_background_preview.dart';

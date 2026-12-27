@@ -14,11 +14,10 @@ import 'package:keytao/src/ui/features/ai/ai_page.dart';
 import 'package:keytao/src/ui/features/ai/plan_billing_state.dart'
     show aiBillingPurchaseTimeout;
 import 'package:keytao/src/ui/features/ai/plans.dart';
-import 'package:keytao/src/ui/onboarding.dart';
+import 'package:keytao/src/ui/features/onboarding/ai_setup_guide.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/shell_frame.dart' show LeaveGuard;
 import 'package:keytao/src/ui/theme.dart';
-import 'package:keytao/src/ui/widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'screenshots/shots.dart' show loadShotFonts;

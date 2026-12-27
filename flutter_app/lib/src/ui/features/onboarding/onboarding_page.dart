@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../components/components.dart';
-import '../../widgets.dart' show AppSystemBars;
+import '../../theme.dart' show AppSystemBars;
 import 'setup_parts.dart';
 import 'setup_step_body.dart';
 
