@@ -21,7 +21,7 @@ class _AboutCore implements RustLibApi {
 
   String? installError;
   var update = Completer<AppUpdateDto>();
-  final download = Completer<bool>();
+  var download = Completer<bool>();
   final events = StreamController<BridgeEvent>();
   final downloads = <String>[];
   final installerCalls = <({String version, bool restart})>[];
@@ -101,6 +101,16 @@ class _PlayHost extends AndroidHost {
 
   @override
   Future<void> openUrl(String url) async => openedUrls.add(url);
+}
+
+/// An installation from the release page, whose packages Android refuses.
+class _PackageHost extends AndroidHost {
+  @override
+  Future<String> appUpdateSource() async => 'package';
+
+  @override
+  Future<bool> openAppUpdatePackage(String path, String version) async =>
+      throw StateError('没有可以打开升级包的应用');
 }
 
 Future<void> _mount(WidgetTester tester, AppController controller) async {
@@ -408,6 +418,76 @@ void main() {
     await _tap(tester, _button('关闭', of: _dialog));
     expect(_dialog, findsNothing);
     expect(banner, findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a phone shows every button of a failed update in full', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    final core = _AboutCore();
+    RustLib.initMock(api: core);
+    addTearDown(RustLib.dispose);
+    final controller = AppController(
+      info: const BridgeInfo(
+        platform: BridgePlatform.android,
+        appVersion: '1',
+        userRoot: '/isolated/keytao',
+      ),
+      android: _PackageHost(),
+    );
+    addTearDown(controller.dispose);
+    await _mount(tester, controller);
+    core.update.complete(
+      const AppUpdateDto(
+        currentVersion: '1',
+        latestVersion: '2',
+        hasUpdate: true,
+        releaseUrl: 'https://example.com/releases/2',
+        installMode: 'package',
+      ),
+    );
+    await _tap(tester, find.byKey(const ValueKey('check-app-update')));
+
+    void readable(List<String> labels) {
+      expect(
+        tester
+            .widgetList<AppButton>(
+              find.descendant(of: _dialog, matching: find.byType(AppButton)),
+            )
+            .map((button) => button.label),
+        labels,
+      );
+      for (final label in labels) {
+        final text = tester.renderObject<RenderBox>(
+          find.descendant(of: _dialog, matching: find.text(label)),
+        );
+        expect(
+          text.size.width,
+          greaterThanOrEqualTo(
+            text.getMaxIntrinsicWidth(double.infinity) - .01,
+          ),
+          reason: label,
+        );
+      }
+    }
+
+    await tester.tap(_button('下载升级包', of: _dialog));
+    core.download.completeError(StateError('网络连接已断开'));
+    await tester.pumpAndSettle();
+    expect(controller.appUpdateActionError, isNotNull);
+    readable(['关闭', '复制错误详情', '下载升级包']);
+
+    core.download = Completer<bool>()..complete(true);
+    await tester.tap(_button('下载升级包', of: _dialog));
+    await tester.pumpAndSettle();
+    readable(['关闭', '打开升级包']);
+    await tester.tap(_button('打开升级包', of: _dialog));
+    await tester.pumpAndSettle();
+    expect(controller.appUpdateActionError, contains('没有可以打开升级包的应用'));
+    readable(['关闭', '复制错误详情', '重新下载升级包', '打开升级包']);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

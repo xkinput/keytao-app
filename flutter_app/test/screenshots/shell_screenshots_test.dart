@@ -126,6 +126,17 @@ class _Controller extends ViewController {
     ];
   }
 
+  /// The downloaded package could not be opened: the state with most buttons.
+  void failUpdate() {
+    findUpdates();
+    appUpdateActionError = '没有可以打开升级包的应用';
+  }
+
+  @override
+  AppUpdateAction get appUpdateAction => appUpdateActionError == null
+      ? super.appUpdateAction
+      : AppUpdateAction.openPackage;
+
   void useUpTrial() {
     const none = {'dailyPredict': 0, 'dailyTransform': 0};
     const limits = {'dailyPredict': 300, 'dailyTransform': 20};
@@ -263,6 +274,9 @@ void main() {
         await open(page: AppPage.about, change: (c) => c.findUpdates());
         await tester.tap(check);
         await shoot('about-update-dialog');
+        await open(page: AppPage.about, change: (c) => c.failUpdate());
+        await tester.tap(check);
+        await shoot('about-update-failed-dialog');
         await open(
           page: AppPage.about,
           change: (c) => c.findUpdates(uninstall: true),

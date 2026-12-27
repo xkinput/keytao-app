@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -564,19 +564,64 @@ class DialogPane extends StatelessWidget {
                           alignment: WrapAlignment.end,
                           children: actions,
                         )
-                      : Row(
-                          spacing: AppSpace.s8,
-                          children: [
-                            for (final action in actions)
-                              Expanded(child: action),
-                          ],
-                        ),
+                      : _SheetActions(children: actions),
                 ),
               ),
           ],
         ),
       ),
     );
+  }
+}
+
+/// The actions of a sheet: a new line starts when the next one has no room,
+/// and every line is filled. They are equally wide unless one needs more for
+/// its text.
+class _SheetActions extends Wrap {
+  const _SheetActions({required super.children})
+    : super(spacing: AppSpace.s8, runSpacing: AppSpace.s8);
+
+  @override
+  RenderWrap createRenderObject(BuildContext context) => _RenderSheetActions(
+    spacing: spacing,
+    runSpacing: runSpacing,
+    textDirection: Directionality.of(context),
+  );
+}
+
+class _RenderSheetActions extends RenderWrap {
+  _RenderSheetActions({super.spacing, super.runSpacing, super.textDirection});
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final lines = <double, List<RenderBox>>{};
+    for (final child in getChildrenAsList()) {
+      final place = child.parentData! as WrapParentData;
+      (lines[place.offset.dy] ??= []).add(child);
+    }
+    for (final MapEntry(key: top, value: line) in lines.entries) {
+      var room = constraints.maxWidth - spacing * (line.length - 1);
+      var left = line.length;
+      final widths = <RenderBox, double>{};
+      // The widest first: the others share what it leaves.
+      for (final child in [
+        ...line,
+      ]..sort((a, b) => b.size.width.compareTo(a.size.width))) {
+        final width = math.max(child.size.width, room / left--);
+        widths[child] = width;
+        room -= width;
+      }
+      var x = 0.0;
+      for (final child in line) {
+        child.layout(
+          BoxConstraints.tightFor(width: widths[child]),
+          parentUsesSize: true,
+        );
+        (child.parentData! as WrapParentData).offset = Offset(x, top);
+        x += widths[child]! + spacing;
+      }
+    }
   }
 }
 
@@ -631,6 +676,7 @@ class _ToastHostState extends State<ToastHost> {
   final _toasts = <String, Timer>{};
   final _docks = <_ToastDockState>{};
   double _bottom = 0;
+  bool _following = false;
 
   void _show(String message) {
     _toasts.remove(message)?.cancel();
@@ -649,9 +695,21 @@ class _ToastHostState extends State<ToastHost> {
         if (mounted) setState(() => _toasts.remove(message));
       });
     });
+    if (!_following) WidgetsBinding.instance.addPostFrameCallback(_follow);
+    _following = true;
   }
 
-  /// Above the bars that lie where a toast would appear.
+  /// The keyboard and the bars come and go while a toast shows. This checks
+  /// the place at the end of every frame, but causes none.
+  void _follow(Duration _) {
+    _following = mounted && _toasts.isNotEmpty;
+    if (!_following) return;
+    WidgetsBinding.instance.addPostFrameCallback(_follow);
+    final bottom = _clearOfDocks();
+    if (bottom != _bottom) setState(() => _bottom = bottom);
+  }
+
+  /// Above the keyboard and the bars that lie where a toast would appear.
   double _clearOfDocks() {
     final host = context.findRenderObject()! as RenderBox;
     final bars = [
@@ -661,7 +719,12 @@ class _ToastHostState extends State<ToastHost> {
             when size.height > 0)
           box.localToGlobal(Offset.zero, ancestor: host) & size,
     ]..sort((a, b) => b.top.compareTo(a.top));
-    var bottom = MediaQuery.paddingOf(context).bottom + AppSpace.s16;
+    var bottom =
+        math.max(
+          MediaQuery.paddingOf(context).bottom,
+          MediaQuery.viewInsetsOf(context).bottom,
+        ) +
+        AppSpace.s16;
     const toast = 44;
     for (final bar in bars) {
       final line = host.size.height - bottom;

@@ -838,6 +838,107 @@ void main() {
     expect(find.text('已保存'), findsNothing);
   });
 
+  testWidgets('a toast moves with the actions of a sheet', (tester) async {
+    window(tester, const Size(390, 844));
+    late BuildContext context;
+    await show(
+      tester,
+      platform: BridgePlatform.android,
+      Builder(
+        builder: (inner) {
+          context = inner;
+          return const SizedBox();
+        },
+      ),
+    );
+    double toast() => tester.getRect(find.byKey(const ValueKey('已复制'))).bottom;
+    showToast(context, '已复制');
+    await tester.pumpAndSettle();
+    expect(toast(), 844 - 16);
+    final answer = confirm(context, title: '卸载？');
+    await tester.pumpAndSettle();
+    expect(toast(), lessThan(tester.getRect(find.byType(AppButton).first).top));
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pumpAndSettle();
+    expect(toast(), lessThan(tester.getRect(find.byType(AppButton).first).top));
+    tester.view.viewInsets = FakeViewPadding.zero;
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(await answer, isFalse);
+    expect(toast(), 844 - 16);
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('a sheet never cuts the text of its actions', (tester) async {
+    late BuildContext context;
+    for (final (width, scale, labels) in const [
+      (390.0, 1.0, ['取消', '添加']),
+      (390.0, 1.0, ['关闭', '复制错误详情', '下载升级包']),
+      (390.0, 1.0, ['关闭', '复制错误详情', '重新下载升级包', '打开升级包']),
+      (430.0, 1.0, ['关闭', '复制错误详情', '重新下载升级包', '打开升级包']),
+      (360.0, 1.0, ['关闭', '前往发布页手动下载']),
+      (320.0, 1.5, ['关闭', '复制错误详情', '重新下载升级包', '打开升级包']),
+    ]) {
+      final reason = '$labels at $width, text x $scale';
+      window(tester, Size(width, 844));
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await show(
+        tester,
+        platform: BridgePlatform.android,
+        Builder(
+          builder: (inner) {
+            context = inner;
+            return const SizedBox();
+          },
+        ),
+      );
+      final closed = showAppDialog<void>(
+        context,
+        builder: (context) => DialogPane(
+          title: '检查更新',
+          actions: [
+            for (final label in labels) AppButton(label, onPress: () {}),
+          ],
+          child: const SizedBox(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final lines = <double, List<Rect>>{};
+      for (final label in labels) {
+        final text = tester.renderObject<RenderBox>(find.text(label));
+        expect(
+          text.size.width,
+          greaterThanOrEqualTo(
+            text.getMaxIntrinsicWidth(double.infinity) - .01,
+          ),
+          reason: '$label of $reason',
+        );
+        final button = tester.getRect(find.widgetWithText(AppButton, label));
+        (lines[button.top] ??= []).add(button);
+      }
+      // Every line is filled, in the order of the actions.
+      for (final line in lines.values) {
+        // The margin, border and padding of the sheet.
+        expect(line.first.left, closeTo(8 + 1 + 16, .01), reason: reason);
+        expect(line.last.right, closeTo(width - 25, .01), reason: reason);
+        for (final (index, button) in line.indexed.skip(1)) {
+          expect(
+            button.left - line[index - 1].right,
+            closeTo(AppSpace.s8, .01),
+            reason: reason,
+          );
+        }
+      }
+      if (labels.length == 2 && width == 390) {
+        expect(lines.values.single.first.width, lines.values.single.last.width);
+      }
+      Navigator.pop(context);
+      await tester.pumpAndSettle();
+      await closed;
+    }
+  });
+
   testWidgets('a dialog opened from a menu keeps the focus', (tester) async {
     bool? answer;
     await show(
