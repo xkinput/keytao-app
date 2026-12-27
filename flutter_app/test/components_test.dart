@@ -725,6 +725,63 @@ void main() {
     });
   });
 
+  testWidgets('the touch size of Android makes no row higher', (tester) async {
+    window(tester, const Size(390, 844));
+    final heights = <double>[];
+    for (final platform in [BridgePlatform.ios, BridgePlatform.android]) {
+      final options = {
+        for (final name in ['横排', '竖排']) name: name,
+      };
+      final rows = [
+        SettingTile(
+          label: '候选个数',
+          control: AppSelect(
+            label: '候选个数',
+            options: options,
+            value: '横排',
+            onChanged: (_) {},
+          ),
+        ),
+        SettingTile(
+          label: '震动',
+          control: AppSwitch(label: '震动', value: true, onChanged: (_) {}),
+        ),
+        SettingTile.stacked(
+          below: AppSlider(
+            label: '字号',
+            value: 12,
+            min: 12,
+            max: 32,
+            onChanged: (_) {},
+          ),
+        ),
+        SegmentedTile(
+          label: '排列',
+          options: options,
+          value: '横排',
+          onChanged: (_) {},
+        ),
+        SegmentedTile(
+          label: '排列',
+          description: '候选',
+          options: options,
+          value: '横排',
+          onChanged: (_) {},
+        ),
+      ];
+      await show(
+        tester,
+        platform: platform,
+        Column(mainAxisSize: MainAxisSize.min, children: rows),
+      );
+      await tester.pumpAndSettle();
+      heights.addAll([
+        for (final row in rows) tester.getSize(find.byWidget(row)).height,
+      ]);
+    }
+    expect(heights.sublist(5), heights.sublist(0, 5));
+  });
+
   testWidgets('every control of Android has 48 to touch', (tester) async {
     window(tester, const Size(390, 844));
     final handle = tester.ensureSemantics();
