@@ -5,6 +5,7 @@ import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../../schema_logo.dart';
 import '../library/rime_sync_dialog.dart';
 import 'package_orphans.dart';
 import 'schema_choices.dart';
@@ -353,18 +354,44 @@ class _Heading extends StatelessWidget {
     );
   }
 
-  Widget _nameMenu(BuildContext context, String title, String? caption) {
+  Widget _nameMenu(BuildContext context, String title, String? caption) =>
+      ValueListenableBuilder<int>(
+        valueListenable: SchemaLogo.brokenLogos,
+        builder: (context, _, _) => _buildNameMenu(context, title, caption),
+      );
+
+  Widget _buildNameMenu(BuildContext context, String title, String? caption) {
     final c = controller;
     final choices = schemaChoices(c);
+    final logoPath = resolveActiveSchemaLogoPath(c);
+    final logo = logoPath == null
+        ? null
+        : SchemaLogo(
+            controller: c,
+            size: 28,
+            logoPath: logoPath,
+            appLogoFallback: false,
+            gaplessPlayback: false,
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            padding: const EdgeInsetsDirectional.only(end: AppSpace.s8),
+          );
     if (choices.isEmpty) {
       return KeyedSubtree(
         key: const ValueKey('current-schema-selector'),
-        child: Text(
-          title,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: AppType.display,
-          strutStyle: AppType.displayStrut,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ?logo,
+            Flexible(
+              child: Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: AppType.display,
+                strutStyle: AppType.displayStrut,
+              ),
+            ),
+          ],
         ),
       );
     }
@@ -384,8 +411,8 @@ class _Heading extends StatelessWidget {
         constraints: const BoxConstraints(minHeight: 44),
         child: Row(
           mainAxisSize: MainAxisSize.min,
-          spacing: AppSpace.s8,
           children: [
+            ?logo,
             Flexible(
               child: Text(
                 title,
@@ -395,6 +422,7 @@ class _Heading extends StatelessWidget {
                 strutStyle: AppType.displayStrut,
               ),
             ),
+            const SizedBox(width: AppSpace.s8),
             Icon(
               AppIcons.chevronDown,
               size: AppIconSize.large,
@@ -416,7 +444,7 @@ class _Heading extends StatelessWidget {
           showAppDialog<void>(
             context,
             builder: (sheetContext) => ListenableBuilder(
-              listenable: c,
+              listenable: Listenable.merge([c, SchemaLogo.brokenLogos]),
               builder: (_, _) => DialogPane(
                 title: '切换方案',
                 child: MenuLines(
@@ -424,6 +452,7 @@ class _Heading extends StatelessWidget {
                     for (final choice in schemaChoices(c))
                       MenuEntry(
                         choice.label,
+                        leading: choice.leading,
                         checked: choice.checked,
                         onPress: choice.onPress == null
                             ? null

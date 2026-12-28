@@ -1,6 +1,11 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../components/components.dart';
+import '../../schema_logo.dart';
 
 typedef _Schema = ({
   bool active,
@@ -11,6 +16,161 @@ typedef _Schema = ({
   bool ready,
 });
 
+const double schemeMenuLogoSize = 20;
+
+/// Resolves the logo file path for the currently active schema in [CurrentSchemeCard].
+///
+/// Returns `null` when no scheme is installed, no logo is available, or the
+/// file is missing / already known to be broken.
+String? resolveActiveSchemaLogoPath(AppController c) {
+  if (!c.activeSchemeDownloaded) return null;
+  final activePackage = c.isolatedPackages
+      .where((package) => package.active)
+      .firstOrNull;
+  final packageKey = activePackage?.packageKey ?? c.activeSchemeKey;
+  final schemaId = c.currentSchemaId ?? activePackage?.schemas.firstOrNull?.id;
+  final candidate = _resolveForActive(
+    c,
+    packageKey: packageKey,
+    schemaId: schemaId,
+  );
+  return _usableLogoPath(c, candidate);
+}
+
+/// Resolves the logo file path for one schema entry in the scheme menu.
+String? resolveSchemaLogoPath(
+  AppController c, {
+  required String packageKey,
+  required String schemaId,
+  required bool active,
+}) {
+  final String? candidate;
+  if (active && schemaId == c.currentSchemaId) {
+    candidate = _resolveForActive(
+      c,
+      packageKey: packageKey,
+      schemaId: schemaId,
+    );
+  } else if (active) {
+    candidate =
+        _renderedSiblingLogo(c.activeSchemaLogoPath, schemaId) ??
+        _renderedUserLogo(c, schemaId) ??
+        (packageKey.isEmpty
+            ? c.effectiveSchemeLogoPath(schemaId)
+            : _packageOrSchemaLogo(c, packageKey, schemaId));
+  } else {
+    candidate = _packageOrSchemaLogo(c, packageKey, schemaId);
+  }
+  return _usableLogoPath(c, candidate);
+}
+
+String? _resolveForActive(
+  AppController c, {
+  required String packageKey,
+  required String? schemaId,
+}) {
+  final activePath = c.activeSchemaLogoPath;
+  if (activePath != null && activePath.isNotEmpty) {
+    final logoDir = _logoDirOf(activePath);
+    if (logoDir != null && schemaId != null && _validLogoName(schemaId)) {
+      final stem = _pngStem(activePath);
+      if (stem != null && stem != schemaId) {
+        return _renderedLogoIn(logoDir, schemaId) ??
+            _renderedUserLogo(c, schemaId) ??
+            _fallbackPackageLogo(c, packageKey, schemaId);
+      }
+    }
+    return activePath;
+  }
+  if (schemaId != null) {
+    final rendered = _renderedUserLogo(c, schemaId);
+    if (rendered != null) return rendered;
+  }
+  return _fallbackPackageLogo(c, packageKey, schemaId);
+}
+
+String? _fallbackPackageLogo(
+  AppController c,
+  String packageKey,
+  String? schemaId,
+) {
+  if (packageKey.isNotEmpty) {
+    return _packageOrSchemaLogo(c, packageKey, schemaId);
+  }
+  return (schemaId != null ? c.effectiveSchemeLogoPath(schemaId) : null) ??
+      c.effectiveSchemeLogoPath(c.activeSchemeKey) ??
+      c.installedPackageFor(c.activeSchemeKey)?.logoPath;
+}
+
+String? _packageOrSchemaLogo(
+  AppController c,
+  String packageKey,
+  String? schemaId,
+) {
+  final pkgLogo =
+      c.effectiveSchemeLogoPath(packageKey) ??
+      c.installedPackageFor(packageKey)?.logoPath;
+  if (schemaId != null) {
+    final sibling = _renderedSiblingLogo(pkgLogo, schemaId);
+    if (sibling != null) return sibling;
+  }
+  return pkgLogo;
+}
+
+String? _usableLogoPath(AppController c, String? path) {
+  if (path == null || path.isEmpty) return null;
+  if (!SchemaLogo.isReadableLogoFile(path)) return null;
+  if (SchemaLogo.isBroken(path, c.schemaLogoVersion(path))) return null;
+  return path;
+}
+
+bool _validLogoName(String name) =>
+    name.isNotEmpty &&
+    name != '.' &&
+    name != '..' &&
+    !name.contains('/') &&
+    !name.contains('\\') &&
+    !name.contains(':') &&
+    !name.contains('\x00') &&
+    !name.endsWith('.') &&
+    !name.endsWith(' ');
+
+String? _logoDirOf(String? path) {
+  if (path == null || path.isEmpty) return null;
+  final parent = File(path).parent;
+  final name = parent.path
+      .split(RegExp(r'[/\\]'))
+      .where((segment) => segment.isNotEmpty)
+      .lastOrNull;
+  return name == '.keytao-logo' ? parent.path : null;
+}
+
+String? _pngStem(String path) {
+  final name = path
+      .split(RegExp(r'[/\\]'))
+      .where((segment) => segment.isNotEmpty)
+      .lastOrNull;
+  if (name == null || !name.endsWith('.png')) return null;
+  return name.substring(0, name.length - 4);
+}
+
+String? _renderedLogoIn(String dirPath, String schemaId) {
+  if (!_validLogoName(schemaId)) return null;
+  final path = '$dirPath${Platform.pathSeparator}$schemaId.png';
+  return SchemaLogo.fileExists(path) ? path : null;
+}
+
+String? _renderedSiblingLogo(String? referencePath, String schemaId) {
+  final dir = _logoDirOf(referencePath);
+  return dir == null ? null : _renderedLogoIn(dir, schemaId);
+}
+
+String? _renderedUserLogo(AppController c, String schemaId) {
+  final root = c.info.userRoot;
+  if (root.isEmpty) return null;
+  return _renderedLogoIn('$root${Platform.pathSeparator}.keytao-logo', schemaId);
+}
+
 /// The menu below the name of the current scheme: every schema of the active
 /// package, then those of the other installed ones.
 List<MenuEntry> schemaChoices(AppController c) {
@@ -19,8 +179,18 @@ List<MenuEntry> schemaChoices(AppController c) {
   for (final schema in all) {
     counts[schema.name] = (counts[schema.name] ?? 0) + 1;
   }
-  return [
+  final logos = [
     for (final schema in all)
+      resolveSchemaLogoPath(
+        c,
+        packageKey: schema.packageKey,
+        schemaId: schema.id,
+        active: schema.active,
+      ),
+  ];
+  final anyLogo = logos.any((path) => path != null);
+  return [
+    for (final (index, schema) in all.indexed)
       MenuEntry(
         [
           schema.name,
@@ -34,6 +204,21 @@ List<MenuEntry> schemaChoices(AppController c) {
             if (!schema.ready) c.prefersLibjd ? '转换后可用' : '部署后可用',
           ],
         ].join(' · '),
+        leading: !anyLogo
+            ? null
+            : switch (logos[index]) {
+                final path? => SchemaLogo(
+                  controller: c,
+                  size: schemeMenuLogoSize,
+                  logoPath: path,
+                  appLogoFallback: false,
+                  borderRadius: BorderRadius.circular(AppRadius.xs),
+                  emptyFallback: const SizedBox.square(
+                    dimension: schemeMenuLogoSize,
+                  ),
+                ),
+                null => const SizedBox.square(dimension: schemeMenuLogoSize),
+              },
         checked:
             schema.active &&
             schema.id == c.currentSchemaId &&
