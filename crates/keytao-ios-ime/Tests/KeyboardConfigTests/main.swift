@@ -20,13 +20,19 @@ func load(_ json: String) -> KeyTaoIOSImeConfig? {
 
 // Decode: the new fields parse, unknown values fall back, and unknown keys never fail the file.
 let full = load(#"""
-{"id":"test.kb","hintAlign":"center","bottomHintAlign":"sideways",
- "rows":[[{"label":"q","hint":"1","bottomHint":"Q","futureField":{"x":1}}]],
- "asciiRows":[[{"label":"a","bottomHint":"@"}],[{"label":"b"}]]}
+{"id":"test.kb","maxKeyHeight":54,"hintAlign":"center","bottomHintAlign":"sideways",
+ "rows":[[{"label":"q","hint":"1","bottomHint":"Q","gapLeft":0.5,"gapRight":5,"futureField":{"x":1}},{"label":"w","gapLeft":0,"gapRight":-2}]],
+ "asciiRows":[[{"label":"a","bottomHint":"@","gapRight":1}],[{"label":"b"}]]}
 """#)
 expect(full?.id, "test.kb", "a keyboard with the new fields still decodes")
+expect(full?.maxKeyHeightDp, 54, "maxKeyHeight stays readable in keyboard files")
 expect(full?.rows.first?.first?.bottomHint, "Q", "bottomHint is read on a Chinese key")
+expect(full?.rows.first?.first?.gapLeft, 0.5, "gapLeft decodes on a Chinese key")
+expect(full?.rows.first?.first?.gapRight, 3.0, "gapRight clamps to 3")
+expect(full?.rows.first?.dropFirst().first?.gapLeft, nil as CGFloat?, "zero gapLeft drops to nil")
+expect(full?.rows.first?.dropFirst().first?.gapRight, nil as CGFloat?, "negative gapRight drops to nil")
 expect(full?.asciiRows.first?.first?.bottomHint, "@", "bottomHint is read on an English key")
+expect(full?.asciiRows.first?.first?.gapRight, 1.0, "gapRight decodes on an English key")
 expect(full?.rows.first?.first?.hint, "1", "hint keeps its meaning")
 expect(full?.hintAlign, "center", "a known hintAlign is kept")
 expect(full?.bottomHintAlign, "right", "an unknown bottomHintAlign means right")
@@ -39,10 +45,17 @@ expect(load(#"{"id":"test.kb","bottomHintAlign":"left","rows":[[{"label":"q"}]]}
        "bottomHintAlign can move left")
 
 if let full {
-    let decoded = try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: JSONEncoder().encode(full))
+    let encodedData = try? JSONEncoder().encode(full)
+    let decoded = encodedData.flatMap { try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: $0) }
     expect(decoded?.hintAlign, "center", "the config round trip keeps hintAlign")
     expect(decoded?.bottomHintAlign, "right", "the config round trip keeps bottomHintAlign")
     expect(decoded?.rows.first?.first?.bottomHint, "Q", "the config round trip keeps bottomHint")
+    expect(decoded?.rows.first?.first?.gapLeft, 0.5, "the config round trip keeps gapLeft")
+    expect(decoded?.rows.first?.first?.gapRight, 3.0, "the config round trip keeps clamped gapRight")
+    expect(decoded?.asciiRows.first?.first?.gapRight, 1.0, "the config round trip keeps asciiRows gapRight")
+    let jsonObj = encodedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let encodedRow0 = (jsonObj?["rows"] as? [[[String: Any]]])?.first
+    expect(encodedRow0?[1]["gapLeft"] == nil && encodedRow0?[1]["gapRight"] == nil, true, "zero gaps are not written")
 }
 
 // Compact landscape counts the taller of the Chinese and English letter layers.
@@ -97,13 +110,39 @@ if let bundled {
     expect(keys["c"]?.asciiAlternates?.dropFirst().first?.value, ":", "bundled c second asciiAlternate value")
 }
 
-// Edit hints ☑ ✂ ❐ ▣ use KeyTaoIcons and map to real glyphs in keytao_icons.ttf.
-for hint in ["☑", "✂", "❐", "▣"] {
-    expect(KeyTaoEditHintGlyphs.usesIconFont(hint), true, "edit hint \(hint) uses KeyTaoIcons")
+// Section G: Edit hints ☑ ✂ ❐ ▣ (including VS15/VS16 and cut look-alikes ✁ ✄) use KeyTaoIcons.
+for (raw, canonical) in [
+    ("☑", "\u{2611}"),
+    ("☑\u{FE0E}", "\u{2611}"),
+    ("☑️", "\u{2611}"),
+    ("✂", "\u{2702}"),
+    ("✂\u{FE0E}", "\u{2702}"),
+    ("✂️", "\u{2702}"),
+    ("✁", "\u{2702}"),
+    ("✄", "\u{2702}"),
+    ("✄\u{FE0F}", "\u{2702}"),
+    ("❐", "\u{2750}"),
+    ("❐\u{FE0F}", "\u{2750}"),
+    ("▣", "\u{25A3}"),
+    ("▣\u{FE0F}", "\u{25A3}"),
+] {
+    expect(KeyTaoEditHintGlyphs.usesIconFont(raw), true, "edit hint \(raw) uses KeyTaoIcons")
+    expect(KeyTaoEditHintGlyphs.iconGlyph(for: raw), canonical, "edit hint \(raw) normalizes to canonical icon glyph")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: true, isEditAction: false), canonical, "hint/slot path maps \(raw)")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: false, isEditAction: true), canonical, "edit-action label/bubble/popup path maps \(raw)")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: false, isEditAction: false), nil, "typed emoji/symbol entry \(raw) stays system font")
 }
-for hint in ["#", "1", "@", "全选", ""] {
+for hint in ["#", "1", "@", "全选", "复制", "剪切", "粘贴", ""] {
     expect(KeyTaoEditHintGlyphs.usesIconFont(hint), false, "plain hint \(hint) keeps text font")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: hint, isHintOrSlot: false, isEditAction: true), nil, "word \(hint) stays text even on edit action")
 }
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "selectAll"), "\u{2611}", "toolbar selectAll uses U+2611")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "copy"), "\u{2750}", "toolbar copy uses U+2750")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "cut"), "\u{2702}", "toolbar cut uses U+2702")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "paste"), "\u{f089}", "toolbar paste uses clipboard-text U+F089")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "undo"), "\u{eb77}", "toolbar undo uses arrow-back-up U+EB77")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "redo"), "\u{eb78}", "toolbar redo uses arrow-forward-up U+EB78")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "lineStart"), nil, "other edit actions keep text")
 let iconFontURL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -113,7 +152,39 @@ let descriptors = (CTFontManagerCreateFontDescriptorsFromURL(iconFontURL as CFUR
 expect(descriptors.isEmpty, false, "keytao_icons.ttf loads font descriptor")
 if let descriptor = descriptors.first {
     let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
-    for (label, scalar) in [("☑", 0x2611), ("✂", 0x2702), ("❐", 0x2750), ("▣", 0x25A3)] {
+    for (label, scalar) in [
+        ("☑", 0x2611),
+        ("✂", 0x2702),
+        ("❐", 0x2750),
+        ("▣", 0x25A3),
+        ("clipboard-text", 0xF089),
+        ("arrow-back-up", 0xEB77),
+        ("arrow-forward-up", 0xEB78),
+        ("alphabet-chinese", 0xF8C5),
+        ("alphabet-latin", 0xF1E1),
+        ("x", 0xEB55),
+        ("chevron-left", 0xEA60),
+        ("chevron-right", 0xEA61),
+        ("chevron-down", 0xEA5F),
+        ("chevron-up", 0xEA62),
+        ("refresh", 0xEB13),
+        ("arrow-right", 0xEA1F),
+        ("world", 0xEB54),
+        ("search", 0xEB1C),
+        ("backspace", 0xEA2D),
+        ("backspace-filled", 0xF7DC),
+        ("corner-down-left", 0xEA7C),
+        ("arrow-big-up", 0xEDDD),
+        ("arrow-big-up-filled", 0xF6CF),
+        ("arrow-big-up-lines", 0xEFEF),
+        ("arrow-big-up-lines-filled", 0xF6D1),
+        ("keyboard-hide", 0xEC7F),
+        ("pin", 0xEC9C),
+        ("eye-off", 0xECF0),
+        ("trash", 0xEB41),
+        ("pencil", 0xEB04),
+        ("row-insert-bottom", 0xEED0),
+    ] {
         var char = UniChar(scalar)
         var glyph: CGGlyph = 0
         let mapped = CTFontGetGlyphsForCharacters(ctFont, &char, &glyph, 1)
@@ -122,6 +193,88 @@ if let descriptor = descriptors.first {
     var plainChar = UniChar(0x0023)
     var plainGlyph: CGGlyph = 0
     expect(CTFontGetGlyphsForCharacters(ctFont, &plainChar, &plainGlyph, 1), false, "keytao_icons.ttf does not map #")
+}
+
+// Contract C review check (a): text or bool in gapLeft / gapRight drops only that value, never the key or whole keyboard.
+do {
+    let json = #"""
+    {
+      "rows": [[
+        {"label": "a", "value": "a", "gapLeft": "wide", "gapRight": true},
+        {"label": "b", "value": "b", "gapLeft": false, "gapRight": "1.5"},
+        {"label": "c", "value": "c", "gapLeft": 0.5, "gapRight": 1.25}
+      ]]
+    }
+    """#
+    let decoded = try JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: Data(json.utf8))
+    expect(decoded.rows.count, 1, "keyboard with text/bool gapLeft/gapRight still decodes")
+    expect(decoded.rows[0].map(\.label), ["a", "b", "c"], "no key is dropped when gapLeft/gapRight has text or bool")
+    expect(decoded.rows[0][0].gapLeft, nil, "text gapLeft is dropped to nil")
+    expect(decoded.rows[0][0].gapRight, nil, "bool true gapRight is dropped to nil")
+    expect(decoded.rows[0][1].gapLeft, nil, "bool false gapLeft is dropped to nil")
+    expect(decoded.rows[0][1].gapRight, nil, "numeric string gapRight is dropped to nil")
+    expect(decoded.rows[0][2].gapLeft, 0.5, "valid numeric gapLeft survives alongside malformed keys")
+    expect(decoded.rows[0][2].gapRight, 1.25, "valid numeric gapRight survives alongside malformed keys")
+}
+
+// Section H: Guard against SF Symbols (`systemName:`) and system-font icon characters across iOS IME sources.
+do {
+    let sourcesDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Sources/KeyTaoIOSIME", isDirectory: true)
+    let forbiddenChars: [Character] = ["×", "↻", "▾", "⌄", "⌃", "→", "🌐", "⌫", "↵", "↩", "⏎", "⇧", "⇪", "✎", "⊘"]
+
+    func isAllowedIconLine(_ line: String, file: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("///") { return true }
+        if line.contains("fallback:") || line.contains("fallback)") || line.contains("iconFont == nil") { return true }
+        // Text dimensions / scale multipliers stay text
+        if line.contains("\\(entry.width)×\\(entry.height)") || line.contains("%.1f×") { return true }
+        // Key spec metadata & key-sign matchers (rendered via Tabler icons in drawKey)
+        if file == "KeyTaoIOSConfig.swift" && line.contains("KeyTaoKeySpec(") { return true }
+        if file == "KeyTaoIOSKeyboardView.swift" {
+            if line.contains("[\"↵\", \"↩\", \"⏎\"]") || line.contains("[\"⇧\", \"⇪\"]") || line.contains("label == \"⌫\"") { return true }
+            if line.contains("return shiftState == .locked ? \"⇪\"") { return true }
+            if line.contains("label: \"⌫\"") || line.contains("label: \"↵\"") || line.contains("label: \"🌐\"") { return true }
+        }
+        return false
+    }
+
+    func scanSourceViolations(in text: String, file: String) -> [String] {
+        var violations: [String] = []
+        for (idx, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") || trimmed.hasPrefix("///") { continue }
+            if line.contains("systemName:") {
+                violations.append("\(file):\(idx + 1) uses systemName:")
+            }
+            if !isAllowedIconLine(line, file: file) {
+                for ch in forbiddenChars where line.contains(ch) {
+                    violations.append("\(file):\(idx + 1) uses system icon char '\(ch)'")
+                }
+            }
+        }
+        return violations
+    }
+
+    // Prove the guard catches synthetic violations
+    expect(!scanSourceViolations(in: "let i = UIImage(systemName: \"xmark\")", file: "Test.swift").isEmpty, true, "guard catches systemName:")
+    expect(!scanSourceViolations(in: "let t = \"中文 → 英文\"", file: "Test.swift").isEmpty, true, "guard catches raw arrow char")
+    expect(!scanSourceViolations(in: "let b = \"译 ▾\"", file: "Test.swift").isEmpty, true, "guard catches raw chevron char")
+    expect(scanSourceViolations(in: "let s = \"图片 \\(entry.width)×\\(entry.height)\"", file: "Test.swift").isEmpty, true, "guard allows dimension ×")
+
+    let swiftFiles = (try FileManager.default.contentsOfDirectory(at: sourcesDir, includingPropertiesForKeys: nil))
+        .filter { $0.pathExtension == "swift" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    var allViolations: [String] = []
+    for url in swiftFiles {
+        let content = try String(contentsOf: url, encoding: .utf8)
+        allViolations.append(contentsOf: scanSourceViolations(in: content, file: url.lastPathComponent))
+    }
+    expect(allViolations, [], "iOS IME sources must not use SF Symbols or system icon characters")
 }
 
 if failures.isEmpty {

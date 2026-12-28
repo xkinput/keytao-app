@@ -709,29 +709,98 @@ for invalidData in ["not json", "{}", "[{}]", "[{\"key\":\"missing-timestamp\"}]
     }
 }
 
-let emojiIndex = KeyTaoEmojiSearchIndex(keywords: [
-    "😀": ["笑", "笑脸", "GRINNING FACE"],
-    "😁": ["笑颜"],
-    "😂": ["笑哭", "喜极而泣", "lol"],
-    "😄": ["哈哈大笑", "开心"],
-    "😺": ["笑脸猫"],
-    "🧑🏽‍💻": ["程序员", "Coder"],
+// Unified character search index (emoji): 0..5 name-aware ranking, Han single-char contains, shorter word > starts > data order
+let emojiIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "😀", keywords: ["笑", "笑脸", "GRINNING FACE", "smile"]),
+    KeyTaoCharacterSearchEntry(text: "😁", keywords: ["笑颜", "smile"]),
+    KeyTaoCharacterSearchEntry(text: "😂", keywords: ["笑哭", "喜极而泣", "lol", "laugh cry"]),
+    KeyTaoCharacterSearchEntry(text: "😄", keywords: ["哈哈大笑", "开心", "happy laugh"]),
+    KeyTaoCharacterSearchEntry(text: "😺", keywords: ["笑脸猫", "cat smile"]),
+    KeyTaoCharacterSearchEntry(text: "🧑🏽‍💻", keywords: ["程序员", "Coder"]),
 ])
-expect(emojiIndex.search(query: "笑", recents: []), ["😀", "😁", "😂", "😺", "😄"], "emoji search ranks exact before prefix before contains")
-expect(emojiIndex.search(query: "笑", recents: ["😄", "😂", "😁"]), ["😀", "😂", "😁", "😺", "😄"], "recents boost results within their match rank")
+// Single Han char matches contains in name too ("哈哈大笑" has rank 3, len 4 -> after shorter rank-3 names "笑颜","笑哭","笑脸猫")
+expect(emojiIndex.search(query: "笑", recents: []), ["😀", "😁", "😂", "😺", "😄"], "single Han query ranks name exact (0) before name contains (3) ordered by shorter word")
+expect(emojiIndex.search(query: "大笑", recents: []), ["😄"], "2+ char query matches contains")
+expect(emojiIndex.search(query: "笑", recents: ["😂", "😁"]), ["😀", "😂", "😁", "😺", "😄"], "recents boost results within their match rank")
 expect(emojiIndex.search(query: "笑", recents: ["😂", "😁", "😂"]), ["😀", "😂", "😁", "😺", "😄"], "duplicate recents preserve their first ranking")
-expect(emojiIndex.search(query: "  grinning FACE\n", recents: []), ["😀"], "emoji search normalizes query and tts name case")
-expect(emojiIndex.search(query: "喜极而泣", recents: []), ["😂"], "emoji search matches Chinese tts names")
-expect(emojiIndex.search(query: "程序", recents: []), ["🧑🏽‍💻"], "emoji search preserves joined skin-tone Unicode results")
-expect(emojiIndex.search(query: "🧑🏽‍💻", recents: []), ["🧑🏽‍💻"], "emoji search may match the complete emoji itself")
+expect(emojiIndex.search(query: "  grinning FACE\n", recents: []), ["😀"], "search normalizes query and keyword case")
+expect(emojiIndex.search(query: "cat smile", recents: []), ["😺"], "multi-word query requires all space-separated words to match")
+expect(emojiIndex.search(query: "cat cry", recents: []), [], "multi-word query rejects partial word matches")
+expect(emojiIndex.search(query: "喜极而泣", recents: []), ["😂"], "search matches Chinese keywords")
+expect(emojiIndex.search(query: "程序", recents: []), ["🧑🏽‍💻"], "search preserves joined skin-tone Unicode results")
+expect(emojiIndex.search(query: "🧑🏽‍💻", recents: []), ["🧑🏽‍💻"], "search may match the complete character itself")
 expect(emojiIndex.search(query: "missing", recents: ["😀"]), [], "recents do not inject unrelated results")
 expect(emojiIndex.search(query: " \n", recents: ["😄", "😀", "😄"]), ["😄", "😀"], "empty queries return unique recents in recency order")
-expect(emojiIndex.search(query: "笑", recents: [], limit: 2), ["😀", "😁"], "emoji search caps ranked results")
+expect(emojiIndex.search(query: "笑", recents: [], limit: 2), ["😀", "😁"], "search caps ranked results")
 expect(emojiIndex.search(query: "", recents: ["😄", "😀"], limit: 1), ["😄"], "empty-query recents respect the result cap")
 expect(emojiIndex.search(query: "笑", recents: [], limit: 0), [], "zero result cap is a no-op")
 expect(emojiIndex.search(query: "", recents: ["😀"], limit: -1), [], "negative result caps are a no-op")
-let reversedEmojiIndex = KeyTaoEmojiSearchIndex(keywords: ["😺": ["笑脸猫"], "😂": ["笑哭"], "😁": ["笑颜"]])
-expect(reversedEmojiIndex.search(query: "笑", recents: []), ["😁", "😂", "😺"], "equal-rank emoji ordering is deterministic")
+expect(emojiIndex.firstKeyword(for: "😂"), "笑哭", "firstKeyword returns primary keyword for VoiceOver")
+let orderedEmojiIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "😺", keywords: ["笑脸猫"]),
+    KeyTaoCharacterSearchEntry(text: "😂", keywords: ["笑哭"]),
+    KeyTaoCharacterSearchEntry(text: "😁", keywords: ["笑颜"]),
+])
+expect(orderedEmojiIndex.search(query: "笑", recents: []), ["😂", "😁", "😺"], "within same rank, shorter matching word precedes longer word, then data order")
+let singleLatinIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "A", keywords: ["alpha"]),
+    KeyTaoCharacterSearchEntry(text: "B", keywords: ["cat"]),
+])
+expect(singleLatinIndex.search(query: "a"), ["A"], "single Latin letter matches word start only, not inside 'cat'")
+let tabRankIndex = KeyTaoCharacterSearchIndex(entries: [
+    KeyTaoCharacterSearchEntry(text: "T", keywords: ["其他"], tabKeywords: ["数学"]),
+    KeyTaoCharacterSearchEntry(text: "K", keywords: ["高等数学"]),
+])
+expect(tabRankIndex.search(query: "数学"), ["K", "T"], "tab label words rank 5 at best, below real keyword name match")
+let manyEntries = (0..<55).map { KeyTaoCharacterSearchEntry(text: "E\($0)", keywords: ["star"]) }
+expect(KeyTaoCharacterSearchIndex(entries: manyEntries).search(query: "star").count, 40, "default search limit caps at 40")
+
+// Reference search-order.json verification against real emoji-keywords-zh.json & symbol-keywords.json
+do {
+    let thisDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let repoRoot = thisDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let expectedURL = thisDir.appendingPathComponent("search-order.json")
+    let emojiDataURL = repoRoot.appendingPathComponent("crates/keytao-theme/resources/emoji-keywords-zh.json")
+    let symbolDataURL = repoRoot.appendingPathComponent("crates/keytao-theme/resources/symbol-keywords.json")
+
+    let expectedData = try Data(contentsOf: expectedURL)
+    struct ExpectedSearchOrder: Decodable {
+        let emoji: [String]
+        let symbols: [String]
+    }
+    let expectedMap = try JSONDecoder().decode([String: ExpectedSearchOrder].self, from: expectedData)
+    let emojiOrdered = KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(try Data(contentsOf: emojiDataURL))
+    let symbolOrdered = KeyTaoCharacterSearchIndex.parseOrderedKeywordJSON(try Data(contentsOf: symbolDataURL))
+    expect(emojiOrdered.count > 1000, true, "loaded full emoji-keywords-zh.json in file order (\(emojiOrdered.count) entries)")
+    expect(symbolOrdered.count > 300, true, "loaded full symbol-keywords.json in file order (\(symbolOrdered.count) entries)")
+
+    let realEmojiIndex = KeyTaoCharacterSearchIndex(orderedEntries: emojiOrdered)
+    let realSymbolIndex = KeyTaoCharacterSearchIndex(orderedEntries: symbolOrdered)
+    let queries = expectedMap.keys.sorted()
+    for query in queries {
+        let exp = expectedMap[query]!
+        let actualEmoji = realEmojiIndex.search(query: query, recents: [], limit: 12)
+        let actualSymbols = realSymbolIndex.search(query: query, recents: [], limit: 12)
+        expect(actualEmoji, exp.emoji, "search-order emoji mismatch for '\(query)'")
+        expect(actualSymbols, exp.symbols, "search-order symbols mismatch for '\(query)'")
+    }
+
+    // Measure average time of one unified search (emoji + symbols) across all 27 queries
+    let iterations = 10
+    let start = ProcessInfo.processInfo.systemUptime
+    var totalHits = 0
+    for _ in 0..<iterations {
+        for query in queries {
+            totalHits += realEmojiIndex.search(query: query).count
+            totalHits += realSymbolIndex.search(query: query).count
+        }
+    }
+    let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+    let avgMs = elapsedMs / Double(iterations * queries.count)
+    print(String(format: "search-order benchmark: %d queries x %d runs, avg %.3f ms/search (hits=%d)", queries.count, iterations, avgMs, totalHits))
+} catch {
+    failures.append("search-order reference check failed: \(error)")
+}
 
 let profile = KeyTaoIMEInteractionTuning.backspaceProfile(for: .standard)
 let policy = KeyTaoBackspaceRepeatPolicy(profile: profile)
@@ -1134,22 +1203,146 @@ do {
     expect(KeyTaoMotion.easeOut(0.50) > 0.85, true, "emphasized ease-out settles gently")
 }
 
-// Symbol search ranking and deduplication
+// Unified character search index (symbols) + shared ranking rule with recents & tab words
 do {
-    let index = KeyTaoSymbolSearchIndex(entries: [
-        (symbol: "→", keywords: ["右箭头", "箭头", "arrow", "right"]),
-        (symbol: "↔", keywords: ["双向箭头", "左右箭头", "箭头", "arrow"]),
-        (symbol: "¥", keywords: ["人民币", "货币", "rmb"]),
-        (symbol: "→", keywords: ["重复条目"]),
-        (symbol: "【", keywords: ["中括号", "括号", "bracket"]),
+    let index = KeyTaoCharacterSearchIndex(entries: [
+        KeyTaoCharacterSearchEntry(text: "→", keywords: ["右箭头", "箭头", "arrow", "right", "符号"]),
+        KeyTaoCharacterSearchEntry(text: "↔", keywords: ["双向箭头", "左右箭头", "箭头", "arrow", "符号"]),
+        KeyTaoCharacterSearchEntry(text: "¥", keywords: ["人民币", "货币", "rmb", "中文"]),
+        KeyTaoCharacterSearchEntry(text: "→", keywords: ["重复条目"]),
+        KeyTaoCharacterSearchEntry(text: "【", keywords: ["中括号", "括号", "bracket", "中文"]),
+        KeyTaoCharacterSearchEntry(text: "＋", keywords: ["加号", "plus", "数学"]),
     ])
-    expect(index.search(query: "", limit: 10), ["→", "↔", "¥", "【"], "empty query deduplicates in order")
-    expect(index.search(query: "箭头", limit: 10), ["→", "↔"], "exact Chinese keyword matches all matching symbols")
-    expect(index.search(query: "ARROW", limit: 10), ["→", "↔"], "case-insensitive English keyword match")
-    expect(index.search(query: "→", limit: 10), ["→"], "exact symbol match")
-    expect(index.search(query: "人民", limit: 10), ["¥"], "prefix keyword match")
-    expect(index.search(query: "括号", limit: 10), ["【"], "substring/exact bracket match")
-    expect(index.search(query: "完全不匹配", limit: 10), [], "unmatched query returns empty")
+    expect(index.search(query: "", recents: ["↔", "¥"], limit: 10), ["↔", "¥"], "empty query returns recents in recency order")
+    expect(index.search(query: "箭头", recents: [], limit: 10), ["→", "↔"], "exact Chinese keyword matches in data order")
+    expect(index.search(query: "箭头", recents: ["↔"], limit: 10), ["↔", "→"], "recent symbol ranks first among equal-rank matches")
+    expect(index.search(query: "ARROW", recents: [], limit: 10), ["→", "↔"], "case-insensitive English keyword match")
+    expect(index.search(query: "arrow right", recents: [], limit: 10), ["→"], "multi-word English symbol query intersects words")
+    expect(index.search(query: "数学", recents: [], limit: 10), ["＋"], "tab label word matches entries of the tab")
+    expect(index.search(query: "→", recents: [], limit: 10), ["→"], "exact symbol match")
+    expect(index.search(query: "人民", recents: [], limit: 10), ["¥"], "prefix keyword match")
+    expect(index.search(query: "括号", recents: [], limit: 10), ["【"], "exact bracket match")
+    expect(index.search(query: "完全不匹配", recents: [], limit: 10), [], "unmatched query returns empty")
+    expect(index.firstKeyword(for: "→"), "右箭头", "symbol firstKeyword returns primary keyword")
+}
+
+// Step 2 pure browse grid layout: columns, reading order, fillers skipped, long entries, 2-row recent cap
+do {
+    expect(KeyTaoBrowseGridLayout.regularColumns(bodyWidth: 378), 8, "phone width uses 8 regular columns")
+    expect(KeyTaoBrowseGridLayout.regularColumns(bodyWidth: 672), 12, "tablet width scales regular columns by floor(w/56)")
+    expect(KeyTaoBrowseGridLayout.wideColumns(bodyWidth: 378), 4, "phone width uses 4 wide columns")
+    expect(KeyTaoBrowseGridLayout.wideColumns(bodyWidth: 672), 6, "tablet width scales wide columns by floor(w/112)")
+
+    // Empty fillers skipped, reading order preserved, max 2 rows recents
+    let recents = (0..<20).map { "R\($0)" }
+    let entries = ["😀", " ", "", "😃", "😄", "(^_^)", "ʕ•ᴥ•ʔ", "😁"]
+    let layout = KeyTaoBrowseGridLayout.layout(
+        bodyWidth: 378,
+        recentTexts: recents,
+        mainTexts: entries,
+        forceWideMain: false
+    )
+    expect(layout.recentLabelRect != nil, true, "non-empty recents renders recent section")
+    expect(layout.recentLabelRect?.height, 20, "recent label height is 20")
+    expect(layout.dividerY != nil, true, "divider present when recents exist")
+    expect(layout.recentCells.count, 16, "recents capped at 2 rows x 8 cols = 16")
+    expect(layout.mainCells.map { entries[$0.index] }, ["😀", "😃", "😄", "(^_^)", "ʕ•ᴥ•ʔ", "😁"], "empty fillers skipped in reading order")
+    expect(layout.mainCells[0].wide, false, "short emoji cell is regular width")
+    expect(layout.mainCells[3].wide, true, "entry > 3 chars switches to wide cell")
+    expect(layout.mainCells[4].wide, true, "kaomoji switches to wide cell")
+    expect(abs(layout.mainCells[3].rect.width - 378.0 / 4.0) < 0.5, true, "wide cell spans 1/4 width on phone")
+    expect(abs(layout.mainCells[0].rect.width - 378.0 / 8.0) < 0.5, true, "regular cell spans 1/8 width on phone")
+    expect(layout.mainCells[0].rect.minX < layout.mainCells[1].rect.minX, true, "reading order flows left to right")
+
+    // No recents: no label, no divider
+    let noRecent = KeyTaoBrowseGridLayout.layout(
+        bodyWidth: 378,
+        recentTexts: [],
+        mainTexts: ["(^_^)", "(T_T)", "(¬_¬)", "ʕ•ᴥ•ʔ", "(•̀ᴗ•́)"],
+        forceWideMain: true
+    )
+    expect(noRecent.recentLabelRect == nil && noRecent.dividerY == nil, true, "no recents omits label and divider")
+    expect(noRecent.mainCells.allSatisfy(\.wide), true, "kaomoji tab forces wide columns")
+    expect(noRecent.mainCells[4].rect.minY > noRecent.mainCells[0].rect.minY, true, "5th wide cell wraps to second row in 4-col grid")
+}
+
+// Step 2 pure footer weights: with and without segment + little room height
+do {
+    let withSeg = KeyTaoBrowseFooterLayout.layout(
+        width: 390,
+        outerInset: 6,
+        horizontalGap: 4,
+        top: 230,
+        height: 44,
+        hasBothPages: true
+    )
+    expect(
+        withSeg.slots.map(\.kind),
+        [.abc, .numbers, .segmentEmoji, .segmentSymbol, .space, .backspace, .enter],
+        "footer with both pages includes segment halves"
+    )
+    expect(withSeg.segmentTrackRect != nil, true, "segment track rect present when both pages exist")
+    expect(abs((withSeg.slots.last?.rect.maxX ?? 0) - 384) < 0.5, true, "footer with segment fills exact body width")
+    let unitWith = (378.0 - 5.0 * 4.0) / 10.2
+    expect(abs((withSeg.segmentTrackRect?.width ?? 0) - unitWith * 2.3) < 0.5, true, "segment track has weight 2.3")
+    expect(abs(withSeg.slots[4].rect.width - unitWith * 3.2) < 0.5, true, "space has weight 3.2 when segment is present")
+
+    let withoutSeg = KeyTaoBrowseFooterLayout.layout(
+        width: 390,
+        outerInset: 6,
+        horizontalGap: 4,
+        top: 230,
+        height: 44,
+        hasBothPages: false
+    )
+    expect(
+        withoutSeg.slots.map(\.kind),
+        [.abc, .numbers, .space, .backspace, .enter],
+        "footer without both pages omits segment"
+    )
+    expect(withoutSeg.segmentTrackRect == nil, true, "no segment track rect when single page")
+    let unitWithout = (378.0 - 4.0 * 4.0) / 10.2
+    expect(abs(withoutSeg.slots[2].rect.width - unitWithout * 5.5) < 0.5, true, "space takes segment weight (2.3 + 3.2 = 5.5)")
+    expect(abs((withoutSeg.slots.last?.rect.maxX ?? 0) - 384) < 0.5, true, "footer without segment fills exact body width")
+
+    expect(KeyTaoBrowseFooterLayout.footerHeight(totalHeight: 288, headerBottom: 44, verticalGap: 6), 44, "normal height keeps 44pt footer")
+    expect(KeyTaoBrowseFooterLayout.footerHeight(totalHeight: 150, headerBottom: 44, verticalGap: 6), 36, "little room shrinks footer to 36pt floor")
+}
+
+// Step 2 search session origin restore, search language isolation, and legacy recent emoji redirect
+do {
+    var nav = KeyTaoKeyboardNavigation()
+    nav.navigate(to: .layer(KeyTaoKeyboardLayer("symbols_emoji_recent")))
+    expect(nav.layer, KeyTaoKeyboardLayer("symbols_emoji_face"), "legacy symbols_emoji_recent redirects to first emoji category")
+
+    nav.navigate(to: .layer(KeyTaoKeyboardLayer("symbols_math")))
+    var session = KeyTaoSearchSession(
+        originNavigation: nav,
+        originScrollY: 84,
+        originTabScrollX: 42,
+        keyboardEnglish: false
+    )
+    expect(session.searchEnglish, false, "search starts in keyboard language mode")
+    session.toggleLanguage()
+    expect(session.searchEnglish, true, "toggling changes search language only")
+    expect(session.savedKeyboardEnglish, false, "saved keyboard mode remains untouched for restore on close")
+    expect(session.originNavigation.layer, KeyTaoKeyboardLayer("symbols_math"), "origin page and tab preserved")
+    expect(session.originScrollY, 84, "origin scrollY preserved")
+    expect(session.originTabScrollX, 42, "origin tabScrollX preserved")
+}
+
+// Step 2 recent symbols policy with private fields and learning off
+do {
+    let first = KeyTaoRecentCharactersPolicy.record("→", into: ["。", "，"], isSensitive: false, learningEnabled: true)
+    expect(first, ["→", "。", "，"], "recording moves symbol to front")
+    let bumped = KeyTaoRecentCharactersPolicy.record("，", into: first, isSensitive: false, learningEnabled: true)
+    expect(bumped, ["，", "→", "。"], "re-recording deduplicates and moves to front")
+    let blockedPrivate = KeyTaoRecentCharactersPolicy.record("★", into: bumped, isSensitive: true, learningEnabled: true)
+    expect(blockedPrivate, bumped, "private field does not store recent symbols")
+    expect(KeyTaoRecentCharactersPolicy.visible(bumped, isSensitive: true, learningEnabled: true), [], "private field hides recent symbols")
+    let blockedLearning = KeyTaoRecentCharactersPolicy.record("★", into: bumped, isSensitive: false, learningEnabled: false)
+    expect(blockedLearning, bumped, "learning off does not store recent symbols")
+    expect(KeyTaoRecentCharactersPolicy.visible(bumped, isSensitive: false, learningEnabled: false), [], "learning off hides recent symbols")
 }
 
 // Contrast guard & unified panel typography tests

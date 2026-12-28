@@ -5,44 +5,89 @@ import org.junit.Test
 
 class KeytaoEmojiSearchTest {
     @Test
-    fun `exact keywords outrank prefix then contains even when less recent`() {
-        val index = linkedMapOf(
-            "🙂" to listOf("开心微笑"),
-            "😄" to listOf("微笑的脸"),
-            "😊" to listOf("微笑"),
+    fun `exact name outranks name contains then other word prefix then contains even when less recent`() {
+        val entries = listOf(
+            KeytaoSearchIndexEntry("🙂", listOf("表情", "开心微笑")),
+            KeytaoSearchIndexEntry("😄", listOf("表情", "微笑的脸")),
+            KeytaoSearchIndexEntry("😀", listOf("微笑的脸")),
+            KeytaoSearchIndexEntry("😊", listOf("微笑")),
         )
 
-        assertEquals(listOf("😊", "😄", "🙂"), rankEmojiSearch(index, "微笑", listOf("🙂", "😄")))
+        assertEquals(
+            listOf("😊", "😀", "😄", "🙂"),
+            KeytaoUnifiedSearch.rank(entries, "微笑", listOf("🙂", "😄")),
+        )
     }
 
     @Test
-    fun `recent order boosts equal tiers and duplicate recents do not override first use`() {
-        val index = linkedMapOf("😄" to listOf("笑"), "😁" to listOf("笑"), "😂" to listOf("笑"))
-
-        assertEquals(listOf("😂", "😁", "😄"), rankEmojiSearch(index, "笑", listOf("😂", "😁", "😂")))
-    }
-
-    @Test
-    fun `bundled tts names and case insensitive keywords participate in substring search`() {
-        val index = linkedMapOf(
-            "😂" to listOf("喜极而泣", "LOL"),
-            "🛜" to listOf("无线", "Wi-Fi", "网络"),
-            "🥲" to listOf("含泪的笑脸", "眼泪"),
+    fun `single chinese character allows contains while single latin letter requires prefix`() {
+        val zhEntries = listOf(
+            KeytaoSearchIndexEntry("🙂", listOf("大笑")),
+            KeytaoSearchIndexEntry("😄", listOf("笑脸")),
+            KeytaoSearchIndexEntry("😂", listOf("笑")),
+        )
+        assertEquals(
+            listOf("😂", "😄", "🙂"),
+            KeytaoUnifiedSearch.rank(zhEntries, "笑", emptyList()),
         )
 
-        assertEquals(listOf("😂"), rankEmojiSearch(index, " loL ", emptyList()))
-        assertEquals(listOf("😂"), rankEmojiSearch(index, "极而", emptyList()))
-        assertEquals(listOf("🛜"), rankEmojiSearch(index, "wi-f", emptyList()))
-        assertEquals(emptyList<String>(), rankEmojiSearch(index, "不存在", listOf("😂")))
+        val enEntries = listOf(
+            KeytaoSearchIndexEntry("🐶", listOf("dog", "oh")),
+            KeytaoSearchIndexEntry("🏠", listOf("house")),
+            KeytaoSearchIndexEntry("😀", listOf("happy")),
+        )
+        assertEquals(
+            listOf("🏠", "😀"),
+            KeytaoUnifiedSearch.rank(enEntries, "h", emptyList()),
+        )
     }
 
     @Test
-    fun `empty query shows unique recents and limits apply to every path`() {
-        val index = linkedMapOf("😄" to listOf("笑"), "😁" to listOf("笑"))
+    fun `recent order boosts equal tiers then data order breaks ties`() {
+        val entries = listOf(
+            KeytaoSearchIndexEntry("😄", listOf("笑")),
+            KeytaoSearchIndexEntry("😁", listOf("笑")),
+            KeytaoSearchIndexEntry("😂", listOf("笑")),
+        )
 
-        assertEquals(listOf("😁", "😄"), rankEmojiSearch(index, " ", listOf("😁", "😁", "😄")))
-        assertEquals(listOf("😄"), rankEmojiSearch(index, "笑", emptyList(), limit = 1))
-        assertEquals(emptyList<String>(), rankEmojiSearch(index, "笑", emptyList(), limit = -1))
-        assertEquals(emptyList<String>(), rankEmojiSearch(index, "", listOf("😄"), limit = 0))
+        assertEquals(
+            listOf("😂", "😁", "😄"),
+            KeytaoUnifiedSearch.rank(entries, "笑", listOf("😂", "😁", "😂")),
+        )
+        assertEquals(
+            listOf("😄", "😁", "😂"),
+            KeytaoUnifiedSearch.rank(entries, "笑", emptyList()),
+        )
+    }
+
+    @Test
+    fun `multi word queries require every word to match case insensitively`() {
+        val entries = listOf(
+            KeytaoSearchIndexEntry("😂", listOf("喜极而泣", "LOL", "happy", "tears")),
+            KeytaoSearchIndexEntry("🥲", listOf("含泪的笑脸", "happy", "smile")),
+            KeytaoSearchIndexEntry("🛜", listOf("无线", "Wi-Fi", "网络")),
+        )
+
+        assertEquals(listOf("😂"), KeytaoUnifiedSearch.rank(entries, " loL ", emptyList()))
+        assertEquals(listOf("😂"), KeytaoUnifiedSearch.rank(entries, "happy tears", emptyList()))
+        assertEquals(listOf("😂"), KeytaoUnifiedSearch.rank(entries, "极而", emptyList()))
+        assertEquals(listOf("🛜"), KeytaoUnifiedSearch.rank(entries, "wi-f", emptyList()))
+        assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "happy wifi", listOf("😂")))
+    }
+
+    @Test
+    fun `empty query shows unique recents and result count caps at 40 by default`() {
+        val entries = (1..55).map { idx ->
+            KeytaoSearchIndexEntry("E$idx", listOf("smile"))
+        }
+
+        assertEquals(
+            listOf("😁", "😄"),
+            KeytaoUnifiedSearch.rank(entries, " ", listOf("😁", "😁", "😄")),
+        )
+        assertEquals(40, KeytaoUnifiedSearch.rank(entries, "smile", emptyList()).size)
+        assertEquals(listOf("E1"), KeytaoUnifiedSearch.rank(entries, "smile", emptyList(), limit = 1))
+        assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "smile", emptyList(), limit = -1))
+        assertEquals(emptyList<String>(), KeytaoUnifiedSearch.rank(entries, "", listOf("😄"), limit = 0))
     }
 }

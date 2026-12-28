@@ -26,8 +26,18 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String, fil
     }
 }
 
+private func expectNear(_ actual: CGFloat, _ expected: CGFloat, tolerance: CGFloat = 0.5, _ message: String, file: StaticString = #file, line: UInt = #line) {
+    if abs(actual - expected) > tolerance {
+        fail("\(message) (expected \(expected), got \(actual))", file: file, line: line)
+    }
+}
+
 final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     var triggeredCommands: [KeyTaoKeyCommand] = []
+    var committedSearchResults: [String] = []
+    var searchLanguageChanges: [(english: Bool, dropComposition: Bool)] = []
+    var searchEndRestores: [Bool] = []
+    var selectedCandidates: [(index: Int, global: Bool)] = []
 
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { true }
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -35,7 +45,9 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
         triggeredCommands.append(command)
     }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {
+        selectedCandidates.append((index, global))
+    }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, candidateIsUserPhrase index: Int) -> Bool { false }
     func candidateWordRequest(globalIndex: Int, word: String, schema: String) -> KeyTaoCandidateWordRequest? { nil }
     func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {}
@@ -44,8 +56,16 @@ final class SpyDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, requestClipboardHistory completion: @escaping ([ClipboardEntry]) -> Void) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteClipboardEntry key: String, media: Bool) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {
+        committedSearchResults.append(text)
+    }
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange english: Bool, dropComposition: Bool) {
+        searchLanguageChanges.append((english, dropComposition))
+    }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool) {
+        searchEndRestores.append(restoreEnglish)
+    }
     func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String) {}
@@ -66,17 +86,200 @@ defer { try? FileManager.default.removeItem(at: tmpRoot) }
 let engine = KeyTaoIOSEngine(userRoot: tmpRoot)
 let config = KeyTaoIOSImeConfig.load(userConfigURL: URL(fileURLWithPath: kbJsonPath))
 
+// =========================================================================
+// 1. Contract A on real KeyTaoIOSKeyboardView: heights 160, 238, 280, 340, 420
+//    x 3, 4, 5 rows x row gaps 0, 6, 20; candidates & split rows.
+// =========================================================================
+do {
+    let baseRows = KeyTaoIOSImeConfig.fallback.rows
+    let numberRow = "1234567890".map { KeyTaoKeySpec(label: String($0), value: String($0)) }
+    let rowSets: [(Int, [[KeyTaoKeySpec]])] = [
+        (3, [baseRows[0], baseRows[1], baseRows[3]]),
+        (4, baseRows),
+        (5, [numberRow] + baseRows),
+    ]
+    for (rowCount, rows) in rowSets {
+        for h in [160, 238, 280, 340, 420] as [CGFloat] {
+            for gap in [0, 6, 20] as [CGFloat] {
+                var cfg = config
+                cfg.rows = rows
+                cfg.keyboardHeightDp = h
+                cfg.candidateBarHeightDp = 50
+                cfg.verticalGapDp = gap
+                let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+                kb.frame = CGRect(x: 0, y: 0, width: 390, height: h + 50)
+                kb.layoutSubviews()
+                let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+                let keyFrames = elems
+                    .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+                    .map(\.accessibilityFrameInContainerSpace)
+                let iy = min(max(theme.mobile.keyboard.keyInsetY ?? 0, 0), 4)
+                let expected = KeyTaoIOSKeyboardSizing.rowLayout(
+                    availableHeight: h,
+                    rowCount: rowCount,
+                    verticalGap: gap,
+                    barHeight: 50,
+                    keyInsetY: iy
+                )
+                let distinctYs = Array(Set(keyFrames.map { ($0.minY * 100).rounded() / 100 })).sorted()
+                expect(distinctYs.count == rowCount, "expected \(rowCount) rows for H=\(h) G=\(gap), got \(distinctYs.count)")
+                expectNear(distinctYs[0] - 50, expected.startOffset, "row 0 startOffset for H=\(h) R=\(rowCount) G=\(gap)")
+                for r in 0..<rowCount {
+                    let rowFrame = keyFrames.first { abs($0.minY - distinctYs[r]) < 0.5 }!
+                    expectNear(rowFrame.height, expected.rowHeight, "row \(r) height for H=\(h) R=\(rowCount) G=\(gap)")
+                    if r > 0 {
+                        let prevFrame = keyFrames.first { abs($0.minY - distinctYs[r - 1]) < 0.5 }!
+                        expectNear(rowFrame.minY - prevFrame.maxY, expected.verticalGap, "row gap for H=\(h) R=\(rowCount) G=\(gap)")
+                    }
+                }
+                let bottomMaxY = keyFrames.map(\.maxY).max() ?? 0
+                expectNear((h + 50) - bottomMaxY, expected.verticalGap, "bottom gap equals row gap for H=\(h) R=\(rowCount) G=\(gap)")
+            }
+        }
+    }
+
+    // Candidate bar item frames match barGeometry (bar - 2 * inset, centred).
+    var candCfg = config
+    candCfg.keyboardHeightDp = 280
+    candCfg.candidateBarHeightDp = 50
+    candCfg.verticalGapDp = 6
+    let candState = KeyTaoImeState(
+        preedit: "ni", cursor: 2, selStart: 0, selEnd: 0,
+        candidates: [KeyTaoCandidate(text: "你", comment: nil), KeyTaoCandidate(text: "拟", comment: nil)],
+        highlightedCandidateIndex: 0, pageSize: 5, page: 0, isLastPage: true,
+        committed: "", selectKeys: "", asciiMode: false, schemaName: "键道6", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: "ni",
+            candidates: [
+                KeyTaoPanelCandidate(index: 0, label: "1", text: "你", comment: nil, selected: true),
+                KeyTaoPanelCandidate(index: 1, label: "2", text: "拟", comment: nil, selected: false),
+            ],
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    let candView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: candState)
+    candView.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    candView.layoutSubviews()
+    let candElems = (candView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let firstCand = candElems.first { $0.accessibilityLabel == "你" }!
+    let firstKey = candElems.first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "q" }!
+    expectNear(firstCand.accessibilityFrameInContainerSpace.height, 38, "inline candidate height = bar - 2*inset = 38")
+    expectNear(firstCand.accessibilityFrameInContainerSpace.minY, 6, "inline candidate centred at inset 6")
+    expectNear(firstKey.accessibilityFrameInContainerSpace.minY - firstCand.accessibilityFrameInContainerSpace.maxY, 6, "gap below candidate equals row gap 6")
+
+    // Split layout uses the exact same even row stack.
+    let splitView = KeyTaoIOSKeyboardView(engine: engine, config: candCfg, theme: theme, state: .empty)
+    splitView.updateLayoutPresentation(KeyTaoIOSKeyboardLayoutPresentation(mode: .split, alternativeMode: .split, side: .right))
+    splitView.frame = CGRect(x: 0, y: 0, width: 700, height: 330)
+    splitView.layoutSubviews()
+    let splitKeys = (splitView.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+    let splitQ = splitKeys.first { $0.accessibilityLabel == "q" }!.accessibilityFrameInContainerSpace
+    let splitA = splitKeys.first { $0.accessibilityLabel == "a" }!.accessibilityFrameInContainerSpace
+    expectNear(splitQ.minY, 50, "split row 0 starts at bar bottom")
+    expectNear(splitQ.height, 64, "split row height = (280 - 24)/4 = 64")
+    expectNear(splitA.minY - splitQ.maxY, 6, "split row gap stays 6")
+}
+
+// =========================================================================
+// 2. Contract C on real KeyTaoIOSKeyboardView: blank beside a key (gapLeft/gapRight)
+// =========================================================================
+do {
+    let baseRows = KeyTaoIOSImeConfig.fallback.rows
+    for hg in [0, 4] as [CGFloat] {
+        var gapRows = baseRows
+        // 9-key row 1 with blank of 1 after the 5th key ("g").
+        gapRows[1][4].gapRight = 1
+        var gapCfg = config
+        gapCfg.rows = gapRows
+        gapCfg.horizontalGapDp = hg
+        gapCfg.verticalGapDp = 6
+        gapCfg.keyboardHeightDp = 238
+        gapCfg.candidateBarHeightDp = 50
+        let v = KeyTaoIOSKeyboardView(engine: engine, config: gapCfg, theme: theme, state: .empty)
+        v.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        v.layoutSubviews()
+        let keys = (v.accessibilityElements ?? [])
+            .compactMap { $0 as? UIAccessibilityElement }
+            .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+        func keyRect(_ label: String) -> CGRect {
+            keys.first { $0.accessibilityLabel == label }!.accessibilityFrameInContainerSpace
+        }
+        let q = keyRect("q")
+        let p = keyRect("p")
+        let a = keyRect("a")
+        let g = keyRect("g")
+        let h = keyRect("h")
+        let l = keyRect("l")
+        expectNear(a.width, q.width, "9-key row keys keep exact 10-key width (hg=\(hg))")
+        expectNear(g.width, q.width, "key with gapRight keeps its drawn width (hg=\(hg))")
+        expectNear(h.minX - g.maxX, q.width + hg, "blank of 1 between g and h equals 1 key width + column gap (hg=\(hg))")
+        let row0Span = p.maxX - q.minX
+        let row1Span = l.maxX - a.minX
+        expectNear(row1Span, row0Span - hg, "9-key row with blank of 1 matches 10-key row width modulo 1 column gap (hg=\(hg))")
+        // Touch inside the blank goes to the nearer key, never a dead zone.
+        let blankLeft = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.25, y: g.midY)
+        let blankRight = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.75, y: g.midY)
+        expect(v.hitKeyLabel(at: blankLeft) == "g", "left half of blank hits g (hg=\(hg))")
+        expect(v.hitKeyLabel(at: blankRight) == "h", "right half of blank hits h (hg=\(hg))")
+    }
+}
+
+// =========================================================================
+// 3. Contract B: decoding title & toggle, older-core fallback, ordering,
+//    two-column toggles, fixed-width title column choices, wrapped fallback,
+//    and clipped panel edge.
+// =========================================================================
+
+// Older-core JSON (no title, no toggle) + new-core JSON (with title and toggle).
+let mixedSwitchJson = """
+[
+  {"name":"ascii_mode","options":[],"states":["中文","英文"],"title":"中英文","toggle":false},
+  {"name":"emoji","options":[],"states":["表情关","表情开"],"reset":1,"title":"表情","toggle":true},
+  {"name":"legacy_toggle","options":[],"states":["旧关","旧开"]},
+  {"options":["","opt_b","opt_c"],"states":["忽略","乙","丙"]}
+]
+""".data(using: .utf8)!
+let decodedSwitches = try JSONDecoder().decode([KeyTaoRimeSchemaSwitch].self, from: mixedSwitchJson)
+expect(decodedSwitches[0].title == "中英文" && decodedSwitches[0].toggle == false, "decodes title and toggle=false")
+expect(decodedSwitches[1].title == "表情" && decodedSwitches[1].toggle == true, "decodes title and toggle=true")
+expect(decodedSwitches[2].title == nil && decodedSwitches[2].toggle == nil, "older core JSON without title/toggle decodes as nil")
+expect(decodedSwitches[3].options == ["", "opt_b", "opt_c"], "JSON decoding keeps empty option slots")
+expect(decodedSwitches[3].optionNames == ["opt_b", "opt_c"], "optionNames omits blank slots")
+
+let fallbackResolved = KeyTaoRimeSwitchPanel.resolveEntries(
+    switches: decodedSwitches,
+    options: ["emoji": true, "legacy_toggle": false, "opt_c": true],
+    hideAsciiMode: false
+)
+expect(fallbackResolved.count == 4, "all 4 visible switches resolved")
+if case let .toggle(title, opt, _, enabled) = fallbackResolved[0] {
+    expect(title == "表情" && opt == "emoji" && enabled == true, "toggles come first with core title")
+} else { fail("entry 0 must be toggle 表情") }
+if case let .toggle(title, opt, _, enabled) = fallbackResolved[1] {
+    expect(title == "旧开" && opt == "legacy_toggle" && enabled == false, "older-core toggle falls back to second state")
+} else { fail("entry 1 must be legacy toggle") }
+if case let .choiceGroup(title, opts, _) = fallbackResolved[2] {
+    expect(title == "中英文" && opts.map(\.label) == ["中文", "英文"], "boolean choice with toggle=false resolves as choice group")
+} else { fail("entry 2 must be choice group 中英文") }
+if case let .choiceGroup(title, opts, _) = fallbackResolved[3] {
+    expect(title == "乙 / 丙" && opts.map(\.label) == ["乙", "丙"] && opts[1].selected, "older-core choice falls back to ' / ' joined states")
+} else { fail("entry 3 must be legacy choice group") }
+
+// Full Wanxiang-style panel test on real KeyTaoIOSKeyboardView.
 let switches: [KeyTaoRimeSchemaSwitch] = [
-    KeyTaoRimeSchemaSwitch(name: "ascii_mode", options: [], states: ["中文", "英文"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: "ascii_mode", options: [], states: ["中文", "英文"], reset: nil, title: "中英文", toggle: false),
     KeyTaoRimeSchemaSwitch(name: "hidden_flag", options: [], states: [], reset: 1),
-    KeyTaoRimeSchemaSwitch(name: "emoji", options: [], states: ["💀", "😄", "多余"], reset: 1),
+    KeyTaoRimeSchemaSwitch(name: "emoji", options: [], states: ["💀", "😄", "多余"], reset: 1, title: "表情", toggle: true),
     KeyTaoRimeSchemaSwitch(name: "one_state", options: [], states: ["仅一态"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["user_predict_off", "user_predict_reorder", "user_predict_post"], states: ["关闭预测", "上下文调频", "弹出预测"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["raw_input", "tone_display", "full_pinyin"], states: ["原编码", "有声调", "无声调"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["s2s", "s2t", "s2hk", "s2tw"], states: ["简体", "通繁", "港繁"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["user_predict_off", "user_predict_reorder", "user_predict_post"], states: ["关闭预测", "上下文调频", "弹出预测"], reset: nil, title: "输入预测", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["raw_input", "tone_display", "full_pinyin"], states: ["原编码", "有声调", "无声调"], reset: nil, title: "编码显示", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["s2s", "s2t", "s2hk", "s2tw"], states: ["简体", "通繁", "港繁"], reset: nil, title: "简繁", toggle: false),
     KeyTaoRimeSchemaSwitch(name: nil, options: ["gap_a", "gap_b", "gap_c"], states: ["", "乙", "丙"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: nil, options: ["only_a", "hidden_b"], states: ["仅此项"], reset: nil),
-    KeyTaoRimeSchemaSwitch(name: "ascii_punct", options: [], states: ["中文标点", "英文标点"], reset: nil),
+    KeyTaoRimeSchemaSwitch(name: nil, options: ["only_a", "hidden_b"], states: ["仅此项"], reset: nil, title: "单项", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: "ascii_punct", options: [], states: ["中标", "英标"], reset: nil, title: "标点", toggle: false),
+    KeyTaoRimeSchemaSwitch(name: "english", options: [], states: ["英文关", "英文开"], reset: nil, title: "英文候选", toggle: true),
 ]
 let optionsMap: [String: Bool] = [
     "ascii_mode": false,
@@ -98,6 +301,7 @@ let optionsMap: [String: Bool] = [
     "only_a": false,
     "hidden_b": false,
     "ascii_punct": false,
+    "english": true,
 ]
 
 let rimeOptions = KeyTaoRimeOptionsState(
@@ -130,36 +334,74 @@ func elem(_ label: String) -> UIAccessibilityElement? {
     elems.first { $0.accessibilityLabel == label }
 }
 
-// Hidden unlabelled switch must not be shown; no 未选择 / 切换 text.
+// Hidden unlabelled switch must not be shown; no 未选择 / 切换 / ON / OFF text.
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("hidden_flag") }, "unlabelled switch must be hidden")
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("未选择") }, "must not show 未选择")
 expect(elems.allSatisfy { !($0.accessibilityLabel ?? "").contains("切换") }, "must not show 切换")
+expect(elems.allSatisfy {
+    let label = $0.accessibilityLabel ?? ""
+    return !label.contains("ON") && !label.contains("OFF")
+}, "toggles must not contain ON/OFF text")
 
-// Every labelled option of every radio group is a separate VoiceOver button with correct selected trait.
-for label in ["关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项"] {
-    expect(elem(label) != nil, "expected radio option element '\(label)'")
+// Toggles appear first in two columns, with title only and 开/关 accessibilityValue.
+let emojiToggle = elem("表情")!
+let oneStateToggle = elem("仅一态")!
+let englishToggle = elem("英文候选")!
+expect(emojiToggle.accessibilityTraits.contains(.selected) && emojiToggle.accessibilityValue == "开", "enabled toggle reports selected and 开")
+expect(!oneStateToggle.accessibilityTraits.contains(.selected) && oneStateToggle.accessibilityValue == "关", "disabled single-state toggle reports 关")
+expect(abs(emojiToggle.accessibilityFrameInContainerSpace.minY - oneStateToggle.accessibilityFrameInContainerSpace.minY) < 1, "first two toggles stand in two columns")
+expect(oneStateToggle.accessibilityFrameInContainerSpace.minX > emojiToggle.accessibilityFrameInContainerSpace.maxX, "second toggle is in column 2")
+expect(englishToggle.accessibilityFrameInContainerSpace.minY > emojiToggle.accessibilityFrameInContainerSpace.maxY, "third toggle wraps to next toggle row")
+
+// Choice titles appear after all toggles, share a fixed left column <= 30% width.
+let titleZhEn = elem("中英文")!
+let titlePredict = elem("输入预测")!
+let titleRaw = elem("编码显示")!
+let titleS2S = elem("简繁")!
+let titleFallback = elem("乙 / 丙")!
+expect(titleZhEn.accessibilityFrameInContainerSpace.minY > englishToggle.accessibilityFrameInContainerSpace.maxY, "choices follow all toggles")
+expectNear(titleZhEn.accessibilityFrameInContainerSpace.minX, titlePredict.accessibilityFrameInContainerSpace.minX, "choice titles align in left column")
+expectNear(titleZhEn.accessibilityFrameInContainerSpace.width, titlePredict.accessibilityFrameInContainerSpace.width, "choice titles share fixed column width")
+expect(titlePredict.accessibilityFrameInContainerSpace.width <= (390 - 21) * 0.30 + 0.5, "title column width <= 30% of panel width")
+expect(titleFallback.accessibilityTraits == .staticText, "choice title is exposed as staticText")
+
+// Every labelled option of every choice group is a separate VoiceOver button with correct selected trait.
+for label in ["中文", "英文", "关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项", "中标", "英标"] {
+    expect(elem(label) != nil, "expected choice option element '\(label)'")
 }
 // Unlabelled s2tw and gap_a are omitted.
-expect(elem("s2tw") == nil && elem("gap_a") == nil, "unlabelled radio options must be omitted")
+expect(elem("s2tw") == nil && elem("gap_a") == nil, "unlabelled choice options must be omitted")
 
-// Selected traits match librime (none on -> index 0 selected: 原编码, 仅此项).
+// Selected traits match librime (none on -> index 0 selected: 中文, 原编码, 仅此项, 中标).
+expect(elem("中文")!.accessibilityTraits.contains(.selected), "中文 must be selected")
+expect(!elem("英文")!.accessibilityTraits.contains(.selected), "英文 must not be selected")
 expect(elem("上下文调频")!.accessibilityTraits.contains(.selected), "上下文调频 must be selected")
 expect(!elem("关闭预测")!.accessibilityTraits.contains(.selected), "关闭预测 must not be selected")
 expect(elem("原编码")!.accessibilityTraits.contains(.selected), "原编码 must default to selected when none is on")
 expect(!elem("有声调")!.accessibilityTraits.contains(.selected), "有声调 must not be selected")
 expect(elem("通繁")!.accessibilityTraits.contains(.selected), "通繁 must be selected")
 expect(elem("丙")!.accessibilityTraits.contains(.selected), "丙 must be selected (positional alignment preserved)")
-expect(elem("仅此项")!.accessibilityTraits.contains(.selected), "single labelled radio option must be selected")
+expect(elem("仅此项")!.accessibilityTraits.contains(.selected), "single labelled option must be selected")
 
-// Radio groups start on their own line and next entries start on a new line.
+// Single-line segmented choices stand to the right of their title on one row, and next choice starts on a new line.
 let predict0 = elem("关闭预测")!.accessibilityFrameInContainerSpace
 let predict2 = elem("弹出预测")!.accessibilityFrameInContainerSpace
 let raw0 = elem("原编码")!.accessibilityFrameInContainerSpace
 let s2s0 = elem("简体")!.accessibilityFrameInContainerSpace
 expect(abs(predict0.minY - predict2.minY) < 1, "predict group fits on one row at 390pt")
-expect(raw0.minY > predict0.maxY, "next radio group starts on a new line")
-expect(abs(raw0.minX - predict0.minX) < 1, "radio group starts at left edge")
+expect(predict0.minX > titlePredict.accessibilityFrameInContainerSpace.maxX, "choices sit to the right of title column")
+expect(raw0.minY > predict0.maxY, "next choice group starts on a new line")
+expectNear(raw0.minX, predict0.minX, "segmented tracks align vertically across choice rows")
 expect(s2s0.minY > raw0.maxY, "s2s group starts on a new line")
+expect(titleS2S.accessibilityFrameInContainerSpace.minY > titleRaw.accessibilityFrameInContainerSpace.maxY, "choice titles advance per row")
+
+// Tapping a boolean choice option dispatches rimeOption true/false.
+spy.triggeredCommands.removeAll()
+expect(elem("英文")!.accessibilityActivate(), "activate 英文")
+expect(
+    spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeOption, value: "ascii_mode", fallbackValue: "true"),
+    "activating 英文 dispatches ascii_mode=true, got \(String(describing: spy.triggeredCommands.last))"
+)
 
 // Tapping a radio option dispatches rimeOption carrying ALL raw options (including unlabelled s2tw).
 spy.triggeredCommands.removeAll()
@@ -172,14 +414,6 @@ let fallback = cmd.fallbackValue ?? ""
 expect(fallback.contains("s2s") && fallback.contains("s2t") && fallback.contains("s2hk") && fallback.contains("s2tw"),
        "radio command must carry all raw group options including unlabelled s2tw, got '\(fallback)'")
 
-// Decoding JSON preserves empty positions, and buildRadioOptionUpdates turns off every other option.
-let json = """
-[{"options":["","opt_b","opt_c"],"states":["忽略","乙","丙"]}]
-""".data(using: .utf8)!
-let decodedSwitches = try JSONDecoder().decode([KeyTaoRimeSchemaSwitch].self, from: json)
-expect(decodedSwitches[0].options == ["", "opt_b", "opt_c"], "JSON decoding must keep empty option slots")
-expect(decodedSwitches[0].optionNames == ["opt_b", "opt_c"], "optionNames must omit blank slots")
-
 let updates = KeyTaoRimeSwitchPanel.buildRadioOptionUpdates(
     selectedOption: "s2hk",
     allGroupOptions: KeyTaoRimeSwitchPanel.decodeRadioGroupAction(fallback)!
@@ -188,24 +422,22 @@ expect(updates.count == 4, "all 4 options updated")
 expect(updates.filter { $0.1 }.map(\.0) == ["s2hk"], "exactly one option enabled")
 expect(Set(updates.filter { !$0.1 }.map(\.0)) == Set(["s2s", "s2t", "s2tw"]), "all other options disabled including unlabelled s2tw")
 
-// Long labels wrap onto multiple rows instead of squeezing narrower than their natural width.
+// Long labels wrap onto multiple rows with the title placed ABOVE them.
 let longLabels = ["关闭辅助码提示", "仅首字显示辅助码提示", "全词显示辅助码与声调提示"]
-let longCells = KeyTaoRimeSwitchPanel.layoutRadioGroupCells(
+let longLayout = KeyTaoRimeSwitchPanel.layoutChoiceGroup(
     labels: longLabels,
     availableWidth: 369,
+    titleColumnWidth: 60,
     gap: 7,
-    rowHeight: 44,
-    horizontalChrome: 36,
-    minCellWidth: 56,
-    measureText: { CGFloat($0.count) * 14 }
+    measureSegmentText: { CGFloat($0.count) * 13 },
+    measureWrappedText: { CGFloat($0.count) * 14 }
 )
-expect(longCells.count == 3 && longCells[2].top > longCells[0].top, "long labels wrap onto new row")
-for (idx, cell) in longCells.enumerated() {
-    expect(cell.width >= CGFloat(longLabels[idx].count) * 14 + 36 - 0.5, "cell \(idx) must not cut label")
+expect(longLayout.wrapped && longLayout.trackRect == nil, "long labels fall back to wrapped layout")
+expect(longLayout.cells.count == 3 && longLayout.cells[2].top > longLayout.cells[0].top, "long labels wrap onto new row")
+expect(longLayout.cells[0].top >= longLayout.titleRect.maxY, "title sits above wrapped choices")
+for (idx, cell) in longLayout.cells.enumerated() {
+    expect(cell.width >= CGFloat(longLabels[idx].count) * 14 + KeyTaoRimeSwitchPanel.radioHorizontalChrome - 0.5, "cell \(idx) must not cut label")
 }
-
-// Single-state toggle is shown (matching librime has_state_label(option, 0)).
-expect(elems.contains { ($0.accessibilityLabel ?? "").contains("仅一态") }, "single-state toggle must be shown")
 
 // Chinese switch snapshot covers radio groups and unlabelled hidden switches.
 let snap = keyTaoChineseSwitchSnapshot(
@@ -221,10 +453,13 @@ expect(snap["s2t"] == true && snap["s2tw"] == false, "radio options preserved in
 view.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
 view.layoutSubviews()
 let compactElems = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
-let panelElems = compactElems.filter { elem in
-    let label = elem.accessibilityLabel ?? ""
-    return ["关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项"].contains(label)
-}
+let panelLabels: Set<String> = [
+    "表情", "仅一态", "英文候选", "中英文", "中文", "英文",
+    "输入预测", "关闭预测", "上下文调频", "弹出预测",
+    "编码显示", "原编码", "有声调", "无声调",
+    "简繁", "简体", "通繁", "港繁",
+]
+let panelElems = compactElems.filter { panelLabels.contains($0.accessibilityLabel ?? "") }
 expect(!panelElems.isEmpty, "expected visible panel elements at 390x300")
 for element in panelElems {
     let frame = element.accessibilityFrameInContainerSpace
@@ -233,14 +468,1448 @@ for element in panelElems {
     expect(frame.maxY <= 300.0 + 0.5,
            "VoiceOver frame for '\(element.accessibilityLabel ?? "")' extended past keyboardBottom (300): \(frame)")
 }
-let straddling = panelElems.first { $0.accessibilityLabel == "关闭预测" }!
-expect(abs(straddling.accessibilityFrameInContainerSpace.maxY - 300.0) < 0.5,
-       "straddling cell must be clipped flush to keyboardBottom (300): \(straddling.accessibilityFrameInContainerSpace)")
-// Touch below keyboardBottom() must not reach the clipped-out lower portion of the cell.
-expect(!view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 310)),
-       "touch below keyboardBottom must be ignored")
-// Touch inside the visible upper portion above keyboardBottom() still hits the panel.
-expect(view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 290)),
-       "touch inside visible clipped rect must still hit panel")
+let straddling = panelElems.first {
+    $0.accessibilityTraits.contains(.button)
+        && abs($0.accessibilityFrameInContainerSpace.maxY - 300.0) < 0.5
+}
+expect(straddling != nil, "expected a button straddling keyboardBottom (300)")
+if let straddling {
+    let f = straddling.accessibilityFrameInContainerSpace
+    // Touch below keyboardBottom() must not reach the clipped-out lower portion of the cell.
+    expect(!view.beginAuxiliaryTouch(at: CGPoint(x: f.midX, y: 310)),
+           "touch below keyboardBottom must be ignored")
+    // Touch inside the visible upper portion above keyboardBottom() still hits the panel.
+    expect(view.beginAuxiliaryTouch(at: CGPoint(x: f.midX, y: min(f.midY, 295))),
+           "touch inside visible clipped rect must still hit panel")
+}
+
+// =========================================================================
+// 4. Language toolbar key: single current-state character, icon width,
+//    no selected state, VoiceOver label/hint, and unclipped emoji button.
+// =========================================================================
+do {
+    var cfg = config
+    cfg.keyboardHeightDp = 238
+    cfg.candidateBarHeightDp = 50
+    cfg.verticalGapDp = 6
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: zhState)
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.layoutSubviews()
+    let zhElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let rimeBtn = zhElems.first(where: { $0.accessibilityLabel == "Rime" }),
+          let langZh = zhElems.first(where: { $0.accessibilityLabel == "中文" }),
+          let emojiBtn = zhElems.first(where: { $0.accessibilityLabel == "Emoji" }) else {
+        fail("expected Rime, 中文, and Emoji toolbar buttons in Chinese mode")
+    }
+    expect(langZh.accessibilityHint == "点按切换到英文", "Chinese mode language hint must prompt switch to English")
+    expect(!langZh.accessibilityTraits.contains(.selected), "language toggle must not have selected look in Chinese mode")
+    expectNear(langZh.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "language key must have the same width as other toolbar icon keys")
+    expectNear(emojiBtn.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "emoji key must not be cut off at 390pt")
+
+    var enState = KeyTaoImeState.empty
+    enState.asciiMode = true
+    kb.update(state: enState)
+    kb.layoutSubviews()
+    let enElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let langEn = enElems.first(where: { $0.accessibilityLabel == "英文" }) else {
+        fail("expected 英文 toolbar button in English mode")
+    }
+    expect(langEn.accessibilityHint == "点按切换到中文", "English mode language hint must prompt switch to Chinese")
+    expect(!langEn.accessibilityTraits.contains(.selected), "language toggle must not have selected look in English mode")
+    expectNear(langEn.accessibilityFrameInContainerSpace.width, rimeBtn.accessibilityFrameInContainerSpace.width,
+               "English language key must have the same width as other toolbar icon keys")
+    expect(enElems.allSatisfy { ($0.accessibilityLabel ?? "") != "En" }, "En must not appear on language toolbar button")
+
+    // Mode key inside keyboard layout also exposes 中文/英文 + switch hint.
+    var modeRows = KeyTaoIOSImeConfig.fallback.rows
+    modeRows[3][0] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.05,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: nil, fallbackValue: nil)
+    )
+    var modeCfg = cfg
+    modeCfg.rows = modeRows
+    modeCfg.asciiRows = modeRows
+    let modeKb = KeyTaoIOSKeyboardView(engine: engine, config: modeCfg, theme: theme, state: zhState)
+    modeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    modeKb.layoutSubviews()
+    let modeZhKey = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "中文" }
+    expect(modeZhKey?.accessibilityHint == "点按切换到英文", "layout mode key reports 中文 and switch hint")
+    modeKb.update(state: enState)
+    modeKb.layoutSubviews()
+    let modeEnKey = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "英文" }
+    expect(modeEnKey?.accessibilityHint == "点按切换到中文", "layout mode key reports 英文 and switch hint in English mode")
+
+    // Review check (b): unlabelled mode key with value "chinese" / "english" shows its own fixed value
+    // regardless of current state; only without a value follows the current state.
+    var fixedModeRows = KeyTaoIOSImeConfig.fallback.rows
+    fixedModeRows[3][0] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "chinese", fallbackValue: nil)
+    )
+    fixedModeRows[3][1] = KeyTaoKeySpec(
+        label: "",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "english", fallbackValue: nil)
+    )
+    var fixedModeCfg = cfg
+    fixedModeCfg.rows = fixedModeRows
+    fixedModeCfg.asciiRows = fixedModeRows
+    let fixedModeKb = KeyTaoIOSKeyboardView(engine: engine, config: fixedModeCfg, theme: theme, state: zhState)
+    fixedModeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    fixedModeKb.layoutSubviews()
+    for stateInMode in [zhState, enState] {
+        fixedModeKb.update(state: stateInMode)
+        fixedModeKb.layoutSubviews()
+        let elems = (fixedModeKb.accessibilityElements ?? [])
+            .compactMap { $0 as? UIAccessibilityElement }
+            .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+        let zhFixed = elems.first { $0.accessibilityLabel == "中文" }
+        let enFixed = elems.first { $0.accessibilityLabel == "英文" }
+        expect(zhFixed != nil && zhFixed?.accessibilityHint == nil,
+               "fixed chinese mode key keeps 中文 label (no toggle hint) in asciiMode=\(stateInMode.asciiMode)")
+        expect(enFixed != nil && enFixed?.accessibilityHint == nil,
+               "fixed english mode key keeps 英文 label (no toggle hint) in asciiMode=\(stateInMode.asciiMode)")
+    }
+}
+
+// =========================================================================
+// 5. Step 2: unified emoji & symbol browse page + unified search on real view
+// =========================================================================
+do {
+    KeyTaoIOSKeywordStore.shared.overrideForTesting(
+        emoji: [
+            "😂": ["笑哭", "smile", "laugh"],
+            "😀": ["笑脸", "smile", "grin"],
+            "⭐": ["星星", "星", "star"],
+        ],
+        symbol: [
+            "→": ["右箭头", "箭头", "arrow"],
+            "★": ["星号", "星", "star"],
+            "☺": ["笑脸符号", "smile"],
+        ]
+    )
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+
+    var cfg = config
+    cfg.keyboardHeightDp = 238
+    cfg.candidateBarHeightDp = 50
+    cfg.verticalGapDp = 6
+    cfg.horizontalGapDp = 4
+    cfg.symbolRows = [
+        [
+            KeyTaoKeySpec(label: "中文", action: kbMode("symbols")),
+            KeyTaoKeySpec(label: "英文", action: kbMode("symbols_en")),
+            KeyTaoKeySpec(label: "颜文", action: kbMode("symbols_kaomoji")),
+            KeyTaoKeySpec(label: "Emoji", action: kbMode("emoji:last")),
+        ],
+        [
+            KeyTaoKeySpec(label: "→", value: "→", action: .directInput("→")),
+            KeyTaoKeySpec(label: "", value: "", action: .directInput("")),
+            KeyTaoKeySpec(label: "★", value: "★", action: .directInput("★")),
+            KeyTaoKeySpec(label: "☺", value: "☺", action: .directInput("☺")),
+        ],
+        [
+            KeyTaoKeySpec(label: "返回", action: kbMode("back")),
+        ],
+    ]
+    cfg.customRows["symbols_kaomoji"] = [
+        cfg.symbolRows[0],
+        [
+            KeyTaoKeySpec(label: "(^_^)", value: "(^_^)", action: .directInput("(^_^)")),
+            KeyTaoKeySpec(label: "ʕ•ᴥ•ʔ", value: "ʕ•ᴥ•ʔ", action: .directInput("ʕ•ᴥ•ʔ")),
+        ],
+        cfg.symbolRows[2],
+    ]
+    cfg.customRows["symbols_emoji_face"] = [
+        [
+            KeyTaoKeySpec(label: "最近", action: kbMode("symbols_emoji_recent")),
+            KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+            KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        ],
+        [
+            KeyTaoKeySpec(label: "😂", value: "😂", action: .directInput("😂")),
+            KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀")),
+            KeyTaoKeySpec(label: "⭐", value: "⭐", action: .directInput("⭐")),
+        ],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    cfg.customRows["symbols_emoji_hand"] = [
+        cfg.customRows["symbols_emoji_face"]![0],
+        [KeyTaoKeySpec(label: "👍", value: "👍", action: .directInput("👍"))],
+        cfg.customRows["symbols_emoji_face"]![2],
+    ]
+
+    let spy = SpyDelegate()
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: zhState)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.setRecentCharactersForTesting(emojis: ["😂"], symbols: ["→"])
+
+    // Open emoji page via legacy symbols_emoji_recent -> redirects to symbols_emoji_face, no "最近" tab
+    kb.setLayer("symbols_emoji_recent")
+    kb.layoutSubviews()
+    let emojiElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(emojiElems.allSatisfy { $0.accessibilityLabel != "最近" }, "separate 最近 tab must be removed")
+    let faceTab = emojiElems.first { $0.accessibilityLabel == "表情" && $0.accessibilityFrameInContainerSpace.minY < 50 }
+    expect(faceTab?.accessibilityTraits.contains(.selected) == true, "active emoji tab reports selected")
+    let emojiSeg = emojiElems.first { $0.accessibilityLabel == "表情" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    let symSeg = emojiElems.first { $0.accessibilityLabel == "符号" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    expect(emojiSeg?.accessibilityTraits.contains(.selected) == true, "表情 segment reports selected on emoji page")
+    expect(symSeg?.accessibilityTraits.contains(.selected) == false, "符号 segment not selected on emoji page")
+    let smileCell = emojiElems.first { $0.accessibilityLabel == "笑哭" }
+    expect(smileCell != nil, "emoji cell exposes first keyword as VoiceOver label")
+
+    // Switch to symbols page -> Emoji tab filtered out since footer has segment, kaomoji uses 4 wide cols
+    kb.setLayer("symbols")
+    kb.layoutSubviews()
+    let symElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(symElems.allSatisfy { $0.accessibilityLabel != "Emoji" }, "Emoji tab removed from symbol header when segment exists")
+    let arrowCell = symElems.first { $0.accessibilityLabel == "右箭头" }
+    expect(arrowCell != nil, "symbol cell exposes first keyword as VoiceOver label")
+    let symFooterSeg = symElems.first { $0.accessibilityLabel == "符号" && $0.accessibilityFrameInContainerSpace.minY > 200 }
+    expect(symFooterSeg?.accessibilityTraits.contains(.selected) == true, "符号 segment reports selected on symbol page")
+
+    kb.setLayer("symbols_kaomoji")
+    kb.layoutSubviews()
+    let kaoElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let kaoCell = kaoElems.first { $0.accessibilityLabel == "(^_^)" }
+    expect(kaoCell != nil, "kaomoji cell visible")
+    if let kaoCell {
+        expectNear(kaoCell.accessibilityFrameInContainerSpace.width, (390 - 12) / 4.0, "kaomoji cell uses 4-column width")
+    }
+
+    // Open unified search from symbols_kaomoji
+    kb.beginSearch()
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288 + kb.emojiSearchExtraHeight)
+    kb.layoutSubviews()
+    expect(kb.isEmojiSearching, "search is active")
+    expect(!kb.isSearchEnglish, "search starts in keyboard Chinese mode")
+    let searchEmptyElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let searchField = searchEmptyElems.first { $0.accessibilityTraits.contains(.searchField) }
+    expect(searchField != nil, "search field exposes .searchField trait")
+
+    // Toggle language during Chinese composition -> drops composition, keeps query, switches to English
+    _ = kb.appendEmojiSearchText("星")
+    var composing = zhState
+    composing.preedit = "xing"
+    composing.candidatePanel.preedit = "xing"
+    composing.candidatePanel.candidates = [
+        KeyTaoPanelCandidate(index: 0, label: "1", text: "星", comment: nil, selected: true),
+        KeyTaoPanelCandidate(index: 1, label: "2", text: "行", comment: nil, selected: false),
+    ]
+    kb.update(state: composing)
+    kb.layoutSubviews()
+    kb.toggleSearchLanguage()
+    expect(kb.isSearchEnglish, "search toggled to English")
+    expect(kb.searchQueryText == "星", "toggling search language keeps existing query")
+    expect(spy.searchLanguageChanges.last?.english == true && spy.searchLanguageChanges.last?.dropComposition == true,
+           "toggling language with open composition drops preedit")
+
+    // Search English "smile" -> finds both emoji and symbol results; tapping commits and keeps search open
+    kb.update(state: zhState)
+    kb.setSearchQueryForTesting("smile")
+    kb.layoutSubviews()
+    let smileSearchElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(smileSearchElems.contains(where: { $0.accessibilityLabel == "笑哭" }), "English query finds matching emoji")
+    expect(smileSearchElems.contains(where: { $0.accessibilityLabel == "笑脸符号" }), "English query finds matching symbol")
+    if let symResult = smileSearchElems.first(where: { $0.accessibilityLabel == "笑脸符号" }) {
+        expect(symResult.accessibilityActivate(), "tapping search result activates")
+        expect(spy.committedSearchResults == ["☺"], "search result commits to host app")
+        expect(kb.isEmojiSearching, "search stays open after tapping result")
+        expect(kb.currentRecentSymbols.first == "☺", "tapped symbol recorded at front of recent symbols")
+    }
+
+    // End search -> restores origin layer and restores original Chinese keyboard mode
+    kb.endSearch()
+    expect(!kb.isEmojiSearching, "endSearch closes search")
+    expect(spy.searchEndRestores.last == false, "endSearch restores original Chinese keyboard mode")
+    let restoredElems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(restoredElems.contains(where: { $0.accessibilityLabel == "(^_^)" }), "endSearch returns to origin kaomoji tab")
+
+    // Plain tabless symbol layer stays ordinary Contract A rows with toolbar
+    var plainCfg = config
+    plainCfg.symbolRows = [
+        [KeyTaoKeySpec(label: "【", value: "【"), KeyTaoKeySpec(label: "】", value: "】")],
+        [KeyTaoKeySpec(label: "，", value: "，"), KeyTaoKeySpec(label: "。", value: "。")],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let plainKb = KeyTaoIOSKeyboardView(engine: engine, config: plainCfg, theme: theme, state: zhState)
+    plainKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    plainKb.setLayer("symbols")
+    plainKb.layoutSubviews()
+    let plainElems = (plainKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(plainElems.contains(where: { $0.accessibilityLabel == "Rime" }), "plain tabless symbol layer keeps toolbar under Contract A")
+}
+
+// =========================================================================
+// 6. Section G: Edit actions use Tabler icon font across all draw paths
+//    and toolbar buttons; emoji/symbol typed entries and words stay text.
+// =========================================================================
+do {
+    let baseFont = UIFont.systemFont(ofSize: 18)
+    // Hint path with VS16 emoji variation selector (✂️) and cut look-alikes (✁, ✄)
+    for raw in ["✂️", "✂\u{FE0E}", "✁", "✄", "☑️", "❐", "▣"] {
+        let resolvedHint = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: true,
+            isEditAction: false
+        )
+        expect(resolvedHint.font.fontName == "KeyTaoIcons", "hint '\(raw)' must resolve to KeyTaoIcons font")
+        expect(!resolvedHint.text.unicodeScalars.contains { $0.value == 0xFE0F || $0.value == 0xFE0E },
+               "hint '\(raw)' must strip variation selector to avoid emoji fallback")
+
+        // Press bubble / long-press popup / edit key label path
+        let resolvedEdit = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: true
+        )
+        expect(resolvedEdit.font.fontName == "KeyTaoIcons", "edit bubble/popup '\(raw)' must resolve to KeyTaoIcons font")
+        if raw.contains("✂") || raw == "✁" || raw == "✄" {
+            expect(resolvedEdit.text == "\u{2702}", "cut sign '\(raw)' must normalize to U+2702")
+        }
+
+        // Typed emoji/symbol entry path (NOT hint/slot, NOT edit action) stays system font
+        let typedEntry = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: false
+        )
+        expect(typedEntry.font.fontName != "KeyTaoIcons", "typed entry '\(raw)' must keep system font")
+        expect(typedEntry.text == raw, "typed entry '\(raw)' must preserve original text")
+    }
+
+    // Rule 4: words stay words even on edit actions
+    for word in ["全选", "复制", "剪切", "粘贴"] {
+        let resolved = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            word,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: true
+        )
+        expect(resolved.font.fontName != "KeyTaoIcons", "edit word '\(word)' must keep text font")
+        expect(resolved.text == word, "edit word '\(word)' must stay intact")
+    }
+
+    // Rule 3: toolbar buttons for the 6 edit actions show icons with icon width & Chinese VoiceOver labels;
+    // own labels and other edit actions keep their words.
+    var tbCfg = config
+    tbCfg.keyboardHeightDp = 238
+    tbCfg.candidateBarHeightDp = 50
+    tbCfg.toolbarButtons = [
+        KeyTaoToolbarButtonSpec(id: "tb_undo", label: "", action: .edit("undo")),
+        KeyTaoToolbarButtonSpec(id: "tb_redo", label: "", action: .edit("redo")),
+        KeyTaoToolbarButtonSpec(id: "tb_selectAll", label: "", action: .edit("selectAll")),
+        KeyTaoToolbarButtonSpec(id: "tb_copy", label: "", action: .edit("copy")),
+        KeyTaoToolbarButtonSpec(id: "tb_cut", label: "", action: .edit("cut")),
+        KeyTaoToolbarButtonSpec(id: "tb_paste", label: "", action: .edit("paste")),
+    ]
+    let tbKb = KeyTaoIOSKeyboardView(engine: engine, config: tbCfg, theme: theme, state: .empty)
+    tbKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    tbKb.layoutSubviews()
+    let tbElems = (tbKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let expectedLabels = ["撤销", "重做", "全选", "复制", "剪切", "粘贴"]
+    var widths: [CGFloat] = []
+    for label in expectedLabels {
+        guard let btn = tbElems.first(where: { $0.accessibilityLabel == label && $0.accessibilityFrameInContainerSpace.minY < 50 }) else {
+            fail("expected toolbar edit button with VoiceOver label '\(label)'")
+        }
+        widths.append(btn.accessibilityFrameInContainerSpace.width)
+    }
+    for w in widths {
+        expectNear(w, widths[0], "all six edit toolbar icon buttons must share the same icon key width")
+    }
+
+    // Own label keeps its word (wider than icon button); other edit action keeps its word.
+    var customLabelCfg = config
+    customLabelCfg.toolbarButtons = [
+        KeyTaoToolbarButtonSpec(id: "tb_undo", label: "", action: .edit("undo")),
+        KeyTaoToolbarButtonSpec(id: "tb_custom_paste", label: "自定粘贴", action: .edit("paste")),
+        KeyTaoToolbarButtonSpec(id: "tb_home", label: "", action: .edit("lineStart")),
+    ]
+    let customKb = KeyTaoIOSKeyboardView(engine: engine, config: customLabelCfg, theme: theme, state: .empty)
+    customKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    customKb.layoutSubviews()
+    let customElems = (customKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let undoBtn = customElems.first(where: { $0.accessibilityLabel == "撤销" }),
+          let ownLabelBtn = customElems.first(where: { $0.accessibilityLabel == "自定粘贴" }),
+          let homeBtn = customElems.first(where: { $0.accessibilityLabel == "行首" }) else {
+        fail("expected undo, custom paste, and lineStart toolbar buttons")
+    }
+    expect(ownLabelBtn.accessibilityFrameInContainerSpace.width > undoBtn.accessibilityFrameInContainerSpace.width + 5,
+           "button with own label must keep its word width instead of collapsing to icon width")
+    expect(homeBtn.accessibilityFrameInContainerSpace.width >= undoBtn.accessibilityFrameInContainerSpace.width,
+           "other edit action keeps word label")
+}
+
+// =========================================================================
+// 7. Review round 1 (1): Taps between keys, blanks, outer margins, startOffset,
+//    and browse-grid margins/divider all commit; sliding away cancels.
+// =========================================================================
+do {
+    var gapRows = KeyTaoIOSImeConfig.fallback.rows
+    gapRows[1][4].gapRight = 1.0
+    var cfg = config
+    cfg.rows = gapRows
+    cfg.horizontalGapDp = 6
+    cfg.verticalGapDp = 20
+    cfg.outerInsetDp = 10
+    cfg.keyboardHeightDp = 280
+    cfg.candidateBarHeightDp = 50
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    kb.layoutSubviews()
+    let keys = (kb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+    func rect(_ label: String) -> CGRect {
+        keys.first { $0.accessibilityLabel == label }!.accessibilityFrameInContainerSpace
+    }
+    let q = rect("q")
+    let w = rect("w")
+    let p = rect("p")
+    let a = rect("a")
+    let g = rect("g")
+    let h = rect("h")
+
+    var ts: TimeInterval = 10.0
+    func tapAt(_ pt: CGPoint) -> String? {
+        spy.triggeredCommands.removeAll()
+        ts += 1.0
+        kb.tapForTesting(at: pt, timestamp: ts)
+        return spy.triggeredCommands.last?.value
+    }
+
+    // Column gap between q and w
+    expect(tapAt(CGPoint(x: q.maxX + 1.5, y: q.midY)) == "q", "tap in left half of column gap commits q")
+    expect(tapAt(CGPoint(x: w.minX - 1.5, y: q.midY)) == "w", "tap in right half of column gap commits w")
+    // Row gap between q and a
+    expect(tapAt(CGPoint(x: q.midX, y: q.maxY + 3)) == "q", "tap in top half of row gap commits q")
+    expect(tapAt(CGPoint(x: a.midX, y: a.minY - 3)) == "a", "tap in bottom half of row gap commits a")
+    // Outer margins (left of q, right of p)
+    expect(tapAt(CGPoint(x: 2, y: q.midY)) == "q", "tap in left outer margin commits q")
+    expect(tapAt(CGPoint(x: 388, y: p.midY)) == "p", "tap in right outer margin commits p")
+    // startOffset above row 0 when G=20 (q.minY > 50)
+    expect(q.minY > 55, "G=20 has positive startOffset above row 0")
+    expect(tapAt(CGPoint(x: q.midX, y: 52)) == "q", "tap in startOffset above row 0 commits q")
+    // gapRight blank between g and h (wider than slop)
+    let blankLeft = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.25, y: g.midY)
+    let blankRight = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.75, y: g.midY)
+    expect(tapAt(blankLeft) == "g", "tap in left half of gapRight blank commits g")
+    expect(tapAt(blankRight) == "h", "tap in right half of gapRight blank commits h")
+
+    // Sliding off the keyboard cancels
+    spy.triggeredCommands.removeAll()
+    ts += 1.0
+    let slideTok = NSObject()
+    let slideID = ObjectIdentifier(slideTok)
+    kb.touchDownForTesting(id: slideID, at: CGPoint(x: q.midX, y: q.midY), timestamp: ts)
+    kb.touchMoveForTesting(id: slideID, at: CGPoint(x: -40, y: q.midY))
+    kb.touchUpForTesting(id: slideID, at: CGPoint(x: -40, y: q.midY), timestamp: ts + 0.05)
+    expect(spy.triggeredCommands.isEmpty, "sliding left off keyboard must cancel tap")
+
+    // Browse page grid: outer margin and divider margin taps commit nearest browse cell
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    let emojiHeader = [
+        KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+        KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        KeyTaoKeySpec(label: "动物", action: kbMode("symbols_emoji_animal")),
+        KeyTaoKeySpec(label: "食物", action: kbMode("symbols_emoji_food")),
+    ]
+    let manyEmojis = (0..<48).map { i in
+        let e = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱"][i % 8]
+        return KeyTaoKeySpec(label: e, value: e, action: .directInput(e))
+    }
+    var browseCfg = config
+    browseCfg.keyboardHeightDp = 238
+    browseCfg.candidateBarHeightDp = 50
+    browseCfg.verticalGapDp = 6
+    browseCfg.outerInsetDp = 12
+    browseCfg.customRows["symbols_emoji_face"] = [emojiHeader, manyEmojis, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_hand"] = [emojiHeader, [KeyTaoKeySpec(label: "👍", value: "👍", action: .directInput("👍"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_animal"] = [emojiHeader, [KeyTaoKeySpec(label: "🐱", value: "🐱", action: .directInput("🐱"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_food"] = [emojiHeader, [KeyTaoKeySpec(label: "🍎", value: "🍎", action: .directInput("🍎"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    let browseSpy = SpyDelegate()
+    let browseKb = KeyTaoIOSKeyboardView(engine: engine, config: browseCfg, theme: theme, state: .empty)
+    browseKb.delegate = browseSpy
+    browseKb.setRecentCharactersForTesting(emojis: ["😀", "😎"], symbols: [])
+    browseKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    browseKb.setLayer("symbols_emoji_face")
+    browseKb.layoutSubviews()
+    let browseElems = (browseKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let bodyCells = browseElems.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+    expect(!bodyCells.isEmpty, "browse page must expose body cells")
+    let firstCell = bodyCells[0]
+    browseSpy.triggeredCommands.removeAll()
+    browseKb.tapForTesting(at: CGPoint(x: 2, y: firstCell.accessibilityFrameInContainerSpace.midY), timestamp: 20.0)
+    expect(!browseSpy.triggeredCommands.isEmpty, "tap in browse-grid outer left margin must commit nearest cell")
+    // Divider sits between recent row (y=70..112) and main grid (y=121..); tap right on divider y=116
+    browseSpy.triggeredCommands.removeAll()
+    browseKb.tapForTesting(at: CGPoint(x: 50, y: firstCell.accessibilityFrameInContainerSpace.maxY + 4), timestamp: 21.0)
+    expect(!browseSpy.triggeredCommands.isEmpty, "tap on browse-grid divider margin must commit nearest cell")
+
+    // Review round 1 (2): Browse page header taps above/below middle tab go to that tab, never Back/Search
+    let tabElems = browseElems
+        .filter { $0.accessibilityFrameInContainerSpace.minY < 50 && $0.accessibilityLabel != "返回" && $0.accessibilityLabel != "搜索" }
+        .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+    expect(tabElems.count >= 3, "emoji browse page has at least 3 visible tabs")
+    let middleTab = tabElems[tabElems.count / 2]
+    let midX = middleTab.accessibilityFrameInContainerSpace.midX
+    let belowMidTab = CGPoint(x: midX, y: middleTab.accessibilityFrameInContainerSpace.maxY + 3)
+    let aboveMidTab = CGPoint(x: midX, y: max(1, middleTab.accessibilityFrameInContainerSpace.minY - 3))
+    expect(browseKb.hitKeyLabel(at: belowMidTab) == middleTab.accessibilityLabel,
+           "tap below middle tab must hit that tab, got \(browseKb.hitKeyLabel(at: belowMidTab) ?? "nil")")
+    expect(browseKb.hitKeyLabel(at: aboveMidTab) == middleTab.accessibilityLabel,
+           "tap above middle tab must hit that tab, got \(browseKb.hitKeyLabel(at: aboveMidTab) ?? "nil")")
+    // Actually tapping below the middle tab switches to it instead of closing page or opening search
+    browseKb.tapForTesting(at: belowMidTab, timestamp: 22.0)
+    expect(!browseKb.isEmojiSearching, "tapping below middle tab must not open Search")
+    expect(browseKb.hitKeyLabel(at: CGPoint(x: 20, y: 25)) == "返回", "tapping below middle tab must not close browse page")
+}
+
+// =========================================================================
+// 8. Review round 1 (3): Unified Search has zero dead bands at any G (0..20)
+//    and barHeight (36, 50).
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    for barH in [36, 50] as [CGFloat] {
+        for gap in [0, 6, 12, 20] as [CGFloat] {
+            var sCfg = config
+            sCfg.candidateBarHeightDp = barH
+            sCfg.verticalGapDp = gap
+            sCfg.outerInsetDp = 8
+            sCfg.keyboardHeightDp = 238
+            sCfg.customRows["symbols_emoji_face"] = [
+                [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+                 KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+                [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+                [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+            ]
+            let spy = SpyDelegate()
+            let kb = KeyTaoIOSKeyboardView(engine: engine, config: sCfg, theme: theme, state: .empty)
+            kb.delegate = spy
+            kb.setRecentCharactersForTesting(emojis: ["😀", "😂", "❤️", "🔥", "⭐", "🐱", "🐶", "🎉"], symbols: ["→", "★"])
+            kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + barH + 44 + gap)
+            kb.setLayer("symbols_emoji_face")
+            kb.beginSearch()
+            kb.layoutSubviews()
+
+            let iy = min(max(theme.mobile.keyboard.keyInsetY ?? 0, 0), 4)
+            let rowLayout = KeyTaoIOSKeyboardSizing.rowLayout(
+                availableHeight: 238,
+                rowCount: sCfg.rows.count,
+                verticalGap: gap,
+                barHeight: barH,
+                includeStartOffset: false,
+                keyInsetY: iy
+            )
+            let row1 = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: barH, verticalGap: rowLayout.verticalGap, keyInsetY: iy)
+            let row1H = max(30, row1.itemHeight)
+            let row1Top = max(0, min(row1.itemTop, (barH - row1H) / 2))
+            let row1Bottom = row1Top + row1H
+            let row2Top = max(barH, row1Bottom + gap)
+            let row2Bottom = row2Top + 44
+            let row1Mid = (row1Bottom + row2Top) / 2
+            let row2Mid = (row2Bottom + row2Bottom + gap) / 2
+
+            // Exhaustive vertical sweep across Row 2 + Letters: zero dead bands
+            for y in stride(from: row1Mid + 0.5, to: kb.bounds.height - 0.5, by: 1.5) {
+                for x in [2.0, 100.0, 388.0] as [CGFloat] {
+                    expect(kb.hitKeyLabel(at: CGPoint(x: x, y: y)) != nil,
+                           "search point (\(x), \(y)) must not be a dead zone (bar=\(barH) G=\(gap))")
+                }
+            }
+            // Row 2 band: side margins + above/below half gaps hit a search result
+            for pt in [
+                CGPoint(x: 2, y: row2Top + 22),
+                CGPoint(x: 388, y: row2Top + 22),
+                CGPoint(x: 100, y: row1Mid + 0.5),
+                CGPoint(x: 100, y: row2Mid - 0.5),
+            ] {
+                let hit = kb.hitKeyLabel(at: pt)
+                expect(hit != nil && ["😀", "😂", "❤️", "🔥", "⭐", "🐱", "🐶", "🎉", "→", "★"].contains(hit!),
+                       "search row 2 point \(pt) must hit a search result, got \(hit ?? "nil") (bar=\(barH) G=\(gap))")
+            }
+            // Letters band: half gap directly above letter row 0 hits a letter key
+            let aboveLetters = CGPoint(x: 50, y: row2Mid + 0.5)
+            expect(kb.hitKeyLabel(at: aboveLetters) != nil,
+                   "search half-gap above letters \(aboveLetters) must hit letter key (bar=\(barH) G=\(gap))")
+            // Row 1 band: tapping above Back button (y=1) or in upper half-gap below Back closes search
+            let backGapPt = CGPoint(x: 15, y: max(1, row1Mid - 0.5))
+            kb.tapForTesting(at: backGapPt, timestamp: 30.0 + Double(gap))
+            expect(!kb.isEmojiSearching,
+                   "tapping upper half-gap below Back (\(backGapPt)) must activate Back (bar=\(barH) G=\(gap))")
+        }
+    }
+}
+
+// =========================================================================
+// 9. Review round 1 (4): Keyword store is lazy (0 work on normal typing),
+//    typing before load finishes populates results on completion, and
+//    releaseCaches / hiding frees everything; open page reloads on use.
+// =========================================================================
+do {
+    KeyTaoIOSKeywordStore.shared.release()
+    var loaderCalls = 0
+    let gate = DispatchSemaphore(value: 0)
+    KeyTaoIOSKeywordStore.shared.loaderOverrideForTesting = {
+        loaderCalls += 1
+        gate.wait()
+        return KeyTaoIOSKeywordStore.Snapshot(
+            baseEmojiIndex: KeyTaoCharacterSearchIndex(orderedEntries: [("🐱", ["猫", "cat"]), ("⭐", ["星星", "star"])]),
+            baseSymbolIndex: KeyTaoCharacterSearchIndex(orderedEntries: [("→", ["箭头", "arrow"])])
+        )
+    }
+    defer {
+        KeyTaoIOSKeywordStore.shared.loaderOverrideForTesting = nil
+        KeyTaoIOSKeywordStore.shared.release()
+    }
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    var memCfg = config
+    memCfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: memCfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    kb.layoutSubviews()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded && !KeyTaoIOSKeywordStore.shared.isLoading && loaderCalls == 0,
+           "normal typing on letters must not load keyword store")
+
+    // Open search and type before background load finishes
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.setSearchQueryForTesting("猫")
+    kb.layoutSubviews()
+    expect(KeyTaoIOSKeywordStore.shared.isLoading, "opening emoji/search triggers background keyword load")
+
+    // Unblock background load and pump main runloop -> results appear automatically
+    gate.signal()
+    let deadline = Date(timeIntervalSinceNow: 2.0)
+    while !KeyTaoIOSKeywordStore.shared.isLoaded && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(KeyTaoIOSKeywordStore.shared.isLoaded, "keyword store finished loading in background")
+    let elemsAfterLoad = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(elemsAfterLoad.contains(where: { $0.accessibilityLabel == "猫" }),
+           "typing before keywords loaded must populate search result as soon as load finishes")
+
+    // Memory warning (releaseCaches) frees everything
+    kb.releaseCaches()
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded, "releaseCaches must free keyword store")
+
+    // Open search page reloads on next search update
+    gate.signal()
+    kb.setSearchQueryForTesting("star")
+    let deadline2 = Date(timeIntervalSinceNow: 2.0)
+    while !KeyTaoIOSKeywordStore.shared.isLoaded && Date() < deadline2 {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(KeyTaoIOSKeywordStore.shared.isLoaded, "open search page must reload keywords after memory warning")
+    let elemsReloaded = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    expect(elemsReloaded.contains(where: { $0.accessibilityLabel == "星星" }),
+           "reloaded search must find matching result")
+
+    // Hiding keyboard (releaseKeywordCaches) frees everything
+    kb.releaseKeywordCaches()
+    expect(!KeyTaoIOSKeywordStore.shared.isLoaded, "releaseKeywordCaches must free keyword store")
+}
+
+// =========================================================================
+// 10. Review round 1 (5, 6, 7, 8):
+//     (5) Layout mode key during Search toggles search language like Row 1
+//     (6) Host text gate during Search: tapped result reaches fake proxy once;
+//         deleteBefore inline correction, 顶功, edit actions, line break,
+//         marked text, cursor slide never touch fake proxy
+//     (7) Return in Search without composition does nothing (no \n in query)
+//     (8) Controller sets learningEnabled=false on bypassesRime/sensitive fields
+// =========================================================================
+do {
+    final class RecordingTextDocumentProxy: NSObject, UITextDocumentProxy {
+        var documentContextBeforeInput: String? = "原文吃反"
+        var documentContextAfterInput: String? = "后文"
+        var selectedText: String? = nil
+        var documentInputMode: UITextInputMode? = nil
+        var documentIdentifier: UUID = UUID()
+        var hasText: Bool { !(documentContextBeforeInput ?? "").isEmpty }
+        var keyboardType: UIKeyboardType = .default
+        var returnKeyType: UIReturnKeyType = .default
+        var autocapitalizationType: UITextAutocapitalizationType = .sentences
+        var isSecureTextEntry: Bool = false
+
+        var insertedTexts: [String] = []
+        var deleteBackwardCount = 0
+        var markedCalls: [(String?, NSRange)] = []
+        var unmarkCount = 0
+        var adjustOffsets: [Int] = []
+
+        var mutationCount: Int {
+            insertedTexts.count + deleteBackwardCount + markedCalls.count + unmarkCount + adjustOffsets.count
+        }
+
+        func resetLog() {
+            insertedTexts.removeAll()
+            deleteBackwardCount = 0
+            markedCalls.removeAll()
+            unmarkCount = 0
+            adjustOffsets.removeAll()
+        }
+
+        func insertText(_ text: String) {
+            insertedTexts.append(text)
+            documentContextBeforeInput = (documentContextBeforeInput ?? "") + text
+        }
+
+        func deleteBackward() {
+            deleteBackwardCount += 1
+            if var before = documentContextBeforeInput, !before.isEmpty {
+                before.removeLast()
+                documentContextBeforeInput = before
+            }
+        }
+
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+            markedCalls.append((markedText, selectedRange))
+        }
+
+        func unmarkText() {
+            unmarkCount += 1
+        }
+
+        func adjustTextPosition(byCharacterOffset offset: Int) {
+            adjustOffsets.append(offset)
+        }
+    }
+
+    final class TestController: KeyTaoKeyboardViewController {
+        let fakeProxy: RecordingTextDocumentProxy
+        init(proxy: RecordingTextDocumentProxy) {
+            self.fakeProxy = proxy
+            super.init(nibName: nil, bundle: nil)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override var textDocumentProxy: UITextDocumentProxy { fakeProxy }
+    }
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+
+    // (5) Layout mode key during Search toggles search language identically to Row 1
+    var modeRows = KeyTaoIOSImeConfig.fallback.rows
+    modeRows[3][0] = KeyTaoKeySpec(
+        label: "中/英",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "toggle", fallbackValue: nil)
+    )
+    var searchCfg = config
+    searchCfg.rows = modeRows
+    searchCfg.asciiRows = modeRows
+    searchCfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+
+    let spy = SpyDelegate()
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let modeKb = KeyTaoIOSKeyboardView(engine: engine, config: searchCfg, theme: theme, state: zhState)
+    modeKb.delegate = spy
+    modeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    modeKb.setLayer("symbols_emoji_face")
+    modeKb.beginSearch()
+    modeKb.layoutSubviews()
+    expect(!modeKb.isSearchEnglish, "search starts in Chinese")
+    let modeElem = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "中文" }!
+    spy.triggeredCommands.removeAll()
+    spy.searchLanguageChanges.removeAll()
+    modeKb.tapForTesting(at: CGPoint(x: modeElem.accessibilityFrameInContainerSpace.midX,
+                                     y: modeElem.accessibilityFrameInContainerSpace.midY), timestamp: 50.0)
+    expect(modeKb.isSearchEnglish, "tapping layout mode key during search must switch searchSession to English")
+    expect(spy.searchLanguageChanges.count == 1 && spy.searchLanguageChanges[0].english == true,
+           "layout mode key during search must emit searchLanguageDidChange like Row 1 button")
+    expect(!spy.triggeredCommands.contains(where: { $0.type == KeyTaoCommandType.mode }),
+           "layout mode key during search must not forward raw mode command to controller handleMode")
+
+    // (6 & 7) Real controller + FakeTextDocumentProxy during Unified Search
+    let fakeProxy = RecordingTextDocumentProxy()
+    let controller = TestController(proxy: fakeProxy)
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: searchCfg, theme: theme, state: zhState)
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    controller.installKeyboardViewForTesting(kb)
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.setSearchQueryForTesting("吃反")
+    kb.layoutSubviews()
+    fakeProxy.resetLog()
+
+    // (6a) Inline correction with deleteBefore > 0 + replaceOriginal updates query, leaves proxy untouched
+    var correctionState = KeyTaoImeState.empty
+    correctionState.committed = "吃饭"
+    correctionState.deleteBefore = 2
+    correctionState.replaceOriginal = "吃反"
+    controller.applyStateForTesting(correctionState)
+    expect(fakeProxy.mutationCount == 0,
+           "inline correction with deleteBefore during search must not touch host proxy (mutations=\(fakeProxy.mutationCount))")
+    expect(kb.searchQueryText == "吃饭",
+           "inline correction with deleteBefore during search must update query to 吃饭, got '\(kb.searchQueryText)'")
+
+    // (6b) 顶功 state (committed + new preedit) appends to query, leaves proxy untouched (no marked text)
+    var dinggongState = KeyTaoImeState.empty
+    dinggongState.committed = "猫"
+    dinggongState.preedit = "mi"
+    dinggongState.cursor = 2
+    controller.applyStateForTesting(dinggongState)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fakeProxy.mutationCount == 0,
+           "顶功 commit + preedit during search must not touch host proxy (mutations=\(fakeProxy.mutationCount))")
+    expect(kb.searchQueryText == "吃饭猫",
+           "顶功 commit during search must append to query, got '\(kb.searchQueryText)'")
+
+    // Clear composition before testing Return without composition & edit actions
+    controller.setCurrentStateForTesting(.empty)
+    fakeProxy.resetLog()
+
+    // (7) Return in Search without composition does nothing (no newline in query, proxy untouched)
+    let beforeEnterQuery = kb.searchQueryText
+    controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    expect(kb.searchQueryText == beforeEnterQuery,
+           "Return in search without composition must not append newline to query (got '\(kb.searchQueryText)')")
+    expect(fakeProxy.mutationCount == 0,
+           "Return in search without composition must not touch host proxy")
+
+    // (6c) Edit actions & cursor slide during Search never touch host proxy
+    for verb in ["cursorLeft", "cursorRight", "cursorUp", "cursorDown", "lineStart", "lineEnd",
+                 "forwardDelete", "deleteWord", "undo", "redo", "cut", "copy", "tab", "insertPair"] {
+        controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.edit, value: verb, fallbackValue: "()"))
+    }
+    controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: nil))
+    expect(fakeProxy.mutationCount == 0,
+           "edit actions and cursor slide during search must leave host proxy untouched (mutations=\(fakeProxy.mutationCount))")
+
+    // (6d) Tapped search RESULT reaches the fake proxy EXACTLY ONCE and keeps search open!
+    controller.keyboardView(kb, commitEmojiSearchResult: "🐱")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fakeProxy.insertedTexts == ["🐱"],
+           "tapped search result must arrive in host proxy exactly once, got \(fakeProxy.insertedTexts)")
+    expect(fakeProxy.deleteBackwardCount == 0 && fakeProxy.markedCalls.isEmpty && fakeProxy.unmarkCount == 0 && fakeProxy.adjustOffsets.isEmpty,
+           "tapped search result must only insert the result into host proxy")
+    expect(kb.isEmojiSearching, "tapping a search result must keep search open")
+
+    // (8) Controller sets learningEnabled=false on bypassesRime fields (e.g. numberPad, non-sensitive)
+    kb.endSearch()
+    kb.setRecentCharactersForTesting(emojis: [], symbols: [])
+    fakeProxy.isSecureTextEntry = false
+    fakeProxy.keyboardType = .numberPad
+    controller.applyHostTraitsForTesting()
+    expect(!kb.learningEnabled, "controller must disable learningEnabled on bypassesRime field (.numberPad)")
+    // Typing an emoji / symbol when learningEnabled is false must not store recents
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    let beforeRecents = kb.currentRecentEmojis
+    kb.setSearchQueryForTesting("")
+    // Simulate tapping search result through view command dispatch (rememberEmoji)
+    kb.setRecentCharactersForTesting(emojis: [], symbols: [])
+    kb.tapForTesting(at: CGPoint(x: 50, y: 120), timestamp: 60.0)
+    expect(kb.currentRecentEmojis == beforeRecents && kb.currentRecentEmojis.isEmpty,
+           "no recent emoji stored when learningEnabled is false")
+    // Returning to normal field re-enables learningEnabled
+    fakeProxy.keyboardType = .default
+    controller.applyHostTraitsForTesting()
+    expect(kb.learningEnabled, "controller must re-enable learningEnabled on normal text field")
+}
+
+// =========================================================================
+// 11. Review round 1 (9): AI panel disabled buttons use alpha=1 and >= 4.5:1
+//     text contrast in both light and dark themes.
+// =========================================================================
+do {
+    let darkThemePath = lightThemePath.replacingOccurrences(of: "default-ios-light.json", with: "default-ios-dark.json")
+    let darkTheme = try JSONDecoder().decode(KeyTaoImeTheme.self, from: Data(contentsOf: URL(fileURLWithPath: darkThemePath)))
+    func findButtons(in view: UIView) -> [UIButton] {
+        var result: [UIButton] = []
+        if let b = view as? UIButton { result.append(b) }
+        for sub in view.subviews { result.append(contentsOf: findButtons(in: sub)) }
+        return result
+    }
+    func rgbaOf(_ color: UIColor) -> KeyTaoRgba {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return KeyTaoRgba(
+            red: Int(max(0, min(255, (r * 255).rounded()))),
+            green: Int(max(0, min(255, (g * 255).rounded()))),
+            blue: Int(max(0, min(255, (b * 255).rounded()))),
+            alpha: Int(max(0, min(255, (a * 255).rounded())))
+        )
+    }
+    MainActor.assumeIsolated {
+        for (name, t) in [("light", theme), ("dark", darkTheme)] {
+            let panel = KeyTaoIOSAiPanel(
+                theme: t,
+                capture: { nil },
+                write: { _, _, _ in false },
+                hasFullAccess: { true },
+                modeChanged: {},
+                openSubscription: { _ in },
+                close: {}
+            )
+            panel.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+            panel.setPreviewStateForTesting(sourceText: "今天天气不错", resultText: nil, statusText: "请求失败")
+            panel.layoutIfNeeded()
+            let disabledButtons = findButtons(in: panel).filter { !$0.isEnabled }
+            expect(disabledButtons.count >= 3, "AI error panel (\(name)) must have disabled action buttons")
+            let panelBg = rgbaOf(panel.backgroundColor ?? .black)
+            for btn in disabledButtons {
+                expect(btn.alpha == 1.0, "AI disabled button '\(btn.configuration?.title ?? "")' (\(name)) must keep alpha=1.0, got \(btn.alpha)")
+                let bgColor = btn.configuration?.background.backgroundColor ?? btn.configuration?.baseBackgroundColor ?? .clear
+                let effectiveBg = KeyTaoColorMath.compositeOver(rgbaOf(bgColor), background: panelBg)
+                var attrs = AttributeContainer()
+                if let transformer = btn.configuration?.titleTextAttributesTransformer {
+                    attrs = transformer.transform(attrs)
+                }
+                let fgColor = attrs.foregroundColor ?? btn.configuration?.baseForegroundColor ?? .clear
+                let effectiveFg = KeyTaoColorMath.compositeOver(rgbaOf(fgColor), background: effectiveBg)
+                let ratio = KeyTaoColorMath.contrastRatio(effectiveFg, effectiveBg)
+                expect(ratio >= 4.5,
+                       "AI disabled button '\(btn.configuration?.title ?? "")' (\(name)) contrast must be >= 4.5:1, got \(String(format: "%.2f", ratio)):1")
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 12. Review round 1 (10): Glass behind searchFieldRect (not Back),
+//     press-fx edit glyphs use the key's edit icon, unused helper removed.
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    var cfg = config
+    cfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.layoutSubviews()
+    let specs = kb.toolbarGlassSpecs()
+    expect(specs.contains(where: { $0.isSearchField && $0.frame.width > 100 }),
+           "unified search must place glass behind searchFieldRect")
+    expect(!specs.contains(where: { !$0.isSearchField && $0.frame.minX < 20 }),
+           "unified search must not place glass behind borderless Back icon")
+
+    // Press effects for edit keys use the same icon glyph as the key
+    for (verb, expected) in [("selectAll", "\u{2611}"), ("copy", "\u{2750}"), ("cut", "\u{2702}"), ("paste", "\u{25A3}")] {
+        let resolved = KeyTaoIOSKeyboardView.pressFxGlyphValue(for: .edit(verb))
+        expect(resolved?.value == expected && resolved?.isEditAction == true,
+               "press-fx for edit(\(verb)) must resolve to '\(expected)', got \(String(describing: resolved))")
+    }
+}
+
+// =========================================================================
+// 13. Amendment 10: signs that a key types stay text; otherwise become icons
+//     only when the key has a command that types nothing.
+// =========================================================================
+do {
+    let baseFont = UIFont.systemFont(ofSize: 16)
+
+    // 1. Key 'x' with long press cut and hint '✂' -> icon
+    let xCutKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut")
+    )
+    let xCutRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: xCutKey, baseFont: baseFont)
+    expect(xCutRes.font.fontName == "KeyTaoIcons" && xCutRes.text == "\u{2702}",
+           "key x with long press cut and hint ✂ must draw as icon")
+
+    // 2. Hint '✂' and a swipe that types '✂' (or '✂️') -> text
+    let swipeCutTextKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        swipeUp: .directInput("✂️"),
+        longPress: .edit("cut")
+    )
+    let swipeCutRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: swipeCutTextKey, baseFont: baseFont)
+    expect(swipeCutRes.font.fontName != "KeyTaoIcons" && swipeCutRes.text == "✂",
+           "hint ✂ with a swipe that types ✂️ must stay text")
+
+    // 3. Hint '×' or '→' typed by a swipe on a key with an edit long press -> text
+    for sign in ["×", "→"] {
+        let keyWithEditAndSwipe = KeyTaoKeySpec(
+            label: "a",
+            value: "a",
+            hint: sign,
+            swipeUp: .directInput(sign),
+            longPress: .edit("selectAll")
+        )
+        let res = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont(sign, on: keyWithEditAndSwipe, baseFont: baseFont)
+        expect(res.font.fontName != "KeyTaoIcons" && res.text == sign,
+               "hint '\(sign)' typed by a swipe on a key with edit long press must stay text")
+    }
+
+    // 4. Hint '🌐' on a key with nextInputMethod -> icon
+    let globeHintKey = KeyTaoKeySpec(
+        label: "中",
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "toggle", fallbackValue: nil),
+        longPress: KeyTaoKeyCommand(type: KeyTaoCommandType.nextInputMethod, value: nil, fallbackValue: nil)
+    )
+    let globeRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("🌐", on: globeHintKey, baseFont: baseFont)
+    expect(globeRes.font.fontName == "KeyTaoIcons" && globeRes.text == KeyTaoTablerIcons.world,
+           "hint 🌐 on a key with nextInputMethod must draw as world icon")
+
+    // 5. Plain typing key (no non-typing command) with hint '×' -> text
+    let plainHintKey = KeyTaoKeySpec(label: "a", value: "a", hint: "×")
+    let plainRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("×", on: plainHintKey, baseFont: baseFont)
+    expect(plainRes.font.fontName != "KeyTaoIcons" && plainRes.text == "×",
+           "hint × on a key with no non-typing command must stay text")
+
+    // 6. English variant (asciiLongPress) typing '✂' keeps '✂' as text
+    let asciiVariantKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut"),
+        asciiLongPress: .input("✂")
+    )
+    let asciiRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: asciiVariantKey, baseFont: baseFont)
+    expect(asciiRes.font.fontName != "KeyTaoIcons",
+           "when English variant command types ✂, hint ✂ must stay text")
+
+    // 7. Alternate typing '✂' keeps '✂' as text
+    let altVariantKey = KeyTaoKeySpec(
+        label: "x",
+        value: "x",
+        hint: "✂",
+        longPress: .edit("cut"),
+        alternates: [KeyTaoKeyAlternate(label: "✂", value: "✂")]
+    )
+    let altRes = KeyTaoIOSKeyboardView.resolvedKeyTextAndFont("✂", on: altVariantKey, baseFont: baseFont)
+    expect(altRes.font.fontName != "KeyTaoIcons",
+           "when an alternate types ✂, hint ✂ must stay text")
+}
+
+// =========================================================================
+// 14. Review round 2 (1): Bounded cell hit areas in Unified Search Row 2
+//     and Browse Body (one result, two results, last incomplete row of a
+//     short category, landscape 844 pt, tap 4 pt above 'p', between two
+//     cells, drag from an empty place).
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    KeyTaoIOSKeywordStore.shared.overrideForTesting(
+        emoji: ["☕": ["咖啡", "cof", "coffee"], "⚰️": ["棺材", "cof", "coffin"]],
+        symbol: ["→": ["箭头", "arr", "cof"]]
+    )
+    defer { KeyTaoIOSKeywordStore.shared.release() }
+
+    let emojiHeader = [
+        KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+        KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        KeyTaoKeySpec(label: "动物", action: kbMode("symbols_emoji_animal")),
+        KeyTaoKeySpec(label: "食物", action: kbMode("symbols_emoji_food")),
+    ]
+    let shortTen = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱", "🐶", "🍎"].map {
+        KeyTaoKeySpec(label: $0, value: $0, action: .directInput($0))
+    }
+    let longFifty = (0..<50).map { i in
+        let e = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱", "🐶", "🍎"][i % 10]
+        return KeyTaoKeySpec(label: e, value: e, action: .directInput(e))
+    }
+
+    func makeCfg(gap: CGFloat = 6, outerInset: CGFloat = 6) -> KeyTaoIOSImeConfig {
+        var cfg = config
+        cfg.candidateBarHeightDp = 50
+        cfg.keyboardHeightDp = 238
+        cfg.verticalGapDp = gap
+        cfg.outerInsetDp = outerInset
+        cfg.customRows["symbols_emoji_face"] = [emojiHeader, shortTen, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_hand"] = [emojiHeader, longFifty, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_animal"] = [emojiHeader, [KeyTaoKeySpec(label: "🐱", value: "🐱", action: .directInput("🐱"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        cfg.customRows["symbols_emoji_food"] = [emojiHeader, [KeyTaoKeySpec(label: "🍎", value: "🍎", action: .directInput("🍎"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+        return cfg
+    }
+
+    func keyRect(_ kb: KeyTaoIOSKeyboardView, label: String) -> CGRect {
+        let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        guard let elem = elems.first(where: { $0.accessibilityLabel == label }) else {
+            fail("missing accessibility element '\(label)'")
+        }
+        return elem.accessibilityFrameInContainerSpace
+    }
+
+    // (14a) One result ('咖啡' -> ☕) on portrait 390 pt + tap 300 pt right + tap 4 pt above 'p'
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        // Inside ☕ and left outer edge belong to ☕
+        expect(kb.hitKeyLabel(at: CGPoint(x: 24, y: 72)) == "☕", "inside sole result hits ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: 72)) == "☕", "left outer edge of sole result hits ☕")
+
+        // 300 pt to the right is empty: no hit, no press state, no commit
+        let farRight = CGPoint(x: 350, y: 72)
+        expect(kb.hitKeyLabel(at: farRight) == nil,
+               "one result: tap 300 pt right must be empty, got \(kb.hitKeyLabel(at: farRight) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        spy.triggeredCommands.removeAll()
+        let emptyTok = NSObject()
+        let emptyID = ObjectIdentifier(emptyTok)
+        kb.touchDownForTesting(id: emptyID, at: farRight, timestamp: 100.0)
+        expect(!kb.hasActiveKeyTouchForTesting, "empty result row touch down must not activate press state or feedback")
+        kb.touchUpForTesting(id: emptyID, at: farRight, timestamp: 100.05)
+        expect(spy.committedSearchResults.isEmpty && spy.triggeredCommands.isEmpty,
+               "one result: tapping empty right space must not write text")
+
+        // Tap 4 pt above 'p' (G=6, half row gap = 3 pt): must NOT write ☕ (empty)
+        let fourAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 4)
+        expect(kb.hitKeyLabel(at: fourAboveP) == nil,
+               "one result (G=6): tap 4 pt above p must not hit ☕, got \(kb.hitKeyLabel(at: fourAboveP) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        spy.triggeredCommands.removeAll()
+        kb.tapForTesting(at: fourAboveP, timestamp: 101.0)
+        expect(spy.committedSearchResults.isEmpty && spy.triggeredCommands.isEmpty,
+               "one result (G=6): tapping 4 pt above p must not commit ☕")
+
+        // Tap within half the row gap above 'p' (2 pt above p <= 3 pt) belongs to 'p'
+        let twoAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 2)
+        expect(kb.hitKeyLabel(at: twoAboveP) == "p",
+               "empty result row within half row gap of p must hit p, got \(kb.hitKeyLabel(at: twoAboveP) ?? "nil")")
+    }
+
+    // (14a2) G=12 (half row gap = 6 pt): tap 4 pt above 'p' is within half the row gap -> belongs to 'p'
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 12, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 12)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        let fourAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 4)
+        expect(kb.hitKeyLabel(at: fourAboveP) == "p",
+               "one result (G=12): tap 4 pt above p (within half row gap 6 pt) must hit p, got \(kb.hitKeyLabel(at: fourAboveP) ?? "nil")")
+        let eightAboveP = CGPoint(x: pRect.midX, y: pRect.minY - 8)
+        expect(kb.hitKeyLabel(at: eightAboveP) == nil,
+               "one result (G=12): tap 8 pt above p (outside half row gap) must be empty, got \(kb.hitKeyLabel(at: eightAboveP) ?? "nil")")
+    }
+
+    // (14b) Two results + between two cells (adjacent and across 13pt emoji/symbol divider)
+    do {
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["cof"], "⚰️": ["cof"]],
+            symbol: [:]
+        )
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("cof")
+        kb.layoutSubviews()
+
+        let cols = KeyTaoBrowseGridLayout.regularColumns(bodyWidth: 390 - 12)
+        let cellW = (390 - 12) / CGFloat(cols)
+        let seamX = 6 + cellW
+        // Between two adjacent results: zero dead point
+        for dx in [-0.5, 0.0, 0.5] as [CGFloat] {
+            let hit = kb.hitKeyLabel(at: CGPoint(x: seamX + dx, y: 72))
+            expect(hit == "☕" || hit == "⚰️", "between two adjacent results must have no dead point, got \(hit ?? "nil")")
+        }
+        // Empty right side beyond two results
+        let rightOfTwo = CGPoint(x: 6 + cellW * 2 + 24, y: 72)
+        expect(kb.hitKeyLabel(at: rightOfTwo) == nil,
+               "two results: empty space to the right must be empty, got \(kb.hitKeyLabel(at: rightOfTwo) ?? "nil")")
+        spy.committedSearchResults.removeAll()
+        kb.tapForTesting(at: rightOfTwo, timestamp: 102.0)
+        expect(spy.committedSearchResults.isEmpty, "two results: tapping empty right space must not commit")
+
+        // Across 13pt divider between emoji and symbol results: zero dead point
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["divq"]],
+            symbol: ["→": ["divq"]]
+        )
+        let divKb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        divKb.delegate = spy
+        divKb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + 50 + 44 + 6)
+        divKb.setLayer("symbols_emoji_face")
+        divKb.beginSearch()
+        divKb.setSearchQueryForTesting("divq")
+        divKb.layoutSubviews()
+        let emojiEndX = 6 + cellW
+        for x in stride(from: emojiEndX, through: emojiEndX + 13, by: 0.5) {
+            let hit = divKb.hitKeyLabel(at: CGPoint(x: x, y: 72))
+            expect(hit == "☕" || hit == "→",
+                   "divider between emoji and symbol at x=\(x) must have no dead point, got \(hit ?? "nil")")
+        }
+        expect(divKb.hitKeyLabel(at: CGPoint(x: 350, y: 72)) == nil,
+               "empty space right of emoji+symbol results must be empty")
+    }
+
+    // (14c) Landscape 844 pt (sparse search result + tap 4 pt above 'p')
+    do {
+        KeyTaoIOSKeywordStore.shared.overrideForTesting(
+            emoji: ["☕": ["咖啡"]],
+            symbol: [:]
+        )
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 6), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.frame = CGRect(x: 0, y: 0, width: 844, height: 238 + 50 + 44 + 6)
+        kb.setLayer("symbols_emoji_face")
+        kb.beginSearch()
+        kb.setSearchQueryForTesting("咖啡")
+        kb.layoutSubviews()
+
+        let pRect = keyRect(kb, label: "p")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: 72)) == "☕", "landscape 844: left outer edge hits ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 750, y: 72)) == nil,
+               "landscape 844: tap 700 pt right of sole result must be empty, got \(kb.hitKeyLabel(at: CGPoint(x: 750, y: 72)) ?? "nil")")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 840, y: 72)) == nil,
+               "landscape 844: right outer edge of sparse result row must be empty")
+        expect(kb.hitKeyLabel(at: CGPoint(x: pRect.midX, y: pRect.minY - 4)) == nil,
+               "landscape 844 (G=6): tap 4 pt above p must not hit ☕")
+        expect(kb.hitKeyLabel(at: CGPoint(x: pRect.midX, y: pRect.minY - 2)) == "p",
+               "landscape 844 (G=6): tap within half row gap above p must hit p")
+        spy.committedSearchResults.removeAll()
+        kb.tapForTesting(at: CGPoint(x: 750, y: 72), timestamp: 103.0)
+        expect(spy.committedSearchResults.isEmpty, "landscape 844: empty result row tap must not commit")
+    }
+
+    // (14d) Last incomplete row of a short browse category (portrait 390 pt + landscape 844 pt)
+    //       + between two browse cells + drag from an empty place still scrolls
+    do {
+        let spy = SpyDelegate()
+        let kb = KeyTaoIOSKeyboardView(engine: engine, config: makeCfg(gap: 6, outerInset: 12), theme: theme, state: .empty)
+        kb.delegate = spy
+        kb.setRecentCharactersForTesting(emojis: ["😀", "😎"], symbols: [])
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        kb.setLayer("symbols_emoji_face")
+        kb.layoutSubviews()
+
+        let elems = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyCells = elems.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let recentRowY = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        let mainRow0Y = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.filter { $0 > recentRowY + 5 }.min()!
+        let mainRow1Y = bodyCells.map { $0.accessibilityFrameInContainerSpace.minY }.filter { $0 > mainRow0Y + 5 }.min()!
+        let row0Cells = bodyCells.filter { abs($0.accessibilityFrameInContainerSpace.minY - mainRow0Y) < 1 }
+            .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+        let row1Cells = bodyCells.filter { abs($0.accessibilityFrameInContainerSpace.minY - mainRow1Y) < 1 }
+            .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+        expect(row0Cells.count == 8 && row1Cells.count == 2, "short category has full row 0 (8) and incomplete row 1 (2)")
+
+        // Between two adjacent cells horizontally and vertically: zero dead points
+        let c0 = row0Cells[0].accessibilityFrameInContainerSpace
+        for dx in [-0.5, 0.0, 0.5] as [CGFloat] {
+            expect(kb.hitKeyLabel(at: CGPoint(x: c0.maxX + dx, y: c0.midY)) != nil,
+                   "between two horizontal browse cells must not be a dead point")
+        }
+        for dy in [-0.5, 0.0, 0.5] as [CGFloat] {
+            expect(kb.hitKeyLabel(at: CGPoint(x: c0.midX, y: c0.maxY + dy)) != nil,
+                   "between two vertical browse cells must not be a dead point")
+        }
+        // Across the 9pt Recent/Main divider: zero dead points
+        let recentCell0 = bodyCells.first { abs($0.accessibilityFrameInContainerSpace.minY - recentRowY) < 1 }!.accessibilityFrameInContainerSpace
+        for y in stride(from: recentCell0.maxY, through: mainRow0Y, by: 0.5) {
+            expect(kb.hitKeyLabel(at: CGPoint(x: recentCell0.midX, y: y)) != nil,
+                   "recent/main divider at y=\(y) must have no dead point")
+        }
+        // Outer edges next to populated cells belong to those cells
+        expect(kb.hitKeyLabel(at: CGPoint(x: 2, y: c0.midY)) != nil, "left outer edge of browse row hits cell 0")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 388, y: c0.midY)) != nil, "right outer edge of full browse row hits last cell")
+
+        // Empty space to the right of incomplete row 1 and below row 1 must be empty
+        let lastRow1Cell = row1Cells.last!.accessibilityFrameInContainerSpace
+        let rightOfIncomplete = CGPoint(x: 350, y: lastRow1Cell.midY)
+        let rightEdgeOfIncomplete = CGPoint(x: 388, y: lastRow1Cell.midY)
+        let belowShortCategory = CGPoint(x: 350, y: min(228, lastRow1Cell.maxY + 24))
+        expect(kb.hitKeyLabel(at: rightOfIncomplete) == nil,
+               "incomplete browse row: empty right space must be empty, got \(kb.hitKeyLabel(at: rightOfIncomplete) ?? "nil")")
+        expect(kb.hitKeyLabel(at: rightEdgeOfIncomplete) == nil,
+               "incomplete browse row: right outer edge with no cell must be empty, got \(kb.hitKeyLabel(at: rightEdgeOfIncomplete) ?? "nil")")
+        expect(kb.hitKeyLabel(at: belowShortCategory) == nil,
+               "short browse category: empty space below last row must be empty, got \(kb.hitKeyLabel(at: belowShortCategory) ?? "nil")")
+        spy.triggeredCommands.removeAll()
+        kb.tapForTesting(at: rightOfIncomplete, timestamp: 104.0)
+        kb.tapForTesting(at: belowShortCategory, timestamp: 105.0)
+        expect(spy.triggeredCommands.isEmpty, "tapping empty space in browse body must not commit any cell")
+
+        // Landscape 844 pt short category: 10 items on 14 cols -> single incomplete row
+        kb.frame = CGRect(x: 0, y: 0, width: 844, height: 288)
+        kb.layoutSubviews()
+        expect(kb.hitKeyLabel(at: CGPoint(x: 780, y: mainRow0Y + 20)) == nil,
+               "landscape 844 browse incomplete row: empty right space must be empty")
+        expect(kb.hitKeyLabel(at: CGPoint(x: 400, y: 210)) == nil,
+               "landscape 844 short browse category: empty space below last row must be empty")
+
+        // Drag starting on an empty place in a scrollable browse category still scrolls and commits nothing
+        kb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+        kb.setLayer("symbols_emoji_hand") // 50 items (scrollable) + 2 recents (cols 2..7 of recent row are empty)
+        kb.layoutSubviews()
+        let elemsBefore = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyBefore = elemsBefore.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let firstRecentYBefore = bodyBefore.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        let emptyScrollStart = CGPoint(x: 350, y: firstRecentYBefore + 20)
+        expect(kb.hitKeyLabel(at: emptyScrollStart) == nil,
+               "empty right side of incomplete recent row in scrollable category must be empty before drag")
+        spy.triggeredCommands.removeAll()
+        let dragTok = NSObject()
+        let dragID = ObjectIdentifier(dragTok)
+        kb.touchDownForTesting(id: dragID, at: emptyScrollStart, timestamp: 110.0)
+        kb.touchMoveForTesting(id: dragID, at: CGPoint(x: 350, y: emptyScrollStart.y - 45))
+        kb.touchUpForTesting(id: dragID, at: CGPoint(x: 350, y: emptyScrollStart.y - 45), timestamp: 110.1)
+        kb.layoutSubviews()
+        let elemsAfter = (kb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        let bodyAfter = elemsAfter.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+        let minYAfter = bodyAfter.map { $0.accessibilityFrameInContainerSpace.minY }.min()!
+        expect(minYAfter < firstRecentYBefore - 10 || bodyAfter.count != bodyBefore.count,
+               "dragging from an empty place in scrollable browse body must still scroll")
+        expect(spy.triggeredCommands.isEmpty,
+               "dragging from an empty place in browse body must not commit any cell")
+    }
+}
+
+// =========================================================================
+// 15. Review round 2 (2): AI panel unselected segment text has >= 4.5:1
+//     contrast over its real ground across themes (including frosted-glass-dark).
+// =========================================================================
+do {
+    let fixturesDir = URL(fileURLWithPath: lightThemePath).deletingLastPathComponent()
+    let fixtureNames = [
+        "default-ios-light.json",
+        "default-ios-dark.json",
+        "default-light.json",
+        "default-dark.json",
+        "standard-light.json",
+        "standard-dark.json",
+    ]
+    var themesToTest: [(String, KeyTaoImeTheme)] = []
+    for name in fixtureNames {
+        let data = try Data(contentsOf: fixturesDir.appendingPathComponent(name))
+        themesToTest.append((name, try JSONDecoder().decode(KeyTaoImeTheme.self, from: data)))
+    }
+    // Synthetic frosted-glass-dark matching presets/frosted-glass.yaml dark
+    var frostedDark = themesToTest.first(where: { $0.0 == "default-ios-dark.json" })!.1
+    frostedDark.mobile.isDark = true
+    frostedDark.mobile.keyboard.background = KeyTaoThemeColor(red: 0x19, green: 0x2A, blue: 0x38, alpha: 0xE8)
+    frostedDark.mobile.keyboard.pageBackground = KeyTaoThemeColor(red: 0x24, green: 0x36, blue: 0x45, alpha: 0xFF)
+    frostedDark.mobile.keyboard.key.background = KeyTaoThemeColor(red: 0xE1, green: 0xF1, blue: 0xFF, alpha: 0x24)
+    frostedDark.mobile.keyboard.toolbar.buttonBackground = KeyTaoThemeColor(red: 0xE1, green: 0xF1, blue: 0xFF, alpha: 0x26)
+    frostedDark.mobile.keyboard.toolbar.foreground = KeyTaoThemeColor(red: 0xF1, green: 0xF8, blue: 0xFE, alpha: 0xFF)
+    frostedDark.mobile.candidateBar.foreground = KeyTaoThemeColor(red: 0xF1, green: 0xF8, blue: 0xFE, alpha: 0xFF)
+    frostedDark.mobile.candidateBar.commentColor = KeyTaoThemeColor(red: 0xCC, green: 0xDC, blue: 0xE9, alpha: 0xFF)
+    themesToTest.append(("frosted-glass-dark", frostedDark))
+
+    func findButtons(in view: UIView) -> [UIButton] {
+        var result: [UIButton] = []
+        if let b = view as? UIButton { result.append(b) }
+        for sub in view.subviews { result.append(contentsOf: findButtons(in: sub)) }
+        return result
+    }
+    func rgbaOf(_ color: UIColor) -> KeyTaoRgba {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return KeyTaoRgba(
+            red: Int(max(0, min(255, (r * 255).rounded()))),
+            green: Int(max(0, min(255, (g * 255).rounded()))),
+            blue: Int(max(0, min(255, (b * 255).rounded()))),
+            alpha: Int(max(0, min(255, (a * 255).rounded())))
+        )
+    }
+
+    MainActor.assumeIsolated {
+        for (name, t) in themesToTest {
+            let panel = KeyTaoIOSAiPanel(
+                theme: t,
+                capture: { nil },
+                write: { _, _, _ in false },
+                hasFullAccess: { true },
+                modeChanged: {},
+                openSubscription: { _ in },
+                close: {}
+            )
+            panel.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+            panel.setPreviewStateForTesting(sourceText: "今天天气不错", resultText: nil, statusText: "", translates: true)
+            panel.layoutIfNeeded()
+            let panelBg = rgbaOf(panel.backgroundColor ?? .black)
+            let buttons = findButtons(in: panel)
+            guard let unselectedSeg = buttons.first(where: { $0.configuration?.title == "润色" }),
+                  let trackView = unselectedSeg.superview?.superview else {
+                fail("AI panel (\(name)) must contain unselected segment '润色' inside track")
+            }
+            let trackBg = KeyTaoColorMath.compositeOver(rgbaOf(trackView.backgroundColor ?? .clear), background: panelBg)
+            var attrs = AttributeContainer()
+            if let transformer = unselectedSeg.configuration?.titleTextAttributesTransformer {
+                attrs = transformer.transform(attrs)
+            }
+            let fgColor = attrs.foregroundColor ?? unselectedSeg.configuration?.baseForegroundColor ?? .clear
+            let effectiveFg = KeyTaoColorMath.compositeOver(rgbaOf(fgColor), background: trackBg)
+            let ratio = KeyTaoColorMath.contrastRatio(effectiveFg, trackBg)
+            expect(ratio >= 4.5,
+                   "AI unselected segment '润色' (\(name)) contrast over track must be >= 4.5:1, got \(String(format: "%.2f", ratio)):1")
+        }
+    }
+}
 
 print("PASS: RimeSwitchPanelTests")

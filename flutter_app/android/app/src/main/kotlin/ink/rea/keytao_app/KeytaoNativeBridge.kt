@@ -667,6 +667,8 @@ data class KeytaoRimeSchemaSwitch(
     val options: List<String>,
     val states: List<String>,
     val reset: Int?,
+    val title: String? = null,
+    val toggle: Boolean? = null,
 ) {
     val optionNames: List<String>
         get() = if (options.isEmpty()) {
@@ -690,6 +692,16 @@ data class KeytaoRimeSchemaSwitch(
                         }
                         val options = root.stringList("options")
                         if (name == null && options.none(String::isNotEmpty)) continue
+                        val title = if (root.has("title") && !root.isNull("title")) {
+                            root.optString("title").trim().takeIf(String::isNotEmpty)
+                        } else {
+                            null
+                        }
+                        val toggle = if (root.has("toggle") && !root.isNull("toggle") && root.opt("toggle") is Boolean) {
+                            root.optBoolean("toggle")
+                        } else {
+                            null
+                        }
                         add(
                             KeytaoRimeSchemaSwitch(
                                 name = name,
@@ -700,6 +712,8 @@ data class KeytaoRimeSchemaSwitch(
                                 } else {
                                     null
                                 },
+                                title = title,
+                                toggle = toggle,
                             )
                         )
                     }

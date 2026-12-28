@@ -170,7 +170,7 @@ internal fun Service.buildDeploymentNotification(progressMessage: String? = null
     return builder
         .setContentTitle(getString(R.string.keytao_deploy_notification_title))
         .setContentText(progressMessage ?: getString(R.string.keytao_deploy_notification_text))
-        .setSmallIcon(android.R.drawable.stat_notify_sync)
+        .setSmallIcon(R.drawable.ic_keytao_notify_refresh)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
         .build()

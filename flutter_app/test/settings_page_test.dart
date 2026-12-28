@@ -418,8 +418,10 @@ void _voiceCases() {
       expect(
         tester
             .widget<Pressable>(
-              find.ancestor(
-                of: find.text('offline/offline.Service'),
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey('voice-engine-option-offline/offline.Service'),
+                ),
                 matching: find.byType(Pressable),
               ),
             )
@@ -624,7 +626,7 @@ void _voiceCases() {
   );
 
   testWidgets(
-    'android voice engine row is disabled when uninstalled or voice input is off',
+    'android voice engine row offers SenseVoice without a system engine and is disabled when voice input is off',
     (tester) async {
       final c = _Controller(BridgePlatform.android)
         ..voiceInput = const {
@@ -639,7 +641,7 @@ void _voiceCases() {
       await _open(tester, page);
       expect(
         tester.widget<SettingTile>(_tile(AppStrings.voiceEngine)).onPress,
-        isNull,
+        isNotNull,
       );
       expect(find.text(AppStrings.voiceChooseModel), findsNothing);
 
@@ -647,6 +649,7 @@ void _voiceCases() {
         ..voiceInput = const {
           'enabled': false,
           'ready': false,
+          'recognitionAvailable': true,
           'engineInstalled': true,
           'engineSelected': true,
           'selectedEngineName': 'Google 语音服务',

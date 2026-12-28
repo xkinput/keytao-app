@@ -235,12 +235,16 @@ final class KeyTaoIOSAiPanel: UIView {
         let cardBorder: UIColor
         let cardBorderWidth: CGFloat
         let segmentBg: UIColor
+        let segmentFg: UIColor
         let segmentBorder: UIColor
         let foreground: UIColor
         let muted: UIColor
         let buttonBg: UIColor
         let buttonFg: UIColor
         let buttonBorder: UIColor
+        let disabledButtonBg: UIColor
+        let disabledButtonFg: UIColor
+        let disabledButtonBorder: UIColor
         let buttonBorderWidth: CGFloat
         let accentBg: UIColor
         let accentFg: UIColor
@@ -355,9 +359,17 @@ final class KeyTaoIOSAiPanel: UIView {
             return fgRgba.uiColor.withAlphaComponent(0.14)
         }()
         let segmentTrackRaw = toolbar.buttonBackground.alpha > 0
-            ? toolbar.buttonBackground.rgba.withAlpha(max(96, Int((Double(toolbar.buttonBackground.alpha) * 0.72).rounded())))
+            ? toolbar.buttonBackground.rgba.withAlpha(
+                min(toolbar.buttonBackground.alpha, max(96, Int((Double(toolbar.buttonBackground.alpha) * 0.72).rounded())))
+            )
             : fgRgba.withAlpha(theme.mobile.isDark ? 26 : 18)
         let segmentTrack = KeyTaoColorMath.compositeOver(segmentTrackRaw, background: pageBase)
+        let segmentFgRgba = KeyTaoColorMath.readableForeground(
+            preferred: mutedRgba,
+            over: segmentTrack,
+            fallbacks: [fgRgba, buttonFgRgba],
+            minRatio: 4.5
+        )
 
         let sparkleCandidates = [
             theme.ui.accentColor?.rgba,
@@ -377,6 +389,34 @@ final class KeyTaoIOSAiPanel: UIView {
             ? bar.borderColor.uiColor.withAlphaComponent(max(0.22, CGFloat(bar.borderColor.alpha) / 255.0 * 0.5))
             : fgRgba.uiColor.withAlphaComponent(0.12)
 
+        let disabledBgRgba = KeyTaoColorMath.compositeOver(
+            buttonBase.withAlpha(Int((Double(buttonBase.alpha) * 0.55).rounded())),
+            background: pageBase
+        )
+        let disabledFgRgba: KeyTaoRgba = {
+            for step in [0.55, 0.62, 0.70, 0.78, 0.86, 0.94, 1.0] {
+                let candidate = buttonFgRgba.withAlpha(Int((Double(buttonFgRgba.alpha) * step).rounded()))
+                let blended = KeyTaoColorMath.compositeOver(candidate, background: disabledBgRgba)
+                if KeyTaoColorMath.contrastRatio(blended, disabledBgRgba) >= 4.5 {
+                    return blended
+                }
+            }
+            return KeyTaoColorMath.readableForeground(
+                preferred: buttonFgRgba,
+                over: disabledBgRgba,
+                fallbacks: [fgRgba],
+                minRatio: 4.5
+            )
+        }()
+
+        let disabledBorderColor: UIColor = {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if buttonBorderColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                return UIColor(red: r, green: g, blue: b, alpha: a * 0.55)
+            }
+            return buttonBorderColor.withAlphaComponent(0.55)
+        }()
+
         return Palette(
             panelBg: pageBase.uiColor,
             liveBarBg: liveBase.uiColor,
@@ -384,12 +424,16 @@ final class KeyTaoIOSAiPanel: UIView {
             cardBorder: cardBorderColor,
             cardBorderWidth: keyboard.key.borderWidth > 0 ? max(pixel, keyboard.key.borderWidth) : pixel,
             segmentBg: segmentTrack.uiColor,
+            segmentFg: segmentFgRgba.uiColor,
             segmentBorder: buttonBorderColor,
             foreground: fgRgba.uiColor,
             muted: mutedRgba.uiColor,
             buttonBg: buttonBase.uiColor,
             buttonFg: buttonFgRgba.uiColor,
             buttonBorder: buttonBorderColor,
+            disabledButtonBg: disabledBgRgba.uiColor,
+            disabledButtonFg: disabledFgRgba.uiColor,
+            disabledButtonBorder: disabledBorderColor,
             buttonBorderWidth: toolbar.buttonBorderWidth > 0 ? max(pixel, toolbar.buttonBorderWidth) : pixel,
             accentBg: accentBase.uiColor,
             accentFg: accentFgRgba.uiColor,
@@ -427,7 +471,14 @@ final class KeyTaoIOSAiPanel: UIView {
         }
 
         // 1. Header bar: compact Back icon + segmented Mode switcher + prominent Live Translate pill
-        let back = iconButton(systemName: "chevron.left", accessibilityLabel: "返回键盘", size: 30, colors: colors, action: close)
+        let back = iconButton(
+            glyph: KeyTaoTablerIcons.chevronLeft,
+            fallback: "‹",
+            accessibilityLabel: "返回键盘",
+            size: 30,
+            colors: colors,
+            action: close
+        )
 
         let segmentContainer = UIView()
         segmentContainer.backgroundColor = colors.segmentBg
@@ -456,7 +507,6 @@ final class KeyTaoIOSAiPanel: UIView {
 
         let liveBtn = tintedPillButton(
             translates ? "边输边译" : "边输边润色",
-            systemImage: nil,
             colors: colors
         ) { [weak self] in
             self?.setLive(true)
@@ -529,7 +579,20 @@ final class KeyTaoIOSAiPanel: UIView {
                 let code = language.split(separator: "-").first?.lowercased()
                 let detected = languages.first { $0.0 == code }?.1 ?? language
                 let destination = targetMeta().name
-                let langLabel = label("\(detected) → \(destination)", font: .systemFont(ofSize: 11, weight: .medium), color: colors.muted)
+                let langFont = UIFont.systemFont(ofSize: 11, weight: .medium)
+                let langLabel = UILabel()
+                langLabel.numberOfLines = 1
+                langLabel.attributedText = KeyTaoTablerIcons.attributedString(
+                    [
+                        ("\(detected) ", nil, nil),
+                        ("", KeyTaoTablerIcons.arrowRight, "→"), // fallback: icon font unavailable
+                        (" \(destination)", nil, nil),
+                    ],
+                    font: langFont,
+                    iconSize: 12,
+                    color: colors.muted
+                )
+                langLabel.accessibilityLabel = "\(detected) 到 \(destination)"
                 langLabel.setContentHuggingPriority(.required, for: .horizontal)
                 langLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
                 sourceRow.addArrangedSubview(langLabel)
@@ -564,7 +627,6 @@ final class KeyTaoIOSAiPanel: UIView {
                 quickLiveRow.alignment = .center
                 let quickLive = tintedPillButton(
                     translates ? "开启边输边译（输入即译）" : "开启边输边润色（输入即润色）",
-                    systemImage: nil,
                     colors: colors
                 ) { [weak self] in
                     self?.setLive(true)
@@ -651,15 +713,15 @@ final class KeyTaoIOSAiPanel: UIView {
             let bottomSpacer = UIView()
             bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
             let retryBtn = iconButton(
-                systemName: "arrow.clockwise",
+                glyph: KeyTaoTablerIcons.refresh,
+                fallback: "↻",
                 accessibilityLabel: "重试",
                 size: 32,
+                enabled: !loading,
                 colors: colors
             ) { [weak self] in
                 self?.load()
             }
-            retryBtn.isEnabled = !loading
-            retryBtn.alpha = loading ? 0.42 : 1.0
             actionsRow.addArrangedSubview(replaceBtn)
             actionsRow.addArrangedSubview(insertBtn)
             actionsRow.addArrangedSubview(copyBtn)
@@ -671,14 +733,43 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func renderLiveBar(colors: Palette) {
         let dismiss = iconButton(
-            systemName: "xmark",
+            glyph: KeyTaoTablerIcons.x,
+            fallback: "×",
             accessibilityLabel: translates ? "关闭边输边译" : "关闭边输边润色",
             size: 26,
             colors: colors,
             action: close
         )
-        let modeLabel = translates ? "译→\(targetMeta().short) ▾" : "润色·\(styleName()) ▾"
-        let modePill = tintedPillButton(modeLabel, systemImage: nil, colors: colors) { [weak self] in
+        let modeFont = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        let modeAttr: NSAttributedString
+        if translates {
+            modeAttr = KeyTaoTablerIcons.attributedString(
+                [
+                    ("译", nil, nil),
+                    ("", KeyTaoTablerIcons.arrowRight, "→"), // fallback: icon font unavailable
+                    ("\(targetMeta().short) ", nil, nil),
+                    ("", KeyTaoTablerIcons.chevronDown, "▾"), // fallback: icon font unavailable
+                ],
+                font: modeFont,
+                iconSize: 12,
+                color: colors.softAccentFg
+            )
+        } else {
+            modeAttr = KeyTaoTablerIcons.attributedString(
+                [
+                    ("润色·\(styleName()) ", nil, nil),
+                    ("", KeyTaoTablerIcons.chevronDown, "▾"), // fallback: icon font unavailable
+                ],
+                font: modeFont,
+                iconSize: 12,
+                color: colors.softAccentFg
+            )
+        }
+        let modePill = tintedPillButton(
+            translates ? "译到\(targetMeta().short)" : "润色·\(styleName())",
+            attributedTitle: modeAttr,
+            colors: colors
+        ) { [weak self] in
             self?.setLive(false)
         }
 
@@ -779,12 +870,14 @@ final class KeyTaoIOSAiPanel: UIView {
         var config = UIButton.Configuration.filled()
         config.title = title
         config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        let fgColor = selected ? colors.accentFg : colors.segmentFg
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
+            attributes.foregroundColor = fgColor
             return attributes
         }
-        config.baseForegroundColor = selected ? colors.accentFg : colors.muted
+        config.baseForegroundColor = fgColor
         config.baseBackgroundColor = selected ? colors.accentBg : .clear
         config.background.cornerRadius = max(6, colors.buttonRadius)
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
@@ -796,21 +889,28 @@ final class KeyTaoIOSAiPanel: UIView {
 
     private func tintedPillButton(
         _ title: String,
-        systemImage: String?,
+        attributedTitle: NSAttributedString? = nil,
+        iconGlyph: String? = nil,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
-        config.title = title
-        if let systemImage {
-            config.image = UIImage(systemName: systemImage, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+        if let attributedTitle {
+            config.attributedTitle = AttributedString(attributedTitle)
+        } else {
+            config.title = title
+        }
+        if let iconGlyph, let img = KeyTaoTablerIcons.templateImage(iconGlyph, pointSize: 12) {
+            config.image = img
             config.imagePadding = 4
         }
         config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = .systemFont(ofSize: 12, weight: .semibold)
-            return attributes
+        if attributedTitle == nil {
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = .systemFont(ofSize: 12, weight: .semibold)
+                return attributes
+            }
         }
         config.baseForegroundColor = colors.softAccentFg
         config.baseBackgroundColor = colors.softAccentBg
@@ -818,27 +918,46 @@ final class KeyTaoIOSAiPanel: UIView {
         config.background.strokeColor = colors.softAccentBorder
         config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        btn.accessibilityLabel = title
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
     }
 
     private func iconButton(
-        systemName: String,
+        glyph: String,
+        fallback: String,
         accessibilityLabel: String,
         size: CGFloat,
+        enabled: Bool = true,
         colors: Palette,
         action: @escaping () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.filled()
-        config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: size <= 26 ? 11 : 13, weight: .semibold))
-        config.baseForegroundColor = colors.buttonFg
-        config.baseBackgroundColor = colors.buttonBg
+        let iconSize: CGFloat = size <= 26 ? 15 : 17
+        let fgColor = enabled ? colors.buttonFg : colors.disabledButtonFg
+        let bgColor = enabled ? colors.buttonBg : colors.disabledButtonBg
+        let borderColor = enabled ? colors.buttonBorder : colors.disabledButtonBorder
+        if let img = KeyTaoTablerIcons.templateImage(glyph, pointSize: iconSize) {
+            config.image = img
+        } else {
+            config.title = fallback
+        }
+        config.baseForegroundColor = fgColor
+        config.baseBackgroundColor = bgColor
+        if !enabled {
+            config.imageColorTransformer = UIConfigurationColorTransformer { _ in fgColor }
+            config.background.backgroundColor = bgColor
+            config.background.backgroundColorTransformer = UIConfigurationColorTransformer { _ in bgColor }
+        }
         config.cornerStyle = .capsule
         config.contentInsets = .zero
-        config.background.strokeColor = colors.buttonBorder
+        config.background.strokeColor = borderColor
+        config.background.strokeColorTransformer = UIConfigurationColorTransformer { _ in borderColor }
         config.background.strokeWidth = colors.buttonBorderWidth
         let btn = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        btn.isEnabled = enabled
+        btn.alpha = 1.0
         btn.accessibilityLabel = accessibilityLabel
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -847,6 +966,32 @@ final class KeyTaoIOSAiPanel: UIView {
             btn.heightAnchor.constraint(equalToConstant: size),
         ])
         return btn
+    }
+
+    func setPreviewStateForTesting(
+        sourceText: String?,
+        resultText: String?,
+        detectedLang: String? = nil,
+        statusText: String = "",
+        translates: Bool = true,
+        live: Bool = false
+    ) {
+        self.translates = translates
+        self.live = live
+        self.loading = false
+        self.subscription = nil
+        self.source = sourceText.map { KeyTaoIOSAiSource(text: $0, selected: false, before: $0, after: "") }
+        self.result = resultText.map {
+            AiTransformResult(
+                result: $0,
+                mode: translates ? "translate" : "polish",
+                detectedLang: detectedLang,
+                targetLang: translates ? target : nil,
+                style: translates ? nil : style
+            )
+        }
+        self.status = statusText
+        render()
     }
 
     private func pillButton(
@@ -863,19 +1008,28 @@ final class KeyTaoIOSAiPanel: UIView {
         configuration.contentInsets = compact
             ? NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
             : NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
+        let fgColor = enabled ? (selected ? colors.accentFg : colors.buttonFg) : colors.disabledButtonFg
+        let bgColor = enabled ? (selected ? colors.accentBg : colors.buttonBg) : colors.disabledButtonBg
+        let borderColor = enabled ? (selected ? colors.accentBorder : colors.buttonBorder) : colors.disabledButtonBorder
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: compact ? 12.5 : 13, weight: (selected || prominent) ? .semibold : .medium)
+            attributes.foregroundColor = fgColor
             return attributes
         }
-        configuration.baseForegroundColor = selected ? colors.accentFg : colors.buttonFg
-        configuration.baseBackgroundColor = selected ? colors.accentBg : colors.buttonBg
+        configuration.baseForegroundColor = fgColor
+        configuration.baseBackgroundColor = bgColor
+        if !enabled {
+            configuration.background.backgroundColor = bgColor
+            configuration.background.backgroundColorTransformer = UIConfigurationColorTransformer { _ in bgColor }
+        }
         configuration.background.cornerRadius = colors.buttonRadius
-        configuration.background.strokeColor = selected ? colors.accentBorder : colors.buttonBorder
+        configuration.background.strokeColor = borderColor
+        configuration.background.strokeColorTransformer = UIConfigurationColorTransformer { _ in borderColor }
         configuration.background.strokeWidth = colors.buttonBorderWidth
         let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
         button.isEnabled = enabled
-        button.alpha = enabled ? 1.0 : 0.42
+        button.alpha = 1.0
         if selected { button.accessibilityTraits.insert(.selected) }
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)

@@ -2,6 +2,9 @@ import Foundation
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
+#if canImport(Darwin)
+import Darwin
+#endif
 
 enum KeyTaoPendingWordAction {
     enum Result { case staged, occupied, tooLarge }
@@ -89,13 +92,17 @@ enum KeyTaoNavigationAction {
     }
 }
 
-struct KeyTaoKeyboardNavigation {
+struct KeyTaoKeyboardNavigation: Equatable {
     private(set) var layer = KeyTaoKeyboardLayer.letters
     private(set) var returnLayer = KeyTaoKeyboardLayer.letters
     private(set) var panel: KeyTaoNavigationPanel?
     private(set) var lastSymbolCategory = KeyTaoKeyboardLayer.symbols
     private(set) var lastEmojiCategory = KeyTaoKeyboardLayer("symbols_emoji_face")
     var shift = KeyTaoShiftState.off
+
+    static func redirectLegacyRecentEmoji(_ layer: KeyTaoKeyboardLayer) -> KeyTaoKeyboardLayer {
+        layer.id == "symbols_emoji_recent" ? KeyTaoKeyboardLayer("symbols_emoji_face") : layer
+    }
 
     mutating func setSymbolLanguage(english: Bool, hasEnglishSymbols: Bool) {
         let englishSymbols = KeyTaoKeyboardLayer("symbols_en")
@@ -111,8 +118,8 @@ struct KeyTaoKeyboardNavigation {
         switch value {
         case "back": return layer == .numbers ? .letters : returnLayer
         case "symbols:last": return lastSymbolCategory
-        case "emoji:last": return lastEmojiCategory
-        default: return KeyTaoKeyboardLayer(value ?? "letters")
+        case "emoji:last": return Self.redirectLegacyRecentEmoji(lastEmojiCategory)
+        default: return Self.redirectLegacyRecentEmoji(KeyTaoKeyboardLayer(value ?? "letters"))
         }
     }
 
@@ -122,7 +129,7 @@ struct KeyTaoKeyboardNavigation {
             panel = next
             return
         case .reset(let forcedLayer):
-            layer = forcedLayer
+            layer = Self.redirectLegacyRecentEmoji(forcedLayer)
             returnLayer = .letters
             panel = nil
             shift = .off
@@ -134,7 +141,8 @@ struct KeyTaoKeyboardNavigation {
             }
             layer = resolve("back")
             returnLayer = .letters
-        case .layer(let next):
+        case .layer(let rawNext):
+            let next = Self.redirectLegacyRecentEmoji(rawNext)
             if next == .letters {
                 returnLayer = .letters
             } else if next != layer, !(layer.isInputPage && next.isInputPage) {
@@ -286,45 +294,1579 @@ struct KeyTaoClipboardHistory {
     }
 }
 
-struct KeyTaoEmojiSearchIndex {
-    private let entries: [(emoji: String, keywords: [String])]
+struct KeyTaoCharacterSearchEntry: Equatable {
+    let text: String
+    let keywords: [String]
+    let tabKeywords: [String]
 
-    init(keywords: [String: [String]]) {
-        entries = keywords.map { emoji, terms in
-            (emoji, ([emoji] + terms).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+    init(text: String, keywords: [String], tabKeywords: [String] = []) {
+        self.text = text
+        self.keywords = keywords
+        self.tabKeywords = tabKeywords
+    }
+}
+
+/// Contiguous buffer backed by `mmap`/`munmap` on Darwin so large keyword pools
+/// return 100% of their pages to the OS immediately on `deinit` without lingering
+/// in libmalloc's medium-zone cache. Only for trivial value types (POD).
+private final class KeyTaoMmapBuffer<Element> {
+    private(set) var count: Int = 0
+    private var capacity: Int = 0
+    #if canImport(Darwin)
+    private var base: UnsafeMutablePointer<Element>?
+    private var mappedBytes: Int = 0
+    #else
+    private var storage: [Element] = []
+    #endif
+
+    init(initialCapacity: Int = 0) {
+        if initialCapacity > 0 {
+            reserveCapacity(initialCapacity)
         }
     }
 
-    func search(query: String, recents: [String], limit: Int = 60) -> [String] {
+    deinit {
+        #if canImport(Darwin)
+        if let base, mappedBytes > 0 {
+            munmap(base, mappedBytes)
+        }
+        #endif
+    }
+
+    subscript(index: Int) -> Element {
+        get {
+            #if canImport(Darwin)
+            return base![index]
+            #else
+            return storage[index]
+            #endif
+        }
+        set {
+            #if canImport(Darwin)
+            base![index] = newValue
+            #else
+            storage[index] = newValue
+            #endif
+        }
+    }
+
+    func append(_ element: Element) {
+        if count == capacity {
+            reserveCapacity(max(64, capacity * 2))
+        }
+        #if canImport(Darwin)
+        base!.advanced(by: count).initialize(to: element)
+        #else
+        storage.append(element)
+        #endif
+        count += 1
+    }
+
+    func append<S: Sequence>(contentsOf elements: S) where S.Element == Element {
+        for element in elements {
+            append(element)
+        }
+    }
+
+    func truncate(to newCount: Int) {
+        guard newCount < count else { return }
+        #if !canImport(Darwin)
+        storage.removeSubrange(newCount..<count)
+        #endif
+        count = newCount
+    }
+
+    func reserveCapacity(_ requested: Int) {
+        guard requested > capacity else { return }
+        #if canImport(Darwin)
+        let stride = MemoryLayout<Element>.stride
+        let pageSize = max(4096, Int(getpagesize()))
+        let rawBytes = max(pageSize, requested * stride)
+        let alignedBytes = (rawBytes + pageSize - 1) & ~(pageSize - 1)
+        let ptr = mmap(nil, alignedBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        guard ptr != MAP_FAILED, let rawPtr = ptr else { return }
+        let typed = rawPtr.bindMemory(to: Element.self, capacity: alignedBytes / stride)
+        if let oldBase = base {
+            if count > 0 {
+                memcpy(typed, oldBase, count * stride)
+            }
+            if mappedBytes > 0 {
+                munmap(oldBase, mappedBytes)
+            }
+        }
+        base = typed
+        mappedBytes = alignedBytes
+        capacity = alignedBytes / stride
+        #else
+        storage.reserveCapacity(requested)
+        capacity = requested
+        #endif
+    }
+
+    func copyBytes(offset: Int, length: Int) -> String where Element == UInt8 {
+        guard length > 0 else { return "" }
+        #if canImport(Darwin)
+        guard let base else { return "" }
+        let buf = UnsafeBufferPointer(start: base.advanced(by: offset), count: length)
+        return String(decoding: buf, as: UTF8.self)
+        #else
+        return String(decoding: storage[offset..<(offset + length)], as: UTF8.self)
+        #endif
+    }
+}
+
+/// Unified search index shared by both emoji and symbols (Contract E).
+/// Stores all entry texts, first keywords, and lowercased UTF-8 search words in
+/// contiguous mmap-backed pools with zero per-word or per-entry heap `String`
+/// allocations, so the full emoji + symbol indexes occupy ~1 MB while open
+/// and return cleanly to the OS on `release()`.
+struct KeyTaoCharacterSearchIndex {
+    static let defaultLimit = 40
+
+    private struct WordSpan {
+        let offset: UInt32
+        let length: UInt16
+        let scalarLength: UInt16
+        let isName: Bool
+    }
+
+    private struct IndexedEntry {
+        let textOffset: UInt32
+        let textLength: UInt16
+        let firstKeywordOffset: UInt32
+        let firstKeywordLength: UInt16
+        let loweredTextOffset: UInt32
+        let loweredTextLength: UInt16
+        let textScalarLength: UInt16
+        let wordsStart: UInt32
+        let wordsCount: UInt16
+        let tabWordsStart: UInt32
+        let tabWordsCount: UInt16
+        let nameIndex0: Int32
+        let nameIndex1: Int32
+        let order: Int32
+    }
+
+    private final class Storage {
+        let textPool: KeyTaoMmapBuffer<UInt8>
+        let bytePool: KeyTaoMmapBuffer<UInt8>
+        let words: KeyTaoMmapBuffer<WordSpan>
+        let entries: KeyTaoMmapBuffer<IndexedEntry>
+
+        init(
+            textPool: KeyTaoMmapBuffer<UInt8>,
+            bytePool: KeyTaoMmapBuffer<UInt8>,
+            words: KeyTaoMmapBuffer<WordSpan>,
+            entries: KeyTaoMmapBuffer<IndexedEntry>
+        ) {
+            self.textPool = textPool
+            self.bytePool = bytePool
+            self.words = words
+            self.entries = entries
+        }
+
+        static let empty = Storage(
+            textPool: KeyTaoMmapBuffer(),
+            bytePool: KeyTaoMmapBuffer(),
+            words: KeyTaoMmapBuffer(),
+            entries: KeyTaoMmapBuffer()
+        )
+
+        func entryText(at index: Int) -> String {
+            let e = entries[index]
+            return textPool.copyBytes(offset: Int(e.textOffset), length: Int(e.textLength))
+        }
+
+        func contains(utf8: [UInt8]) -> Bool {
+            let len = utf8.count
+            guard len > 0 else { return false }
+            for idx in 0..<entries.count {
+                let e = entries[idx]
+                guard Int(e.textLength) == len else { continue }
+                let off = Int(e.textOffset)
+                var eq = true
+                var i = 0
+                while i < len {
+                    if textPool[off + i] != utf8[i] { eq = false; break }
+                    i += 1
+                }
+                if eq { return true }
+            }
+            return false
+        }
+
+        func indexOf(utf8: [UInt8]) -> Int? {
+            let len = utf8.count
+            guard len > 0 else { return nil }
+            for idx in 0..<entries.count {
+                let e = entries[idx]
+                guard Int(e.textLength) == len else { continue }
+                let off = Int(e.textOffset)
+                var eq = true
+                var i = 0
+                while i < len {
+                    if textPool[off + i] != utf8[i] { eq = false; break }
+                    i += 1
+                }
+                if eq { return idx }
+            }
+            return nil
+        }
+
+        func firstKeyword(matching utf8: [UInt8]) -> String? {
+            let len = utf8.count
+            guard len > 0 else { return nil }
+            for idx in 0..<entries.count {
+                let e = entries[idx]
+                guard Int(e.textLength) == len else { continue }
+                let off = Int(e.textOffset)
+                var eq = true
+                var i = 0
+                while i < len {
+                    if textPool[off + i] != utf8[i] { eq = false; break }
+                    i += 1
+                }
+                if eq {
+                    guard e.firstKeywordLength > 0 else { return nil }
+                    return textPool.copyBytes(offset: Int(e.firstKeywordOffset), length: Int(e.firstKeywordLength))
+                }
+            }
+            return nil
+        }
+    }
+
+    private struct MatchKey: Comparable {
+        let rank: Int
+        let wordLength: Int
+        let startsOrder: Int
+
+        static func < (lhs: MatchKey, rhs: MatchKey) -> Bool {
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            if lhs.wordLength != rhs.wordLength { return lhs.wordLength < rhs.wordLength }
+            return lhs.startsOrder < rhs.startsOrder
+        }
+    }
+
+    private let base: Storage
+    private let tabBytePool: KeyTaoMmapBuffer<UInt8>
+    private let tabWords: KeyTaoMmapBuffer<WordSpan>
+    private let tabSpanByBaseIndex: [Int: Range<Int>]
+    private let extra: Storage?
+
+    init(entries: [KeyTaoCharacterSearchEntry]) {
+        self.base = Self.buildStorage(from: entries, startOrder: 0)
+        self.tabBytePool = KeyTaoMmapBuffer()
+        self.tabWords = KeyTaoMmapBuffer()
+        self.tabSpanByBaseIndex = [:]
+        self.extra = nil
+    }
+
+    init(orderedEntries: [(String, [String])]) {
+        self.base = Self.buildStorage(orderedEntries: orderedEntries, startOrder: 0)
+        self.tabBytePool = KeyTaoMmapBuffer()
+        self.tabWords = KeyTaoMmapBuffer()
+        self.tabSpanByBaseIndex = [:]
+        self.extra = nil
+    }
+
+    /// Parses a flat keyword JSON `{"entry": ["word1", ...], ...}` directly into
+    /// contiguous mmap-backed pools without allocating intermediate `[String]` arrays.
+    init(keywordJSONData data: Data) {
+        self.base = Self.buildStorageFromJSON(data)
+        self.tabBytePool = KeyTaoMmapBuffer()
+        self.tabWords = KeyTaoMmapBuffer()
+        self.tabSpanByBaseIndex = [:]
+        self.extra = nil
+    }
+
+    init(keywords: [String: [String]], orderedKeys: [String]? = nil) {
+        let keys = orderedKeys ?? keywords.keys.sorted()
+        var ordered: [(String, [String])] = []
+        ordered.reserveCapacity(keywords.count)
+        var seen = Set<String>()
+        seen.reserveCapacity(keywords.count)
+        for key in keys where seen.insert(key).inserted {
+            ordered.append((key, keywords[key] ?? []))
+        }
+        for key in keywords.keys.sorted() where seen.insert(key).inserted {
+            ordered.append((key, keywords[key] ?? []))
+        }
+        self.init(orderedEntries: ordered)
+    }
+
+    private init(
+        base: Storage,
+        tabBytePool: KeyTaoMmapBuffer<UInt8>,
+        tabWords: KeyTaoMmapBuffer<WordSpan>,
+        tabSpanByBaseIndex: [Int: Range<Int>],
+        extra: Storage?
+    ) {
+        self.base = base
+        self.tabBytePool = tabBytePool
+        self.tabWords = tabWords
+        self.tabSpanByBaseIndex = tabSpanByBaseIndex
+        self.extra = extra
+    }
+
+    /// Reuses the shared prebuilt base storage without copying it, attaching only
+    /// tab-label words (rank 5 at best) and any layout-only extra entries.
+    func applyingTabKeywords(
+        _ tabKeywordsByText: [String: [String]],
+        extraEntries: [KeyTaoCharacterSearchEntry] = []
+    ) -> KeyTaoCharacterSearchIndex {
+        let nextTabPool = KeyTaoMmapBuffer<UInt8>()
+        let nextTabWords = KeyTaoMmapBuffer<WordSpan>()
+        var tabByIndex: [Int: Range<Int>] = [:]
+        var internedTabSpans: [String: WordSpan] = [:]
+
+        func internTabWord(_ raw: String) -> WordSpan? {
+            let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lowered.isEmpty else { return nil }
+            if let existing = internedTabSpans[lowered] { return existing }
+            let utf8 = lowered.utf8
+            guard utf8.count <= Int(UInt16.max) else { return nil }
+            let offset = UInt32(nextTabPool.count)
+            nextTabPool.append(contentsOf: utf8)
+            let span = WordSpan(
+                offset: offset,
+                length: UInt16(utf8.count),
+                scalarLength: UInt16(min(lowered.unicodeScalars.count, Int(UInt16.max))),
+                isName: false
+            )
+            internedTabSpans[lowered] = span
+            return span
+        }
+
+        // Attach tab-label words only for keys present in the base storage without
+        // materializing all base entry strings into a Set<String>.
+        if !tabKeywordsByText.isEmpty {
+            for (text, extraTab) in tabKeywordsByText where !extraTab.isEmpty {
+                guard let idx = base.indexOf(utf8: Array(text.utf8)) else { continue }
+                let start = nextTabWords.count
+                var seenWords = Set<String>()
+                for raw in extraTab {
+                    let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !lowered.isEmpty, seenWords.insert(lowered).inserted,
+                          let span = internTabWord(lowered) else { continue }
+                    nextTabWords.append(span)
+                }
+                if nextTabWords.count > start {
+                    tabByIndex[idx] = start..<nextTabWords.count
+                }
+            }
+        }
+
+        var extraOnly: [KeyTaoCharacterSearchEntry] = []
+        var seenExtra = Set<String>()
+        for raw in extraEntries {
+            let text = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seenExtra.insert(text).inserted, !base.contains(utf8: Array(text.utf8)) else { continue }
+            let extraTabs = (tabKeywordsByText[text] ?? []) + raw.tabKeywords
+            extraOnly.append(KeyTaoCharacterSearchEntry(
+                text: text,
+                keywords: raw.keywords,
+                tabKeywords: extraTabs
+            ))
+        }
+        let extraStorage = extraOnly.isEmpty ? nil : Self.buildStorage(from: extraOnly, startOrder: base.entries.count)
+        return KeyTaoCharacterSearchIndex(
+            base: base,
+            tabBytePool: nextTabPool,
+            tabWords: nextTabWords,
+            tabSpanByBaseIndex: tabByIndex,
+            extra: extraStorage
+        )
+    }
+
+    private static func utf8ScalarCount(_ pool: KeyTaoMmapBuffer<UInt8>, offset: Int, length: Int) -> Int {
+        var count = 0
+        var i = 0
+        while i < length {
+            if (pool[offset + i] & 0xC0) != 0x80 { count += 1 }
+            i += 1
+        }
+        return count
+    }
+
+    private static func containsHanBytes(_ pool: KeyTaoMmapBuffer<UInt8>, offset: Int, length: Int) -> Bool {
+        var i = 0
+        while i < length {
+            let b0 = pool[offset + i]
+            if b0 < 0x80 {
+                i += 1
+            } else if b0 < 0xE0 {
+                i += 2
+            } else if b0 < 0xF0 {
+                guard i + 2 < length else { return false }
+                let scalar = (UInt32(b0 & 0x0F) << 12)
+                    | (UInt32(pool[offset + i + 1] & 0x3F) << 6)
+                    | UInt32(pool[offset + i + 2] & 0x3F)
+                if scalar > 0x2E7F { return true }
+                i += 3
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasTwoConsecutiveASCIILetters(_ pool: KeyTaoMmapBuffer<UInt8>, offset: Int, length: Int) -> Bool {
+        var run = 0
+        var i = 0
+        while i < length {
+            let b = pool[offset + i]
+            if b >= 97 && b <= 122 {
+                run += 1
+                if run == 2 { return true }
+            } else {
+                run = 0
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func trimASCIIWhitespace(_ bytes: [UInt8]) -> ArraySlice<UInt8> {
+        var lo = bytes.startIndex
+        var hi = bytes.endIndex
+        while lo < hi {
+            let b = bytes[lo]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { lo += 1 } else { break }
+        }
+        while hi > lo {
+            let b = bytes[hi - 1]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { hi -= 1 } else { break }
+        }
+        return bytes[lo..<hi]
+    }
+
+    private static func appendLowercasedUTF8(
+        _ slice: ArraySlice<UInt8>,
+        into pool: KeyTaoMmapBuffer<UInt8>
+    ) -> (offset: UInt32, length: UInt16) {
+        let offset = UInt32(pool.count)
+        var needsUnicodeLower = false
+        for b in slice where b >= 0xC2 && b <= 0xDF {
+            needsUnicodeLower = true
+            break
+        }
+        if !needsUnicodeLower {
+            let maxLen = min(slice.count, Int(UInt16.max))
+            var count = 0
+            for b in slice {
+                if count == maxLen { break }
+                pool.append((b >= 65 && b <= 90) ? (b + 32) : b)
+                count += 1
+            }
+            return (offset, UInt16(count))
+        } else {
+            let lowered = String(decoding: slice, as: UTF8.self).lowercased()
+            let utf8 = lowered.utf8
+            let len = min(utf8.count, Int(UInt16.max))
+            pool.append(contentsOf: utf8.prefix(len))
+            return (offset, UInt16(len))
+        }
+    }
+
+    private static func spansEqual(
+        _ pool: KeyTaoMmapBuffer<UInt8>,
+        aOff: Int,
+        aLen: Int,
+        bOff: Int,
+        bLen: Int
+    ) -> Bool {
+        guard aLen == bLen else { return false }
+        var i = 0
+        while i < aLen {
+            if pool[aOff + i] != pool[bOff + i] { return false }
+            i += 1
+        }
+        return true
+    }
+
+    private static func finishEntry(
+        rawTextBytes: ArraySlice<UInt8>,
+        firstKeywordOffset: UInt32,
+        firstKeywordLength: UInt16,
+        wordsStart: UInt32,
+        tabWordsStart: UInt32,
+        order: Int,
+        textPool: KeyTaoMmapBuffer<UInt8>,
+        bytePool: KeyTaoMmapBuffer<UInt8>,
+        words: KeyTaoMmapBuffer<WordSpan>,
+        entries: KeyTaoMmapBuffer<IndexedEntry>
+    ) {
+        let wStart = Int(wordsStart)
+        let wEnd = Int(tabWordsStart)
+        var firstHanIdx = -1
+        var firstLatinIdx = -1
+        for i in wStart..<wEnd {
+            let w = words[i]
+            let off = Int(w.offset)
+            let len = Int(w.length)
+            if firstHanIdx == -1 && containsHanBytes(bytePool, offset: off, length: len) {
+                firstHanIdx = i
+            } else if firstLatinIdx == -1
+                        && !containsHanBytes(bytePool, offset: off, length: len)
+                        && hasTwoConsecutiveASCIILetters(bytePool, offset: off, length: len) {
+                firstLatinIdx = i
+            }
+            if firstHanIdx != -1 && firstLatinIdx != -1 { break }
+        }
+        var nameIndex0: Int32 = -1
+        var nameIndex1: Int32 = -1
+        if firstHanIdx != -1 {
+            let w = words[firstHanIdx]
+            words[firstHanIdx] = WordSpan(offset: w.offset, length: w.length, scalarLength: w.scalarLength, isName: true)
+            nameIndex0 = Int32(firstHanIdx)
+        }
+        if firstLatinIdx != -1 {
+            let w = words[firstLatinIdx]
+            words[firstLatinIdx] = WordSpan(offset: w.offset, length: w.length, scalarLength: w.scalarLength, isName: true)
+            if nameIndex0 == -1 { nameIndex0 = Int32(firstLatinIdx) }
+            else { nameIndex1 = Int32(firstLatinIdx) }
+        }
+
+        let textOff = UInt32(textPool.count)
+        let textLen = min(rawTextBytes.count, Int(UInt16.max))
+        textPool.append(contentsOf: rawTextBytes.prefix(textLen))
+
+        let loweredText = appendLowercasedUTF8(rawTextBytes, into: bytePool)
+        let textScalars = utf8ScalarCount(bytePool, offset: Int(loweredText.offset), length: Int(loweredText.length))
+
+        entries.append(IndexedEntry(
+            textOffset: textOff,
+            textLength: UInt16(textLen),
+            firstKeywordOffset: firstKeywordOffset,
+            firstKeywordLength: firstKeywordLength,
+            loweredTextOffset: loweredText.offset,
+            loweredTextLength: loweredText.length,
+            textScalarLength: UInt16(min(textScalars, Int(UInt16.max))),
+            wordsStart: wordsStart,
+            wordsCount: UInt16(min(wEnd - wStart, Int(UInt16.max))),
+            tabWordsStart: tabWordsStart,
+            tabWordsCount: UInt16(min(words.count - wEnd, Int(UInt16.max))),
+            nameIndex0: nameIndex0,
+            nameIndex1: nameIndex1,
+            order: Int32(order)
+        ))
+    }
+
+    private static func appendEntryFromStrings(
+        text: String,
+        keywords: [String],
+        tabKeywords: [String],
+        order: Int,
+        textPool: KeyTaoMmapBuffer<UInt8>,
+        bytePool: KeyTaoMmapBuffer<UInt8>,
+        words: KeyTaoMmapBuffer<WordSpan>,
+        entries: KeyTaoMmapBuffer<IndexedEntry>
+    ) {
+        let wordsStart = UInt32(words.count)
+        var firstKwOff: UInt32 = 0
+        var firstKwLen: UInt16 = 0
+        for rawWord in keywords {
+            let trimmed = rawWord.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let rawBytes = Array(trimmed.utf8)
+            if firstKwLen == 0 {
+                firstKwOff = UInt32(textPool.count)
+                let l = min(rawBytes.count, Int(UInt16.max))
+                textPool.append(contentsOf: rawBytes.prefix(l))
+                firstKwLen = UInt16(l)
+            }
+            let beforeCount = bytePool.count
+            let lowered = appendLowercasedUTF8(rawBytes[...], into: bytePool)
+            var dup = false
+            for i in Int(wordsStart)..<words.count {
+                if spansEqual(bytePool, aOff: Int(words[i].offset), aLen: Int(words[i].length),
+                              bOff: Int(lowered.offset), bLen: Int(lowered.length)) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                bytePool.truncate(to: beforeCount)
+            } else {
+                let sc = utf8ScalarCount(bytePool, offset: Int(lowered.offset), length: Int(lowered.length))
+                words.append(WordSpan(
+                    offset: lowered.offset,
+                    length: lowered.length,
+                    scalarLength: UInt16(min(sc, Int(UInt16.max))),
+                    isName: false
+                ))
+            }
+        }
+        let tabWordsStart = UInt32(words.count)
+        for raw in tabKeywords {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let rawBytes = Array(trimmed.utf8)
+            let beforeCount = bytePool.count
+            let lowered = appendLowercasedUTF8(rawBytes[...], into: bytePool)
+            var dup = false
+            for i in Int(tabWordsStart)..<words.count {
+                if spansEqual(bytePool, aOff: Int(words[i].offset), aLen: Int(words[i].length),
+                              bOff: Int(lowered.offset), bLen: Int(lowered.length)) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                bytePool.truncate(to: beforeCount)
+            } else {
+                let sc = utf8ScalarCount(bytePool, offset: Int(lowered.offset), length: Int(lowered.length))
+                words.append(WordSpan(
+                    offset: lowered.offset,
+                    length: lowered.length,
+                    scalarLength: UInt16(min(sc, Int(UInt16.max))),
+                    isName: false
+                ))
+            }
+        }
+        let textBytes = Array(text.utf8)
+        finishEntry(
+            rawTextBytes: textBytes[...],
+            firstKeywordOffset: firstKwOff,
+            firstKeywordLength: firstKwLen,
+            wordsStart: wordsStart,
+            tabWordsStart: tabWordsStart,
+            order: order,
+            textPool: textPool,
+            bytePool: bytePool,
+            words: words,
+            entries: entries
+        )
+    }
+
+    private static func buildStorage(from rawEntries: [KeyTaoCharacterSearchEntry], startOrder: Int) -> Storage {
+        guard !rawEntries.isEmpty else { return .empty }
+        var seen = Set<String>()
+        seen.reserveCapacity(rawEntries.count)
+        let textPool = KeyTaoMmapBuffer<UInt8>(initialCapacity: rawEntries.count * 24)
+        let bytePool = KeyTaoMmapBuffer<UInt8>(initialCapacity: rawEntries.count * 64)
+        let words = KeyTaoMmapBuffer<WordSpan>(initialCapacity: rawEntries.count * 6)
+        let entries = KeyTaoMmapBuffer<IndexedEntry>(initialCapacity: rawEntries.count)
+        for raw in rawEntries {
+            let text = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
+            appendEntryFromStrings(
+                text: text,
+                keywords: raw.keywords,
+                tabKeywords: raw.tabKeywords,
+                order: startOrder + entries.count,
+                textPool: textPool,
+                bytePool: bytePool,
+                words: words,
+                entries: entries
+            )
+        }
+        return Storage(textPool: textPool, bytePool: bytePool, words: words, entries: entries)
+    }
+
+    private static func buildStorage(orderedEntries: [(String, [String])], startOrder: Int) -> Storage {
+        guard !orderedEntries.isEmpty else { return .empty }
+        var seen = Set<String>()
+        seen.reserveCapacity(orderedEntries.count)
+        let textPool = KeyTaoMmapBuffer<UInt8>(initialCapacity: orderedEntries.count * 24)
+        let bytePool = KeyTaoMmapBuffer<UInt8>(initialCapacity: orderedEntries.count * 64)
+        let words = KeyTaoMmapBuffer<WordSpan>(initialCapacity: orderedEntries.count * 6)
+        let entries = KeyTaoMmapBuffer<IndexedEntry>(initialCapacity: orderedEntries.count)
+        for (rawText, keywords) in orderedEntries {
+            let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
+            appendEntryFromStrings(
+                text: text,
+                keywords: keywords,
+                tabKeywords: [],
+                order: startOrder + entries.count,
+                textPool: textPool,
+                bytePool: bytePool,
+                words: words,
+                entries: entries
+            )
+        }
+        return Storage(textPool: textPool, bytePool: bytePool, words: words, entries: entries)
+    }
+
+    private static func fnv1a(_ bytes: [UInt8]) -> UInt64 {
+        var h: UInt64 = 14695981039346656037
+        for b in bytes {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return h
+    }
+
+    private static func buildStorageFromJSON(_ data: Data) -> Storage {
+        guard !data.isEmpty else { return .empty }
+        return data.withUnsafeBytes { rawBuf -> Storage in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var i = 0
+
+            func skipWS() {
+                while i < count {
+                    let b = bytes[i]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+                }
+            }
+            func hexVal(_ b: UInt8) -> UInt32? {
+                if b >= 48 && b <= 57 { return UInt32(b - 48) }
+                if b >= 65 && b <= 70 { return UInt32(b - 55) }
+                if b >= 97 && b <= 102 { return UInt32(b - 87) }
+                return nil
+            }
+            func parseHex4() -> UInt32? {
+                guard i + 4 <= count,
+                      let a = hexVal(bytes[i]), let b = hexVal(bytes[i + 1]),
+                      let c = hexVal(bytes[i + 2]), let d = hexVal(bytes[i + 3]) else { return nil }
+                i += 4
+                return (a << 12) | (b << 8) | (c << 4) | d
+            }
+            var scratch: [UInt8] = []
+            scratch.reserveCapacity(128)
+            func parseStringBytes() -> Bool {
+                scratch.removeAll(keepingCapacity: true)
+                guard i < count && bytes[i] == 0x22 else { return false }
+                i += 1
+                while i < count {
+                    let b = bytes[i]
+                    if b == 0x22 {
+                        i += 1
+                        return true
+                    }
+                    if b == 0x5C {
+                        i += 1
+                        guard i < count else { return false }
+                        let esc = bytes[i]
+                        i += 1
+                        switch esc {
+                        case 0x22: scratch.append(0x22)
+                        case 0x5C: scratch.append(0x5C)
+                        case 0x2F: scratch.append(0x2F)
+                        case 0x62: scratch.append(0x08)
+                        case 0x66: scratch.append(0x0C)
+                        case 0x6E: scratch.append(0x0A)
+                        case 0x72: scratch.append(0x0D)
+                        case 0x74: scratch.append(0x09)
+                        case 0x75:
+                            guard let u1 = parseHex4() else { return false }
+                            var scalarValue = u1
+                            if (0xD800...0xDBFF).contains(u1),
+                               i + 6 <= count, bytes[i] == 0x5C, bytes[i + 1] == 0x75 {
+                                let saved = i
+                                i += 2
+                                if let u2 = parseHex4(), (0xDC00...0xDFFF).contains(u2) {
+                                    scalarValue = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                                } else {
+                                    i = saved
+                                }
+                            }
+                            if let scalar = UnicodeScalar(scalarValue) {
+                                scratch.append(contentsOf: String(scalar).utf8)
+                            }
+                        default:
+                            return false
+                        }
+                    } else {
+                        scratch.append(b)
+                        i += 1
+                    }
+                }
+                return false
+            }
+
+            skipWS()
+            guard i < count && bytes[i] == 0x7B else { return .empty }
+            i += 1
+
+            let estEntries = max(64, count / 96)
+            let textPool = KeyTaoMmapBuffer<UInt8>(initialCapacity: max(4096, count / 3))
+            let bytePool = KeyTaoMmapBuffer<UInt8>(initialCapacity: max(4096, count))
+            let words = KeyTaoMmapBuffer<WordSpan>(initialCapacity: max(256, count / 10))
+            let entries = KeyTaoMmapBuffer<IndexedEntry>(initialCapacity: estEntries)
+
+            // Open-addressing hash table backed by mmap to deduplicate keys with zero tiny heap allocations.
+            var tableCap = 128
+            while tableCap < estEntries * 3 { tableCap *= 2 }
+            let hashTable = KeyTaoMmapBuffer<Int32>(initialCapacity: tableCap)
+            for _ in 0..<tableCap { hashTable.append(-1) }
+            let mask = tableCap - 1
+
+            func insertKeyIfNew(_ key: [UInt8], entryIndex: Int32) -> Bool {
+                var slot = Int(truncatingIfNeeded: fnv1a(key)) & mask
+                var probes = 0
+                while probes < tableCap {
+                    let existing = hashTable[slot]
+                    if existing == -1 {
+                        hashTable[slot] = entryIndex
+                        return true
+                    }
+                    let e = entries[Int(existing)]
+                    if Int(e.textLength) == key.count {
+                        let off = Int(e.textOffset)
+                        var eq = true
+                        var k = 0
+                        while k < key.count {
+                            if textPool[off + k] != key[k] { eq = false; break }
+                            k += 1
+                        }
+                        if eq { return false }
+                    }
+                    slot = (slot + 1) & mask
+                    probes += 1
+                }
+                return true
+            }
+
+            var keyBuf: [UInt8] = []
+            keyBuf.reserveCapacity(32)
+
+            while i < count {
+                skipWS()
+                if i < count && bytes[i] == 0x7D { break }
+                guard parseStringBytes() else { break }
+                let trimmedKey = trimASCIIWhitespace(scratch)
+                keyBuf.removeAll(keepingCapacity: true)
+                keyBuf.append(contentsOf: trimmedKey)
+                skipWS()
+                guard i < count && bytes[i] == 0x3A else { break }
+                i += 1
+                skipWS()
+                guard i < count && bytes[i] == 0x5B else { break }
+                i += 1
+
+                let nextEntryIdx = Int32(entries.count)
+                let shouldRecord = !keyBuf.isEmpty && insertKeyIfNew(keyBuf, entryIndex: nextEntryIdx)
+                let wordsStart = UInt32(words.count)
+                var firstKwOff: UInt32 = 0
+                var firstKwLen: UInt16 = 0
+
+                while i < count {
+                    skipWS()
+                    if i < count && bytes[i] == 0x5D {
+                        i += 1
+                        break
+                    }
+                    guard parseStringBytes() else {
+                        return Storage(textPool: textPool, bytePool: bytePool, words: words, entries: entries)
+                    }
+                    if shouldRecord {
+                        let trimmedWord = trimASCIIWhitespace(scratch)
+                        if !trimmedWord.isEmpty {
+                            if firstKwLen == 0 {
+                                firstKwOff = UInt32(textPool.count)
+                                let l = min(trimmedWord.count, Int(UInt16.max))
+                                textPool.append(contentsOf: trimmedWord.prefix(l))
+                                firstKwLen = UInt16(l)
+                            }
+                            let beforeCount = bytePool.count
+                            let lowered = appendLowercasedUTF8(trimmedWord, into: bytePool)
+                            var dup = false
+                            for wi in Int(wordsStart)..<words.count {
+                                if spansEqual(bytePool, aOff: Int(words[wi].offset), aLen: Int(words[wi].length),
+                                              bOff: Int(lowered.offset), bLen: Int(lowered.length)) {
+                                    dup = true
+                                    break
+                                }
+                            }
+                            if dup {
+                                bytePool.truncate(to: beforeCount)
+                            } else {
+                                let sc = utf8ScalarCount(bytePool, offset: Int(lowered.offset), length: Int(lowered.length))
+                                words.append(WordSpan(
+                                    offset: lowered.offset,
+                                    length: lowered.length,
+                                    scalarLength: UInt16(min(sc, Int(UInt16.max))),
+                                    isName: false
+                                ))
+                            }
+                        }
+                    }
+                    skipWS()
+                    if i < count && bytes[i] == 0x2C { i += 1 }
+                }
+
+                if shouldRecord {
+                    let tabWordsStart = UInt32(words.count)
+                    finishEntry(
+                        rawTextBytes: keyBuf[...],
+                        firstKeywordOffset: firstKwOff,
+                        firstKeywordLength: firstKwLen,
+                        wordsStart: wordsStart,
+                        tabWordsStart: tabWordsStart,
+                        order: entries.count,
+                        textPool: textPool,
+                        bytePool: bytePool,
+                        words: words,
+                        entries: entries
+                    )
+                }
+                skipWS()
+                if i < count && bytes[i] == 0x2C { i += 1 }
+            }
+            return Storage(textPool: textPool, bytePool: bytePool, words: words, entries: entries)
+        }
+    }
+
+    func firstKeyword(for text: String) -> String? {
+        let utf8 = Array(text.utf8)
+        return base.firstKeyword(matching: utf8) ?? extra?.firstKeyword(matching: utf8)
+    }
+
+    func search(query: String, recents: [String] = [], limit: Int = defaultLimit) -> [String] {
         guard limit > 0 else { return [] }
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var recentRanks: [String: Int] = [:]
         var uniqueRecents: [String] = []
-        for emoji in recents where recentRanks[emoji] == nil {
-            recentRanks[emoji] = uniqueRecents.count
-            uniqueRecents.append(emoji)
+        for item in recents where !item.isEmpty && recentRanks[item] == nil {
+            recentRanks[item] = uniqueRecents.count
+            uniqueRecents.append(item)
         }
-        guard !query.isEmpty else { return Array(uniqueRecents.prefix(limit)) }
-        var matches: [(emoji: String, rank: Int, recent: Int)] = []
-        for entry in entries {
+        guard !trimmed.isEmpty else {
+            return Array(uniqueRecents.prefix(limit))
+        }
+        let tokenStrings = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokenStrings.isEmpty else {
+            return Array(uniqueRecents.prefix(limit))
+        }
+        let wholeBytes = Array(trimmed.utf8)
+        let wholeInside = Self.containsHan(trimmed) || trimmed.unicodeScalars.count > 1
+        let preparedTokens: [(bytes: [UInt8], inside: Bool)] = tokenStrings.map { token in
+            (Array(token.utf8), Self.containsHan(token) || token.unicodeScalars.count > 1)
+        }
+
+        struct Candidate {
+            let text: String
             let rank: Int
-            if entry.keywords.contains(query) {
-                rank = 0
-            } else if entry.keywords.contains(where: { $0.hasPrefix(query) }) {
-                rank = 1
-            } else if entry.keywords.contains(where: { $0.contains(query) }) {
-                rank = 2
-            } else {
-                continue
+            let recent: Int
+            let wordLength: Int
+            let startsOrder: Int
+            let order: Int32
+        }
+
+        var matches: [Candidate] = []
+        let hasRecents = !recentRanks.isEmpty
+
+        func scanStorage(_ storage: Storage, useOverlayTabs: Bool) {
+            let pool = storage.bytePool
+            let wordList = storage.words
+            for idx in 0..<storage.entries.count {
+                let entry = storage.entries[idx]
+                let extraTabRange = useOverlayTabs ? tabSpanByBaseIndex[idx] : nil
+                let matchKey: MatchKey?
+                if preparedTokens.count == 1 {
+                    matchKey = Self.matchToken(
+                        qBytes: preparedTokens[0].bytes,
+                        inside: preparedTokens[0].inside,
+                        entry: entry,
+                        pool: pool,
+                        words: wordList,
+                        overlayTabPool: tabBytePool,
+                        overlayTabWords: tabWords,
+                        overlayTabRange: extraTabRange
+                    )
+                } else {
+                    let wholeKey = Self.matchToken(
+                        qBytes: wholeBytes,
+                        inside: wholeInside,
+                        entry: entry,
+                        pool: pool,
+                        words: wordList,
+                        overlayTabPool: tabBytePool,
+                        overlayTabWords: tabWords,
+                        overlayTabRange: extraTabRange
+                    )
+                    var worstTokenKey: MatchKey?
+                    var allMatched = true
+                    for token in preparedTokens {
+                        guard let tk = Self.matchToken(
+                            qBytes: token.bytes,
+                            inside: token.inside,
+                            entry: entry,
+                            pool: pool,
+                            words: wordList,
+                            overlayTabPool: tabBytePool,
+                            overlayTabWords: tabWords,
+                            overlayTabRange: extraTabRange
+                        ) else {
+                            allMatched = false
+                            break
+                        }
+                        if let current = worstTokenKey {
+                            if current < tk { worstTokenKey = tk }
+                        } else {
+                            worstTokenKey = tk
+                        }
+                    }
+                    let combinedTokens = allMatched ? worstTokenKey : nil
+                    switch (wholeKey, combinedTokens) {
+                    case let (w?, t?): matchKey = min(w, t)
+                    case let (w?, nil): matchKey = w
+                    case let (nil, t?): matchKey = t
+                    case (nil, nil): matchKey = nil
+                    }
+                }
+                guard let key = matchKey else { continue }
+                let text = storage.entryText(at: idx)
+                let recent = hasRecents ? (recentRanks[text] ?? Int.max) : Int.max
+                matches.append(Candidate(
+                    text: text,
+                    rank: key.rank,
+                    recent: recent,
+                    wordLength: key.wordLength,
+                    startsOrder: key.startsOrder,
+                    order: entry.order
+                ))
             }
-            matches.append((entry.emoji, rank, recentRanks[entry.emoji] ?? Int.max))
         }
-        matches.sort {
-            if $0.rank != $1.rank { return $0.rank < $1.rank }
-            if $0.recent != $1.recent { return $0.recent < $1.recent }
-            return $0.emoji < $1.emoji
+
+        scanStorage(base, useOverlayTabs: !tabSpanByBaseIndex.isEmpty)
+        if let extra {
+            scanStorage(extra, useOverlayTabs: false)
         }
-        return matches.prefix(limit).map(\.emoji)
+
+        matches.sort { a, b in
+            if a.rank != b.rank { return a.rank < b.rank }
+            if a.recent != b.recent { return a.recent < b.recent }
+            if a.wordLength != b.wordLength { return a.wordLength < b.wordLength }
+            if a.startsOrder != b.startsOrder { return a.startsOrder < b.startsOrder }
+            return a.order < b.order
+        }
+        return matches.prefix(limit).map(\.text)
+    }
+
+    private static func matchToken(
+        qBytes: [UInt8],
+        inside: Bool,
+        entry: IndexedEntry,
+        pool: KeyTaoMmapBuffer<UInt8>,
+        words: KeyTaoMmapBuffer<WordSpan>,
+        overlayTabPool: KeyTaoMmapBuffer<UInt8>,
+        overlayTabWords: KeyTaoMmapBuffer<WordSpan>,
+        overlayTabRange: Range<Int>?
+    ) -> MatchKey? {
+        var best: MatchKey?
+        var nameContainsChecked = false
+        var nameContainsQuery = false
+
+        let wStart = Int(entry.wordsStart)
+        let wEnd = wStart + Int(entry.wordsCount)
+        if wStart < wEnd {
+            for i in wStart..<wEnd {
+                let w = words[i]
+                let off = Int(w.offset)
+                let len = Int(w.length)
+                let starts = startsWithSpan(pool, offset: off, length: len, needle: qBytes)
+                let has = starts || (inside && containsSpan(pool, offset: off, length: len, needle: qBytes))
+                guard has else { continue }
+                let r: Int
+                if len == qBytes.count && starts {
+                    if w.isName {
+                        r = 0
+                    } else if inside {
+                        if !nameContainsChecked {
+                            nameContainsChecked = true
+                            if entry.nameIndex0 >= 0 {
+                                let n0 = words[Int(entry.nameIndex0)]
+                                nameContainsQuery = containsSpan(pool, offset: Int(n0.offset), length: Int(n0.length), needle: qBytes)
+                            }
+                            if !nameContainsQuery && entry.nameIndex1 >= 0 {
+                                let n1 = words[Int(entry.nameIndex1)]
+                                nameContainsQuery = containsSpan(pool, offset: Int(n1.offset), length: Int(n1.length), needle: qBytes)
+                            }
+                        }
+                        r = nameContainsQuery ? 1 : 2
+                    } else {
+                        r = 2
+                    }
+                } else if w.isName {
+                    r = 3
+                } else if starts {
+                    r = 4
+                } else {
+                    r = 5
+                }
+                let key = MatchKey(rank: r, wordLength: Int(w.scalarLength), startsOrder: starts ? 0 : 1)
+                if best == nil || key < best! { best = key }
+            }
+        }
+
+        let tStart = Int(entry.tabWordsStart)
+        let tEnd = tStart + Int(entry.tabWordsCount)
+        if tStart < tEnd {
+            for i in tStart..<tEnd {
+                let w = words[i]
+                let off = Int(w.offset)
+                let len = Int(w.length)
+                let starts = startsWithSpan(pool, offset: off, length: len, needle: qBytes)
+                let has = starts || (inside && containsSpan(pool, offset: off, length: len, needle: qBytes))
+                guard has else { continue }
+                let key = MatchKey(rank: 5, wordLength: Int(w.scalarLength), startsOrder: starts ? 0 : 1)
+                if best == nil || key < best! { best = key }
+            }
+        }
+
+        if let overlayTabRange {
+            for i in overlayTabRange {
+                let w = overlayTabWords[i]
+                let off = Int(w.offset)
+                let len = Int(w.length)
+                let starts = startsWithSpan(overlayTabPool, offset: off, length: len, needle: qBytes)
+                let has = starts || (inside && containsSpan(overlayTabPool, offset: off, length: len, needle: qBytes))
+                guard has else { continue }
+                let key = MatchKey(rank: 5, wordLength: Int(w.scalarLength), startsOrder: starts ? 0 : 1)
+                if best == nil || key < best! { best = key }
+            }
+        }
+
+        let tLen = Int(entry.loweredTextLength)
+        if tLen == qBytes.count && startsWithSpan(pool, offset: Int(entry.loweredTextOffset), length: tLen, needle: qBytes) {
+            let key = MatchKey(rank: 0, wordLength: Int(entry.textScalarLength), startsOrder: 0)
+            if best == nil || key < best! { best = key }
+        }
+        return best
+    }
+
+    private static func containsHan(_ word: String) -> Bool {
+        word.unicodeScalars.contains { $0.value > 0x2E7F }
+    }
+
+    private static func startsWithSpan(_ pool: KeyTaoMmapBuffer<UInt8>, offset: Int, length: Int, needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n <= length else { return false }
+        var i = 0
+        while i < n {
+            if pool[offset + i] != needle[i] { return false }
+            i += 1
+        }
+        return true
+    }
+
+    private static func containsSpan(_ pool: KeyTaoMmapBuffer<UInt8>, offset: Int, length: Int, needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n > 0 else { return true }
+        let limit = length - n
+        guard limit >= 0 else { return false }
+        let first = needle[0]
+        var i = 0
+        while i <= limit {
+            if pool[offset + i] == first {
+                var j = 1
+                while j < n && pool[offset + i + j] == needle[j] { j += 1 }
+                if j == n { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Parses a flat JSON object `{"entry": ["word1", "word2"], ...}` while preserving exact file key order.
+    static func parseOrderedKeywordJSON(_ data: Data) -> [(String, [String])] {
+        let bytes = Array(data)
+        let count = bytes.count
+        var i = 0
+
+        func skipWS() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        func hexValue(_ b: UInt8) -> UInt32? {
+            if b >= 48 && b <= 57 { return UInt32(b - 48) }
+            if b >= 65 && b <= 70 { return UInt32(b - 55) }
+            if b >= 97 && b <= 102 { return UInt32(b - 87) }
+            return nil
+        }
+
+        func parseHex4() -> UInt32? {
+            guard i + 4 <= count,
+                  let a = hexValue(bytes[i]),
+                  let b = hexValue(bytes[i + 1]),
+                  let c = hexValue(bytes[i + 2]),
+                  let d = hexValue(bytes[i + 3]) else { return nil }
+            i += 4
+            return (a << 12) | (b << 8) | (c << 4) | d
+        }
+
+        func parseString() -> String? {
+            guard i < count && bytes[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            var hasEscape = false
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    if !hasEscape {
+                        let str = String(decoding: bytes[start..<i], as: UTF8.self)
+                        i += 1
+                        return str
+                    }
+                    break
+                } else if b == 0x5C {
+                    hasEscape = true
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            guard hasEscape else { return nil }
+            i = start
+            var out: [UInt8] = []
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    i += 1
+                    return String(decoding: out, as: UTF8.self)
+                }
+                if b == 0x5C {
+                    i += 1
+                    guard i < count else { return nil }
+                    let esc = bytes[i]
+                    i += 1
+                    switch esc {
+                    case 0x22: out.append(0x22)
+                    case 0x5C: out.append(0x5C)
+                    case 0x2F: out.append(0x2F)
+                    case 0x62: out.append(0x08)
+                    case 0x66: out.append(0x0C)
+                    case 0x6E: out.append(0x0A)
+                    case 0x72: out.append(0x0D)
+                    case 0x74: out.append(0x09)
+                    case 0x75:
+                        guard let u1 = parseHex4() else { return nil }
+                        var scalarValue = u1
+                        if (0xD800...0xDBFF).contains(u1),
+                           i + 6 <= count, bytes[i] == 0x5C, bytes[i + 1] == 0x75 {
+                            let saved = i
+                            i += 2
+                            if let u2 = parseHex4(), (0xDC00...0xDFFF).contains(u2) {
+                                scalarValue = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            } else {
+                                i = saved
+                            }
+                        }
+                        if let scalar = UnicodeScalar(scalarValue) {
+                            out.append(contentsOf: String(scalar).utf8)
+                        }
+                    default:
+                        return nil
+                    }
+                } else {
+                    out.append(b)
+                    i += 1
+                }
+            }
+            return nil
+        }
+
+        skipWS()
+        guard i < count && bytes[i] == 0x7B else { return [] }
+        i += 1
+        var result: [(String, [String])] = []
+        while i < count {
+            skipWS()
+            if i < count && bytes[i] == 0x7D { break }
+            guard let key = parseString() else { break }
+            skipWS()
+            guard i < count && bytes[i] == 0x3A else { break }
+            i += 1
+            skipWS()
+            guard i < count && bytes[i] == 0x5B else { break }
+            i += 1
+            var words: [String] = []
+            while i < count {
+                skipWS()
+                if i < count && bytes[i] == 0x5D {
+                    i += 1
+                    break
+                }
+                guard let word = parseString() else { return result }
+                words.append(word)
+                skipWS()
+                if i < count && bytes[i] == 0x2C {
+                    i += 1
+                }
+            }
+            result.append((key, words))
+            skipWS()
+            if i < count && bytes[i] == 0x2C {
+                i += 1
+            }
+        }
+        return result
+    }
+}
+
+struct KeyTaoBrowseGridCell: Equatable {
+    let index: Int
+    let rect: CGRect
+    let wide: Bool
+}
+
+struct KeyTaoBrowseGridResult: Equatable {
+    let recentLabelRect: CGRect?
+    let recentCells: [KeyTaoBrowseGridCell]
+    let dividerY: CGFloat?
+    let mainCells: [KeyTaoBrowseGridCell]
+    let contentHeight: CGFloat
+}
+
+enum KeyTaoBrowseGridLayout {
+    static let cellHeight: CGFloat = 42
+    static let recentLabelHeight: CGFloat = 20
+    static let dividerMargin: CGFloat = 4
+    static let dividerThickness: CGFloat = 1
+
+    static func regularColumns(bodyWidth: CGFloat) -> Int {
+        max(8, Int(floor(max(0, bodyWidth) / 56)))
+    }
+
+    static func wideColumns(bodyWidth: CGFloat) -> Int {
+        max(4, Int(floor(max(0, bodyWidth) / 112)))
+    }
+
+    static func isLongEntry(_ text: String) -> Bool {
+        text.count > 3
+    }
+
+    static func layout(
+        bodyWidth: CGFloat,
+        recentTexts: [String],
+        mainTexts: [String],
+        forceWideMain: Bool = false
+    ) -> KeyTaoBrowseGridResult {
+        guard bodyWidth > 0 else {
+            return KeyTaoBrowseGridResult(
+                recentLabelRect: nil,
+                recentCells: [],
+                dividerY: nil,
+                mainCells: [],
+                contentHeight: 0
+            )
+        }
+        let regCols = regularColumns(bodyWidth: bodyWidth)
+        let wCols = wideColumns(bodyWidth: bodyWidth)
+
+        func placeSection(
+            _ texts: [String],
+            forceWide: Bool,
+            maxRows: Int?,
+            startY: CGFloat
+        ) -> (cells: [KeyTaoBrowseGridCell], endY: CGFloat) {
+            var cells: [KeyTaoBrowseGridCell] = []
+            var y = startY
+            var col = 0
+            var rowWide = false
+            var rowsUsed = 0
+            for (index, raw) in texts.enumerated() {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let wide = forceWide || isLongEntry(text)
+                let cols = wide ? wCols : regCols
+                if col > 0 && (rowWide != wide || col >= cols) {
+                    y += cellHeight
+                    col = 0
+                    rowsUsed += 1
+                }
+                if let maxRows, rowsUsed >= maxRows {
+                    break
+                }
+                if col == 0 {
+                    rowWide = wide
+                }
+                let cellWidth = bodyWidth / CGFloat(cols)
+                cells.append(
+                    KeyTaoBrowseGridCell(
+                        index: index,
+                        rect: CGRect(x: CGFloat(col) * cellWidth, y: y, width: cellWidth, height: cellHeight),
+                        wide: wide
+                    )
+                )
+                col += 1
+                if col >= cols {
+                    y += cellHeight
+                    col = 0
+                    rowsUsed += 1
+                }
+            }
+            if col > 0 {
+                y += cellHeight
+            }
+            return (cells, y)
+        }
+
+        let hasRecents = recentTexts.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var recentLabelRect: CGRect?
+        var recentCells: [KeyTaoBrowseGridCell] = []
+        var dividerY: CGFloat?
+        var mainStartY: CGFloat = 0
+
+        if hasRecents {
+            recentLabelRect = CGRect(x: 0, y: 0, width: bodyWidth, height: recentLabelHeight)
+            let placedRecents = placeSection(recentTexts, forceWide: false, maxRows: 2, startY: recentLabelHeight)
+            recentCells = placedRecents.cells
+            if !recentCells.isEmpty {
+                dividerY = placedRecents.endY + dividerMargin
+                mainStartY = placedRecents.endY + dividerMargin * 2 + dividerThickness
+            } else {
+                recentLabelRect = nil
+            }
+        }
+
+        let placedMain = placeSection(mainTexts, forceWide: forceWideMain, maxRows: nil, startY: mainStartY)
+        return KeyTaoBrowseGridResult(
+            recentLabelRect: recentLabelRect,
+            recentCells: recentCells,
+            dividerY: dividerY,
+            mainCells: placedMain.cells,
+            contentHeight: max(mainStartY, placedMain.endY)
+        )
+    }
+}
+
+enum KeyTaoBrowseFooterSlotKind: Equatable {
+    case abc
+    case numbers
+    case segmentEmoji
+    case segmentSymbol
+    case space
+    case backspace
+    case enter
+}
+
+struct KeyTaoBrowseFooterSlot: Equatable {
+    let kind: KeyTaoBrowseFooterSlotKind
+    let rect: CGRect
+}
+
+struct KeyTaoBrowseFooterResult: Equatable {
+    let segmentTrackRect: CGRect?
+    let slots: [KeyTaoBrowseFooterSlot]
+}
+
+enum KeyTaoBrowseFooterLayout {
+    static let defaultHeight: CGFloat = 44
+    static let minimumHeight: CGFloat = 36
+    static let segmentTrackInset: CGFloat = 3
+    static let segmentGap: CGFloat = 2
+    static let totalWeight: CGFloat = 10.2
+
+    static func footerHeight(
+        totalHeight: CGFloat,
+        headerBottom: CGFloat,
+        verticalGap: CGFloat
+    ) -> CGFloat {
+        let available = totalHeight - headerBottom - 2 * verticalGap
+        let bodyWithDefault = available - defaultHeight - verticalGap
+        if bodyWithDefault >= 60 { return defaultHeight }
+        return max(minimumHeight, min(defaultHeight, available - 60 - verticalGap))
+    }
+
+    static func layout(
+        width: CGFloat,
+        outerInset: CGFloat,
+        horizontalGap: CGFloat,
+        top: CGFloat,
+        height: CGFloat,
+        hasBothPages: Bool
+    ) -> KeyTaoBrowseFooterResult {
+        let innerWidth = max(0, width - 2 * outerInset)
+        let items: [(KeyTaoBrowseFooterSlotKind?, CGFloat)] = hasBothPages
+            ? [(.abc, 1.15), (.numbers, 1.15), (nil, 2.3), (.space, 3.2), (.backspace, 1.15), (.enter, 1.25)]
+            : [(.abc, 1.15), (.numbers, 1.15), (.space, 5.5), (.backspace, 1.15), (.enter, 1.25)]
+        let totalGap = horizontalGap * CGFloat(max(0, items.count - 1))
+        let unit = max(0, innerWidth - totalGap) / totalWeight
+        var x = outerInset
+        var slots: [KeyTaoBrowseFooterSlot] = []
+        var segmentTrackRect: CGRect?
+        for (kind, weight) in items {
+            let w = unit * weight
+            let rect = CGRect(x: x, y: top, width: w, height: height)
+            if let kind {
+                slots.append(KeyTaoBrowseFooterSlot(kind: kind, rect: rect))
+            } else {
+                segmentTrackRect = rect
+                let innerSegW = max(0, (w - 2 * segmentTrackInset - segmentGap) / 2)
+                let segH = max(0, height - 2 * segmentTrackInset)
+                let leftRect = CGRect(
+                    x: x + segmentTrackInset,
+                    y: top + segmentTrackInset,
+                    width: innerSegW,
+                    height: segH
+                )
+                let rightRect = CGRect(
+                    x: leftRect.maxX + segmentGap,
+                    y: top + segmentTrackInset,
+                    width: innerSegW,
+                    height: segH
+                )
+                slots.append(KeyTaoBrowseFooterSlot(kind: .segmentEmoji, rect: leftRect))
+                slots.append(KeyTaoBrowseFooterSlot(kind: .segmentSymbol, rect: rightRect))
+            }
+            x += w + horizontalGap
+        }
+        return KeyTaoBrowseFooterResult(segmentTrackRect: segmentTrackRect, slots: slots)
+    }
+}
+
+enum KeyTaoRecentCharactersPolicy {
+    static let maxCount = 32
+
+    static func canStore(isSensitive: Bool, learningEnabled: Bool) -> Bool {
+        !isSensitive && learningEnabled
+    }
+
+    static func visible(_ stored: [String], isSensitive: Bool, learningEnabled: Bool) -> [String] {
+        canStore(isSensitive: isSensitive, learningEnabled: learningEnabled) ? stored : []
+    }
+
+    static func record(
+        _ item: String,
+        into current: [String],
+        isSensitive: Bool,
+        learningEnabled: Bool
+    ) -> [String] {
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canStore(isSensitive: isSensitive, learningEnabled: learningEnabled), !trimmed.isEmpty else {
+            return current
+        }
+        return Array(([trimmed] + current.filter { $0 != trimmed }).prefix(maxCount))
+    }
+}
+
+struct KeyTaoSearchSession: Equatable {
+    var originNavigation: KeyTaoKeyboardNavigation
+    var originScrollY: CGFloat
+    var originTabScrollX: CGFloat
+    var savedKeyboardEnglish: Bool
+    var searchEnglish: Bool
+    var query: String = ""
+
+    init(
+        originNavigation: KeyTaoKeyboardNavigation,
+        originScrollY: CGFloat = 0,
+        originTabScrollX: CGFloat = 0,
+        keyboardEnglish: Bool
+    ) {
+        self.originNavigation = originNavigation
+        self.originScrollY = originScrollY
+        self.originTabScrollX = originTabScrollX
+        self.savedKeyboardEnglish = keyboardEnglish
+        self.searchEnglish = keyboardEnglish
+    }
+
+    @discardableResult
+    mutating func toggleLanguage() -> Bool {
+        searchEnglish.toggle()
+        return searchEnglish
     }
 }
 
@@ -356,156 +1898,6 @@ enum KeyTaoMotion {
         let inv = 1.0 - u
         let by = 3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
         return CGFloat(max(0.0, min(1.0, by)))
-    }
-}
-
-struct KeyTaoSymbolSearchIndex {
-    static let defaultKeywords: [String: [String]] = [
-        "【": ["括号", "中括号", "方括号", "左括号", "bracket"],
-        "】": ["括号", "中括号", "方括号", "右括号", "bracket"],
-        "《": ["书名号", "左书名号", "括号", "book"],
-        "》": ["书名号", "右书名号", "括号", "book"],
-        "「": ["引号", "直角引号", "括号", "quote"],
-        "」": ["引号", "直角引号", "括号", "quote"],
-        "（": ["括号", "小括号", "圆括号", "左括号", "paren"],
-        "）": ["括号", "小括号", "圆括号", "右括号", "paren"],
-        "(": ["括号", "小括号", "英文括号", "paren"],
-        ")": ["括号", "小括号", "英文括号", "paren"],
-        "[": ["括号", "中括号", "方括号", "bracket"],
-        "]": ["括号", "中括号", "方括号", "bracket"],
-        "{": ["括号", "大括号", "花括号", "brace"],
-        "}": ["括号", "大括号", "花括号", "brace"],
-        "、": ["顿号", "标点", "中文"],
-        "：": ["冒号", "标点", "colon"],
-        "；": ["分号", "标点", "semicolon"],
-        "？": ["问号", "疑问", "question"],
-        "！": ["感叹号", "叹号", "exclamation"],
-        "…": ["省略号", "点点点", "ellipsis"],
-        "……": ["省略号", "点点点", "ellipsis"],
-        "—": ["破折号", "横线", "dash"],
-        "——": ["破折号", "长横线", "dash"],
-        "·": ["间隔号", "中点", "点", "dot"],
-        "～": ["波浪号", "波浪线", "tilde"],
-        "~": ["波浪号", "波浪线", "tilde"],
-        "+": ["加", "加号", "数学", "plus", "add"],
-        "-": ["减", "减号", "横线", "数学", "minus"],
-        "×": ["乘", "乘号", "叉", "数学", "multiply"],
-        "÷": ["除", "除号", "数学", "divide"],
-        "=": ["等于", "等号", "数学", "equal"],
-        "≠": ["不等于", "数学", "neq"],
-        "≈": ["约等于", "大约", "数学", "approx"],
-        "≤": ["小于等于", "数学", "le"],
-        "≥": ["大于等于", "数学", "ge"],
-        "±": ["正负", "加减", "数学", "pm"],
-        "√": ["根号", "开方", "对勾", "勾", "打勾", "数学", "sqrt", "check"],
-        "∞": ["无穷", "无限", "无穷大", "数学", "infinity"],
-        "π": ["圆周率", "派", "数学", "pi"],
-        "∑": ["求和", "西格玛", "数学", "sum", "sigma"],
-        "∫": ["积分", "数学", "integral"],
-        "°": ["度", "度数", "角度", "温度", "degree"],
-        "℃": ["摄氏度", "温度", "度", "celsius"],
-        "℉": ["华氏度", "温度", "度", "fahrenheit"],
-        "‰": ["千分号", "千分之", "数学", "permille"],
-        "%": ["百分号", "百分比", "percent"],
-        "¥": ["人民币", "元", "货币", "钱", "rmb", "cny", "yen"],
-        "￥": ["人民币", "元", "货币", "钱", "rmb", "cny"],
-        "$": ["美元", "美金", "货币", "钱", "dollar", "usd"],
-        "€": ["欧元", "货币", "钱", "euro", "eur"],
-        "£": ["英镑", "货币", "钱", "pound", "gbp"],
-        "→": ["右箭头", "箭头", "向右", "arrow", "right"],
-        "←": ["左箭头", "箭头", "向左", "arrow", "left"],
-        "↑": ["上箭头", "箭头", "向上", "arrow", "up"],
-        "↓": ["下箭头", "箭头", "向下", "arrow", "down"],
-        "↔": ["双向箭头", "左右箭头", "箭头", "arrow"],
-        "↗": ["右上箭头", "箭头", "arrow"],
-        "↘": ["右下箭头", "箭头", "arrow"],
-        "★": ["星星", "五角星", "实心星", "star"],
-        "☆": ["星星", "五角星", "空心星", "star"],
-        "♥": ["爱心", "心", "红心", "心形", "heart", "love"],
-        "♡": ["爱心", "空心", "心形", "heart"],
-        "✓": ["对勾", "打勾", "勾", "正确", "对", "check", "tick"],
-        "✔": ["对勾", "打勾", "勾", "正确", "对", "check", "tick"],
-        "✕": ["叉", "叉号", "错", "关闭", "cross", "x"],
-        "✖": ["叉", "叉号", "错", "乘", "cross"],
-        "✗": ["叉", "叉号", "错", "cross"],
-        "©": ["版权", "copyright"],
-        "®": ["注册商标", "商标", "registered"],
-        "™": ["商标", "tm", "trademark"],
-        "§": ["章节", "节号", "section"],
-        "※": ["参考", "米号", "注意", "note"],
-        "♪": ["音符", "音乐", "music", "note"],
-        "♫": ["音符", "音乐", "music"],
-        "☀": ["太阳", "晴天", "sun"],
-        "☁": ["云", "多云", "cloud"],
-        "☂": ["雨伞", "下雨", "umbrella"],
-        "❄": ["雪花", "下雪", "snow"],
-        "✿": ["花", "小花", "flower"],
-        "❀": ["花", "小花", "flower"],
-        "①": ["序号", "一", "圆圈", "数字", "1"],
-        "②": ["序号", "二", "圆圈", "数字", "2"],
-        "③": ["序号", "三", "圆圈", "数字", "3"],
-        "④": ["序号", "四", "圆圈", "数字", "4"],
-        "⑤": ["序号", "五", "圆圈", "数字", "5"],
-        "⑥": ["序号", "六", "圆圈", "数字", "6"],
-        "⑦": ["序号", "七", "圆圈", "数字", "7"],
-        "⑧": ["序号", "八", "圆圈", "数字", "8"],
-        "⑨": ["序号", "九", "圆圈", "数字", "9"],
-        "⑩": ["序号", "十", "圆圈", "数字", "10"],
-        "Ⅰ": ["罗马", "序号", "一", "roman", "1"],
-        "Ⅱ": ["罗马", "序号", "二", "roman", "2"],
-        "Ⅲ": ["罗马", "序号", "三", "roman", "3"],
-        "Ⅳ": ["罗马", "序号", "四", "roman", "4"],
-        "Ⅴ": ["罗马", "序号", "五", "roman", "5"],
-    ]
-
-    private let entries: [(symbol: String, keywords: [String])]
-
-    init(entries: [(symbol: String, keywords: [String])]) {
-        self.entries = entries.map { item in
-            (item.symbol, item.keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        }
-    }
-
-    func search(query: String, limit: Int = 24) -> [String] {
-        guard limit > 0, !entries.isEmpty else { return [] }
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if needle.isEmpty {
-            var seen = Set<String>()
-            var result: [String] = []
-            for entry in entries where seen.insert(entry.symbol).inserted {
-                result.append(entry.symbol)
-                if result.count >= limit { break }
-            }
-            return result
-        }
-        var matches: [(symbol: String, rank: Int, order: Int)] = []
-        for (order, entry) in entries.enumerated() {
-            let sym = entry.symbol.lowercased()
-            let rank: Int
-            if sym == needle {
-                rank = 0
-            } else if entry.keywords.contains(needle) {
-                rank = 1
-            } else if sym.hasPrefix(needle) || entry.keywords.contains(where: { $0.hasPrefix(needle) }) {
-                rank = 2
-            } else if sym.contains(needle) || entry.keywords.contains(where: { $0.contains(needle) }) {
-                rank = 3
-            } else {
-                continue
-            }
-            matches.append((entry.symbol, rank, order))
-        }
-        matches.sort {
-            if $0.rank != $1.rank { return $0.rank < $1.rank }
-            return $0.order < $1.order
-        }
-        var seen = Set<String>()
-        var result: [String] = []
-        for match in matches where seen.insert(match.symbol).inserted {
-            result.append(match.symbol)
-            if result.count >= limit { break }
-        }
-        return result
     }
 }
 
@@ -766,7 +2158,6 @@ public enum KeyTaoIMEInteractionTuning {
     static let repeatTimerToleranceFraction = 0.2
     static let repeatTimerMaximumToleranceSeconds = 0.01
     static let backspacePreviewMinimumHorizontalInset: CGFloat = 4
-    static let backspacePreviewVerticalInset: CGFloat = 6
     static let backspacePreviewTextHorizontalPadding: CGFloat = 8
     static let backspacePreviewMaxTailGraphemes = 18
     public static let colorPreviewThrottleMs: TimeInterval = 0.05
