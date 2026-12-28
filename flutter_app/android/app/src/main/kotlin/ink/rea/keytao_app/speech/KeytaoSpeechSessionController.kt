@@ -4,11 +4,10 @@ import android.speech.SpeechRecognizer
 import java.util.ArrayDeque
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal interface SpeechServiceCallback {
     fun onReady(sessionId: Long)
@@ -21,36 +20,32 @@ internal interface SpeechServiceCallback {
 }
 
 /**
- * Orchestrates audio capture, pre-load buffering, model lifecycle, and streaming SenseVoice
- * recognition inside the `:speech` process.
- *
- * All public methods return immediately and never run audio or native inference on the caller thread.
+ * Single-owner SenseVoice session controller for the `:speech` process:
+ * - Recording thread exclusively creates, starts, reads (non-blocking), stops, and releases its audio source.
+ * - Engine thread exclusively calls `open`, `start`, `push`, `finish`, and `close`.
+ * - External `cancel` is fenced under [engineSessionLock] and never runs on the caller/main thread.
  */
 internal class KeytaoSpeechSessionController(
     private val engine: SpeechEngine,
     private val audioSourceFactory: (testAudioPath: String?) -> SpeechAudioSource,
     private val nowMs: () -> Long,
     private val onRecordingThreadStart: () -> Unit = {},
+    private val onRecordingActiveChanged: (Boolean) -> Unit = {},
+    private val pollPauseMs: Long = KeytaoSpeechContract.AUDIO_POLL_PAUSE_MS,
     private val engineExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KeyTao-Speech-Engine").apply { isDaemon = true }
     },
     private val cancelExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KeyTao-Speech-Cancel").apply { isDaemon = true }
     },
-    private val watchdogExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "KeyTao-Speech-Watchdog").apply { isDaemon = true }
-    },
 ) {
-    private enum class AudioFeedState { BUFFERING, DRAINING, STREAMING }
     private enum class EndReason {
-        USER_STOP,
-        SPEECH_PAUSE,
-        NO_SPEECH_TIMEOUT,
-        MAX_DURATION,
-        AUDIO_ERROR,
-        AUDIO_SILENCED,
-        AUDIO_STALL,
-        AUDIO_EOF,
+        USER_STOP, SPEECH_PAUSE, NO_SPEECH_TIMEOUT, MAX_DURATION,
+        AUDIO_ERROR, AUDIO_PERMISSION_ERROR, AUDIO_SILENCED, AUDIO_SILENCED_ZEROS, AUDIO_STALL, AUDIO_EOF,
+        MODEL_ERROR, ENGINE_ERROR, CANCELLED, SHUTDOWN, CLIENT_DIED;
+
+        val isSilentAbort get() = this == CANCELLED || this == SHUTDOWN || this == CLIENT_DIED
+        val skipsFinish get() = this == NO_SPEECH_TIMEOUT || this == AUDIO_SILENCED_ZEROS || this == ENGINE_ERROR
     }
 
     private class ActiveSession(
@@ -59,62 +54,46 @@ internal class KeytaoSpeechSessionController(
         val testAudioPath: String?,
         val callback: SpeechServiceCallback,
     ) {
-        val lock = Any()
-        var feedState = AudioFeedState.BUFFERING
-        val pendingAudio = ArrayDeque<ShortArray>()
-        var pendingSamples = 0
+        val queueLock = ReentrantLock()
+        val queueChanged = queueLock.newCondition()
+        val audioQueue = ArrayDeque<ShortArray>()
+        var queuedSamples = 0
+        var totalSamplesQueued = 0L
+        var audioReady = false
+        var audioClosed = false
+        var endReason: EndReason? = null
+        var terminalSent = false
+        @Volatile var stopFlag = false
+        @Volatile var silentAbort = false
+        @Volatile var engineStarted = false
+        @Volatile var lastAudioAtMs = 0L
+        @Volatile var lastRmsEmitMs = 0L
+        @Volatile var heardSent = false
+        @Volatile var endOfSpeechSent = false
+        @Volatile var lastFixed = ""
+        @Volatile var lastOpen = ""
+        @Volatile var lastRecognizedText = ""
 
-        @Volatile
-        var nativeHandle: Long = 0L
-
-        @Volatile
-        var audioSource: SpeechAudioSource? = null
-
-        @Volatile
-        var recordThread: Thread? = null
-
-        @Volatile
-        var watchdogFuture: ScheduledFuture<*>? = null
-
-        @Volatile
-        var lastAudioAtMs: Long = 0L
-
-        @Volatile
-        var lastRmsEmitMs: Long = 0L
-
-        @Volatile
-        var heardSent: Boolean = false
-
-        @Volatile
-        var lastFixed: String = ""
-
-        @Volatile
-        var lastOpen: String = ""
-
-        @Volatile
-        var lastRecognizedText: String = ""
-
-        @Volatile
-        var endOfSpeechSent: Boolean = false
-
-        val stopRequested = AtomicBoolean(false)
-        val finishScheduled = AtomicBoolean(false)
-        val cancelled = AtomicBoolean(false)
-        val terminalSent = AtomicBoolean(false)
-        val audioFinished = AtomicBoolean(false)
+        fun hasQueuedAudio(): Boolean = queueLock.withLock { totalSamplesQueued > 0L }
     }
 
     private val stateLock = Any()
     private var activeSession: ActiveSession? = null
-    private val shutdownRequested = AtomicBoolean(false)
+    private var activeMicCount = 0
+    @Volatile private var shutdownRequested = false
 
-    // Owned exclusively by engineExecutor (except read for fast cancel).
-    private val currentHandle = AtomicLong(0L)
+    // Owned exclusively by engineExecutor.
+    private var openHandle = 0L
     private var loadedModel: SpeechModelSpec? = null
-    private var sessionActiveOnEngine = false
+
+    // Fences which session the engine currently works for and external engine.cancel() calls.
+    private val engineSessionLock = Any()
+    private var engineActiveSession: ActiveSession? = null
+    private var engineActiveHandle = 0L
+    private var engineSessionCancelled = false
 
     val isIdle: Boolean
-        get() = synchronized(stateLock) { activeSession == null }
+        get() = synchronized(stateLock) { activeSession == null && activeMicCount == 0 }
 
     fun start(
         sessionId: Long,
@@ -122,333 +101,286 @@ internal class KeytaoSpeechSessionController(
         callback: SpeechServiceCallback,
         testAudioPath: String? = null,
     ) {
-        if (shutdownRequested.get() || sessionId <= 0L) return
+        if (sessionId <= 0L) return
         if (model.path.isBlank()) {
-            callback.onError(sessionId, SpeechRecognizer.ERROR_CLIENT)
+            if (!shutdownRequested) callback.onError(sessionId, SpeechRecognizer.ERROR_CLIENT)
             return
         }
-
-        val previous: ActiveSession?
         val session = ActiveSession(sessionId, model, testAudioPath, callback)
+        val previous: ActiveSession?
+        val becameActive: Boolean
         synchronized(stateLock) {
+            if (shutdownRequested) return
             previous = activeSession
             activeSession = session
+            activeMicCount++
+            becameActive = activeMicCount == 1
         }
-        previous?.let { abortSessionAsync(it) }
+        if (becameActive) runCatching { onRecordingActiveChanged(true) }
+        previous?.let { endSession(it, EndReason.CANCELLED) }
 
-        // Start recording on its own audio-priority thread BEFORE loading the model,
-        // buffering up to 30 s so the user's opening words are never lost on cold start.
-        val recordThread = Thread(
-            {
-                onRecordingThreadStart()
-                runRecordingLoop(session)
-            },
-            "KeyTao-Speech-Audio-$sessionId",
-        ).apply { isDaemon = true }
-        session.recordThread = recordThread
-        recordThread.start()
-
-        // Open/reuse the model and attach the streaming session on the engine thread.
-        engineExecutor.execute {
-            prepareAndStartEngine(session)
+        if (!safeExecute(engineExecutor) { runSessionOnEngine(session) }) {
+            endSession(session, EndReason.CANCELLED)
+            releaseMicSlot()
+            return
+        }
+        val recordThread = Thread({ onRecordingThreadStart(); runRecordingLoop(session) }, "KeyTao-Speech-Audio-$sessionId")
+            .apply { isDaemon = true }
+        try {
+            recordThread.start()
+        } catch (_: Throwable) {
+            endSession(session, EndReason.CANCELLED)
+            releaseMicSlot()
         }
     }
 
-    fun stop(sessionId: Long) {
-        val session = synchronized(stateLock) {
-            activeSession?.takeIf { it.id == sessionId }
-        } ?: return
-        requestFinish(session, EndReason.USER_STOP)
-    }
-
-    fun cancel(sessionId: Long) {
-        val session = synchronized(stateLock) {
-            activeSession?.takeIf { it.id == sessionId }?.also { activeSession = null }
-        } ?: return
-        abortSessionAsync(session)
-    }
-
-    fun cancelActive() {
-        val session = synchronized(stateLock) {
-            activeSession?.also { activeSession = null }
-        } ?: return
-        abortSessionAsync(session)
+    fun stop(sessionId: Long) { findActive(sessionId)?.let { endSession(it, EndReason.USER_STOP) } }
+    fun stopActive() { synchronized(stateLock) { activeSession }?.let { endSession(it, EndReason.USER_STOP) } }
+    fun cancel(sessionId: Long) { findActive(sessionId)?.let { endSession(it, EndReason.CANCELLED) } }
+    fun cancelActive() { synchronized(stateLock) { activeSession }?.let { endSession(it, EndReason.CANCELLED) } }
+    fun onClientDied(sessionId: Long? = null) {
+        val s = synchronized(stateLock) { if (sessionId == null) activeSession else activeSession?.takeIf { it.id == sessionId } }
+        s?.let { endSession(it, EndReason.CLIENT_DIED) }
     }
 
     fun shutdown() {
-        if (!shutdownRequested.compareAndSet(false, true)) return
-        val session = synchronized(stateLock) {
-            activeSession?.also { activeSession = null }
+        val active = synchronized(stateLock) {
+            if (shutdownRequested) return
+            shutdownRequested = true
+            activeSession.also { activeSession = null }
         }
-        if (session != null) {
-            session.cancelled.set(true)
-            session.stopRequested.set(true)
-            stopAudioAndWatchdog(session)
-        }
-        val handle = currentHandle.get()
-        if (handle != 0L) {
-            runCatching { engine.cancel(handle) }
-        }
-        engineExecutor.execute {
-            val h = currentHandle.getAndSet(0L)
-            loadedModel = null
-            sessionActiveOnEngine = false
-            if (h != 0L) {
-                runCatching { engine.close(h) }
-            }
-        }
-        watchdogExecutor.shutdownNow()
-        cancelExecutor.shutdown()
-        engineExecutor.shutdown()
+        active?.let { endSession(it, EndReason.SHUTDOWN) }
+        safeExecute(cancelExecutor) { releaseEngineSession(session = null, cancel = true, clear = false) }
+        safeExecute(engineExecutor) { closeOpenHandleOnEngine() }
+        runCatching { cancelExecutor.shutdown() }
+        runCatching { engineExecutor.shutdown() }
     }
 
-    private fun abortSessionAsync(session: ActiveSession) {
-        session.cancelled.set(true)
-        session.stopRequested.set(true)
-        session.terminalSent.set(true)
-        stopAudioAndWatchdog(session)
-        val handle = session.nativeHandle.takeIf { it != 0L } ?: currentHandle.get()
-        if (handle != 0L) {
-            cancelExecutor.execute {
-                runCatching { engine.cancel(handle) }
+    /** Single exit path for every stop, error, cancel, timeout, client death, and shutdown reason. */
+    private fun endSession(session: ActiveSession, reason: EndReason) {
+        val needExternalCancel: Boolean
+        session.queueLock.withLock {
+            if (session.endReason == null) session.endReason = reason
+            if (reason.isSilentAbort) {
+                session.silentAbort = true
+                session.terminalSent = true
             }
+            session.stopFlag = true
+            needExternalCancel = reason.isSilentAbort || reason == EndReason.NO_SPEECH_TIMEOUT
+            session.queueChanged.signalAll()
         }
-    }
-
-    private fun stopAudioAndWatchdog(session: ActiveSession) {
-        session.watchdogFuture?.cancel(false)
-        session.watchdogFuture = null
-        session.audioSource?.stopAndRelease()
-        session.recordThread?.interrupt()
+        if (reason.isSilentAbort) clearIfActive(session)
+        if (needExternalCancel) {
+            safeExecute(cancelExecutor) { releaseEngineSession(session, cancel = true, clear = false) }
+        }
     }
 
     private fun runRecordingLoop(session: ActiveSession) {
-        val source = try {
-            audioSourceFactory(session.testAudioPath)
-        } catch (_: Throwable) {
-            if (!session.cancelled.get()) {
-                failOrDeliverFromAudioStartError(session)
-            }
-            return
-        }
-        session.audioSource = source
-
-        if (session.cancelled.get() || shutdownRequested.get()) {
-            source.stopAndRelease()
-            return
-        }
-
         try {
-            source.start(onSilenced = {
-                if (!session.cancelled.get()) {
-                    requestFinish(session, EndReason.AUDIO_SILENCED)
-                }
-            })
-        } catch (t: Throwable) {
-            source.stopAndRelease()
-            if (!session.cancelled.get()) {
-                val code = if (t is SecurityException) {
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
-                } else {
-                    SpeechRecognizer.ERROR_AUDIO
-                }
-                deliverTerminalError(session, code)
+            if (isStopped(session)) return
+            val source = try {
+                audioSourceFactory(session.testAudioPath)
+            } catch (_: Throwable) {
+                endSession(session, EndReason.AUDIO_ERROR)
+                return
             }
-            return
-        }
-
-        if (session.cancelled.get() || shutdownRequested.get()) {
-            source.stopAndRelease()
-            return
-        }
-
-        session.lastAudioAtMs = nowMs()
-        session.callback.onReady(session.id)
-
-        // Watchdog catches stalled/blocked AudioRecord reads (no data for 1 s).
-        session.watchdogFuture = watchdogExecutor.scheduleAtFixedRate(
-            {
-                if (session.cancelled.get() || session.stopRequested.get() || session.audioFinished.get()) {
-                    return@scheduleAtFixedRate
+            try {
+                if (isStopped(session)) return
+                try {
+                    source.start(
+                        onSilenced = { endSession(session, EndReason.AUDIO_SILENCED) },
+                        isAborted = { isStopped(session) },
+                    )
+                } catch (t: Throwable) {
+                    endSession(session, if (t is SecurityException) EndReason.AUDIO_PERMISSION_ERROR else EndReason.AUDIO_ERROR)
+                    return
                 }
-                if (nowMs() - session.lastAudioAtMs >= KeytaoSpeechContract.AUDIO_STALL_TIMEOUT_MS) {
-                    requestFinish(session, EndReason.AUDIO_STALL)
-                }
-            },
-            KeytaoSpeechContract.AUDIO_STALL_CHECK_INTERVAL_MS,
-            KeytaoSpeechContract.AUDIO_STALL_CHECK_INTERVAL_MS,
-            TimeUnit.MILLISECONDS,
-        )
+                if (isStopped(session)) return
 
-        val buffer = ShortArray(KeytaoSpeechContract.CHUNK_SAMPLES)
-        var totalSamples = 0L
-        var endReason: EndReason? = null
-
-        try {
-            while (!session.cancelled.get() && !session.stopRequested.get() && !shutdownRequested.get()) {
-                val readCount = source.read(buffer)
-                if (session.cancelled.get() || session.stopRequested.get() || shutdownRequested.get()) {
-                    break
+                session.lastAudioAtMs = nowMs()
+                session.queueLock.withLock {
+                    session.audioReady = true
+                    session.queueChanged.signalAll()
                 }
-                when {
-                    readCount > 0 -> {
-                        val now = nowMs()
-                        session.lastAudioAtMs = now
-                        val remaining = KeytaoSpeechContract.MAX_SESSION_SAMPLES.toLong() - totalSamples
-                        val acceptCount = minOf(readCount.toLong(), remaining).toInt()
-                        if (acceptCount > 0) {
-                            totalSamples += acceptCount
-                            handleAudioChunk(session, buffer, acceptCount, now)
+                if (!isStopped(session)) session.callback.onReady(session.id)
+
+                val buffer = ShortArray(KeytaoSpeechContract.CHUNK_SAMPLES)
+                var totalSamples = 0L
+                var sawNonZero = false
+                while (!isStopped(session)) {
+                    val readCount = source.read(buffer)
+                    if (isStopped(session)) break
+                    when {
+                        readCount > 0 -> {
+                            val now = nowMs()
+                            session.lastAudioAtMs = now
+                            val accept = minOf(readCount.toLong(), KeytaoSpeechContract.MAX_SESSION_SAMPLES.toLong() - totalSamples).toInt()
+                            if (accept > 0) {
+                                if (!sawNonZero) {
+                                    for (i in 0 until accept) if (buffer[i].toInt() != 0) { sawNonZero = true; break }
+                                }
+                                totalSamples += accept
+                                enqueueAudioChunk(session, buffer, accept, now)
+                                if (!sawNonZero && totalSamples >= KeytaoSpeechContract.SILENCED_ZERO_SAMPLES) {
+                                    endSession(session, EndReason.AUDIO_SILENCED_ZEROS); break
+                                }
+                            }
+                            if (totalSamples >= KeytaoSpeechContract.MAX_SESSION_SAMPLES.toLong()) {
+                                endSession(session, EndReason.MAX_DURATION); break
+                            }
                         }
-                        if (totalSamples >= KeytaoSpeechContract.MAX_SESSION_SAMPLES.toLong()) {
-                            endReason = EndReason.MAX_DURATION
-                            break
+                        readCount == 0 -> {
+                            if (nowMs() - session.lastAudioAtMs >= KeytaoSpeechContract.AUDIO_STALL_TIMEOUT_MS) {
+                                endSession(session, EndReason.AUDIO_STALL); break
+                            }
+                            session.queueLock.withLock {
+                                if (!isStopped(session)) runCatching { session.queueChanged.await(pollPauseMs, TimeUnit.MILLISECONDS) }
+                            }
                         }
-                    }
-                    readCount == 0 -> {
-                        if (nowMs() - session.lastAudioAtMs >= KeytaoSpeechContract.AUDIO_STALL_TIMEOUT_MS) {
-                            endReason = EndReason.AUDIO_STALL
-                            break
-                        }
-                    }
-                    readCount == SpeechAudioSource.EOF -> {
-                        endReason = EndReason.AUDIO_EOF
-                        break
-                    }
-                    else -> {
-                        endReason = EndReason.AUDIO_ERROR
-                        break
+                        readCount == SpeechAudioSource.EOF -> { endSession(session, EndReason.AUDIO_EOF); break }
+                        else -> { endSession(session, EndReason.AUDIO_ERROR); break }
                     }
                 }
-            }
-        } catch (_: Throwable) {
-            if (!session.cancelled.get() && !session.stopRequested.get()) {
-                endReason = EndReason.AUDIO_ERROR
+            } catch (_: Throwable) {
+                endSession(session, EndReason.AUDIO_ERROR)
+            } finally {
+                runCatching { source.stopAndRelease() }
             }
         } finally {
-            session.audioFinished.set(true)
-            session.watchdogFuture?.cancel(false)
-            session.watchdogFuture = null
-            source.stopAndRelease()
-        }
-
-        if (endReason != null && !session.cancelled.get()) {
-            requestFinish(session, endReason)
+            session.queueLock.withLock {
+                session.audioClosed = true
+                session.queueChanged.signalAll()
+            }
+            releaseMicSlot()
         }
     }
 
-    private fun handleAudioChunk(session: ActiveSession, buffer: ShortArray, count: Int, now: Long) {
-        val directHandle: Long = synchronized(session.lock) {
-            if (session.feedState == AudioFeedState.STREAMING) {
-                session.nativeHandle
-            } else {
-                val copy = buffer.copyOf(count)
-                session.pendingAudio.addLast(copy)
-                session.pendingSamples += count
-                while (session.pendingSamples > KeytaoSpeechContract.MAX_PRELOAD_BUFFER_SAMPLES &&
-                    session.pendingAudio.isNotEmpty()
-                ) {
-                    session.pendingSamples -= session.pendingAudio.removeFirst().size
-                }
-                0L
+    private fun enqueueAudioChunk(session: ActiveSession, buffer: ShortArray, count: Int, now: Long) {
+        val copy = buffer.copyOf(count)
+        session.queueLock.withLock {
+            if (isStopped(session)) return
+            session.audioQueue.addLast(copy)
+            session.queuedSamples += count
+            session.totalSamplesQueued += count
+            while (session.queuedSamples > KeytaoSpeechContract.MAX_PRELOAD_BUFFER_SAMPLES && session.audioQueue.isNotEmpty()) {
+                session.queuedSamples -= session.audioQueue.removeFirst().size
             }
+            session.queueChanged.signalAll()
         }
-        if (directHandle != 0L) {
-            if (!session.cancelled.get()) {
-                engine.push(directHandle, buffer, count)
-            }
-        } else {
-            // While the model is loading, emit live RMS so the waveform animates immediately.
-            if (now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
-                session.lastRmsEmitMs = now
-                val rms = SpeechAudioSource.computeRms(buffer, count)
-                if (!session.cancelled.get() && !session.terminalSent.get()) {
-                    session.callback.onRms(session.id, KeytaoSpeechContract.levelToRmsDb(rms))
-                }
+        if (!session.engineStarted && now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
+            session.lastRmsEmitMs = now
+            val rms = SpeechAudioSource.computeRms(copy, count)
+            if (!isStopped(session) && !session.silentAbort) {
+                session.callback.onRms(session.id, KeytaoSpeechContract.levelToRmsDb(rms))
             }
         }
     }
 
-    private fun prepareAndStartEngine(session: ActiveSession) {
-        if (session.cancelled.get() || shutdownRequested.get()) return
-
-        // If a previous session left the handle busy, cancel it cleanly before reusing or reopening.
-        val existingHandle = currentHandle.get()
-        if (existingHandle != 0L && sessionActiveOnEngine) {
-            runCatching { engine.cancel(existingHandle) }
-            sessionActiveOnEngine = false
+    private fun runSessionOnEngine(session: ActiveSession) {
+        session.queueLock.withLock {
+            while (!session.audioReady && !session.stopFlag && !session.audioClosed && !shutdownRequested) {
+                runCatching { session.queueChanged.await() }
+            }
         }
+        if (isAborted(session)) return
+        if (session.stopFlag && !session.hasQueuedAudio()) { reportOnce(session, null); return }
 
         val handle = try {
-            ensureModelOpen(session.model)
+            ensureModelOpenOnEngine(session.model)
         } catch (_: Throwable) {
-            stopAudioAndWatchdog(session)
-            if (!session.cancelled.get()) {
-                deliverTerminalError(session, SpeechRecognizer.ERROR_CLIENT)
-            }
+            endSession(session, EndReason.MODEL_ERROR)
+            reportOnce(session, null)
             return
         }
-
-        if (session.cancelled.get() || shutdownRequested.get()) return
+        if (isAborted(session)) return
+        if (session.stopFlag && !session.hasQueuedAudio()) { reportOnce(session, null); return }
 
         val listener = SpeechUpdateListener { fixed, open, level, heard, silenceMs ->
             onEngineUpdate(session, fixed, open, level, heard, silenceMs)
         }
-
-        try {
-            engine.start(handle, listener)
-            sessionActiveOnEngine = true
-            session.nativeHandle = handle
-        } catch (_: Throwable) {
-            stopAudioAndWatchdog(session)
-            if (!session.cancelled.get()) {
-                deliverTerminalError(session, SpeechRecognizer.ERROR_CLIENT)
+        val started = synchronized(engineSessionLock) {
+            if (isAborted(session)) false else runCatching {
+                engine.start(handle, listener)
+                engineActiveSession = session
+                engineActiveHandle = handle
+                engineSessionCancelled = false
+                session.engineStarted = true
+            }.isSuccess
+        }
+        if (!started) {
+            if (!isAborted(session)) {
+                endSession(session, EndReason.ENGINE_ERROR)
+                reportOnce(session, null)
             }
             return
         }
 
-        // Transition BUFFERING -> DRAINING -> STREAMING without losing or reordering chunks.
-        drainBufferedAudio(session, handle, transitionToStreaming = true)
+        try {
+            while (!isAborted(session)) {
+                val chunk = session.queueLock.withLock {
+                    while (session.audioQueue.isEmpty() && !session.stopFlag && !session.audioClosed && !shutdownRequested) {
+                        runCatching { session.queueChanged.await() }
+                    }
+                    if (isAborted(session) || session.endReason?.skipsFinish == true) null
+                    else session.audioQueue.pollFirst()?.also { session.queuedSamples = (session.queuedSamples - it.size).coerceAtLeast(0) }
+                } ?: break
+                try {
+                    engine.push(handle, chunk, chunk.size)
+                } catch (_: Throwable) {
+                    endSession(session, EndReason.ENGINE_ERROR)
+                    break
+                }
+            }
+            if (isAborted(session)) return
+
+            val reason = session.queueLock.withLock { session.endReason ?: EndReason.AUDIO_EOF }
+            if (reason.skipsFinish) {
+                releaseEngineSession(session, cancel = true, clear = true)
+                reportOnce(session, null)
+                return
+            }
+
+            if (!isAborted(session)) {
+                session.endOfSpeechSent = true
+                session.callback.onEndOfSpeech(session.id)
+            }
+            val finalText = if (!isAborted(session)) runCatching { engine.finish(handle) }.getOrNull() else null
+            releaseEngineSession(session, cancel = false, clear = true)
+            if (!isAborted(session)) reportOnce(session, finalText)
+        } finally {
+            releaseEngineSession(session, cancel = true, clear = true)
+        }
     }
 
-    private fun ensureModelOpen(model: SpeechModelSpec): Long {
-        val existing = currentHandle.get()
-        if (existing != 0L && loadedModel == model) {
-            return existing
-        }
-        if (existing != 0L) {
-            currentHandle.set(0L)
-            loadedModel = null
-            runCatching { engine.close(existing) }
-        }
+    private fun ensureModelOpenOnEngine(model: SpeechModelSpec): Long {
+        if (openHandle != 0L && loadedModel == model) return openHandle
+        closeOpenHandleOnEngine()
         val opened = engine.open(model.path)
         check(opened != 0L) { "NativeSpeech.open returned null handle" }
-        currentHandle.set(opened)
+        openHandle = opened
         loadedModel = model
         return opened
     }
 
-    private fun drainBufferedAudio(session: ActiveSession, handle: Long, transitionToStreaming: Boolean) {
-        synchronized(session.lock) {
-            if (session.feedState == AudioFeedState.BUFFERING) {
-                session.feedState = AudioFeedState.DRAINING
+    private fun closeOpenHandleOnEngine() {
+        val h = openHandle
+        openHandle = 0L
+        loadedModel = null
+        if (h != 0L) runCatching { engine.close(h) }
+    }
+
+    private fun releaseEngineSession(session: ActiveSession?, cancel: Boolean, clear: Boolean) {
+        synchronized(engineSessionLock) {
+            if (session != null && engineActiveSession !== session) return
+            if (cancel && engineActiveHandle != 0L && !engineSessionCancelled) {
+                engineSessionCancelled = true
+                runCatching { engine.cancel(engineActiveHandle) }
             }
-        }
-        while (!session.cancelled.get() && !shutdownRequested.get()) {
-            val nextChunk: ShortArray? = synchronized(session.lock) {
-                val chunk = session.pendingAudio.pollFirst()
-                if (chunk != null) {
-                    session.pendingSamples = (session.pendingSamples - chunk.size).coerceAtLeast(0)
-                    chunk
-                } else {
-                    if (transitionToStreaming) {
-                        session.feedState = AudioFeedState.STREAMING
-                    }
-                    null
-                }
+            if (clear) {
+                engineActiveSession = null
+                engineActiveHandle = 0L
+                engineSessionCancelled = false
             }
-            if (nextChunk == null) break
-            engine.push(handle, nextChunk, nextChunk.size)
         }
     }
 
@@ -460,136 +392,74 @@ internal class KeytaoSpeechSessionController(
         heard: Boolean,
         silenceMs: Int,
     ) {
-        if (session.cancelled.get() || session.terminalSent.get() || session.endOfSpeechSent || shutdownRequested.get()) return
-        if (!isCurrentSession(session)) return
-
+        if (isAborted(session) || session.endOfSpeechSent || !isCurrentSession(session)) return
         val now = nowMs()
         if (now - session.lastRmsEmitMs >= KeytaoSpeechContract.RMS_EMIT_MIN_INTERVAL_MS) {
             session.lastRmsEmitMs = now
             session.callback.onRms(session.id, KeytaoSpeechContract.levelToRmsDb(level))
         }
-
         if (heard && !session.heardSent) {
             session.heardSent = true
             session.callback.onBeginningOfSpeech(session.id)
         }
-
         val combined = KeytaoSpeechContract.combinePartialText(fixed, open)
-        if (combined.isNotEmpty()) {
-            session.lastRecognizedText = combined
-        }
+        if (combined.isNotEmpty()) session.lastRecognizedText = combined
         if ((fixed != session.lastFixed || open != session.lastOpen) && combined.isNotEmpty()) {
             session.lastFixed = fixed
             session.lastOpen = open
             session.callback.onPartial(session.id, fixed, open)
         }
-
         if (heard && silenceMs >= KeytaoSpeechContract.SPEECH_PAUSE_END_MS) {
-            requestFinish(session, EndReason.SPEECH_PAUSE)
+            endSession(session, EndReason.SPEECH_PAUSE)
         } else if (!heard && silenceMs >= KeytaoSpeechContract.NO_SPEECH_END_MS) {
-            requestFinish(session, EndReason.NO_SPEECH_TIMEOUT)
+            endSession(session, EndReason.NO_SPEECH_TIMEOUT)
         }
     }
 
-    private fun requestFinish(session: ActiveSession, reason: EndReason) {
-        if (session.cancelled.get() || shutdownRequested.get()) return
-        if (!session.finishScheduled.compareAndSet(false, true)) return
-        session.stopRequested.set(true)
-        stopAudioAndWatchdog(session)
-
-        engineExecutor.execute {
-            completeSessionOnEngine(session, reason)
+    private fun reportOnce(session: ActiveSession, finalText: String?) {
+        val reason = session.queueLock.withLock {
+            if (session.terminalSent || isAborted(session)) return
+            session.terminalSent = true
+            session.endReason ?: EndReason.AUDIO_EOF
         }
-    }
-
-    private fun completeSessionOnEngine(session: ActiveSession, reason: EndReason) {
-        if (session.cancelled.get() || session.terminalSent.get() || shutdownRequested.get()) {
-            clearIfActive(session)
-            return
-        }
-
-        val handle = session.nativeHandle
-        if (reason == EndReason.NO_SPEECH_TIMEOUT) {
-            if (handle != 0L && sessionActiveOnEngine) {
-                runCatching { engine.cancel(handle) }
-                sessionActiveOnEngine = false
+        clearIfActive(session)
+        when (reason) {
+            EndReason.AUDIO_PERMISSION_ERROR -> {
+                session.callback.onError(session.id, SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS); return
             }
-            deliverTerminalError(session, SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-            return
-        }
-
-        if (!session.terminalSent.get()) {
-            session.endOfSpeechSent = true
-            session.callback.onEndOfSpeech(session.id)
-        }
-
-        var finalText: String? = null
-        if (handle != 0L && sessionActiveOnEngine) {
-            drainBufferedAudio(session, handle, transitionToStreaming = false)
-            if (!session.cancelled.get() && !shutdownRequested.get()) {
-                finalText = runCatching { engine.finish(handle) }.getOrNull()
-                sessionActiveOnEngine = false
+            EndReason.NO_SPEECH_TIMEOUT -> {
+                session.callback.onError(session.id, SpeechRecognizer.ERROR_SPEECH_TIMEOUT); return
             }
+            EndReason.AUDIO_SILENCED_ZEROS -> {
+                session.callback.onError(session.id, SpeechRecognizer.ERROR_AUDIO); return
+            }
+            else -> Unit
         }
-
-        if (session.cancelled.get() || shutdownRequested.get()) {
-            clearIfActive(session)
-            return
-        }
-
-        val delivered = finalText?.takeIf { it.isNotEmpty() }
-            ?: session.lastRecognizedText.takeIf { it.isNotEmpty() }
-
+        val delivered = finalText?.takeIf { it.isNotEmpty() } ?: session.lastRecognizedText.takeIf { it.isNotEmpty() }
         if (delivered != null) {
-            deliverTerminalResult(session, delivered)
+            session.callback.onResult(session.id, delivered)
         } else {
-            val errorCode = when (reason) {
-                EndReason.AUDIO_ERROR,
-                EndReason.AUDIO_SILENCED,
-                EndReason.AUDIO_STALL,
-                -> SpeechRecognizer.ERROR_AUDIO
+            val code = when (reason) {
+                EndReason.AUDIO_ERROR, EndReason.AUDIO_SILENCED, EndReason.AUDIO_STALL -> SpeechRecognizer.ERROR_AUDIO
+                EndReason.MODEL_ERROR, EndReason.ENGINE_ERROR -> SpeechRecognizer.ERROR_CLIENT
                 else -> SpeechRecognizer.ERROR_NO_MATCH
             }
-            deliverTerminalError(session, errorCode)
+            session.callback.onError(session.id, code)
         }
     }
 
-    private fun failOrDeliverFromAudioStartError(session: ActiveSession) {
-        deliverTerminalError(session, SpeechRecognizer.ERROR_AUDIO)
-    }
-
-    private fun deliverTerminalResult(session: ActiveSession, text: String) {
-        if (!session.terminalSent.compareAndSet(false, true)) return
-        clearIfActive(session)
-        if (!session.cancelled.get()) {
-            session.callback.onResult(session.id, text)
+    private fun isAborted(session: ActiveSession): Boolean = session.silentAbort || shutdownRequested
+    private fun isStopped(session: ActiveSession): Boolean = session.stopFlag || shutdownRequested
+    private fun safeExecute(executor: ExecutorService, task: () -> Unit): Boolean =
+        try { executor.execute(task); true } catch (_: RejectedExecutionException) { false }
+    private fun findActive(sessionId: Long): ActiveSession? = synchronized(stateLock) { activeSession?.takeIf { it.id == sessionId } }
+    private fun isCurrentSession(session: ActiveSession): Boolean = synchronized(stateLock) { activeSession === session }
+    private fun clearIfActive(session: ActiveSession) = synchronized(stateLock) { if (activeSession === session) activeSession = null }
+    private fun releaseMicSlot() {
+        val becameIdle = synchronized(stateLock) {
+            activeMicCount = (activeMicCount - 1).coerceAtLeast(0)
+            activeMicCount == 0
         }
-    }
-
-    private fun deliverTerminalError(session: ActiveSession, errorCode: Int) {
-        if (!session.terminalSent.compareAndSet(false, true)) return
-        clearIfActive(session)
-        if (!session.cancelled.get()) {
-            val fallback = session.lastRecognizedText.takeIf {
-                it.isNotEmpty() && errorCode != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
-            }
-            if (fallback != null) {
-                session.callback.onResult(session.id, fallback)
-            } else {
-                session.callback.onError(session.id, errorCode)
-            }
-        }
-    }
-
-    private fun isCurrentSession(session: ActiveSession): Boolean = synchronized(stateLock) {
-        activeSession === session
-    }
-
-    private fun clearIfActive(session: ActiveSession) {
-        synchronized(stateLock) {
-            if (activeSession === session) {
-                activeSession = null
-            }
-        }
+        if (becameIdle) runCatching { onRecordingActiveChanged(false) }
     }
 }

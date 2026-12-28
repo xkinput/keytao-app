@@ -45,7 +45,8 @@ internal object KeytaoSpeechContract {
     const val SPEECH_PAUSE_END_MS = 2_000
     const val NO_SPEECH_END_MS = 6_000
     const val AUDIO_STALL_TIMEOUT_MS = 1_000L
-    const val AUDIO_STALL_CHECK_INTERVAL_MS = 250L
+    const val AUDIO_POLL_PAUSE_MS = 10L
+    const val SILENCED_ZERO_SAMPLES = SAMPLE_RATE_HZ * 2 // 2 s of all-zero PCM
     const val RMS_EMIT_MIN_INTERVAL_MS = 50L
 
     fun levelToRmsDb(level: Float): Float {

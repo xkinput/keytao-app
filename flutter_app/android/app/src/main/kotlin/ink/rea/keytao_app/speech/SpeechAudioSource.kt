@@ -1,7 +1,6 @@
 package ink.rea.keytao_app.speech
 
 import android.annotation.SuppressLint
-import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -13,21 +12,32 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executor
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 internal interface SpeechAudioSource {
+    /**
+     * Starts capturing 16 kHz mono 16-bit PCM. Called exclusively by the recording thread.
+     * Implementations may check [isAborted] between setup steps to bail out before starting capture.
+     */
+    fun start(onSilenced: () -> Unit, isAborted: () -> Boolean) {
+        start(onSilenced)
+    }
+
     /** Starts capturing 16 kHz mono 16-bit PCM. Throws if audio capture cannot start. */
     fun start(onSilenced: () -> Unit)
 
     /**
-     * Reads up to [buffer.size] PCM16 samples into [buffer].
-     * Returns >0 sample count, 0 if no samples ready yet, [EOF] for clean stream end,
+     * Non-blocking read of up to [buffer.size] PCM16 samples into [buffer].
+     * Called exclusively by the recording thread.
+     * Returns >0 sample count, 0 if no samples are ready yet, [EOF] for clean stream end,
      * or a negative error code on audio capture failure.
      */
     fun read(buffer: ShortArray): Int
 
-    /** Stops recording and releases all native audio resources. Safe to call from any thread and repeatedly. */
+    /**
+     * Stops recording and releases all native audio resources.
+     * Called exclusively by the recording thread after [read] returns.
+     */
     fun stopAndRelease()
 
     companion object {
@@ -45,17 +55,25 @@ internal interface SpeechAudioSource {
     }
 }
 
+/**
+ * Live microphone source backed by [AudioRecord].
+ * Owned exclusively by the session's recording thread: [start], [read] (non-blocking),
+ * and [stopAndRelease] all run sequentially on that single thread.
+ */
 internal class AndroidAudioRecordSource(
-    private val context: Context,
     private val callbackExecutor: Executor,
 ) : SpeechAudioSource {
-    private val lock = Any()
-    private val released = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
 
-    @SuppressLint("MissingPermission")
     override fun start(onSilenced: () -> Unit) {
+        start(onSilenced) { false }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun start(onSilenced: () -> Unit, isAborted: () -> Boolean) {
+        if (isAborted()) return
+
         val sampleRate = KeytaoSpeechContract.SAMPLE_RATE_HZ
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
@@ -80,9 +98,10 @@ internal class AndroidAudioRecordSource(
             runCatching { record.release() }
             throw IllegalStateException("AudioRecord failed to initialize")
         }
+        audioRecord = record
+        if (isAborted()) return
 
         val sessionId = record.audioSessionId
-        var registeredCallback: AudioManager.AudioRecordingCallback? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cb = object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
@@ -94,65 +113,49 @@ internal class AndroidAudioRecordSource(
             }
             runCatching {
                 record.registerAudioRecordingCallback(callbackExecutor, cb)
-                registeredCallback = cb
+                recordingCallback = cb
             }
         }
 
-        synchronized(lock) {
-            if (released.get()) {
-                val cb = registeredCallback
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cb != null) {
-                    runCatching { record.unregisterAudioRecordingCallback(cb) }
-                }
-                runCatching { record.release() }
-                throw IllegalStateException("Audio source stopped before start completed")
-            }
-            audioRecord = record
-            recordingCallback = registeredCallback
+        record.startRecording()
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            throw IllegalStateException("AudioRecord did not enter RECORDSTATE_RECORDING")
         }
+        if (isAborted()) return
 
-        try {
-            record.startRecording()
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IllegalStateException("AudioRecord did not enter RECORDSTATE_RECORDING")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val silencedAtStart = runCatching {
+                record.activeRecordingConfiguration?.isClientSilenced == true
+            }.getOrDefault(false)
+            if (silencedAtStart) {
+                onSilenced()
             }
-        } catch (t: Throwable) {
-            stopAndRelease()
-            throw t
         }
     }
 
     override fun read(buffer: ShortArray): Int {
-        val record = synchronized(lock) { audioRecord } ?: return AudioRecord.ERROR_INVALID_OPERATION
-        if (released.get()) return AudioRecord.ERROR_INVALID_OPERATION
+        val record = audioRecord ?: return AudioRecord.ERROR_INVALID_OPERATION
         return try {
-            record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+            record.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
         } catch (_: Throwable) {
             AudioRecord.ERROR_INVALID_OPERATION
         }
     }
 
     override fun stopAndRelease() {
-        if (!released.compareAndSet(false, true)) return
-        val record: AudioRecord?
-        val cb: AudioManager.AudioRecordingCallback?
-        synchronized(lock) {
-            record = audioRecord
-            cb = recordingCallback
-            audioRecord = null
-            recordingCallback = null
+        val record = audioRecord ?: return
+        val cb = recordingCallback
+        audioRecord = null
+        recordingCallback = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cb != null) {
+            runCatching { record.unregisterAudioRecordingCallback(cb) }
         }
-        if (record != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cb != null) {
-                runCatching { record.unregisterAudioRecordingCallback(cb) }
+        runCatching {
+            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop()
             }
-            runCatching {
-                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    record.stop()
-                }
-            }
-            runCatching { record.release() }
         }
+        runCatching { record.release() }
     }
 }
 
@@ -166,22 +169,22 @@ internal class WavSpeechAudioSource(
     private val trailingSilenceMs: Int = 2_500,
     private val realTimePacing: Boolean = true,
 ) : SpeechAudioSource {
-    private val stopped = AtomicBoolean(false)
     private var samples: ShortArray = ShortArray(0)
     private var totalSamples: Int = 0
     private var position: Int = 0
+    private var nextEmitAtNs: Long = 0L
 
     override fun start(onSilenced: () -> Unit) {
-        if (stopped.get()) throw IllegalStateException("WAV source already stopped")
         samples = readPcm16Mono16kWav(wavFile)
         val silenceSamples = (trailingSilenceMs.coerceAtLeast(0).toLong() * KeytaoSpeechContract.SAMPLE_RATE_HZ / 1000L).toInt()
         totalSamples = samples.size + silenceSamples
         position = 0
+        nextEmitAtNs = System.nanoTime()
     }
 
     override fun read(buffer: ShortArray): Int {
-        if (stopped.get()) return -1
         if (position >= totalSamples) return SpeechAudioSource.EOF
+        if (realTimePacing && System.nanoTime() < nextEmitAtNs) return 0
         val count = minOf(buffer.size, totalSamples - position)
         for (i in 0 until count) {
             val idx = position + i
@@ -189,19 +192,16 @@ internal class WavSpeechAudioSource(
         }
         position += count
         if (realTimePacing) {
-            val sleepMs = (count.toLong() * 1000L / KeytaoSpeechContract.SAMPLE_RATE_HZ).coerceAtLeast(1L)
-            try {
-                Thread.sleep(sleepMs)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return -1
-            }
+            val chunkNs = count.toLong() * 1_000_000_000L / KeytaoSpeechContract.SAMPLE_RATE_HZ
+            nextEmitAtNs += chunkNs
         }
-        return if (stopped.get()) -1 else count
+        return count
     }
 
     override fun stopAndRelease() {
-        stopped.set(true)
+        samples = ShortArray(0)
+        totalSamples = 0
+        position = 0
     }
 
     companion object {

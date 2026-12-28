@@ -1,7 +1,10 @@
 package ink.rea.keytao_app.speech
 
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
@@ -12,6 +15,8 @@ import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
+import android.speech.SpeechRecognizer
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -26,14 +31,25 @@ class KeytaoSpeechService : Service() {
     private val callbackExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "KeyTao-Speech-AudioCb").apply { isDaemon = true }
     }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var controller: KeytaoSpeechSessionController
     private lateinit var messenger: Messenger
 
     private val clientLock = Any()
-    private var boundClientCount = 0
+    private var isBound = false
     private var currentClientBinder: IBinder? = null
     private var currentDeathRecipient: IBinder.DeathRecipient? = null
+
+    private var destroyed = false
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                controller.stopActive()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -44,12 +60,15 @@ class KeytaoSpeechService : Service() {
                 if (debugFile != null) {
                     WavSpeechAudioSource(debugFile)
                 } else {
-                    AndroidAudioRecordSource(applicationContext, callbackExecutor)
+                    AndroidAudioRecordSource(callbackExecutor)
                 }
             },
             nowMs = SystemClock::elapsedRealtime,
             onRecordingThreadStart = {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+            },
+            onRecordingActiveChanged = { active ->
+                mainHandler.post { updateScreenOffReceiver(active) }
             },
         )
         messenger = Messenger(IncomingHandler(Looper.getMainLooper()))
@@ -57,14 +76,14 @@ class KeytaoSpeechService : Service() {
 
     override fun onBind(intent: Intent?): IBinder {
         synchronized(clientLock) {
-            boundClientCount++
+            isBound = true
         }
         return messenger.binder
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         synchronized(clientLock) {
-            boundClientCount = (boundClientCount - 1).coerceAtLeast(0)
+            isBound = false
         }
         unlinkClientDeathLocked()
         controller.cancelActive()
@@ -82,12 +101,36 @@ class KeytaoSpeechService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        destroyed = true
+        updateScreenOffReceiver(false)
         unlinkClientDeathLocked()
         controller.shutdown()
         callbackExecutor.shutdownNow()
         // End the isolated `:speech` process immediately so mapped weights and scratch buffers are freed.
         Process.killProcess(Process.myPid())
     }
+
+    private fun updateScreenOffReceiver(active: Boolean) {
+        if (active && !destroyed) {
+            if (!screenOffReceiverRegistered) {
+                runCatching {
+                    ContextCompat.registerReceiver(
+                        this,
+                        screenOffReceiver,
+                        IntentFilter(Intent.ACTION_SCREEN_OFF),
+                        ContextCompat.RECEIVER_NOT_EXPORTED,
+                    )
+                    screenOffReceiverRegistered = true
+                }
+            }
+        } else if (screenOffReceiverRegistered) {
+            screenOffReceiverRegistered = false
+            runCatching { unregisterReceiver(screenOffReceiver) }
+        }
+    }
+
+    private fun resolveAllowedModelPath(rawPath: String): String? =
+        resolveModelPathInsideRoot(rawPath, File(noBackupFilesDir, SPEECH_MODELS_DIR_NAME))
 
     private fun resolveDebugTestAudioFile(rawPath: String?): File? {
         if (rawPath.isNullOrBlank()) return null
@@ -101,24 +144,30 @@ class KeytaoSpeechService : Service() {
         return file.takeIf { insideAllowed && it.isFile }
     }
 
-    private fun linkClientDeath(replyTo: Messenger) {
+    private fun linkClientDeath(replyTo: Messenger): Boolean {
         val binder = replyTo.binder
         synchronized(clientLock) {
-            if (currentClientBinder === binder) return
+            if (currentClientBinder === binder) {
+                if (binder.isBinderAlive) return true
+                unlinkClientDeathLocked()
+                return false
+            }
             unlinkClientDeathLocked()
             val recipient = IBinder.DeathRecipient {
-                controller.cancelActive()
-                val shouldExit = synchronized(clientLock) { boundClientCount == 0 }
+                controller.onClientDied()
+                val shouldExit = synchronized(clientLock) { !isBound }
                 if (shouldExit) {
                     controller.shutdown()
                     stopSelf()
                     Process.killProcess(Process.myPid())
                 }
             }
-            runCatching {
-                binder.linkToDeath(recipient, 0)
+            return if (tryLinkToDeath(binder, recipient)) {
                 currentClientBinder = binder
                 currentDeathRecipient = recipient
+                true
+            } else {
+                false
             }
         }
     }
@@ -146,7 +195,7 @@ class KeytaoSpeechService : Service() {
             replyTo.send(msg)
         } catch (_: RemoteException) {
             // Client process (:ime) died; stop capturing audio immediately.
-            controller.cancel(sessionId)
+            controller.onClientDied(sessionId)
         }
     }
 
@@ -157,13 +206,20 @@ class KeytaoSpeechService : Service() {
             when (msg.what) {
                 KeytaoSpeechContract.MSG_START -> {
                     val replyTo = msg.replyTo ?: return
-                    val modelPath = data.getString(KeytaoSpeechContract.KEY_MODEL_PATH).orEmpty()
+                    if (!linkClientDeath(replyTo)) return
+                    val rawModelPath = data.getString(KeytaoSpeechContract.KEY_MODEL_PATH).orEmpty()
                     val modelVersion = data.getString(KeytaoSpeechContract.KEY_MODEL_VERSION).orEmpty()
                     val testAudioPath = data.getString(KeytaoSpeechContract.KEY_TEST_AUDIO_PATH)
-                    linkClientDeath(replyTo)
+                    val allowedModelPath = resolveAllowedModelPath(rawModelPath)
+                    if (allowedModelPath == null) {
+                        sendToClient(replyTo, KeytaoSpeechContract.MSG_ERROR, sessionId) {
+                            putInt(KeytaoSpeechContract.KEY_ERROR_CODE, SpeechRecognizer.ERROR_CLIENT)
+                        }
+                        return
+                    }
                     controller.start(
                         sessionId = sessionId,
-                        model = SpeechModelSpec(path = modelPath, version = modelVersion),
+                        model = SpeechModelSpec(path = allowedModelPath, version = modelVersion),
                         testAudioPath = testAudioPath,
                         callback = object : SpeechServiceCallback {
                             override fun onReady(sessionId: Long) {
@@ -209,6 +265,38 @@ class KeytaoSpeechService : Service() {
                 KeytaoSpeechContract.MSG_STOP -> controller.stop(sessionId)
                 KeytaoSpeechContract.MSG_CANCEL -> controller.cancel(sessionId)
                 else -> super.handleMessage(msg)
+            }
+        }
+    }
+
+    internal companion object {
+        const val SPEECH_MODELS_DIR_NAME = "speech-models"
+
+        /**
+         * Confines model paths to files strictly under the App's `speech-models` directory,
+         * rejecting traversal, sibling-prefix paths, and symlinks escaping that root.
+         */
+        fun resolveModelPathInsideRoot(rawPath: String, modelsRoot: File): String? {
+            if (rawPath.isBlank()) return null
+            return runCatching {
+                val canonicalRoot = modelsRoot.canonicalFile
+                val canonicalFile = File(rawPath).canonicalFile
+                val inside = canonicalFile.path.startsWith(canonicalRoot.path + File.separator)
+                canonicalFile.path.takeIf { inside && canonicalFile.isFile }
+            }.getOrNull()
+        }
+
+        /**
+         * Links a death recipient to [binder], returning false without starting work if the
+         * client binder is already dead.
+         */
+        fun tryLinkToDeath(binder: IBinder, recipient: IBinder.DeathRecipient): Boolean {
+            if (!binder.isBinderAlive) return false
+            return try {
+                binder.linkToDeath(recipient, 0)
+                true
+            } catch (_: Throwable) {
+                false
             }
         }
     }
