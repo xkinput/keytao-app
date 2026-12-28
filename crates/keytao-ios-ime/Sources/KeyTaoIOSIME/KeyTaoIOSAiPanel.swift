@@ -400,6 +400,14 @@ final class KeyTaoIOSAiPanel: UIView {
             )
         }()
 
+        let disabledBorderColor: UIColor = {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if buttonBorderColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                return UIColor(red: r, green: g, blue: b, alpha: a * 0.55)
+            }
+            return buttonBorderColor.withAlphaComponent(0.55)
+        }()
+
         return Palette(
             panelBg: pageBase.uiColor,
             liveBarBg: liveBase.uiColor,
@@ -415,7 +423,7 @@ final class KeyTaoIOSAiPanel: UIView {
             buttonBorder: buttonBorderColor,
             disabledButtonBg: disabledBgRgba.uiColor,
             disabledButtonFg: disabledFgRgba.uiColor,
-            disabledButtonBorder: buttonBorderColor.withAlphaComponent(0.55),
+            disabledButtonBorder: disabledBorderColor,
             buttonBorderWidth: toolbar.buttonBorderWidth > 0 ? max(pixel, toolbar.buttonBorderWidth) : pixel,
             accentBg: accentBase.uiColor,
             accentFg: accentFgRgba.uiColor,
@@ -988,9 +996,13 @@ final class KeyTaoIOSAiPanel: UIView {
         }
         configuration.baseForegroundColor = fgColor
         configuration.baseBackgroundColor = bgColor
-        configuration.background.backgroundColor = bgColor
+        if !enabled {
+            configuration.background.backgroundColor = bgColor
+            configuration.background.backgroundColorTransformer = UIConfigurationColorTransformer { _ in bgColor }
+        }
         configuration.background.cornerRadius = colors.buttonRadius
         configuration.background.strokeColor = borderColor
+        configuration.background.strokeColorTransformer = UIConfigurationColorTransformer { _ in borderColor }
         configuration.background.strokeWidth = colors.buttonBorderWidth
         let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
         button.isEnabled = enabled
