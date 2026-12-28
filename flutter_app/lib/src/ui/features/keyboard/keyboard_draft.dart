@@ -173,6 +173,7 @@ class KeyboardDraft {
       return action == null ||
           (action is Map &&
               const {
+                'keyboardMode',
                 'input',
                 'directInput',
                 'rimeInput',

@@ -940,4 +940,186 @@ void main() {
     expect(find.textContaining('第 2 行 · 第 1 键「新」'), findsOneWidget);
     await _done(tester);
   });
+
+  testWidgets(
+    'tabbed editor shows and lets users tap every tab regardless of target while plain preview still filters',
+    (tester) async {
+      Map<String, dynamic>? savedLayout;
+      final c = await _open(
+        tester,
+        size: _wide,
+        platform: BridgePlatform.macOs,
+        change: (layout) {
+          layout['symbolRows'] = [
+            [
+              {'label': '中文', 'action': {'type': 'keyboardMode', 'value': 'symbols'}},
+              {'label': '英文', 'action': {'type': 'keyboardMode', 'value': 'symbols_en'}},
+              {'label': '缺失', 'action': {'type': 'keyboardMode', 'value': 'missing_layer'}},
+            ],
+            [
+              {'label': '【', 'value': '【'},
+              {'label': '】', 'value': '】'},
+            ],
+            [
+              {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+              {'label': '空格', 'action': {'type': 'space'}},
+            ],
+          ];
+          layout['layers'] = {
+            ...(layout['layers'] as Map<String, dynamic>? ?? const {}),
+            'symbols_en': [
+              [
+                {'label': '中文', 'action': {'type': 'keyboardMode', 'value': 'symbols'}},
+                {'label': '英文', 'action': {'type': 'keyboardMode', 'value': 'symbols_en'}},
+              ],
+              [
+                {'label': '[', 'value': '['},
+                {'label': ']', 'value': ']'},
+              ],
+              [
+                {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+                {'label': '空格', 'action': {'type': 'space'}},
+              ],
+            ],
+            'symbols_emoji_smileys': [
+              [
+                {'label': '最近', 'action': {'type': 'keyboardMode', 'value': 'symbols_emoji_recent'}},
+                {'label': '笑脸', 'action': {'type': 'keyboardMode', 'value': 'symbols_emoji_smileys'}},
+                {'label': '自定', 'action': {'type': 'keyboardMode', 'value': 'my_custom'}},
+              ],
+              [
+                {'label': '😀', 'value': '😀'},
+                {'label': '😂', 'value': '😂'},
+              ],
+              [
+                {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+                {'label': '空格', 'action': {'type': 'space'}},
+              ],
+            ],
+            'my_custom': [
+              [
+                {'label': '☆', 'value': '☆'},
+              ],
+            ],
+          };
+          savedLayout = jsonDecode(jsonEncode(layout)) as Map<String, dynamic>;
+        },
+      );
+
+      // 1. Open symbols layer: missing-layer tab is visible and tappable.
+      await press(tester, byKey('keyboard-layer-menu'));
+      await press(tester, entry('符号层'));
+      expect(byKey('mobile-tabbed-page'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-2'), findsOneWidget);
+      await press(tester, byKey('keyboard-editable-key-0-2'));
+      expect(find.textContaining('第 1 行 · 第 3 键「缺失」'), findsOneWidget);
+      // Second tap on missing-layer tab does not crash and keeps the page open.
+      await press(tester, byKey('keyboard-editable-key-0-2'));
+      expect(byKey('mobile-tabbed-page'), findsOneWidget);
+
+      // 2. Add a tab after 英文 (col 1 -> new key at col 2).
+      await press(tester, byKey('keyboard-editable-key-0-1'));
+      expect(find.textContaining('第 1 行 · 第 2 键「英文」'), findsOneWidget);
+      await press(tester, button('右加键'));
+      expect(find.textContaining('第 1 行 · 第 3 键「新」'), findsOneWidget);
+
+      // 3. Choose 切换键盘层 (default target is 'numbers'): tab stays visible and tappable!
+      await press(tester, byKey('key-command-action'));
+      await _pick(tester, _select('action-type'), '切换键盘层');
+      expect(byKey('keyboard-editable-key-0-2'), findsOneWidget);
+
+      // Tap another tab, then tap back to the 'numbers'-targeted tab.
+      await press(tester, byKey('keyboard-editable-key-0-0'));
+      expect(find.textContaining('第 1 行 · 第 1 键「中文」'), findsOneWidget);
+      await press(tester, byKey('keyboard-editable-key-0-2'));
+      expect(find.textContaining('第 1 行 · 第 3 键「新」'), findsOneWidget);
+
+      // 4. Choose target layer symbols_en.
+      await press(tester, byKey('key-command-action'));
+      await _pick(tester, _select('action-target'), 'symbols_en');
+      expect(byKey('keyboard-editable-key-0-2'), findsOneWidget);
+
+      // 5. Move left -> becomes col 1.
+      await press(tester, button('左移'));
+      expect(find.textContaining('第 1 行 · 第 2 键「新」'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-1'), findsOneWidget);
+
+      // 6. Delete the added tab.
+      await press(tester, button('删键'));
+      await pressText(tester, '删键');
+      expect(find.textContaining('第 1 行 · 第 2 键「英文」'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-3'), findsNothing);
+
+      // 7. Open emoji page: every tab (including recent & own layer name) is visible and tappable.
+      await press(tester, byKey('keyboard-layer-menu'));
+      await press(tester, entry('symbols_emoji_smileys'));
+      expect(byKey('mobile-tabbed-page'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-0'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-1'), findsOneWidget);
+      expect(byKey('keyboard-editable-key-0-2'), findsOneWidget);
+      await press(tester, byKey('keyboard-editable-key-0-2'));
+      expect(find.textContaining('第 1 行 · 第 3 键「自定」'), findsOneWidget);
+
+      // 8. Undo (discard unsaved edits) leaves saved document unchanged.
+      await showHeader(tester);
+      await press(tester, button('返回'));
+      await pressText(tester, '放弃修改');
+      expect(byKey('keyboard-detail-page'), findsNothing);
+      expect(c.saved, isEmpty);
+
+      // 9. Plain preview (without onKeyTap / editorMode) still filters targets.
+      final theme = c.resolveCandidatePanelPreview(
+        colorScheme: UiColorSchemeDto.light,
+        accentColor: '#3B73D9',
+        fontSize: 18,
+        systemDark: false,
+      );
+      final previewLayout = jsonDecode(jsonEncode(savedLayout)) as Map<String, dynamic>;
+      (previewLayout['symbolRows'][0] as List).add({
+        'label': '数字',
+        'action': {'type': 'keyboardMode', 'value': 'numbers'},
+      });
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(
+            width: 390,
+            child: MobileKeyboardPreview(
+              theme: theme,
+              schemeName: '键道6',
+              layoutOverride: previewLayout,
+              layerName: 'symbols',
+              showToolbar: false,
+              fullHeight: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(byKey('mobile-tabbed-tab-symbols'), findsOneWidget);
+      expect(byKey('mobile-tabbed-tab-numbers'), findsNothing);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(
+            width: 390,
+            child: MobileKeyboardPreview(
+              theme: theme,
+              schemeName: '键道6',
+              layoutOverride: previewLayout,
+              layerName: 'symbols_emoji_smileys',
+              showToolbar: false,
+              fullHeight: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(byKey('mobile-tabbed-tab-symbols_emoji_smileys'), findsOneWidget);
+      expect(byKey('mobile-tabbed-tab-symbols_emoji_recent'), findsNothing);
+      expect(byKey('mobile-tabbed-tab-my_custom'), findsNothing);
+      await _done(tester);
+    },
+  );
 }

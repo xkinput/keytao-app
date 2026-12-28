@@ -3767,12 +3767,13 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
   if (nonEmptyFirst.isEmpty) return null;
   bool isTabKey(_PreviewKey k) =>
       k.action == 'keyboardMode' && (k.actionValue?.isNotEmpty ?? false);
-  bool isPlainInsertedTab(_PreviewKey k) =>
+  bool isEditableTabKey(_PreviewKey k) =>
       editorMode &&
       (k.action == null ||
+          k.action == 'keyboardMode' ||
           const {'input', 'directInput', 'rimeInput'}.contains(k.action));
   final isTabRow =
-      nonEmptyFirst.every((pair) => isTabKey(pair.$2) || isPlainInsertedTab(pair.$2)) &&
+      nonEmptyFirst.every((pair) => isTabKey(pair.$2) || isEditableTabKey(pair.$2)) &&
       nonEmptyFirst.any(
         (pair) =>
             isTabKey(pair.$2) &&
@@ -3782,12 +3783,19 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
 
   final isEmojiPage = layerName.startsWith('symbols_emoji');
   final tabs = <({String label, String target, int col})>[];
-  for (final (col, spec) in nonEmptyFirst) {
-    final target = spec.actionValue ?? '';
-    final label = spec.label.trim();
-    if (label.isEmpty && !editorMode) continue;
-    if (target.isEmpty && !editorMode) continue;
-    if (target.isNotEmpty) {
+  if (editorMode) {
+    for (var col = 0; col < firstRow.length; col++) {
+      final spec = firstRow[col];
+      final target =
+          spec.action == 'keyboardMode' ? (spec.actionValue ?? '') : '';
+      final label = spec.label.trim();
+      tabs.add((label: label.isEmpty ? '新' : label, target: target, col: col));
+    }
+  } else {
+    for (final (col, spec) in nonEmptyFirst) {
+      final target = spec.actionValue ?? '';
+      final label = spec.label.trim();
+      if (label.isEmpty || target.isEmpty) continue;
       if (isEmojiPage &&
           (target == 'symbols_emoji_recent' ||
               target.endsWith('_recent') ||
@@ -3804,8 +3812,8 @@ _TabbedSymbolPageData? _extractTabbedSymbolPage(
           continue;
         }
       }
+      tabs.add((label: label, target: target, col: col));
     }
-    tabs.add((label: label.isEmpty ? '新' : label, target: target, col: col));
   }
   if (tabs.isEmpty) return null;
 
