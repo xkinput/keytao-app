@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -6,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{
     FRAME_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX, NOISE_FLOOR_RATIO, SAMPLE_RATE,
-    calm_open_text, find_quietest_cut, is_speech_like_frame_with_ratio, join_segments, rms_level,
+    SPEECH_FRAME_RMS_MIN, calm_open_text, find_quietest_cut, is_speech_like_frame_with_ratio,
+    is_tonal_voice_frame, join_segments, rms_level,
 };
 use crate::engine::Recognizer;
 use crate::error::Error;
@@ -17,17 +17,15 @@ const LIVE_STEP_SAMPLES: usize = SAMPLE_RATE * 3 / 10; // 4800
 /// Pause length after speech that triggers a permanent cut into `fixed` (600 ms).
 const PAUSE_CUT_SAMPLES: usize = SAMPLE_RATE * 6 / 10; // 9600
 
-/// Trailing pause context kept on a cut segment so final syllables decode cleanly (200 ms).
-const CUT_TAIL_CONTEXT_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
-
-/// Pre-roll kept before speech onset so initial consonants are never clipped (200 ms).
-const PRE_ROLL_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
-
 /// Maximum open utterance length before forcing a quietest-place cut (15 s).
 const MAX_OPEN_SAMPLES: usize = SAMPLE_RATE * 15; // 240_000
 
 /// Lower bound of the quietest-place cut window when open exceeds 15 s (10 s).
 const MAX_OPEN_CUT_MIN_SAMPLES: usize = SAMPLE_RATE * 10; // 160_000
+
+/// Uninterrupted sub-floor silence beyond which only the middle is omitted, keeping 0.5 s per side.
+const LONG_QUIET_SAMPLES: usize = SAMPLE_RATE * 3; // 48_000
+const LONG_QUIET_EDGE_SAMPLES: usize = SAMPLE_RATE / 2; // 8_000
 
 /// Maximum pushed audio interval between status updates even when text has not changed (200 ms).
 const UPDATE_CADENCE_SAMPLES: usize = SAMPLE_RATE * 2 / 10; // 3200
@@ -156,20 +154,22 @@ const FLOOR_WINDOW_FRAMES: usize = 40;
 /// Minimum frames collected before the sliding window can raise the floor for loud noise (~0.5 s).
 const FLOOR_RAISE_MIN_FRAMES: usize = 25;
 
-/// Pure-Rust frame-level speech/pause tracker shared by cuts and `Update::{heard, silence_ms}`.
+/// Pure-Rust frame-level speech/pause tracker for `heard`, pause counting, and cut placement.
+/// Never drops speech audio: segments handed to the model are contiguous (end of one == start
+/// of the next), omitting only the middle of > 3 s stretches of sub-floor silence.
 pub(crate) struct SpeechTracker {
     frame_buf: Vec<i16>,
-    pre_roll: VecDeque<i16>,
-    pending_onset: Vec<i16>,
     onset_frames: usize,
     noise_floor: f32,
+    non_tonal_run: usize,
     rms_ring: [f32; FLOOR_WINDOW_FRAMES],
     rms_ring_pos: usize,
     rms_ring_len: usize,
 
     pub(crate) open_pcm: Vec<i16>,
-    pub(crate) in_utterance: bool,
+    pub(crate) speech_in_open: bool,
     utterance_silence_samples: usize,
+    silent_run_samples: usize,
     session_silence_samples: u64,
     total_ingested_samples: u64,
     pub(crate) heard: bool,
@@ -182,16 +182,16 @@ impl SpeechTracker {
     pub(crate) fn new() -> Self {
         Self {
             frame_buf: Vec::with_capacity(FRAME_SAMPLES),
-            pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES + FRAME_SAMPLES),
-            pending_onset: Vec::with_capacity(FRAME_SAMPLES * ONSET_FRAMES),
             onset_frames: 0,
             noise_floor: 0.0015,
+            non_tonal_run: 0,
             rms_ring: [0.0; FLOOR_WINDOW_FRAMES],
             rms_ring_pos: 0,
             rms_ring_len: 0,
             open_pcm: Vec::new(),
-            in_utterance: false,
+            speech_in_open: false,
             utterance_silence_samples: 0,
+            silent_run_samples: 0,
             session_silence_samples: 0,
             total_ingested_samples: 0,
             heard: false,
@@ -211,7 +211,13 @@ impl SpeechTracker {
         u32::try_from(ms).unwrap_or(u32::MAX)
     }
 
-    fn update_noise_floor(&mut self, level: f32, active: bool) {
+    fn update_noise_floor(&mut self, level: f32, active: bool, tonal: bool) {
+        if tonal {
+            // Held vowels / vocal tones must not inflate the ambient noise floor.
+            self.non_tonal_run = 0;
+            return;
+        }
+        self.non_tonal_run = self.non_tonal_run.saturating_add(1);
         self.rms_ring[self.rms_ring_pos] = level;
         self.rms_ring_pos = (self.rms_ring_pos + 1) % FLOOR_WINDOW_FRAMES;
         if self.rms_ring_len < FLOOR_WINDOW_FRAMES {
@@ -227,9 +233,10 @@ impl SpeechTracker {
             }
         }
 
-        // Fast adaptation to quiet steady background noise (e.g. room hiss after speech ends):
-        // check only the most recent 300 ms so trailing speech frames don't delay floor recovery.
-        if self.rms_ring_len >= QUIET_FLOOR_WINDOW_FRAMES {
+        // Fast adaptation to quiet steady background noise (e.g. room hiss after speech ends).
+        if self.non_tonal_run >= QUIET_FLOOR_WINDOW_FRAMES
+            && self.rms_ring_len >= QUIET_FLOOR_WINDOW_FRAMES
+        {
             let mut recent = [0.0f32; QUIET_FLOOR_WINDOW_FRAMES];
             for (k, slot) in recent.iter_mut().enumerate() {
                 let idx = (self.rms_ring_pos + FLOOR_WINDOW_FRAMES - 1 - k) % FLOOR_WINDOW_FRAMES;
@@ -243,15 +250,20 @@ impl SpeechTracker {
             }
         }
 
-        // Steady loud noise (white noise / 50-60 Hz hum up to RMS 0.06) raises the tracked floor
-        // within ~1 s: a stationary 0.5..0.8 s window has narrow dynamic range (p90 / p15 <= 1.6),
-        // whereas human speech is syllable-modulated (p90 / p15 >> 2) so speech never inflates it.
-        if self.rms_ring_len >= FLOOR_RAISE_MIN_FRAMES {
+        // Steady loud non-tonal noise (white noise / fan / 50-60 Hz hum up to RMS 0.06)
+        // raises the tracked floor within ~1 s so mid-session noise does not hold dictation open.
+        if self.non_tonal_run >= FLOOR_RAISE_MIN_FRAMES
+            && self.rms_ring_len >= FLOOR_RAISE_MIN_FRAMES
+        {
+            let n = self.non_tonal_run.min(self.rms_ring_len);
             let mut tmp = [0.0f32; FLOOR_WINDOW_FRAMES];
-            tmp[..self.rms_ring_len].copy_from_slice(&self.rms_ring[..self.rms_ring_len]);
-            tmp[..self.rms_ring_len].sort_by(|a, b| a.total_cmp(b));
-            let p15 = tmp[self.rms_ring_len * 15 / 100];
-            let p90 = tmp[self.rms_ring_len * 90 / 100];
+            for (k, slot) in tmp[..n].iter_mut().enumerate() {
+                let idx = (self.rms_ring_pos + FLOOR_WINDOW_FRAMES - 1 - k) % FLOOR_WINDOW_FRAMES;
+                *slot = self.rms_ring[idx];
+            }
+            tmp[..n].sort_by(|a, b| a.total_cmp(b));
+            let p15 = tmp[n * 15 / 100];
+            let p90 = tmp[n * 90 / 100];
             if p15 > self.noise_floor && p90 <= p15 * 1.6 {
                 self.noise_floor = self.noise_floor * 0.78 + p15 * 0.22;
             }
@@ -260,12 +272,18 @@ impl SpeechTracker {
         self.noise_floor = self.noise_floor.clamp(0.0001, NOISE_FLOOR_MAX);
     }
 
-    fn push_pre_roll(&mut self, samples: &[i16]) {
-        for &s in samples {
-            if self.pre_roll.len() >= PRE_ROLL_SAMPLES {
-                self.pre_roll.pop_front();
-            }
-            self.pre_roll.push_back(s);
+    fn compress_long_quiet(&mut self) {
+        if self.silent_run_samples <= LONG_QUIET_SAMPLES {
+            return;
+        }
+        let run_start = self.open_pcm.len().saturating_sub(self.silent_run_samples);
+        let keep_left = run_start + LONG_QUIET_EDGE_SAMPLES;
+        let keep_right = self.open_pcm.len().saturating_sub(LONG_QUIET_EDGE_SAMPLES);
+        if keep_right > keep_left {
+            let dropped = keep_right - keep_left;
+            self.open_pcm.drain(keep_left..keep_right);
+            self.silent_run_samples -= dropped;
+            self.last_live_len = self.last_live_len.min(self.open_pcm.len());
         }
     }
 
@@ -294,9 +312,7 @@ impl SpeechTracker {
         self.last_level = rms_level(&partial);
         self.samples_since_emit += partial.len();
         self.total_ingested_samples += partial.len() as u64;
-        if self.in_utterance {
-            self.open_pcm.extend_from_slice(&partial);
-        }
+        self.open_pcm.extend_from_slice(&partial);
         self.session_silence_samples += partial.len() as u64;
     }
 
@@ -305,98 +321,88 @@ impl SpeechTracker {
         self.last_level = level;
         self.samples_since_emit += FRAME_SAMPLES;
         self.total_ingested_samples += FRAME_SAMPLES as u64;
+        self.open_pcm.extend_from_slice(frame);
 
-        let ratio = if self.in_utterance {
+        let ratio = if self.speech_in_open {
             NOISE_FLOOR_HOLD_RATIO
         } else {
             NOISE_FLOOR_RATIO
         };
         let active = is_speech_like_frame_with_ratio(frame, self.noise_floor, ratio);
-        self.update_noise_floor(level, active);
+        let tonal = active && is_tonal_voice_frame(frame);
+        self.update_noise_floor(level, active, tonal);
 
-        if !self.in_utterance {
+        if level < SPEECH_FRAME_RMS_MIN {
+            self.silent_run_samples += FRAME_SAMPLES;
+        } else {
+            self.silent_run_samples = 0;
+        }
+
+        if !self.speech_in_open {
             if active {
-                self.pending_onset.extend_from_slice(frame);
                 self.onset_frames += 1;
                 self.session_silence_samples += FRAME_SAMPLES as u64;
-
                 if self.onset_frames >= ONSET_FRAMES {
                     self.heard = true;
-                    self.in_utterance = true;
+                    self.speech_in_open = true;
                     self.utterance_silence_samples = 0;
                     self.session_silence_samples = 0;
-                    self.last_live_len = 0;
-
-                    self.open_pcm.clear();
-                    self.open_pcm
-                        .reserve(self.pre_roll.len() + self.pending_onset.len());
-                    self.open_pcm.extend(self.pre_roll.drain(..));
-                    self.open_pcm.extend_from_slice(&self.pending_onset);
-                    self.pending_onset.clear();
                     self.onset_frames = 0;
                 }
             } else {
-                if !self.pending_onset.is_empty() {
-                    let rejected = std::mem::take(&mut self.pending_onset);
-                    self.push_pre_roll(&rejected);
-                    self.onset_frames = 0;
-                }
-                self.push_pre_roll(frame);
-                self.session_silence_samples += FRAME_SAMPLES as u64;
-            }
-            return;
-        }
-
-        // Inside an active utterance.
-        self.open_pcm.extend_from_slice(frame);
-
-        if active {
-            if self.utterance_silence_samples < PAUSE_CONFIRM_GATE_SAMPLES {
-                self.utterance_silence_samples = 0;
-                self.session_silence_samples = 0;
                 self.onset_frames = 0;
-            } else {
-                self.onset_frames += 1;
-                self.utterance_silence_samples += FRAME_SAMPLES;
                 self.session_silence_samples += FRAME_SAMPLES as u64;
-                if self.onset_frames >= ONSET_FRAMES {
-                    self.utterance_silence_samples = 0;
-                    self.session_silence_samples = 0;
-                    self.onset_frames = 0;
-                }
+                self.compress_long_quiet();
             }
         } else {
-            self.onset_frames = 0;
-            self.utterance_silence_samples += FRAME_SAMPLES;
-            self.session_silence_samples += FRAME_SAMPLES as u64;
+            if active {
+                if self.utterance_silence_samples < PAUSE_CONFIRM_GATE_SAMPLES {
+                    self.utterance_silence_samples = 0;
+                    self.session_silence_samples = 0;
+                    self.onset_frames = 0;
+                } else {
+                    self.onset_frames += 1;
+                    self.utterance_silence_samples += FRAME_SAMPLES;
+                    self.session_silence_samples += FRAME_SAMPLES as u64;
+                    if self.onset_frames >= ONSET_FRAMES {
+                        self.utterance_silence_samples = 0;
+                        self.session_silence_samples = 0;
+                        self.onset_frames = 0;
+                    }
+                }
+            } else {
+                self.onset_frames = 0;
+                self.utterance_silence_samples += FRAME_SAMPLES;
+                self.session_silence_samples += FRAME_SAMPLES as u64;
+            }
+
+            // 600 ms post-speech pause cut at the quietest place near the cut (contiguous).
+            if self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
+                let pause_start = self
+                    .open_pcm
+                    .len()
+                    .saturating_sub(self.utterance_silence_samples);
+                let search_start = (pause_start + SAMPLE_RATE / 5).min(self.open_pcm.len());
+                let cut = find_quietest_cut(&self.open_pcm, search_start, self.open_pcm.len())
+                    .clamp(pause_start.max(1), self.open_pcm.len());
+                let cut_seg = self.open_pcm[..cut].to_vec();
+                self.open_pcm.drain(..cut);
+                if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
+                    self.open_pcm.shrink_to(SAMPLE_RATE * 4);
+                }
+                self.speech_in_open = false;
+                self.utterance_silence_samples = 0;
+                self.onset_frames = 0;
+                self.last_live_len = 0;
+                self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
+                if !cut_seg.is_empty() {
+                    cuts_out.push(cut_seg);
+                }
+                return;
+            }
         }
 
-        // 600 ms post-speech pause cut.
-        if self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
-            let trim_tail = self
-                .utterance_silence_samples
-                .saturating_sub(CUT_TAIL_CONTEXT_SAMPLES);
-            let cut_end = self.open_pcm.len().saturating_sub(trim_tail);
-            let cut_seg = self.open_pcm[..cut_end].to_vec();
-            let tail_start = self.open_pcm.len().saturating_sub(PRE_ROLL_SAMPLES);
-            self.pre_roll.clear();
-            self.pre_roll.extend(&self.open_pcm[tail_start..]);
-
-            self.open_pcm.clear();
-            if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
-                self.open_pcm.shrink_to(SAMPLE_RATE * 4);
-            }
-            self.in_utterance = false;
-            self.utterance_silence_samples = 0;
-            self.onset_frames = 0;
-            self.last_live_len = 0;
-            if !cut_seg.is_empty() {
-                cuts_out.push(cut_seg);
-            }
-            return;
-        }
-
-        // 15 s maximum open length cut at quietest window in [10 s, 15 s].
+        // 15 s maximum open length cut at quietest window in [10 s, 15 s] (contiguous).
         if self.open_pcm.len() >= MAX_OPEN_SAMPLES {
             let cut = find_quietest_cut(
                 &self.open_pcm,
@@ -408,6 +414,7 @@ impl SpeechTracker {
             self.open_pcm.drain(..cut);
             self.utterance_silence_samples =
                 self.utterance_silence_samples.min(self.open_pcm.len());
+            self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
             self.last_live_len = 0;
             if !cut_seg.is_empty() {
                 cuts_out.push(cut_seg);
@@ -701,7 +708,7 @@ fn process_cuts(
         if cancel_flag.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let seg_text = recognizer.transcribe_segment(&cut_seg, cancel_flag)?;
+        let seg_text = recognizer.transcribe(&cut_seg, cancel_flag)?;
         if !seg_text.is_empty() {
             *ws.confirmed_heard = true;
             *ws.fixed = join_segments(ws.fixed, &seg_text);
@@ -854,8 +861,8 @@ fn worker_loop(
                 }
             }
             tracker.flush_partial();
-            if tracker.in_utterance && !tracker.open_pcm.is_empty() {
-                match recognizer.transcribe_segment(&tracker.open_pcm, &cancel_flag) {
+            if !tracker.open_pcm.is_empty() {
+                match recognizer.transcribe(&tracker.open_pcm, &cancel_flag) {
                     Ok(tail_text) => {
                         if !tail_text.is_empty() {
                             confirmed_heard = true;
@@ -900,9 +907,9 @@ fn worker_loop(
         // Live pass: start when >= 300 ms of new speech audio accumulated; never queue.
         let mut emitted = false;
         let new_open = tracker.open_pcm.len().saturating_sub(tracker.last_live_len);
-        if !falling_behind && tracker.in_utterance && new_open >= LIVE_STEP_SAMPLES {
+        if !falling_behind && tracker.speech_in_open && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
-            match recognizer.transcribe_segment(&tracker.open_pcm, &live_abort) {
+            match recognizer.transcribe(&tracker.open_pcm, &live_abort) {
                 Ok(raw_text) => {
                     tracker.last_live_len = run_len;
                     let calm = calm_open_text(&raw_text);
@@ -1104,6 +1111,130 @@ mod tests {
         }
         assert!(!cuts.is_empty(), "continuous speech > 15 s must force a cut");
         assert!(tr.open_pcm.len() < MAX_OPEN_SAMPLES);
+    }
+
+    #[test]
+    fn tracker_segments_are_contiguous_without_dropping_sound() {
+        // Construct a sequence with leading quiet, speech, 0.8 s pause, quiet speech, and tail.
+        // Every sample must appear in exact contiguous order across cuts + remaining open_pcm.
+        let mut input = Vec::new();
+        let mut tag = 1i16;
+        // 0.4 s quiet (tagged with small unique values in -10..10)
+        for _ in 0..(SAMPLE_RATE * 4 / 10) {
+            input.push(tag % 7);
+            tag = tag.wrapping_add(1);
+        }
+        // 1.0 s speech tone
+        input.extend(make_sine(1.0, 300.0, 0.25));
+        // 0.8 s pause (triggers 600 ms pause cut)
+        input.extend(vec![0i16; SAMPLE_RATE * 8 / 10]);
+        // 1.0 s second speech tone
+        input.extend(make_sine(1.0, 340.0, 0.20));
+        // 0.3 s tail + partial non-frame-aligned 123 samples
+        input.extend(vec![2i16; SAMPLE_RATE * 3 / 10 + 123]);
+
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        for chunk in input.chunks(500) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        tr.flush_partial();
+
+        assert!(!cuts.is_empty(), "expected at least one pause cut");
+        let mut reconstructed = Vec::with_capacity(input.len());
+        for seg in &cuts {
+            reconstructed.extend_from_slice(seg);
+        }
+        reconstructed.extend_from_slice(&tr.open_pcm);
+        assert_eq!(
+            reconstructed, input,
+            "session segments must be strictly contiguous from sample 0 to end"
+        );
+    }
+
+    #[test]
+    fn tracker_long_quiet_omits_middle_keeping_half_second_edges() {
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        // 5.0 s of sub-floor silence (> 3 s): only middle omitted, keeping 0.5 s on each side.
+        let quiet = vec![0i16; SAMPLE_RATE * 5];
+        for chunk in quiet.chunks(FRAME_SAMPLES) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        assert!(cuts.is_empty());
+        assert!(
+            tr.open_pcm.len() >= LONG_QUIET_EDGE_SAMPLES * 2
+                && tr.open_pcm.len() <= LONG_QUIET_SAMPLES,
+            "expected compressed quiet in [1.0 s, 3.0 s], got {} samples",
+            tr.open_pcm.len()
+        );
+    }
+
+    #[test]
+    fn tracker_long_vowel_holds_open_and_mid_session_steady_noise_ends_dictation() {
+        // 1. A 3.0 s sustained harmonic vowel at RMS 0.05 must keep silence_ms == 0 the whole time
+        //    and only cross 2000 ms at ~2.0..2.4 s AFTER the vowel stops.
+        let n_vowel = SAMPLE_RATE * 3;
+        let vowel: Vec<i16> = (0..n_vowel)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let p = 2.0 * std::f32::consts::PI * 180.0 * t;
+                let s = p.sin() + 0.7 * (2.0 * p).sin() + 0.5 * (3.0 * p).sin();
+                (s * 0.03 * 32767.0) as i16
+            })
+            .collect();
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        for (idx, chunk) in vowel.chunks(FRAME_SAMPLES).enumerate() {
+            tr.ingest(chunk, &mut cuts);
+            if idx >= ONSET_FRAMES {
+                assert_eq!(
+                    tr.silence_ms(),
+                    0,
+                    "long vowel must not count pause while tone holds (frame {idx})"
+                );
+            }
+        }
+        assert!(tr.heard);
+        let tail = vec![0i16; SAMPLE_RATE * 3];
+        let mut reached_at_ms = None;
+        for (idx, chunk) in tail.chunks(FRAME_SAMPLES).enumerate() {
+            tr.ingest(chunk, &mut cuts);
+            if reached_at_ms.is_none() && tr.silence_ms() >= 2000 {
+                reached_at_ms = Some((idx + 1) * 20);
+            }
+        }
+        let at = reached_at_ms.unwrap_or(0);
+        assert!(
+            (2000..=2400).contains(&at),
+            "pause after long vowel must reach 2000 ms in 2000..=2400 ms, got {at} ms"
+        );
+
+        // 2. Steady noise (white noise & 50 Hz hum at RMS 0.04) beginning after speech must
+        //    raise the floor and reach silence_ms >= 2000 within 3.5 s (never stay open forever).
+        let speech = make_sine(1.0, 320.0, 0.25);
+        let white_loud = make_quiet_noise(4.0, 0.04 * 3.0f32.sqrt());
+        let hum50 = make_sine(4.0, 50.0, 0.04 * 2.0f32.sqrt());
+        for (label, noise) in [("white@0.04", white_loud), ("hum50@0.04", hum50)] {
+            let mut tr2 = SpeechTracker::new();
+            let mut cuts2 = Vec::new();
+            for chunk in speech.chunks(FRAME_SAMPLES) {
+                tr2.ingest(chunk, &mut cuts2);
+            }
+            assert!(tr2.heard);
+            let mut hit_ms = None;
+            for (idx, chunk) in noise.chunks(FRAME_SAMPLES).enumerate() {
+                tr2.ingest(chunk, &mut cuts2);
+                if hit_ms.is_none() && tr2.silence_ms() >= 2000 {
+                    hit_ms = Some((idx + 1) * 20);
+                }
+            }
+            let hit = hit_ms.unwrap_or(0);
+            assert!(
+                (2000..=3500).contains(&hit),
+                "{label}: mid-session steady noise must end dictation within 3.5 s, got {hit} ms"
+            );
+        }
     }
 
     #[test]

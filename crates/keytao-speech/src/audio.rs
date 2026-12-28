@@ -55,6 +55,48 @@ pub(crate) fn has_audible_signal(samples: &[i16]) -> bool {
         .any(|frame| rms_level(frame) >= SPEECH_FRAME_RMS_MIN)
 }
 
+/// Returns true when a 20 ms frame is a periodic vocal/harmonic tone in ~82..800 Hz
+/// (such as a held vowel), while returning false for broadband noise (white/fan/breathing)
+/// and 50/60 Hz mains hum (whose periods exceed 266 samples).
+pub(crate) fn is_tonal_voice_frame(frame: &[i16]) -> bool {
+    const WIN: usize = 120;
+    const MAX_LAG: usize = 196; // 16000 / 196 = 81.6 Hz (above 50/60 Hz mains hum)
+    if frame.len() < WIN + MAX_LAG {
+        return false;
+    }
+    let mean = frame.iter().map(|&s| f32::from(s)).sum::<f32>() / frame.len() as f32;
+    let mut x = [0.0f32; FRAME_SAMPLES];
+    for (dst, &s) in x.iter_mut().zip(frame.iter()) {
+        *dst = f32::from(s) - mean;
+    }
+    let e0: f32 = x[..WIN].iter().map(|&v| v * v).sum();
+    if e0 < 1.0 {
+        return false;
+    }
+    let mut saw_zero_crossing = false;
+    let mut lag = 2usize;
+    while lag <= MAX_LAG {
+        let mut dot = 0.0f32;
+        let mut e1 = 0.0f32;
+        for i in 0..WIN {
+            let a = x[i];
+            let b = x[i + lag];
+            dot += a * b;
+            e1 += b * b;
+        }
+        if e1 > 1.0 {
+            let r = dot / (e0 * e1).sqrt();
+            if r <= 0.0 {
+                saw_zero_crossing = true;
+            } else if saw_zero_crossing && r >= 0.65 {
+                return true;
+            }
+        }
+        lag += 2;
+    }
+    false
+}
+
 /// Returns true if a single 20 ms frame looks like a speech-bearing frame rather than
 /// silence, steady noise at or near the tracked floor, or an isolated sharp click transient.
 pub fn is_speech_like_frame(frame: &[i16], noise_floor: f32) -> bool {

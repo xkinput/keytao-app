@@ -564,16 +564,6 @@ impl Recognizer {
         }
         Ok(combined)
     }
-
-    /// Transcribes a streaming utterance segment using the exact same model acceptance rules as
-    /// [`Self::transcribe`].
-    pub(crate) fn transcribe_segment(
-        &mut self,
-        samples: &[i16],
-        cancel: &AtomicBool,
-    ) -> Result<String, Error> {
-        self.transcribe(samples, cancel)
-    }
 }
 
 #[cfg(test)]
