@@ -1074,6 +1074,334 @@ void main() {
   );
 
   testWidgets(
+    'Repair 2 Item 2: change during fetch/export/upload/meta-write is never lost across old-writer, unchosen, unknown-theme and equal cloud profiles',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-sync-gates-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      Map<String, dynamic> buildCloudProfile(String kind) => switch (kind) {
+        'old-writer' => {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'theme_id': 'keytao.macos',
+              'color_scheme': 'auto',
+              'embedded_composition': false,
+              'hide_candidate_panel': false,
+            },
+          },
+        },
+        'unchosen' => {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'color_scheme': 'auto',
+              'theme_adjustments': <String, dynamic>{},
+              'embedded_composition': false,
+              'hide_candidate_panel': false,
+            },
+          },
+        },
+        'unknown-theme' => {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'theme_id': 'my.other-device',
+              'color_scheme': 'auto',
+              'theme_adjustments': <String, dynamic>{},
+              'embedded_composition': false,
+              'hide_candidate_panel': false,
+            },
+          },
+        },
+        'equal' => {
+          'version': 1,
+          'active_scheme': 'keytao',
+          'packages': <dynamic>[],
+          'settings': {
+            'selected_scheme': 'keytao',
+            'desktop_english_switch_key': 'shift',
+            'desktop_switcher_hotkey': 'F4',
+            'ime_ui': {
+              'theme_id': 'keytao.blank',
+              'color_scheme': 'auto',
+              'theme_adjustments': <String, dynamic>{},
+              'embedded_composition': false,
+              'hide_candidate_panel': false,
+            },
+          },
+        },
+        _ => throw ArgumentError(kind),
+      };
+
+      for (final kind in const ['old-writer', 'unchosen', 'unknown-theme', 'equal']) {
+        for (final gate in const ['fetch', 'export', 'upload', 'meta']) {
+          for (final closeBeforeDebounce in const [false, true]) {
+            final label = '$kind / $gate / closeEarly=$closeBeforeDebounce';
+            final cloud = _SharedCloud();
+            final t1 = cloud.put(buildCloudProfile(kind));
+            final themeFile = File(
+              '${dir.path}/$kind-$gate-$closeBeforeDebounce-theme.yaml',
+            )..writeAsStringSync(
+                'version: 2\nthemeId: keytao.blank\nui:\n  colorScheme: auto\n',
+              );
+            final api = _AdjustmentSyncApi(themePath: themeFile.path)
+              ..unchosen = false
+              ..activeTheme = 'keytao.blank'
+              ..followSync = true
+              ..lastSyncAt = t1
+              ..cloud = cloud;
+
+            final started = Completer<void>();
+            final release = Completer<void>();
+            switch (gate) {
+              case 'fetch':
+                api.fetchStarted = started;
+                api.fetchRelease = release;
+              case 'export':
+                api.exportStarted = started;
+                api.exportRelease = release;
+              case 'upload':
+                api.uploadStarted = started;
+                api.uploadRelease = release;
+              case 'meta':
+                api.metaStarted = started;
+                api.metaRelease = release;
+            }
+
+            RustLib.initMock(api: api);
+            final c = AppController(
+              info: const BridgeInfo(
+                platform: BridgePlatform.macOs,
+                appVersion: '4.0.0',
+                userRoot: '/local/rime',
+              ),
+            );
+            try {
+              c.activeThemeId = api.activeTheme;
+              c.uiSettings = api.ui;
+              c.themeAdjustments = api.activeAdjustment;
+              c.desktopEnglishSwitchKey = 'shift';
+              c.desktopSwitcherHotkey = 'F4';
+              await c.loadSchemeSyncState();
+
+              if (gate == 'upload') {
+                // First finish login check at rest, make change #1 (#D87A32) so upload #1 starts,
+                // then make change #2 (#16A34A) while upload #1 is in flight.
+                await c.reloadAccountSession();
+                expect(c.pendingCloudProfile, isNull, reason: label);
+                expect(api.uploads, 0, reason: label);
+
+                expect(await c.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
+                await tester.pump(const Duration(milliseconds: 850));
+                await started.future;
+                expect(api.uploads, 1, reason: '$label: first upload in flight');
+
+                // User makes change #2 while upload #1 is paused in flight.
+                expect(await c.setThemeAdjustment('accentColor', '#16A34A'), isTrue);
+                release.complete();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 100));
+
+                if (closeBeforeDebounce) {
+                  expect(
+                    api.profileDirty,
+                    isTrue,
+                    reason: '$label: closing before 800 ms must leave profile_dirty: true on disk',
+                  );
+                } else {
+                  await tester.pump(const Duration(seconds: 2));
+                  await tester.pump();
+                  expect(
+                    api.uploads,
+                    2,
+                    reason: '$label: one follow-up upload must carry the in-flight change',
+                  );
+                  expect(api.profileDirty, isFalse, reason: label);
+                  final cloudAdj =
+                      ((cloud.profile!['settings'] as Map)['ime_ui']
+                          as Map)['theme_adjustments'] as Map;
+                  expect(cloudAdj['accentColor'], '#16A34A', reason: label);
+                }
+              } else {
+                // Start login check; it will pause at fetch / export / meta gate.
+                final loginFuture = c.reloadAccountSession();
+                await started.future;
+
+                // User changes accentColor while the cloud check step is in flight.
+                expect(await c.setThemeAdjustment('accentColor', '#D87A32'), isTrue);
+                release.complete();
+                await loginFuture;
+                expect(c.pendingCloudProfile, isNull, reason: label);
+
+                if (closeBeforeDebounce) {
+                  await tester.pump(const Duration(milliseconds: 100));
+                  expect(
+                    api.profileDirty,
+                    isTrue,
+                    reason: '$label: closing before 800 ms must leave profile_dirty: true on disk',
+                  );
+                  expect(api.uploads, 0, reason: label);
+                } else {
+                  await tester.pump(const Duration(seconds: 2));
+                  await tester.pump();
+                  expect(
+                    api.uploads,
+                    1,
+                    reason: '$label: must end with exactly one upload holding the change',
+                  );
+                  expect(api.profileDirty, isFalse, reason: label);
+                  final cloudAdj =
+                      ((cloud.profile!['settings'] as Map)['ime_ui']
+                          as Map)['theme_adjustments'] as Map;
+                  expect(cloudAdj['accentColor'], '#D87A32', reason: label);
+                }
+              }
+            } finally {
+              c.dispose();
+              RustLib.dispose();
+            }
+          }
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'Repair 2 Item 3: PROBE_3C and fresh-install rule across 2 and 3 devices over 4 rounds with real 3.0.4/4.0.0-alpha.2 logic',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-probe3c-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      // PROBE_3C: unchosen New1 with default adjustment (#D87A32) vs Old (keytao.macos) [+ New2],
+      // 4 rounds, 2 and 3 devices -> 0 look prompts, <= 1 upload per own change, #D87A32 stays.
+      for (final deviceCount in const [2, 3]) {
+        final cloud = _SharedCloud();
+        final new1 = _NewDevice(
+          name: 'p3c-$deviceCount-new1',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        new1.api.unchosen = true;
+        new1.themeFile.writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+
+        final new2 = _NewDevice(
+          name: 'p3c-$deviceCount-new2',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        new2.api.unchosen = true;
+        new2.themeFile.writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+
+        final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+
+        // New1 sets default accentColor #D87A32 and uploads T1.
+        await new1.setAdjustment(tester, 'accentColor', '#D87A32');
+        expect(new1.api.uploads, 1);
+        expect(new1.api.unchosen, isTrue);
+
+        if (deviceCount == 3) {
+          expect(await new2.start(tester), isTrue);
+          expect(new2.api.unchosen, isTrue);
+          expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+          expect(new2.api.uploads, 0);
+        }
+
+        // Old starts twice: accepts T1, then uploads T2 (keytao.macos, no theme_adjustments).
+        var oldUploads = 0;
+        for (var round = 0; round < 4; round++) {
+          final beforeOld = cloud.uploads;
+          old.start();
+          oldUploads += cloud.uploads - beforeOld;
+          expect(
+            await new1.start(tester),
+            isFalse,
+            reason: 'PROBE_3C ($deviceCount dev) round $round: New1 must not prompt',
+          );
+          if (deviceCount == 3) {
+            expect(
+              await new2.start(tester),
+              isFalse,
+              reason: 'PROBE_3C ($deviceCount dev) round $round: New2 must not prompt',
+            );
+          }
+        }
+        expect(new1.api.unchosen, isTrue);
+        expect(new1.api.activeAdjustment.accentColor, '#D87A32');
+        expect(new1.api.uploads, 1);
+        if (deviceCount == 3) {
+          expect(new2.api.unchosen, isTrue);
+          expect(new2.api.activeAdjustment.accentColor, '#D87A32');
+          expect(new2.api.uploads, 0);
+        }
+        expect(oldUploads, 1);
+      }
+
+      // Check all 3 legs of the fresh-install condition in both _cloudProfileDiffers and _applyCloudSettings:
+      // (1) Already synced once (lastSchemeSyncAt non-empty) + unchosen + empty default -> ignores Old theme_id.
+      {
+        final cloud = _SharedCloud();
+        final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+        old.changeColorScheme('auto');
+        final syncedUnchosen = _NewDevice(
+          name: 'synced-unchosen-empty',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        syncedUnchosen.api.unchosen = true;
+        syncedUnchosen.api.lastSyncAt = '2026-12-28T00:00:00Z';
+        syncedUnchosen.themeFile.writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+        expect(await syncedUnchosen.start(tester), isFalse);
+        expect(syncedUnchosen.api.unchosen, isTrue);
+        expect(syncedUnchosen.api.uploads, 0);
+      }
+
+      // (2) Never synced (lastSchemeSyncAt empty) + unchosen + non-empty default (#D87A32),
+      //     AND Old also changed color_scheme to dark -> prompts only for dark, accepting applies dark
+      //     WITHOUT adopting keytao.macos or losing #D87A32 (proves _applyCloudSettings uses same getter).
+      {
+        final cloud = _SharedCloud();
+        final old = _OldDevice(cloud: cloud, themeId: 'keytao.macos');
+        old.changeColorScheme('dark');
+        final adjustedUnchosen = _NewDevice(
+          name: 'never-synced-unchosen-adjusted',
+          dir: dir,
+          cloud: cloud,
+          initialTheme: 'keytao.blank',
+        );
+        adjustedUnchosen.api.unchosen = true;
+        adjustedUnchosen.api.adjustments['default'] = const ThemeAdjustmentsDto(
+          accentColor: '#D87A32',
+        );
+        adjustedUnchosen.themeFile.writeAsStringSync('version: 2\nui:\n  colorScheme: auto\n');
+        expect(await adjustedUnchosen.start(tester), isTrue);
+        expect(adjustedUnchosen.api.colorScheme, UiColorSchemeDto.dark);
+        expect(adjustedUnchosen.api.unchosen, isTrue);
+        expect(adjustedUnchosen.api.activeAdjustment.accentColor, '#D87A32');
+        expect(adjustedUnchosen.api.uploads, 0);
+      }
+    },
+  );
+
+  testWidgets(
     'Finding 4 & D6: applyCloudProfile and themeLibraryAction wait for draining adjustments and never leak queued entries across themes',
     (tester) async {
       // 1. Finding 4: applyCloudProfile awaits _drainingThemeAdjustments, rejects new queues meanwhile,
@@ -1484,8 +1812,15 @@ void main() {
         addTearDown(() => debugDisableShadows = true);
         tester.view
           ..devicePixelRatio = 1
-          ..physicalSize = const Size(1800, 3840);
+          ..physicalSize = const Size(1800, 4160);
         addTearDown(tester.view.reset);
+
+        final liquidGlassRow = rows.firstWhere(
+          (row) => row['id'] == 'keytao.liquid-glass',
+        );
+        final liquidGlassDarkLightBg = Map<String, dynamic>.from(
+          ((liquidGlassRow['cells'] as Map)['#EAF0F6'] as Map)['dark'] as Map,
+        );
 
         const sampleCandidates = [
           (text: '之', comment: 'zh'),
@@ -1679,6 +2014,143 @@ void main() {
                               ),
                             ),
                           ),
+                        SizedBox(
+                          height: 280,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Row(
+                              children: [
+                                const SizedBox(
+                                  width: 156,
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '液态玻璃 暗色+#EAF0F6',
+                                        style: TextStyle(
+                                          fontFamily: 'PingFang SC',
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 13,
+                                        ),
+                                      ),
+                                      SizedBox(height: 2),
+                                      Text(
+                                        '浅色窗口 vs 深色窗口',
+                                        style: TextStyle(
+                                          fontFamily: 'PingFang SC',
+                                          fontSize: 11,
+                                          color: Color(0xFF606875),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                for (final (windowLabel, windowColor, labelColor)
+                                    in const [
+                                  (
+                                    '浅色窗口 (#FFFFFF)',
+                                    Color(0xFFFFFFFF),
+                                    Color(0xFF14161A),
+                                  ),
+                                  (
+                                    '深色窗口 (#14161A)',
+                                    Color(0xFF14161A),
+                                    Color(0xFFF2F6FF),
+                                  ),
+                                ])
+                                  Expanded(
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                      ),
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: windowColor,
+                                          border: Border.all(
+                                            color: const Color(0xFFCBD5E1),
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                        child: ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.all(8),
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                Text(
+                                                  windowLabel,
+                                                  style: TextStyle(
+                                                    fontFamily: 'PingFang SC',
+                                                    fontWeight: FontWeight.w600,
+                                                    fontSize: 12,
+                                                    color: labelColor,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 6),
+                                                SizedBox(
+                                                  height: 54,
+                                                  child: FittedBox(
+                                                    fit: BoxFit.scaleDown,
+                                                    alignment:
+                                                        Alignment.centerLeft,
+                                                    child:
+                                                        CandidatePanelPreview(
+                                                      theme:
+                                                          liquidGlassDarkLightBg,
+                                                      userRoot: tmpRoot.path,
+                                                      orientation:
+                                                          PanelOrientationDto
+                                                              .horizontal,
+                                                      showPreedit: true,
+                                                      preedit: 'zhe',
+                                                      candidateCount: 4,
+                                                      candidates:
+                                                          sampleCandidates,
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 6),
+                                                Expanded(
+                                                  child: CandidatePanelPreview(
+                                                    theme:
+                                                        liquidGlassDarkLightBg,
+                                                    userRoot: tmpRoot.path,
+                                                    showPreedit: false,
+                                                    keyboard: true,
+                                                    showKeyboardCandidates:
+                                                        true,
+                                                    keyboardSchemeName: '键道6',
+                                                    keyboardLayoutJsonOverride:
+                                                        shotSettings
+                                                            .androidSettings
+                                                            ?.keyboardLayoutJson,
+                                                    keyboardSettings:
+                                                        shotSettings
+                                                            .androidSettings,
+                                                    candidateCount: 4,
+                                                    candidates:
+                                                        sampleCandidates,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -1993,6 +2465,14 @@ class _AdjustmentSyncApi implements RustLibApi {
   bool profileDirty = false;
   int uploads = 0;
   _SharedCloud? cloud;
+  Completer<void>? fetchStarted;
+  Completer<void>? fetchRelease;
+  Completer<void>? exportStarted;
+  Completer<void>? exportRelease;
+  Completer<void>? uploadStarted;
+  Completer<void>? uploadRelease;
+  Completer<void>? metaStarted;
+  Completer<void>? metaRelease;
   final Set<String> knownThemes = {'keytao.blank', 'keytao.peach', 'keytao.macos'};
 
   static const _retiredBuiltIns = {'keytao.standard'};
@@ -2156,11 +2636,31 @@ class _AdjustmentSyncApi implements RustLibApi {
     }
     if (method.contains('SetSchemeSyncPreferences') ||
         method.contains('GetSchemeSyncState')) {
-      if (invocation.namedArguments[#settingsJson] case final String json) {
-        final decoded = Map<String, dynamic>.from(jsonDecode(json) as Map);
+      final rawJson = invocation.namedArguments[#settingsJson] as String?;
+      if (rawJson != null) {
+        final decoded = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
         final metaOnly = decoded.remove('_meta_only') == true;
         final ack = decoded.remove('_ack_sync_at') as String?;
         final dirty = decoded.remove('_sync_dirty') as bool?;
+        if (metaOnly && dirty == false && metaRelease != null) {
+          final started = metaStarted;
+          final release = metaRelease!;
+          metaStarted = null;
+          metaRelease = null;
+          return () async {
+            if (started != null && !started.isCompleted) started.complete();
+            await release.future;
+            if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
+            profileDirty = false;
+            return jsonEncode({
+              'settings': savedSettings ?? <String, dynamic>{},
+              'follow_account_sync': followSync,
+              'synced_schemes': ['keytao'],
+              'last_sync_at': lastSyncAt,
+              'profile_dirty': profileDirty,
+            });
+          }();
+        }
         if (ack != null && ack.isNotEmpty) lastSyncAt = ack;
         if (metaOnly) {
           if (dirty != null) profileDirty = dirty;
@@ -2192,12 +2692,22 @@ class _AdjustmentSyncApi implements RustLibApi {
     if (method.contains('FetchSchemeProfile')) {
       final raw = cloud?.profile ?? cloudProfile;
       final ts = cloud?.updateAt ?? cloudUpdateAt;
-      return Future.value(
-        jsonEncode({
-          'profile': raw == null ? null : _sanitizeNewProfile(raw),
-          'updateAt': ?ts,
-        }),
-      );
+      final response = jsonEncode({
+        'profile': raw == null ? null : _sanitizeNewProfile(raw),
+        'updateAt': ?ts,
+      });
+      if (fetchRelease != null) {
+        final started = fetchStarted;
+        final release = fetchRelease!;
+        fetchStarted = null;
+        fetchRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return response;
+        }();
+      }
+      return Future.value(response);
     }
     if (method.contains('ExportSchemeProfile')) {
       final settings = savedSettings == null
@@ -2206,16 +2716,44 @@ class _AdjustmentSyncApi implements RustLibApi {
       if (omitExportAdjustments && settings['ime_ui'] is Map) {
         (settings['ime_ui'] as Map).remove('theme_adjustments');
       }
-      return Future.value(
-        jsonEncode(_sanitizeNewProfile({...profile, 'settings': settings})),
+      final response = jsonEncode(
+        _sanitizeNewProfile({...profile, 'settings': settings}),
       );
+      if (exportRelease != null) {
+        final started = exportStarted;
+        final release = exportRelease!;
+        exportStarted = null;
+        exportRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          return response;
+        }();
+      }
+      return Future.value(response);
     }
     if (method.contains('UploadSchemeProfile')) {
       uploads++;
       final exported = _sanitizeNewProfile({
         ...profile,
-        'settings': savedSettings ?? <String, dynamic>{},
+        'settings': savedSettings == null
+            ? <String, dynamic>{}
+            : jsonDecode(jsonEncode(savedSettings)) as Map<String, dynamic>,
       });
+      if (uploadRelease != null) {
+        final started = uploadStarted;
+        final release = uploadRelease!;
+        uploadStarted = null;
+        uploadRelease = null;
+        return () async {
+          if (started != null && !started.isCompleted) started.complete();
+          await release.future;
+          final ts = cloud?.put(exported) ?? '2026-12-29T04:10:00Z';
+          lastSyncAt = ts;
+          profileDirty = false;
+          return jsonEncode({'profile': exported, 'updateAt': ts});
+        }();
+      }
       final ts = cloud?.put(exported) ?? '2026-12-29T04:10:00Z';
       lastSyncAt = ts;
       profileDirty = false;
