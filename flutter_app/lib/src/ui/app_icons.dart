@@ -8,6 +8,10 @@ abstract final class AppIcons {
   static const adjustmentsHorizontal = IconData(0xec38, fontFamily: _family);
   static const alertCircle = IconData(0xea05, fontFamily: _family);
   static const alertTriangle = IconData(0xea06, fontFamily: _family);
+
+  /// U+102C5 upstream; the manifest moves it into the private use area.
+  static const alphabetChinese = IconData(0xf8c5, fontFamily: _family);
+  static const alphabetLatin = IconData(0xf1e1, fontFamily: _family);
   static const archive = IconData(0xea0b, fontFamily: _family);
   static const arrowBackUp = IconData(0xeb77, fontFamily: _family);
   static const arrowBarToUp = IconData(0xec8b, fontFamily: _family);
