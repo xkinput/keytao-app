@@ -76,6 +76,8 @@ class _SchemaSwitchCore extends FakeCore {
       states: ['简体', '繁體'],
       value: 0,
       options: [],
+      title: '简繁',
+      toggle: false,
     ),
   ];
 }

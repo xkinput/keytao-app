@@ -241,10 +241,10 @@ class ShotController extends ViewController {
       ),
     ];
     schemaSwitches = [
-      for (final (name, off, on) in const [
-        ('ascii_mode', '中文', '西文'),
-        ('full_shape', '半角', '全角'),
-        ('traditional', '简体', '繁體'),
+      for (final (name, title, toggle, off, on) in const [
+        ('ascii_mode', '中英文', false, '中文', '西文'),
+        ('full_shape', '全半角', false, '半角', '全角'),
+        ('traditional', '简繁', false, '简体', '繁體'),
       ])
         SchemaSwitchDto(
           schemaId: 'keytao',
@@ -252,6 +252,8 @@ class ShotController extends ViewController {
           states: [off, on],
           options: const [],
           value: 0,
+          title: title,
+          toggle: toggle,
         ),
     ];
     wanxiang = const AddonStatusDto(

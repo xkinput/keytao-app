@@ -1768,6 +1768,8 @@ class SchemaSwitchDto {
   final List<String> states;
   final List<String> options;
   final int value;
+  final String title;
+  final bool toggle;
 
   const SchemaSwitchDto({
     required this.schemaId,
@@ -1775,6 +1777,8 @@ class SchemaSwitchDto {
     required this.states,
     required this.options,
     required this.value,
+    required this.title,
+    required this.toggle,
   });
 
   @override
@@ -1783,7 +1787,9 @@ class SchemaSwitchDto {
       name.hashCode ^
       states.hashCode ^
       options.hashCode ^
-      value.hashCode;
+      value.hashCode ^
+      title.hashCode ^
+      toggle.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1794,7 +1800,9 @@ class SchemaSwitchDto {
           name == other.name &&
           states == other.states &&
           options == other.options &&
-          value == other.value;
+          value == other.value &&
+          title == other.title &&
+          toggle == other.toggle;
 }
 
 class SchemeReleaseDto {

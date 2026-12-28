@@ -15,6 +15,15 @@ class SchemaSwitchesSection extends StatelessWidget {
       c.schemaSwitchError != null ||
       (!c.prefersLibjd && c.hasUsableBuild && c.schemaSwitches.isNotEmpty);
 
+  static String _titleOf(SchemaSwitchDto entry) {
+    final title = entry.title.trim();
+    if (title.isNotEmpty) return title;
+    if (entry.toggle) {
+      return entry.states.length >= 2 ? entry.states[1] : entry.states[0];
+    }
+    return entry.states.join(' / ');
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = controller;
@@ -22,6 +31,16 @@ class SchemaSwitchesSection extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final palette = AppPalette.of(context);
+    final visible = [
+      for (final entry in c.schemaSwitches)
+        if (entry.states.isNotEmpty) entry,
+    ];
+    final ordered = [
+      for (final entry in visible)
+        if (entry.toggle) entry,
+      for (final entry in visible)
+        if (!entry.toggle) entry,
+    ];
     return SettingGroup(
       title: '方案开关',
       children: [
@@ -40,31 +59,29 @@ class SchemaSwitchesSection extends StatelessWidget {
             ),
           )
         else
-          for (final entry in c.schemaSwitches)
-            if (entry.options.isEmpty && entry.states.isNotEmpty)
+          for (final entry in ordered)
+            if (entry.toggle)
               SettingTile(
-                label: entry.states.length >= 2
-                    ? entry.states[1]
-                    : entry.states[0],
+                label: _titleOf(entry),
                 control: AppSwitch(
-                  label: entry.states.length >= 2
-                      ? entry.states[1]
-                      : entry.states[0],
+                  label: _titleOf(entry),
                   value: entry.value == 1,
                   onChanged: c.busy
                       ? null
                       : (value) => c.saveSchemaSwitch(entry, value ? 1 : 0),
                 ),
               )
-            else if (entry.states.isNotEmpty)
-              SettingTile.stacked(below: _choice(entry)),
+            else
+              SettingTile.stacked(
+                label: _titleOf(entry),
+                below: _choice(entry, _titleOf(entry)),
+              ),
       ],
     );
   }
 
-  Widget _choice(SchemaSwitchDto entry) {
+  Widget _choice(SchemaSwitchDto entry, String label) {
     void save(int value) => controller.saveSchemaSwitch(entry, value);
-    final label = entry.states.join(' / ');
     final options = {
       for (final (index, state) in entry.states.indexed) index: state,
     };

@@ -31,6 +31,8 @@ const _switches = [
     states: ['简体', '繁體'],
     options: [],
     value: 0,
+    title: '繁體',
+    toggle: true,
   ),
   SchemaSwitchDto(
     schemaId: 'keytao',
@@ -38,6 +40,8 @@ const _switches = [
     states: ['常用字', '通用字', '全部汉字'],
     options: ['common', 'general', 'all'],
     value: 0,
+    title: '字集',
+    toggle: false,
   ),
 ];
 
