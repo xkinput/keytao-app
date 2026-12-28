@@ -126,6 +126,66 @@ void main() {
     expect(draft.key!['hint'], '\u25A3');
   });
 
+  test('_autoHints only owns signs it wrote and never wipes file or user-typed edit signs', () {
+    final draft = _draft({
+      'rows': [
+        [
+          // Key with pre-existing file edit sign (like qwerty26 'a').
+          _key('a', {
+            'hint': '\u2611',
+            'longPress': {'type': 'edit', 'value': 'selectAll'},
+          }),
+          // Empty key for manual edit & undo checks.
+          _key('b'),
+          // Second empty key to verify switching keys does not leak ownership.
+          _key('c'),
+        ],
+      ],
+    });
+    Map<String, dynamic> editCmd(String verb) => {'type': 'edit', 'value': verb};
+
+    // Case 1: Pre-existing file edit sign must NOT become auto-owned when swipeUp is set and cleared.
+    draft.setSwipe('swipeUp', editCmd('selectAll'));
+    expect(draft.key!['hint'], '\u2611');
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], '\u2611');
+    // Even if swipeUp updates the file edit sign to another edit sign, clearing swipeUp keeps it.
+    draft.setSwipe('swipeUp', editCmd('copy'));
+    expect(draft.key!['hint'], '\u2750');
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], '\u2750');
+
+    // Case 2: Manual setKey('hint', ...) transfers ownership to the user even if typed back to an edit sign.
+    draft.select(0, 1);
+    draft.setSwipe('swipeUp', editCmd('copy'));
+    expect(draft.key!['hint'], '\u2750');
+    draft.setKey('hint', 'X');
+    draft.setKey('hint', '\u2750');
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], '\u2750');
+
+    // Case 3: Pure auto-filled sign IS undone cleanly when cleared on the same key.
+    draft.select(0, 2);
+    draft.setSwipe('swipeUp', editCmd('cut'));
+    expect(draft.key!['hint'], '\u2702');
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!.containsKey('hint'), isFalse);
+
+    // Same clean undo for longPress auto-filled sign, while switching away commits ownership.
+    draft.setValue('longPress', editCmd('paste'));
+    expect(draft.key!['hint'], '\u25A3');
+    draft.setValue('longPress', null);
+    expect(draft.key!.containsKey('hint'), isFalse);
+
+    draft.setSwipe('swipeUp', editCmd('copy'));
+    expect(draft.key!['hint'], '\u2750');
+    // Switch to another key and back: previous key's hint is now committed and preserved on clear.
+    draft.select(0, 0);
+    draft.select(0, 2);
+    draft.setSwipe('swipeUp', null);
+    expect(draft.key!['hint'], '\u2750');
+  });
+
   test('a layer that goes takes only its own selection with it', () {
     final draft = _draft({
       'rows': [

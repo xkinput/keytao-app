@@ -252,7 +252,9 @@ class KeyboardDraft {
   void select(int row, int column) {
     final footerRow = _protectedFooterRow;
     if (footerRow != null && row == footerRow) return;
-    _selected = (row, column);
+    final next = (row, column);
+    if (_selected != next) _autoHints.clear();
+    _selected = next;
   }
 
   /// Moves the selection to a neighbour; at an edge it stays.
@@ -264,7 +266,9 @@ class KeyboardDraft {
     if (maxRow < 0) return;
     final row = (at.$1 + rows).clamp(0, maxRow);
     if (all[row].isEmpty) return;
-    _selected = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
+    final next = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
+    if (_selected != next) _autoHints.clear();
+    _selected = next;
   }
 
   /// Goes on with the document that was saved. What changed since [sent] went
@@ -341,6 +345,9 @@ class KeyboardDraft {
 
   /// Sets a field that both languages share. Null and '' remove it.
   void setKey(String field, Object? value) => editKey((key) {
+    if (field == 'hint' || field == 'bottomHint') {
+      _autoHints.remove(field);
+    }
     if (value == null || value == '') {
       key.remove(field);
     } else {
@@ -368,13 +375,29 @@ class KeyboardDraft {
     } else {
       key.remove(target);
     }
-    if (field == 'longPress' && value is Map) {
-      final sign = _editSignForCommand(value);
-      if (sign != null) {
-        final current = (key['hint'] as String?) ?? '';
-        if (current.isEmpty || editIconGlyphFor(current) != null) {
-          key['hint'] = sign;
+    if (field == 'longPress') {
+      final owner = (id, _layer, english, _selected);
+      if (_autoHintOwner != owner) {
+        _autoHints.clear();
+        _autoHintOwner = owner;
+      }
+      final current = (key['hint'] as String?) ?? '';
+      if (value is Map) {
+        final sign = _editSignForCommand(value);
+        if (sign != null) {
+          if (current.isEmpty || current == _autoHints['hint']) {
+            key['hint'] = sign;
+            _autoHints['hint'] = sign;
+          } else if (editIconGlyphFor(current) != null) {
+            key['hint'] = sign;
+            _autoHints.remove('hint');
+          }
         }
+      } else if (isEmpty &&
+          current.isNotEmpty &&
+          current == _autoHints['hint']) {
+        key.remove('hint');
+        _autoHints.remove('hint');
       }
     }
   });
@@ -406,11 +429,13 @@ class KeyboardDraft {
       final current = (key[hintField] as String?) ?? '';
       final editSign = _editSignForCommand(command);
       if (editSign != null) {
-        if (current.isEmpty ||
-            current == _autoHints[hintField] ||
-            editIconGlyphFor(current) != null) {
+        if (current.isEmpty || current == _autoHints[hintField]) {
           key[hintField] = editSign;
           _autoHints[hintField] = editSign;
+        } else if (editIconGlyphFor(current) != null) {
+          // A pre-existing or user-typed edit sign stays owned by the user.
+          key[hintField] = editSign;
+          _autoHints.remove(hintField);
         }
         return;
       }
