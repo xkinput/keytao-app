@@ -377,18 +377,20 @@ MobileKeyboardRowMetrics computeMobileKeyboardRowMetrics({
   required int rows,
   required double configuredGap,
   required double minKeyHeight,
+  double keyInsetY = 0.0,
 }) {
   final safeRows = math.max(1, rows);
   final safeGap = math.max(0.0, configuredGap);
+  final safeInsetY = math.max(0.0, keyInsetY);
   double barInsetFor(double gap) {
     final maxInset = math.max(0.0, (barHeight - 30.0) / 2.0);
     final minInset = math.min(4.0, maxInset);
-    return gap.clamp(minInset, maxInset);
+    return (gap + safeInsetY).clamp(minInset, maxInset);
   }
 
   var gap = safeGap;
   var inset = barInsetFor(gap);
-  var start = math.max(0.0, gap - inset);
+  var start = math.max(0.0, gap + safeInsetY - inset);
   var rowHeight = (keyboardHeight - start - safeRows * gap) / safeRows;
   if (rowHeight < minKeyHeight) {
     final lower = math.min(2.0, safeGap);
@@ -397,7 +399,7 @@ MobileKeyboardRowMetrics computeMobileKeyboardRowMetrics({
       safeGap,
     );
     inset = barInsetFor(gap);
-    start = math.max(0.0, gap - inset);
+    start = math.max(0.0, gap + safeInsetY - inset);
     rowHeight = (keyboardHeight - start - safeRows * gap) / safeRows;
   }
   return MobileKeyboardRowMetrics(
@@ -923,12 +925,15 @@ class MobileKeyboardPreview extends StatelessWidget {
     }
     final barHeight = showToolbar ? configuredBarHeight : 0.0;
     final outerInset = (layout?['outerInset'] as num?)?.toDouble() ?? 6.0;
+    final insetX = (keyboard['keyInsetX'] as num?)?.toDouble() ?? 0;
+    final insetY = (keyboard['keyInsetY'] as num?)?.toDouble() ?? 0;
     final rowMetrics = computeMobileKeyboardRowMetrics(
       keyboardHeight: configuredHeight,
       barHeight: configuredBarHeight,
       rows: rows.length,
       configuredGap: gapFloor,
       minKeyHeight: ios && compactLandscape ? 32.0 : 36.0,
+      keyInsetY: insetY,
     );
     final keyHeight = rowMetrics.rowHeight;
     final verticalGap = rowMetrics.verticalGap;
@@ -1183,8 +1188,6 @@ class MobileKeyboardPreview extends StatelessWidget {
         spec == activePlainSample &&
             path == 'mobile.keyboard.key.pressedBackground' ||
         pressedKey != null && (spec.value ?? spec.label) == pressedKey;
-    final insetX = (keyboard['keyInsetX'] as num?)?.toDouble() ?? 0;
-    final insetY = (keyboard['keyInsetY'] as num?)?.toDouble() ?? 0;
 
     String labelOf(_PreviewKey spec) {
       final label = asciiMode && spec.asciiLabel != null
@@ -1290,6 +1293,9 @@ class MobileKeyboardPreview extends StatelessWidget {
       final action = asciiMode
           ? (spec.asciiAction ?? spec.action)
           : spec.action;
+      final actionValue = asciiMode
+          ? (spec.asciiActionValue ?? spec.actionValue)
+          : spec.actionValue;
       final shiftedLabel = labelOf(spec);
       final function = const {
         'mode',
@@ -1340,8 +1346,11 @@ class MobileKeyboardPreview extends StatelessWidget {
           AppIcons.world,
         ('dismissKeyboard', _) when label.isEmpty || signIcon != null =>
           AppIcons.chevronDown,
-        ('mode', _) when shiftedLabel.isEmpty =>
-          asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
+        ('mode', _) when shiftedLabel.isEmpty => switch (actionValue) {
+          'chinese' => AppIcons.alphabetChinese,
+          'english' => AppIcons.alphabetLatin,
+          _ => asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
+        },
         _ => signIcon,
       };
       final keyId = asciiMode
@@ -3836,6 +3845,7 @@ class _PreviewKey {
     this.action,
     this.actionValue,
     this.asciiAction,
+    this.asciiActionValue,
     this.icon,
     this.hasLongPressBinding = false,
     this.hasNonTypingGesture = false,
@@ -3872,6 +3882,8 @@ class _PreviewKey {
           (key['action'] as Map<String, dynamic>?)?['value'] as String?,
       asciiAction:
           (key['asciiAction'] as Map<String, dynamic>?)?['type'] as String?,
+      asciiActionValue:
+          (key['asciiAction'] as Map<String, dynamic>?)?['value'] as String?,
       icon: key['icon'] as String?,
       hasLongPressBinding:
           key['longPress'] != null ||
@@ -3921,6 +3933,7 @@ class _PreviewKey {
   final String? action;
   final String? actionValue;
   final String? asciiAction;
+  final String? asciiActionValue;
   final String? icon;
   final bool hasLongPressBinding;
   final bool hasNonTypingGesture;
@@ -3940,6 +3953,6 @@ class _PreviewKey {
   static double _parseGap(Object? raw) {
     if (raw is! num) return 0;
     final value = raw.toDouble();
-    return value.isFinite ? value.clamp(0.0, 3.0) : 0;
+    return value.isFinite && value > 0 && value <= 3.0 ? value : 0;
   }
 }

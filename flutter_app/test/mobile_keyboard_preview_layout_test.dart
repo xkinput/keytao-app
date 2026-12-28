@@ -536,6 +536,8 @@ void main() {
                     'rows': [
                       [
                         {'label': '', 'action': {'type': 'mode', 'value': 'toggle'}},
+                        {'label': '', 'action': {'type': 'mode', 'value': 'chinese'}},
+                        {'label': '', 'action': {'type': 'mode', 'value': 'english'}},
                         {'label': '自定义', 'action': {'type': 'mode', 'value': 'toggle'}},
                       ],
                     ],
@@ -553,9 +555,109 @@ void main() {
         expect(langIcon.icon, expectedIcon);
         expect(langIcon.size, 22);
         expect(find.text('En'), findsNothing);
-        // Unlabelled mode key also uses the alphabet icon; labelled mode key keeps its label.
-        expect(find.byIcon(expectedIcon), findsNWidgets(2));
+        // Toolbar + toggle mode key follow current state; explicit chinese/english keys always show their value icon.
+        expect(find.byIcon(expectedIcon), findsNWidgets(3));
+        expect(
+          find.byIcon(ascii ? AppIcons.alphabetChinese : AppIcons.alphabetLatin),
+          findsOneWidget,
+        );
         expect(find.text('自定义'), findsOneWidget);
+      }
+    },
+    variant: platform,
+  );
+
+  testWidgets(
+    'visible toolbar-to-row0 gap equals row0-to-row1 gap on themes with keyInsetY',
+    (tester) async {
+      configureScreen(tester);
+      final themes =
+          (jsonDecode(
+                    utf8.decode(
+                      gzip.decode(
+                        File('test/fixtures/themes.json.gz').readAsBytesSync(),
+                      ),
+                    ),
+                  )['themes']
+                  as List)
+              .cast<Map<String, dynamic>>();
+      for (final themeId in const ['keytao.standard', 'keytao.android', 'keytao.ios']) {
+        final look =
+            themes.firstWhere((t) => t['id'] == themeId)['light']
+                as Map<String, dynamic>;
+        final insetY =
+            (((look['mobile'] as Map)['keyboard'] as Map)['keyInsetY'] as num?)
+                ?.toDouble() ??
+            0.0;
+        for (final (height, gap) in const [(238.0, 6.0), (340.0, 6.0), (238.0, 20.0)]) {
+          final m = computeMobileKeyboardRowMetrics(
+            keyboardHeight: height,
+            barHeight: 50.0,
+            rows: 4,
+            configuredGap: gap,
+            minKeyHeight: 36.0,
+            keyInsetY: insetY,
+          );
+          final toolbarToRow0 = m.barInset + m.rowStart + insetY;
+          final row0ToRow1 = m.verticalGap + 2 * insetY;
+          expect(
+            (toolbarToRow0 - row0ToRow1).abs(),
+            lessThanOrEqualTo(0.01),
+            reason: 'theme=$themeId insetY=$insetY height=$height gap=$gap',
+          );
+
+          await tester.pumpWidget(
+            KeyTaoTheme(
+              platform: BridgePlatform.android,
+              home: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 390,
+                  child: MobileKeyboardPreview(
+                    theme: look,
+                    schemeName: '键道6',
+                    showToolbar: true,
+                    fullHeight: true,
+                    layoutOverride: {
+                      'height': height,
+                      'candidateBarHeight': 50.0,
+                      'verticalGap': gap,
+                      'horizontalGap': 4.0,
+                      'outerInset': 6.0,
+                      'rows': [
+                        [
+                          {'label': 'q', 'value': 'q'},
+                        ],
+                        [
+                          {'label': 'a', 'value': 'a'},
+                        ],
+                        [
+                          {'label': 'z', 'value': 'z'},
+                        ],
+                        [
+                          {'label': '空格', 'value': ' ', 'action': {'type': 'space'}},
+                        ],
+                      ],
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final boardTop = tester.getRect(surface).top;
+          final toolbarBottom = boardTop + 50.0 - m.barInset;
+          final qRect = tester.getRect(find.byKey(const ValueKey('keyboard-preview-key-q')));
+          final aRect = tester.getRect(find.byKey(const ValueKey('keyboard-preview-key-a')));
+          final visibleTopGap = qRect.top - toolbarBottom;
+          final visibleBetweenGap = aRect.top - qRect.bottom;
+          expect(
+            (visibleTopGap - visibleBetweenGap).abs(),
+            lessThanOrEqualTo(1.0),
+            reason: 'widget theme=$themeId insetY=$insetY height=$height gap=$gap top=$visibleTopGap between=$visibleBetweenGap',
+          );
+        }
       }
     },
     variant: platform,
