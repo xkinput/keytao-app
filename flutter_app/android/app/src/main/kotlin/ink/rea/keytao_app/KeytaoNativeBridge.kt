@@ -302,6 +302,20 @@ object KeytaoNativeBridge {
         )
     }
 
+    fun setSwitchOptions(session: Long, options: List<Pair<String, Boolean>>): KeytaoImeState? {
+        if (!loaded || session == 0L || options.isEmpty()) return null
+        val payload = JSONArray().apply {
+            for ((name, enabled) in options) {
+                if (name.isBlank()) continue
+                put(JSONObject().put("name", name).put("enabled", enabled))
+            }
+        }
+        if (payload.length() == 0) return null
+        return KeytaoImeState.fromJson(
+            runCatching { nativeSetSwitchOptions(session, payload.toString()) }.getOrNull()
+        )
+    }
+
     fun changePage(session: Long, backward: Boolean): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -532,6 +546,8 @@ object KeytaoNativeBridge {
 
     external fun nativeSetOption(session: Long, optionName: String, enabled: Boolean): String?
 
+    external fun nativeSetSwitchOptions(session: Long, optionsJson: String): String?
+
     external fun nativeChangePage(session: Long, backward: Boolean): String?
 
     external fun nativeReset(session: Long): String?
@@ -644,7 +660,11 @@ data class KeytaoRimeSchemaSwitch(
     val reset: Int?,
 ) {
     val optionNames: List<String>
-        get() = options.ifEmpty { listOfNotNull(name) }
+        get() = if (options.isEmpty()) {
+            listOfNotNull(name?.trim()?.takeIf(String::isNotEmpty))
+        } else {
+            options.map(String::trim).filter(String::isNotEmpty)
+        }
 
     companion object {
         fun parseArray(json: String?): List<KeytaoRimeSchemaSwitch> {
@@ -660,7 +680,7 @@ data class KeytaoRimeSchemaSwitch(
                             null
                         }
                         val options = root.stringList("options")
-                        if (name == null && options.isEmpty()) continue
+                        if (name == null && options.none(String::isNotEmpty)) continue
                         add(
                             KeytaoRimeSchemaSwitch(
                                 name = name,
@@ -680,9 +700,9 @@ data class KeytaoRimeSchemaSwitch(
 
         private fun JSONObject.stringList(name: String): List<String> {
             val values = optJSONArray(name) ?: return emptyList()
-            return buildList {
+            return buildList(values.length()) {
                 for (index in 0 until values.length()) {
-                    values.optString(index).trim().takeIf(String::isNotEmpty)?.let(::add)
+                    add(if (values.isNull(index)) "" else values.optString(index).trim())
                 }
             }
         }

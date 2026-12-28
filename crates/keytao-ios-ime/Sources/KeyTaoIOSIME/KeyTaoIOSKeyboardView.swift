@@ -80,6 +80,7 @@ private enum KeyTaoPanelItemStyle {
     case section
     case schema
     case option
+    case radioOption
     case slider
     case swatches
     case empty
@@ -214,6 +215,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var label: String = ""
         var comment: String?
         var clipboardKey: String? = nil
+        var selected: Bool = false
     }
 
     private struct CandidateMenuState {
@@ -266,6 +268,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var value: CGFloat? = nil
         var step: CGFloat? = nil
         var swatches: [String] = []
+        var radioGroupID: Int = 0
     }
 
     private struct ToolbarAction {
@@ -852,7 +855,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             cancelExpandedCandidateRequest()
             expandedCandidates = []
             resetCandidateScroll()
-            if navigation.panel != .function(.settings) {
+            if navigation.panel != .function(.settings) && navigation.panel != .function(.rime) {
                 resetExpandedCandidateScroll()
             }
         }
@@ -917,7 +920,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         currentRimeSchemaID = rimeOptions.currentSchema?.id
         englishSchemaID = rimeOptions.englishSchemaID
         rimeOptionsLoading = false
-        if navigation.panel != .function(.settings) {
+        if navigation.panel != .function(.settings) && navigation.panel != .function(.rime) {
             resetExpandedCandidateScroll()
         }
         expandedCandidateItemsCacheSignature = ""
@@ -1703,7 +1706,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     @objc private func secondaryCandidateClick(_ recognizer: UITapGestureRecognizer) {
         let point = recognizer.location(in: self)
-        let rects = point.y < config.candidateBarHeightDp ? inlineCandidateRects : expandedCandidateRects
+        let rects: [CandidateRect]
+        if point.y < config.candidateBarHeightDp {
+            rects = inlineCandidateRects
+        } else if point.y < keyboardBottom() {
+            rects = expandedCandidateRects
+        } else {
+            return
+        }
         if let candidate = rects.first(where: { $0.rect.contains(point) }) {
             presentCandidateMenu(candidate)
         }
@@ -1807,7 +1817,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         beginKeyTouch(identifier: identifier, key: key, keyIndex: keyIndex, point: point)
     }
 
-    private func beginAuxiliaryTouch(at point: CGPoint) -> Bool {
+    func beginAuxiliaryTouch(at point: CGPoint) -> Bool {
         gestureTouchStart = point
         if !backspacePreviewPendingSelection, backspacePreviewDismissRect?.contains(point) == true {
             backspacePreviewDismissPressed = true
@@ -1858,7 +1868,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             if pressedCandidate != nil, pressedCandidate?.command == nil {
                 scheduleCandidateLongPress()
             }
-        } else if pressedToolbar == nil && !candidateExpandPressed && candidatePanelExpanded && point.y >= config.candidateBarHeightDp {
+        } else if pressedToolbar == nil && !candidateExpandPressed && candidatePanelExpanded && point.y >= config.candidateBarHeightDp && point.y < keyboardBottom() {
             expandedTouchActive = true
             expandedScrollWasAnimatingAtDown = beginVerticalScrollGesture(at: point.y) == .expandedPanel
             touchStartScrollY = expandedCandidateScrollY
@@ -3255,6 +3265,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             // but announcing it as a button would promise an action that the
             // controller is about to refuse.
             element.accessibilityTraits = isSelectable(candidate) ? .button : .staticText
+            if candidate.selected {
+                element.accessibilityTraits.insert(.selected)
+            }
             element.accessibilityIdentifier = "keytao-candidate-\(candidate.identifierIndex)"
             element.accessibilityLabel = [candidate.label, candidate.comment]
                 .compactMap { $0 }
@@ -4153,6 +4166,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawRimeSchemaRow(displayItem, rect: rect)
         case .option:
             drawRimeOptionPill(displayItem, rect: rect)
+        case .radioOption:
+            drawRimeRadioOptionCell(displayItem, rect: rect)
         case .slider:
             drawSettingsSlider(displayItem, rect: rect)
         case .swatches:
@@ -4799,6 +4814,27 @@ final class KeyTaoIOSKeyboardView: UIView {
             )
         }
         let textWidth = max(0, textRight - textLeft)
+        drawTruncatedText(
+            item.text,
+            in: CGRect(x: textLeft, y: rect.minY, width: textWidth, height: rect.height),
+            color: item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
+            size: panelPrimaryTextSize(),
+            alignment: .left
+        )
+    }
+
+    private func drawRimeRadioOptionCell(_ item: CandidateDrawItem, rect: CGRect) {
+        let center = CGPoint(x: rect.minX + 15, y: rect.midY)
+        let radio = UIBezierPath(arcCenter: center, radius: 5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+        radio.lineWidth = item.selected ? 2 : 1.4
+        (item.selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.commentColor.uiColor).setStroke()
+        radio.stroke()
+        if item.selected {
+            theme.mobile.candidateBar.selectedForeground.uiColor.setFill()
+            UIBezierPath(arcCenter: center, radius: 2.5, startAngle: 0, endAngle: .pi * 2, clockwise: true).fill()
+        }
+        let textLeft = rect.minX + 26
+        let textWidth = max(0, rect.maxX - 10 - textLeft)
         drawTruncatedText(
             item.text,
             in: CGRect(x: textLeft, y: rect.minY, width: textWidth, height: rect.height),
@@ -6474,8 +6510,70 @@ final class KeyTaoIOSKeyboardView: UIView {
         var rects: [CandidateRect] = []
         var sectionRects: [Int: CGRect] = [:]
         var deleteRects: [ClipboardDeleteRect] = []
+        let panelBounds = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bottom - top))
         let structuredRime = functionPanelActive && functionPanelMode == .rime
-        for (index, item) in items.enumerated() {
+        var index = 0
+        while index < items.count {
+            let item = items[index]
+            if structuredRime && item.style == .radioOption {
+                let groupID = item.radioGroupID
+                let groupStart = index
+                while index < items.count,
+                      items[index].style == .radioOption,
+                      items[index].radioGroupID == groupID {
+                    index += 1
+                }
+                let groupItems = Array(items[groupStart..<index])
+                if x > left {
+                    x = left
+                    y += KeyTaoRimeSwitchPanel.radioRowHeight + gap
+                }
+                let primarySize = panelPrimaryTextSize()
+                let placements = KeyTaoRimeSwitchPanel.layoutRadioGroupCells(
+                    labels: groupItems.map(\.text),
+                    availableWidth: max(0, right - left),
+                    gap: gap,
+                    rowHeight: KeyTaoRimeSwitchPanel.radioRowHeight,
+                    horizontalChrome: KeyTaoRimeSwitchPanel.radioHorizontalChrome,
+                    minCellWidth: KeyTaoRimeSwitchPanel.radioMinCellWidth,
+                    measureText: { [self] label in self.textWidth(label, size: primarySize) }
+                )
+                var groupBottom = y
+                for placement in placements {
+                    let groupItem = groupItems[placement.index]
+                    let drawingRect = CGRect(
+                        x: left + placement.left,
+                        y: y + placement.top,
+                        width: placement.width,
+                        height: placement.height
+                    )
+                    groupBottom = max(groupBottom, drawingRect.maxY)
+                    if drawingRect.maxY >= top && drawingRect.minY <= bottom {
+                        let clippedRect = drawingRect.intersection(panelBounds)
+                        if !clippedRect.isNull && !clippedRect.isEmpty {
+                            rects.append(
+                                CandidateRect(
+                                    identifierIndex: groupItem.identifierIndex,
+                                    selectIndex: groupItem.selectIndex,
+                                    rect: clippedRect,
+                                    global: false,
+                                    command: groupItem.command,
+                                    drawingRect: drawingRect,
+                                    pageIndex: groupItem.identifierIndex,
+                                    label: groupItem.text,
+                                    comment: groupItem.comment,
+                                    clipboardKey: nil,
+                                    selected: groupItem.selected
+                                )
+                            )
+                        }
+                    }
+                }
+                contentBottom = max(contentBottom, groupBottom + visualScrollY)
+                x = left
+                y = groupBottom + gap
+                continue
+            }
             let width: CGFloat
             let itemRowHeight: CGFloat
             if structuredRime {
@@ -6537,42 +6635,52 @@ final class KeyTaoIOSKeyboardView: UIView {
                         width: max(0, actions.pin.minX - drawingRect.minX),
                         height: drawingRect.height
                     )
-                    deleteRects.append(ClipboardDeleteRect(
-                        key: clipboardKey,
-                        isMedia: item.style == .media,
-                        rect: actions.pin,
-                        togglesPin: true,
-                        pinned: item.clipboardEntry?.pinned == true
-                    ))
-                    deleteRects.append(
-                        ClipboardDeleteRect(
+                    let clippedPin = actions.pin.intersection(panelBounds)
+                    if !clippedPin.isNull && !clippedPin.isEmpty {
+                        deleteRects.append(ClipboardDeleteRect(
                             key: clipboardKey,
                             isMedia: item.style == .media,
-                            rect: actions.delete
+                            rect: clippedPin,
+                            togglesPin: true,
+                            pinned: item.clipboardEntry?.pinned == true
+                        ))
+                    }
+                    let clippedDelete = actions.delete.intersection(panelBounds)
+                    if !clippedDelete.isNull && !clippedDelete.isEmpty {
+                        deleteRects.append(
+                            ClipboardDeleteRect(
+                                key: clipboardKey,
+                                isMedia: item.style == .media,
+                                rect: clippedDelete
+                            )
                         )
-                    )
+                    }
                 } else {
                     hitRect = drawingRect
                 }
                 if item.style == .section || item.style == .empty {
                     sectionRects[item.identifierIndex] = drawingRect
                 } else {
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: item.identifierIndex,
-                            selectIndex: item.selectIndex,
-                            rect: hitRect,
-                            global: item.global,
-                            command: item.command,
-                            drawingRect: drawingRect,
-                            pageIndex: item.identifierIndex,
-                            label: item.style == .media
-                                ? [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " ")
-                                : item.text,
-                            comment: item.comment,
-                            clipboardKey: item.clipboardKey
+                    let clippedHitRect = hitRect.intersection(panelBounds)
+                    if !clippedHitRect.isNull && !clippedHitRect.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: item.identifierIndex,
+                                selectIndex: item.selectIndex,
+                                rect: clippedHitRect,
+                                global: item.global,
+                                command: item.command,
+                                drawingRect: drawingRect,
+                                pageIndex: item.identifierIndex,
+                                label: item.style == .media || item.style == .option
+                                    ? [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " ")
+                                    : item.text,
+                                comment: item.comment,
+                                clipboardKey: item.clipboardKey,
+                                selected: item.selected
+                            )
                         )
-                    )
+                    }
                 }
             }
             contentBottom = max(contentBottom, drawingRect.maxY + visualScrollY)
@@ -6595,6 +6703,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             } else if columns == nil {
                 x += width + gap
             }
+            index += 1
         }
         expandedCandidateContentHeight = max(contentBottom - top + gap, expandedCandidatePanelHeight())
         expandedSectionRects = sectionRects
@@ -6619,6 +6728,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var contentBottom = top
         var rects: [CandidateRect] = []
         var sectionRects: [Int: CGRect] = [:]
+        let panelBounds = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bottom - top))
         let footerItems = items.filter(isSettingsFooterItem)
         let availableFooterWidth = max(0, right - left)
         let naturalFooterWidths = footerItems.map(settingsFooterChipWidth)
@@ -6694,49 +6804,58 @@ final class KeyTaoIOSKeyboardView: UIView {
                     // The preview row draws as one item but exposes 取消 / 确定 as separate targets.
                     sectionRects[item.identifierIndex] = drawingRect
                     let chips = colorPickerChipRects(drawingRect)
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: Self.colorPickerCancelRectIndex,
-                            selectIndex: Self.colorPickerCancelRectIndex,
-                            rect: chips.cancel,
-                            global: false,
-                            command: .panel("colorPickerCancel"),
-                            drawingRect: chips.cancel,
-                            pageIndex: Self.colorPickerCancelRectIndex,
-                            label: "取消",
-                            comment: nil,
-                            clipboardKey: nil
+                    let clippedCancel = chips.cancel.intersection(panelBounds)
+                    if !clippedCancel.isNull && !clippedCancel.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: Self.colorPickerCancelRectIndex,
+                                selectIndex: Self.colorPickerCancelRectIndex,
+                                rect: clippedCancel,
+                                global: false,
+                                command: .panel("colorPickerCancel"),
+                                drawingRect: chips.cancel,
+                                pageIndex: Self.colorPickerCancelRectIndex,
+                                label: "取消",
+                                comment: nil,
+                                clipboardKey: nil
+                            )
                         )
-                    )
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: Self.colorPickerConfirmRectIndex,
-                            selectIndex: Self.colorPickerConfirmRectIndex,
-                            rect: chips.confirm,
-                            global: false,
-                            command: .panel("colorPickerConfirm"),
-                            drawingRect: chips.confirm,
-                            pageIndex: Self.colorPickerConfirmRectIndex,
-                            label: "确定",
-                            comment: nil,
-                            clipboardKey: nil
+                    }
+                    let clippedConfirm = chips.confirm.intersection(panelBounds)
+                    if !clippedConfirm.isNull && !clippedConfirm.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: Self.colorPickerConfirmRectIndex,
+                                selectIndex: Self.colorPickerConfirmRectIndex,
+                                rect: clippedConfirm,
+                                global: false,
+                                command: .panel("colorPickerConfirm"),
+                                drawingRect: chips.confirm,
+                                pageIndex: Self.colorPickerConfirmRectIndex,
+                                label: "确定",
+                                comment: nil,
+                                clipboardKey: nil
+                            )
                         )
-                    )
+                    }
                 } else {
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: item.identifierIndex,
-                            selectIndex: item.selectIndex,
-                            rect: settingsHitRect(item, rect: drawingRect),
-                            global: item.global,
-                            command: item.command,
-                            drawingRect: drawingRect,
-                            pageIndex: item.identifierIndex,
-                            label: [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " "),
-                            comment: item.comment,
-                            clipboardKey: item.clipboardKey
+                    let clippedHit = settingsHitRect(item, rect: drawingRect).intersection(panelBounds)
+                    if !clippedHit.isNull && !clippedHit.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: item.identifierIndex,
+                                selectIndex: item.selectIndex,
+                                rect: clippedHit,
+                                global: item.global,
+                                command: item.command,
+                                drawingRect: drawingRect,
+                                pageIndex: item.identifierIndex,
+                                label: [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " "),
+                                comment: item.comment,
+                                clipboardKey: item.clipboardKey
+                            )
                         )
-                    )
+                    }
                 }
             }
             if item.style != .colorPreview {
@@ -7111,10 +7230,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                     style: .section
                 )
             )
-            let visibleSwitches = rimeOptionsState.switches.filter { schemaSwitch in
-                config.englishMode != "schema" || rimeOptionsState.englishSchemaID == nil || !schemaSwitch.optionNames.contains("ascii_mode")
-            }
-            if visibleSwitches.isEmpty {
+            let switchEntries = KeyTaoRimeSwitchPanel.resolveEntries(
+                switches: rimeOptionsState.switches,
+                options: rimeOptionsState.options,
+                hideAsciiMode: config.englishMode == "schema" && rimeOptionsState.englishSchemaID != nil
+            )
+            if switchEntries.isEmpty {
                 items.append(
                     CandidateDrawItem(
                         identifierIndex: -3100,
@@ -7129,9 +7250,60 @@ final class KeyTaoIOSKeyboardView: UIView {
                     )
                 )
             } else {
-                items.append(contentsOf: visibleSwitches.enumerated().map { index, schemaSwitch in
-                    rimeSwitchItem(index: index, schemaSwitch: schemaSwitch)
-                })
+                var nextSwitchItemIndex = -3100
+                var nextRadioGroupID = 1
+                func allocItemIndex() -> Int {
+                    defer { nextSwitchItemIndex -= 1 }
+                    return nextSwitchItemIndex > -3999 ? nextSwitchItemIndex : (Int.min + items.count)
+                }
+                for entry in switchEntries {
+                    switch entry {
+                    case let .toggle(name, states, enabled):
+                        let itemIndex = allocItemIndex()
+                        items.append(
+                            CandidateDrawItem(
+                                identifierIndex: itemIndex,
+                                selectIndex: itemIndex,
+                                label: states.prefix(2).joined(separator: " / "),
+                                text: KeyTaoRimeSwitchPanel.toggleStateLabel(states: states, enabled: enabled),
+                                comment: nil,
+                                selected: enabled,
+                                global: false,
+                                command: KeyTaoKeyCommand(
+                                    type: KeyTaoCommandType.rimeOption,
+                                    value: name,
+                                    fallbackValue: String(!enabled)
+                                ),
+                                style: .option
+                            )
+                        )
+                    case let .radioGroup(options, allRawOptions):
+                        let groupID = nextRadioGroupID
+                        nextRadioGroupID += 1
+                        let action = KeyTaoRimeSwitchPanel.encodeRadioGroupAction(allRawOptions)
+                        for option in options {
+                            let itemIndex = allocItemIndex()
+                            items.append(
+                                CandidateDrawItem(
+                                    identifierIndex: itemIndex,
+                                    selectIndex: itemIndex,
+                                    label: "",
+                                    text: option.label,
+                                    comment: nil,
+                                    selected: option.selected,
+                                    global: false,
+                                    command: KeyTaoKeyCommand(
+                                        type: KeyTaoCommandType.rimeOption,
+                                        value: option.optionName,
+                                        fallbackValue: action
+                                    ),
+                                    style: .radioOption,
+                                    radioGroupID: groupID
+                                )
+                            )
+                        }
+                    }
+                }
             }
             if !rimeOptionsState.keyboards.isEmpty {
                 items.append(
@@ -7236,64 +7408,6 @@ final class KeyTaoIOSKeyboardView: UIView {
                 command: nil
             )
         }
-    }
-
-    private func rimeSwitchItem(index: Int, schemaSwitch: KeyTaoRimeSchemaSwitch) -> CandidateDrawItem {
-        if !schemaSwitch.options.isEmpty {
-            let activeIndex = schemaSwitch.options.firstIndex { rimeOptionsState.options[$0] == true }
-            let currentOption = activeIndex.map { schemaSwitch.options[$0] }
-            let nextIndex: Int
-            if let activeIndex {
-                nextIndex = (activeIndex + 1) % schemaSwitch.options.count
-            } else {
-                nextIndex = min(max(schemaSwitch.reset ?? 0, 0), schemaSwitch.options.count - 1)
-            }
-            let labels = schemaSwitch.states.isEmpty ? schemaSwitch.options : schemaSwitch.states
-            return CandidateDrawItem(
-                identifierIndex: -3100 - index,
-                selectIndex: -3100 - index,
-                label: labels.joined(separator: " / "),
-                text: activeIndex.map {
-                    schemaSwitch.states.indices.contains($0)
-                        ? schemaSwitch.states[$0]
-                        : schemaSwitch.options[$0]
-                } ?? "未选择",
-                comment: nil,
-                selected: activeIndex != nil,
-                global: false,
-                command: KeyTaoKeyCommand(
-                    type: KeyTaoCommandType.rimeOption,
-                    value: schemaSwitch.options[nextIndex],
-                    fallbackValue: "choice:\(currentOption ?? "")"
-                ),
-                style: .option,
-                statusLabel: "切换"
-            )
-        }
-
-        let name = schemaSwitch.name ?? ""
-        let enabled = rimeOptionsState.options[name] == true
-        let stateIndex = enabled ? 1 : 0
-        let stateLabel = schemaSwitch.states.indices.contains(stateIndex)
-            ? schemaSwitch.states[stateIndex]
-            : (enabled ? "开" : "关")
-        return CandidateDrawItem(
-            identifierIndex: -3100 - index,
-            selectIndex: -3100 - index,
-            label: schemaSwitch.states.count >= 2
-                ? schemaSwitch.states.prefix(2).joined(separator: " / ")
-                : name,
-            text: stateLabel,
-            comment: nil,
-            selected: enabled,
-            global: false,
-            command: KeyTaoKeyCommand(
-                type: KeyTaoCommandType.rimeOption,
-                value: name,
-                fallbackValue: String(!enabled)
-            ),
-            style: .option
-        )
     }
 
     private func clipboardPanelItems() -> [CandidateDrawItem] {

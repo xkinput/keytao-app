@@ -268,46 +268,231 @@ pub struct SchemaSwitchSetting {
 pub(crate) fn visible_switch_settings(
     schema_id: &str,
     switches: Vec<SchemaSwitch>,
-    mut saved_option: impl FnMut(&str, bool) -> Option<bool>,
+    saved_option: impl FnMut(&str, bool) -> Option<bool>,
 ) -> Vec<SchemaSwitchSetting> {
-    switches
+    visible_switch_entries(schema_id, &switches, saved_option)
         .into_iter()
-        .filter_map(|switch| {
-            let count = if switch.options.is_empty() {
-                2
-            } else {
-                switch.options.len()
-            };
-            if switch.states.len() != count || count < 2 {
-                return None;
-            }
-            let reset = switch
-                .reset
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|value| *value < count)
-                .unwrap_or(0);
-            let (name, value) = if switch.options.is_empty() {
-                let name = switch.name?;
-                let value = saved_option(&name, switch.reset.is_some())
+        .map(|(_, setting)| setting)
+        .collect()
+}
+
+pub(crate) fn visible_switch_entries(
+    schema_id: &str,
+    switches: &[SchemaSwitch],
+    mut saved_option: impl FnMut(&str, bool) -> Option<bool>,
+) -> Vec<(usize, SchemaSwitchSetting)> {
+    let mut used_names = std::collections::HashSet::new();
+    switches
+        .iter()
+        .enumerate()
+        .filter_map(|(raw_index, switch)| {
+            let has_reset = switch.reset.is_some_and(|value| value >= 0);
+            if switch.options.is_empty() {
+                let name = switch.name.as_ref().filter(|name| !name.is_empty())?.clone();
+                let off = switch.states.first().filter(|state| !state.is_empty())?.clone();
+                let states = match switch.states.get(1).filter(|state| !state.is_empty()) {
+                    Some(on) => vec![off, on.clone()],
+                    None => vec![off],
+                };
+                let reset = switch
+                    .reset
+                    .filter(|&value| value >= 0)
+                    .map_or(0, |value| usize::from(value != 0));
+                let value = saved_option(&name, has_reset)
                     .map(usize::from)
                     .unwrap_or(reset);
-                (name, value)
+                used_names.insert(name.clone());
+                return Some((
+                    raw_index,
+                    SchemaSwitchSetting {
+                        schema_id: schema_id.into(),
+                        name,
+                        states,
+                        value,
+                        options: Vec::new(),
+                    },
+                ));
+            }
+
+            let labelled: Vec<(usize, String, String)> = switch
+                .options
+                .iter()
+                .enumerate()
+                .filter_map(|(option_index, option_name)| {
+                    if option_name.is_empty() {
+                        return None;
+                    }
+                    let label = switch
+                        .states
+                        .get(option_index)
+                        .filter(|state| !state.is_empty())?;
+                    Some((option_index, option_name.clone(), label.clone()))
+                })
+                .collect();
+            if labelled.is_empty() {
+                return None;
+            }
+            let mut active = None;
+            let mut any_known = false;
+            for (visible_index, (_, option_name, _)) in labelled.iter().enumerate() {
+                if let Some(enabled) = saved_option(option_name, has_reset) {
+                    any_known = true;
+                    if enabled && active.is_none() {
+                        active = Some(visible_index);
+                    }
+                }
+            }
+            let value = active.unwrap_or_else(|| {
+                if any_known {
+                    0
+                } else {
+                    switch
+                        .reset
+                        .and_then(|value| usize::try_from(value).ok())
+                        .and_then(|reset_index| {
+                            labelled
+                                .iter()
+                                .position(|(option_index, _, _)| *option_index == reset_index)
+                        })
+                        .unwrap_or(0)
+                }
+            });
+            let first = labelled[0].1.clone();
+            let name = if used_names.insert(first.clone()) {
+                first
             } else {
-                let value = switch
-                    .options
-                    .iter()
-                    .position(|name| saved_option(name, switch.reset.is_some()) == Some(true))
-                    .unwrap_or(reset);
-                (switch.options[0].clone(), value)
+                let unique = format!("{first}#{raw_index}");
+                used_names.insert(unique.clone());
+                unique
             };
-            Some(SchemaSwitchSetting {
-                schema_id: schema_id.into(),
-                name,
-                states: switch.states,
-                value,
-                options: switch.options,
-            })
+            let options = labelled.iter().map(|(_, option_name, _)| option_name.clone()).collect();
+            let states = labelled.into_iter().map(|(_, _, label)| label).collect();
+            Some((
+                raw_index,
+                SchemaSwitchSetting {
+                    schema_id: schema_id.into(),
+                    name,
+                    states,
+                    value,
+                    options,
+                },
+            ))
         })
+        .collect()
+}
+
+pub const MAX_SWITCH_OPTION_UPDATES: usize = 64;
+
+/// Parse a JSON array of `{"name": string, "enabled": bool}` switch updates.
+///
+/// All-or-nothing: rejects non-arrays, empty arrays, arrays larger than
+/// `MAX_SWITCH_OPTION_UPDATES`, and any entry with a missing/empty `name` or
+/// non-boolean `enabled`.
+pub fn parse_switch_option_updates_json(raw: &str) -> Option<Vec<(String, bool)>> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let items = value.as_array()?;
+    if items.is_empty() || items.len() > MAX_SWITCH_OPTION_UPDATES {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(items.len());
+    for entry in items {
+        let object = entry.as_object()?;
+        let name = object.get("name")?.as_str()?;
+        if name.is_empty() {
+            return None;
+        }
+        let enabled = object.get("enabled")?.as_bool()?;
+        pairs.push((name.to_owned(), enabled));
+    }
+    Some(pairs)
+}
+
+fn radio_option_updates(raw: &SchemaSwitch, selected: &str) -> Vec<(String, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut updates: Vec<(String, bool)> = raw
+        .options
+        .iter()
+        .filter(|name| !name.is_empty() && name.as_str() != selected && seen.insert(name.as_str()))
+        .map(|name| (name.clone(), false))
+        .collect();
+    updates.push((selected.to_owned(), true));
+    updates
+}
+
+/// Compute the `(option_name, enabled)` updates needed to select visible state
+/// `value` of a switch, clearing every sibling raw option in a radio group
+/// (including unlabelled ones), matching librime's `RadioGroup::SelectOption`.
+pub(crate) fn switch_option_updates(
+    raw: &SchemaSwitch,
+    visible: &SchemaSwitchSetting,
+    value: usize,
+) -> Result<Vec<(String, bool)>, String> {
+    if visible.options.is_empty() {
+        if value > 1 {
+            return Err("Rime switch value is out of range".into());
+        }
+        return Ok(vec![(visible.name.clone(), value != 0)]);
+    }
+    let Some(selected) = visible.options.get(value) else {
+        return Err("Rime switch value is out of range".into());
+    };
+    Ok(radio_option_updates(raw, selected))
+}
+
+/// Filter panel switch updates to options belonging to the active scheme (plus
+/// KeyTao's built-in `ascii_mode` and `ascii_punct`), expanding any enabled
+/// radio option through [`radio_option_updates`] so unlabelled siblings are
+/// cleared consistently.
+pub(crate) fn normalize_panel_switch_updates(
+    raw_switches: &[SchemaSwitch],
+    options: &[(String, bool)],
+) -> Vec<(String, bool)> {
+    let mut allowed: std::collections::HashSet<&str> = raw_switches
+        .iter()
+        .flat_map(|switch| switch.name.iter().chain(switch.options.iter()))
+        .filter(|name| !name.is_empty())
+        .map(String::as_str)
+        .collect();
+    allowed.insert("ascii_mode");
+    allowed.insert("ascii_punct");
+
+    let plain_switches: std::collections::HashSet<&str> = raw_switches
+        .iter()
+        .filter(|switch| switch.options.is_empty())
+        .filter_map(|switch| switch.name.as_deref().filter(|name| !name.is_empty()))
+        .chain(["ascii_mode", "ascii_punct"])
+        .collect();
+
+    let mut normalized = Vec::new();
+    for (name, enabled) in options {
+        if !allowed.contains(name.as_str()) {
+            continue;
+        }
+        if let Some(raw_group) = raw_switches
+            .iter()
+            .find(|switch| !switch.options.is_empty() && switch.options.iter().any(|opt| opt == name))
+        {
+            if *enabled {
+                normalized.extend(radio_option_updates(raw_group, name));
+                continue;
+            }
+            if !plain_switches.contains(name.as_str()) {
+                continue;
+            }
+        }
+        normalized.push((name.clone(), *enabled));
+    }
+    // Keep the last value per option name while preserving execution order
+    // (siblings off before selected option on).
+    let mut last_index = std::collections::HashMap::new();
+    for (index, (name, _)) in normalized.iter().enumerate() {
+        last_index.insert(name.clone(), index);
+    }
+    normalized
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (name, _))| last_index.get(name) == Some(index))
+        .map(|(_, pair)| pair)
         .collect()
 }
 
@@ -510,5 +695,92 @@ mod tests {
                 text.encode_utf16().count()
             );
         }
+    }
+
+    #[test]
+    fn parse_switch_option_updates_json_enforces_all_or_nothing_and_limit() {
+        assert!(parse_switch_option_updates_json("").is_none());
+        assert!(parse_switch_option_updates_json("[]").is_none());
+        assert!(parse_switch_option_updates_json("{}").is_none());
+        assert!(parse_switch_option_updates_json(r#"[{"name":"","enabled":true}]"#).is_none());
+        assert!(parse_switch_option_updates_json(
+            r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":"nope"}]"#
+        )
+        .is_none());
+        let over = serde_json::Value::Array(
+            (0..=MAX_SWITCH_OPTION_UPDATES)
+                .map(|_| serde_json::json!({"name": "s2t", "enabled": true}))
+                .collect(),
+        )
+        .to_string();
+        assert!(parse_switch_option_updates_json(&over).is_none());
+        let exact = serde_json::Value::Array(
+            (0..MAX_SWITCH_OPTION_UPDATES)
+                .map(|_| serde_json::json!({"name": "s2t", "enabled": true}))
+                .collect(),
+        )
+        .to_string();
+        assert_eq!(
+            parse_switch_option_updates_json(&exact).unwrap().len(),
+            MAX_SWITCH_OPTION_UPDATES
+        );
+        assert_eq!(
+            parse_switch_option_updates_json(
+                r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":true}]"#
+            ),
+            Some(vec![("s2s".into(), false), ("s2t".into(), true)])
+        );
+    }
+
+    #[test]
+    fn switch_option_updates_clears_unlabelled_siblings_and_handles_single_state_toggle() {
+        let radio = SchemaSwitch {
+            name: None,
+            options: vec!["s2s".into(), "s2t".into(), "s2tw".into()],
+            states: vec!["简体".into(), "通繁".into()],
+            reset: Some(2),
+        };
+        let visible = visible_switch_entries("demo", std::slice::from_ref(&radio), |name, _| {
+            Some(name == "s2tw")
+        });
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            switch_option_updates(&radio, &visible[0].1, 1).unwrap(),
+            vec![
+                ("s2s".into(), false),
+                ("s2tw".into(), false),
+                ("s2t".into(), true),
+            ]
+        );
+
+        let one_state = SchemaSwitch {
+            name: Some("single".into()),
+            options: Vec::new(),
+            states: vec!["仅一态".into()],
+            reset: Some(0),
+        };
+        let visible = visible_switch_entries("demo", std::slice::from_ref(&one_state), |_, _| None);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].1.states, vec!["仅一态"]);
+        assert_eq!(
+            switch_option_updates(&one_state, &visible[0].1, 1).unwrap(),
+            vec![("single".into(), true)]
+        );
+        assert!(switch_option_updates(&one_state, &visible[0].1, 2).is_err());
+
+        // Direct enabled:false on a radio-only option is ignored so the group is
+        // never left with zero options enabled; plain switches still accept false.
+        assert!(normalize_panel_switch_updates(
+            std::slice::from_ref(&radio),
+            &[("s2t".into(), false)],
+        )
+        .is_empty());
+        assert_eq!(
+            normalize_panel_switch_updates(
+                std::slice::from_ref(&one_state),
+                &[("single".into(), false)],
+            ),
+            vec![("single".into(), false)]
+        );
     }
 }

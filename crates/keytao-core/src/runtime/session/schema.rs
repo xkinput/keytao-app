@@ -173,7 +173,9 @@ impl ImeRuntimeSession {
                 self.context_ascii_mode.store(0, Ordering::Release);
                 self.with_engine_and_mode(|engine, _, mode, ime_host, before| {
                     let mut state = mode.switch(engine, enabled)?;
-                    self.apply_reset_switch_request(engine, ime_host, before, &mut state)?;
+                    if !mode.take_restored_snapshot() {
+                        self.apply_reset_switch_request(engine, ime_host, before, &mut state)?;
+                    }
                     mode.apply_to_state(&mut state);
                     Ok(state)
                 })
@@ -212,6 +214,122 @@ impl ImeRuntimeSession {
             |_| {
                 self.dismiss_prediction();
                 self.with_mode_change(|engine| engine.set_option(option_name, enabled))
+            },
+            Option::as_ref,
+        )
+    }
+
+    fn apply_switch_updates_locked(
+        &self,
+        engine: &dyn ImeBackend,
+        mode: &mut english_mode::EnglishModeController,
+        ime_host: bool,
+        applied: &[(String, bool)],
+        publish_engine_live: bool,
+    ) -> ImeState {
+        let mut state = None;
+        for (name, enabled) in applied {
+            state = Some(if name == "ascii_mode" {
+                engine.set_ascii_mode(*enabled)
+            } else {
+                engine.set_option(name, *enabled)
+            });
+        }
+        mode.update_chinese_snapshot_options(applied.iter().map(|(k, v)| (k.as_str(), *v)));
+        if ime_host && !PROCESS_RIME.using_libjd() {
+            engine.persist_switch_options(applied);
+            let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
+            let recorded = matches!(
+                schema_switch_request::record_panel_options(&schema_root, applied),
+                Ok(true)
+            );
+            if publish_engine_live && recorded {
+                let live = global_input::InputState::read(engine);
+                PROCESS_RIME.publish_live_switches(&self.dirs.user, &schema_root, &live);
+            }
+        }
+        let mut state = state.unwrap_or_else(|| engine.state());
+        mode.apply_to_state(&mut state);
+        state
+    }
+
+    pub(super) fn select_switch_setting(
+        &self,
+        switch_name: &str,
+        next_value: usize,
+    ) -> Option<ImeState> {
+        self.observe(
+            |_| {
+                self.dismiss_prediction();
+                self.context_ascii_mode.store(0, Ordering::Release);
+                self.with_engine_and_mode(|engine, _, mode, ime_host, _| {
+                    let schema_id = engine
+                        .current_schema()
+                        .map(|schema| schema.id)
+                        .unwrap_or_default();
+                    let raw_switches = engine.schema_switches();
+                    let visible = visible_switch_entries(&schema_id, &raw_switches, |name, _| {
+                        Some(engine.get_option(name))
+                    });
+                    let (raw_index, setting) = visible
+                        .iter()
+                        .find(|(_, setting)| setting.name == switch_name)?;
+                    let updates =
+                        switch_option_updates(&raw_switches[*raw_index], setting, next_value)
+                            .ok()?;
+                    Some(self.apply_switch_updates_locked(
+                        engine,
+                        mode,
+                        ime_host,
+                        &updates,
+                        cfg!(any(target_os = "android", target_os = "ios")),
+                    ))
+                })
+                .flatten()
+            },
+            Option::as_ref,
+        )
+    }
+
+    /// Apply one switch change from a mobile panel (a toggle or a full radio
+    /// group update), persisting `switcher/save_options` to librime's user
+    /// config and recording the choice in `schema_switch_request` so `reset:`
+    /// switches survive keyboard restart and stay aligned with the App.
+    pub fn set_schema_switch_options(&self, options: &[(String, bool)]) -> Option<ImeState> {
+        self.set_schema_switch_options_with_publish(
+            options,
+            cfg!(any(target_os = "android", target_os = "ios")),
+        )
+    }
+
+    pub(crate) fn set_schema_switch_options_with_publish(
+        &self,
+        options: &[(String, bool)],
+        publish_engine_live: bool,
+    ) -> Option<ImeState> {
+        if options.is_empty() {
+            return None;
+        }
+        self.observe(
+            |_| {
+                self.dismiss_prediction();
+                self.context_ascii_mode.store(0, Ordering::Release);
+                self.close_package_menu();
+                self.with_engine_and_mode(|engine, _, mode, ime_host, _| {
+                    let raw_switches = engine.schema_switches();
+                    let applied = normalize_panel_switch_updates(&raw_switches, options);
+                    if applied.is_empty() {
+                        return None;
+                    }
+                    Some(self.apply_switch_updates_locked(
+                        engine,
+                        mode,
+                        ime_host,
+                        &applied,
+                        publish_engine_live,
+                    ))
+                })
+                .flatten()
             },
             Option::as_ref,
         )

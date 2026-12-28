@@ -913,22 +913,26 @@ impl ImeBackend for RimeBackend {
             .status()
             .map_err(|error| format!("read switch schema: {error:?}"))?;
         for switch in read_schema_switches_locked(status.schema_id()) {
-            if reset_only && switch.reset.is_none() {
+            if reset_only && !switch.reset.is_some_and(|value| value >= 0) {
                 continue;
             }
             if !switch.options.is_empty() {
                 if let Some(selected) = switch
                     .options
                     .iter()
-                    .position(|name| request.options.get(name) == Some(&true))
+                    .position(|name| !name.is_empty() && request.options.get(name) == Some(&true))
                 {
                     for (index, name) in switch.options.iter().enumerate() {
-                        set_session_option(&self.session, name, index == selected);
+                        if !name.is_empty() {
+                            set_session_option(&self.session, name, index == selected);
+                        }
                     }
-                    continue;
                 }
+                // Never leave a radio group with zero options on when the file
+                // names no option of this group as enabled.
+                continue;
             }
-            for name in switch.name.iter().chain(switch.options.iter()) {
+            if let Some(name) = switch.name.as_deref().filter(|name| !name.is_empty()) {
                 if let Some(&enabled) = request.options.get(name) {
                     set_session_option(&self.session, name, enabled);
                 }

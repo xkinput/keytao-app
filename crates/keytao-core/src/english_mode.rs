@@ -517,7 +517,7 @@ pub(crate) fn schema_option_names(switches: Vec<SchemaSwitch>) -> impl Iterator<
     switches
         .into_iter()
         .flat_map(|s| s.name.into_iter().chain(s.options))
-        .filter(|name| name != "ascii_mode")
+        .filter(|name| !name.is_empty() && name != "ascii_mode")
 }
 
 pub(crate) fn schema_options(engine: &dyn EnglishBackend) -> BTreeMap<String, bool> {
@@ -539,6 +539,7 @@ pub(crate) struct EnglishModeController {
     schemas: Vec<SchemaInfo>,
     chinese_schema: Option<String>,
     chinese_options: BTreeMap<String, bool>,
+    last_switch_restored_snapshot: bool,
 }
 
 impl EnglishModeController {
@@ -684,11 +685,30 @@ impl EnglishModeController {
         Ok(())
     }
 
+    pub(crate) fn take_restored_snapshot(&mut self) -> bool {
+        std::mem::take(&mut self.last_switch_restored_snapshot)
+    }
+
+    pub(crate) fn update_chinese_snapshot_options<'a>(
+        &mut self,
+        options: impl IntoIterator<Item = (&'a str, bool)>,
+    ) {
+        if self.chinese_options.is_empty() {
+            return;
+        }
+        for (name, enabled) in options {
+            if let Some(slot) = self.chinese_options.get_mut(name) {
+                *slot = enabled;
+            }
+        }
+    }
+
     pub fn switch(
         &mut self,
         engine: &dyn EnglishBackend,
         english: bool,
     ) -> Result<ImeState, String> {
+        self.last_switch_restored_snapshot = false;
         let current = engine
             .current_schema()
             .ok_or("Rime current schema is unavailable")?;
@@ -749,6 +769,7 @@ impl EnglishModeController {
                     engine.set_option(name, *enabled);
                 }
             }
+            self.last_switch_restored_snapshot = true;
         }
         Ok(engine.set_ascii_mode(false))
     }
