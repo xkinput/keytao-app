@@ -2787,10 +2787,20 @@ light:
             empty.as_ptr(),
         ));
         let theme = resolve_theme_from_paths(None, Some(&path));
-        assert_eq!(theme.ui.corner_radius, None);
-        assert_eq!(theme.ui.background_color, None);
-        // Back to the accent of the default look.
-        assert_eq!(theme.ui.accent_color.map(|color| color.red), Some(0x3B));
+        // Back to the untouched default look of today for this platform.
+        let fresh_path = dir.join("fresh-theme.yaml");
+        let fresh_arg = CString::new(fresh_path.to_string_lossy().as_ref()).unwrap();
+        assert!(keytao_write_theme_ui(
+            fresh_arg.as_ptr(),
+            scheme.as_ptr(),
+            std::ptr::null(),
+        ));
+        let expected = resolve_theme_from_paths(None, Some(&fresh_path));
+        assert_eq!(theme.ui.corner_radius, expected.ui.corner_radius);
+        assert_eq!(theme.ui.background_color, expected.ui.background_color);
+        assert_eq!(theme.ui.accent_color, expected.ui.accent_color);
+        assert_eq!(theme.panel.background, expected.panel.background);
+        assert_eq!(theme.panel.corner_radius, expected.panel.corner_radius);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
