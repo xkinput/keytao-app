@@ -579,7 +579,7 @@ impl IBusEngine {
         );
         let accepted = outcome.accepted();
         match outcome {
-            KeyOutcome::Forward => {}
+            KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::ClearUi => {
                 self.clear_ui(&ctxt).await;
                 self.deployment

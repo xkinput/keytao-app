@@ -415,6 +415,7 @@ pub fn press_route(keyval: u32, mods: u32, before: &ImeState) -> PressRoute {
     }
     if key_policy::is_enter_key(keyval)
         && !key_policy::is_configured_schema_shortcut(keyval, mods, before)
+        && !key_policy::is_configured_ai_shortcut(keyval, mods, before)
         && key_policy::enter_action(before) == key_policy::EnterAction::ForwardToRime
     {
         return PressRoute::Enter;
@@ -427,6 +428,8 @@ pub fn press_route(keyval: u32, mods: u32, before: &ImeState) -> PressRoute {
 pub enum KeyOutcome {
     /// Nothing to publish; the client keeps the key.
     Forward,
+    /// Key was swallowed without mutating composition or panel UI.
+    Consumed,
     /// Tear the preedit and candidate UI down, then the client keeps the key.
     ClearUi,
     /// Publish the new IME state.
@@ -441,6 +444,7 @@ impl KeyOutcome {
     pub fn accepted(&self) -> bool {
         match self {
             KeyOutcome::Forward | KeyOutcome::ClearUi => false,
+            KeyOutcome::Consumed => true,
             KeyOutcome::Publish { accepted, .. } => *accepted,
         }
     }
@@ -469,22 +473,25 @@ pub fn process_key_event(
     state: u32,
     theme_resolver: &ThemeResolver,
 ) -> KeyOutcome {
+    // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
+    let state = if state & (1 << 6) != 0 {
+        state | keytao_core::RIME_MOD_SUPER
+    } else {
+        state
+    };
     match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
             control_alt_tap.clear();
             KeyOutcome::Forward
         }
         KeyPhase::OtherRelease => {
+            if session.take_swallowed_ai_key_release(keyval) {
+                return KeyOutcome::Consumed;
+            }
             if let Some(result) = control_alt_tap.release(keyval, state, session) {
                 return KeyOutcome::from_result(Some(result));
             }
             if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
-                // IBus can report Super as the X11 Mod4 bit instead of Rime's bit 26.
-                let state = if state & (1 << 6) != 0 {
-                    state | keytao_core::RIME_MOD_SUPER
-                } else {
-                    state
-                };
                 KeyOutcome::from_result(session.process_key_result(keyval, state))
             } else {
                 KeyOutcome::Forward
@@ -518,7 +525,19 @@ pub fn process_key_event(
                         &before,
                         candidate_panel_layout(&theme_resolver.current()),
                     );
-                    KeyOutcome::from_result(session.process_key_result(keysym, mods))
+                    let result = session.process_key_result(keysym, mods);
+                    if let Some(result) = &result {
+                        if let Some(action) = result.state.ai_action {
+                            crate::ai_actions::launch_ai_action(action);
+                            return KeyOutcome::Consumed;
+                        }
+                        if result.accepted
+                            && key_policy::is_configured_ai_shortcut(keysym, mods, &before)
+                        {
+                            return KeyOutcome::Consumed;
+                        }
+                    }
+                    KeyOutcome::from_result(result)
                 }
             }
         }

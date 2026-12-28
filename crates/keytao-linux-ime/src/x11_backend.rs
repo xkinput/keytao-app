@@ -965,7 +965,13 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             return Ok(false);
         }
 
-        let mods = u32::from(xev.state);
+        let raw_mods = u32::from(xev.state);
+        // X11 Mod4 is bit 6; Rime's Super modifier is bit 26.
+        let mods = if raw_mods & (1 << 6) != 0 {
+            raw_mods | keytao_core::RIME_MOD_SUPER
+        } else {
+            raw_mods
+        };
 
         // ascii_composer needs modifier releases; chord_composer needs printable ones.
         match xev.response_type & 0x7f {
@@ -986,6 +992,17 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                 }
             }
             X_KEY_RELEASE => {
+                if user_ic
+                    .user_data
+                    .session
+                    .take_swallowed_ai_key_release(keysym)
+                    || user_ic
+                        .user_data
+                        .session
+                        .take_swallowed_ai_key_release(base_sym)
+                {
+                    return Ok(true);
+                }
                 if let Some(result) = user_ic.user_data.control_alt_tap.release(
                     keysym,
                     mods,
@@ -1085,6 +1102,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // and the digits are ordinary keys for the same reason.
         let result = if key_policy::is_enter_key(keysym)
             && !key_policy::is_configured_schema_shortcut(keysym, effective_mods, &before_state)
+            && !key_policy::is_configured_ai_shortcut(keysym, effective_mods, &before_state)
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             user_ic.user_data.session.process_enter()
@@ -1103,6 +1121,15 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         let Some(result) = result else {
             return Ok(false);
         };
+        if result.state.ai_action.is_some()
+            || (result.accepted
+                && key_policy::is_configured_ai_shortcut(keysym, effective_mods, &before_state))
+        {
+            if let Some(action) = result.state.ai_action {
+                crate::ai_actions::launch_ai_action(action);
+            }
+            return Ok(true);
+        }
 
         let consumed = result.accepted;
         let applied = self.apply_ime_state(server, user_ic, result.state);

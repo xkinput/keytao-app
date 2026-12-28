@@ -736,6 +736,7 @@ impl App {
         // and the digits are ordinary keys for the same reason.
         if key_policy::is_enter_key(sym_raw)
             && !key_policy::is_configured_schema_shortcut(sym_raw, effective_mods, &before_state)
+            && !key_policy::is_configured_ai_shortcut(sym_raw, effective_mods, &before_state)
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             let Some(result) = self.session.process_enter() else {
@@ -759,10 +760,28 @@ impl App {
             &before_state,
             candidate_panel_layout(&theme),
         );
-        let Some(result) = self.session.process_key_result(keysym, effective_mods) else {
+        let dispatch_mods = if self
+            .xkb_state
+            .as_ref()
+            .is_some_and(|s| s.mod_name_is_active("Mod5", xkb::STATE_MODS_EFFECTIVE))
+        {
+            effective_mods | (1 << 7)
+        } else {
+            effective_mods
+        };
+        let Some(result) = self.session.process_key_result(keysym, dispatch_mods) else {
             self.forward_key_press(evdev_keycode);
             return;
         };
+        if result.state.ai_action.is_some()
+            || (result.accepted
+                && key_policy::is_configured_ai_shortcut(keysym, dispatch_mods, &before_state))
+        {
+            if let Some(action) = result.state.ai_action {
+                crate::ai_actions::launch_ai_action(action);
+            }
+            return;
+        }
         let ime_state = result.state;
 
         self.update_ascii_mode(ime_state.is_english_mode(), &theme, qh);
@@ -840,6 +859,12 @@ impl App {
             }
         } else if self.active && composing {
             let sym = key_sym(self.xkb_state.as_ref(), evdev_keycode);
+            if self.session.take_swallowed_ai_key_release(sym)
+                || self.session.take_swallowed_ai_key_release(sym_raw)
+            {
+                self.forwarded_keys.remove(&evdev_keycode);
+                return;
+            }
             let tap_mods = ControlAltTap::xkb_modifiers(sym, self.mods, self.xkb_state.as_ref());
             if let Some(result) = self.control_alt_tap.release(sym, tap_mods, &self.session) {
                 let theme = self.theme_resolver.current();
