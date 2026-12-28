@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -54,11 +53,12 @@ class MarketEntryButton extends StatelessWidget {
     Color(0xFFFB8570),
   );
 
-  static _MarketEntryDecoration _decoration(
-    AppPalette palette,
-    PressState state,
-    double radius,
-  ) {
+  static ({
+    AppDecoration box,
+    (Color, Color, Color) gradient,
+    Color? pressShade,
+  })
+  _look(AppPalette palette, PressState state, double radius) {
     final dark = palette.isDark;
     final hovered = state == PressState.hovered;
     final pressed = state == PressState.pressed;
@@ -180,14 +180,16 @@ class MarketEntryButton extends StatelessWidget {
             ),
           ];
 
-    return _MarketEntryDecoration(
-      surface: palette.surfaceFill,
+    return (
+      box: AppDecoration(
+        color: palette.surfaceFill,
+        border: border,
+        highlight: highlight,
+        shadows: shadows,
+        radius: radius,
+      ),
       gradient: (c1, c2, c3),
-      border: border,
-      highlight: highlight,
       pressShade: pressShade,
-      shadows: shadows,
-      radius: radius,
     );
   }
 
@@ -206,11 +208,27 @@ class MarketEntryButton extends StatelessWidget {
       onPress: onPress ?? () => unawaited(openMarket(context, controller)),
       builder: (context, state) {
         final lifted = !reduced && state == PressState.hovered;
-        final icon = _MarketStoreIcon(
-          size: density.icon,
-          stops: stops,
-          lifted: lifted,
-        );
+        final look = _look(palette, state, radius);
+        final icon = lifted
+            ? _MarketStoreIcon(
+                size: density.icon,
+                stops: stops,
+                lifted: true,
+              )
+            : ShaderMask(
+                blendMode: BlendMode.srcIn,
+                shaderCallback: (bounds) => LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  stops: const [0.0, 0.52, 1.0],
+                  colors: [stops.$1, stops.$2, stops.$3],
+                ).createShader(bounds),
+                child: Icon(
+                  AppIcons.buildingStore,
+                  size: density.icon,
+                  color: palette.onAccentSoft,
+                ),
+              );
         final label = Text(
           '在线市场',
           maxLines: 1,
@@ -222,45 +240,54 @@ class MarketEntryButton extends StatelessWidget {
           duration: AppMotion.of(context, AppMotion.fast),
           curve: AppMotion.ease,
           constraints: BoxConstraints(minHeight: density.control),
-          padding: EdgeInsets.symmetric(
-            horizontal: fullRow
-                ? AppSpace.s16
-                : density.isTouch
-                ? AppSpace.s16
-                : AppSpace.s12,
+          decoration: look.box,
+          child: CustomPaint(
+            painter: _EntryTintPainter(
+              gradient: look.gradient,
+              pressShade: look.pressShade,
+              radius: radius - AppDecoration.borderWidth,
+            ),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: fullRow
+                    ? AppSpace.s16
+                    : density.isTouch
+                    ? AppSpace.s16
+                    : AppSpace.s12,
+              ),
+              child: fullRow
+                  ? Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      spacing: AppSpace.s8,
+                      children: [
+                        Flexible(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: AppSpace.s8,
+                            children: [
+                              icon,
+                              Flexible(child: label),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          AppIcons.chevronRight,
+                          size: AppIconSize.small,
+                          color: palette.onAccentSoft.withValues(alpha: 0.75),
+                        ),
+                      ],
+                    )
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      spacing: AppSpace.s8,
+                      children: [
+                        icon,
+                        Flexible(child: label),
+                      ],
+                    ),
+            ),
           ),
-          decoration: _decoration(palette, state, radius),
-          child: fullRow
-              ? Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  spacing: AppSpace.s8,
-                  children: [
-                    Flexible(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        spacing: AppSpace.s8,
-                        children: [
-                          icon,
-                          Flexible(child: label),
-                        ],
-                      ),
-                    ),
-                    Icon(
-                      AppIcons.chevronRight,
-                      size: AppIconSize.small,
-                      color: palette.onAccentSoft.withValues(alpha: 0.75),
-                    ),
-                  ],
-                )
-              : Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  spacing: AppSpace.s8,
-                  children: [
-                    icon,
-                    Flexible(child: label),
-                  ],
-                ),
         );
       },
     );
@@ -385,159 +412,58 @@ class _StoreIconPainter extends CustomPainter {
       old.stops != stops || old.liftPx != liftPx;
 }
 
-@immutable
-class _MarketEntryDecoration extends Decoration {
-  const _MarketEntryDecoration({
-    required this.surface,
+class _EntryTintPainter extends CustomPainter {
+  const _EntryTintPainter({
     required this.gradient,
-    required this.border,
-    required this.highlight,
     required this.pressShade,
-    required this.shadows,
     required this.radius,
   });
 
-  final Color surface;
   final (Color, Color, Color) gradient;
-  final Color border;
-  final Color? highlight;
   final Color? pressShade;
-  final List<BoxShadow> shadows;
   final double radius;
 
   @override
-  EdgeInsetsGeometry get padding =>
-      const EdgeInsets.all(AppDecoration.borderWidth);
-
-  @override
-  _MarketEntryDecoration? lerpFrom(Decoration? a, double t) =>
-      a is _MarketEntryDecoration ? _lerp(a, this, t) : null;
-
-  @override
-  _MarketEntryDecoration? lerpTo(Decoration? b, double t) =>
-      b is _MarketEntryDecoration ? _lerp(this, b, t) : null;
-
-  static _MarketEntryDecoration _lerp(
-    _MarketEntryDecoration a,
-    _MarketEntryDecoration b,
-    double t,
-  ) => _MarketEntryDecoration(
-    surface: Color.lerp(a.surface, b.surface, t)!,
-    gradient: (
-      Color.lerp(a.gradient.$1, b.gradient.$1, t)!,
-      Color.lerp(a.gradient.$2, b.gradient.$2, t)!,
-      Color.lerp(a.gradient.$3, b.gradient.$3, t)!,
-    ),
-    border: Color.lerp(a.border, b.border, t)!,
-    highlight: Color.lerp(a.highlight, b.highlight, t),
-    pressShade: Color.lerp(a.pressShade, b.pressShade, t),
-    shadows: BoxShadow.lerpList(a.shadows, b.shadows, t) ?? const [],
-    radius: ui.lerpDouble(a.radius, b.radius, t)!,
-  );
-
-  @override
-  BoxPainter createBoxPainter([VoidCallback? onChanged]) =>
-      _MarketEntryPainter(this);
-
-  @override
-  bool operator ==(Object other) =>
-      other is _MarketEntryDecoration &&
-      surface == other.surface &&
-      gradient == other.gradient &&
-      border == other.border &&
-      highlight == other.highlight &&
-      pressShade == other.pressShade &&
-      listEquals(shadows, other.shadows) &&
-      radius == other.radius;
-
-  @override
-  int get hashCode => Object.hash(
-    surface,
-    gradient,
-    border,
-    highlight,
-    pressShade,
-    Object.hashAll(shadows),
-    radius,
-  );
-}
-
-class _MarketEntryPainter extends BoxPainter {
-  _MarketEntryPainter(this.look);
-  final _MarketEntryDecoration look;
-
-  @override
-  void paint(Canvas canvas, Offset offset, ImageConfiguration configuration) {
-    final rect = offset & configuration.size!;
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
     if (rect.isEmpty) return;
     final shape = RRect.fromRectAndRadius(
       rect,
-      Radius.circular(look.radius.clamp(0, rect.shortestSide / 2)),
+      Radius.circular(radius.clamp(0, rect.shortestSide / 2)),
     );
-    if (look.shadows.isNotEmpty) {
-      canvas
-        ..save()
-        ..clipPath(
-          Path()
-            ..fillType = PathFillType.evenOdd
-            ..addRect(rect.inflate(48))
-            ..addRRect(shape),
-        );
-      for (final shadow in look.shadows.reversed) {
-        final paint = Paint()..color = shadow.color;
-        if (shadow.blurRadius > 0) {
-          paint.maskFilter = MaskFilter.blur(
-            BlurStyle.normal,
-            shadow.blurRadius / 2,
-          );
-        }
-        canvas.drawRRect(
-          shape.inflate(shadow.spreadRadius).shift(shadow.offset),
-          paint,
-        );
-      }
-      canvas.restore();
-    }
-    canvas.drawRRect(shape, Paint()..color = look.surface);
     final reach = (rect.width + rect.height) / 4;
     final step = Offset(reach, reach);
-    canvas.drawRRect(
-      shape,
+    final shapePath = Path()..addRRect(shape);
+    canvas.drawPath(
+      shapePath,
       Paint()
         ..shader = ui.Gradient.linear(
           rect.center - step,
           rect.center + step,
-          [look.gradient.$1, look.gradient.$2, look.gradient.$3],
+          [gradient.$1, gradient.$2, gradient.$3],
           const [0.0, 0.62, 1.0],
         ),
     );
-    final inner = shape.deflate(AppDecoration.borderWidth);
-    if (look.highlight case final light?) {
+    if (pressShade case final shade?) {
       canvas
         ..save()
-        ..clipRRect(inner)
+        ..clipRRect(shape)
         ..drawDRRect(
           RRect.fromRectAndRadius(rect.inflate(4), Radius.zero),
-          inner.shift(const Offset(0, 1)),
-          Paint()..color = light,
-        )
-        ..restore();
-    }
-    if (look.pressShade case final shade?) {
-      canvas
-        ..save()
-        ..clipRRect(inner)
-        ..drawDRRect(
-          RRect.fromRectAndRadius(rect.inflate(4), Radius.zero),
-          inner.shift(const Offset(0, 1)),
+          shape.shift(const Offset(0, 1)),
           Paint()
             ..color = shade
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1),
         )
         ..restore();
     }
-    canvas.drawDRRect(shape, inner, Paint()..color = look.border);
   }
+
+  @override
+  bool shouldRepaint(_EntryTintPainter old) =>
+      old.gradient != gradient ||
+      old.pressShade != pressShade ||
+      old.radius != radius;
 }
 
 /// 在线市场 browse page: 主题 / 键盘, debounced search, responsive card grid,

@@ -1,0 +1,230 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/app/options.dart';
+import 'package:keytao/src/rust/api/market.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/features/market/market_detail.dart';
+import 'package:keytao/src/ui/features/market/market_page.dart';
+import 'package:keytao/src/ui/features/market/market_state.dart';
+import 'package:keytao/src/ui/features/skin/skin_page.dart';
+import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
+
+import '../market_fixture.dart';
+import 'shots.dart';
+
+final _root = (Directory('/tmp/keytao-shots')..createSync()).path;
+
+void main() {
+  final pictures = Link('$_root/theme-backgrounds');
+  setUpAll(() {
+    if (pictures.existsSync()) pictures.deleteSync();
+    pictures.createSync(
+      Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+    );
+  });
+  group('browse', () => _shots(_browse));
+  group('detail', () => _shots(_detail));
+  group('states', () => _shots(_states));
+}
+
+void _shots(Future<void> Function(_Market m) body) => shots((s) async {
+  debugDefaultTargetPlatformOverride = s.phone
+      ? TargetPlatform.iOS
+      : TargetPlatform.macOS;
+  await s.tester.pumpWidget(const SizedBox());
+  await s.tester.runAsync(() async {
+    final context = s.tester.element(find.byType(SizedBox));
+    for (final id in themeBackgroundPresets.keys) {
+      final image = themeBackgroundImage(_root, id)!;
+      await precacheImage(image, context);
+      if (context.mounted) {
+        await precacheImage(ResizeImage(image, width: 320), context);
+      }
+    }
+  });
+  await body(_Market(s));
+  debugDefaultTargetPlatformOverride = null;
+});
+
+class _Market {
+  _Market(this.s);
+  final Shots s;
+  late MarketCore core;
+  late MarketController app;
+
+  WidgetTester get tester => s.tester;
+  MarketState get state => MarketState.of(app);
+
+  Future<MarketController> open({
+    void Function(MarketCore core, MarketController app)? setUp,
+    bool openBrowse = true,
+  }) async {
+    RustLib.dispose();
+    core = MarketCore()..current = 'keytao.standard';
+    RustLib.initMock(api: core);
+    app = MarketController(s.platform, core, userRoot: _root);
+    app.candidatePageSize = 5;
+    core.seedInstalledTheme('t-01');
+    final activeTheme = core.seedInstalledTheme('t-02', active: true);
+    app.activeThemeId = activeTheme.id;
+    core.seedInstalledKeyboard('k-01', app.keyboards);
+    core.seedInstalledKeyboard('k-02', app.keyboards, active: true);
+    app.keyboards = List.of(core.localKeyboards);
+    setUp?.call(core, app);
+    openSkin(app, SkinTab.theme);
+    await s.open(app, page: AppPage.skin);
+    if (openBrowse) {
+      unawaited(openMarket(tester.element(find.byType(SkinPage)), app));
+      await s.settle();
+      await s.settle();
+    }
+    return app;
+  }
+}
+
+Future<void> _browse(_Market m) async {
+  final s = m.s;
+  await m.open();
+  await s.shootFull('market');
+
+  // Switch to keyboards tab
+  await s.tap(
+    find.descendant(
+      of: find.byKey(const ValueKey('market-kind-segmented')),
+      matching: find.byKey(const ValueKey(MarketKindDto.keyboard)),
+    ),
+  );
+  await s.settle();
+  await s.shootFull('market-keyboards');
+}
+
+Future<void> _detail(_Market m) async {
+  final s = m.s;
+  await m.open();
+
+  // Detail for theme t-03 (light toggle)
+  final t3 = m.core.themeSeeds[2].item;
+  unawaited(
+    openMarketDetail(
+      m.tester.element(find.byType(MarketPage)),
+      m.app,
+      t3,
+      initialDark: false,
+    ),
+  );
+  await s.settle();
+  await s.settle();
+  await s.shoot('market-detail-theme');
+
+  // Toggle to dark preview
+  await s.tap(find.byKey(const ValueKey(true)));
+  await s.settle();
+  await s.shoot('market-detail-theme-dark');
+
+  // Close detail and open keyboard detail for k-03
+  Navigator.of(
+    m.tester.element(find.byType(MarketPage, skipOffstage: false)),
+  ).pop();
+  await s.settle();
+  final k3 = m.core.keyboardSeeds[2].item;
+  unawaited(
+    openMarketDetail(
+      m.tester.element(find.byType(MarketPage)),
+      m.app,
+      k3,
+    ),
+  );
+  await s.settle();
+  await s.settle();
+  await s.shoot('market-detail-keyboard');
+
+  // Close detail and open 举报 dialog for t-03
+  Navigator.of(
+    m.tester.element(find.byType(MarketPage, skipOffstage: false)),
+  ).pop();
+  await s.settle();
+  unawaited(
+    showMarketReportDialog(
+      m.tester.element(find.byType(MarketPage)),
+      m.app,
+      t3,
+    ),
+  );
+  await s.settle();
+  await s.shoot('market-report');
+}
+
+Future<void> _states(_Market m) async {
+  final s = m.s;
+
+  // Empty
+  await m.open();
+  m.state.debugSetState(items: const [], clearNextCursor: true, loading: false);
+  await s.settle();
+  await s.shootFull('market-empty');
+
+  // No result
+  m.state.debugSetState(
+    query: '不存在的主题',
+    items: const [],
+    clearNextCursor: true,
+    loading: false,
+  );
+  await s.settle();
+  await s.shootFull('market-no-result');
+
+  // Offline (3 items: t-01 使用, t-02 使用中, t-03 下载 disabled)
+  m.state.debugSetState(
+    query: '',
+    items: [
+      m.core.themeSeeds[0].item,
+      m.core.themeSeeds[1].item,
+      m.core.themeSeeds[2].item,
+    ],
+    clearNextCursor: true,
+    offline: true,
+    loading: false,
+  );
+  await s.settle();
+  await s.shootFull('market-offline');
+
+  // Loading (8 skeletons)
+  m.state.debugSetState(
+    items: const [],
+    clearNextCursor: true,
+    offline: false,
+    loading: true,
+  );
+  await s.settle();
+  await s.shootFull('market-loading');
+
+  // Failed download on t-03
+  final first12 = [for (final seed in m.core.themeSeeds.take(12)) seed.item];
+  m.state.debugSetState(
+    items: first12,
+    nextCursor: '12',
+    offline: false,
+    loading: false,
+    downloadErrors: const {'t-03': '下载失败'},
+  );
+  await s.settle();
+  await s.shootFull('market-failed');
+
+  // Needs app update: t-17 first followed by t-01..t-11
+  final needsUpdateList = [
+    m.core.themeSeeds[16].item,
+    for (final seed in m.core.themeSeeds.take(11)) seed.item,
+  ];
+  m.state.debugSetState(
+    items: needsUpdateList,
+    nextCursor: '12',
+    downloadErrors: const {},
+    loading: false,
+  );
+  await s.settle();
+  await s.shootFull('market-needs-update');
+}

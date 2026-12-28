@@ -106,49 +106,34 @@ class ThemeThumbnail extends StatelessWidget {
   const ThemeThumbnail({
     super.key,
     required this.controller,
-    required this.theme,
-  });
-  final AppController controller;
-  final ThemeSummaryDto theme;
+    required ThemeSummaryDto this.theme,
+  }) : looks = null,
+       lightColors = null,
+       darkColors = null,
+       centerCandidate = false;
 
-  static const ratio = 160 / 104;
-
-  @override
-  Widget build(BuildContext context) {
-    final pictures = ThemePictures.of(controller);
-    return ValueListenableBuilder<ThemeLooks?>(
-      valueListenable: pictures.watch(theme.id),
-      builder: (context, looks, _) => ThemeThumbnailView(
-        controller: controller,
-        looks: looks,
-        lightColors: theme.light,
-        darkColors: theme.dark,
-      ),
-    );
-  }
-}
-
-/// Draws a theme thumbnail from already-resolved [looks] (or fallback plain
-/// [lightColors]/[darkColors] when [looks] is null). Shared by the theme
-/// library and the online market so both use the exact same painter.
-class ThemeThumbnailView extends StatefulWidget {
-  const ThemeThumbnailView({
+  /// Draws from already-resolved [looks] (or fallback plain colors when
+  /// [looks] is null), sharing the exact same painter for the online market.
+  const ThemeThumbnail.resolved({
     super.key,
     required this.controller,
     required this.looks,
     this.lightColors = defaultLightColors,
     this.darkColors = defaultDarkColors,
     this.centerCandidate = false,
-  });
+  }) : theme = null;
 
   final AppController controller;
+  final ThemeSummaryDto? theme;
   final ThemeLooks? looks;
-  final ThemePreviewColorsDto lightColors;
-  final ThemePreviewColorsDto darkColors;
+  final ThemePreviewColorsDto? lightColors;
+  final ThemePreviewColorsDto? darkColors;
 
   /// Centers the desktop candidate box horizontally (used on market cards that
   /// have no corner menu button).
   final bool centerCandidate;
+
+  static const ratio = 160 / 104;
 
   static const defaultLightColors = ThemePreviewColorsDto(
     background: '#FFFFFF',
@@ -162,10 +147,50 @@ class ThemeThumbnailView extends StatefulWidget {
   );
 
   @override
-  State<ThemeThumbnailView> createState() => _ThemeThumbnailViewState();
+  Widget build(BuildContext context) {
+    if (theme case final summary?) {
+      final pictures = ThemePictures.of(controller);
+      return ValueListenableBuilder<ThemeLooks?>(
+        valueListenable: pictures.watch(summary.id),
+        builder: (context, resolved, _) => _ThemeThumbnailBody(
+          controller: controller,
+          looks: resolved,
+          lightColors: summary.light,
+          darkColors: summary.dark,
+          centerCandidate: false,
+        ),
+      );
+    }
+    return _ThemeThumbnailBody(
+      controller: controller,
+      looks: looks,
+      lightColors: lightColors ?? defaultLightColors,
+      darkColors: darkColors ?? defaultDarkColors,
+      centerCandidate: centerCandidate,
+    );
+  }
 }
 
-class _ThemeThumbnailViewState extends State<ThemeThumbnailView> {
+class _ThemeThumbnailBody extends StatefulWidget {
+  const _ThemeThumbnailBody({
+    required this.controller,
+    required this.looks,
+    required this.lightColors,
+    required this.darkColors,
+    required this.centerCandidate,
+  });
+
+  final AppController controller;
+  final ThemeLooks? looks;
+  final ThemePreviewColorsDto lightColors;
+  final ThemePreviewColorsDto darkColors;
+  final bool centerCandidate;
+
+  @override
+  State<_ThemeThumbnailBody> createState() => _ThemeThumbnailBodyState();
+}
+
+class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   static const _width = 160.0;
   static const _height = 104.0;
   static const _halfHeight = _height / 2;

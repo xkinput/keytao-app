@@ -20,6 +20,7 @@ class MarketItemAction extends StatelessWidget {
     required this.onDownload,
     required this.onUse,
     this.inDetail = false,
+    this.block,
     this.compact = false,
   });
 
@@ -28,13 +29,14 @@ class MarketItemAction extends StatelessWidget {
   final VoidCallback onDownload;
   final VoidCallback onUse;
   final bool inDetail;
+  final bool? block;
   final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final density = AppDensity.of(context);
-    final block = !inDetail;
+    final block = this.block ?? !inDetail;
 
     if (MarketState.needsAppUpdate(item)) {
       return AppButton(
@@ -229,31 +231,31 @@ class _MarketCardState extends State<MarketCard> {
     const corner = Radius.circular(AppRadius.lg);
     final innerCorner = Radius.circular(AppRadius.lg - AppDecoration.borderWidth);
 
-    final body = Column(
-      mainAxisSize: MainAxisSize.max,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Pressable(
-          key: ValueKey('market-card-open-${widget.item.id}'),
-          label: '${widget.item.name}，作者 ${widget.item.author.name}',
-          radius: AppRadius.lg - AppDecoration.borderWidth,
-          ringInside: true,
-          bounce: false,
-          onPress: widget.onOpen,
-          builder: (context, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.vertical(top: innerCorner),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: palette.stageFill,
-                    border: Border(bottom: BorderSide(color: palette.line)),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.only(bottom: 1),
+    final body = ClipRRect(
+      borderRadius: BorderRadius.all(innerCorner),
+      child: Column(
+        mainAxisSize: MainAxisSize.max,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Pressable(
+            key: ValueKey('market-card-open-${widget.item.id}'),
+            label: '${widget.item.name}，作者 ${widget.item.author.name}',
+            radius: AppRadius.lg - AppDecoration.borderWidth,
+            ringInside: true,
+            bounce: false,
+            onPress: widget.onOpen,
+            builder: (context, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DecoratedBox(
+                  decoration: BoxDecoration(color: palette.stageFill),
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: palette.line)),
+                    ),
                     child: _MarketThumbnail(
                       controller: widget.controller,
                       item: widget.item,
@@ -261,48 +263,48 @@ class _MarketCardState extends State<MarketCard> {
                     ),
                   ),
                 ),
-              ),
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  side,
-                  AppSpace.s12,
-                  side,
-                  AppSpace.s8,
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    side,
+                    AppSpace.s12,
+                    side,
+                    AppSpace.s8,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: AppSpace.s2,
+                    children: [
+                      Text(
+                        widget.item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.strong.copyWith(color: palette.ink),
+                      ),
+                      Text(
+                        widget.item.author.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.caption.copyWith(color: palette.muted),
+                      ),
+                    ],
+                  ),
                 ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: AppSpace.s2,
-                  children: [
-                    Text(
-                      widget.item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppType.strong.copyWith(color: palette.ink),
-                    ),
-                    Text(
-                      widget.item.author.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppType.caption.copyWith(color: palette.muted),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(side, 0, side, AppSpace.s12),
-          child: MarketItemAction(
-            item: widget.item,
-            state: widget.state,
-            compact: compact,
-            onDownload: widget.onDownload,
-            onUse: widget.onUse,
+          Padding(
+            padding: EdgeInsets.fromLTRB(side, 0, side, AppSpace.s12),
+            child: MarketItemAction(
+              item: widget.item,
+              state: widget.state,
+              compact: compact,
+              onDownload: widget.onDownload,
+              onUse: widget.onUse,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
 
     return MouseRegion(
@@ -359,8 +361,8 @@ class _MarketThumbnail extends StatelessWidget {
         if (item.kind == MarketKindDto.theme) {
           // Both ready (resolved looks) and broken/needsUpdate/idle (null looks
           // -> plain summary colors) share the exact same AspectRatio(160/104)
-          // and ThemeThumbnailView painter so previews never jump.
-          return ThemeThumbnailView(
+          // and ThemeThumbnail painter so previews never jump.
+          return ThemeThumbnail.resolved(
             controller: controller,
             looks: entry.status == MarketPreviewStatus.ready
                 ? entry.themeLooks
@@ -372,10 +374,18 @@ class _MarketThumbnail extends StatelessWidget {
             ? entry.keyboardPreview
             : null;
         if (kb == null) {
-          return ThemeThumbnailView(
-            controller: controller,
-            looks: null,
-            centerCandidate: true,
+          return AspectRatio(
+            aspectRatio: ThemeThumbnail.ratio,
+            child: ExcludeSemantics(
+              child: CustomPaint(
+                painter: StageDots(palette.dots),
+                child: ThemeThumbnail.resolved(
+                  controller: controller,
+                  looks: null,
+                  centerCandidate: true,
+                ),
+              ),
+            ),
           );
         }
         final theme = keyboardPreviewTheme(context, controller);
@@ -383,19 +393,16 @@ class _MarketThumbnail extends StatelessWidget {
         return AspectRatio(
           aspectRatio: ThemeThumbnail.ratio,
           child: ExcludeSemantics(
-            child: ColoredBox(
-              color: palette.stageFill,
-              child: CustomPaint(
-                painter: StageDots(palette.dots),
-                child: FittedBox(
-                  child: KeyboardPicture(
-                    controller: controller,
-                    theme: theme,
-                    schemeName: schemeName,
-                    layoutJson: kb.previewLayoutJson,
-                    mnemonics: kb.hasMnemonics,
-                    radius: 16,
-                  ),
+            child: CustomPaint(
+              painter: StageDots(palette.dots),
+              child: FittedBox(
+                child: KeyboardPicture(
+                  controller: controller,
+                  theme: theme,
+                  schemeName: schemeName,
+                  layoutJson: kb.previewLayoutJson,
+                  mnemonics: kb.hasMnemonics,
+                  radius: 16,
                 ),
               ),
             ),
@@ -427,74 +434,72 @@ class MarketCardSkeleton extends StatelessWidget {
           highlight: palette.highlight,
           radius: AppRadius.lg,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.vertical(top: innerCorner),
-              child: DecoratedBox(
+        child: ClipRRect(
+          borderRadius: BorderRadius.all(innerCorner),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DecoratedBox(
+                position: DecorationPosition.foreground,
                 decoration: BoxDecoration(
                   border: Border(bottom: BorderSide(color: palette.line)),
                 ),
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 1),
-                  child: AspectRatio(
-                    aspectRatio: ThemeThumbnail.ratio,
-                    child: LoadingPulse(
-                      child: ColoredBox(color: palette.control),
-                    ),
+                child: AspectRatio(
+                  aspectRatio: ThemeThumbnail.ratio,
+                  child: LoadingPulse(
+                    child: ColoredBox(color: palette.control),
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                side,
-                AppSpace.s12,
-                side,
-                AppSpace.s8,
-              ),
-              child: LoadingPulse(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: AppSpace.s8,
-                  children: [
-                    Container(
-                      height: 16,
-                      decoration: AppDecoration(
-                        color: palette.control,
-                        radius: AppRadius.xs,
-                      ),
-                    ),
-                    FractionallySizedBox(
-                      widthFactor: 0.52,
-                      child: Container(
-                        height: 12,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  AppSpace.s12,
+                  AppSpace.s12,
+                  AppSpace.s12,
+                  AppSpace.s8,
+                ),
+                child: LoadingPulse(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: AppSpace.s8,
+                    children: [
+                      Container(
+                        height: 16,
                         decoration: AppDecoration(
                           color: palette.control,
                           radius: AppRadius.xs,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(side, 0, side, AppSpace.s12),
-              child: LoadingPulse(
-                child: Container(
-                  height: density.control,
-                  decoration: AppDecoration(
-                    color: palette.control,
-                    radius: density.controlRadius,
+                      FractionallySizedBox(
+                        widthFactor: 0.52,
+                        child: Container(
+                          height: 12,
+                          decoration: AppDecoration(
+                            color: palette.control,
+                            radius: AppRadius.xs,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
-          ],
+              Padding(
+                padding: EdgeInsets.fromLTRB(side, 0, side, AppSpace.s12),
+                child: LoadingPulse(
+                  child: Container(
+                    height: density.control,
+                    decoration: AppDecoration(
+                      color: palette.control,
+                      radius: density.controlRadius,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

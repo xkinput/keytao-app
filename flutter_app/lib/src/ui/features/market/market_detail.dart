@@ -16,7 +16,7 @@ import '../keyboard/keyboard_pictures.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/skin_previews.dart' show previewSchemeName;
 import '../skin/system_font_picker.dart' show SystemFontCatalog;
-import '../skin/theme_thumbnail.dart' show ThemeThumbnailView;
+import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
 import 'market_card.dart';
 import 'market_state.dart';
 
@@ -384,7 +384,8 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
           MarketItemAction(
             item: item,
             state: widget.state,
-            inDetail: false,
+            inDetail: true,
+            block: true,
             onDownload: () =>
                 unawaited(_downloadItem(context, widget.state, item)),
             onUse: () => unawaited(_useItem(context, widget.state, item)),
@@ -429,7 +430,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               : look == null
               ? SizedBox(
                   width: 240,
-                  child: ThemeThumbnailView(
+                  child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
                     centerCandidate: true,
@@ -457,7 +458,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               : look == null
               ? SizedBox(
                   width: 240,
-                  child: ThemeThumbnailView(
+                  child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
                     centerCandidate: true,
@@ -508,7 +509,6 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
           label: '键盘布局',
           showLabel: showLabel,
           loading: loading,
-          controlSpacing: AppSpace.s8,
           controls: [
             Segmented<String>(
               label: '键盘层',
@@ -531,7 +531,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
               : kb == null
               ? SizedBox(
                   width: 240,
-                  child: ThemeThumbnailView(
+                  child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
                     centerCandidate: true,
@@ -676,9 +676,7 @@ class _MarketReportDialogState extends State<_MarketReportDialog> {
                       child: ExcludeSemantics(
                         child: Text(
                           '补充说明（可选）',
-                          style: AppType.label.copyWith(
-                            color: palette.mutedControl,
-                          ),
+                          style: AppType.body.copyWith(color: palette.ink),
                         ),
                       ),
                     ),

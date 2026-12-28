@@ -537,12 +537,20 @@ class MarketCore extends SkinCore {
         );
       }
       final backing = find(seed?.backingThemeId ?? 'keytao.celadon');
+      Map<String, dynamic> withFont(Map<String, dynamic> raw) {
+        final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+        final font = copy['font'];
+        if (font is Map && font['effectiveFamily'] == null) {
+          font['effectiveFamily'] = 'packages/forui/Inter';
+        }
+        return copy;
+      }
       return MarketLoadedItemDto(
         kind: MarketKindDto.theme,
         contentHash: item.contentHash,
         fromCache: false,
-        lightPreviewJson: jsonEncode(backing.looks['light']),
-        darkPreviewJson: jsonEncode(backing.looks['dark']),
+        lightPreviewJson: jsonEncode(withFont(backing.looks['light'])),
+        darkPreviewJson: jsonEncode(withFont(backing.looks['dark'])),
       );
     } else {
       if (item.formatVersion > 2) {
