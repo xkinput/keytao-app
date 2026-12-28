@@ -7,7 +7,7 @@ use keytao_theme::keyboard_store::{
 };
 use std::path::{Path, PathBuf};
 
-fn keyboard_path(host: &impl ImeHost) -> Result<PathBuf, String> {
+pub(crate) fn keyboard_path(host: &impl ImeHost) -> Result<PathBuf, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     return Ok(host.user_root()?.join("keyboard.yaml"));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

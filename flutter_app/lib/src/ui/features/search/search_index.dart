@@ -18,6 +18,7 @@ import '../keyboard/toolbar_editor.dart' show showMobileToolbarEditor;
 import '../library/dictionary_page.dart' show openDictionaryEditor;
 import '../library/learning_page.dart' show showLearningPage;
 import '../library/user_words_page.dart' show openUserWords;
+import '../market/market_page.dart' show openMarket;
 import '../settings/display_page.dart' show DisplayPage;
 import '../settings/phone_pages.dart' show GesturePage, InputPage, SystemPage;
 import '../settings/tools_page.dart' show ToolsPage;
@@ -245,7 +246,20 @@ List<SearchEntry> buildSearchIndex(
     );
   }
   if (c.bridgeReady) {
-    entries.add(
+    entries.addAll([
+      SearchEntry(
+        id: 'page:market',
+        group: SearchGroup.page,
+        icon: AppIcons.buildingStore,
+        name: '在线市场',
+        path: '皮肤与键盘',
+        keywords: const ['在线市场', '市场', '皮肤与键盘', '主题 键盘 分享 下载'],
+        open: (context, c) => goSubPage(
+          context,
+          c,
+          open: () => openMarket(context, c),
+        ),
+      ),
       SearchEntry(
         id: 'page:skin-keyboards',
         group: SearchGroup.page,
@@ -259,7 +273,7 @@ List<SearchEntry> buildSearchIndex(
           open: () => openKeyboardLibrary(context, c),
         ),
       ),
-    );
+    ]);
   }
   if (mobile && c.bridgeReady && c.androidSettings != null) {
     entries.add(

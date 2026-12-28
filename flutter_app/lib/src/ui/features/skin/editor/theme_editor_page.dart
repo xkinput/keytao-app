@@ -575,7 +575,7 @@ class _ThemeEditorPageState extends State<ThemeEditorPage> {
             children: [
               SettingTile.action(
                 icon: _draft.mobile
-                    ? AppIcons.layoutSidebar
+                    ? AppIcons.devices
                     : AppIcons.deviceMobile,
                 label: '${_draft.mobile ? '电脑端' : '移动端'}还有 $otherCount 项',
                 accent: true,

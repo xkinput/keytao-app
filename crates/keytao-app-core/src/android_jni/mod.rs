@@ -417,6 +417,43 @@ fn ime_theme_stays_cached_until_presentation_refresh() {
     assert!(Arc::ptr_eq(&refreshed, &android_current_theme()));
 }
 
+#[cfg(any(target_os = "android", test))]
+fn parse_android_switch_options_json(raw: &str) -> Option<Vec<(String, bool)>> {
+    keytao_core::parse_switch_option_updates_json(raw)
+}
+
+#[cfg(test)]
+#[test]
+fn android_switch_options_parser_is_all_or_nothing_and_bounded() {
+    assert!(parse_android_switch_options_json("[]").is_none());
+    assert!(parse_android_switch_options_json("{}").is_none());
+    assert!(parse_android_switch_options_json(
+        r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":"bad"}]"#,
+    )
+    .is_none());
+    assert!(parse_android_switch_options_json(r#"[{"name":"","enabled":true}]"#).is_none());
+    let over_64 = serde_json::Value::Array(
+        (0..65)
+            .map(|_| serde_json::json!({"name": "s2t", "enabled": true}))
+            .collect(),
+    )
+    .to_string();
+    assert!(parse_android_switch_options_json(&over_64).is_none());
+    let exact_64 = serde_json::Value::Array(
+        (0..64)
+            .map(|_| serde_json::json!({"name": "s2t", "enabled": true}))
+            .collect(),
+    )
+    .to_string();
+    assert_eq!(parse_android_switch_options_json(&exact_64).unwrap().len(), 64);
+    assert_eq!(
+        parse_android_switch_options_json(
+            r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":true}]"#,
+        ),
+        Some(vec![("s2s".into(), false), ("s2t".into(), true)])
+    );
+}
+
 #[cfg(target_os = "android")]
 fn android_new_runtime(user_dir: &Path, shared_dir: &str) -> keytao_core::ImeRuntime {
     let runtime = keytao_core::ImeRuntime::with_dirs(user_dir, shared_dir);
@@ -1774,6 +1811,31 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetOpti
             return std::ptr::null_mut();
         };
         let Some(state) = session.set_option(&option_name, enabled != 0) else {
+            return std::ptr::null_mut();
+        };
+        jni_string(&mut env, &android_state_json(state, false))
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetSwitchOptions(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    options_json: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeSetSwitchOptions", std::ptr::null_mut(), || {
+        let Some(session) = android_session(session) else {
+            return std::ptr::null_mut();
+        };
+        let Some(raw) = optional_jni_text(&mut env, options_json) else {
+            return std::ptr::null_mut();
+        };
+        let Some(pairs) = parse_android_switch_options_json(&raw) else {
+            return std::ptr::null_mut();
+        };
+        let Some(state) = session.set_schema_switch_options(&pairs) else {
             return std::ptr::null_mut();
         };
         jni_string(&mut env, &android_state_json(state, false))

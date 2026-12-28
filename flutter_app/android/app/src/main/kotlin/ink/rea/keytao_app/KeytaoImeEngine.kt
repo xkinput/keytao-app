@@ -439,6 +439,15 @@ class KeytaoImeEngine(context: Context) {
     }
 
     @Synchronized
+    fun setSwitchOptions(options: List<Pair<String, Boolean>>): KeytaoImeState? {
+        val state = KeytaoNativeBridge.setSwitchOptions(session, options)
+            ?.let { stableSchemaState(it) }
+            ?: return null
+        lastState = state.withoutTransientCommit()
+        return state
+    }
+
+    @Synchronized
     fun changePage(backward: Boolean): KeytaoImeState {
         val state = KeytaoNativeBridge.changePage(session, backward)
             ?.let { stableSchemaState(it) }

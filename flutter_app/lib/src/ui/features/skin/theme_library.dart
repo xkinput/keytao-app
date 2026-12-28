@@ -450,6 +450,14 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         ),
     ],
     [
+      if (!theme.builtIn)
+        MenuEntry(
+          '分享到在线市场',
+          icon: AppIcons.buildingStore,
+          onPress: _enabled
+              ? () => shareThemeToMarket(context, _controller, theme.id)
+              : null,
+        ),
       MenuEntry(
         '复制分享串',
         icon: AppIcons.share,

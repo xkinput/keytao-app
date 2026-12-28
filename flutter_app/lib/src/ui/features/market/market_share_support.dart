@@ -1,0 +1,430 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../app/controller.dart';
+import '../../../rust/api/market.dart';
+import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
+import '../../components/components.dart';
+import '../../components/status.dart' show LoadingPulse;
+import '../../schema_logo.dart' show SchemaLogo;
+import '../keyboard/keyboard_pictures.dart';
+import '../skin/candidate_panel_preview.dart';
+import '../skin/skin_previews.dart' show previewSchemeName;
+import '../skin/system_font_picker.dart';
+import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
+
+const marketNameMaxChars = 64;
+const marketDescriptionMaxChars = 200;
+
+/// Counts characters the same way as the Rust core and market server
+/// (Unicode scalar values / code points).
+int marketCharCount(String text) => text.runes.length;
+
+/// Limits input length by Unicode scalar values while leaving active IME
+/// composition untouched so CJK input is never broken mid-composition.
+class MarketRuneLengthFormatter extends TextInputFormatter {
+  const MarketRuneLengthFormatter(this.maxRunes);
+  final int maxRunes;
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    if (newValue.composing.isValid && !newValue.composing.isCollapsed) {
+      return newValue;
+    }
+    if (marketCharCount(newValue.text) <= maxRunes) {
+      return newValue;
+    }
+    final runes = newValue.text.runes.take(maxRunes);
+    final truncated = String.fromCharCodes(runes);
+    final base = newValue.selection.baseOffset.clamp(0, truncated.length);
+    final extent = newValue.selection.extentOffset.clamp(0, truncated.length);
+    return TextEditingValue(
+      text: truncated,
+      selection: TextSelection(baseOffset: base, extentOffset: extent),
+    );
+  }
+}
+
+/// Bridge signal telling the public market list to refresh on its next view
+/// after an item is shared, edited, or withdrawn, without direct access to
+/// files of the browse slice.
+final _catalogRevisions = Expando<ValueNotifier<int>>('marketCatalogRevision');
+
+ValueNotifier<int> marketCatalogRevision(AppController controller) =>
+    _catalogRevisions[controller] ??= ValueNotifier<int>(0);
+
+void notifyMarketCatalogChanged(AppController controller) {
+  final revision = marketCatalogRevision(controller);
+  revision.value = revision.value + 1;
+}
+
+/// Tracks whether a [MarketMinePage] is currently mounted so sharing from
+/// within it can return directly instead of stacking a second copy.
+int openMarketMineCount = 0;
+
+/// Formats a server `Retry-After` delay in Chinese.
+String formatMarketWaitTime(int seconds) {
+  if (seconds < 60) return '$seconds 秒';
+  final minutes = seconds ~/ 60;
+  final remainder = seconds % 60;
+  return remainder == 0 ? '$minutes 分钟' : '$minutes 分 $remainder 秒';
+}
+
+/// Formats an ISO-8601 timestamp as `YYYY-MM-DD`.
+String formatMarketDate(String publishedAt) {
+  final trimmed = publishedAt.trim();
+  return trimmed.length >= 10 ? trimmed.substring(0, 10) : trimmed;
+}
+
+/// Categorized market error for UI presentation.
+class MarketUiError {
+  const MarketUiError({
+    this.code,
+    required this.message,
+    this.atField = false,
+    this.isOffline = false,
+    this.isUnauthorized = false,
+    this.isLimitReached = false,
+  });
+
+  final MarketErrorCodeDto? code;
+  final String message;
+  final bool atField;
+  final bool isOffline;
+  final bool isUnauthorized;
+  final bool isLimitReached;
+}
+
+const _genericMarketFailure = '操作失败，请稍后重试';
+final _hasChinese = RegExp(r'[\u4E00-\u9FFF]');
+
+String _safeUserMessage(String? raw, String fallback) {
+  final trimmed = raw?.trim() ?? '';
+  return trimmed.isNotEmpty && _hasChinese.hasMatch(trimmed)
+      ? trimmed
+      : fallback;
+}
+
+MarketUiError classifyMarketError(Object failure) {
+  if (failure is MarketErrorDto) {
+    final raw = failure.message.trim();
+    switch (failure.code) {
+      case MarketErrorCodeDto.textRejected:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '名称或介绍包含不允许的内容，请修改后重试'),
+          atField: true,
+        );
+      case MarketErrorCodeDto.limitReached:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(
+            raw,
+            '已达到 30 项分享上限，请先在「我的分享」中撤下部分内容',
+          ),
+          isLimitReached: true,
+        );
+      case MarketErrorCodeDto.offline:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '当前离线，请检查网络连接后重试'),
+          isOffline: true,
+        );
+      case MarketErrorCodeDto.rateLimited:
+        final base = _safeUserMessage(raw, '操作过于频繁，请稍后再试');
+        final waitSecs = failure.retryAfterSecs;
+        final text = waitSecs != null && waitSecs > 0
+            ? '${base.replaceFirst(RegExp(r'[。！!]+$'), '')}，请等待 ${formatMarketWaitTime(waitSecs)}后重试'
+            : base;
+        return MarketUiError(code: failure.code, message: text);
+      case MarketErrorCodeDto.unauthorized:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '登录已失效，请重新登录'),
+          isUnauthorized: true,
+        );
+      case MarketErrorCodeDto.forbidden:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '没有操作权限'),
+        );
+      case MarketErrorCodeDto.notFound:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '该内容不存在或已下架'),
+        );
+      case MarketErrorCodeDto.invalid:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '内容无效，请检查后重试'),
+        );
+      case MarketErrorCodeDto.tooLarge:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '内容体积超出限制'),
+        );
+      case MarketErrorCodeDto.unavailable:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '市场服务暂时不可用，请稍后重试'),
+        );
+      case MarketErrorCodeDto.needsAppUpdate:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '需要更新 App 后再使用'),
+        );
+    }
+  }
+  if (failure is PlatformException) {
+    return MarketUiError(
+      message: _safeUserMessage(failure.message, _genericMarketFailure),
+    );
+  }
+  if (failure is StateError) {
+    return MarketUiError(
+      message: _safeUserMessage(failure.message, _genericMarketFailure),
+    );
+  }
+  return const MarketUiError(message: _genericMarketFailure);
+}
+
+/// Label + tabular character counter header paired with an [AppTextField].
+class MarketCountedField extends StatelessWidget {
+  const MarketCountedField({
+    super.key,
+    required this.label,
+    required this.maxChars,
+    required this.controller,
+    this.fieldKey,
+    this.placeholder,
+    this.lines = 1,
+    this.enabled = true,
+    this.autofocus = false,
+    this.error,
+    this.showErrorBorder = false,
+    this.textInputAction,
+    this.onChanged,
+    this.onSubmitted,
+  });
+
+  final String label;
+  final int maxChars;
+  final TextEditingController controller;
+  final Key? fieldKey;
+  final String? placeholder;
+  final int lines;
+  final bool enabled;
+  final bool autofocus;
+  final String? error;
+  final bool showErrorBorder;
+  final TextInputAction? textInputAction;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final count = marketCharCount(controller.text);
+        final over = count > maxChars;
+        final effectiveError =
+            error ?? (showErrorBorder ? '' : null);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s4,
+          children: [
+            ExcludeSemantics(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                spacing: AppSpace.s8,
+                children: [
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: AppType.body.copyWith(color: palette.ink),
+                    ),
+                  ),
+                  Text(
+                    '$count/$maxChars',
+                    style: AppType.caption
+                        .merge(AppType.tabular)
+                        .copyWith(
+                          color: over ? palette.error : palette.mutedControl,
+                        ),
+                  ),
+                ],
+              ),
+            ),
+            AppTextField(
+              key: fieldKey,
+              label: label,
+              hideLabel: true,
+              controller: controller,
+              placeholder: placeholder,
+              lines: lines,
+              enabled: enabled,
+              autofocus: autofocus,
+              error: effectiveError == '' ? null : effectiveError,
+              textInputAction: textInputAction,
+              inputFormatters: [MarketRuneLengthFormatter(maxChars)],
+              onChanged: onChanged,
+              onSubmitted: onSubmitted,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Decodes a resolved preview theme JSON string safely.
+Map<String, dynamic>? decodePreviewTheme(String? rawJson) {
+  if (rawJson == null || rawJson.isEmpty) return null;
+  try {
+    final decoded = jsonDecode(rawJson);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Draws a resolved theme's desktop candidate box on a [PreviewStage.candidate].
+Widget buildMarketCandidatePreview({
+  required AppController controller,
+  required Map<String, dynamic> theme,
+  String? preedit,
+}) => Padding(
+  padding: const EdgeInsets.all(AppSpace.s8),
+  child: CandidatePanelPreview(
+    userRoot: controller.info.userRoot,
+    fontCatalog: SystemFontCatalog.forController(controller),
+    theme: theme,
+    orientation: PanelOrientationDto.horizontal,
+    showPreedit: true,
+    preedit: preedit ?? controller.candidatePreviewPreedit,
+    candidateCount: 5,
+    candidates: controller.candidatePreviewCandidates,
+  ),
+);
+
+/// Draws a resolved theme's mobile keyboard preview on a [PreviewStage.keyboard].
+Widget buildMarketThemeKeyboardPreview({
+  required AppController controller,
+  required Map<String, dynamic> theme,
+}) {
+  final keyboard =
+      controller.keyboards.where((k) => k.current).firstOrNull ??
+      controller.keyboards.firstOrNull;
+  return CandidatePanelPreview(
+    userRoot: controller.info.userRoot,
+    fontCatalog: SystemFontCatalog.forController(controller),
+    theme: theme,
+    orientation: PanelOrientationDto.horizontal,
+    showPreedit: false,
+    candidateCount:
+        controller.candidatePageSize ??
+        controller.candidatePreviewPageSize ??
+        5,
+    candidates: controller.candidatePreviewCandidates,
+    keyboard: true,
+    showKeyboardCandidates: true,
+    editorPreview: true,
+    keyboardSettings: controller.androidSettings,
+    keyboardLayoutJsonOverride: keyboard?.previewLayoutJson,
+    spaceVoiceAvailable: controller.previewSpaceVoiceAvailable,
+    keyboardSchemeName: previewSchemeName(controller),
+    keyboardLogo: SchemaLogo(controller: controller, size: 28),
+  );
+}
+
+/// Thumbnail for a market item whose preview was loaded via [marketLoad].
+/// Uses the same [CandidatePanelPreview] / [KeyboardPicture] widgets as the
+/// App, with the candidate box centred in the market thumbnail.
+class MarketLoadedThumb extends StatelessWidget {
+  const MarketLoadedThumb({
+    super.key,
+    required this.controller,
+    required this.kind,
+    required this.loaded,
+    required this.loading,
+  });
+
+  final AppController controller;
+  final MarketKindDto kind;
+  final MarketLoadedItemDto? loaded;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    if (loading && loaded == null) {
+      return ExcludeSemantics(
+        child: LoadingPulse(
+          child: AspectRatio(
+            aspectRatio: ThemeThumbnail.ratio,
+            child: ColoredBox(color: palette.control),
+          ),
+        ),
+      );
+    }
+    if (loaded case final data?) {
+      if (data.kind == MarketKindDto.theme) {
+        final light = decodePreviewTheme(data.lightPreviewJson);
+        final dark = decodePreviewTheme(data.darkPreviewJson);
+        if (light != null && dark != null) {
+          return ThemeThumbnail.resolved(
+            controller: controller,
+            looks: (light: light, dark: dark),
+            centerCandidate: true,
+          );
+        }
+      } else if (data.keyboardPreview case final preview?) {
+        return ExcludeSemantics(
+          child: AspectRatio(
+            aspectRatio: ThemeThumbnail.ratio,
+            child: FittedBox(
+              child: KeyboardPicture(
+                controller: controller,
+                theme: keyboardPreviewTheme(context, controller),
+                schemeName: keyboardSchemeName(controller),
+                layoutJson: preview.previewLayoutJson,
+                mnemonics: false,
+                radius: 24,
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    return ExcludeSemantics(
+      child: AspectRatio(
+        aspectRatio: ThemeThumbnail.ratio,
+        child: DecoratedBox(
+          decoration: BoxDecoration(color: palette.stageFill),
+          child: CustomPaint(
+            painter: StageDots(palette.dots),
+            child: Center(
+              child: Icon(
+                kind == MarketKindDto.theme
+                    ? AppIcons.palette
+                    : AppIcons.keyboard,
+                size: AppIconSize.large,
+                color: palette.muted,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -198,13 +198,23 @@ impl<'a> ApiClient<'a> {
         self.request_with_client(&client, method, path, body).await
     }
 
-    async fn request_with_client(
+    pub(crate) async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response, CoreError> {
+        let client = build_client(self.core).map_err(CoreError::Other)?;
+        self.send_raw_with_client(&client, method, path, body).await
+    }
+
+    async fn send_raw_with_client(
         &self,
         client: &reqwest::Client,
         method: reqwest::Method,
         path: &str,
-        body: Option<Value>,
-    ) -> Result<Value, CoreError> {
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response, CoreError> {
         for attempt in 0..2 {
             let token = self.token()?;
             throttle(self.api_base).await;
@@ -214,7 +224,7 @@ impl<'a> ApiClient<'a> {
                 .bearer_auth(&token)
                 .header("X-KeyTao-Client-Version", env!("CARGO_PKG_VERSION"))
                 .timeout(Duration::from_secs(15));
-            if let Some(body) = &body {
+            if let Some(body) = body {
                 request = request.json(body);
             }
             let response = request
@@ -229,36 +239,55 @@ impl<'a> ApiClient<'a> {
                     continue;
                 }
                 clear_token(self.core, &token)?;
-                return Err(CoreError::Permission(
-                    api_error_message(response, "请先登录 KeyTao 账号").await,
-                ));
+                return Ok(response);
             }
-            if status.is_success() {
-                return response
-                    .json()
-                    .await
-                    .map_err(|error| CoreError::Other(format!("解析响应失败: {error}")));
-            }
-            if method == reqwest::Method::GET && path == dictionary_overlays::ENDPOINT
-                && status == reqwest::StatusCode::NOT_FOUND {
-                return Ok(Value::Null);
-            }
-            let value: Value = response
-                .json()
-                .await
-                .map_err(|error| CoreError::Other(error.to_string()))?;
-            if status == reqwest::StatusCode::BAD_REQUEST
-                && value["requiresConfirmation"].as_bool() == Some(true)
-            {
-                return Ok(value);
-            }
-            let message = value["error"].as_str().unwrap_or("请求失败");
-            return Err(CoreError::Other(format!(
-                "HTTP {}: {message}",
-                status.as_u16()
-            )));
+            return Ok(response);
         }
         unreachable!()
+    }
+
+    async fn request_with_client(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CoreError> {
+        let response = self
+            .send_raw_with_client(client, method.clone(), path, body.as_ref())
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(CoreError::Permission(
+                api_error_message(response, "请先登录 KeyTao 账号").await,
+            ));
+        }
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .map_err(|error| CoreError::Other(format!("解析响应失败: {error}")));
+        }
+        if method == reqwest::Method::GET
+            && path == dictionary_overlays::ENDPOINT
+            && status == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(Value::Null);
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|error| CoreError::Other(error.to_string()))?;
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && value["requiresConfirmation"].as_bool() == Some(true)
+        {
+            return Ok(value);
+        }
+        let message = value["error"].as_str().unwrap_or("请求失败");
+        Err(CoreError::Other(format!(
+            "HTTP {}: {message}",
+            status.as_u16()
+        )))
     }
 
     pub(crate) async fn download_url(&self, path: &str) -> Result<String, CoreError> {

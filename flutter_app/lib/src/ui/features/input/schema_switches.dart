@@ -41,18 +41,22 @@ class SchemaSwitchesSection extends StatelessWidget {
           )
         else
           for (final entry in c.schemaSwitches)
-            if (entry.options.isEmpty)
+            if (entry.options.isEmpty && entry.states.isNotEmpty)
               SettingTile(
-                label: entry.states[1],
+                label: entry.states.length >= 2
+                    ? entry.states[1]
+                    : entry.states[0],
                 control: AppSwitch(
-                  label: entry.states[1],
+                  label: entry.states.length >= 2
+                      ? entry.states[1]
+                      : entry.states[0],
                   value: entry.value == 1,
                   onChanged: c.busy
                       ? null
                       : (value) => c.saveSchemaSwitch(entry, value ? 1 : 0),
                 ),
               )
-            else
+            else if (entry.states.isNotEmpty)
               SettingTile.stacked(below: _choice(entry)),
       ],
     );
@@ -65,20 +69,39 @@ class SchemaSwitchesSection extends StatelessWidget {
       for (final (index, state) in entry.states.indexed) index: state,
     };
     final onChanged = controller.busy ? null : save;
-    return options.length > 4
-        ? AppSelect(
-            label: label,
-            showLabel: true,
-            options: options,
-            value: entry.value,
-            onChanged: onChanged,
-          )
-        : Segmented(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (Segmented.widthOf(context, entry.states) <= constraints.maxWidth) {
+          return Segmented<int>(
             label: label,
             full: true,
             options: options,
             value: entry.value,
             onChanged: onChanged,
           );
+        }
+        return Semantics(
+          container: true,
+          explicitChildNodes: true,
+          label: label,
+          child: Wrap(
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s8,
+            children: [
+              for (final (index, state) in entry.states.indexed)
+                AppFilterChip(
+                  label: state,
+                  selected: index == entry.value,
+                  onChanged: onChanged == null
+                      ? null
+                      : (_) {
+                          if (index != entry.value) onChanged(index);
+                        },
+                ),
+            ],
+          ),
+        );
+      },
+    );
   }
 }

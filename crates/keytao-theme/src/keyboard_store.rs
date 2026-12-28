@@ -145,7 +145,7 @@ fn validate_keyboard_id(id: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn canonical_keyboard_json(value: &Value) -> Result<String, String> {
+pub fn canonical_keyboard_json(value: &Value) -> Result<String, String> {
     fn write(value: &Value, out: &mut String, depth: usize) -> Result<(), String> {
         if depth > MAX_KEYBOARD_JSON_DEPTH {
             return Err("键盘配置嵌套层数超过限制".into());
@@ -610,17 +610,23 @@ fn suggest_non_conflicting_id(base_id: &str, existing: &BTreeSet<String>) -> Str
         .unwrap_or(&cleaned)
         .trim_matches(|c| c == '.' || c == '-');
     let slug = if slug.is_empty() { "custom" } else { slug };
-    let candidate = format!("my.{slug}");
+    let build = |suffix: &str| {
+        let max_slug = 64usize.saturating_sub("my.".len() + suffix.len());
+        let prefix = slug[..slug.len().min(max_slug)].trim_end_matches(['.', '-']);
+        let prefix = if prefix.is_empty() { "custom" } else { prefix };
+        format!("my.{prefix}{suffix}")
+    };
+    let candidate = build("");
     if !existing.contains(&candidate) {
         return candidate;
     }
     for index in 2..1000 {
-        let next = format!("my.{slug}-{index}");
+        let next = build(&format!("-{index}"));
         if !existing.contains(&next) {
             return next;
         }
     }
-    format!("my.{slug}-copy")
+    build("-copy")
 }
 
 pub fn preview_keyboard_import(

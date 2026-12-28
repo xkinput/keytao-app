@@ -2447,10 +2447,16 @@ void main() {
     expect(AppIcons.playerStop.codePoint, 0xed4a);
     expect(AppIcons.gift.codePoint, 0xeb68);
     expect(AppIcons.receipt.codePoint, 0xedfd);
+    expect(AppIcons.buildingStore.codePoint, 0xea4e);
+    expect(AppIcons.cloudOff.codePoint, 0xed3e);
+    expect(AppIcons.devices.codePoint, 0xeb87);
     for (final icon in const [
       AppIcons.playerStop,
       AppIcons.gift,
       AppIcons.receipt,
+      AppIcons.buildingStore,
+      AppIcons.cloudOff,
+      AppIcons.devices,
     ]) {
       expect(icon.fontFamily, 'KeyTaoIcons');
     }

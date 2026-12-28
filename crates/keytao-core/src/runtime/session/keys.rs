@@ -401,37 +401,8 @@ impl ImeRuntimeSession {
                 result.accepted = true;
                 return Some(result);
             }
-            Decision::ToggleSwitch {
-                name,
-                options,
-                next_value,
-            } => {
-                let state = if options.is_empty() {
-                    let enabled = next_value != 0;
-                    let state = if name == "ascii_mode" {
-                        self.with_mode_change(|engine| engine.set_ascii_mode(enabled))
-                    } else {
-                        self.with_mode_change(|engine| engine.set_option(&name, enabled))
-                    };
-                    self.with_engine(|engine| {
-                        engine.persist_switch_options(&[(name.clone(), enabled)]);
-                    });
-                    state
-                } else {
-                    let pairs: Vec<_> = options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, opt)| (opt.clone(), index == next_value))
-                        .collect();
-                    let mut last = None;
-                    for (opt, enabled) in &pairs {
-                        last = self.with_mode_change(|engine| engine.set_option(opt, *enabled));
-                    }
-                    self.with_engine(|engine| {
-                        engine.persist_switch_options(&pairs);
-                    });
-                    last
-                };
+            Decision::ToggleSwitch { name, next_value } => {
+                let state = self.select_switch_setting(&name, next_value);
                 return Some(KeyProcessResult {
                     state: state.unwrap_or_else(|| self.state()),
                     accepted: true,
@@ -712,10 +683,12 @@ impl ImeRuntimeSession {
                     crate::rt_log!(Level::Info, "error", "english_mode_switch", msg = error);
                 }
             }
-            if let Err(error) =
-                self.apply_reset_switch_request(engine, ime_host, input, &mut result.state)
-            {
-                crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
+            if !mode.take_restored_snapshot() {
+                if let Err(error) =
+                    self.apply_reset_switch_request(engine, ime_host, input, &mut result.state)
+                {
+                    crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
+                }
             }
             mode.apply_to_state(&mut result.state);
             result
@@ -757,8 +730,12 @@ impl ImeRuntimeSession {
         if let Some(prefix) = committed {
             state.committed = Some(format!("{prefix}{}", state.committed.unwrap_or_default()));
         }
-        if let Err(error) = self.apply_reset_switch_request(engine, ime_host, input, &mut state) {
-            crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
+        if !mode.take_restored_snapshot() {
+            if let Err(error) =
+                self.apply_reset_switch_request(engine, ime_host, input, &mut state)
+            {
+                crate::rt_log!(Level::Info, "error", "schema_switch_reset", msg = error);
+            }
         }
         if show_hint {
             state.switch_hint = Some(if state.is_english_mode() {

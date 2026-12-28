@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'dart:ui' show PointMode;
 
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/palette.dart';
@@ -118,26 +120,46 @@ class PreviewStage extends StatelessWidget {
               left: AppSpace.s12,
               right: AppSpace.s4,
             ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: showLabel
-                      ? ExcludeSemantics(
+            child: controls.any((c) => c is Flexible)
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: showLabel
+                            ? ExcludeSemantics(
+                                child: Text(
+                                  label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppType.label.copyWith(
+                                    color: palette.muted,
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                      for (var i = 0; i < controls.length; i++) ...[
+                        SizedBox(width: i == 0 ? AppSpace.s4 : controlSpacing),
+                        controls[i],
+                      ],
+                    ],
+                  )
+                : _StageBar(
+                    hasLabel: showLabel,
+                    controlSpacing: controlSpacing,
+                    minHeight: AppDensity.of(context).control,
+                    children: [
+                      if (showLabel)
+                        ExcludeSemantics(
                           child: Text(
                             label,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: AppType.label.copyWith(color: palette.muted),
                           ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                for (var i = 0; i < controls.length; i++) ...[
-                  SizedBox(width: i == 0 ? AppSpace.s4 : controlSpacing),
-                  controls[i],
-                ],
-              ],
-            ),
+                        ),
+                      ...controls,
+                    ],
+                  ),
           ),
         Expanded(
           child: Padding(
@@ -254,4 +276,180 @@ class StageDots extends CustomPainter {
 
   @override
   bool shouldRepaint(StageDots old) => color != old.color;
+}
+
+/// Header bar of a [PreviewStage]: lays out the optional label on the left and
+/// [controls] flush-right on a single line whenever they fit, and wraps cleanly
+/// with each control constrained to [constraints.maxWidth] on narrow screens or
+/// large text scales so trailing controls stay visible and tappable.
+class _StageBar extends MultiChildRenderObjectWidget {
+  const _StageBar({
+    required this.hasLabel,
+    required this.controlSpacing,
+    required this.minHeight,
+    required super.children,
+  });
+
+  final bool hasLabel;
+  final double controlSpacing;
+  final double minHeight;
+
+  @override
+  _RenderStageBar createRenderObject(BuildContext context) =>
+      _RenderStageBar(this);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderStageBar renderObject) =>
+      renderObject.widget = this;
+}
+
+class _StageBarParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderStageBar extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _StageBarParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _StageBarParentData> {
+  _RenderStageBar(this._widget);
+
+  _StageBar _widget;
+  set widget(_StageBar value) {
+    if (_widget.hasLabel == value.hasLabel &&
+        _widget.controlSpacing == value.controlSpacing &&
+        _widget.minHeight == value.minHeight) {
+      return;
+    }
+    _widget = value;
+    markNeedsLayout();
+  }
+
+  static const _labelGap = AppSpace.s4;
+  static const _runSpacing = AppSpace.s4;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _StageBarParentData) {
+      child.parentData = _StageBarParentData();
+    }
+  }
+
+  @override
+  double computeMinIntrinsicHeight(double width) => _widget.minHeight;
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => _widget.minHeight;
+
+  @override
+  void performLayout() {
+    final maxW = constraints.maxWidth.isFinite
+        ? constraints.maxWidth
+        : double.infinity;
+    final all = getChildrenAsList();
+    final labelBox = _widget.hasLabel && all.isNotEmpty ? all.first : null;
+    final controls = _widget.hasLabel && all.isNotEmpty ? all.sublist(1) : all;
+    final spacing = _widget.controlSpacing;
+
+    final loose = BoxConstraints(maxWidth: maxW);
+    var controlsW = 0.0;
+    for (var i = 0; i < controls.length; i++) {
+      controls[i].layout(loose, parentUsesSize: true);
+      if (i > 0) controlsW += spacing;
+      controlsW += controls[i].size.width;
+    }
+
+    final labelGap = controls.isEmpty ? 0.0 : _labelGap;
+    var singleLine = controlsW <= maxW + precisionErrorTolerance;
+    if (singleLine && labelBox != null && controls.isNotEmpty) {
+      final avail = maxW - controlsW - labelGap;
+      final minLabel = math.min(
+        labelBox.getMaxIntrinsicWidth(double.infinity),
+        48.0,
+      );
+      singleLine = avail + precisionErrorTolerance >= minLabel;
+    }
+
+    if (singleLine) {
+      if (labelBox != null) {
+        final labelW = math.max(0.0, maxW - controlsW - labelGap);
+        labelBox.layout(
+          BoxConstraints.tightFor(width: labelW),
+          parentUsesSize: true,
+        );
+      }
+      var rowH = _widget.minHeight;
+      for (final child in all) {
+        if (child.size.height > rowH) rowH = child.size.height;
+      }
+      if (labelBox != null) {
+        (labelBox.parentData! as _StageBarParentData).offset = Offset(
+          0,
+          (rowH - labelBox.size.height) / 2,
+        );
+      }
+      var x = maxW.isFinite ? math.max(0.0, maxW - controlsW) : 0.0;
+      for (final control in controls) {
+        (control.parentData! as _StageBarParentData).offset = Offset(
+          x,
+          (rowH - control.size.height) / 2,
+        );
+        x += control.size.width + spacing;
+      }
+      size = constraints.constrain(
+        Size(maxW.isFinite ? maxW : controlsW, rowH),
+      );
+      return;
+    }
+
+    // Wrap into multiple runs, keeping every control bounded by maxW.
+    var y = 0.0;
+    if (labelBox != null) {
+      labelBox.layout(loose, parentUsesSize: true);
+      (labelBox.parentData! as _StageBarParentData).offset = Offset.zero;
+      y = labelBox.size.height + (controls.isEmpty ? 0 : _runSpacing);
+    }
+
+    final runs = <List<RenderBox>>[];
+    final runWidths = <double>[];
+    for (final control in controls) {
+      final w = control.size.width;
+      if (runs.isEmpty ||
+          runWidths.last + spacing + w > maxW + precisionErrorTolerance) {
+        runs.add([control]);
+        runWidths.add(w);
+      } else {
+        runs.last.add(control);
+        runWidths[runWidths.length - 1] += spacing + w;
+      }
+    }
+
+    for (var r = 0; r < runs.length; r++) {
+      final run = runs[r];
+      final runW = runWidths[r];
+      var runH = 0.0;
+      for (final control in run) {
+        if (control.size.height > runH) runH = control.size.height;
+      }
+      var x = maxW.isFinite ? math.max(0.0, maxW - runW) : 0.0;
+      for (final control in run) {
+        (control.parentData! as _StageBarParentData).offset = Offset(
+          x,
+          y + (runH - control.size.height) / 2,
+        );
+        x += control.size.width + spacing;
+      }
+      y += runH + (r < runs.length - 1 ? _runSpacing : 0.0);
+    }
+
+    size = constraints.constrain(
+      Size(maxW.isFinite ? maxW : controlsW, math.max(_widget.minHeight, y)),
+    );
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    defaultPaint(context, offset);
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
 }

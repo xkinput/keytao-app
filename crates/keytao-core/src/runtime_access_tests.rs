@@ -1815,3 +1815,261 @@ fn numpad_decimal_keeps_ascii_period_instead_of_chinese_full_stop() {
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn panel_switch_tap_preserves_pending_app_request_until_applied() {
+    let Some((runtime, dir)) =
+        native_fixture("panel_switch_tap_preserves_pending_app_request_until_applied")
+    else {
+        return;
+    };
+    let primary_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let primary = std::fs::read_to_string(&primary_path).unwrap().replace(
+        "engine:\n",
+        "  - name: mars\n    reset: 1\n    states: [普通, 火星文]\n  - name: full_shape\n    reset: 0\n    states: [半角, 全角]\nengine:\n",
+    );
+    std::fs::write(&primary_path, &primary).unwrap();
+    let other_id = "other_schema";
+    std::fs::write(
+        dir.join(format!("{other_id}.schema.yaml")),
+        primary
+            .replace(smoke_fixture::SCHEMA_ID, other_id)
+            .replace("KeyTao Smoke", "Other Schema"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{other_id}.dict.yaml")),
+        std::fs::read_to_string(dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID)))
+            .unwrap()
+            .replace(smoke_fixture::SCHEMA_ID, other_id),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("default.custom.yaml"),
+        format!(
+            "patch:\n  schema_list:\n    - schema: {}\n    - schema: {other_id}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    runtime.reload().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    assert_eq!(
+        session.current_schema().unwrap().id,
+        smoke_fixture::SCHEMA_ID
+    );
+    assert!(session.get_option("mars"));
+
+    // App requests switching to `other_schema` with `mars: false`.
+    request_schema(&dir, other_id).unwrap();
+    schema_switch_request::merge(&dir, [("mars".into(), false)]).unwrap();
+
+    // Hold the read barrier (simulating another session busy / deferred apply)
+    // so `with_engine_access_inner` skips applying the pending App request.
+    let barrier = PROCESS_RIME.reload_barrier.read().unwrap();
+    session
+        .set_schema_switch_options(&[("full_shape".into(), true)])
+        .unwrap();
+
+    // The App's pending request must remain pending with its schema_id and
+    // newer option intact, plus the panel's tapped option merged in.
+    let pending = schema_switch_request::pending_for_process(&dir)
+        .unwrap()
+        .expect("pending App switch request must not be acknowledged by a panel tap");
+    assert_eq!(pending.schema_id.as_deref(), Some(other_id));
+    assert_eq!(pending.options.get("mars"), Some(&false));
+    assert_eq!(pending.options.get("full_shape"), Some(&true));
+
+    drop(barrier);
+    *lock_ignore_poison(&PROCESS_RIME.lua_retry_after) = None;
+
+    // Once the barrier is free and Lua retry window has passed, the next access
+    // applies both the App's schema & option and the panel's tapped option, and
+    // acknowledges the request.
+    assert_eq!(session.current_schema().unwrap().id, other_id);
+    assert!(!session.get_option("mars"));
+    assert!(session.get_option("full_shape"));
+    assert!(schema_switch_request::pending_for_process(&dir)
+        .unwrap()
+        .is_none());
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning() {
+    let Some((runtime, root)) =
+        native_fixture("f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning")
+    else {
+        return;
+    };
+    runtime.shutdown().unwrap();
+    std::fs::create_dir_all(root.join("runtime")).unwrap();
+    std::fs::write(
+        root.join(RuntimeDirs::MIGRATION_MARKER),
+        br#"{"version":1,"runtime_package":"first"}"#,
+    )
+    .unwrap();
+    let shared = crate::package_store::root(&root).join("cloud/first/files");
+    smoke_fixture::write(&shared).unwrap();
+    std::fs::write(
+        shared.join("default.yaml"),
+        format!(
+            "config_version: '1'\nswitcher:\n  caption: Schemas\n  hotkeys: [F4]\nmenu:\n  page_size: 20\nschema_list:\n  - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    let schema_path = shared.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let schema = std::fs::read_to_string(&schema_path).unwrap().replace(
+        "engine:\n",
+        concat!(
+            "  - options: [s2s, s2t, s2hk, s2tw]\n",
+            "    reset: 3\n",
+            "    states: [简体, 通繁, 港繁]\n",
+            "engine:\n",
+        ),
+    );
+    std::fs::write(&schema_path, schema).unwrap();
+    let user = root.join("runtime/first");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("default.custom.yaml"),
+        format!(
+            "patch:\n  schema_list:\n    - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    isolated_deploy::deploy_packages(
+        &root,
+        &root,
+        None,
+        &[isolated_deploy::PackageDeployTarget {
+            package_key: "first".into(),
+            package_name: "first".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }],
+        |_| {},
+    )
+    .unwrap();
+    runtime.switch_package("first").unwrap();
+    runtime.init_without_deploy().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    assert!(session.get_option("s2tw"));
+    assert!(!session.get_option("s2t"));
+
+    // Open KeyTao's F4 package menu, unfold switches, and choose 通繁 (s2t).
+    let pick_unfolded = |target: &str| {
+        let menu = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+        assert!(menu.state.is_package_switcher(), "{:?}", menu.state);
+        let fold_idx = menu
+            .state
+            .candidates
+            .iter()
+            .position(|c| c.text.contains("／"))
+            .expect("folded switches entry");
+        let mut page = session.select_candidate_on_page(fold_idx).unwrap();
+        loop {
+            if let Some(idx) = page.candidates.iter().position(|c| c.text.starts_with(target)) {
+                session.select_candidate_on_page(idx).unwrap();
+                return;
+            }
+            assert!(!page.is_last_page, "missing {target} in {:?}", page.candidates);
+            page = session.change_page(false).unwrap();
+        }
+    };
+    pick_unfolded("通繁");
+
+    // Unlabelled sibling s2tw MUST be turned off when s2t is chosen.
+    assert!(session.get_option("s2t"));
+    assert!(!session.get_option("s2tw"));
+    assert!(!session.get_option("s2s"));
+    assert!(!session.get_option("s2hk"));
+
+    // Normal context F4 choice is recorded in schema_switch_request.
+    let req = read_schema_switch_request(&root).unwrap();
+    assert_eq!(req.options.get("s2t"), Some(&true));
+    assert_eq!(req.options.get("s2tw"), Some(&false));
+
+    // Private window F4 choice is also a setting: recorded, visible to the App
+    // at once, and preserved after a restart.
+    session
+        .set_input_policy(InputContextPolicy::private())
+        .unwrap();
+    pick_unfolded("港繁");
+    assert!(session.get_option("s2hk"));
+    let req_after_private = read_schema_switch_request(&root).unwrap();
+    assert_eq!(req_after_private.options.get("s2hk"), Some(&true));
+    assert_eq!(req_after_private.options.get("s2t"), Some(&false));
+    let app_switches = list_schema_switches(&root).unwrap();
+    let radio = app_switches
+        .iter()
+        .find(|s| s.name == "s2s")
+        .expect("radio switch visible to App");
+    assert_eq!(radio.value, 2, "App must see private-window F4 choice at once");
+
+    drop(session);
+    runtime.reload_without_deploy().unwrap();
+    let reopened = runtime.create_session().unwrap();
+    assert!(reopened.get_option("s2hk"));
+    assert!(!reopened.get_option("s2t"));
+
+    drop(reopened);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn mobile_switch_publish_updates_live_file_for_non_reset_non_saved_switch() {
+    let Some((runtime, dir)) =
+        native_fixture("mobile_switch_publish_updates_live_file_for_non_reset_non_saved_switch")
+    else {
+        return;
+    };
+    let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let schema = std::fs::read_to_string(&path).unwrap().replace(
+        "engine:\n",
+        "  - name: char_priority\n    states: [词组先, 单字先]\nengine:\n",
+    );
+    std::fs::write(&path, schema).unwrap();
+    runtime.reload().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    // Publish initial live file at generation 0 with char_priority=false.
+    assert!(session.process_key_result(b'a'.into(), 0).is_some());
+    session.reset();
+    let before = list_schema_switches(&dir).unwrap();
+    assert_eq!(
+        before.iter().find(|s| s.name == "char_priority").unwrap().value,
+        0
+    );
+
+    // Mobile panel path publishes InputState::read(engine) to the live file
+    // immediately after recording; without that line, the live file stays at
+    // generation 0 while the request is at generation 1, so App falls back to 0.
+    // Use sensitive policy (composing=false) so desktop access.rs skips its own
+    // publish, mirroring a mobile private field where access.rs skips publish.
+    session.set_input_policy(InputContextPolicy::sensitive());
+    let updated =
+        session.set_schema_switch_options_with_publish(&[("char_priority".into(), true)], true);
+    assert!(updated.is_some());
+    let after = list_schema_switches(&dir).unwrap();
+    assert_eq!(
+        after.iter().find(|s| s.name == "char_priority").unwrap().value,
+        1,
+        "mobile publish line must update .keytao-live-switches.json for non-reset non-saved switch"
+    );
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(dir);
+}

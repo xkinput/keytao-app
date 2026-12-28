@@ -2730,22 +2730,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (optionName.isBlank() || action == null) return
         val enabled = action.toBooleanStrictOrNull()
         val state = if (enabled != null) {
-            if (optionName == "ascii_mode" && !usesEnglishSchema()) {
-                engine.setAsciiMode(enabled)
-            } else {
-                engine.setOption(optionName, enabled)
-            }
-        } else if (action.startsWith(rimeOptionChoicePrefix)) {
-            val previous = action.removePrefix(rimeOptionChoicePrefix)
-            if (previous.isNotEmpty() && previous != optionName) {
-                engine.setOption(previous, false) ?: run {
-                    showRimePanelError("无法更新 Rime 选项")
-                    return
-                }
-            }
-            engine.setOption(optionName, true)
+            engine.setSwitchOptions(listOf(optionName to enabled))
         } else {
-            return
+            val groupOptions = KeytaoRimeSwitchPanel.decodeRadioGroupAction(action) ?: return
+            val updates = KeytaoRimeSwitchPanel.buildRadioOptionUpdates(optionName, groupOptions)
+            if (updates.isEmpty()) return
+            engine.setSwitchOptions(updates)
         }
         if (state == null) {
             showRimePanelError("无法更新 Rime 选项")
@@ -4527,7 +4517,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         private const val hostBackspaceTimeoutMs = 300L
         private const val maxBackspaceGestureBatchCount = 96
         private const val recentCommittedUnitLimit = 2048
-        private const val rimeOptionChoicePrefix = "choice:"
     }
 
     private fun KeyCommand.requiresInstalledSchema(): Boolean {
