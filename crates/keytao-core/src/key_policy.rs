@@ -219,12 +219,20 @@ pub fn is_configured_schema_shortcut(sym: u32, mods: u32, state: &ImeState) -> b
             .any(|shortcut| shortcut.applies(state) && shortcut.matches_key(sym, mods))
 }
 
-pub fn is_configured_ai_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
+pub fn is_configured_voice_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
     !is_system_reserved_modifier(mods)
         && state
+            .voice_shortcut
+            .is_some_and(|shortcut| shortcut.matches_ai_key(sym, mods))
+}
+
+pub fn is_configured_ai_shortcut(sym: u32, mods: u32, state: &ImeState) -> bool {
+    !is_system_reserved_modifier(mods)
+        && (state
             .ai_shortcuts
             .iter()
             .any(|shortcut| shortcut.matches_ai_key(sym, mods))
+            || is_configured_voice_shortcut(sym, mods, state))
 }
 
 pub fn is_configured_modifier_tap(sym: u32, state: &ImeState) -> bool {

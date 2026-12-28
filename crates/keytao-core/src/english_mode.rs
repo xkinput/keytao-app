@@ -591,14 +591,14 @@ impl EnglishModeController {
         )
     }
 
-    pub fn match_ai_shortcut(
+    pub fn match_desktop_shortcut(
         &self,
         key: u32,
         mask: u32,
         schema_switcher_hotkeys: &[SchemaShortcut],
-    ) -> Option<crate::ai_shortcuts::AiShortcutAction> {
+    ) -> Option<crate::ai_shortcuts::DesktopShortcutMatch> {
         let blocked = self.blocked_ai_shortcuts(schema_switcher_hotkeys);
-        self.ai_shortcuts.match_key(key, mask, &blocked)
+        self.ai_shortcuts.match_desktop_key(key, mask, &blocked)
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState) {

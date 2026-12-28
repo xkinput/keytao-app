@@ -706,6 +706,8 @@ mod tests {
                 ai_shortcuts: Vec::new(),
                 ai_bindings: Vec::new(),
                 ai_action: None,
+                voice_shortcut: None,
+                voice_toggle: false,
                 modifier_taps: Vec::new(),
                 schema_id: "fake".into(),
                 schema_name: "Fake".into(),

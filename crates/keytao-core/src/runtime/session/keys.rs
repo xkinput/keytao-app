@@ -190,15 +190,50 @@ impl ImeRuntimeSession {
             if !ime_host || !policy.composing {
                 return None;
             }
-            let action = mode.match_ai_shortcut(key, mask, engine.switcher_hotkeys())?;
-            lock_ignore_poison(&self.pending).armed_modifier_tap = None;
+            let matched = mode.match_desktop_shortcut(key, mask, engine.switcher_hotkeys())?;
+            {
+                let mut pending = lock_ignore_poison(&self.pending);
+                pending.armed_modifier_tap = None;
+                if !is_repeat && matched == ai_shortcuts::DesktopShortcutMatch::Voice {
+                    pending.package_menu = None;
+                    pending.prediction.overlay = None;
+                    pending.prediction.armed = None;
+                }
+            }
             // Disarm any armed solo-Shift/modifier tap in librime / libjd /
             // inline_ascii without mutating composition or committing text.
             let _ = engine.process_key_result(key_policy::XK_VOID_SYMBOL, disarm_mask);
-            let mut state = engine.state();
+            let mut state = match matched {
+                ai_shortcuts::DesktopShortcutMatch::Voice if !is_repeat && engine.is_composing() => {
+                    let raw = engine.raw_input().filter(|raw| !raw.is_empty());
+                    let mut committed_state = engine.commit_composition();
+                    if engine.is_composing() {
+                        let first = committed_state.committed.take();
+                        committed_state = engine.commit_raw_input();
+                        if let Some(mut text) = first {
+                            if let Some(rest) = committed_state.committed.take() {
+                                text.push_str(&rest);
+                            }
+                            committed_state.committed = Some(text);
+                        }
+                    }
+                    if committed_state.committed.is_none() {
+                        committed_state.committed = raw;
+                    }
+                    committed_state
+                }
+                _ => engine.state(),
+            };
             mode.apply_to_state(&mut state);
             if !is_repeat {
-                state.ai_action = Some(action);
+                match matched {
+                    ai_shortcuts::DesktopShortcutMatch::Ai(action) => {
+                        state.ai_action = Some(action);
+                    }
+                    ai_shortcuts::DesktopShortcutMatch::Voice => {
+                        state.voice_toggle = true;
+                    }
+                }
             }
             Some(KeyProcessResult {
                 state,

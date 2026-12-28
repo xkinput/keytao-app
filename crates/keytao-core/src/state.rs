@@ -60,6 +60,12 @@ pub struct ImeState {
     /// AI action triggered by this key press, absent in ordinary snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_action: Option<ai_shortcuts::AiShortcutAction>,
+    /// Active desktop voice input shortcut (Windows and Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_shortcut: Option<SchemaShortcut>,
+    /// Voice input toggle triggered by this key press, absent in ordinary snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_toggle: bool,
     /// Configured Control and Alt keysyms that may switch mode on a solo tap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifier_taps: Vec<u32>,
@@ -904,6 +910,8 @@ impl ImeState {
             ai_shortcuts: Vec::new(),
             ai_bindings: Vec::new(),
             ai_action: None,
+            voice_shortcut: None,
+            voice_toggle: false,
             modifier_taps: Vec::new(),
             schema_id: String::new(),
             schema_name: String::new(),

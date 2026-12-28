@@ -106,6 +106,8 @@ fn extract_state(engine: &RimeBackend, committed: Option<String>) -> ImeState {
         ai_shortcuts: Vec::new(),
         ai_bindings: Vec::new(),
         ai_action: None,
+        voice_shortcut: None,
+        voice_toggle: false,
         modifier_taps,
         schema_id,
         schema_name,
