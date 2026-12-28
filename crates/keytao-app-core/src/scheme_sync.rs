@@ -367,31 +367,31 @@ fn sanitize_profile_settings(input: &Value) -> Value {
     // receiving device's theme or style; keep only local UI behavior flags.
     // Current built-in themes carry only theme_id + color_scheme + local behavior flags,
     // never theme-owned look fields.
-    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut) {
-        if let Some(id) = ui.get("theme_id").and_then(Value::as_str).map(str::to_owned) {
-            if keytao_theme::theme_store::is_retired_built_in_theme(&id) {
-                for key in [
-                    "theme_id",
-                    "accent_color",
-                    "corner_radius",
-                    "background_color",
-                    "orientation",
-                    "font_size",
-                    "style_choices_only",
-                ] {
-                    ui.remove(key);
-                }
-            } else if id.starts_with("keytao.") {
-                for key in [
-                    "accent_color",
-                    "corner_radius",
-                    "background_color",
-                    "orientation",
-                    "font_size",
-                    "style_choices_only",
-                ] {
-                    ui.remove(key);
-                }
+    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut)
+        && let Some(id) = ui.get("theme_id").and_then(Value::as_str).map(str::to_owned)
+    {
+        if keytao_theme::theme_store::is_retired_built_in_theme(&id) {
+            for key in [
+                "theme_id",
+                "accent_color",
+                "corner_radius",
+                "background_color",
+                "orientation",
+                "font_size",
+                "style_choices_only",
+            ] {
+                ui.remove(key);
+            }
+        } else if id.starts_with("keytao.") {
+            for key in [
+                "accent_color",
+                "corner_radius",
+                "background_color",
+                "orientation",
+                "font_size",
+                "style_choices_only",
+            ] {
+                ui.remove(key);
             }
         }
     }

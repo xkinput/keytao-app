@@ -6481,7 +6481,7 @@ pub(crate) mod tests {
                     _ => path.iter().map(String::as_str).collect(),
                 };
                 assert!(
-                    allowed.iter().any(|&entry| entry == normalized.as_slice()),
+                    allowed.contains(&normalized.as_slice()),
                     "{theme_id} {label} changed path outside {control:?} table: {}",
                     path.join(".")
                 );
