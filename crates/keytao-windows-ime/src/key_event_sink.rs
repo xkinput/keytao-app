@@ -443,6 +443,8 @@ fn handle_key_left_to_application(
         };
         let had_anchor = st.shown_correction_anchor.take().is_some();
         st.pending_accessible_correction = None;
+        st.prediction_poll_ticks = 0;
+        st.prediction_context = None;
         let standalone_prediction = st.ime_state.as_ref().is_some_and(|ime| {
             ime.preedit.is_empty() && (ime.prediction || ime.prediction_loading)
         });
@@ -460,8 +462,6 @@ fn handle_key_left_to_application(
         };
         if standalone_prediction {
             st.ime_state = None;
-            st.prediction_poll_ticks = 0;
-            st.prediction_context = None;
         } else if let Some(ime) = st.ime_state.as_mut() {
             if let Some(cloud_start) = ime.cloud_start.take() {
                 ime.candidates.truncate(cloud_start);
@@ -3481,41 +3481,6 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
     keep_alive
 }
 
-fn dismiss_idle_prediction_loading(shared_state: &SharedState) {
-    let hide_loading_only = {
-        let Ok(mut st) = shared_state.try_borrow_mut() else {
-            return;
-        };
-        if st.prediction_poll_ticks == 0
-            && !st
-                .ime_state
-                .as_ref()
-                .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime))
-        {
-            return;
-        }
-        st.prediction_poll_ticks = 0;
-        st.prediction_context = None;
-        let loading_only = st
-            .ime_state
-            .as_ref()
-            .is_some_and(|ime| ime.prediction_loading && !has_visible_state(ime));
-        if loading_only {
-            if let Some(ime) = st.ime_state.as_mut() {
-                ime.prediction_loading = false;
-            }
-            st.panel_context = None;
-        }
-        loading_only
-    };
-    let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
-        win.disarm_prediction_poll();
-        if hide_loading_only {
-            win.hide();
-        }
-    });
-}
-
 /// Re-run the caret query for the context the panel is anchored to.
 ///
 /// Hosts that answered `TF_E_NOLAYOUT` earlier call `OnLayoutChange` once the
@@ -4480,11 +4445,6 @@ impl KeyEventSink_Impl {
             && !chord_key
             && !should_eat_key(vk, composing, mods)
         {
-            if !composing
-                && unsafe { GetMessageExtraInfo().0 as usize } != KEYTAO_SYNTHETIC_INPUT_TAG
-            {
-                dismiss_idle_prediction_loading(&state);
-            }
             return Ok(false);
         }
         if input_is_blocked(&state, pic) {

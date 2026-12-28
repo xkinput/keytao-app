@@ -17,8 +17,9 @@ struct Snapshot {
     text: String,
     cursor: usize,
     /// True when updated in place by `apply_commit` rather than read directly
-    /// from the client. Good enough to verify an inline correction across
-    /// prediction/echo arrival order, but never used by `take_delete`.
+    /// from the client. Good enough to keep an inline correction card visible
+    /// across prediction/echo arrival order, but never used to delete text
+    /// (`allows_inline_replacement` and `take_delete` both require a real echo).
     expected: bool,
 }
 
@@ -157,12 +158,15 @@ impl SurroundingText {
     }
 
     /// Re-check right before deleting surrounding text to accept a correction.
-    /// Returns true ONLY when `replace_original` is non-empty and the host's
-    /// surrounding text immediately before a collapsed caret affirmatively ends
-    /// with it (`Some(true)`). Missing, invalid, selected, or dropped snapshots
-    /// return false.
+    /// Returns true ONLY when `replace_original` is non-empty and a real
+    /// (non-`expected`) surrounding-text snapshot from the host affirmatively
+    /// ends with it immediately before a collapsed caret (`Some(true)`).
+    /// Expected, missing, invalid, selected, or dropped snapshots return false.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn allows_inline_replacement(&self, replace_original: Option<&str>) -> bool {
+        if self.current.as_ref().is_some_and(|s| s.expected) {
+            return false;
+        }
         let Some(orig) = replace_original.filter(|s| !s.is_empty()) else {
             return false;
         };
@@ -408,23 +412,55 @@ mod tests {
         // Normal commit updates real snapshot in place and marks it expected.
         let mut state = snapshot("今天尾部", 6); // caret between "今天" and "尾部"
         state.apply_commit("", "格试文本");
-        assert!(state.allows_inline_replacement(Some("格试文本")));
-        assert!(state.allows_inline_replacement(Some("今天格试文本")));
-        // take_delete never uses an expected snapshot.
+        assert_eq!(state.matches_before_cursor("格试文本"), Some(true));
+        assert_eq!(state.matches_before_cursor("今天格试文本"), Some(true));
+        assert!(!state.is_stale_replacement(Some("格试"), Some("格试文本")));
+        // Accepting/deleting never uses an expected snapshot.
+        assert!(!state.allows_inline_replacement(Some("格试文本")));
+        assert!(!state.allows_inline_replacement(Some("今天格试文本")));
         assert_eq!(state.take_delete(true), None);
         assert_eq!(state.take_delete(false), None);
 
         // Correction commit removes deleted suffix before inserting replacement.
         state.apply_commit("试文本", "式文本");
-        assert!(state.allows_inline_replacement(Some("今天格式文本")));
+        assert_eq!(state.matches_before_cursor("今天格式文本"), Some(true));
+        assert_eq!(state.matches_before_cursor("格试文本"), Some(false));
+        assert!(!state.allows_inline_replacement(Some("今天格式文本")));
         assert!(!state.allows_inline_replacement(Some("格试文本")));
         assert_eq!(state.take_delete(true), None);
 
-        // A real snapshot replaces the expected one and re-enables take_delete.
+        // A real snapshot replaces the expected one and re-enables replacement and take_delete.
         state.stage("今天格式文本尾部".into(), 18, 18);
         assert!(state.done());
         assert!(state.allows_inline_replacement(Some("今天格式文本")));
         assert_eq!(state.take_delete(true), Some((3, 0)));
+    }
+
+    #[test]
+    fn unconfirmed_or_mismatched_echo_forbids_inline_replacement_until_matching_echo() {
+        // Commit without real echo: card may be shown, accepting is refused.
+        let mut state = snapshot("前缀", 6);
+        state.apply_commit("", "格试文本");
+        assert!(!state.is_stale_replacement(Some("格试"), Some("格试文本")));
+        assert!(!state.allows_inline_replacement(Some("格试文本")));
+
+        // Truncated echo refuses replacement and marks correction stale.
+        state.stage("前缀格试".into(), 12, 12);
+        assert!(state.done());
+        assert!(state.is_stale_replacement(Some("格试"), Some("格试文本")));
+        assert!(!state.allows_inline_replacement(Some("格试文本")));
+
+        // Auto-completed echo refuses replacement and marks correction stale.
+        state.stage("前缀格试文本。".into(), 21, 21);
+        assert!(state.done());
+        assert!(state.is_stale_replacement(Some("格试"), Some("格试文本")));
+        assert!(!state.allows_inline_replacement(Some("格试文本")));
+
+        // Matching real echo permits replacement.
+        state.stage("前缀格试文本".into(), 18, 18);
+        assert!(state.done());
+        assert!(!state.is_stale_replacement(Some("格试"), Some("格试文本")));
+        assert!(state.allows_inline_replacement(Some("格试文本")));
     }
 
     #[test]

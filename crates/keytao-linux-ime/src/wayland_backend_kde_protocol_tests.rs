@@ -617,7 +617,8 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
         );
     }
 
-    // 2. Order B (prediction before echo) on KDE: works through expected snapshot.
+    // 2. Order B (prediction before echo) on KDE: expected snapshot shows card,
+    // real echo permits accepting.
     send_surr(&mut compositor, "");
     commit_and_wait(&mut compositor);
     {
@@ -628,6 +629,7 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
         compositor.app.session.peek_state().prediction,
         "KDE Order B: expected snapshot must allow showing correction before echo"
     );
+    send_surr(&mut compositor, "甲");
     compositor.requests();
     {
         let qh = compositor.queue.handle();
@@ -638,7 +640,7 @@ fn kde_forwarded_key_and_arrival_orders_and_click() {
     let reqs = compositor.requests();
     assert!(
         reqs.iter().any(|&(id, op)| id == context_id && op == 5),
-        "KDE Order B: Tab must delete surrounding text for verified correction, got {reqs:?}"
+        "KDE Order B: Tab must delete surrounding text after matching real echo, got {reqs:?}"
     );
 
     // 3. Order A (echo before prediction) + click (new surrounding text) on KDE.

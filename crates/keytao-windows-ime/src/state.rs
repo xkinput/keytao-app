@@ -2574,7 +2574,6 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
         st.last_shown_caret_source = None;
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
-        st.prediction_gate.clear();
         st.layout_reposition_pending = false;
         st.caret_retry_armed = false;
         st.caret_retry_active = false;

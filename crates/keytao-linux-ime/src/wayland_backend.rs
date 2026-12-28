@@ -2228,7 +2228,8 @@ xkb_keymap {
         };
 
         // 1. PROBE v2_order_b: initial SurroundingText("", 0, 0), commit "格试文本",
-        // prediction arrives BEFORE client echoes SurroundingText.
+        // prediction arrives BEFORE client echoes SurroundingText. The card is shown
+        // on the expected snapshot, and accepting succeeds once the matching real echo arrives.
         comp.send_surrounding_done("", 0, 0);
         commit_and_wait(&mut comp);
         {
@@ -2237,8 +2238,9 @@ xkb_keymap {
         }
         assert!(
             comp.app.session.peek_state().prediction,
-            "v2_order_b: expected snapshot must verify correction when prediction arrives before client echo"
+            "v2_order_b: expected snapshot must keep correction card visible before client echo"
         );
+        comp.send_surrounding_done("格试文本", 12, 12);
         comp.requests();
         {
             let qh = comp.queue.handle();
@@ -2248,7 +2250,7 @@ xkb_keymap {
         let reqs = comp.requests();
         assert!(
             reqs.iter().any(|&(id, op)| id == im_id && op == 2),
-            "v2_order_b: Tab must accept verified correction, got reqs={reqs:?}"
+            "v2_order_b: Tab must accept correction after matching real echo, got reqs={reqs:?}"
         );
 
         // 2. PROBE v2_order_a_bare_done: echo before prediction + bare Done must keep card.
@@ -2363,5 +2365,101 @@ xkb_keymap {
         }
         let reqs = comp.requests();
         assert!(!reqs.iter().any(|&(id, op)| id == im_id && op == 2));
+    }
+
+    #[test]
+    fn v2_unconfirmed_or_mismatched_echo_never_replaces_until_matching_echo() {
+        use wayland_client::Proxy;
+        let mut comp = V2Compositor::new(vec![keytao_core::PredictionItem {
+            text: "格式".into(),
+            kind: keytao_core::PredictionKind::Correction,
+            replace: Some("格试".into()),
+            delete_chars: Some(4),
+            commit_text: Some("格式文本".into()),
+        }]);
+        let im_id = comp.im.id().protocol_id();
+        let theme = super::ResolvedImeTheme::default();
+        comp.send_activate_done();
+
+        let commit_and_show_prediction = |comp: &mut V2Compositor| {
+            comp.send_surrounding_done("前缀", 6, 6);
+            let _ = comp.app.session.process_key_result(b'a' as u32, 0);
+            let _ = comp.app.session.process_key_result(b'a' as u32, 0);
+            let commit = comp.app.session.select_candidate_on_page(0).unwrap();
+            assert_eq!(commit.committed.as_deref(), Some("格试文本"));
+            comp.app.apply_state_to_input_method(&commit, &theme);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !comp.app.session.peek_state().prediction {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for correction overlay");
+                let _ = comp.arrivals.recv_timeout(rem);
+            }
+            let qh = comp.queue.handle();
+            comp.app.handle_prediction(&qh);
+            assert!(
+                comp.app.session.peek_state().prediction,
+                "card must be shown on expected snapshot before real echo"
+            );
+        };
+
+        // 1. No real echo yet -> accepting deletes nothing and inserts nothing.
+        commit_and_show_prediction(&mut comp);
+        comp.requests();
+        {
+            let qh = comp.queue.handle();
+            comp.app
+                .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh);
+        }
+        let reqs = comp.requests();
+        assert!(
+            !reqs.iter().any(|&(id, op)| id == im_id && (op == 0 || op == 2)),
+            "unconfirmed expected snapshot must delete nothing and insert nothing, got reqs={reqs:?}"
+        );
+
+        // 2. Truncated or auto-completed echo -> card is pruned and accepting
+        // (via click or direct apply) deletes nothing and inserts nothing.
+        for (label, echoed, cursor) in [
+            ("truncated", "前缀格试", 12u32),
+            ("auto-completed", "前缀格试文本。", 21u32),
+        ] {
+            commit_and_show_prediction(&mut comp);
+            comp.send_surrounding_done(echoed, cursor, cursor);
+            assert!(
+                !comp.app.session.peek_state().prediction,
+                "{label} echo must prune stale correction"
+            );
+            comp.requests();
+            {
+                let qh = comp.queue.handle();
+                comp.app
+                    .handle_panel_click(super::PanelClick::Candidate(0), &qh);
+            }
+            let mut accept = keytao_core::ImeState::empty();
+            accept.delete_before = 4;
+            accept.replace_original = Some("格试文本".into());
+            accept.committed = Some("格式文本".into());
+            comp.app.apply_state_to_input_method(&accept, &theme);
+            let reqs = comp.requests();
+            assert!(
+                !reqs.iter().any(|&(id, op)| id == im_id && (op == 0 || op == 2)),
+                "{label} echo must delete nothing and insert nothing, got reqs={reqs:?}"
+            );
+        }
+
+        // 3. Matching real echo -> accepted (deletes wrong suffix and inserts replacement).
+        commit_and_show_prediction(&mut comp);
+        comp.send_surrounding_done("前缀格试文本", 18, 18);
+        comp.requests();
+        {
+            let qh = comp.queue.handle();
+            comp.app
+                .handle_key_event(15, super::wl_keyboard::KeyState::Pressed, &qh);
+        }
+        let reqs = comp.requests();
+        assert!(
+            reqs.iter().any(|&(id, op)| id == im_id && op == 2)
+                && reqs.iter().any(|&(id, op)| id == im_id && op == 0),
+            "matching real echo must delete and commit replacement, got reqs={reqs:?}"
+        );
     }
 }

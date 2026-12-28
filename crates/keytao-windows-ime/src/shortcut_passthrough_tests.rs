@@ -753,11 +753,7 @@ fn on_test_key_down_declined_keys_end_correction_and_keep_lone_modifiers() {
                 key.0
             );
             assert!(
-                !state
-                    .borrow()
-                    .ime_state
-                    .as_ref()
-                    .is_some_and(|ime| ime.prediction || ime.prediction_loading),
+                state.borrow().ime_state.is_none(),
                 "vk {} must clear standalone prediction_loading state",
                 key.0
             );
@@ -949,11 +945,7 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
                 "{label}: late prediction arriving after app key must not be shown"
             );
             assert!(
-                !state
-                    .borrow()
-                    .ime_state
-                    .as_ref()
-                    .is_some_and(|ime| ime.prediction || ime.prediction_loading),
+                state.borrow().ime_state.is_none(),
                 "{label}: pending prediction UI must be cleared"
             );
         }
@@ -991,6 +983,177 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
             0,
             "plain English typing must send zero key_left_to_application messages"
         );
+
+        // After a commit (ticks armed, no prediction and no loading yet):
+        // Ctrl+A, Ctrl+Z, Ctrl+V, plain English 'a', BackSpace, Left must disarm
+        // polling and drop prediction_context, so a late prediction is never shown
+        // even when the session cannot deliver key_left_to_application.
+        struct UndeliveredPredictionBackend {
+            overlay: Mutex<Option<ImeState>>,
+            state_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ImeEngineBackend for UndeliveredPredictionBackend {
+            fn build(&self) -> std::result::Result<EngineHandle, String> {
+                Ok(EngineHandle {
+                    schema_id: "keytao".into(),
+                })
+            }
+            fn reload_needed(&self) -> bool {
+                false
+            }
+            fn drop_session(&self) {}
+            fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
+                None
+            }
+            fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+                None
+            }
+            fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+                None
+            }
+            fn select_candidate_on_page(&self, _: usize) -> Option<ImeState> {
+                None
+            }
+            fn change_page(&self, _: bool) -> Option<ImeState> {
+                None
+            }
+            fn reset(&self) -> Option<ImeState> {
+                Some(ImeState::empty())
+            }
+            fn key_left_to_application(&self, _: u32, _: u32) {
+                // Simulate busy pipe try_lock() or protocol-5 server: server never sees it.
+            }
+            fn state(&self) -> ImeState {
+                self.state_calls.fetch_add(1, Ordering::AcqRel);
+                self.overlay
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(ImeState::empty)
+            }
+            fn set_input_policy(&self, _: keytao_core::InputContextPolicy) -> Option<ImeState> {
+                Some(ImeState::empty())
+            }
+            fn set_context_ascii_mode(&self, _: Option<bool>) -> Option<ImeState> {
+                Some(ImeState::empty())
+            }
+            fn set_english_mode(&self, _: bool) -> std::result::Result<ImeState, String> {
+                Ok(ImeState::empty())
+            }
+        }
+
+        for (label, key, mods, ascii_mode) in [
+            ("Ctrl+A", VK_A, RIME_MOD_CONTROL, false),
+            ("Ctrl+Z", VK_Z, RIME_MOD_CONTROL, false),
+            ("Ctrl+V", VK_V, RIME_MOD_CONTROL, false),
+            ("plain English a", VK_A, 0, true),
+            ("BackSpace", VK_BACK, 0, false),
+            ("Left", VK_LEFT, 0, false),
+        ] {
+            keyboard.set(key, mods);
+            let backend = Arc::new(UndeliveredPredictionBackend {
+                overlay: Mutex::new(None),
+                state_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut ime = ImeState::empty();
+            ime.ascii_mode = ascii_mode;
+            let (state, sink) = state_and_sink(ime);
+            {
+                let mut st = state.borrow_mut();
+                st.adopt_input_context(&context);
+                st.runtime = Some(backend.clone());
+                st.session = Some(EngineHandle {
+                    schema_id: "keytao".into(),
+                });
+                st.prediction_gate.mark_possible();
+                st.prediction_poll_ticks = 140;
+                st.prediction_context = Some(context.clone());
+            }
+            let lparam = LPARAM(0x001E0001);
+            let eaten_test = unsafe { sink.OnTestKeyDown(&context, WPARAM(key.0.into()), lparam) }
+                .unwrap()
+                .as_bool();
+            let eaten_down = unsafe { sink.OnKeyDown(&context, WPARAM(key.0.into()), lparam) }
+                .unwrap()
+                .as_bool();
+            assert!(!eaten_test, "{label}: OnTestKeyDown must pass through");
+            assert!(!eaten_down, "{label}: OnKeyDown must pass through");
+            assert_eq!(
+                state.borrow().prediction_poll_ticks,
+                0,
+                "{label}: prediction_poll_ticks must be cleared"
+            );
+            assert!(
+                state.borrow().prediction_context.is_none(),
+                "{label}: prediction_context must be cleared"
+            );
+
+            // Late prediction arrives on the server anyway; polling must stop immediately and never show it.
+            *backend.overlay.lock().unwrap() = Some(make_late_prediction());
+            assert!(
+                !super::poll_cloud_prediction(&state),
+                "{label}: poll timer must terminate immediately"
+            );
+            assert_eq!(
+                backend.state_calls.load(Ordering::Acquire),
+                0,
+                "{label}: poll must not query server once disarmed"
+            );
+            assert!(
+                !state
+                    .borrow()
+                    .ime_state
+                    .as_ref()
+                    .is_some_and(|ime| ime.prediction || ime.prediction_loading),
+                "{label}: late prediction must not be shown"
+            );
+            assert!(
+                state.borrow().pending_window_update.is_none(),
+                "{label}: late prediction must not queue UI update"
+            );
+        }
+
+        // BackSpace going ONLY through OnKeyDown (including after hide_candidate_window)
+        // still sends key_left_to_application once and clears poll state.
+        for hide_first in [false, true] {
+            keyboard.set(VK_BACK, 0);
+            let backend = RecordingPredictionBackend::new();
+            let (state, sink) = state_and_sink(ImeState::empty());
+            {
+                let mut st = state.borrow_mut();
+                st.adopt_input_context(&context);
+                st.runtime = Some(backend.clone());
+                st.session = Some(EngineHandle {
+                    schema_id: "keytao".into(),
+                });
+                st.prediction_gate.mark_possible();
+                st.prediction_poll_ticks = 140;
+                st.prediction_context = Some(context.clone());
+            }
+            if hide_first {
+                crate::state::hide_candidate_window(&state);
+            }
+            let eaten_down =
+                unsafe { sink.OnKeyDown(&context, WPARAM(VK_BACK.0.into()), LPARAM(0x000E0001)) }
+                    .unwrap()
+                    .as_bool();
+            assert!(!eaten_down, "OnKeyDown-only BackSpace must pass through");
+            assert_eq!(
+                backend.calls.lock().unwrap().as_slice(),
+                &[(0xff08, 0)],
+                "OnKeyDown-only BackSpace (hide_first={hide_first}) must notify once"
+            );
+            assert_eq!(
+                state.borrow().prediction_poll_ticks,
+                0,
+                "OnKeyDown-only BackSpace must clear prediction_poll_ticks"
+            );
+            assert!(
+                state.borrow().prediction_context.is_none(),
+                "OnKeyDown-only BackSpace must clear prediction_context"
+            );
+        }
     })
     .join()
     .unwrap();

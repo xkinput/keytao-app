@@ -1814,7 +1814,17 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for IBus Order B prediction");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Expected snapshot verifies correction in Order B -> Tab accepts & deletes!
+        // Expected snapshot keeps card visible in Order B; real echo then permits Tab accept & delete.
+        client
+            .call_method(
+                Some(service),
+                &path,
+                Some("org.freedesktop.IBus.InputContext"),
+                "SetSurroundingText",
+                &(ibus_text_variant("格试文本"), 4u32, 4u32),
+            )
+            .await
+            .unwrap();
         let tab_accepted: bool = client
             .call_method(
                 Some(service),
