@@ -161,6 +161,7 @@ class FakeCore implements RustLibApi {
     availableSize: BigInt.from(254208320),
   );
   Completer<SpeechModelStatusDto>? speechModelDownloadGate;
+  Completer<void>? speechModelRemoteGate;
   void Function()? onCancelSpeechModelDownload;
   void Function(String action, String key)? onSetDesktopAiShortcut;
   void Function(String key)? onSetDesktopVoiceHotkey;
@@ -572,7 +573,9 @@ class FakeCore implements RustLibApi {
     required bool checkRemote,
   }) async {
     calls.add('speechModelStatus:$checkRemote');
-    return speechModelStatus;
+    final status = speechModelStatus;
+    if (checkRemote) await speechModelRemoteGate?.future;
+    return status;
   }
 
   @override

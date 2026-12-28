@@ -3277,9 +3277,8 @@ class AppController extends ChangeNotifier {
           final status = await android.voiceInputStatus();
           if (revision == _voiceInputRevision) voiceInput = status;
         }),
-        read(() async {
-          await _readSpeechModel(checkRemote: true);
-        }),
+        if (speechModel == null)
+          read(_readLocalSpeechModel),
       ]);
       if (storageReady && _androidStartupMigrationPending) {
         if (_resumeRefreshInFlight) {
@@ -3391,10 +3390,8 @@ class AppController extends ChangeNotifier {
         read(() async {
           _applyDesktopVoiceSettings(await core.getDesktopVoiceSettings());
         }),
-        if (supportsDesktopVoice)
-          read(() async {
-            await _readSpeechModel(checkRemote: true);
-          }),
+        if (supportsDesktopVoice && speechModel == null)
+          read(_readLocalSpeechModel),
       ],
     ]);
     if (!isAndroid || storageReady) {
@@ -3413,6 +3410,8 @@ class AppController extends ChangeNotifier {
       }
     }
     if (refreshPreview) unawaited(refreshCandidatePreview());
+    // The server may be slow or out of reach: nothing waits for its answer.
+    if (isAndroid || supportsDesktopVoice) unawaited(refreshSpeechModelStatus());
   }
 
   Future<void> retryStartup() async {
@@ -7432,7 +7431,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> refreshVoiceInputStatus() => _runVoiceInputAction(() async {
     voiceInput = await android.voiceInputStatus();
-    await _readSpeechModel(checkRemote: true);
+    unawaited(refreshSpeechModelStatus());
   });
 
   Future<bool> setVoiceInputEnabled(bool enabled) => _runVoiceInputAction(() async {
@@ -7450,17 +7449,27 @@ class AppController extends ChangeNotifier {
   Future<bool> openVoiceModelSettings() =>
       _runVoiceInputAction(android.openVoiceModelSettings);
 
-  Future<void> _readSpeechModel({bool checkRemote = true}) async {
+  Future<void> _readLocalSpeechModel() async {
     try {
-      speechModel = await core.speechModelStatus(checkRemote: checkRemote);
+      speechModel = await core.speechModelStatus(checkRemote: false);
     } catch (_) {
-      // Offline or uninitialized core: keep previous status without blocking.
+      // Uninitialized core: keep the previous status.
     }
   }
 
-  Future<void> refreshSpeechModelStatus({bool checkRemote = true}) async {
+  /// Also asks our server for a newer model. The answer may take long.
+  Future<void> refreshSpeechModelStatus() async {
     if (_disposed) return;
-    await _readSpeechModel(checkRemote: checkRemote);
+    final before = speechModel;
+    final core.SpeechModelStatusDto status;
+    try {
+      status = await core.speechModelStatus(checkRemote: true);
+    } catch (_) {
+      return;
+    }
+    // A download or removal in the meantime knows better than a late answer.
+    if (_disposed || speechModelBusy || !identical(before, speechModel)) return;
+    speechModel = status;
     _changed();
   }
 
@@ -7495,7 +7504,7 @@ class AppController extends ChangeNotifier {
       if (!text.contains('已取消')) {
         speechModelError = text;
       }
-      await _readSpeechModel(checkRemote: false);
+      await _readLocalSpeechModel();
       return false;
     } finally {
       speechModelBusy = false;

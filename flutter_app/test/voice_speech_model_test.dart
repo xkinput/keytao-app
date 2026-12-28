@@ -296,4 +296,27 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+
+  test('a silent server delays no refresh and its late answer changes nothing', () async {
+    final (c, api, _) = _createAndroidVoice(
+      speechModel: _model('ready', installed: true),
+    );
+    final gate = api.speechModelRemoteGate = Completer<void>();
+
+    expect(
+      await c.refreshState().timeout(const Duration(seconds: 5)),
+      isTrue,
+    );
+    expect(api.calls, contains('speechModelStatus:true'));
+    expect(
+      await c.refreshVoiceInputStatus().timeout(const Duration(seconds: 5)),
+      isTrue,
+    );
+
+    expect(await c.deleteSpeechModel(), isTrue);
+    expect(c.speechModel?.installed, isFalse);
+    gate.complete();
+    await pumpEventQueue();
+    expect(c.speechModel?.installed, isFalse);
+  });
 }
