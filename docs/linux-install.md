@@ -78,7 +78,7 @@ cp result/etc/xdg/autostart/keytao-ime.desktop "${XDG_CONFIG_HOME:-$HOME/.config
 
 更新时，先更新仓库 checkout（NixOS flake 用户更新 `keytao-app` input），然后重新构建、更新 Nix profile 或执行 `nixos-rebuild switch`。手动复制的自启动项也需重复制，以更新其中的 store 路径。
 
-维护者发布后更新 `flake.nix` 的流程见 [README 发版流程](../README.md#发版流程)。
+维护者发布后更新 `flake.nix` 的流程见 [发版流程](development.md#发版流程)。
 
 仅需从源码构建输入法守护进程时，仍可使用独立包（不含 Flutter App）：
 
