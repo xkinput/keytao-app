@@ -30,18 +30,6 @@ const _editableGradients = {
   'mobile.keyboard.key.backgroundGradient',
 };
 
-/// Which appearances in [source] carry a weight override.
-List<String> themeWeightOverrideTargets(Object? source) => [
-  for (final target in const ['light', 'dark'])
-    if (jsonAt(source, '$target.common.font.weight') != null ||
-        jsonAt(source, '$target.mobile.keyboard.key.fontWeight') != null)
-      target,
-];
-
-/// Whether an editor snapshot carries a weight override in either appearance.
-bool hasThemeWeightOverride(Object? snapshot) =>
-    themeWeightOverrideTargets(jsonAt(snapshot, 'source')).isNotEmpty;
-
 /// Writes [value] into the light or dark layer of [source], as the core does.
 /// Null takes the value out of this layer and out of the common one, with the
 /// parts that are empty then: an empty part is not the same as none.

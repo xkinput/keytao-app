@@ -127,17 +127,26 @@ class AccentPicker extends StatelessWidget {
     this.onPreview,
     this.background = false,
     this.onChanged,
+    this.selected,
     this.hasOverride,
   });
   final AppController controller;
   final ValueChanged<String>? onPreview;
   final bool background;
   final Future<void> Function(String)? onChanged;
+  final String? selected;
   final bool? hasOverride;
 
-  String get _selected => background
-      ? controller.uiSettings!.backgroundColor
-      : controller.uiSettings!.accentColor;
+  String? get _override =>
+      hasOverride == false
+          ? null
+          : selected ??
+                (background
+                    ? controller.themeAdjustments.backgroundColor
+                    : controller.themeAdjustments.accentColor);
+
+  String get _selected =>
+      _override ?? (background ? '' : controller.uiSettings!.accentColor);
   String get _name => background ? '背景色' : AppStrings.accentColor;
   String get _chooseLabel =>
       background ? '选择背景色' : AppStrings.chooseAccentColor;
@@ -148,11 +157,10 @@ class AccentPicker extends StatelessWidget {
       await change(value);
       return;
     }
-    final saved = await (background
-        ? controller.saveUi(backgroundColor: value)
-        : value.isEmpty
-        ? controller.resetAccentColor()
-        : controller.saveUi(accentColor: value));
+    final saved = await controller.setThemeAdjustment(
+      background ? 'backgroundColor' : 'accentColor',
+      value.isEmpty ? null : value,
+    );
     if (!saved) onPreview?.call(_selected);
   }
 
@@ -239,10 +247,7 @@ class AccentPicker extends StatelessWidget {
       ),
     );
     final effectiveOverride =
-        hasOverride ??
-        (background
-            ? chosen.isNotEmpty
-            : controller.uiSettings!.accentColorOverride != null);
+        hasOverride ?? (_override != null && _override!.isNotEmpty);
     final marked = effectiveOverride ? chosen : '';
     final swatches = Wrap(
       children: [
@@ -340,6 +345,7 @@ class BackgroundPicker extends AccentPicker {
     required super.controller,
     super.onPreview,
     super.onChanged,
+    super.selected,
     super.hasOverride,
   }) : super(background: true);
 }

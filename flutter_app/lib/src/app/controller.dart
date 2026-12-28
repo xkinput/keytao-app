@@ -1458,7 +1458,17 @@ class AppController extends ChangeNotifier {
   final Set<String> syncedSchemes = {};
   String? lastSchemeSyncAt;
   String? activeThemeId;
-  Map<String, bool>? changedThemeControls;
+  ThemeAdjustmentsDto themeAdjustments = const ThemeAdjustmentsDto();
+  Set<String> _knownThemeIds = const {};
+  final LinkedHashMap<
+    String,
+    ({
+      Object? value,
+      bool? hideCandidatePanel,
+      List<Completer<bool>> waiters,
+    })
+  > _queuedThemeAdjustments = LinkedHashMap();
+  Future<void>? _drainingThemeAdjustments;
   List<Map<String, dynamic>> cloudPackages = [];
   bool schemeSyncBusy = false;
   String? schemeSyncError;
@@ -5805,39 +5815,38 @@ class AppController extends ChangeNotifier {
     };
   }
 
+  static Map<String, dynamic> themeAdjustmentsToJson(
+    ThemeAdjustmentsDto record,
+  ) => {
+    if (record.accentColor case final String v when v.isNotEmpty)
+      'accentColor': v,
+    if (record.backgroundColor case final String v when v.isNotEmpty)
+      'backgroundColor': v,
+    if (record.cornerRadius case final double v) 'cornerRadius': v,
+    if (record.fontFamily case final String v when v.isNotEmpty) 'fontFamily': v,
+    if (record.fontWeight case final String v when v.isNotEmpty) 'fontWeight': v,
+    if (record.fontSize case final double v) 'fontSize': v,
+    if (record.orientation case final String v when v.isNotEmpty)
+      'orientation': v,
+  };
+
+  static bool _fontFamilyMatches(String raw, String family) {
+    if (family.isEmpty || raw.isEmpty) return false;
+    final lower = family.toLowerCase();
+    return raw
+        .split(',')
+        .map((part) => part.trim())
+        .any((part) => part.isNotEmpty && part.toLowerCase() == lower);
+  }
+
   Map<String, dynamic> _imeUiSyncSnapshot(ImeUiSettingsDto ui) {
     final hasChoice = _hasExplicitThemeChoice;
     final id = activeThemeId;
     final hasThemeId = hasChoice && id != null && id.isNotEmpty;
-    final isBuiltIn = hasThemeId && id.startsWith('keytao.');
-    final changed = changedThemeControls;
-    final accentChanged = changed != null
-        ? changed['accent'] == true
-        : ui.accentColorOverride != null;
-    final accentValue = ui.accentColorOverride ?? ui.accentColor;
-    final radiusChanged = changed != null
-        ? changed['cornerRadius'] == true
-        : ui.cornerRadius != null;
-    final backgroundChanged = changed != null
-        ? changed['background'] == true
-        : ui.backgroundColor.isNotEmpty;
-    final orientationChanged = changed?['orientation'] == true;
-    final fontSizeChanged = changed?['fontSize'] == true;
     return {
       if (hasThemeId) 'theme_id': id,
       'color_scheme': ui.colorScheme.name,
-      if (hasThemeId && !isBuiltIn) ...{
-        'style_choices_only': true,
-        if (accentChanged && accentValue.isNotEmpty)
-          'accent_color': accentValue,
-        if (radiusChanged && ui.cornerRadius != null)
-          'corner_radius': ui.cornerRadius,
-        if (backgroundChanged && ui.backgroundColor.isNotEmpty)
-          'background_color': ui.backgroundColor,
-        if (!isMobile && orientationChanged)
-          'orientation': ui.orientation.name,
-        if (!isMobile && fontSizeChanged) 'font_size': ui.fontSize,
-      },
+      'theme_adjustments': themeAdjustmentsToJson(themeAdjustments),
       if (!isMobile) ...{
         'embedded_composition': ui.embeddedComposition,
         'hide_candidate_panel': ui.hideCandidatePanel,
@@ -5931,9 +5940,14 @@ class AppController extends ChangeNotifier {
     return jsonEncode(sorted(value));
   }
 
+  bool _isKnownThemeId(String id) =>
+      _knownThemeIds.isEmpty || _knownThemeIds.contains(id);
+
   bool _cloudProfileDiffers(Map cloud, Map local) {
-    Map<String, dynamic> normalize(Map raw, Map other) {
-      final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+    final cloudCopy = jsonDecode(jsonEncode(cloud)) as Map<String, dynamic>;
+    final localCopy = jsonDecode(jsonEncode(local)) as Map<String, dynamic>;
+
+    void normalizeSettings(Map<String, dynamic> copy, Map<String, dynamic> other) {
       final settings = copy['settings'];
       final otherSettings = other['settings'];
       if (settings is Map<String, dynamic> && otherSettings is Map) {
@@ -5954,13 +5968,8 @@ class AppController extends ChangeNotifier {
         final ui = settings['ime_ui'];
         final otherUi = otherSettings['ime_ui'];
         if (ui is Map<String, dynamic> && otherUi is Map) {
-          if (!otherUi.containsKey('style_choices_only')) {
-            ui.remove('style_choices_only');
-          }
           if (isMobile) {
             for (final key in const [
-              'orientation',
-              'font_size',
               'embedded_composition',
               'hide_candidate_panel',
               'show_tray_mode_indicator',
@@ -5974,13 +5983,54 @@ class AppController extends ChangeNotifier {
           }
         }
       }
-      return copy;
     }
 
-    final normalizedCloud = normalize(cloud, local);
-    final normalizedLocal = normalize(local, cloud);
-    return _comparableProfile(normalizedCloud) !=
-        _comparableProfile(normalizedLocal);
+    normalizeSettings(cloudCopy, localCopy);
+    normalizeSettings(localCopy, cloudCopy);
+
+    final cloudSettings = cloudCopy['settings'];
+    final localSettings = localCopy['settings'];
+    if (cloudSettings is Map<String, dynamic> &&
+        localSettings is Map<String, dynamic>) {
+      final cloudUi = cloudSettings['ime_ui'];
+      final localUi = localSettings['ime_ui'];
+      if (cloudUi is Map<String, dynamic> && localUi is Map<String, dynamic>) {
+        final cloudHasAdj = cloudUi['theme_adjustments'] is Map;
+        final cloudThemeId = cloudUi['theme_id'] as String?;
+        final localThemeId = localUi['theme_id'] as String?;
+        final hasCloudTheme = cloudThemeId != null && cloudThemeId.isNotEmpty;
+        final hasLocalTheme = localThemeId != null && localThemeId.isNotEmpty;
+        final cloudThemeKnown = !hasCloudTheme || _isKnownThemeId(cloudThemeId);
+
+        if (!cloudHasAdj) {
+          // Profile written by an older version without theme_adjustments:
+          // receiving keeps local adjustments, and keeps local theme unless a
+          // known theme_id is present.
+          cloudUi.remove('theme_adjustments');
+          localUi.remove('theme_adjustments');
+          if (!hasCloudTheme || !cloudThemeKnown) {
+            cloudUi.remove('theme_id');
+            localUi.remove('theme_id');
+          }
+        } else if ((hasCloudTheme && !cloudThemeKnown) ||
+            (!hasCloudTheme && hasLocalTheme)) {
+          // Unknown theme_id or unchosen cloud against a chosen local theme:
+          // applySyncedTheme is a no-op, so neither theme_id nor adjustments
+          // should trigger repeated prompts or uploads.
+          cloudUi.remove('theme_id');
+          localUi.remove('theme_id');
+          cloudUi.remove('theme_adjustments');
+          localUi.remove('theme_adjustments');
+        } else {
+          // Missing on one side and {} on the other is no difference.
+          if (localUi['theme_adjustments'] is! Map) {
+            localUi['theme_adjustments'] = <String, dynamic>{};
+          }
+        }
+      }
+    }
+
+    return _comparableProfile(cloudCopy) != _comparableProfile(localCopy);
   }
 
   bool _cloudIsNewerThanLastSync(String? cloudAt, String? syncedAt) {
@@ -6027,6 +6077,7 @@ class AppController extends ChangeNotifier {
         final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
         final profile = envelope['profile'];
         final cloudUpdateAt = envelope['updateAt'] as String?;
+        await _refreshKnownThemeIds();
         await _persistSchemeSettings(schedule: false);
         final local = jsonDecode(await core.exportSchemeProfile());
         if (accountUser?.id != account || _disposed) return;
@@ -6253,77 +6304,45 @@ class AppController extends ChangeNotifier {
       if (isAndroid) await _requireStorage();
       final ui = settings['ime_ui'] as Map;
       final incomingThemeId = ui['theme_id'] as String?;
-      final hasIncomingThemeId =
+      final hasIncomingTheme =
           incomingThemeId != null && incomingThemeId.isNotEmpty;
-      final isBuiltInThemeId =
-          hasIncomingThemeId && incomingThemeId.startsWith('keytao.');
-      var appliedIncomingTheme = false;
-      if (hasIncomingThemeId) {
+      final hasAdjustments = ui['theme_adjustments'] is Map;
+      final adjustmentsJson = hasAdjustments
+          ? jsonEncode(ui['theme_adjustments'])
+          : null;
+      var appliedTheme = false;
+      if (hasIncomingTheme || hasAdjustments) {
         try {
-          await core.applyTheme(id: incomingThemeId);
-          activeThemeId = incomingThemeId;
-          appliedIncomingTheme = true;
-          themeLibraryRevision++;
-          skinRevision++;
+          appliedTheme = await core.applySyncedTheme(
+            themeId: hasIncomingTheme ? incomingThemeId : null,
+            adjustmentsJson: adjustmentsJson,
+          );
+          if (appliedTheme) {
+            themeLibraryRevision++;
+            skinRevision++;
+          }
         } catch (_) {
-          // Local device may not have this theme ID (retired built-in or unknown custom theme).
+          // Local device may not have this theme ID or may reject invalid adjustments.
         }
       }
       final current = await core.getImeUiSettings();
-      final localIsUnchosen =
-          !_hasExplicitThemeChoiceFor(current) && !appliedIncomingTheme;
-      final trustedChoices = ui['style_choices_only'] == true;
-      // Built-in themes (present or retired) never carry style overrides; older versions
-      // always sent theme-owned look fields with them. An unchosen device is never turned
-      // into a copy by a sync.
-      final allowStyleOverrides = !isBuiltInThemeId && !localIsUnchosen;
-      final allowNonAccentOverrides = allowStyleOverrides && trustedChoices;
-
-      const radiusChanged = 1;
-      const backgroundChanged = 2;
-      const orientationChanged = 4;
-      const fontSizeChanged = 8;
-      var changedFields = 0;
-
-      final accentToApply =
-          allowStyleOverrides ? ui['accent_color'] as String? : null;
-      double? radiusToApply = current.cornerRadius;
-      if (allowNonAccentOverrides && ui.containsKey('corner_radius')) {
-        radiusToApply = (ui['corner_radius'] as num?)?.toDouble();
-        changedFields |= radiusChanged;
-      }
-      var backgroundToApply = current.backgroundColor;
-      if (allowNonAccentOverrides && ui['background_color'] is String) {
-        backgroundToApply = ui['background_color'] as String;
-        changedFields |= backgroundChanged;
-      }
-      var orientationToApply = current.orientation;
-      if (!isMobile && allowNonAccentOverrides && ui['orientation'] is String) {
-        orientationToApply = PanelOrientationDto.values.firstWhere(
-          (value) => value.name == ui['orientation'],
-          orElse: () => current.orientation,
+      if (ui['color_scheme'] case final String schemeName) {
+        uiSettings = await core.setImeUiSettings(
+          colorScheme: UiColorSchemeDto.values.firstWhere(
+            (value) => value.name == schemeName,
+            orElse: () => current.colorScheme,
+          ),
+          orientation: current.orientation,
+          accentColor: null,
+          cornerRadius: current.cornerRadius,
+          backgroundColor: current.backgroundColor,
+          fontSize: current.fontSize,
+          changedFields: 0,
         );
-        changedFields |= orientationChanged;
+      } else {
+        uiSettings = current;
       }
-      var fontSizeToApply = current.fontSize;
-      if (!isMobile && allowNonAccentOverrides && ui['font_size'] is num) {
-        fontSizeToApply = (ui['font_size'] as num).toDouble();
-        changedFields |= fontSizeChanged;
-      }
-
-      uiSettings = await core.setImeUiSettings(
-        colorScheme: UiColorSchemeDto.values.firstWhere(
-          (value) => value.name == ui['color_scheme'],
-          orElse: () => current.colorScheme,
-        ),
-        orientation: orientationToApply,
-        accentColor: accentToApply,
-        cornerRadius: radiusToApply,
-        backgroundColor: backgroundToApply,
-        fontSize: fontSizeToApply,
-        changedFields: changedFields,
-      );
-      if (appliedIncomingTheme || changedFields != 0 || accentToApply != null) {
+      if (appliedTheme) {
         await _refreshActiveThemeId();
       }
       if (ui['embedded_composition'] case final bool value when !isMobile) {
@@ -7763,21 +7782,23 @@ class AppController extends ChangeNotifier {
     ),
   ) as Map<String, dynamic>;
 
-  Future<void> _refreshChangedThemeControls() async {
+  Future<void> _refreshThemeAdjustments() async {
     try {
-      final decoded = jsonDecode(await core.getThemeEditor());
-      if (decoded is Map && decoded['changedControls'] is Map) {
-        changedThemeControls = {
-          for (final entry in (decoded['changedControls'] as Map).entries)
-            '${entry.key}': entry.value == true,
-        };
-      }
+      themeAdjustments = await core.getThemeAdjustments();
+    } catch (_) {}
+  }
+
+  Future<void> _refreshKnownThemeIds() async {
+    try {
+      final themes = await core.getThemeLibrary();
+      _knownThemeIds = {for (final theme in themes) theme.id};
     } catch (_) {}
   }
 
   Future<void> _refreshActiveThemeId() async {
     try {
       final themes = await core.getThemeLibrary();
+      _knownThemeIds = {for (final theme in themes) theme.id};
       for (final theme in themes) {
         if (theme.current) {
           activeThemeId = theme.id;
@@ -7785,7 +7806,7 @@ class AppController extends ChangeNotifier {
         }
       }
     } catch (_) {}
-    await _refreshChangedThemeControls();
+    await _refreshThemeAdjustments();
   }
 
   /// Signals listeners that a theme was added or changed outside
@@ -7807,6 +7828,7 @@ class AppController extends ChangeNotifier {
     savingTheme = true;
     _changed();
     try {
+      await _drainingThemeAdjustments;
       if (isAndroid) await _requireStorage();
       final result = await action();
       if (appliedThemeId != null && appliedThemeId.isNotEmpty) {
@@ -7817,7 +7839,7 @@ class AppController extends ChangeNotifier {
         if (appliedThemeId == null) {
           await _refreshActiveThemeId();
         } else {
-          await _refreshChangedThemeControls();
+          await _refreshThemeAdjustments();
         }
         skinRevision++;
       }
@@ -8065,6 +8087,11 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteImportedFont({required String family}) async {
     await core.deleteImportedFont(family: family);
+    if (themeAdjustments.fontFamily case final current?
+        when _fontFamilyMatches(current, family)) {
+      await setThemeAdjustment('fontFamily', null);
+      return;
+    }
     skinRevision++;
     _changed();
   }
@@ -8136,82 +8163,145 @@ class AppController extends ChangeNotifier {
         }
       });
 
-  Future<bool> saveUi({
-    UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
-  }) async {
-    final normalizedAccent = accentColor?.trim().toUpperCase();
-    final normalizedBackground = backgroundColor?.trim().toUpperCase();
-    // Match the Rust IME_UI_*_CHANGED flags.
-    const radiusChanged = 1;
-    const backgroundChanged = 2;
-    const orientationChanged = 4;
-    const fontSizeChanged = 8;
-    final changedFields =
-        (resetCornerRadius || cornerRadius != null ? radiusChanged : 0) |
-        (backgroundColor != null ? backgroundChanged : 0) |
-        (orientation != null ? orientationChanged : 0) |
-        (fontSize != null ? fontSizeChanged : 0);
-    if (normalizedAccent != null &&
-        !RegExp(r'^#[0-9A-F]{6}$').hasMatch(normalizedAccent)) {
-      return false;
+  }) {
+    if (_disposed || !canSaveTheme) return Future.value(false);
+    Object? normalized = value;
+    switch (key) {
+      case 'accentColor' || 'backgroundColor':
+        if (value == null) {
+          normalized = null;
+        } else if (value is String) {
+          final trimmed = value.trim().toUpperCase();
+          if (trimmed.isEmpty) {
+            normalized = null;
+          } else if (RegExp(r'^#[0-9A-F]{6}$').hasMatch(trimmed)) {
+            normalized = trimmed;
+          } else {
+            return Future.value(false);
+          }
+        } else {
+          return Future.value(false);
+        }
+      case 'cornerRadius':
+        if (value != null) {
+          if (value is! num || !value.isFinite) return Future.value(false);
+          normalized = value.clamp(0, 28).toDouble();
+        }
+      case 'fontSize':
+        if (value != null) {
+          if (value is! num || !value.isFinite) return Future.value(false);
+          normalized = value.clamp(10, 36).toDouble();
+        }
+      case 'fontFamily':
+        if (value is String) {
+          final trimmed = value.trim();
+          normalized = trimmed.isEmpty ? null : trimmed;
+        } else if (value != null) {
+          return Future.value(false);
+        }
+      case 'fontWeight' || 'orientation':
+        if (value is String) {
+          final trimmed = value.trim();
+          normalized = trimmed.isEmpty ? null : trimmed;
+        } else if (value != null) {
+          return Future.value(false);
+        }
+      default:
+        return Future.value(false);
     }
-    if ((cornerRadius != null && !cornerRadius.isFinite) ||
-        (normalizedBackground != null &&
-            normalizedBackground.isNotEmpty &&
-            !RegExp(r'^#[0-9A-F]{6}$').hasMatch(normalizedBackground))) {
-      return false;
-    }
-    return _saveAppearance(() async {
-      final current = await core.getImeUiSettings();
-      uiSettings = await core.setImeUiSettings(
-        colorScheme: colorScheme ?? current.colorScheme,
-        orientation: orientation ?? current.orientation,
-        accentColor: normalizedAccent,
-        cornerRadius: resetCornerRadius
-            ? null
-            : (cornerRadius ?? current.cornerRadius)?.clamp(0, 28),
-        backgroundColor: normalizedBackground ?? current.backgroundColor,
-        fontSize: (fontSize ?? current.fontSize).clamp(10, 36),
-        changedFields: changedFields,
-      );
-      if (hideCandidatePanel != null &&
-          hideCandidatePanel != current.hideCandidatePanel) {
-        uiSettings = await core.setImeHideCandidatePanel(
-          hide_: hideCandidatePanel,
-        );
-      }
-    });
+
+    final waiter = Completer<bool>();
+    final existing = _queuedThemeAdjustments.remove(key);
+    final waiters = [
+      ...?existing?.waiters,
+      waiter,
+    ];
+    _queuedThemeAdjustments[key] = (
+      value: normalized,
+      hideCandidatePanel: hideCandidatePanel ?? existing?.hideCandidatePanel,
+      waiters: waiters,
+    );
+    _drainingThemeAdjustments ??= _drainThemeAdjustments();
+    return waiter.future;
   }
 
-  Future<bool> resetAccentColor() => _saveAppearance(() async {
-    for (final target in const ['light', 'dark']) {
-      await core.updateThemeEditor(
-        target: target,
-        path: 'common.accentColor',
-        valueJson: null,
-      );
-    }
-    uiSettings = await core.getImeUiSettings();
-  });
+  Future<void> _drainThemeAdjustments() async {
+    var anySucceeded = false;
+    try {
+      while (_queuedThemeAdjustments.isNotEmpty) {
+        final key = _queuedThemeAdjustments.keys.first;
+        final entry = _queuedThemeAdjustments.remove(key)!;
+        var ok = false;
+        try {
+          if (_disposed) {
+            for (final waiter in entry.waiters) {
+              if (!waiter.isCompleted) waiter.complete(false);
+            }
+            continue;
+          }
+          if (isAndroid) await _requireStorage();
+          final next = await core.setThemeAdjustment(
+            key: key,
+            valueJson: entry.value == null ? null : jsonEncode(entry.value),
+          );
+          if (!_disposed) {
+            themeAdjustments = next;
+            if (entry.hideCandidatePanel case final bool hide
+                when uiSettings?.hideCandidatePanel != hide) {
+              uiSettings = await core.setImeHideCandidatePanel(hide_: hide);
+            }
+          }
+          ok = !_disposed;
+          if (ok) anySucceeded = true;
+        } catch (failure) {
+          if (!_disposed) showToast(errorText(failure));
+        }
 
-  Future<bool> saveFontWeight(String? weight) => _saveAppearance(() async {
-    for (final target in const ['light', 'dark']) {
-      await core.updateThemeEditor(
-        target: target,
-        path: 'common.font.weight',
-        valueJson: weight == null ? null : jsonEncode(weight),
+        if (_queuedThemeAdjustments.isEmpty && anySucceeded && !_disposed) {
+          try {
+            uiSettings = await core.getImeUiSettings();
+          } catch (_) {}
+          skinRevision++;
+          themeLibraryRevision++;
+          _changed();
+          await _persistSchemeSettings();
+          anySucceeded = false;
+        }
+        for (final waiter in entry.waiters) {
+          if (!waiter.isCompleted) waiter.complete(ok);
+        }
+      }
+    } finally {
+      _drainingThemeAdjustments = null;
+    }
+  }
+
+  Future<bool> saveUi({
+    UiColorSchemeDto? colorScheme,
+    bool? hideCandidatePanel,
+  }) => _saveAppearance(() async {
+    final current = await core.getImeUiSettings();
+    if (colorScheme != null) {
+      uiSettings = await core.setImeUiSettings(
+        colorScheme: colorScheme,
+        orientation: current.orientation,
+        accentColor: null,
+        cornerRadius: current.cornerRadius,
+        backgroundColor: current.backgroundColor,
+        fontSize: current.fontSize,
+        changedFields: 0,
       );
     }
-    uiSettings = await core.getImeUiSettings();
-    skinRevision++;
-    themeLibraryRevision++;
+    if (hideCandidatePanel != null &&
+        hideCandidatePanel != current.hideCandidatePanel) {
+      uiSettings = await core.setImeHideCandidatePanel(
+        hide_: hideCandidatePanel,
+      );
+    }
   });
 
   Future<bool> _saveAppearance(Future<void> Function() save) async {
@@ -8223,7 +8313,7 @@ class AppController extends ChangeNotifier {
           if (uiSettings?.themePath != null) {
             await _refreshActiveThemeId();
           } else {
-            await _refreshChangedThemeControls();
+            await _refreshThemeAdjustments();
           }
           await _persistSchemeSettings();
         },

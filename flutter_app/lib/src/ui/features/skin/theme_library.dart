@@ -130,8 +130,9 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
           .where((theme) => theme.current || !hidden.contains(theme.id))
           .toList();
       final current = visible.where((theme) => theme.current).firstOrNull;
-      // Every change of a theme leads here, and presets do not change.
+      // Every change of a theme or its adjustments leads here.
       ThemePictures.of(_controller).changed([
+        ?_lastCurrentId,
         for (final theme in themes)
           if (!theme.builtIn || theme.current) theme.id,
       ]);
