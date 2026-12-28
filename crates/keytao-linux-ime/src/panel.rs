@@ -17,8 +17,9 @@ use std::{
 use freetype::{bitmap::PixelMode, face::LoadFlag, ffi, Face, Library};
 use keytao_core::ImeState;
 use keytao_theme::{
-    resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput, CommentPosition, PanelShadow,
-    PanelOrientation, RgbaColor, ThemeCandidate, ThemeResolver, UiCapabilities,
+    preedit_caret_color, resolved_panel_shadow, scaled_candidate_panel, CandidatePanelInput,
+    CommentPosition, FontWeight, PanelOrientation, PanelShadow, RgbaColor, ThemeCandidate,
+    ThemeResolver, UiCapabilities,
 };
 use tiny_skia::*;
 
@@ -113,21 +114,175 @@ fn allocate_panel_pixmap(
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
-    "sans-serif:lang=zh:weight=medium",
-    "system-ui:lang=zh:weight=medium",
-    "ui-sans-serif:lang=zh:weight=medium",
-    "Sarasa Gothic SC:lang=zh:weight=medium",
-    "Source Han Sans SC:lang=zh:weight=medium",
-    "Noto Sans CJK SC:lang=zh:weight=medium",
+    "sans-serif:lang=zh",
+    "system-ui:lang=zh",
+    "ui-sans-serif:lang=zh",
+    "Sarasa Gothic SC:lang=zh",
+    "Source Han Sans SC:lang=zh",
+    "Noto Sans CJK SC:lang=zh",
     "LXGW WenKai:lang=zh",
 ];
 const SYMBOL_FALLBACK_PATTERNS: &[&str] =
     &["Noto Color Emoji", "emoji", "Noto Sans Symbols 2", "symbol"];
+const TAG_WGHT: u32 = 0x7767_6874; // 'wght'
+const TAG_WDTH: u32 = 0x7764_7468; // 'wdth'
+const FT_STYLE_FLAG_ITALIC: ffi::FT_Long = 1;
+const FT_STYLE_FLAG_BOLD: ffi::FT_Long = 2;
 
 #[derive(Clone, Debug)]
 pub struct FontSource {
     path: String,
     index: isize,
+    allow_weight_lookup: bool,
+}
+
+fn font_weight_css(weight: FontWeight) -> u16 {
+    match weight {
+        FontWeight::UltraLight => 100,
+        FontWeight::Thin => 200,
+        FontWeight::Light => 300,
+        FontWeight::Regular => 400,
+        FontWeight::Medium => 500,
+        FontWeight::SemiBold => 600,
+        FontWeight::Bold => 700,
+        FontWeight::Heavy => 800,
+        FontWeight::Black => 900,
+    }
+}
+
+fn font_weight_fc_name(weight: FontWeight) -> &'static str {
+    match weight {
+        FontWeight::UltraLight => "thin",
+        FontWeight::Thin => "extralight",
+        FontWeight::Light => "light",
+        FontWeight::Regular => "regular",
+        FontWeight::Medium => "medium",
+        FontWeight::SemiBold => "semibold",
+        FontWeight::Bold => "bold",
+        FontWeight::Heavy => "extrabold",
+        FontWeight::Black => "black",
+    }
+}
+
+fn fc_weight_to_css(fc: i32) -> u16 {
+    const STOPS: &[(i32, i32)] = &[
+        (0, 100),
+        (40, 200),
+        (50, 300),
+        (55, 350),
+        (75, 380),
+        (80, 400),
+        (100, 500),
+        (180, 600),
+        (200, 700),
+        (205, 800),
+        (210, 900),
+        (215, 1000),
+    ];
+    if fc <= STOPS[0].0 {
+        return STOPS[0].1 as u16;
+    }
+    for pair in STOPS.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        if fc <= x1 {
+            let num = (fc - x0) * (y1 - y0);
+            let den = x1 - x0;
+            return (y0 + (num + den / 2) / den) as u16;
+        }
+    }
+    1000
+}
+
+fn should_embolden(wanted: FontWeight, found_css_weight: u16) -> bool {
+    let wanted_css = font_weight_css(wanted);
+    wanted_css >= 600 && found_css_weight.saturating_add(150) <= wanted_css
+}
+
+fn face_os2_weight(face: &Face) -> Option<u16> {
+    let raw = face.raw() as *const _ as ffi::FT_Face;
+    let os2 = unsafe { ffi::FT_Get_Sfnt_Table(raw, ffi::FT_SFNT_OS2) as *const ffi::TT_OS2 };
+    if os2.is_null() {
+        return None;
+    }
+    let weight = unsafe { (*os2).usWeightClass };
+    (1..=1000).contains(&weight).then_some(weight)
+}
+
+fn face_os2_width(face: &Face) -> u16 {
+    let raw = face.raw() as *const _ as ffi::FT_Face;
+    let os2 = unsafe { ffi::FT_Get_Sfnt_Table(raw, ffi::FT_SFNT_OS2) as *const ffi::TT_OS2 };
+    if os2.is_null() {
+        return 5;
+    }
+    let width = unsafe { (*os2).usWidthClass };
+    if (1..=9).contains(&width) {
+        width
+    } else {
+        5
+    }
+}
+
+fn face_is_italic(face: &Face) -> bool {
+    (face.raw().style_flags & FT_STYLE_FLAG_ITALIC) != 0
+}
+
+fn face_is_bold(face: &Face) -> bool {
+    (face.raw().style_flags & FT_STYLE_FLAG_BOLD) != 0
+}
+
+fn apply_variable_weight(library: &Library, face: &Face, wanted: FontWeight) -> Option<u16> {
+    let raw_face = face.raw() as *const _ as ffi::FT_Face;
+    let mut mm_var: *mut ffi::FT_MM_Var = std::ptr::null_mut();
+    let err = unsafe { ffi::FT_Get_MM_Var(raw_face, &mut mm_var) };
+    if err != 0 || mm_var.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let num_axis = (*mm_var).num_axis as usize;
+        let axes = std::slice::from_raw_parts((*mm_var).axis, num_axis);
+        let mut coords: Vec<ffi::FT_Fixed> = axes.iter().map(|a| a.def).collect();
+        let mut applied_weight = None;
+        let target_fixed = (i64::from(font_weight_css(wanted)) << 16) as ffi::FT_Fixed;
+        for (i, axis) in axes.iter().enumerate() {
+            if axis.tag == TAG_WGHT as ffi::FT_ULong {
+                let clamped = target_fixed.clamp(axis.minimum, axis.maximum);
+                coords[i] = clamped;
+                applied_weight =
+                    Some(((clamped as i64 + (1 << 15)) >> 16).clamp(1, 1000) as u16);
+            } else if axis.tag == TAG_WDTH as ffi::FT_ULong {
+                coords[i] = axis.def;
+            }
+        }
+        if applied_weight.is_some()
+            && ffi::FT_Set_Var_Design_Coordinates(raw_face, num_axis as u32, coords.as_mut_ptr())
+                != 0
+        {
+            applied_weight = None;
+        }
+        ffi::FT_Done_MM_Var(library.raw(), mm_var);
+        applied_weight
+    };
+    result
+}
+
+fn load_face_for_weight(
+    library: &Library,
+    path: &str,
+    index: isize,
+    wanted: FontWeight,
+    fc_weight: Option<i32>,
+) -> Option<LoadedFace> {
+    let face = library.new_face(path, index).ok()?;
+    let var_weight = apply_variable_weight(library, &face, wanted);
+    let found_weight = var_weight
+        .or_else(|| face_os2_weight(&face))
+        .or_else(|| fc_weight.map(fc_weight_to_css))
+        .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+    Some(LoadedFace {
+        face,
+        embolden: should_embolden(wanted, found_weight),
+    })
 }
 
 fn font_is_usable(face: &Face) -> bool {
@@ -159,20 +314,110 @@ fn font_has_any(face: &Face, samples: &[char]) -> bool {
         .any(|sample| face.get_char_index(*sample as usize).unwrap_or_default() != 0)
 }
 
-fn load_imported_face(library: &Library, path: &str, index: u32) -> Option<Face> {
+fn load_imported_face_for_weight(
+    library: &Library,
+    path: &str,
+    preferred_family: Option<&str>,
+    index: u32,
+    wanted: FontWeight,
+) -> Option<LoadedFace> {
     let face_index = isize::try_from(index).ok()?;
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || !imported_font_size_allowed(meta.len()) {
         tracing::warn!("rejected imported font file: {path}");
         return None;
     }
-    match library.new_face(path, face_index) {
-        Ok(face) => Some(face),
+    let primary = match library.new_face(path, face_index) {
+        Ok(face) => face,
         Err(error) => {
             tracing::warn!("failed to load imported font {path} (index {index}): {error}");
-            None
+            return None;
         }
-    }
+    };
+
+    let num_faces = isize::from(primary.num_faces()).clamp(1, MAX_COLLECTION_FACES);
+    let chosen_index = if num_faces > 1 {
+        let target_family = preferred_family
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| primary.family_name());
+        let primary_family = primary.family_name();
+        let wanted_css = font_weight_css(wanted);
+
+        let mut candidates = Vec::new();
+        for idx in 0..num_faces {
+            let Ok(face) = library.new_face(path, idx) else {
+                continue;
+            };
+            let matches_target = target_family.as_deref().is_some_and(|wanted_name| {
+                face.family_name()
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted_name))
+            });
+            let matches_primary = primary_family.as_deref().is_some_and(|primary_name| {
+                face.family_name()
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(primary_name))
+            });
+            if matches_target || (target_family.is_none() && matches_primary) || idx == face_index {
+                let weight = face_os2_weight(&face)
+                    .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+                let width = face_os2_width(&face);
+                candidates.push((idx, matches_target, face_is_italic(&face), width, weight));
+            }
+        }
+        let has_target_match = candidates.iter().any(|c| c.1);
+        if has_target_match {
+            candidates.retain(|c| c.1);
+        } else if let Some(primary_name) = primary_family.as_deref() {
+            let same_primary: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&(idx, ..)| {
+                    library
+                        .new_face(path, idx)
+                        .ok()
+                        .and_then(|f| f.family_name())
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(primary_name))
+                })
+                .collect();
+            if !same_primary.is_empty() {
+                candidates = same_primary;
+            }
+        }
+        let has_upright = candidates.iter().any(|c| !c.2);
+        if has_upright {
+            candidates.retain(|c| !c.2);
+        }
+        candidates
+            .into_iter()
+            .min_by_key(|&(idx, _, _, width, weight)| {
+                (
+                    width.abs_diff(5),
+                    weight.abs_diff(wanted_css),
+                    usize::from(idx != face_index),
+                )
+            })
+            .map_or(face_index, |(idx, ..)| idx)
+    } else {
+        face_index
+    };
+
+    let face = if chosen_index == face_index {
+        primary
+    } else {
+        library.new_face(path, chosen_index).ok().unwrap_or(primary)
+    };
+    let var_weight = apply_variable_weight(library, &face, wanted);
+    let found_weight = var_weight
+        .or_else(|| face_os2_weight(&face))
+        .unwrap_or_else(|| if face_is_bold(&face) { 700 } else { 400 });
+    Some(LoadedFace {
+        face,
+        embolden: should_embolden(wanted, found_weight),
+    })
 }
 
 fn load_font_source_with_samples(
@@ -198,6 +443,7 @@ fn load_font_source_with_samples(
             return Some(FontSource {
                 path: path.to_string(),
                 index,
+                allow_weight_lookup: false,
             });
         }
     }
@@ -218,9 +464,9 @@ fn load_font_source(path: &str, preferred_index: Option<isize>) -> Option<FontSo
     }
 }
 
-fn fc_match(pattern: &str) -> Option<(String, Option<isize>)> {
+fn fc_match(pattern: &str) -> Option<(String, Option<isize>, Option<i32>)> {
     let out = std::process::Command::new("fc-match")
-        .args(["--format=%{file}\n%{index}", pattern])
+        .args(["--format=%{file}\n%{index}\n%{weight}", pattern])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -235,28 +481,43 @@ fn fc_match(pattern: &str) -> Option<(String, Option<isize>)> {
     let index = lines
         .next()
         .and_then(|line| line.trim().parse::<isize>().ok());
-    Some((path.to_string(), index))
+    let weight = lines
+        .next()
+        .and_then(|line| line.trim().parse::<i32>().ok());
+    Some((path.to_string(), index, weight))
 }
 
-fn fontconfig_pattern(value: &str, lang: Option<&str>) -> String {
-    if value.contains(':') || lang.is_none() {
+fn fontconfig_pattern(value: &str, lang: Option<&str>, weight: Option<FontWeight>) -> String {
+    let mut pattern = if value.contains(':') || lang.is_none() {
         value.to_string()
     } else {
         format!("{value}:lang={}", lang.unwrap())
+    };
+    if let Some(weight) = weight {
+        if !pattern.contains(":weight=") && !pattern.contains("weight=") {
+            pattern.push_str(":weight=");
+            pattern.push_str(font_weight_fc_name(weight));
+        }
     }
+    pattern
 }
 
-fn load_text_font_from_value(value: &str) -> Option<FontSource> {
+fn load_text_font_from_value(
+    value: &str,
+    weight: Option<FontWeight>,
+) -> Option<(FontSource, Option<i32>)> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     if StdPath::new(value).exists() {
-        return load_font_source(value, None);
+        return load_font_source(value, None).map(|source| (source, None));
     }
-    let pattern = fontconfig_pattern(value, Some("zh"));
-    let (path, index) = fc_match(&pattern)?;
-    load_font_source(&path, index)
+    let pattern = fontconfig_pattern(value, Some("zh"), weight);
+    let (path, index, fc_weight) = fc_match(&pattern)?;
+    let mut source = load_font_source(&path, index)?;
+    source.allow_weight_lookup = true;
+    Some((source, fc_weight))
 }
 
 fn load_symbol_font_from_value(value: &str, samples: &[char]) -> Option<FontSource> {
@@ -267,8 +528,8 @@ fn load_symbol_font_from_value(value: &str, samples: &[char]) -> Option<FontSour
     if StdPath::new(value).exists() {
         return load_font_source_with_samples(value, None, samples);
     }
-    let pattern = fontconfig_pattern(value, None);
-    let (path, index) = fc_match(&pattern)?;
+    let pattern = fontconfig_pattern(value, None, None);
+    let (path, index, _) = fc_match(&pattern)?;
     load_font_source_with_samples(&path, index, samples)
 }
 
@@ -281,11 +542,10 @@ fn font_values(value: &str) -> impl Iterator<Item = &str> {
 
 // ── Font loader ───────────────────────────────────────────────────────────────
 
-/// Load the first available CJK-capable font, trying common paths then fc-match.
-pub fn load_font() -> Option<FontSource> {
+fn load_font_with_weight(weight: FontWeight) -> Option<(FontSource, Option<i32>)> {
     if let Ok(value) = std::env::var(TEXT_FONT_ENV) {
         for value in font_values(&value) {
-            if let Some(font) = load_text_font_from_value(value) {
+            if let Some(font) = load_text_font_from_value(value, Some(weight)) {
                 return Some(font);
             }
         }
@@ -293,11 +553,13 @@ pub fn load_font() -> Option<FontSource> {
     }
 
     for pattern in TEXT_FALLBACK_PATTERNS {
-        let Some((path, index)) = fc_match(pattern) else {
+        let weighted = fontconfig_pattern(pattern, None, Some(weight));
+        let Some((path, index, fc_weight)) = fc_match(&weighted) else {
             continue;
         };
-        if let Some(font) = load_font_source(&path, index) {
-            return Some(font);
+        if let Some(mut font) = load_font_source(&path, index) {
+            font.allow_weight_lookup = true;
+            return Some((font, fc_weight));
         }
     }
 
@@ -311,11 +573,16 @@ pub fn load_font() -> Option<FontSource> {
     ];
     for p in PATHS {
         if let Some(font) = load_font_source(p, None) {
-            return Some(font);
+            return Some((font, None));
         }
     }
     tracing::warn!("no CJK font found; candidate text may be incomplete");
     None
+}
+
+/// Load the first available CJK-capable font, trying common paths then fc-match.
+pub fn load_font() -> Option<FontSource> {
+    load_font_with_weight(FontWeight::Regular).map(|(source, _)| source)
 }
 
 fn load_symbol_fonts() -> Vec<FontSource> {
@@ -360,7 +627,7 @@ fn load_symbol_fonts() -> Vec<FontSource> {
     }
 
     for pattern in SYMBOL_FALLBACK_PATTERNS {
-        let Some((path, preferred_index)) = fc_match(pattern) else {
+        let Some((path, preferred_index, _)) = fc_match(pattern) else {
             continue;
         };
         if let Some(source) = load_font_source_with_samples(&path, preferred_index, &samples) {
@@ -434,16 +701,28 @@ fn detect_x11_panel_scale() -> f32 {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
+struct LoadedFace {
+    face: Face,
+    embolden: bool,
+}
+
+struct WeightFaces {
+    theme_face: Option<LoadedFace>,
+    default_face: Option<LoadedFace>,
+}
+
 pub struct PanelRenderer {
-    faces: Vec<Face>,
+    base_source: FontSource,
+    symbol_faces: Vec<Face>,
     background: PanelBackground,
-    theme_face: Option<Face>,
-    glyph_cache: RefCell<HashMap<(char, u32), Option<GlyphLayout>>>,
+    weight_faces: RefCell<HashMap<u16, WeightFaces>>,
+    glyph_cache: RefCell<HashMap<(char, u32, u16), Option<GlyphLayout>>>,
     font_family: String,
     font_file: Option<String>,
     font_index: u32,
+    theme_weight: FontWeight,
     failed_import_stamp: Option<FailedImportStamp>,
-    _library: Library,
+    library: Library,
     scale: f32,
     theme_resolver: ThemeResolver,
     supports_alpha: bool,
@@ -1090,23 +1369,26 @@ impl PanelRenderer {
 
     fn with_scale(source: FontSource, scale: f32) -> Option<Self> {
         let library = Library::init().ok()?;
-        let face = library.new_face(&source.path, source.index).ok()?;
-        let mut faces = vec![face];
+        // Verify the base font source can be opened before accepting it.
+        library.new_face(&source.path, source.index).ok()?;
+        let mut symbol_faces = Vec::new();
         for fallback in load_symbol_fonts() {
             if let Ok(face) = library.new_face(&fallback.path, fallback.index) {
-                faces.push(face);
+                symbol_faces.push(face);
             }
         }
         Some(Self {
-            faces,
+            base_source: source,
+            symbol_faces,
             background: PanelBackground::default(),
-            theme_face: None,
+            weight_faces: RefCell::default(),
             glyph_cache: RefCell::default(),
             font_family: String::new(),
             font_file: None,
             font_index: 0,
+            theme_weight: FontWeight::Regular,
             failed_import_stamp: None,
-            _library: library,
+            library,
             scale: clamp_panel_scale(scale),
             theme_resolver: ThemeResolver::from_default_locations(),
             supports_alpha: true,
@@ -1242,15 +1524,23 @@ impl PanelRenderer {
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let theme = scaled_candidate_panel(theme);
-        self.update_theme_font(
+        self.update_theme_font_with_weight(
             theme.font.effective_family.as_deref(),
             theme.font.effective_file.as_deref(),
             theme.font.effective_index,
+            theme.font.weight,
         );
         let mut input = state_to_panel_input(state);
-        if !include_preedit {
+        let preedit_caret = if !include_preedit || input.preedit.is_empty() {
             input.preedit.clear();
-        }
+            None
+        } else if theme.ui.hide_candidate_panel {
+            None
+        } else {
+            let (with_caret, caret_index) = preedit_with_caret(state);
+            input.preedit = with_caret;
+            Some(caret_index)
+        };
         let model = theme.candidate_panel_model(
             input,
             &UiCapabilities {
@@ -1354,9 +1644,17 @@ impl PanelRenderer {
         let ai_leading = show_ai_badge
             && state.prediction
             && model.orientation == PanelOrientation::Horizontal;
-        let nav_button = self.s(theme.navigation.button_size);
+        let nav_font_size = font_size * 1.3;
         let nav_count = usize::from(model.navigation.can_go_previous)
             + usize::from(model.navigation.can_go_next);
+        let nav_button = if nav_count > 0 {
+            let (_, nav_top, _, nav_bottom) =
+                self.text_bounds_weighted("‹", nav_font_size, FontWeight::Regular);
+            let arrow_height = (nav_bottom - nav_top).max(nav_font_size).ceil();
+            self.s(theme.navigation.button_size).max(arrow_height)
+        } else {
+            self.s(theme.navigation.button_size)
+        };
         let has_preedit = model.preedit.is_some();
         let vertical_ai_header =
             show_ai_badge && model.orientation == PanelOrientation::Vertical && !has_preedit;
@@ -1501,7 +1799,7 @@ impl PanelRenderer {
                     );
                     let leading_width = if index.abs_diff(selected) <= 1 {
                         candidate.text.chars().next().map_or(0.0, |ch| {
-                            self.layout_glyph(ch, font_size)
+                            self.layout_glyph(ch, font_size, self.theme_weight)
                                 .map_or(font_size * 0.5, |glyph| glyph.advance)
                         })
                     } else {
@@ -1656,7 +1954,8 @@ impl PanelRenderer {
             };
             (
                 candidate_width + ai_horizontal_extra + nav_extra,
-                preedit_height + option_height,
+                preedit_height
+                    + option_height.max(if nav_count > 0 { nav_button } else { 0.0 }),
             )
         };
         let width_f = self
@@ -1706,17 +2005,20 @@ impl PanelRenderer {
                     0.0,
                 );
             }
-            self.draw_text(
+            let preedit_color = if theme.ui.hide_candidate_panel {
+                theme.candidate.selected_foreground
+            } else {
+                theme.candidate.foreground
+            };
+            self.draw_text_with_caret(
                 &mut pm,
                 preedit,
                 panel_pad_left + preedit_padding,
                 baseline,
-                bgra(if theme.ui.hide_candidate_panel {
-                    theme.candidate.selected_foreground
-                } else {
-                    theme.candidate.foreground
-                }),
+                bgra(preedit_color),
                 preedit_size,
+                self.theme_weight,
+                preedit_caret.map(|index| (index, bgra(preedit_caret_color(preedit_color)))),
             );
             y += preedit_height;
         } else if vertical_ai_header {
@@ -1904,7 +2206,7 @@ impl PanelRenderer {
         }
         for (rect, glyph) in [(areas.previous_page, "‹"), (areas.next_page, "›")] {
             if let Some(rect) = rect {
-                self.draw_navigation_button(&mut pm, rect, glyph, font_size, &theme);
+                self.draw_navigation_button(&mut pm, rect, glyph, nav_font_size, &theme);
             }
         }
         let (pm, inset) = with_panel_shadow(
@@ -1960,10 +2262,11 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         allow_shadow: bool,
     ) -> (Vec<u8>, u32, u32) {
-        self.update_theme_font(
+        self.update_theme_font_with_weight(
             theme.font.effective_family.as_deref(),
             theme.font.effective_file.as_deref(),
             theme.font.effective_index,
+            theme.font.weight,
         );
         let hint_size = self.s(theme.mode_hint.font_size);
         let padding = hint_size / 6.0;
@@ -2226,22 +2529,34 @@ impl PanelRenderer {
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
     ) {
-        let (left, top, right, bottom) = self.text_bounds(glyph, font_size);
+        let (left, top, right, bottom) =
+            self.text_bounds_weighted(glyph, font_size, FontWeight::Regular);
         let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
         let baseline = (rect.y + (rect.height - (bottom - top)) * 0.5 - top).round();
-        self.draw_text(
+        self.draw_text_weighted(
             pm,
             glyph,
             x,
             baseline,
             bgra(theme.navigation.foreground),
             font_size,
+            FontWeight::Regular,
         );
     }
 
     fn centered_line_baseline(&self, y: f32, height: f32, size: f32) -> f32 {
+        self.centered_line_baseline_weighted(y, height, size, self.theme_weight)
+    }
+
+    fn centered_line_baseline_weighted(
+        &self,
+        y: f32,
+        height: f32,
+        size: f32,
+        weight: FontWeight,
+    ) -> f32 {
         for sample in ['中', '候', 'H'] {
-            if let Some(layout) = self.layout_glyph(sample, size) {
+            if let Some(layout) = self.layout_glyph(sample, size, weight) {
                 if layout.width > 0 && layout.rows > 0 {
                     let top = -layout.top;
                     let bottom = top + layout.rows as f32;
@@ -2253,7 +2568,11 @@ impl PanelRenderer {
     }
 
     fn ellipsis(&self) -> &'static str {
-        if self.face_for_char('…').is_some() {
+        self.ellipsis_weighted(self.theme_weight)
+    }
+
+    fn ellipsis_weighted(&self, weight: FontWeight) -> &'static str {
+        if self.has_glyph_for_char('…', weight) {
             "…"
         } else {
             "..."
@@ -2261,21 +2580,31 @@ impl PanelRenderer {
     }
 
     fn fit_line<'a>(&self, text: &'a str, size: f32, width: f32) -> Cow<'a, str> {
+        self.fit_line_weighted(text, size, width, self.theme_weight)
+    }
+
+    fn fit_line_weighted<'a>(
+        &self,
+        text: &'a str,
+        size: f32,
+        width: f32,
+        weight: FontWeight,
+    ) -> Cow<'a, str> {
         if width <= 0.0 {
             return Cow::Borrowed("");
         }
-        let ellipsis = self.ellipsis();
-        let ellipsis_width = self.text_bounds(ellipsis, size).2;
+        let ellipsis = self.ellipsis_weighted(weight);
+        let ellipsis_width = self.text_bounds_weighted(ellipsis, size, weight).2;
         let mut pen = 0.0;
         let mut prefix = 0;
         for (index, ch) in text.char_indices() {
             if !is_zero_width_selector(ch) {
-                let (advance, right) =
-                    self.layout_glyph(ch, size)
-                        .map_or((size * 0.5, size * 0.5), |layout| {
-                            let right = layout.left + layout.width as f32;
-                            (layout.advance, right.max(layout.advance))
-                        });
+                let (advance, right) = self
+                    .layout_glyph(ch, size, weight)
+                    .map_or((size * 0.5, size * 0.5), |layout| {
+                        let right = layout.left + layout.width as f32;
+                        (layout.advance, right.max(layout.advance))
+                    });
                 if pen + right > width {
                     if ellipsis_width > width {
                         return Cow::Borrowed("");
@@ -2298,10 +2627,22 @@ impl PanelRenderer {
         value * self.scale
     }
 
+    #[cfg(test)]
     fn update_theme_font(&mut self, family: Option<&str>, file: Option<&str>, index: u32) {
+        self.update_theme_font_with_weight(family, file, index, self.theme_weight);
+    }
+
+    fn update_theme_font_with_weight(
+        &mut self,
+        family: Option<&str>,
+        file: Option<&str>,
+        index: u32,
+        weight: FontWeight,
+    ) {
         let family = family.unwrap_or("").trim();
         let file = file.map(str::trim).filter(|path| !path.is_empty());
         let index = if file.is_some() { index } else { 0 };
+        self.theme_weight = weight;
         if self.font_family == family
             && self.font_file.as_deref() == file
             && self.font_index == index
@@ -2314,30 +2655,110 @@ impl PanelRenderer {
                 return;
             }
         }
-        self.theme_face = None;
+        self.weight_faces.borrow_mut().clear();
         self.failed_import_stamp = None;
-        self.theme_face = if let Some(path) = file {
-            // Stamp first: a file replaced during the load must count as changed.
-            let stamp = imported_font_stamp(path);
-            let face = load_imported_face(&self._library, path, index);
-            if face.is_none() {
-                self.failed_import_stamp = Some(stamp);
-            }
-            face
-        } else if family.is_empty() {
-            None
-        } else {
-            fc_match(&fontconfig_pattern(family, Some("zh")))
-                .and_then(|(path, index)| self._library.new_face(path, index.unwrap_or(0)).ok())
-        };
         self.font_family = family.to_owned();
         self.font_file = file.map(str::to_owned);
         self.font_index = index;
         self.glyph_cache.get_mut().clear();
+        if let Some(path) = file {
+            // Stamp first: a file replaced during the load must count as changed.
+            let stamp = imported_font_stamp(path);
+            let loaded = load_imported_face_for_weight(
+                &self.library,
+                path,
+                (!family.is_empty()).then_some(family),
+                index,
+                weight,
+            );
+            if loaded.is_none() {
+                self.failed_import_stamp = Some(stamp);
+            } else {
+                let default_face = self.load_default_face_for_weight(weight);
+                self.weight_faces.borrow_mut().insert(
+                    font_weight_css(weight),
+                    WeightFaces {
+                        theme_face: loaded,
+                        default_face,
+                    },
+                );
+            }
+        }
     }
 
-    fn layout_glyph(&self, ch: char, size: f32) -> Option<RefMut<'_, GlyphLayout>> {
-        let key = (ch, size.to_bits());
+    fn load_default_face_for_weight(&self, weight: FontWeight) -> Option<LoadedFace> {
+        if self.base_source.allow_weight_lookup {
+            if let Some((source, fc_weight)) = load_font_with_weight(weight) {
+                if let Some(loaded) = load_face_for_weight(
+                    &self.library,
+                    &source.path,
+                    source.index,
+                    weight,
+                    fc_weight,
+                ) {
+                    return Some(loaded);
+                }
+            }
+        }
+        load_face_for_weight(
+            &self.library,
+            &self.base_source.path,
+            self.base_source.index,
+            weight,
+            None,
+        )
+    }
+
+    fn load_theme_face_for_weight(&self, weight: FontWeight) -> Option<LoadedFace> {
+        if let Some(path) = self.font_file.as_deref() {
+            if self.failed_import_stamp.is_some() {
+                return None;
+            }
+            return load_imported_face_for_weight(
+                &self.library,
+                path,
+                (!self.font_family.is_empty()).then_some(self.font_family.as_str()),
+                self.font_index,
+                weight,
+            );
+        }
+        if self.font_family.is_empty() {
+            return None;
+        }
+        let pattern = fontconfig_pattern(&self.font_family, Some("zh"), Some(weight));
+        let (path, index, fc_weight) = fc_match(&pattern)?;
+        load_face_for_weight(
+            &self.library,
+            &path,
+            index.unwrap_or(0),
+            weight,
+            fc_weight,
+        )
+    }
+
+    fn ensure_weight_faces(&self, weight: FontWeight) {
+        let key = font_weight_css(weight);
+        if self.weight_faces.borrow().contains_key(&key) {
+            return;
+        }
+        let theme_face = self.load_theme_face_for_weight(weight);
+        let default_face = self.load_default_face_for_weight(weight);
+        self.weight_faces.borrow_mut().insert(
+            key,
+            WeightFaces {
+                theme_face,
+                default_face,
+            },
+        );
+    }
+
+    fn layout_glyph(
+        &self,
+        ch: char,
+        size: f32,
+        weight: FontWeight,
+    ) -> Option<RefMut<'_, GlyphLayout>> {
+        let key = (ch, size.to_bits(), font_weight_css(weight));
         let mut cache = self.glyph_cache.borrow_mut();
         if cache.len() == MAX_CACHED_GLYPHS && !cache.contains_key(&key) {
             cache.clear();
@@ -2345,30 +2766,74 @@ impl PanelRenderer {
         RefMut::filter_map(cache, |cache| {
             cache
                 .entry(key)
-                .or_insert_with(|| self.rasterize_glyph(ch, size))
+                .or_insert_with(|| self.rasterize_glyph(ch, size, weight))
                 .as_mut()
         })
         .ok()
     }
 
-    fn rasterize_glyph(&self, ch: char, size: f32) -> Option<GlyphLayout> {
-        let face = self.face_for_char(ch)?;
-        if let Some(layout) = Self::rasterize_from_face(face, ch, size) {
-            return Some(layout);
+    fn rasterize_glyph(&self, ch: char, size: f32, weight: FontWeight) -> Option<GlyphLayout> {
+        self.ensure_weight_faces(weight);
+        let faces = self.weight_faces.borrow();
+        let entry = faces.get(&font_weight_css(weight))?;
+        let prefer_color = is_default_emoji_presentation(ch);
+
+        let try_loaded = |loaded: &LoadedFace| -> Option<GlyphLayout> {
+            if loaded.face.get_char_index(ch as usize).unwrap_or_default() != 0 {
+                Self::rasterize_from_face(&loaded.face, ch, size, loaded.embolden)
+            } else {
+                None
+            }
+        };
+        let try_symbol = |face: &Face| -> Option<GlyphLayout> {
+            if face.get_char_index(ch as usize).unwrap_or_default() != 0 {
+                Self::rasterize_from_face(face, ch, size, false)
+            } else {
+                None
+            }
+        };
+
+        if prefer_color {
+            if let Some(theme) = entry.theme_face.as_ref().filter(|f| f.face.has_color()) {
+                if let Some(layout) = try_loaded(theme) {
+                    return Some(layout);
+                }
+            }
+            if let Some(default) = entry.default_face.as_ref().filter(|f| f.face.has_color()) {
+                if let Some(layout) = try_loaded(default) {
+                    return Some(layout);
+                }
+            }
+            for face in self.symbol_faces.iter().filter(|f| f.has_color()) {
+                if let Some(layout) = try_symbol(face) {
+                    return Some(layout);
+                }
+            }
         }
-        if self
-            .theme_face
-            .as_ref()
-            .is_some_and(|theme| std::ptr::eq(face, theme))
-        {
-            if let Some(fallback) = self.fallback_face_for_char(ch) {
-                return Self::rasterize_from_face(fallback, ch, size);
+        if let Some(theme) = entry.theme_face.as_ref() {
+            if let Some(layout) = try_loaded(theme) {
+                return Some(layout);
+            }
+        }
+        if let Some(default) = entry.default_face.as_ref() {
+            if let Some(layout) = try_loaded(default) {
+                return Some(layout);
+            }
+        }
+        for face in &self.symbol_faces {
+            if let Some(layout) = try_symbol(face) {
+                return Some(layout);
             }
         }
         None
     }
 
-    fn rasterize_from_face(face: &Face, ch: char, size: f32) -> Option<GlyphLayout> {
+    fn rasterize_from_face(
+        face: &Face,
+        ch: char,
+        size: f32,
+        embolden: bool,
+    ) -> Option<GlyphLayout> {
         if !size.is_finite() || size <= 0.0 {
             return None;
         }
@@ -2409,7 +2874,9 @@ impl PanelRenderer {
             }
             let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
             unsafe {
-                ffi::FT_GlyphSlot_Embolden(slot);
+                if embolden {
+                    ffi::FT_GlyphSlot_Embolden(slot);
+                }
                 if ffi::FT_Render_Glyph(slot, ffi::FT_RENDER_MODE_NORMAL) != 0 {
                     return None;
                 }
@@ -2487,13 +2954,49 @@ impl PanelRenderer {
         &self,
         pm: &mut Pixmap,
         text: &str,
-        mut x: f32,
+        x: f32,
         baseline: f32,
         color: [u8; 4],
         size: f32,
     ) {
-        for ch in text.chars().filter(|ch| !is_zero_width_selector(*ch)) {
-            let Some(layout) = self.layout_glyph(ch, size) else {
+        self.draw_text_weighted(pm, text, x, baseline, color, size, self.theme_weight);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_weighted(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        color: [u8; 4],
+        size: f32,
+        weight: FontWeight,
+    ) {
+        self.draw_text_with_caret(pm, text, x, baseline, color, size, weight, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_caret(
+        &self,
+        pm: &mut Pixmap,
+        text: &str,
+        mut x: f32,
+        baseline: f32,
+        color: [u8; 4],
+        size: f32,
+        weight: FontWeight,
+        caret: Option<(usize, [u8; 4])>,
+    ) {
+        for (char_index, ch) in text.chars().enumerate() {
+            if is_zero_width_selector(ch) {
+                continue;
+            }
+            let draw_color = match caret {
+                Some((caret_index, caret_color)) if caret_index == char_index => caret_color,
+                _ => color,
+            };
+            let Some(layout) = self.layout_glyph(ch, size, weight) else {
                 x += size * 0.5;
                 continue;
             };
@@ -2531,7 +3034,7 @@ impl PanelRenderer {
                                 continue;
                             }
                             let alpha = buffer[offset];
-                            (color[2], color[1], color[0], alpha)
+                            (draw_color[2], draw_color[1], draw_color[0], alpha)
                         }
                     };
                     if alpha == 0 {
@@ -2551,7 +3054,7 @@ impl PanelRenderer {
                             g,
                             b,
                             alpha,
-                            color[3] as f32 / 255.0,
+                            draw_color[3] as f32 / 255.0,
                         );
                     } else {
                         blend_pixel(
@@ -2561,7 +3064,7 @@ impl PanelRenderer {
                             r,
                             g,
                             b,
-                            alpha as f32 / 255.0 * color[3] as f32 / 255.0,
+                            alpha as f32 / 255.0 * draw_color[3] as f32 / 255.0,
                         );
                     }
                 }
@@ -2571,23 +3074,36 @@ impl PanelRenderer {
     }
 
     fn text_width(&self, text: &str, size: f32) -> f32 {
+        self.text_width_weighted(text, size, self.theme_weight)
+    }
+
+    fn text_width_weighted(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
         text.chars()
             .filter(|ch| !is_zero_width_selector(*ch))
             .map(|ch| {
-                self.layout_glyph(ch, size)
+                self.layout_glyph(ch, size, weight)
                     .map_or(size * 0.5, |layout| layout.advance)
             })
             .sum()
     }
 
     fn text_bounds(&self, text: &str, size: f32) -> (f32, f32, f32, f32) {
+        self.text_bounds_weighted(text, size, self.theme_weight)
+    }
+
+    fn text_bounds_weighted(
+        &self,
+        text: &str,
+        size: f32,
+        weight: FontWeight,
+    ) -> (f32, f32, f32, f32) {
         let mut x: f32 = 0.0;
         let mut left: f32 = 0.0;
         let mut right: f32 = 0.0;
         let mut top = f32::INFINITY;
         let mut bottom = f32::NEG_INFINITY;
         for ch in text.chars().filter(|ch| !is_zero_width_selector(*ch)) {
-            let Some(layout) = self.layout_glyph(ch, size) else {
+            let Some(layout) = self.layout_glyph(ch, size, weight) else {
                 x += size * 0.5;
                 continue;
             };
@@ -2608,39 +3124,56 @@ impl PanelRenderer {
         (left, top, right.max(x), bottom)
     }
 
-    fn face_for_char(&self, ch: char) -> Option<&Face> {
-        let prefer_color = is_default_emoji_presentation(ch);
-        if prefer_color {
-            if let Some(face) = self
-                .theme_face
-                .iter()
-                .chain(self.faces.iter())
-                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
-            {
-                return Some(face);
-            }
-        }
-        self.theme_face
+    fn has_glyph_for_char(&self, ch: char, weight: FontWeight) -> bool {
+        self.ensure_weight_faces(weight);
+        let faces = self.weight_faces.borrow();
+        let entry = faces.get(&font_weight_css(weight));
+        entry.is_some_and(|e| {
+            e.theme_face
+                .as_ref()
+                .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+                || e.default_face
+                    .as_ref()
+                    .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+        }) || self
+            .symbol_faces
             .iter()
-            .chain(self.faces.iter())
-            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+            .any(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
     }
 
-    fn fallback_face_for_char(&self, ch: char) -> Option<&Face> {
-        let prefer_color = is_default_emoji_presentation(ch);
-        if prefer_color {
-            if let Some(face) = self
-                .faces
-                .iter()
-                .find(|face| face.has_color() && face.get_char_index(ch as usize).unwrap_or_default() != 0)
-            {
-                return Some(face);
-            }
-        }
-        self.faces
-            .iter()
-            .find(|face| face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    #[cfg(test)]
+    fn has_theme_face(&self) -> bool {
+        self.weight_faces
+            .borrow()
+            .get(&font_weight_css(self.theme_weight))
+            .is_some_and(|entry| entry.theme_face.is_some())
     }
+
+    #[cfg(test)]
+    fn glyph_uses_theme_face(&self, ch: char) -> bool {
+        self.ensure_weight_faces(self.theme_weight);
+        self.weight_faces
+            .borrow()
+            .get(&font_weight_css(self.theme_weight))
+            .and_then(|entry| entry.theme_face.as_ref())
+            .is_some_and(|f| f.face.get_char_index(ch as usize).unwrap_or_default() != 0)
+    }
+}
+
+/// `ImeState::cursor` counts Unicode scalar values.
+fn preedit_with_caret(state: &ImeState) -> (String, usize) {
+    if state.preedit.is_empty() {
+        return (String::new(), 0);
+    }
+    let caret = state.cursor.min(state.preedit.chars().count());
+    let mut text = state.preedit.clone();
+    let byte = state
+        .preedit
+        .char_indices()
+        .nth(caret)
+        .map_or(text.len(), |(index, _)| index);
+    text.insert(byte, '|');
+    (text, caret)
 }
 
 fn is_zero_width_selector(ch: char) -> bool {
@@ -3172,7 +3705,7 @@ mod tests {
         };
 
         assert!(
-            renderer.face_for_char('🚫').is_some(),
+            renderer.has_glyph_for_char('🚫', FontWeight::Regular),
             "emoji hint has no fallback font"
         );
     }
@@ -3860,6 +4393,7 @@ mod tests {
         let base_source = load_font().unwrap_or(FontSource {
             path: narrow_path.to_string_lossy().into_owned(),
             index: 0,
+            allow_weight_lookup: false,
         });
         let mut renderer = PanelRenderer::with_scale(base_source, 1.0).expect("build renderer");
 
@@ -3891,15 +4425,12 @@ mod tests {
         let (narrow_px, narrow_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, true);
         let (narrow_hint_px, _, _) =
             renderer.render_text_hint_with_shadow("A", &theme, false);
-        assert!(renderer.theme_face.is_some());
+        assert!(renderer.has_theme_face());
 
         // Missing glyph ('中') falls back to the base face when a CJK font is installed.
         if load_font().is_some() {
-            let fallback_face = renderer.face_for_char('中').expect("fallback CJK face");
-            assert!(!std::ptr::eq(
-                fallback_face,
-                renderer.theme_face.as_ref().unwrap()
-            ));
+            assert!(renderer.has_glyph_for_char('中', renderer.theme_weight));
+            assert!(!renderer.glyph_uses_theme_face('中'));
         }
 
         // 2) Changing ONLY effective_file (same family) changes the drawn glyph and pixels.
@@ -3931,7 +4462,7 @@ mod tests {
             theme.font.effective_index = index;
             let (fallback_px, fallback_w, fallback_h, _) =
                 renderer.render_themed(&state, 1920.0, &theme, true);
-            assert!(renderer.theme_face.is_none());
+            assert!(!renderer.has_theme_face());
             assert_eq!((fallback_w, fallback_h), (baseline_w, baseline_h));
             assert_eq!(fallback_px, baseline_px);
         }
@@ -3961,6 +4492,7 @@ mod tests {
             FontSource {
                 path: a.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -3983,7 +4515,7 @@ mod tests {
         // Changing only index clears the cache (invalid index -> fallback).
         renderer.update_theme_font(Some("SameFamily"), b.to_str(), 1);
         assert_eq!(renderer.glyph_cache.borrow().len(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4049,6 +4581,7 @@ mod tests {
             FontSource {
                 path: base_path.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -4117,6 +4650,7 @@ mod tests {
             FontSource {
                 path: base_path.to_string_lossy().into_owned(),
                 index: 0,
+                allow_weight_lookup: false,
             },
             1.0,
         )
@@ -4125,7 +4659,7 @@ mod tests {
 
         // 1) Missing file fails and records a stamp; repeated unchanged paints do not retry.
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_some());
         let _ = renderer.text_width("A", 24.0);
         let cached = renderer.glyph_cache.borrow().len();
@@ -4137,7 +4671,7 @@ mod tests {
         // and subsequent unchanged paints again avoid retrying.
         std::fs::write(&target_path, b"corrupt font bytes").expect("write corrupt");
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_none());
+        assert!(!renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_some());
         let _ = renderer.text_width("A", 24.0);
         let cached_after_corrupt = renderer.glyph_cache.borrow().len();
@@ -4148,11 +4682,246 @@ mod tests {
         std::fs::write(&target_path, build_test_ttf("Reimported", 920, 20, 880))
             .expect("write good font");
         renderer.update_theme_font(Some("Reimported"), target_path.to_str(), 0);
-        assert!(renderer.theme_face.is_some());
+        assert!(renderer.has_theme_face());
         assert!(renderer.failed_import_stamp.is_none());
         assert!(renderer.text_width("A", 24.0) > base_width);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_test_ttc_with_weights(faces: &[(&str, u16, i16, i16, u16)]) -> Vec<u8> {
+        let table_sets: Vec<_> = faces
+            .iter()
+            .map(|&(family, advance, x_min, x_max, weight_class)| {
+                let mut tables = build_test_ttf_tables(family, advance, x_min, x_max);
+                for (tag, data) in &mut tables {
+                    if tag == b"OS/2" {
+                        data[4..6].copy_from_slice(&weight_class.to_be_bytes());
+                    }
+                }
+                tables
+            })
+            .collect();
+        let header_len = 12 + table_sets.len() * 4;
+        let mut dir_offsets = Vec::with_capacity(table_sets.len());
+        let mut cursor = header_len as u32;
+        for tables in &table_sets {
+            dir_offsets.push(cursor);
+            cursor += (12 + tables.len() * 16) as u32;
+        }
+        let mut all_table_offsets = Vec::with_capacity(table_sets.len());
+        for tables in &table_sets {
+            let mut offsets = Vec::with_capacity(tables.len());
+            for (_, data) in tables {
+                offsets.push(cursor);
+                cursor += ((data.len() + 3) & !3) as u32;
+            }
+            all_table_offsets.push(offsets);
+        }
+        let mut out = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+        for &dir_offset in &dir_offsets {
+            out.extend_from_slice(&dir_offset.to_be_bytes());
+        }
+        for (tables, offsets) in table_sets.iter().zip(&all_table_offsets) {
+            write_sfnt_directory(&mut out, tables, offsets);
+        }
+        for tables in &table_sets {
+            for (_, data) in tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn font_weight_embolden_lazy_loading_and_imported_ttc_selection() {
+        // Synthetic embolden rule: only when wanted >= 600 and found <= wanted - 150.
+        assert!(!should_embolden(FontWeight::Light, 300));
+        assert!(!should_embolden(FontWeight::Regular, 400));
+        assert!(!should_embolden(FontWeight::Medium, 400));
+        assert!(should_embolden(FontWeight::SemiBold, 400));
+        assert!(!should_embolden(FontWeight::SemiBold, 500));
+        assert!(!should_embolden(FontWeight::SemiBold, 700));
+        assert!(should_embolden(FontWeight::Bold, 400));
+        assert!(should_embolden(FontWeight::Bold, 500));
+        assert!(!should_embolden(FontWeight::Bold, 600));
+        assert!(!should_embolden(FontWeight::Bold, 700));
+        assert_eq!(fc_weight_to_css(80), 400);
+        assert_eq!(fc_weight_to_css(100), 500);
+        assert_eq!(fc_weight_to_css(180), 600);
+        assert_eq!(fc_weight_to_css(200), 700);
+
+        let dir = test_temp_dir("weights");
+        let ttc_path = dir.join("family-weights.ttc");
+        std::fs::write(
+            &ttc_path,
+            build_test_ttc_with_weights(&[
+                ("KeyTaoWeightFamily", 360, 40, 220, 400),
+                ("KeyTaoWeightFamily", 920, 20, 880, 700),
+            ]),
+        )
+        .expect("write weight ttc");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: ttc_path.to_string_lossy().into_owned(),
+                index: 0,
+                allow_weight_lookup: false,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+        assert!(
+            renderer.weight_faces.borrow().is_empty(),
+            "weight faces must load lazily"
+        );
+
+        // Requesting Regular loads only Regular (400), not Bold (700).
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.effective_family = Some("KeyTaoWeightFamily".into());
+        theme.font.effective_file = Some(ttc_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        theme.font.weight = FontWeight::Regular;
+        let mut state = ImeState::empty();
+        state.candidates = vec![Candidate {
+            text: "A".into(),
+            ..Candidate::default()
+        }];
+        let (_, reg_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert_eq!(renderer.weight_faces.borrow().len(), 1);
+        assert!(renderer.weight_faces.borrow().contains_key(&400));
+
+        // Requesting Bold from the same imported TTC selects the 700 face (wider)
+        // and keeps Regular cached alongside it.
+        theme.font.weight = FontWeight::Bold;
+        let (_, bold_w, _, _) = renderer.render_themed(&state, 1920.0, &theme, false);
+        assert!(bold_w > reg_w, "expected Bold face (700) to be selected from TTC");
+        assert!(renderer.weight_faces.borrow().contains_key(&700));
+        assert!(
+            !renderer.weight_faces.borrow()[&700]
+                .theme_face
+                .as_ref()
+                .unwrap()
+                .embolden,
+            "true Bold face must not be synthetically emboldened"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_arrows_scale_by_1_3_in_regular_weight_and_expand_button() {
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping arrow size test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.is_last_page = false;
+        state.candidates = vec![Candidate {
+            text: "你好".into(),
+            ..Candidate::default()
+        }];
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.font.size = 24.0;
+        theme.font.weight = FontWeight::Bold;
+        theme.navigation.button_size = 20.0;
+        let (_, _, _, areas) = renderer.render_themed(&state, 1920.0, &theme, false);
+        let next = areas.next_page.expect("next page button");
+        assert!(
+            next.height >= (24.0_f32 * 1.3).ceil(),
+            "expected nav button height >= ceil(size * 1.3), got {}",
+            next.height
+        );
+        // Arrows must load Regular weight even when theme weight is Bold.
+        assert!(renderer.weight_faces.borrow().contains_key(&400));
+        assert!(renderer.weight_faces.borrow().contains_key(&700));
+    }
+
+    #[test]
+    fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
+        let Some(renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0)) else {
+            eprintln!("skipping preedit caret test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.preedit = "nihk".into();
+        state.cursor = 2;
+        assert_eq!(preedit_with_caret(&state), ("ni|hk".into(), 2));
+        state.cursor = 99;
+        assert_eq!(preedit_with_caret(&state), ("nihk|".into(), 4));
+
+        let foreground = RgbaColor {
+            red: 74,
+            green: 141,
+            blue: 246,
+            alpha: 255,
+        };
+        let caret_color = preedit_caret_color(foreground);
+        for (text, caret_index) in [("|ab", 0), ("a||b", 1), ("a||b", 2), ("ab|", 2), ("中|文", 1)] {
+            let mut original = Pixmap::new(200, 40).unwrap();
+            original.fill(Color::from_rgba8(248, 250, 255, 255));
+            let mut muted = original.clone();
+            let mut mask = original.clone();
+            renderer.draw_text_weighted(
+                &mut original,
+                text,
+                4.0,
+                30.0,
+                bgra(foreground),
+                24.0,
+                FontWeight::Regular,
+            );
+            renderer.draw_text_with_caret(
+                &mut muted,
+                text,
+                4.0,
+                30.0,
+                bgra(foreground),
+                24.0,
+                FontWeight::Regular,
+                Some((caret_index, bgra(caret_color))),
+            );
+            let prefix: String = text.chars().take(caret_index).collect();
+            renderer.draw_text_weighted(
+                &mut mask,
+                "|",
+                4.0 + renderer.text_width_weighted(&prefix, 24.0, FontWeight::Regular),
+                30.0,
+                bgra(foreground),
+                24.0,
+                FontWeight::Regular,
+            );
+            let mut changed = 0usize;
+            for ((orig_px, muted_px), mask_px) in original
+                .data()
+                .chunks_exact(4)
+                .zip(muted.data().chunks_exact(4))
+                .zip(mask.data().chunks_exact(4))
+            {
+                let bg = [248u8, 250, 255, 255];
+                if orig_px != muted_px {
+                    changed += 1;
+                    assert_ne!(
+                        mask_px, bg,
+                        "caret mutated a pixel outside the caret glyph for {text:?}@{caret_index}"
+                    );
+                }
+            }
+            assert!(
+                changed > 0,
+                "expected muted caret pixels for {text:?}@{caret_index}"
+            );
+        }
     }
 
     #[test]
