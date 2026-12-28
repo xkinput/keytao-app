@@ -22,6 +22,7 @@ class MenuEntry {
     this.tooltip,
     this.semanticsLabel,
     this.icon,
+    this.leading,
     this.danger = false,
     this.checked,
     required this.onPress,
@@ -38,6 +39,9 @@ class MenuEntry {
   /// In place of [label] for screen readers.
   final String? semanticsLabel;
   final IconData? icon;
+
+  /// Optional leading widget (for example a scheme logo) before [label].
+  final Widget? leading;
   final bool danger;
 
   /// Set for entries that exclude each other.
@@ -339,7 +343,9 @@ class _MenuLine extends StatelessWidget {
           child: Row(
             spacing: touch ? AppSpace.s12 : AppSpace.s8,
             children: [
-              if (entry.icon case final icon?)
+              if (entry.leading case final leading?)
+                leading
+              else if (entry.icon case final icon?)
                 Icon(icon, size: iconSize, color: iconInk),
               Expanded(
                 child: Column(
