@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'types.dart';
 
-// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `theme_library_host`, `user_fonts_dir`
+// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `speech_model_status_dto`, `theme_library_host`, `user_fonts_dir`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
@@ -1145,6 +1145,20 @@ Future<GrammarModelsOverviewDto> setSchemaModelParameters({
   androidDeploy: androidDeploy,
 );
 
+Future<SpeechModelStatusDto> speechModelStatus({required bool checkRemote}) =>
+    RustLib.instance.api.crateApiCoreSpeechModelStatus(
+      checkRemote: checkRemote,
+    );
+
+Future<SpeechModelStatusDto> downloadSpeechModel() =>
+    RustLib.instance.api.crateApiCoreDownloadSpeechModel();
+
+Future<void> cancelSpeechModelDownload() =>
+    RustLib.instance.api.crateApiCoreCancelSpeechModelDownload();
+
+Future<SpeechModelStatusDto> deleteSpeechModel() =>
+    RustLib.instance.api.crateApiCoreDeleteSpeechModel();
+
 Future<AddonStatusDto> rimeIceStatus() =>
     RustLib.instance.api.crateApiCoreRimeIceStatus();
 
@@ -1634,6 +1648,69 @@ class LuaActionDto {
           schema == other.schema &&
           word == other.word &&
           code == other.code;
+}
+
+class SpeechModelStatusDto {
+  final String id;
+  final String kind;
+  final bool installed;
+  final BigInt done;
+  final BigInt total;
+  final String? version;
+  final BigInt? size;
+  final String? installedVersion;
+  final BigInt? installedSize;
+  final String? availableVersion;
+  final BigInt? availableSize;
+  final String? modelPath;
+
+  const SpeechModelStatusDto({
+    required this.id,
+    required this.kind,
+    required this.installed,
+    required this.done,
+    required this.total,
+    this.version,
+    this.size,
+    this.installedVersion,
+    this.installedSize,
+    this.availableVersion,
+    this.availableSize,
+    this.modelPath,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      kind.hashCode ^
+      installed.hashCode ^
+      done.hashCode ^
+      total.hashCode ^
+      version.hashCode ^
+      size.hashCode ^
+      installedVersion.hashCode ^
+      installedSize.hashCode ^
+      availableVersion.hashCode ^
+      availableSize.hashCode ^
+      modelPath.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpeechModelStatusDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          kind == other.kind &&
+          installed == other.installed &&
+          done == other.done &&
+          total == other.total &&
+          version == other.version &&
+          size == other.size &&
+          installedVersion == other.installedVersion &&
+          installedSize == other.installedSize &&
+          availableVersion == other.availableVersion &&
+          availableSize == other.availableSize &&
+          modelPath == other.modelPath;
 }
 
 class WanxiangGrammarStatusDto {

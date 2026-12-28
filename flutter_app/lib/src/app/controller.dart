@@ -1078,6 +1078,12 @@ class AppController extends ChangeNotifier {
   core.AddonStatusDto? wanxiang;
   core.WanxiangGrammarStatusDto? wanxiangGrammar;
   core.GrammarModelsOverviewDto? grammarModels;
+  core.SpeechModelStatusDto? speechModel;
+  InstallProgressDto? speechModelProgress;
+  String? speechModelError;
+  bool speechModelBusy = false;
+  bool _speechModelDeleting = false;
+  bool _selectSenseVoiceAfterDownload = false;
   String? _selectedWanxiangVariant;
   String? wanxiangLatestVersion;
   final rimeAddons = Map<String, RimeAddonSlot>.unmodifiable({
@@ -2075,6 +2081,35 @@ class AppController extends ChangeNotifier {
       isManagingWanxiangGrammar &&
       wanxiangGrammarProgress?.stage.startsWith('wanxiang-grammar-download') ==
           true;
+  bool get isDownloadingSpeechModel =>
+      (speechModelBusy && !_speechModelDeleting) ||
+      speechModel?.kind == 'downloading';
+  bool get canCancelSpeechModelDownload => isDownloadingSpeechModel;
+  bool get isSenseVoiceSelected =>
+      voiceInput?['usesSenseVoice'] == true ||
+      voiceInput?['preferredEngineComponent'] == 'keytao:sensevoice';
+  BigInt get speechModelTotalBytes {
+    final total = speechModel?.total ?? BigInt.zero;
+    if (total > BigInt.zero) return total;
+    return speechModel?.availableSize ?? speechModel?.size ?? BigInt.zero;
+  }
+
+  BigInt get speechModelDoneBytes {
+    final progress = speechModelProgress;
+    if (progress != null && progress.stage == 'speech-model-download') {
+      final match = RegExp(r'(\d+)\s*/\s*(\d+)\s*MB').firstMatch(progress.message);
+      if (match != null) {
+        final doneMb = int.tryParse(match.group(1)!);
+        if (doneMb != null) return BigInt.from(doneMb) * BigInt.from(1000000);
+      }
+      final total = speechModelTotalBytes;
+      if (total > BigInt.zero) {
+        return (total * BigInt.from(progress.percent.clamp(0, 100))) ~/
+            BigInt.from(100);
+      }
+    }
+    return speechModel?.done ?? BigInt.zero;
+  }
   String get wanxiangGrammarSize =>
       wanxiangGrammar != null && wanxiangGrammar!.size > BigInt.zero
       ? formatLogBytes(wanxiangGrammar!.size)
@@ -2561,6 +2596,16 @@ class AppController extends ChangeNotifier {
         appUpdateProgress = value;
         if (changed) _changed();
       }
+      return;
+    }
+    if (value.stage == 'speech-model-download' ||
+        value.stage == 'speech-model-done') {
+      final changed =
+          speechModelProgress?.stage != value.stage ||
+          speechModelProgress?.percent != value.percent ||
+          speechModelProgress?.message != value.message;
+      speechModelProgress = value;
+      if (changed) _changed();
       return;
     }
     final changed = changedFrom(installProgress);
@@ -3127,6 +3172,9 @@ class AppController extends ChangeNotifier {
           final revision = _voiceInputRevision;
           final status = await android.voiceInputStatus();
           if (revision == _voiceInputRevision) voiceInput = status;
+        }),
+        read(() async {
+          await _readSpeechModel(checkRemote: true);
         }),
       ]);
       if (storageReady && _androidStartupMigrationPending) {
@@ -7273,6 +7321,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> refreshVoiceInputStatus() => _runVoiceInputAction(() async {
     voiceInput = await android.voiceInputStatus();
+    await _readSpeechModel(checkRemote: true);
   });
 
   Future<bool> setVoiceInputEnabled(bool enabled) => _runVoiceInputAction(() async {
@@ -7289,6 +7338,90 @@ class AppController extends ChangeNotifier {
 
   Future<bool> openVoiceModelSettings() =>
       _runVoiceInputAction(android.openVoiceModelSettings);
+
+  Future<void> _readSpeechModel({bool checkRemote = true}) async {
+    try {
+      speechModel = await core.speechModelStatus(checkRemote: checkRemote);
+    } catch (_) {
+      // Offline or uninitialized core: keep previous status without blocking.
+    }
+  }
+
+  Future<void> refreshSpeechModelStatus({bool checkRemote = true}) async {
+    if (_disposed) return;
+    await _readSpeechModel(checkRemote: checkRemote);
+    _changed();
+  }
+
+  Future<bool> downloadSpeechModel({bool selectWhenDone = false}) async {
+    if (_disposed) return false;
+    if (speechModelBusy) {
+      if (selectWhenDone && !_speechModelDeleting) {
+        _selectSenseVoiceAfterDownload = true;
+      }
+      return false;
+    }
+    speechModelBusy = true;
+    _speechModelDeleting = false;
+    speechModelError = null;
+    speechModelProgress = null;
+    _selectSenseVoiceAfterDownload = selectWhenDone;
+    _changed();
+    try {
+      speechModel = await core.downloadSpeechModel();
+      if (isAndroid && !_disposed) {
+        voiceInput = _selectSenseVoiceAfterDownload
+            ? await android.setVoiceEngine('keytao:sensevoice')
+            : await android.voiceInputStatus();
+      }
+      return true;
+    } catch (failure) {
+      final text = errorText(failure);
+      if (!text.contains('已取消')) {
+        speechModelError = text;
+      }
+      await _readSpeechModel(checkRemote: false);
+      return false;
+    } finally {
+      speechModelBusy = false;
+      speechModelProgress = null;
+      _selectSenseVoiceAfterDownload = false;
+      _changed();
+    }
+  }
+
+  Future<void> cancelSpeechModelDownload() async {
+    if (!canCancelSpeechModelDownload) return;
+    _selectSenseVoiceAfterDownload = false;
+    try {
+      await core.cancelSpeechModelDownload();
+    } catch (_) {}
+  }
+
+  Future<bool> deleteSpeechModel() async {
+    if (_disposed || speechModelBusy) return false;
+    speechModelBusy = true;
+    _speechModelDeleting = true;
+    speechModelError = null;
+    _changed();
+    try {
+      final wasUsingSenseVoice = isSenseVoiceSelected;
+      speechModel = await core.deleteSpeechModel();
+      if (isAndroid && !_disposed) {
+        voiceInput = wasUsingSenseVoice
+            ? await android.setVoiceEngine(null)
+            : await android.voiceInputStatus();
+      }
+      return true;
+    } catch (failure) {
+      speechModelError = errorText(failure);
+      return false;
+    } finally {
+      speechModelBusy = false;
+      _speechModelDeleting = false;
+      _changed();
+    }
+  }
 
   Future<bool> _saveAndroid(
     Map<String, Object> patch, {

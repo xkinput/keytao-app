@@ -408,4 +408,69 @@ class KeytaoVoiceInputTest {
         assertTrue(voice.onRmsLevel(token, 10.0f))
         assertFalse(voice.shouldTimeoutForNoSpeech(token, 10_000L))
     }
+
+    @Test
+    fun `sensevoice ready requires permission and installed model without system fallback`() {
+        val ready = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = false,
+            engines = emptyList(),
+            configuredComponent = null,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.senseVoiceEngineId,
+            senseVoiceInstalled = true,
+        )
+        assertTrue(ready.ready)
+        assertTrue(ready.usesSenseVoice)
+        assertTrue(ready.senseVoiceInstalled)
+        assertEquals("SenseVoice", ready.selectedEngineName)
+        assertEquals(KeytaoVoiceSupport.senseVoiceEngineId, ready.preferredEngineComponent)
+        assertFalse(ready.hasModelSettings)
+        assertFalse(ready.selectionInvalid)
+
+        val missingModel = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = true,
+            engines = listOf(VoiceEngineInfo("Google", "com.google.android.tts", "com.google.android.tts/.Svc")),
+            configuredComponent = "com.google.android.tts/.Svc",
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.senseVoiceEngineId,
+            senseVoiceInstalled = false,
+        )
+        assertFalse(missingModel.ready)
+        assertTrue(missingModel.usesSenseVoice)
+        assertFalse(missingModel.senseVoiceInstalled)
+        assertEquals(KeytaoVoiceSupport.senseVoiceEngineId, missingModel.preferredEngineComponent)
+        assertFalse(missingModel.usesSystemDefault)
+        assertFalse(missingModel.hasModelSettings)
+
+        val missingPermission = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = false,
+            engines = emptyList(),
+            configuredComponent = null,
+            permissionGranted = false,
+            permissionPermanentlyDenied = false,
+            preferredComponent = KeytaoVoiceSupport.senseVoiceEngineId,
+            senseVoiceInstalled = true,
+        )
+        assertFalse(missingPermission.ready)
+        assertTrue(missingPermission.usesSenseVoice)
+
+        val noSystemButModelInstalled = KeytaoVoiceSupport.resolveStatus(
+            enabled = true,
+            recognitionAvailable = false,
+            engines = emptyList(),
+            configuredComponent = null,
+            permissionGranted = true,
+            permissionPermanentlyDenied = false,
+            preferredComponent = null,
+            senseVoiceInstalled = true,
+        )
+        assertFalse(noSystemButModelInstalled.ready)
+        assertFalse(noSystemButModelInstalled.usesSenseVoice)
+        assertTrue(noSystemButModelInstalled.senseVoiceInstalled)
+    }
 }

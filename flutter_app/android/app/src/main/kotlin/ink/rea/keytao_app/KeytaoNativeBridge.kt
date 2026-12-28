@@ -24,6 +24,15 @@ object KeytaoNativeBridge {
 
     private external fun nativeConfigureLibjd(dataDir: String, libraryPath: String?)
 
+    fun speechModelPath(dataDir: String, modelId: String = "sensevoice-small"): String? {
+        if (!loaded || dataDir.isBlank() || modelId.isBlank()) return null
+        return runCatching { nativeSpeechModelPath(dataDir, modelId) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private external fun nativeSpeechModelPath(dataDir: String, modelId: String): String?
+
     external fun nativeClaimLuaAction(userDir: String): String?
 
     inline fun rtLog(
