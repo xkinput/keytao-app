@@ -535,4 +535,51 @@ char *keytao_session_set_ascii_mode_json(void *session, bool enabled);
  */
 void keytao_free_string(char *ptr);
 
+/**
+ * Create a desktop voice dictation client for `helper_path`.
+ *
+ * No process, thread, or timer is started until the first `keytao_voice_toggle`.
+ * Free with `keytao_voice_free()`. Returns null if `helper_path` is null or empty.
+ */
+void *keytao_voice_new(const char *helper_path);
+
+/**
+ * Destroy a handle created by `keytao_voice_new()`.
+ * Null and already-freed handles are harmless no-ops.
+ */
+void keytao_voice_free(void *handle);
+
+/**
+ * Toggle dictation on `handle`: start, finish, or restart after an error.
+ * Resolves the installed SenseVoice model path in Rust.
+ */
+void keytao_voice_toggle(void *handle);
+
+/**
+ * Push 16 kHz mono 16-bit PCM samples to the active dictation session.
+ * Null/freed handles, null sample pointers, and zero length are harmless no-ops.
+ *
+ * # Safety
+ * If `samples` is non-null and `len > 0`, `samples` must point to `len` valid,
+ * initialized `i16` values for the duration of this call.
+ */
+void keytao_voice_push(void *handle, const int16_t *samples, uintptr_t len);
+
+/**
+ * Cancel an active dictation or immediately hide an error phase.
+ */
+void keytao_voice_cancel(void *handle);
+
+/**
+ * Snapshot the current voice view as JSON (`{epoch, dictation, phase, text, level}`).
+ * Free the returned string with `keytao_free_string()`. Returns null for invalid handles.
+ */
+char *keytao_voice_view_json(void *handle);
+
+/**
+ * Take the completed recognition text at most once.
+ * Free a non-null string with `keytao_free_string()`. Returns null when none is ready.
+ */
+char *keytao_voice_take_text(void *handle);
+
 #endif  /* KEYTAO_CORE_H */
