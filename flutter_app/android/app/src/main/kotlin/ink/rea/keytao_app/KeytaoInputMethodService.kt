@@ -1395,7 +1395,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         ) return true
         pendingModifierTap = null
         if (!shouldToggle) return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
-        if (bypassesComposition()) return if (emojiSearchQuery != null) true else super.onKeyUp(keyCode, event)
+        if (emojiSearchQuery != null) {
+            if (shift) onUnifiedSearchToggleLanguage()
+            return true
+        }
+        if (bypassesComposition()) return super.onKeyUp(keyCode, event)
 
         val beforeAsciiMode = currentState.asciiMode
         val result = KeytaoRimeInput.processModifierTap(keysym, engine::processKey, ::applyState)

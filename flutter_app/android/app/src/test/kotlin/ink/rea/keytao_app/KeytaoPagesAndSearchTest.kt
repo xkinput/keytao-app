@@ -494,4 +494,27 @@ class KeytaoPagesAndSearchTest {
             serviceSource.contains("hostInputGate"),
         )
     }
+
+    @Test
+    fun `hardware shift while unified search is open toggles search language instead of mutating Rime directly`() {
+        val serviceSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val onKeyUpBody = serviceSource.substringAfter("override fun onKeyUp(")
+            .substringBefore("private fun logHardwareDevice(")
+        val searchShiftBranch = onKeyUpBody.substringBefore("KeytaoRimeInput.processModifierTap")
+        assertTrue(
+            "onKeyUp must route hardware Shift tap during unified search to onUnifiedSearchToggleLanguage() before Rime processModifierTap",
+            searchShiftBranch.contains("onUnifiedSearchToggleLanguage()"),
+        )
+
+        // Session roundtrip: Chinese -> hardware Shift -> English -> close restores Chinese;
+        // English -> hardware Shift -> Chinese -> close restores English.
+        val session = KeytaoSearchLanguageSession()
+        session.enter(keyboardEnglishMode = false)
+        assertTrue(session.toggle(hasComposition = true).searchEnglishMode)
+        assertFalse(session.exit())
+
+        session.enter(keyboardEnglishMode = true)
+        assertFalse(session.toggle(hasComposition = false).searchEnglishMode)
+        assertTrue(session.exit())
+    }
 }
