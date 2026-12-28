@@ -257,13 +257,14 @@ impl ProcessSwitchState {
 pub(crate) fn merge(
     root: &Path,
     values: impl IntoIterator<Item = (String, bool)>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut request = read_at(root)?;
     if request.generation <= schema_switch_applied_generation(root)? {
         request.schema_id = None;
     }
     request.options.extend(values);
-    save_request(root, &mut request)
+    save_request(root, &mut request)?;
+    Ok(request.generation)
 }
 
 pub fn request_schema(root: &Path, id: &str) -> Result<(), String> {

@@ -501,6 +501,8 @@ bool keytao_session_get_option(void *session, const char *option_name);
 
 char *keytao_session_set_option_json(void *session, const char *option_name, bool enabled);
 
+char *keytao_session_set_switch_options_json(void *session, const char *options_json);
+
 char *keytao_session_change_page_json(void *session, bool backward);
 
 char *keytao_session_reset_json(void *session);

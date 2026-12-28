@@ -549,6 +549,10 @@ impl ImeRuntimeSession {
             if carried_ascii.is_none() {
                 engine.apply_ascii_mode(false);
             }
+            if inner.ime_host && !PROCESS_RIME.using_libjd() {
+                let live = global_input::InputState::read(engine.as_ref());
+                PROCESS_RIME.publish_live_switches(root, &schema_root, &live);
+            }
             inner.engine = Some(engine);
             inner.generation = current;
             inner.applied_input_version = 0;

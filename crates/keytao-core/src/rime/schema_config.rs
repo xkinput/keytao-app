@@ -290,10 +290,15 @@ pub(super) fn try_read_schema_switches_locked(schema_id: &str) -> Option<Vec<Sch
                     continue;
                 };
                 let name = config_string_locked(&mut config, &format!("{path}/name"));
-                let options = config_string_list_locked(&mut config, &format!("{path}/options"));
-                let states = config_string_list_locked(&mut config, &format!("{path}/states"));
+                let options = if name.is_some() {
+                    Vec::new()
+                } else {
+                    config_positional_string_list_locked(&mut config, &format!("{path}/options"))
+                };
+                let states =
+                    config_positional_string_list_locked(&mut config, &format!("{path}/states"));
                 let reset = config_int_locked(&mut config, &format!("{path}/reset"));
-                if name.is_some() || !options.is_empty() {
+                if name.is_some() || options.iter().any(|option| !option.is_empty()) {
                     result.push(SchemaSwitch {
                         name,
                         options,
@@ -386,33 +391,63 @@ pub(crate) fn set_switch_setting(
     switch_name: &str,
     value: usize,
 ) -> Result<Vec<SchemaSwitchSetting>, String> {
-    let switches = list_switch_settings(control_root, dirs, schema_id)?;
-    let switch = switches
-        .iter()
-        .find(|switch| switch.name == switch_name)
-        .ok_or("Rime switch is unavailable")?;
-    if value >= switch.states.len() {
-        return Err("Rime switch value is out of range".into());
-    }
-    let values = if switch.options.is_empty() {
-        vec![(switch.name.clone(), value != 0)]
-    } else {
-        switch
-            .options
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (name.clone(), index == value))
-            .collect()
+    let raw_switches = {
+        let _rime = rime_api_lock();
+        read_schema_switches_locked(schema_id)
     };
     let previous = schema_switch_request::read_at(&dirs.user_data_dir)?;
     let live =
         schema_switch_request::live_state(control_root, dirs, schema_id, previous.generation);
-    // Do not replay an old App preference over a newer F4 change to another switch.
-    let carry_forward = previous.options.into_keys().filter_map(|name| {
-        let enabled = live.as_ref()?.option(&name)?;
-        Some((name, enabled))
+    let user: Value = match std::fs::read(dirs.user_data_dir.join("user.yaml")) {
+        Ok(bytes) => serde_yaml::from_slice(&bytes)
+            .map_err(|error| format!("read Rime user config: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(format!("read Rime user config: {error}")),
+    };
+    let pending = previous.generation > schema_switch_applied_generation(&dirs.user_data_dir)?;
+    let visible = visible_switch_entries(schema_id, &raw_switches, |name, has_reset| {
+        if let Some(value) = live.as_ref().and_then(|state| state.option(name)) {
+            return Some(value);
+        }
+        if has_reset {
+            previous.options.get(name).copied()
+        } else {
+            pending
+                .then(|| previous.options.get(name).copied())
+                .flatten()
+                .or_else(|| user.get("var")?.get("option")?.get(name)?.as_bool())
+        }
     });
-    schema_switch_request::merge(&dirs.user_data_dir, carry_forward.chain(values))?;
+    let (raw_index, switch) = visible
+        .iter()
+        .find(|(_, switch)| switch.name == switch_name)
+        .ok_or("Rime switch is unavailable")?;
+    if value >= switch.states.len() {
+        return Err("Rime switch value is out of range".into());
+    }
+    let values: Vec<(String, bool)> = if switch.options.is_empty() {
+        vec![(switch.name.clone(), value != 0)]
+    } else {
+        let selected = &switch.options[value];
+        let mut pairs: Vec<(String, bool)> = raw_switches[*raw_index]
+            .options
+            .iter()
+            .filter(|name| !name.is_empty() && *name != selected)
+            .map(|name| (name.clone(), false))
+            .collect();
+        pairs.push((selected.clone(), true));
+        pairs
+    };
+    // Do not replay an old App preference over a newer F4 change to another switch.
+    let carry_forward = previous
+        .options
+        .into_keys()
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let enabled = live.as_ref()?.option(&name)?;
+            Some((name, enabled))
+        });
+    let _ = schema_switch_request::merge(&dirs.user_data_dir, carry_forward.chain(values))?;
     list_switch_settings(control_root, dirs, schema_id)
 }
 
@@ -425,6 +460,7 @@ pub(super) fn persist_requested_switches_locked(
     let names: HashSet<_> = read_schema_switches_locked(schema_id)
         .into_iter()
         .flat_map(|switch| switch.name.into_iter().chain(switch.options))
+        .filter(|name| !name.is_empty())
         .collect();
     let selected_schema = request
         .schema_id
@@ -547,4 +583,37 @@ fn config_optional_string_list_locked(config: &mut RimeConfig, key: &str) -> Opt
 
 pub(super) fn config_string_list_locked(config: &mut RimeConfig, key: &str) -> Vec<String> {
     config_optional_string_list_locked(config, key).unwrap_or_default()
+}
+
+fn config_positional_string_list_locked(config: &mut RimeConfig, key: &str) -> Vec<String> {
+    let Ok(key) = CString::new(key) else {
+        return Vec::new();
+    };
+    unsafe {
+        let api = rime_get_api();
+        let Some(begin) = rime_api_member!(api, config_begin_list) else {
+            return Vec::new();
+        };
+        let Some(next) = rime_api_member!(api, config_next) else {
+            return Vec::new();
+        };
+        let Some(end) = rime_api_member!(api, config_end) else {
+            return Vec::new();
+        };
+        let get = rime_api_member!(api, config_get_cstring);
+        let mut iterator: RimeConfigIterator = std::mem::zeroed();
+        if begin(&mut iterator, config, key.as_ptr()) == 0 {
+            return Vec::new();
+        }
+        let mut values = Vec::new();
+        while next(&mut iterator) != 0 {
+            let value = cstr_to_str(iterator.path)
+                .and_then(|path| CString::new(path).ok())
+                .and_then(|path| get.and_then(|get| cstr_to_str(get(config, path.as_ptr()))))
+                .unwrap_or_default();
+            values.push(value);
+        }
+        end(&mut iterator);
+        values
+    }
 }

@@ -485,3 +485,306 @@ fn reading_without_a_deployed_schema_returns_no_switches() {
     assert!(list_schema_switches(&dir).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mismatched_and_sparse_radio_groups_keep_positional_labels_and_clear_unlabelled_options() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-sparse-radio", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let schema = std::fs::read_to_string(&path).unwrap();
+        let extra = concat!(
+            "  - options: [s2s, s2t, s2hk, s2tw]\n",
+            "    states: [简体, 通繁, 港繁]\n",
+            "  - options: [gap_a, gap_b, gap_c]\n",
+            "    states: [\"\", 乙, 丙]\n",
+            "  - options: [extra_a, extra_b]\n",
+            "    states: [甲, 乙, 多余]\n",
+            "  - options: [only_a, hidden_b]\n",
+            "    states: [仅此项]\n",
+            "  - options: [oor_a, oor_b, oor_c]\n",
+            "    reset: 99\n",
+            "    states: [项一, 项二, 项三]\n",
+            "  - options: [shared_opt, branch_a]\n",
+            "    states: [共享甲, 分支甲]\n",
+            "  - options: [shared_opt, branch_b]\n",
+            "    states: [共享乙, 分支乙]\n",
+            "  - name: extra_toggle\n",
+            "    reset: 2\n",
+            "    states: [关, 开, 多余]\n",
+            "  - name: emoji\n",
+            "    reset: 1\n",
+            "    states: [💀, 😄]\n",
+            "engine:\n",
+        );
+        std::fs::write(&path, schema.replace("engine:\n", extra)).unwrap();
+    });
+    let switches = list_schema_switches(&dir).unwrap();
+
+    // 4 options with 3 labels: keeps the 3 labelled options instead of dropping the group.
+    let s2s = switch(&switches, "s2s");
+    assert_eq!(s2s.options, ["s2s", "s2t", "s2hk"]);
+    assert_eq!(s2s.states, ["简体", "通繁", "港繁"]);
+    assert_eq!(s2s.value, 0);
+
+    // Leading empty state keeps positions: gap_b -> 乙, gap_c -> 丙 (NOT shifted to gap_a!).
+    let gap = switch(&switches, "gap_b");
+    assert_eq!(gap.options, ["gap_b", "gap_c"]);
+    assert_eq!(gap.states, ["乙", "丙"]);
+    assert_eq!(gap.value, 0);
+
+    // Extra state beyond option count is ignored.
+    let extra = switch(&switches, "extra_a");
+    assert_eq!(extra.options, ["extra_a", "extra_b"]);
+    assert_eq!(extra.states, ["甲", "乙"]);
+
+    // Group with one labelled option is still visible.
+    let only = switch(&switches, "only_a");
+    assert_eq!(only.options, ["only_a"]);
+    assert_eq!(only.states, ["仅此项"]);
+    assert_eq!(only.value, 0);
+
+    // Out-of-range reset falls back to index 0 (first option), matching librime.
+    let oor = switch(&switches, "oor_a");
+    assert_eq!(oor.value, 0);
+
+    // Two groups sharing options[0] both appear with distinct names.
+    let shared_groups: Vec<_> = switches
+        .iter()
+        .filter(|s| s.options.first().map(String::as_str) == Some("shared_opt"))
+        .collect();
+    assert_eq!(shared_groups.len(), 2);
+    assert_ne!(shared_groups[0].name, shared_groups[1].name);
+
+    // Toggle with >2 states keeps first two states; reset: 2 means on (1).
+    let extra_toggle = switch(&switches, "extra_toggle");
+    assert_eq!(extra_toggle.states, ["关", "开"]);
+    assert_eq!(extra_toggle.value, 1);
+
+    // Emoji labels are preserved.
+    let emoji = switch(&switches, "emoji");
+    assert_eq!(emoji.states, ["💀", "😄"]);
+    assert_eq!(emoji.value, 1);
+
+    // Selecting a labelled option turns off unlabelled options too (s2tw = false).
+    let session = runtime.create_session().unwrap();
+    session.set_option("s2tw", true);
+    assert!(session.get_option("s2tw"));
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "s2s", 1).unwrap();
+    let request = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(request.options.get("s2s"), Some(&false));
+    assert_eq!(request.options.get("s2t"), Some(&true));
+    assert_eq!(request.options.get("s2hk"), Some(&false));
+    assert_eq!(request.options.get("s2tw"), Some(&false));
+    runtime.reload_without_deploy().unwrap();
+    assert!(!session.get_option("s2s"));
+    assert!(session.get_option("s2t"));
+    assert!(!session.get_option("s2hk"));
+    assert!(!session.get_option("s2tw"));
+
+    // Selecting in the second shared-option group updates branch_b without touching branch_a.
+    let second_shared_name = shared_groups[1].name.clone();
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, &second_shared_name, 1).unwrap();
+    runtime.reload_without_deploy().unwrap();
+    assert!(session.get_option("branch_b"));
+    assert!(!session.get_option("shared_opt"));
+
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn panel_switch_options_persist_across_restart_and_align_with_app() {
+    const CHILD_ROOT: &str = "KEYTAO_PANEL_SWITCH_CHILD_ROOT";
+    let _serialized = serialized();
+    if let Some(dir) = std::env::var_os(CHILD_ROOT) {
+        let dir = PathBuf::from(dir);
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init_without_deploy().unwrap();
+        let reopened = runtime.create_session().unwrap();
+        // Saved radio group (no reset, in save_options): s2t stays selected, others off.
+        assert!(!reopened.get_option("s2s"));
+        assert!(reopened.get_option("s2t"));
+        assert!(!reopened.get_option("s2hk"));
+        assert!(!reopened.get_option("s2tw"));
+        // Reset radio group (reset: 2): panel chose index 1 (tone_display), survives restart.
+        assert!(!reopened.get_option("raw_input"));
+        assert!(reopened.get_option("tone_display"));
+        assert!(!reopened.get_option("full_pinyin"));
+        // Non-saved, non-reset switch reverts to off after restart, matching librime.
+        assert!(!reopened.get_option("char_priority"));
+        // App agrees with reopened session on every switch.
+        let switches = list_schema_switches(&dir).unwrap();
+        assert_eq!(switch(&switches, "s2s").value, 1);
+        assert_eq!(switch(&switches, "raw_input").value, 1);
+        assert_eq!(switch(&switches, "char_priority").value, 0);
+        // Reverse direction: App selects s2hk (index 2), session picks it up immediately.
+        set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "s2s", 2).unwrap();
+        assert!(!reopened.get_option("s2s"));
+        assert!(!reopened.get_option("s2t"));
+        assert!(reopened.get_option("s2hk"));
+        assert!(!reopened.get_option("s2tw"));
+        drop(reopened);
+        return;
+    }
+
+    let (runtime, dir) = fixture_with_config("switch-panel-persist", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let schema = std::fs::read_to_string(&path).unwrap();
+        let wanxiang_switches = concat!(
+            "  - options: [s2s, s2t, s2hk, s2tw]\n",
+            "    states: [简体, 通繁, 港繁, 臺繁]\n",
+            "  - options: [raw_input, tone_display, full_pinyin]\n",
+            "    reset: 2\n",
+            "    states: [原编码, 有声调, 无声调]\n",
+            "  - name: char_priority\n",
+            "    states: [词组先, 单字先]\n",
+            "engine:\n",
+        );
+        std::fs::write(&path, schema.replace("engine:\n", wanxiang_switches)).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            format!(
+                "config_version: \"1\"\nschema_list:\n  - schema: {}\nswitcher:\n  hotkeys: [F4]\n  fold_options: false\n  save_options: [s2t, s2hk, s2tw, tone_display, full_pinyin]\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+    });
+    let session = runtime.create_session().unwrap();
+    // Simulate stale multi-on state before panel tap: choosing s2t clears ALL siblings.
+    session.set_option("s2hk", true);
+    session.set_option("s2tw", true);
+    session
+        .set_schema_switch_options(&[
+            ("s2s".into(), false),
+            ("s2hk".into(), false),
+            ("s2tw".into(), false),
+            ("s2t".into(), true),
+        ])
+        .unwrap();
+    assert!(!session.get_option("s2s"));
+    assert!(session.get_option("s2t"));
+    assert!(!session.get_option("s2hk"));
+    assert!(!session.get_option("s2tw"));
+
+    // Choose index 1 (tone_display) in the reset: 2 group and turn on non-saved char_priority.
+    session
+        .set_schema_switch_options(&[
+            ("raw_input".into(), false),
+            ("full_pinyin".into(), false),
+            ("tone_display".into(), true),
+        ])
+        .unwrap();
+    session
+        .set_schema_switch_options(&[("char_priority".into(), true)])
+        .unwrap();
+
+    // App sees the live choices immediately while the session is still open.
+    let switches = list_schema_switches(&dir).unwrap();
+    assert_eq!(switch(&switches, "s2s").value, 1);
+    assert_eq!(switch(&switches, "raw_input").value, 1);
+    assert_eq!(switch(&switches, "char_priority").value, 1);
+
+    // Close keyboard (drop session) and reopen in a fresh process.
+    drop(session);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "panel_switch_options_persist_across_restart_and_align_with_app",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT, &dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn panel_radio_switch_updates_candidates_immediately_and_survives_english_snapshot() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-radio-candidates", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let schema = std::fs::read_to_string(&path).unwrap();
+        let patched = schema
+            .replace(
+                "engine:\n",
+                concat!(
+                    "  - options: [full_shape, half_shape_hidden]\n",
+                    "    states: [全角]\n",
+                    "  - name: hidden_flag\n",
+                    "    reset: 0\n",
+                    "engine:\n",
+                ),
+            )
+            .replace(
+                "    - speller\n",
+                "    - speller\n    - punctuator\n",
+            )
+            .replace(
+                "    - fallback_segmentor\n",
+                "    - punct_segmentor\n    - fallback_segmentor\n",
+            )
+            .replace(
+                "    - table_translator\n",
+                "    - punct_translator\n    - table_translator\n",
+            )
+            + "punctuator:\n  full_shape:\n    ',': [ '，', '、' ]\n  half_shape:\n    ',': [ ',', ';' ]\n";
+        std::fs::write(&path, &patched).unwrap();
+        std::fs::write(
+            dir.join("easy_en.schema.yaml"),
+            patched
+                .replace(
+                    &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                    "schema_id: easy_en",
+                )
+                .replace("name: KeyTao Smoke", "name: Easy English"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: easy_en\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("keytao-ime.json"), br#"{"englishMode":"schema"}"#).unwrap();
+    });
+    let session = runtime.create_session().unwrap();
+    session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+
+    // Start composing ',' in half_shape (full_shape=false): candidate is ",".
+    let before = session.process_key_result(',' as u32, 0).unwrap();
+    assert_eq!(before.state.candidates.first().map(|c| c.text.as_str()), Some(","));
+
+    // Flip radio group via panel API: full_shape=true, half_shape_hidden=false.
+    // Candidates update immediately without retyping.
+    let after = session
+        .set_schema_switch_options(&[
+            ("half_shape_hidden".into(), false),
+            ("full_shape".into(), true),
+        ])
+        .unwrap();
+    assert_eq!(after.candidates.first().map(|c| c.text.as_str()), Some("，"));
+    session.reset();
+
+    // Also turn on an unlabelled hidden flag, then round-trip through English schema.
+    session.set_option("hidden_flag", true);
+    session.set_english_mode(true).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, "easy_en");
+    session.set_english_mode(false).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(session.get_option("full_shape"));
+    assert!(!session.get_option("half_shape_hidden"));
+    assert!(session.get_option("hidden_flag"));
+
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}

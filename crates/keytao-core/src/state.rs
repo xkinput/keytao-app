@@ -268,45 +268,112 @@ pub struct SchemaSwitchSetting {
 pub(crate) fn visible_switch_settings(
     schema_id: &str,
     switches: Vec<SchemaSwitch>,
-    mut saved_option: impl FnMut(&str, bool) -> Option<bool>,
+    saved_option: impl FnMut(&str, bool) -> Option<bool>,
 ) -> Vec<SchemaSwitchSetting> {
-    switches
+    visible_switch_entries(schema_id, &switches, saved_option)
         .into_iter()
-        .filter_map(|switch| {
-            let count = if switch.options.is_empty() {
-                2
-            } else {
-                switch.options.len()
-            };
-            if switch.states.len() != count || count < 2 {
-                return None;
-            }
-            let reset = switch
-                .reset
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|value| *value < count)
-                .unwrap_or(0);
-            let (name, value) = if switch.options.is_empty() {
-                let name = switch.name?;
-                let value = saved_option(&name, switch.reset.is_some())
+        .map(|(_, setting)| setting)
+        .collect()
+}
+
+pub(crate) fn visible_switch_entries(
+    schema_id: &str,
+    switches: &[SchemaSwitch],
+    mut saved_option: impl FnMut(&str, bool) -> Option<bool>,
+) -> Vec<(usize, SchemaSwitchSetting)> {
+    let mut used_names = std::collections::HashSet::new();
+    switches
+        .iter()
+        .enumerate()
+        .filter_map(|(raw_index, switch)| {
+            let has_reset = switch.reset.is_some_and(|value| value >= 0);
+            if switch.options.is_empty() {
+                let name = switch.name.as_ref().filter(|name| !name.is_empty())?.clone();
+                let off = switch.states.first().filter(|state| !state.is_empty())?.clone();
+                let on = switch.states.get(1).filter(|state| !state.is_empty())?.clone();
+                let reset = switch
+                    .reset
+                    .filter(|&value| value >= 0)
+                    .map_or(0, |value| usize::from(value != 0));
+                let value = saved_option(&name, has_reset)
                     .map(usize::from)
                     .unwrap_or(reset);
-                (name, value)
+                used_names.insert(name.clone());
+                return Some((
+                    raw_index,
+                    SchemaSwitchSetting {
+                        schema_id: schema_id.into(),
+                        name,
+                        states: vec![off, on],
+                        value,
+                        options: Vec::new(),
+                    },
+                ));
+            }
+
+            let labelled: Vec<(usize, String, String)> = switch
+                .options
+                .iter()
+                .enumerate()
+                .filter_map(|(option_index, option_name)| {
+                    if option_name.is_empty() {
+                        return None;
+                    }
+                    let label = switch
+                        .states
+                        .get(option_index)
+                        .filter(|state| !state.is_empty())?;
+                    Some((option_index, option_name.clone(), label.clone()))
+                })
+                .collect();
+            if labelled.is_empty() {
+                return None;
+            }
+            let mut active = None;
+            let mut any_known = false;
+            for (visible_index, (_, option_name, _)) in labelled.iter().enumerate() {
+                if let Some(enabled) = saved_option(option_name, has_reset) {
+                    any_known = true;
+                    if enabled && active.is_none() {
+                        active = Some(visible_index);
+                    }
+                }
+            }
+            let value = active.unwrap_or_else(|| {
+                if any_known {
+                    0
+                } else {
+                    switch
+                        .reset
+                        .and_then(|value| usize::try_from(value).ok())
+                        .and_then(|reset_index| {
+                            labelled
+                                .iter()
+                                .position(|(option_index, _, _)| *option_index == reset_index)
+                        })
+                        .unwrap_or(0)
+                }
+            });
+            let first = labelled[0].1.clone();
+            let name = if used_names.insert(first.clone()) {
+                first
             } else {
-                let value = switch
-                    .options
-                    .iter()
-                    .position(|name| saved_option(name, switch.reset.is_some()) == Some(true))
-                    .unwrap_or(reset);
-                (switch.options[0].clone(), value)
+                let unique = format!("{first}#{raw_index}");
+                used_names.insert(unique.clone());
+                unique
             };
-            Some(SchemaSwitchSetting {
-                schema_id: schema_id.into(),
-                name,
-                states: switch.states,
-                value,
-                options: switch.options,
-            })
+            let options = labelled.iter().map(|(_, option_name, _)| option_name.clone()).collect();
+            let states = labelled.into_iter().map(|(_, _, label)| label).collect();
+            Some((
+                raw_index,
+                SchemaSwitchSetting {
+                    schema_id: schema_id.into(),
+                    name,
+                    states,
+                    value,
+                    options,
+                },
+            ))
         })
         .collect()
 }

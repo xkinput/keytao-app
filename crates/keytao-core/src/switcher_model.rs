@@ -688,7 +688,10 @@ impl Menu {
         let mut switches = Vec::new();
         let mut labels = Vec::new();
         for switch in active_switches {
-            if switch.states.len() < 2 || switch.value >= switch.states.len() {
+            if switch.states.is_empty()
+                || switch.value >= switch.states.len()
+                || (switch.options.is_empty() && switch.states.len() < 2)
+            {
                 continue;
             }
             labels.push(switch.states[switch.value].clone());

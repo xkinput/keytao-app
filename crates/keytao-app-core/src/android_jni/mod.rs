@@ -1781,6 +1781,42 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetOpti
 }
 
 #[cfg(target_os = "android")]
+#[derive(serde::Deserialize)]
+struct AndroidSwitchOptionUpdate {
+    name: String,
+    enabled: bool,
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetSwitchOptions(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    options_json: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeSetSwitchOptions", std::ptr::null_mut(), || {
+        let Some(session) = android_session(session) else {
+            return std::ptr::null_mut();
+        };
+        let Some(raw) = optional_jni_text(&mut env, options_json) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(updates) = serde_json::from_str::<Vec<AndroidSwitchOptionUpdate>>(&raw) else {
+            return std::ptr::null_mut();
+        };
+        let pairs: Vec<(String, bool)> = updates
+            .into_iter()
+            .map(|entry| (entry.name, entry.enabled))
+            .collect();
+        let Some(state) = session.set_schema_switch_options(&pairs) else {
+            return std::ptr::null_mut();
+        };
+        jni_string(&mut env, &android_state_json(state, false))
+    })
+}
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeChangePage(
     mut env: JNIEnv<'_>,

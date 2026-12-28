@@ -517,7 +517,7 @@ pub(crate) fn schema_option_names(switches: Vec<SchemaSwitch>) -> impl Iterator<
     switches
         .into_iter()
         .flat_map(|s| s.name.into_iter().chain(s.options))
-        .filter(|name| name != "ascii_mode")
+        .filter(|name| !name.is_empty() && name != "ascii_mode")
 }
 
 pub(crate) fn schema_options(engine: &dyn EnglishBackend) -> BTreeMap<String, bool> {

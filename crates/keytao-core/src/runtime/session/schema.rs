@@ -217,6 +217,67 @@ impl ImeRuntimeSession {
         )
     }
 
+    /// Apply one switch change from a mobile panel (a toggle or a full radio
+    /// group update), persisting `switcher/save_options` to librime's user
+    /// config and recording the choice in `schema_switch_request` so `reset:`
+    /// switches survive keyboard restart and stay aligned with the App.
+    pub fn set_schema_switch_options(&self, options: &[(String, bool)]) -> Option<ImeState> {
+        let applied: Vec<(String, bool)> = options
+            .iter()
+            .filter(|(name, _)| !name.is_empty())
+            .cloned()
+            .collect();
+        if applied.is_empty() {
+            return None;
+        }
+        self.observe(
+            |_| {
+                self.dismiss_prediction();
+                self.context_ascii_mode.store(0, Ordering::Release);
+                self.close_package_menu();
+                self.with_engine_and_mode(|engine, _, mode, ime_host, _| {
+                    let mut state = None;
+                    for (name, enabled) in &applied {
+                        state = Some(if name == "ascii_mode" {
+                            engine.set_ascii_mode(*enabled)
+                        } else {
+                            engine.set_option(name, *enabled)
+                        });
+                    }
+                    if ime_host && !PROCESS_RIME.using_libjd() {
+                        engine.persist_switch_options(&applied);
+                        let schema_root = PROCESS_RIME.schema_root(&self.dirs.user);
+                        if let Ok(previous) = schema_switch_request::read_at(&schema_root) {
+                            let carry_forward = previous
+                                .options
+                                .into_keys()
+                                .filter(|name| !name.is_empty())
+                                .map(|name| {
+                                    let enabled = if name == "ascii_mode" {
+                                        engine.is_ascii_mode()
+                                    } else {
+                                        engine.get_option(&name)
+                                    };
+                                    (name, enabled)
+                                });
+                            if let Ok(generation) = schema_switch_request::merge(
+                                &schema_root,
+                                carry_forward.chain(applied.clone()),
+                            ) {
+                                let _ =
+                                    schema_switch_request::acknowledge(&schema_root, generation);
+                            }
+                        }
+                    }
+                    let mut state = state.unwrap_or_else(|| engine.state());
+                    mode.apply_to_state(&mut state);
+                    state
+                })
+            },
+            Option::as_ref,
+        )
+    }
+
     pub(super) fn with_mode_change(
         &self,
         action: impl FnOnce(&dyn ImeBackend) -> ImeState,

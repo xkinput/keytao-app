@@ -1188,6 +1188,9 @@ impl ImeRuntime {
                         Some(engine.as_ref()),
                         request.as_ref(),
                     )?;
+                } else if self.0.ime_host && !libjd {
+                    let live = global_input::InputState::read(engine.as_ref());
+                    PROCESS_RIME.publish_live_switches(&dirs.user, &schema_root, &live);
                 }
                 Some(engine)
             } else {

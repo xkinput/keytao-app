@@ -2173,6 +2173,29 @@ pub extern "C" fn keytao_session_set_option_json(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct SwitchOptionUpdate {
+    name: String,
+    enabled: bool,
+}
+
+#[no_mangle]
+pub extern "C" fn keytao_session_set_switch_options_json(
+    session: *mut c_void,
+    options_json: *const c_char,
+) -> *mut c_char {
+    session_json("keytao_session_set_switch_options_json", session, |s| {
+        let raw = c_string_arg(options_json, "options_json").ok()?;
+        let updates: Vec<SwitchOptionUpdate> = serde_json::from_str(&raw).ok()?;
+        let pairs: Vec<(String, bool)> = updates
+            .into_iter()
+            .map(|entry| (entry.name, entry.enabled))
+            .collect();
+        s.set_schema_switch_options(&pairs)
+            .map(|state| state_json(state, false))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn keytao_session_change_page_json(
     session: *mut c_void,
