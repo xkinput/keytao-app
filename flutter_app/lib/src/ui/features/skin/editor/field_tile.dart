@@ -526,6 +526,10 @@ class _FontButtonState extends State<_FontButton> {
       context,
       controller: draft.controller,
       selected: draft.value(path) as String? ?? '',
+      inUseFamilies: draft.fontFamiliesInUse(),
+      onDeletedInUse: (deletedFamily) async {
+        draft.clearDeletedFont(deletedFamily);
+      },
     );
     // The list knows the name to show now.
     if (mounted) setState(() {});
@@ -544,7 +548,7 @@ class _FontButtonState extends State<_FontButton> {
     final draft = widget.draft, path = widget.field.path;
     final family = draft.value(path) as String? ?? '';
     final name = SystemFontCatalog.forController(draft.controller).families
-        ?.where((font) => font.family == family)
+        ?.where((font) => font.family.toLowerCase() == family.toLowerCase())
         .firstOrNull
         ?.displayName;
     return AppButton(

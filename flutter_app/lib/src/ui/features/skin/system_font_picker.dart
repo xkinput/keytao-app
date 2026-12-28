@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -36,11 +38,35 @@ String closestThemeFontWeight(String weight, List<String> supported) {
   );
 }
 
+bool fontFamilyMatches(String raw, String family) {
+  if (family.isEmpty || raw.isEmpty) return false;
+  final lower = family.toLowerCase();
+  return raw
+      .split(',')
+      .map((part) => part.trim())
+      .any((part) => part.isNotEmpty && part.toLowerCase() == lower);
+}
+
+class _FontLoadJob {
+  _FontLoadJob(this.key);
+
+  final (String, bool) key;
+  final completer = Completer<String?>();
+  final tokens = <Object>{};
+  bool started = false;
+  bool cancelled = false;
+  bool stale = false;
+}
+
 class SystemFontCatalog extends ChangeNotifier {
   SystemFontCatalog._(this.controller);
 
   static final _catalogs = Expando<SystemFontCatalog>();
   static int _nextAlias = 0;
+  static final _permanentToken = Object();
+
+  /// FontLoader aliases actually registered via [FontLoader.load].
+  static final Set<String> loadedFontAliases = <String>{};
 
   static SystemFontCatalog forController(AppController controller) =>
       _catalogs[controller] ??= SystemFontCatalog._(controller);
@@ -48,11 +74,28 @@ class SystemFontCatalog extends ChangeNotifier {
   final AppController controller;
   Future<List<SystemFontFamilyDto>>? _listing;
   List<SystemFontFamilyDto>? families;
-  final _loads = <(String, bool), Future<String?>>{};
+  final _resolvedAliases = <(String, bool), String?>{};
+  final _completedFutures = <(String, bool), Future<String?>>{};
+  final _macLoads = <String, Future<String?>>{};
+  final _jobs = <(String, bool), _FontLoadJob>{};
+  final _queue = Queue<_FontLoadJob>();
+  bool _draining = false;
   final _recentlyImported = <String>[];
   int _revision = 0;
+  bool _importing = false;
+  String? _deletingFamily;
+  List<String> _importErrors = const [];
 
   int get revision => _revision;
+  bool get importing => _importing;
+  String? get deletingFamily => _deletingFamily;
+  List<String> get importErrors => _importErrors;
+
+  void clearImportErrors() {
+    if (_importErrors.isEmpty) return;
+    _importErrors = const [];
+    notifyListeners();
+  }
 
   bool get usesFontLoader => controller.isMobile;
 
@@ -85,9 +128,14 @@ class SystemFontCatalog extends ChangeNotifier {
         importedFile.isNotEmpty;
   }
 
-  List<String>? supportedWeights(String family) => family.isEmpty
-      ? null
-      : families?.where((font) => font.family == family).firstOrNull?.weights;
+  List<String>? supportedWeights(String family) {
+    if (family.isEmpty) return null;
+    final lower = family.toLowerCase();
+    return families
+        ?.where((font) => font.family.toLowerCase() == lower)
+        .firstOrNull
+        ?.weights;
+  }
 
   Future<List<SystemFontFamilyDto>> list() =>
       _listing ??= controller.listSystemFontFamilies().then(
@@ -102,12 +150,83 @@ class SystemFontCatalog extends ChangeNotifier {
         },
       );
 
+  /// Runs a font import owned by the catalog so closing or reopening the
+  /// picker dialog never drops results or permits a second concurrent import.
+  Future<void> importFonts() async {
+    if (_importing) return;
+    _importing = true;
+    notifyListeners();
+    try {
+      final result = await controller.pickAndImportFonts(
+        onFilesPicked: () {
+          if (_importErrors.isNotEmpty) {
+            _importErrors = const [];
+            notifyListeners();
+          }
+        },
+      );
+      if (result == null) return;
+      final errors = [
+        for (final failure in result.failed)
+          '「${failure.fileName}」${failure.reason}',
+      ];
+      _importErrors = errors;
+      if (result.imported.isNotEmpty) {
+        await refresh(newlyImported: result.imported);
+      } else {
+        notifyListeners();
+      }
+    } catch (failure) {
+      _importErrors = ['字体导入失败：${errorText(failure)}'];
+      notifyListeners();
+    } finally {
+      _importing = false;
+      notifyListeners();
+    }
+  }
+
+  /// Runs an imported-font deletion owned by the catalog so closing the
+  /// picker mid-delete still refreshes the list and replaces in-use themes.
+  Future<bool> deleteFont(
+    SystemFontFamilyDto font, {
+    required bool inUse,
+    Future<void> Function(String family)? onDeletedInUse,
+  }) async {
+    if (_deletingFamily != null) return false;
+    _deletingFamily = font.family;
+    notifyListeners();
+    try {
+      await controller.deleteImportedFont(family: font.family);
+      Object? themeError;
+      if (inUse && onDeletedInUse != null) {
+        try {
+          await onDeletedInUse(font.family);
+        } catch (error) {
+          themeError = error;
+        }
+      }
+      await refresh(deletedFamily: font.family);
+      if (themeError != null) throw themeError;
+      return true;
+    } catch (failure) {
+      _importErrors = ['删除「${font.displayName}」失败：${errorText(failure)}'];
+      notifyListeners();
+      return false;
+    } finally {
+      _deletingFamily = null;
+      notifyListeners();
+    }
+  }
+
   /// Refreshes the listing after importing or deleting fonts and drops cached
   /// preview font loads for affected families so previews update at once.
   Future<List<SystemFontFamilyDto>> refresh({
     List<String> newlyImported = const [],
     String? deletedFamily,
   }) async {
+    final fonts = await controller.listSystemFontFamilies();
+    families = fonts;
+    _listing = Future<List<SystemFontFamilyDto>>.value(fonts);
     if (newlyImported.isNotEmpty) {
       for (final family in newlyImported.reversed) {
         _recentlyImported.removeWhere(
@@ -123,8 +242,6 @@ class SystemFontCatalog extends ChangeNotifier {
       );
       _evictLoad(deletedFamily);
     }
-    _listing = null;
-    final fonts = await list();
     _revision++;
     notifyListeners();
     return fonts;
@@ -132,7 +249,20 @@ class SystemFontCatalog extends ChangeNotifier {
 
   void _evictLoad(String family) {
     final lower = family.toLowerCase();
-    _loads.removeWhere((key, _) => key.$1.toLowerCase() == lower);
+    _resolvedAliases.removeWhere((key, _) => key.$1.toLowerCase() == lower);
+    _completedFutures.removeWhere((key, _) => key.$1.toLowerCase() == lower);
+    _macLoads.removeWhere((key, _) => key.toLowerCase() == lower);
+    for (final entry in _jobs.entries.toList()) {
+      if (entry.key.$1.toLowerCase() != lower) continue;
+      final job = entry.value;
+      job.stale = true;
+      if (!job.started) {
+        job.cancelled = true;
+        _queue.remove(job);
+        _jobs.remove(entry.key);
+        if (!job.completer.isCompleted) job.completer.complete(null);
+      }
+    }
   }
 
   /// Imported fonts with newly imported ones at the top.
@@ -163,8 +293,37 @@ class SystemFontCatalog extends ChangeNotifier {
     return [...recent, ...rest];
   }
 
+  String? cachedAlias(
+    String family, {
+    bool? imported,
+    String? importedFile,
+  }) {
+    if (!usesFontLoaderFor(
+      family,
+      imported: imported,
+      importedFile: importedFile,
+    )) {
+      return null;
+    }
+    return _resolvedAliases[(family, true)];
+  }
+
   Future<String?>? load(
     String family, {
+    bool? imported,
+    String? importedFile,
+  }) => subscribe(
+    family,
+    _permanentToken,
+    imported: imported,
+    importedFile: importedFile,
+  );
+
+  /// Requests a font preview load tied to [token]. Queued [FontLoader] loads
+  /// run one at a time and are skipped if [unsubscribe] runs before their turn.
+  Future<String?>? subscribe(
+    String family,
+    Object token, {
     bool? imported,
     String? importedFile,
   }) {
@@ -174,21 +333,23 @@ class SystemFontCatalog extends ChangeNotifier {
       importedFile: importedFile,
     );
     if (useLoader) {
-      return _loads.putIfAbsent(
-        (family, true),
-        () => measureAppOperation(AppOperationName.loadSystemFont, () async {
-          final alias = 'keytao-system-font-${_nextAlias++}';
-          final bytes = await controller.loadSystemFontBytes(family: family);
-          final loader = FontLoader(alias)
-            ..addFont(Future.value(ByteData.sublistView(bytes)));
-          await loader.load();
-          return alias;
-        }),
-      );
+      final key = (family, true);
+      final done = _completedFutures[key];
+      if (done != null) return done;
+      final existing = _jobs[key];
+      if (existing != null) {
+        existing.tokens.add(token);
+        return existing.completer.future;
+      }
+      final job = _FontLoadJob(key)..tokens.add(token);
+      _jobs[key] = job;
+      _queue.addLast(job);
+      unawaited(_drainQueue());
+      return job.completer.future;
     }
     if (controller.info.platform == BridgePlatform.macOs) {
-      return _loads.putIfAbsent(
-        (family, false),
+      return _macLoads.putIfAbsent(
+        family,
         () => measureAppOperation(
           AppOperationName.loadSystemFont,
           () => _resolveMacFamily(family),
@@ -196,6 +357,64 @@ class SystemFontCatalog extends ChangeNotifier {
       );
     }
     return null;
+  }
+
+  void unsubscribe(String family, Object token) {
+    final key = (family, true);
+    final job = _jobs[key];
+    if (job == null) return;
+    job.tokens.remove(token);
+    if (job.tokens.isEmpty && !job.started) {
+      job.cancelled = true;
+      _queue.remove(job);
+      _jobs.remove(key);
+      if (!job.completer.isCompleted) job.completer.complete(null);
+    }
+  }
+
+  Future<void> _drainQueue() async {
+    if (_draining) return;
+    _draining = true;
+    try {
+      while (_queue.isNotEmpty) {
+        final job = _queue.removeFirst();
+        if (job.cancelled || job.tokens.isEmpty) {
+          if (identical(_jobs[job.key], job)) _jobs.remove(job.key);
+          if (!job.completer.isCompleted) job.completer.complete(null);
+          continue;
+        }
+        job.started = true;
+        try {
+          final alias = await measureAppOperation(
+            AppOperationName.loadSystemFont,
+            () async {
+              final name = 'keytao-system-font-${_nextAlias++}';
+              final bytes = await controller.loadSystemFontBytes(
+                family: job.key.$1,
+              );
+              final loader = FontLoader(name)
+                ..addFont(Future.value(ByteData.sublistView(bytes)));
+              await loader.load();
+              loadedFontAliases.add(name);
+              return name;
+            },
+          );
+          if (!job.stale) {
+            _resolvedAliases[job.key] = alias;
+            _completedFutures[job.key] = Future<String?>.value(alias);
+          }
+          if (!job.completer.isCompleted) job.completer.complete(alias);
+        } catch (_) {
+          if (!job.completer.isCompleted) job.completer.complete(null);
+        } finally {
+          if (identical(_jobs[job.key], job)) {
+            _jobs.remove(job.key);
+          }
+        }
+      }
+    } finally {
+      _draining = false;
+    }
   }
 
   Future<String?> _resolveMacFamily(String family) async {
@@ -225,7 +444,7 @@ Future<String?> showThemeFontPicker(
   required AppController controller,
   required String selected,
   Iterable<String> inUseFamilies = const [],
-  Future<void> Function()? onDeletedInUse,
+  Future<void> Function(String family)? onDeletedInUse,
 }) {
   var deletedInUse = false;
   return showAppDialog<String>(
@@ -255,9 +474,9 @@ Future<String?> showThemeFontPicker(
           catalog: SystemFontCatalog.forController(controller),
           selected: selected,
           inUseFamilies: inUseFamilies,
-          onDeletedInUse: () async {
+          onDeletedInUse: (family) async {
             deletedInUse = true;
-            await onDeletedInUse?.call();
+            await onDeletedInUse?.call(family);
           },
         ),
       ),
@@ -297,7 +516,7 @@ class SystemFontPicker extends StatefulWidget {
   final SystemFontCatalog catalog;
   final String selected;
   final Iterable<String> inUseFamilies;
-  final Future<void> Function()? onDeletedInUse;
+  final Future<void> Function(String family)? onDeletedInUse;
 
   /// Test/screenshot hook for showing an import error notice directly.
   final List<String> initialImportErrors;
@@ -310,64 +529,58 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   final _search = TextEditingController();
   late var _listing = widget.catalog.list();
   late String _selected = widget.selected;
-  bool _importing = false;
-  String? _deletingFamily;
-  late List<String> _importErrors = List.of(widget.initialImportErrors);
+  late List<String> _initialErrors = List.of(widget.initialImportErrors);
+
+  List<String> get _errors => _initialErrors.isNotEmpty
+      ? _initialErrors
+      : widget.catalog.importErrors;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.catalog.addListener(_onCatalogChanged);
+  }
+
+  @override
+  void didUpdateWidget(SystemFontPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.catalog != widget.catalog) {
+      oldWidget.catalog.removeListener(_onCatalogChanged);
+      widget.catalog.addListener(_onCatalogChanged);
+      _listing = widget.catalog.list();
+    }
+  }
+
+  void _onCatalogChanged() {
+    if (!mounted) return;
+    setState(() {
+      _listing = widget.catalog.list();
+    });
+  }
 
   @override
   void dispose() {
+    widget.catalog.removeListener(_onCatalogChanged);
     _search.dispose();
     super.dispose();
   }
 
   bool _isFamilyInUse(String family) {
     if (family.isEmpty) return false;
-    final lower = family.toLowerCase();
-    bool matchesList(String raw) => raw
-        .split(',')
-        .map((part) => part.trim())
-        .any((part) => part.isNotEmpty && part.toLowerCase() == lower);
-    if (matchesList(_selected)) return true;
-    return widget.inUseFamilies.any(matchesList);
+    if (fontFamilyMatches(_selected, family)) return true;
+    return widget.inUseFamilies.any((raw) => fontFamilyMatches(raw, family));
   }
 
   Future<void> _importFonts() async {
-    if (_importing) return;
-    setState(() => _importing = true);
-    try {
-      final files = await widget.catalog.controller.pickFontFiles();
-      if (!mounted) return;
-      if (files.isEmpty) return;
-      setState(() => _importErrors = const []);
-      final result = await widget.catalog.controller.importFontFiles(files);
-      if (!mounted) return;
-      final errors = [
-        for (final failure in result.failed)
-          '「${failure.fileName}」${failure.reason}',
-      ];
-      if (result.imported.isNotEmpty) {
-        final refreshed = widget.catalog.refresh(
-          newlyImported: result.imported,
-        );
-        setState(() {
-          _listing = refreshed;
-          _importErrors = errors;
-        });
-        await refreshed;
-      } else {
-        setState(() => _importErrors = errors);
-      }
-    } catch (failure) {
-      if (mounted) {
-        setState(() => _importErrors = ['字体导入失败：${errorText(failure)}']);
-      }
-    } finally {
-      if (mounted) setState(() => _importing = false);
+    if (widget.catalog.importing) return;
+    if (_initialErrors.isNotEmpty) {
+      setState(() => _initialErrors = const []);
     }
+    await widget.catalog.importFonts();
   }
 
   Future<void> _deleteFont(SystemFontFamilyDto font) async {
-    if (_deletingFamily != null) return;
+    if (widget.catalog.deletingFamily != null) return;
     final inUse = _isFamilyInUse(font.family);
     if (inUse) {
       final ok = await confirm(
@@ -379,28 +592,17 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
       );
       if (!ok || !mounted) return;
     }
-    setState(() => _deletingFamily = font.family);
-    try {
-      await widget.catalog.controller.deleteImportedFont(family: font.family);
-      if (!mounted) return;
-      final refreshed = widget.catalog.refresh(deletedFamily: font.family);
-      setState(() {
-        _listing = refreshed;
-        if (inUse) _selected = '';
-      });
-      await refreshed;
-      if (!mounted) return;
-      if (inUse) {
-        await widget.onDeletedInUse?.call();
-      } else {
-        showToast(context, '已删除 ${font.displayName}');
-      }
-    } catch (failure) {
-      if (mounted) {
-        setState(() => _importErrors = ['删除「${font.displayName}」失败：${errorText(failure)}']);
-      }
-    } finally {
-      if (mounted) setState(() => _deletingFamily = null);
+    final deleted = await widget.catalog.deleteFont(
+      font,
+      inUse: inUse,
+      onDeletedInUse: widget.onDeletedInUse,
+    );
+    if (!deleted || !mounted) return;
+    if (inUse && fontFamilyMatches(_selected, font.family)) {
+      setState(() => _selected = '');
+    }
+    if (!inUse) {
+      showToast(context, '已删除 ${font.displayName}');
     }
   }
 
@@ -410,7 +612,7 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
     final media = MediaQuery.of(context);
     final touch = AppDensity.of(context).isTouch;
     var taken = touch ? 228 : 223;
-    if (_importErrors.isNotEmpty) taken += 64;
+    if (_errors.isNotEmpty) taken += 64;
     return math.max(
       160,
       media.size.height -
@@ -421,7 +623,8 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   }
 
   Widget _row(String family, String name, String? previewFamily) {
-    final palette = AppPalette.of(context), chosen = _selected == family;
+    final palette = AppPalette.of(context);
+    final chosen = _selected.toLowerCase() == family.toLowerCase();
     return Pressable(
       key: ValueKey(family),
       label: name,
@@ -472,15 +675,20 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
   Widget _fontRow(SystemFontFamilyDto font, String? previewFamily) {
     final row = _row(font.family, font.displayName, previewFamily);
     if (!font.imported) return row;
+    final touch = AppDensity.of(context).isTouch;
+    final deleting = widget.catalog.deletingFamily;
     return Row(
       spacing: AppSpace.s4,
       children: [
         Expanded(child: row),
-        AppIconButton(
-          AppIcons.trash,
-          label: '删除${font.displayName}',
-          busy: _deletingFamily == font.family,
-          onPress: _deletingFamily != null ? null : () => _deleteFont(font),
+        Transform.translate(
+          offset: Offset(touch ? AppSpace.s12 : AppSpace.s4, 0),
+          child: AppIconButton(
+            AppIcons.trash,
+            label: '删除${font.displayName}',
+            busy: deleting == font.family,
+            onPress: deleting != null ? null : () => _deleteFont(font),
+          ),
         ),
       ],
     );
@@ -488,17 +696,18 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
 
   Widget _topBar(BuildContext context) {
     final touch = AppDensity.of(context).isTouch;
+    final importing = widget.catalog.importing;
     final search = AppSearchField(
       label: '搜索字体',
       controller: _search,
       onChanged: (_) => setState(() {}),
     );
     final importButton = AppButton(
-      _importing ? '导入中…' : '导入字体',
+      importing ? '导入中…' : '导入字体',
       icon: AppIcons.upload,
-      busy: _importing,
+      busy: importing,
       block: touch,
-      onPress: _importing ? null : _importFonts,
+      onPress: importing ? null : _importFonts,
     );
     if (touch) {
       return Column(
@@ -517,13 +726,21 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
     );
   }
 
-  Widget _errorNotice() => NoticeBanner(
-    tone: Tone.error,
-    title: _importErrors.length == 1 ? _importErrors.single : '部分字体导入失败',
-    description: _importErrors.length > 1 ? _importErrors.join('\n') : null,
-    dismissLabel: '关闭',
-    onDismiss: () => setState(() => _importErrors = const []),
-  );
+  Widget _errorNotice() {
+    final errors = _errors;
+    return NoticeBanner(
+      tone: Tone.error,
+      title: errors.length == 1 ? errors.single : '部分字体导入失败',
+      description: errors.length > 1 ? errors.join('\n') : null,
+      dismissLabel: '关闭',
+      onDismiss: () {
+        if (_initialErrors.isNotEmpty) {
+          setState(() => _initialErrors = const []);
+        }
+        widget.catalog.clearImportErrors();
+      },
+    );
+  }
 
   List<_PickerItem> _buildItems(List<SystemFontFamilyDto> all, String query) {
     bool matches(SystemFontFamilyDto font) =>
@@ -562,20 +779,22 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
     spacing: AppSpace.s16,
     children: [
       _topBar(context),
-      if (_importErrors.isNotEmpty) _errorNotice(),
+      if (_errors.isNotEmpty) _errorNotice(),
       SizedBox(
         height: _height(context),
         child: FutureBuilder<List<SystemFontFamilyDto>>(
           future: _listing,
+          initialData: widget.catalog.families,
           builder: (context, snapshot) {
+            final data = widget.catalog.families ?? snapshot.data;
             if (snapshot.connectionState != ConnectionState.done &&
-                snapshot.data == null) {
+                data == null) {
               return const Align(
                 alignment: Alignment.topCenter,
                 child: AppProgress(label: '正在读取系统字体…'),
               );
             }
-            if (snapshot.hasError && snapshot.data == null) {
+            if (snapshot.hasError && data == null) {
               return EmptyState(
                 icon: AppIcons.alertCircle,
                 title: '字体加载失败',
@@ -590,7 +809,7 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
               );
             }
             final query = _search.text.trim().toLowerCase();
-            final items = _buildItems(snapshot.data ?? const [], query);
+            final items = _buildItems(data ?? const [], query);
             if (items.isEmpty && query.isNotEmpty) {
               return const EmptyState(
                 icon: AppIcons.search,
@@ -625,13 +844,87 @@ class _SystemFontPickerState extends State<SystemFontPicker> {
     ],
   );
 
-  Widget _buildFontItem(SystemFontFamilyDto font) {
-    final load = widget.catalog.load(font.family, imported: font.imported);
-    if (load == null) return _fontRow(font, font.family);
-    return FutureBuilder<String?>(
-      key: ValueKey((font.family, font.imported, widget.catalog.revision)),
-      future: load,
-      builder: (context, snapshot) => _fontRow(font, snapshot.data),
-    );
+  Widget _buildFontItem(SystemFontFamilyDto font) => _FontPreviewRow(
+    key: ValueKey((font.family, font.imported, widget.catalog.revision)),
+    catalog: widget.catalog,
+    font: font,
+    builder: (context, previewFamily) => _fontRow(font, previewFamily),
+  );
+}
+
+class _FontPreviewRow extends StatefulWidget {
+  const _FontPreviewRow({
+    super.key,
+    required this.catalog,
+    required this.font,
+    required this.builder,
+  });
+
+  final SystemFontCatalog catalog;
+  final SystemFontFamilyDto font;
+  final Widget Function(BuildContext context, String? previewFamily) builder;
+
+  @override
+  State<_FontPreviewRow> createState() => _FontPreviewRowState();
+}
+
+class _FontPreviewRowState extends State<_FontPreviewRow> {
+  final _token = Object();
+  String? _previewFamily;
+  Future<String?>? _load;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribe();
   }
+
+  @override
+  void didUpdateWidget(_FontPreviewRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.catalog != widget.catalog ||
+        oldWidget.font.family != widget.font.family ||
+        oldWidget.font.imported != widget.font.imported) {
+      oldWidget.catalog.unsubscribe(oldWidget.font.family, _token);
+      _subscribe();
+    }
+  }
+
+  void _subscribe() {
+    final font = widget.font;
+    final cached = widget.catalog.cachedAlias(
+      font.family,
+      imported: font.imported,
+    );
+    if (cached != null) {
+      _previewFamily = cached;
+      _load = null;
+      return;
+    }
+    final load = widget.catalog.subscribe(
+      font.family,
+      _token,
+      imported: font.imported,
+    );
+    _load = load;
+    if (load == null) {
+      _previewFamily = font.family;
+      return;
+    }
+    _previewFamily = null;
+    load.then((alias) {
+      if (!mounted || _load != load) return;
+      setState(() => _previewFamily = alias);
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.catalog.unsubscribe(widget.font.family, _token);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      widget.builder(context, _previewFamily);
 }
