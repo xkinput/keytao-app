@@ -1309,10 +1309,16 @@ fn remove_schema_at(
     store_snapshot(root, &files, grant_access)
 }
 
-/// Publish input preferences without exposing private metadata or dictionaries.
-pub fn publish_english_settings(root: &Path, enabled: bool) -> Result<(), String> {
+pub(crate) fn build_public_english_settings_bytes(
+    root: &Path,
+    enabled: bool,
+) -> Result<Vec<u8>, String> {
     let switch_key = keytao_core::english_mode::read_english_switch_key(root);
     let switcher_hotkey = keytao_core::switcher_model::read_switcher_hotkey(root);
+    let ai_shortcuts = keytao_core::ai_shortcuts::read_ai_shortcuts_for_platform(
+        root,
+        keytao_core::ai_shortcuts::AiShortcutPlatform::Windows,
+    );
     let mut payload = serde_json::json!({
         "englishMode": if enabled { "schema" } else { "ascii" },
         "candidatePageSize": crate::ime_settings::read_candidate_page_size(root),
@@ -1325,7 +1331,23 @@ pub fn publish_english_settings(root: &Path, enabled: bool) -> Result<(), String
         payload[keytao_core::switcher_model::SWITCHER_HOTKEY_SETTING] =
             serde_json::json!(switcher_hotkey.as_setting());
     }
-    let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    for action in keytao_core::ai_shortcuts::AiShortcutAction::ALL {
+        match ai_shortcuts.get(action) {
+            keytao_core::ai_shortcuts::AiShortcut::Default => {}
+            keytao_core::ai_shortcuts::AiShortcut::Disabled => {
+                payload[action.setting_key()] = serde_json::json!("disabled");
+            }
+            keytao_core::ai_shortcuts::AiShortcut::Shortcut { spec, .. } => {
+                payload[action.setting_key()] = serde_json::json!(spec);
+            }
+        }
+    }
+    serde_json::to_vec(&payload).map_err(|error| error.to_string())
+}
+
+/// Publish input preferences without exposing private metadata or dictionaries.
+pub fn publish_english_settings(root: &Path, enabled: bool) -> Result<(), String> {
+    let bytes = build_public_english_settings_bytes(root, enabled)?;
     publish_files(&[
         (PathBuf::from("keytao-ime.json"), bytes),
         crate::ime_settings::schema_switch_settings_file(root)?,
@@ -1808,6 +1830,29 @@ mod tests {
         store_snapshot(root, &files, false).unwrap();
         assert!(!has_compiled_package_at(root, "keytao").unwrap());
         assert!(has_compiled_package_at(root, "local-other").unwrap());
+    }
+
+    #[test]
+    fn public_english_settings_payload_carries_custom_and_disabled_ai_shortcuts() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(keytao_core::english_mode::SETTINGS_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "englishMode": "schema",
+                "aiAssistantHotkey": "disabled",
+                "aiLiveTranslateHotkey": "Control+Alt+k",
+                "privateToken": "must-not-leak"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bytes = build_public_english_settings_bytes(root.path(), true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["aiAssistantHotkey"], "disabled");
+        assert_eq!(value["aiLiveTranslateHotkey"], "Control+Alt+k");
+        assert!(value.get("aiLivePolishHotkey").is_none());
+        assert!(value.get("privateToken").is_none());
     }
 
     #[test]

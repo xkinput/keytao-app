@@ -133,6 +133,7 @@ fn draw_client_preedit(
 struct IcData {
     session: ImeSession,
     control_alt_tap: ControlAltTap,
+    swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
     /// Last state drawn for this context, so a spot update can move the panel
     /// without waiting for the next key.
     last_state: Option<ImeState>,
@@ -786,6 +787,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         Ok(IcData {
             session,
             control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
             last_state: None,
             state_epoch: self.reload_epoch,
         })
@@ -854,6 +856,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
     ) -> Result<String, ServerError> {
         tracing::info!("XIM ResetIC client_win={}", user_ic.ic.client_win());
         user_ic.user_data.control_alt_tap.clear();
+        user_ic.user_data.swallowed_ai_keys.clear();
         self.deployment.reset();
         self.deployment_text = None;
         self.deployment_input_state = None;
@@ -896,6 +899,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
     ) -> Result<(), ServerError> {
         tracing::info!("XIM SetFocus client_win={}", user_ic.ic.client_win());
         user_ic.user_data.control_alt_tap.clear();
+        user_ic.user_data.swallowed_ai_keys.clear();
         self.deployment.reset();
         self.deployment_text = None;
         self.deployment_input_state = None;
@@ -911,6 +915,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
     ) -> Result<(), ServerError> {
         tracing::info!("XIM UnsetFocus client_win={}", user_ic.ic.client_win());
         user_ic.user_data.control_alt_tap.clear();
+        user_ic.user_data.swallowed_ai_keys.clear();
         runtime_log::drain_key_stats();
         self.deployment.reset();
         self.deployment_text = None;
@@ -933,8 +938,10 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             user_ic.user_data.state_epoch = self.reload_epoch;
             user_ic.user_data.last_state = None;
             user_ic.user_data.control_alt_tap.clear();
+        user_ic.user_data.swallowed_ai_keys.clear();
         }
         if !reload_bus::engine_enabled() {
+            user_ic.user_data.swallowed_ai_keys.clear();
             return Ok(false);
         }
 
@@ -962,10 +969,20 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
 
         if keysym == 0 {
             user_ic.user_data.control_alt_tap.clear();
+        user_ic.user_data.swallowed_ai_keys.clear();
             return Ok(false);
         }
 
-        let mods = u32::from(xev.state);
+        let raw_mods = u32::from(xev.state);
+        // X11 Mod4 is bit 6; Rime's Super modifier is bit 26.
+        let mods = if raw_mods & (1 << 6) != 0 {
+            raw_mods | keytao_core::RIME_MOD_SUPER
+        } else {
+            raw_mods
+        };
+
+        let physical_key =
+            crate::ai_actions::LinuxPhysicalKey::new(u32::from(xev.detail), base_sym);
 
         // ascii_composer needs modifier releases; chord_composer needs printable ones.
         match xev.response_type & 0x7f {
@@ -981,11 +998,25 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                         return Ok(true);
                     }
                 }
+                if user_ic
+                    .user_data
+                    .swallowed_ai_keys
+                    .on_press(physical_key, Some(xev.time))
+                {
+                    return Ok(true);
+                }
                 if user_ic.user_data.control_alt_tap.press(keysym, mods) {
                     return Ok(false);
                 }
             }
             X_KEY_RELEASE => {
+                if user_ic
+                    .user_data
+                    .swallowed_ai_keys
+                    .take_release(physical_key, Some(xev.time))
+                {
+                    return Ok(true);
+                }
                 if let Some(result) = user_ic.user_data.control_alt_tap.release(
                     keysym,
                     mods,
@@ -1034,7 +1065,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                 tracing::trace!("XIM ForwardEvent: ignoring event type {other}");
                 return Ok(false);
             }
-        }
+        };
 
         tracing::trace!(
             "XIM ForwardEvent client_win={} keycode={} keysym={keysym:#x} mods={mods:#x}",
@@ -1085,6 +1116,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // and the digits are ordinary keys for the same reason.
         let result = if key_policy::is_enter_key(keysym)
             && !key_policy::is_configured_schema_shortcut(keysym, effective_mods, &before_state)
+            && !key_policy::is_configured_ai_shortcut(keysym, effective_mods, &before_state)
             && key_policy::enter_action(&before_state) == key_policy::EnterAction::ForwardToRime
         {
             user_ic.user_data.session.process_enter()
@@ -1103,6 +1135,14 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         let Some(result) = result else {
             return Ok(false);
         };
+        if let Some(action) = result.state.ai_action {
+            user_ic
+                .user_data
+                .swallowed_ai_keys
+                .record_swallowed(physical_key);
+            crate::ai_actions::launch_ai_action(action);
+            return Ok(true);
+        }
 
         let consumed = result.accepted;
         let applied = self.apply_ime_state(server, user_ic, result.state);

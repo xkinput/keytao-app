@@ -74,6 +74,8 @@ impl GlobalInput {
             crate::english_mode::read_english_mode(control_root),
             crate::english_mode::read_english_switch_key(control_root),
             crate::switcher_model::read_switcher_hotkey(control_root),
+            crate::ai_shortcuts::read_ai_shortcuts(control_root),
+            crate::ai_shortcuts::read_schema_english_switch_shortcuts(schema_root),
             engine.list_schemas(),
         );
         let state = InputState::read(engine);

@@ -159,18 +159,79 @@ impl ImeRuntimeSession {
         self.process_keys_result(&[(keycode, mask)])
     }
 
+    fn could_be_desktop_ai_shortcut(key: u32, mask: u32) -> bool {
+        if mask & (RIME_RELEASE_MASK | (1 << 7)) != 0
+            || key_policy::is_system_reserved_modifier(mask)
+        {
+            return false;
+        }
+        let mods = rime_modifier_mask(mask);
+        let is_function_key = (0xffbe..=0xffd5).contains(&key);
+        (mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) != 0)
+            || (mods == RIME_MOD_SHIFT && key == key_policy::XK_SPACE)
+            || is_function_key
+    }
+
+    fn process_ai_shortcut_key(&self, key: u32, mask: u32) -> Option<KeyProcessResult> {
+        if !Self::could_be_desktop_ai_shortcut(key, mask)
+            || !engine_choice::is_enabled(&self.dirs.user)
+        {
+            return None;
+        }
+        if try_lock_ignore_poison(&self.inner).is_some_and(|inner| {
+            !inner.ime_host
+                || inner.ai_shortcut_platform == ai_shortcuts::AiShortcutPlatform::Unsupported
+        }) {
+            return None;
+        }
+        let is_repeat = mask & RIME_REPEAT_MASK != 0;
+        let disarm_mask = rime_modifier_mask(mask);
+        self.with_engine_access_mode(false, false, true, |engine, policy, mode, ime_host, _| {
+            if !ime_host || !policy.composing {
+                return None;
+            }
+            let action = mode.match_ai_shortcut(key, mask, engine.switcher_hotkeys())?;
+            lock_ignore_poison(&self.pending).armed_modifier_tap = None;
+            // Disarm any armed solo-Shift/modifier tap in librime / libjd /
+            // inline_ascii without mutating composition or committing text.
+            let _ = engine.process_key_result(key_policy::XK_VOID_SYMBOL, disarm_mask);
+            let mut state = engine.state();
+            mode.apply_to_state(&mut state);
+            if !is_repeat {
+                state.ai_action = Some(action);
+            }
+            Some(KeyProcessResult {
+                state,
+                accepted: true,
+            })
+        })
+        .flatten()
+    }
+
     /// Process one client batch under a single runtime/session access.
     pub fn process_keys_result(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
+        if keys.is_empty() {
+            return None;
+        }
+        if !self.input_policy().composing {
+            return Some(KeyProcessResult {
+                state: ImeState::empty(),
+                accepted: false,
+            });
+        }
+        if keys.len() == 1 {
+            if let Some(result) = self.process_ai_shortcut_key(keys[0].0, keys[0].1) {
+                return Some(result);
+            }
+        }
         let key_presses = keys
             .iter()
             .filter(|(_, mask)| mask & RIME_RELEASE_MASK == 0)
             .count();
         self.observe_input(
-            (!keys.is_empty()).then_some(key_presses),
+            Some(key_presses),
             |commits| {
-                if keys.is_empty() {
-                    None
-                } else if !self.input_policy().composing {
+                if !self.input_policy().composing {
                     Some(KeyProcessResult {
                         state: ImeState::empty(),
                         accepted: false,

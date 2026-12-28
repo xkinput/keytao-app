@@ -683,6 +683,27 @@ List<SearchEntry> buildSearchIndex(
           AppIcons.keyboard,
           'F4 快捷键 菜单',
         );
+        addMainSetting(
+          AppPage.settings,
+          'AI 润色与翻译',
+          '输入设置 › 输入与快捷键',
+          AppIcons.keyboard,
+          'AI 快捷键 润色 翻译',
+        );
+        addMainSetting(
+          AppPage.settings,
+          '边输边译',
+          '输入设置 › 输入与快捷键',
+          AppIcons.keyboard,
+          'AI 快捷键 翻译',
+        );
+        addMainSetting(
+          AppPage.settings,
+          '边输边润色',
+          '输入设置 › 输入与快捷键',
+          AppIcons.keyboard,
+          'AI 快捷键 润色',
+        );
       }
       addMainSetting(
         AppPage.settings,

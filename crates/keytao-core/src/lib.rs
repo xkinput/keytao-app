@@ -16,6 +16,7 @@ pub use deployment_state::{
 };
 #[cfg(test)]
 mod deployment_state_tests;
+pub mod ai_shortcuts;
 pub mod english_mode;
 mod file_lock;
 pub use file_lock::lock_file;
@@ -112,6 +113,7 @@ pub mod key_policy;
 pub use key_policy::{
     rime_modifier_mask, DEFAULT_SELECT_KEYS, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_HYPER,
     RIME_MOD_LOCK, RIME_MOD_META, RIME_MOD_SHIFT, RIME_MOD_SUPER, RIME_RELEASE_MASK,
+    RIME_REPEAT_MASK,
 };
 mod locks;
 pub use locks::*;

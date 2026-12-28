@@ -298,7 +298,7 @@ class SetupStepBody extends StatelessWidget {
       SetupStep.component when !_done => button(
         '下载安装包',
         icon: AppIcons.externalLink,
-        onPress: c.busy ? null : () => c.open('$repositoryUrl/releases'),
+        onPress: c.busy ? null : () => c.open(installPageUrl),
       ),
       SetupStep.install => button(
         c.isInstalling && c.installProgress?.stage == 'downloading'

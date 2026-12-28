@@ -14,6 +14,7 @@
 #![allow(non_snake_case)]
 
 mod accessible_caret;
+mod ai_key_tracker;
 mod app_actions;
 mod appcontainer;
 mod candidate_ui;

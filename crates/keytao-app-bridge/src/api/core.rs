@@ -2464,6 +2464,38 @@ pub async fn set_desktop_switcher_hotkey(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAiShortcutsDto {
+    pub assistant: String,
+    pub live_translate: String,
+    pub live_polish: String,
+}
+
+pub fn get_desktop_ai_shortcuts() -> Result<DesktopAiShortcutsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::get_desktop_ai_shortcuts(
+            runtime::state()?.host.clone(),
+        )
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_desktop_ai_shortcut(
+    action: String,
+    key: String,
+) -> Result<DesktopAiShortcutsDto, String> {
+    runtime::dto(
+        keytao_app_core::ime_settings::set_desktop_ai_shortcut(
+            runtime::state()?.host.clone(),
+            action,
+            key,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    )
+}
+
 pub fn get_candidate_page_size() -> Result<Option<u8>, String> {
     Ok(keytao_app_core::ime_settings::read_candidate_page_size(
         &runtime::state()?.host.user_root()?,

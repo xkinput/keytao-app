@@ -26,6 +26,16 @@ pub(crate) enum AppAction {
     AiLivePolish,
 }
 
+impl From<keytao_core::ai_shortcuts::AiShortcutAction> for AppAction {
+    fn from(action: keytao_core::ai_shortcuts::AiShortcutAction) -> Self {
+        match action {
+            keytao_core::ai_shortcuts::AiShortcutAction::Assistant => Self::AiAssistant,
+            keytao_core::ai_shortcuts::AiShortcutAction::LiveTranslate => Self::AiLiveTranslate,
+            keytao_core::ai_shortcuts::AiShortcutAction::LivePolish => Self::AiLivePolish,
+        }
+    }
+}
+
 impl AppAction {
     fn uri(self) -> &'static str {
         match self {

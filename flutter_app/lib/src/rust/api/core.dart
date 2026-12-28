@@ -1004,6 +1004,17 @@ Future<DesktopSwitcherHotkeyDto> setDesktopSwitcherHotkey({
   required String key,
 }) => RustLib.instance.api.crateApiCoreSetDesktopSwitcherHotkey(key: key);
 
+Future<DesktopAiShortcutsDto> getDesktopAiShortcuts() =>
+    RustLib.instance.api.crateApiCoreGetDesktopAiShortcuts();
+
+Future<DesktopAiShortcutsDto> setDesktopAiShortcut({
+  required String action,
+  required String key,
+}) => RustLib.instance.api.crateApiCoreSetDesktopAiShortcut(
+  action: action,
+  key: key,
+);
+
 Future<int?> getCandidatePageSize() =>
     RustLib.instance.api.crateApiCoreGetCandidatePageSize();
 
@@ -1323,6 +1334,31 @@ class BatchAddUserWordsDto {
           duplicateCount == other.duplicateCount &&
           invalidLines == other.invalidLines &&
           addedEntries == other.addedEntries;
+}
+
+class DesktopAiShortcutsDto {
+  final String assistant;
+  final String liveTranslate;
+  final String livePolish;
+
+  const DesktopAiShortcutsDto({
+    required this.assistant,
+    required this.liveTranslate,
+    required this.livePolish,
+  });
+
+  @override
+  int get hashCode =>
+      assistant.hashCode ^ liveTranslate.hashCode ^ livePolish.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopAiShortcutsDto &&
+          runtimeType == other.runtimeType &&
+          assistant == other.assistant &&
+          liveTranslate == other.liveTranslate &&
+          livePolish == other.livePolish;
 }
 
 class DesktopEnglishSwitchKeyDto {

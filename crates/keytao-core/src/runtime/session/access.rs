@@ -485,6 +485,8 @@ impl ImeRuntimeSession {
             let mode = english_mode::read_english_mode(root);
             let switch_key = english_mode::read_english_switch_key(root);
             let switcher_hotkey = switcher_model::read_switcher_hotkey(root);
+            let ai_shortcuts =
+                ai_shortcuts::read_ai_shortcuts_for_platform(root, inner.ai_shortcut_platform);
             let settings = PredictionSettings::read(root);
             {
                 let mut pending = lock_ignore_poison(pending);
@@ -493,11 +495,15 @@ impl ImeRuntimeSession {
                     pending.prediction.settings = settings;
                 }
             }
+            let schema_english =
+                ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
             let schemas = engine.list_schemas();
             inner.english_mode.configure_with_keys(
                 mode,
                 switch_key.clone(),
                 switcher_hotkey.clone(),
+                ai_shortcuts.clone(),
+                schema_english.clone(),
                 schemas.clone(),
             );
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -509,9 +515,14 @@ impl ImeRuntimeSession {
                     root,
                     &schema_root,
                 );
-                global
-                    .english_mode
-                    .configure_with_keys(mode, switch_key, switcher_hotkey, schemas);
+                global.english_mode.configure_with_keys(
+                    mode,
+                    switch_key,
+                    switcher_hotkey,
+                    ai_shortcuts,
+                    schema_english,
+                    schemas,
+                );
                 global.apply(engine.as_ref(), &schema_root)?;
                 inner.carried_ascii_mode = None;
                 inner.carried_english_mode = None;

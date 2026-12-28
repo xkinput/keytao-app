@@ -10,6 +10,7 @@ import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/ai/showcase.dart';
 import 'package:keytao/src/ui/features/ai/showcase_specs.dart';
+import 'package:keytao/src/ui/features/onboarding/ai_setup_guide.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -172,7 +173,7 @@ void main() {
       expect(divRect.right, lessThan(firstRect.left));
       expect(divRect.width, closeTo(1.0, 0.1));
 
-      // Windows/Linux assistant uses tray menu and copy actions instead of macOS shortcuts.
+      // Windows/Linux assistant names shortcuts first and tray menu second.
       final windows = _ShowcaseController(BridgePlatform.windows);
       await _mount(tester, windows, size: const Size(1024, 900));
       await tester.tap(
@@ -182,11 +183,19 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('demo-step-desktop-assistant-0')),
-          matching: find.text('右键输入法图标'),
+          matching: find.text('快捷键或右键菜单'),
         ),
         findsOneWidget,
       );
+      expect(find.textContaining('按 Ctrl+Alt+A'), findsOneWidget);
+      expect(find.textContaining('Ctrl+Alt+T'), findsOneWidget);
       expect(find.text('⌃↩ 原地替换'), findsNothing);
+
+      final linuxSpec = showcaseFeaturesFor(
+        BridgePlatform.linux,
+      ).firstWhere((spec) => spec.id == 'desktop-assistant');
+      expect(linuxSpec.usage, contains('Ctrl+Alt+Y'));
+      expect(linuxSpec.stepLabels.first, '快捷键或右键菜单');
 
       final mobile = _ShowcaseController(BridgePlatform.android)
         ..uiSettings = null;
@@ -1185,6 +1194,106 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('格试'), findsAtLeastNWidgets(1));
       expect(find.text('已修复'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'desktop AI copy reflects configured shortcuts and names menu when disabled',
+    (tester) async {
+      // macOS custom and disabled shortcuts in showcase specs, scene tag, and setup guide.
+      final mac = _ShowcaseController(BridgePlatform.macOs)
+        ..desktopAiAssistantHotkey = 'Control+Shift+k'
+        ..desktopAiLiveTranslateHotkey = 'F8'
+        ..desktopAiLivePolishHotkey = 'disabled';
+      await _mount(
+        tester,
+        mac,
+        size: const Size(1200, 1100),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpace.s16),
+          child: Column(
+            children: [
+              AiSetupGuide(
+                controller: mac,
+                enablePrediction: () {},
+                accessibility: const AiAccessibilityStep(
+                  effective: false,
+                  badgeLabel: '未授权',
+                  badgeTone: Tone.warning,
+                  description: 'test',
+                ),
+              ),
+              AiFeatureShowcase(controller: mac),
+            ],
+          ),
+        ),
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('ai-feature-card-desktop-assistant')),
+      );
+      await _drainTap(tester);
+      // Step 0 shows custom shortcut tag and setup guide badge.
+      expect(find.text('⌃⇧K'), findsNWidgets(2));
+      expect(find.textContaining('按 F8 开启「边输边译」'), findsOneWidget);
+      expect(find.textContaining('菜单栏输入法菜单开启「边输边润色」'), findsOneWidget);
+      expect(find.textContaining('也可按 ⌃⇧K 打开完整浮窗'), findsOneWidget);
+      expect(find.textContaining('⌃⌥A'), findsNothing);
+      expect(find.textContaining('⌃⌥T'), findsNothing);
+      expect(find.textContaining('⌃⌥P'), findsNothing);
+
+      // Disable assistant too -> scene tag and setup guide name the menu instead.
+      mac.desktopAiAssistantHotkey = 'disabled';
+      mac.notifyListeners();
+      await tester.pump();
+      expect(find.text('输入法菜单'), findsOneWidget);
+      expect(find.textContaining('在菜单栏输入法菜单选择「AI 润色与翻译」'), findsOneWidget);
+      expect(find.text('⌃⇧K'), findsNothing);
+
+      // Windows custom and all-disabled copy.
+      final winCustom = showcaseFeaturesFor(
+        BridgePlatform.windows,
+        aiAssistantHotkey: 'F8',
+        aiLiveTranslateHotkey: 'disabled',
+        aiLivePolishHotkey: 'Control+Shift+p',
+      ).firstWhere((s) => s.id == 'desktop-assistant');
+      expect(winCustom.usage, contains('按 F8 打开「AI 润色与翻译」'));
+      expect(winCustom.usage, contains('按 Ctrl+Shift+P 开启「边输边润色」'));
+      expect(winCustom.usage, contains('「边输边译」可右键任务栏/托盘中的 KeyTao 输入法图标开启'));
+      expect(winCustom.usage, isNot(contains('Ctrl+Alt+T')));
+      expect(winCustom.stepDescriptions.first, contains('F8 / Ctrl+Shift+P'));
+
+      final winOff = showcaseFeaturesFor(
+        BridgePlatform.windows,
+        aiAssistantHotkey: 'disabled',
+        aiLiveTranslateHotkey: 'disabled',
+        aiLivePolishHotkey: 'disabled',
+      ).firstWhere((s) => s.id == 'desktop-assistant');
+      expect(winOff.usage, contains('右键任务栏/托盘中的 KeyTao 输入法图标'));
+      expect(winOff.usage, isNot(contains('Ctrl+Alt+')));
+      expect(winOff.stepLabels.first, '右键菜单开启');
+      expect(winOff.stepDescriptions.first, isNot(contains('Ctrl+Alt+')));
+
+      // Linux custom key and disabled setup guide.
+      final linux = _ShowcaseController(BridgePlatform.linux)
+        ..desktopAiAssistantHotkey = 'Control+Alt+k';
+      await _mount(
+        tester,
+        linux,
+        size: const Size(1200, 900),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(AppSpace.s16),
+          child: AiSetupGuide(controller: linux, enablePrediction: () {}),
+        ),
+      );
+      expect(find.text('Ctrl+Alt+K'), findsOneWidget);
+      linux.desktopAiAssistantHotkey = 'disabled';
+      linux.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text('Ctrl+Alt+K'), findsNothing);
+      expect(
+        find.textContaining('右键状态栏输入法图标，选择「AI 润色与翻译」'),
+        findsOneWidget,
+      );
     },
   );
 }

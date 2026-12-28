@@ -1,6 +1,10 @@
 //! Entry point: detect the display server, initialize the engine, and launch frontends.
 
 #[cfg(target_os = "linux")]
+mod ai_actions;
+#[cfg(any(target_os = "linux", test))]
+mod ai_key_tracker;
+#[cfg(target_os = "linux")]
 mod engine;
 mod frontend;
 #[cfg(target_os = "linux")]

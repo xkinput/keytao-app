@@ -179,11 +179,12 @@ jobs:
         run: bash scripts/fetch-librime.sh --platform macos --destination "$GITHUB_WORKSPACE/vendor/librime/macos-universal"
       - name: Typecheck iOS keyboard with device SDK
         run: bash crates/keytao-ios-ime/check-swift-sdk.sh
-      - name: Test macOS input context, theme fonts and chord keys
+      - name: Test macOS input context, theme fonts, chord keys and AI shortcuts
         run: |
           bash crates/keytao-macos-ime/test-input-context.sh
           bash crates/keytao-macos-ime/test-theme-font.sh
           bash crates/keytao-macos-ime/test-chord-key-policy.sh
+          bash crates/keytao-macos-ime/test-ai-shortcuts.sh
       - name: Test iOS keyboard policies and interaction
         run: |
           bash crates/keytao-ios-ime/test-interaction-policy.sh

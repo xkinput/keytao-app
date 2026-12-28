@@ -586,6 +586,100 @@ void main() {
     );
   });
 
+  group('desktop AI shortcut search entries', () {
+    testWidgets(
+      'indexed on desktop with uiSettings, match synonyms, jump to row, and omitted without uiSettings or on mobile',
+      (tester) async {
+        for (final platform in const [
+          BridgePlatform.macOs,
+          BridgePlatform.windows,
+          BridgePlatform.linux,
+        ]) {
+          final (:app, :core) = await _pumpApp(
+            tester,
+            platform: platform,
+            size: const Size(1200, 900),
+          );
+          final index = buildSearchIndex(app);
+          for (final label in const ['AI 润色与翻译', '边输边译', '边输边润色']) {
+            final matching = index.where(
+              (e) =>
+                  e.group == SearchGroup.setting &&
+                  e.name == label &&
+                  e.path == '输入设置 › 输入与快捷键',
+            );
+            expect(
+              matching.length,
+              1,
+              reason: '$platform missing setting search entry $label',
+            );
+          }
+
+          // Synonyms match expected rows.
+          List<String> settingNames(String query) => filterSearchEntries(
+            index,
+            query,
+            isPhone: false,
+            fromSkin: false,
+          )
+              .where((g) => g.group == SearchGroup.setting)
+              .expand((g) => g.entries)
+              .map((e) => e.name)
+              .toList();
+
+          expect(settingNames('边输边译'), contains('边输边译'));
+          expect(settingNames('边输边润色'), contains('边输边润色'));
+          expect(
+            settingNames('快捷键'),
+            containsAll(['AI 润色与翻译', '边输边译', '边输边润色']),
+          );
+          expect(
+            settingNames('AI'),
+            containsAll(['AI 润色与翻译', '边输边译', '边输边润色']),
+          );
+          expect(settingNames('翻译'), containsAll(['AI 润色与翻译', '边输边译']));
+          expect(settingNames('润色'), containsAll(['AI 润色与翻译', '边输边润色']));
+
+          // Omitted when uiSettings == null (same condition as desktop_settings.dart).
+          app.uiSettings = null;
+          final withoutUi = buildSearchIndex(app);
+          expect(
+            withoutUi.where(
+              (e) =>
+                  e.group == SearchGroup.setting &&
+                  const {'AI 润色与翻译', '边输边译', '边输边润色'}.contains(e.name),
+            ),
+            isEmpty,
+            reason: '$platform must omit AI shortcut entries when uiSettings is null',
+          );
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          RustLib.dispose();
+        }
+
+        // Omitted on mobile platforms.
+        for (final platform in const [
+          BridgePlatform.android,
+          BridgePlatform.ios,
+        ]) {
+          final (:app, :core) = await _pumpApp(tester, platform: platform);
+          final index = buildSearchIndex(app);
+          expect(
+            index.where(
+              (e) =>
+                  e.group == SearchGroup.setting &&
+                  const {'AI 润色与翻译', '边输边译', '边输边润色'}.contains(e.name),
+            ),
+            isEmpty,
+            reason: '$platform must omit desktop AI shortcut entries',
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+          RustLib.dispose();
+        }
+      },
+    );
+  });
+
   group('exhaustive index jump on every platform', () {
     for (final platform in BridgePlatform.values) {
       testWidgets('every index entry reaches and marks its target on $platform', (

@@ -221,6 +221,7 @@ impl IBusFactory {
                 IBusEngine {
                     session: session.clone(),
                     control_alt_tap: ControlAltTap::default(),
+                    swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
                     theme_resolver: self.theme_resolver.clone(),
                     cursor,
                     deployment: deployment.clone(),
@@ -289,6 +290,7 @@ impl IBusFactoryService {
 pub struct IBusEngine {
     session: ImeSession,
     control_alt_tap: ControlAltTap,
+    swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     theme_resolver: Arc<ThemeResolver>,
     cursor: Arc<CursorLocation>,
@@ -477,6 +479,7 @@ impl IBusEngine {
         let change = self.content_type.set(purpose, hints);
         if change.turned_sensitive {
             self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
             self.deployment.reset().await;
         }
         self.session.set_input_policy(change.policy);
@@ -550,7 +553,7 @@ impl IBusEngine {
     async fn process_key_event(
         &self,
         keyval: u32,
-        _keycode: u32,
+        keycode: u32,
         state: u32,
         #[zbus(signal_context)] ctxt: SignalContext<'_>,
     ) -> crate::hot_update::KeyReply {
@@ -573,13 +576,15 @@ impl IBusEngine {
         let outcome = ibus_shared::process_key_event(
             &self.session,
             &self.control_alt_tap,
+            &self.swallowed_ai_keys,
             keyval,
+            keycode,
             state,
             &self.theme_resolver,
         );
         let accepted = outcome.accepted();
         match outcome {
-            KeyOutcome::Forward => {}
+            KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::ClearUi => {
                 self.clear_ui(&ctxt).await;
                 self.deployment
@@ -596,6 +601,7 @@ impl IBusEngine {
 
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         tracing::debug!("IBus Engine: FocusIn");
         self.deployment.reset().await;
         self.register_mode_property(&ctxt).await;
@@ -603,6 +609,7 @@ impl IBusEngine {
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -612,6 +619,7 @@ impl IBusEngine {
 
     async fn reset(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();
@@ -619,6 +627,8 @@ impl IBusEngine {
     }
 
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         tracing::debug!("IBus Engine: Enable");
         self.deployment.reset().await;
         self.register_mode_property(&ctxt).await;
@@ -626,6 +636,7 @@ impl IBusEngine {
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.control_alt_tap.clear();
+        self.swallowed_ai_keys.clear();
         let _activity = crate::hot_update::activity();
         self.deployment.reset().await;
         self.session.clear_composition();

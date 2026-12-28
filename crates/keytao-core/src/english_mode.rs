@@ -220,31 +220,41 @@ pub fn read_english_switch_key(root: &Path) -> EnglishSwitchKey {
         .unwrap_or_default()
 }
 
-/// Preserve unrelated settings, and reject malformed files instead of erasing
-/// them. Removes the field when set back to `Schema`.
-pub fn write_english_switch_key(root: &Path, key: &EnglishSwitchKey) -> Result<String, String> {
+/// Atomically update `keytao-ime.json` while preserving unrelated keys and
+/// rejecting malformed files instead of overwriting them.
+pub(crate) fn update_ime_settings_json(
+    root: &Path,
+    label: &str,
+    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<(), String> {
     let path = root.join(SETTINGS_FILE);
     let mut config = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| format!("read English switch key settings: {e}"))?,
+            .map_err(|e| format!("read {label}: {e}"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(format!("read English switch key settings: {e}")),
+        Err(e) => return Err(format!("read {label}: {e}")),
     };
     let object = config
         .as_object_mut()
-        .ok_or("English input settings must be an object")?;
-    let setting = key.as_setting().into_owned();
-    if key.is_schema() {
-        object.remove(SWITCH_KEY_SETTING);
-    } else {
-        object.insert(SWITCH_KEY_SETTING.into(), serde_json::json!(setting));
-    }
+        .ok_or_else(|| format!("{label} must be an object"))?;
+    update(object);
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("save English switch key settings: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+    crate::schema_switch_request::write_file_atomic(&path, &bytes)
+        .map_err(|e| format!("save {label}: {e}"))
+}
+
+/// Preserve unrelated settings, and reject malformed files instead of erasing
+/// them. Removes the field when set back to `Schema`.
+pub fn write_english_switch_key(root: &Path, key: &EnglishSwitchKey) -> Result<String, String> {
+    let setting = key.as_setting().into_owned();
+    update_ime_settings_json(root, "English switch key settings", |object| {
+        if key.is_schema() {
+            object.remove(SWITCH_KEY_SETTING);
+        } else {
+            object.insert(SWITCH_KEY_SETTING.into(), serde_json::json!(setting));
+        }
+    })?;
     Ok(setting)
 }
 
@@ -387,9 +397,14 @@ pub fn read_schema_english_switch_keys_with_caps(
         read_yaml_file(&dirs.staging_dir.join(format!("{id}.schema.yaml")))
             .or_else(|| read_yaml_file(&dirs.user_data_dir.join(format!("{id}.schema.yaml"))))
     });
-    let default_doc = read_yaml_file(&dirs.staging_dir.join("default.yaml"))
-        .or_else(|| read_yaml_file(&dirs.user_data_dir.join("default.custom.yaml")))
-        .or_else(|| read_yaml_file(&dirs.user_data_dir.join("default.yaml")));
+    let default_docs: Vec<serde_yaml::Value> = [
+        dirs.staging_dir.join("default.yaml"),
+        dirs.user_data_dir.join("default.custom.yaml"),
+        dirs.user_data_dir.join("default.yaml"),
+    ]
+    .into_iter()
+    .filter_map(|path| read_yaml_file(&path))
+    .collect();
 
     let uses_ascii_composer = schema_doc.as_ref().map_or(true, |doc| {
         doc.get("engine")
@@ -404,27 +419,25 @@ pub fn read_schema_english_switch_keys_with_caps(
             })
     });
 
+    let mut keys = Vec::new();
     if uses_ascii_composer {
-        if let Some(map) = schema_doc.as_ref().and_then(yaml_switch_key_map) {
-            let keys = extract_switch_keys_from_mapping(map, include_caps_lock);
-            if !keys.is_empty() {
-                return keys;
-            }
-        } else if let Some(map) = default_doc.as_ref().and_then(yaml_switch_key_map) {
-            let keys = extract_switch_keys_from_mapping(map, include_caps_lock);
-            if !keys.is_empty() {
-                return keys;
-            }
+        if let Some(map) = schema_doc
+            .as_ref()
+            .and_then(yaml_switch_key_map)
+            .or_else(|| default_docs.iter().find_map(yaml_switch_key_map))
+        {
+            keys = extract_switch_keys_from_mapping(map, include_caps_lock);
         }
     }
 
-    for doc in [schema_doc.as_ref(), default_doc.as_ref()].into_iter().flatten() {
-        let keys = yaml_key_binder_ascii_toggles(doc);
-        if !keys.is_empty() {
-            return keys;
+    for doc in schema_doc.as_ref().into_iter().chain(default_docs.iter()) {
+        for key in yaml_key_binder_ascii_toggles(doc) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
     }
-    Vec::new()
+    keys
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,23 +474,9 @@ pub fn read_english_mode(root: &Path) -> EnglishMode {
 /// Preserve unrelated settings, and reject malformed files instead of erasing
 /// them. The caller signals its normal runtime reload after saving this value.
 pub fn write_english_mode(root: &Path, mode: EnglishMode) -> Result<(), String> {
-    let path = root.join(SETTINGS_FILE);
-    let mut config = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| format!("read English input settings: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(format!("read English input settings: {e}")),
-    };
-    let object = config
-        .as_object_mut()
-        .ok_or("English input settings must be an object")?;
-    object.insert("englishMode".into(), serde_json::json!(mode));
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("save English input settings: {e}"))
+    update_ime_settings_json(root, "English input settings", |object| {
+        object.insert("englishMode".into(), serde_json::json!(mode));
+    })
 }
 
 /// Same preference order as the Android and iOS keyboards.
@@ -535,6 +534,8 @@ pub(crate) struct EnglishModeController {
     pub mode: EnglishMode,
     pub switch_key: EnglishSwitchKey,
     pub switcher_hotkey: crate::switcher_model::SwitcherHotkey,
+    pub ai_shortcuts: crate::ai_shortcuts::AiShortcuts,
+    pub schema_english_shortcuts: Vec<SchemaShortcut>,
     schemas: Vec<SchemaInfo>,
     chinese_schema: Option<String>,
     chinese_options: BTreeMap<String, bool>,
@@ -547,6 +548,10 @@ impl EnglishModeController {
             mode,
             EnglishSwitchKey::Schema,
             crate::switcher_model::SwitcherHotkey::Schema,
+            crate::ai_shortcuts::AiShortcuts::for_platform(
+                crate::ai_shortcuts::AiShortcutPlatform::Unsupported,
+            ),
+            Vec::new(),
             schemas,
         );
     }
@@ -556,6 +561,8 @@ impl EnglishModeController {
         mode: EnglishMode,
         switch_key: EnglishSwitchKey,
         switcher_hotkey: crate::switcher_model::SwitcherHotkey,
+        ai_shortcuts: crate::ai_shortcuts::AiShortcuts,
+        schema_english_shortcuts: Vec<SchemaShortcut>,
         schemas: Vec<SchemaInfo>,
     ) {
         self.mode = if english_schema_id(&schemas).is_some() {
@@ -565,12 +572,45 @@ impl EnglishModeController {
         };
         self.switch_key = switch_key;
         self.switcher_hotkey = switcher_hotkey;
+        self.ai_shortcuts = ai_shortcuts;
+        self.schema_english_shortcuts = schema_english_shortcuts;
         self.schemas = schemas;
+    }
+
+    pub fn set_schema_english_shortcuts(&mut self, shortcuts: Vec<SchemaShortcut>) {
+        self.schema_english_shortcuts = shortcuts;
+    }
+
+    pub fn blocked_ai_shortcuts(&self, schema_switcher_hotkeys: &[SchemaShortcut]) -> Vec<SchemaShortcut> {
+        crate::ai_shortcuts::collect_blocked_shortcuts(
+            &self.switcher_hotkey,
+            &self.switch_key,
+            schema_switcher_hotkeys,
+            &self.schema_english_shortcuts,
+        )
+    }
+
+    pub fn match_ai_shortcut(
+        &self,
+        key: u32,
+        mask: u32,
+        schema_switcher_hotkeys: &[SchemaShortcut],
+    ) -> Option<crate::ai_shortcuts::AiShortcutAction> {
+        let blocked = self.blocked_ai_shortcuts(schema_switcher_hotkeys);
+        self.ai_shortcuts.match_key(key, mask, &blocked)
     }
 
     pub fn apply_to_state(&self, state: &mut ImeState) {
         self.switch_key.apply_to_state(state);
         self.switcher_hotkey.apply_to_state(state);
+        let schema_switchers: Vec<SchemaShortcut> = state
+            .schema_shortcuts
+            .iter()
+            .copied()
+            .filter(|shortcut| shortcut.is_switcher())
+            .collect();
+        let blocked = self.blocked_ai_shortcuts(&schema_switchers);
+        self.ai_shortcuts.apply_to_state(state, &blocked);
     }
 
     pub fn is_english(&self, engine: &dyn EnglishBackend) -> bool {

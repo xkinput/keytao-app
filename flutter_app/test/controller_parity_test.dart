@@ -12,6 +12,7 @@ import 'package:keytao/src/rust/api/core.dart'
     show
         AddonStatusDto,
         BatchAddUserWordsDto,
+        DesktopAiShortcutsDto,
         DesktopEnglishSwitchKeyDto,
         DesktopSwitcherHotkeyDto,
         GrammarModelItemDto,
@@ -193,6 +194,12 @@ class FakeCore implements RustLibApi {
   Future<List<SchemaSwitchDto>> crateApiCoreGetSchemaSwitches() async => [];
   @override
   Future<SchemaListDto> crateApiCoreGetSchemas() async => previewSchemaList;
+  void Function(String schemaId)? onSelectSchema;
+  @override
+  Future<void> crateApiCoreSelectSchema({required String schemaId}) async {
+    calls.add('selectSchema:$schemaId');
+    onSelectSchema?.call(schemaId);
+  }
   @override
   Future<String> crateApiCorePreviewCandidates({int? size}) async {
     previewCalls++;
@@ -406,6 +413,7 @@ class FakeCore implements RustLibApi {
 
   String desktopSwitchKey = 'schema';
   List<String> desktopSchemaSwitchKeys = const ['Shift_L'];
+  void Function(String key)? onSetDesktopEnglishSwitchKey;
 
   @override
   Future<DesktopEnglishSwitchKeyDto>
@@ -419,6 +427,7 @@ class FakeCore implements RustLibApi {
     required String key,
   }) async {
     desktopSwitchKey = key;
+    onSetDesktopEnglishSwitchKey?.call(key);
     return DesktopEnglishSwitchKeyDto(
       key: desktopSwitchKey,
       schemaKeys: desktopSchemaSwitchKeys,
@@ -427,6 +436,10 @@ class FakeCore implements RustLibApi {
 
   String desktopSwitcherHotkey = 'schema';
   List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+  void Function(String key)? onSetDesktopSwitcherHotkey;
+  String desktopAiAssistantHotkey = 'Control+Alt+a';
+  String desktopAiLiveTranslateHotkey = 'Control+Alt+t';
+  String desktopAiLivePolishHotkey = 'Control+Alt+p';
 
   @override
   Future<DesktopSwitcherHotkeyDto>
@@ -440,9 +453,38 @@ class FakeCore implements RustLibApi {
     required String key,
   }) async {
     desktopSwitcherHotkey = key;
+    onSetDesktopSwitcherHotkey?.call(key);
     return DesktopSwitcherHotkeyDto(
       key: desktopSwitcherHotkey,
       schemaKeys: desktopSchemaSwitcherHotkeys,
+    );
+  }
+
+  @override
+  Future<DesktopAiShortcutsDto> crateApiCoreGetDesktopAiShortcuts() async =>
+      DesktopAiShortcutsDto(
+        assistant: desktopAiAssistantHotkey,
+        liveTranslate: desktopAiLiveTranslateHotkey,
+        livePolish: desktopAiLivePolishHotkey,
+      );
+
+  @override
+  Future<DesktopAiShortcutsDto> crateApiCoreSetDesktopAiShortcut({
+    required String action,
+    required String key,
+  }) async {
+    switch (action) {
+      case 'assistant':
+        desktopAiAssistantHotkey = key;
+      case 'live_translate':
+        desktopAiLiveTranslateHotkey = key;
+      case 'live_polish':
+        desktopAiLivePolishHotkey = key;
+    }
+    return DesktopAiShortcutsDto(
+      assistant: desktopAiAssistantHotkey,
+      liveTranslate: desktopAiLiveTranslateHotkey,
+      livePolish: desktopAiLivePolishHotkey,
     );
   }
 
@@ -1409,6 +1451,21 @@ void main() {
     expect(controller.canInstall, isTrue);
   });
 
+  test('a switcher key used by an AI shortcut does not stop a cloud restore', () async {
+    controller.dispose();
+    controller = create(mobile: false);
+    expect(await controller.refreshState(), isTrue);
+    core.onSetDesktopSwitcherHotkey = (_) =>
+        throw Exception('已用于「AI 润色与翻译」');
+    final before = controller.desktopSwitcherHotkey;
+    controller.pendingCloudProfile = {
+      'settings': {'desktop_switcher_hotkey': 'F4'},
+    };
+    expect(await controller.applyCloudProfile(), isTrue);
+    expect(controller.desktopSwitcherHotkey, before);
+    expect(controller.pendingCloudProfile, isNull);
+  });
+
   test('uninstalled catalogue versions survive partial refreshes without offering an update', () async {
     SchemeUpdateDto available(String id, String version) => SchemeUpdateDto(
       schemeKey: id, installedVersion: '', latestVersion: version, hasUpdate: false,
@@ -2044,6 +2101,51 @@ void main() {
       controller.onResume();
       await settle();
       expect(core.calls.where((call) => call == 'update').length, 3);
+    },
+  );
+
+  test(
+    'rereads desktop AI shortcuts after switcher hotkey, English switch key, and active scheme changes',
+    () async {
+      controller.dispose();
+      controller = create(mobile: false);
+      core.local = deployedLocal;
+      await controller.refreshState();
+      expect(controller.desktopAiAssistantHotkey, 'Control+Alt+a');
+
+      // Switcher hotkey change -> shadowed by schema default, then restored.
+      core.onSetDesktopSwitcherHotkey = (key) {
+        core.desktopAiAssistantHotkey = key == 'schema' ? 'disabled' : 'F4';
+      };
+      expect(await controller.saveDesktopSwitcherHotkey('schema'), isTrue);
+      expect(controller.desktopAiAssistantHotkey, 'disabled');
+      expect(await controller.saveDesktopSwitcherHotkey('disabled'), isTrue);
+      expect(controller.desktopAiAssistantHotkey, 'F4');
+
+      // English switch key change -> shadowed, then restored.
+      core.onSetDesktopEnglishSwitchKey = (key) {
+        core.desktopAiLiveTranslateHotkey = key == 'Control+Alt+t'
+            ? 'disabled'
+            : 'Control+Alt+t';
+      };
+      expect(
+        await controller.saveDesktopEnglishSwitchKey('Control+Alt+t'),
+        isTrue,
+      );
+      expect(controller.desktopAiLiveTranslateHotkey, 'disabled');
+      expect(await controller.saveDesktopEnglishSwitchKey('Shift_L'), isTrue);
+      expect(controller.desktopAiLiveTranslateHotkey, 'Control+Alt+t');
+
+      // Active scheme change -> shadowed by schema key_binder, then restored.
+      core.onSelectSchema = (schemaId) {
+        core.desktopAiLivePolishHotkey = schemaId == 'conflict'
+            ? 'disabled'
+            : 'Control+Alt+p';
+      };
+      expect(await controller.selectSchema('conflict'), isTrue);
+      expect(controller.desktopAiLivePolishHotkey, 'disabled');
+      expect(await controller.selectSchema('clean'), isTrue);
+      expect(controller.desktopAiLivePolishHotkey, 'Control+Alt+p');
     },
   );
 }

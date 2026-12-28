@@ -112,6 +112,12 @@ bool keytao_run_deploy_child(void);
 bool keytao_engine_enabled_at(const char *user_dir);
 
 /**
+ * Read resolved macOS AI shortcuts for `user_dir` as JSON.
+ * Free with keytao_free_string().
+ */
+char *keytao_ai_shortcuts_json_at(const char *user_dir);
+
+/**
  * Initialize the Rime runtime. Must be called once before any other function.
  * Both `user_dir` and `shared_dir` must be non-null UTF-8 strings.
  * Returns true on success.

@@ -4098,9 +4098,9 @@ mod tests {
     #[test]
     fn imported_font_size_limit_matches_keytao_theme() {
         let limit = keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES;
-        assert_eq!(limit, 200 * 1024 * 1024);
+        assert_eq!(limit, 100 * 1024 * 1024);
         assert!(!imported_font_size_allowed(0));
-        assert!(imported_font_size_allowed(150 * 1024 * 1024));
+        assert!(imported_font_size_allowed(50 * 1024 * 1024));
         assert!(imported_font_size_allowed(limit));
         assert!(!imported_font_size_allowed(limit + 1));
     }

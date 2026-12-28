@@ -93,6 +93,7 @@ const schemeAssets = {
   'snow_jiandao': 'snow-pinyin.zip',
 };
 const repositoryUrl = 'https://github.com/xkinput/keytao-app';
+const installPageUrl = 'https://keytao.rea.ink/install';
 const orientations = {
   PanelOrientationDto.horizontal: '横排',
   PanelOrientationDto.vertical: '竖排',

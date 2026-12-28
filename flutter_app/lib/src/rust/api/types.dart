@@ -291,7 +291,6 @@ class AppUpdateDto {
   final String runtime;
   final String channel;
   final String currentRuntime;
-  final bool requiresUninstall;
 
   const AppUpdateDto({
     required this.hasUpdate,
@@ -303,7 +302,6 @@ class AppUpdateDto {
     this.runtime = r"flutter",
     this.channel = r"stable",
     this.currentRuntime = r"flutter",
-    this.requiresUninstall = false,
   });
 
   @override
@@ -316,8 +314,7 @@ class AppUpdateDto {
       tagName.hashCode ^
       runtime.hashCode ^
       channel.hashCode ^
-      currentRuntime.hashCode ^
-      requiresUninstall.hashCode;
+      currentRuntime.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -332,8 +329,7 @@ class AppUpdateDto {
           tagName == other.tagName &&
           runtime == other.runtime &&
           channel == other.channel &&
-          currentRuntime == other.currentRuntime &&
-          requiresUninstall == other.requiresUninstall;
+          currentRuntime == other.currentRuntime;
 }
 
 class BridgeConfig {
