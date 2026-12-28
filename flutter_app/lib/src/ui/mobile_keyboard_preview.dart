@@ -300,6 +300,8 @@ class MobileKeyboardPreview extends StatelessWidget {
   /// The value of a letter key that is shown pressed, with its bubble.
   final String? pressedKey;
 
+  static const _editHintGlyphs = {'☑', '✂', '❐', '▣'};
+
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
     ('asdfghjkl', r'☑#$%&*()_'),
@@ -1169,16 +1171,23 @@ class MobileKeyboardPreview extends StatelessWidget {
       final hintHighlighted =
           field == 'hintForeground' || field == 'hintFontScale';
       Widget placeHint(String text, String align, {required bool top}) {
+        final isIconHint = _editHintGlyphs.contains(text);
+        final baseStyle = textStyle(
+          10 * _metric(style, 'hintFontScale'),
+          text.length == 1 ? swipeHintColor : hintColor,
+          isIconHint ? FontWeight.w400 : _weight(style['fontWeight']),
+        );
         final child = edit(
           themePreviewOutline(
             Text(
               text,
               textScaler: TextScaler.noScaling,
-              style: textStyle(
-                10 * _metric(style, 'hintFontScale'),
-                text.length == 1 ? swipeHintColor : hintColor,
-                _weight(style['fontWeight']),
-              ),
+              style: isIconHint
+                  ? baseStyle.copyWith(
+                      fontFamily: 'KeyTaoIcons',
+                      fontFamilyFallback: const [],
+                    )
+                  : baseStyle,
             ),
             hintHighlighted,
           ),
@@ -1328,11 +1337,20 @@ class MobileKeyboardPreview extends StatelessWidget {
                               child: Text(
                                 slots.topRight!,
                                 textScaler: TextScaler.noScaling,
-                                style: textStyle(
-                                  8.5,
-                                  hintColor,
-                                  FontWeight.w500,
-                                ),
+                                style: _editHintGlyphs.contains(slots.topRight!)
+                                    ? textStyle(
+                                        8.5,
+                                        hintColor,
+                                        FontWeight.w400,
+                                      ).copyWith(
+                                        fontFamily: 'KeyTaoIcons',
+                                        fontFamilyFallback: const [],
+                                      )
+                                    : textStyle(
+                                        8.5,
+                                        hintColor,
+                                        FontWeight.w500,
+                                      ),
                               ),
                             ),
                           ),

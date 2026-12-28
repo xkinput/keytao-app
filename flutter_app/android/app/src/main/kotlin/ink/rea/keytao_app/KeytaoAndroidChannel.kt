@@ -27,6 +27,8 @@ import androidx.documentfile.provider.DocumentFile
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -46,9 +48,13 @@ class KeytaoAndroidChannel(
     private var voicePermissionRationaleBeforeRequest: Boolean? = null
     private var pendingDirectoryPick: Reply? = null
     private var pendingArchivePick: Reply? = null
+    private var pendingFontPick: Reply? = null
     private var pendingSchemeExport: Pair<Reply, File>? = null
     private val documentPickerOpen: Boolean
-        get() = pendingDirectoryPick != null || pendingArchivePick != null || pendingSchemeExport != null
+        get() = pendingDirectoryPick != null ||
+            pendingArchivePick != null ||
+            pendingFontPick != null ||
+            pendingSchemeExport != null
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         val reply = Reply(result, mainHandler)
@@ -80,6 +86,7 @@ class KeytaoAndroidChannel(
                 }
                 "importLocalSchemeDirectory" -> pickDirectory(reply)
                 "importLocalSchemeArchive" -> pickArchive(reply)
+                "pickFontFiles" -> pickFontFiles(reply)
                 "saveSchemeZip" -> saveSchemeZip(call, reply)
                 "smartExtractZipToPrivate" -> smartExtractZipToPrivate(call, reply)
                 "prepareRimeData" -> prepareRimeData(reply)
@@ -844,6 +851,45 @@ class KeytaoAndroidChannel(
         }
     }
 
+    private fun pickFontFiles(reply: Reply) {
+        if (documentPickerOpen) {
+            return reply.error("文件选择器已打开")
+        }
+        pendingFontPick = reply
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf(
+                        "font/*",
+                        "font/ttf",
+                        "font/otf",
+                        "font/collection",
+                        "font/woff",
+                        "font/woff2",
+                        "application/x-font-ttf",
+                        "application/x-font-otf",
+                        "application/x-font-opentype",
+                        "application/x-font-truetype",
+                        "application/font-sfnt",
+                        "application/font-woff",
+                        "application/font-woff2",
+                        "application/x-font-woff",
+                        "application/vnd.ms-opentype",
+                        "application/octet-stream",
+                    ),
+                )
+            }
+            activity.startActivityForResult(intent, fontPickRequestCode)
+        } catch (ex: Exception) {
+            pendingFontPick = null
+            throw ex
+        }
+    }
+
     private fun saveSchemeZip(call: MethodCall, reply: Reply) {
         if (documentPickerOpen) return reply.error("文件选择器已打开")
         val source = File(requireNotNull(call.argument<String>("path"))).canonicalFile
@@ -888,6 +934,16 @@ class KeytaoAndroidChannel(
             }
             return true
         }
+        if (requestCode == fontPickRequestCode) {
+            val reply = pendingFontPick ?: return false
+            pendingFontPick = null
+            try {
+                importPickedFontFiles(reply, resultCode, data)
+            } catch (ex: Exception) {
+                reply.error(ex.message ?: "无法读取所选字体")
+            }
+            return true
+        }
         if (requestCode == archivePickRequestCode) {
             val reply = pendingArchivePick ?: return false
             pendingArchivePick = null
@@ -909,42 +965,107 @@ class KeytaoAndroidChannel(
         return true
     }
 
+    private fun queryDocumentDisplayName(uri: Uri, fallback: String): String {
+        var fileName = fallback
+        activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val candidate = cursor.getString(0)?.trim()
+                if (!candidate.isNullOrEmpty()) {
+                    fileName = candidate
+                }
+            }
+        }
+        return fileName
+    }
+
+    private fun copyDocumentUriToFile(
+        uri: Uri,
+        destination: File,
+        maxBytes: Long,
+        missingMessage: String,
+    ): Long {
+        val input = activity.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException(missingMessage)
+        return input.use { source ->
+            destination.outputStream().use { target ->
+                copyStreamWithLimit(source, target, maxBytes)
+            }
+        }
+    }
+
+    private fun importPickedFontFiles(reply: Reply, resultCode: Int, data: Intent?) {
+        if (resultCode != Activity.RESULT_OK) return reply.success(null)
+        val uris = mutableListOf<Uri>()
+        val clip = data?.clipData
+        if (clip != null && clip.itemCount > 0) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data?.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) return reply.success(null)
+        Thread {
+            val temporaryRoot = File(activity.cacheDir, "keytao-font-import-${UUID.randomUUID()}")
+            try {
+                check(temporaryRoot.mkdir()) { "无法创建临时目录" }
+                val paths = mutableListOf<String>()
+                val failed = mutableListOf<Map<String, String>>()
+                for ((index, uri) in uris.withIndex()) {
+                    val rawName = runCatching { queryDocumentDisplayName(uri, "") }.getOrNull()
+                    val fileName = sanitizePickedFontFileName(rawName, index)
+                    val slot = File(temporaryRoot, index.toString())
+                    try {
+                        check(slot.mkdir()) { "无法创建临时目录" }
+                        val output = safePrivateFile(slot, fileName)
+                        copyDocumentUriToFile(uri, output, MAX_FONT_IMPORT_BYTES, "读取失败")
+                        paths.add(output.absolutePath)
+                    } catch (_: StreamLimitExceededException) {
+                        slot.deleteRecursively()
+                        failed.add(mapOf("fileName" to fileName, "reason" to "文件太大"))
+                    } catch (_: Exception) {
+                        slot.deleteRecursively()
+                        failed.add(mapOf("fileName" to fileName, "reason" to "读取失败"))
+                    }
+                }
+                if (paths.isEmpty()) {
+                    temporaryRoot.deleteRecursively()
+                    reply.success(mapOf(
+                        "paths" to emptyList<String>(),
+                        "temporaryDirectory" to null,
+                        "failed" to failed,
+                    ))
+                } else {
+                    reply.success(mapOf(
+                        "paths" to paths,
+                        "temporaryDirectory" to temporaryRoot.absolutePath,
+                        "failed" to failed,
+                    ))
+                }
+            } catch (ex: Exception) {
+                temporaryRoot.deleteRecursively()
+                reply.error(ex.message ?: "无法读取所选字体")
+            }
+        }.start()
+    }
+
     private fun importLocalSchemeArchive(reply: Reply, resultCode: Int, data: Intent?) {
         if (resultCode != Activity.RESULT_OK) return reply.success(null)
         val uri = data?.data ?: return reply.error("未返回所选压缩包")
         Thread {
             val temporaryRoot = File(activity.cacheDir, "local-scheme-${UUID.randomUUID()}")
             try {
-                val resolver = activity.contentResolver
-                var fileName = "scheme.zip"
-                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val candidate = cursor.getString(0)?.trim()
-                        if (!candidate.isNullOrEmpty()) {
-                            fileName = candidate
-                        }
-                    }
-                }
+                val fileName = queryDocumentDisplayName(uri, "scheme.zip")
                 validateDirectoryEntryName(fileName)
                 check(temporaryRoot.mkdir()) { "无法创建临时目录" }
                 val output = safePrivateFile(temporaryRoot, fileName)
-                val input = resolver.openInputStream(uri)
-                    ?: throw IllegalStateException("无法读取所选压缩包：$fileName")
-                var copiedBytes = 0L
                 val maxStagingBytes = 1024L * 1024 * 1024
-                input.use { source ->
-                    output.outputStream().use { target ->
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val count = source.read(buffer)
-                            if (count < 0) break
-                            check(count.toLong() <= maxStagingBytes - copiedBytes) {
-                                "方案压缩包过大（单包暂不支持超过 1 GB，解压过滤 build 目录后上限为 512 MB）。请选择纯 Rime 文件夹或 ZIP、7z 方案压缩包"
-                            }
-                            copiedBytes += count
-                            target.write(buffer, 0, count)
-                        }
-                    }
+                try {
+                    copyDocumentUriToFile(uri, output, maxStagingBytes, "无法读取所选压缩包：$fileName")
+                } catch (_: StreamLimitExceededException) {
+                    throw IllegalStateException(
+                        "方案压缩包过大（单包暂不支持超过 1 GB，解压过滤 build 目录后上限为 512 MB）。请选择纯 Rime 文件夹或 ZIP、7z 方案压缩包"
+                    )
                 }
                 val displayName = if (output.extension.lowercase(Locale.ROOT) in setOf("zip", "7z")) {
                     output.nameWithoutExtension.ifEmpty { fileName }
@@ -1026,21 +1147,17 @@ class KeytaoAndroidChannel(
                 } else {
                     check(output.createNewFile()) { "目录中存在重名文件：$name" }
                     val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                    val input = resolver.openInputStream(childUri)
-                        ?: throw IllegalStateException("无法读取文件：$name")
-                    input.use { source ->
-                        output.outputStream().use { target ->
-                            val buffer = ByteArray(8192)
-                            while (true) {
-                                val count = source.read(buffer)
-                                if (count < 0) break
-                                check(count.toLong() <= 512L * 1024 * 1024 - copiedBytes) {
-                                    "方案体积超过 512 MB 限制（在 $name 处超出）。请选择纯 Rime 文件夹或 ZIP、7z 方案压缩包（系统会自动过滤 build 目录）"
-                                }
-                                copiedBytes += count
-                                target.write(buffer, 0, count)
-                            }
-                        }
+                    try {
+                        copiedBytes += copyDocumentUriToFile(
+                            childUri,
+                            output,
+                            512L * 1024 * 1024 - copiedBytes,
+                            "无法读取文件：$name",
+                        )
+                    } catch (_: StreamLimitExceededException) {
+                        throw IllegalStateException(
+                            "方案体积超过 512 MB 限制（在 $name 处超出）。请选择纯 Rime 文件夹或 ZIP、7z 方案压缩包（系统会自动过滤 build 目录）"
+                        )
                     }
                 }
             }
@@ -1114,6 +1231,7 @@ class KeytaoAndroidChannel(
         private const val archivePickRequestCode = 0x4B56
         private const val voicePermissionRequestCode = 0x4B57
         private const val schemeExportRequestCode = 0x4B58
+        private const val fontPickRequestCode = 0x4B59
         private const val voicePermissionPreferencesName = "keytao-voice-permission"
         private const val voicePermissionRequestedKey = "requested"
         private const val voicePermissionPermanentlyDeniedKey = "permanently_denied"
@@ -1202,4 +1320,39 @@ class KeytaoAndroidChannel(
             Uri.parse("package:${activity.packageName}")))
     }
 
+}
+
+internal const val MAX_FONT_IMPORT_BYTES: Long = 100L * 1024 * 1024
+
+internal class StreamLimitExceededException(val limitBytes: Long) :
+    IOException("Stream exceeded $limitBytes bytes")
+
+internal fun copyStreamWithLimit(
+    source: InputStream,
+    target: OutputStream,
+    maxBytes: Long,
+    bufferSize: Int = 64 * 1024,
+): Long {
+    var copiedBytes = 0L
+    val buffer = ByteArray(bufferSize)
+    while (true) {
+        val count = source.read(buffer)
+        if (count < 0) break
+        if (count.toLong() > maxBytes - copiedBytes) {
+            throw StreamLimitExceededException(maxBytes)
+        }
+        copiedBytes += count
+        target.write(buffer, 0, count)
+    }
+    return copiedBytes
+}
+
+internal fun sanitizePickedFontFileName(rawName: String?, index: Int): String {
+    val tail = rawName
+        ?.substringAfterLast('/')
+        ?.substringAfterLast('\\')
+        ?.replace(Regex("[\\u0000-\\u001F]"), "")
+        ?.trim()
+        .orEmpty()
+    return if (tail.isEmpty() || tail == "." || tail == "..") "font-$index" else tail
 }

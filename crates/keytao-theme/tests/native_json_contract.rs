@@ -147,3 +147,51 @@ fn v3_preview_matches_saved_source_and_preserves_explicit_styles() {
     assert_eq!(saved.candidate.corner_radius, 3.0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn resolved_json_omits_effective_file_and_index_without_imported_fonts() {
+    let dir = std::env::temp_dir().join(format!("keytao-no-imported-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("theme.yaml");
+
+    // Unknown family: no effective_family, no effectiveFile/effectiveIndex.
+    std::fs::write(&path, "font:\n  family: \"Nonexistent Custom Family\"\n").unwrap();
+    let theme = resolve_theme_from_paths_with_system_scheme(
+        None,
+        Some(&path),
+        EffectiveColorScheme::Light,
+    );
+    assert_eq!(theme.font.effective_family, None);
+    assert_eq!(theme.font.effective_file, None);
+    assert_eq!(theme.font.effective_index, 0);
+    let decoded: Value = serde_json::from_str(&resolved_theme_json(&theme).unwrap()).unwrap();
+    assert!(decoded["font"].get("effectiveFile").is_none());
+    assert!(decoded["font"].get("effectiveIndex").is_none());
+
+    // System font without imported fonts: on non-Android JSON stays identical (no effectiveFile/effectiveIndex).
+    if let Some(system_family) = font_resolution::system_font_database()
+        .faces()
+        .flat_map(|face| face.families.iter())
+        .map(|(name, _)| name.as_str())
+        .find(|name| !name.starts_with('.') && name.is_ascii())
+    {
+        std::fs::write(&path, format!("font:\n  family: \"{system_family}\"\n")).unwrap();
+        let theme = resolve_theme_from_paths_with_system_scheme(
+            None,
+            Some(&path),
+            EffectiveColorScheme::Light,
+        );
+        assert_eq!(theme.font.effective_family.as_deref(), Some(system_family));
+        #[cfg(not(target_os = "android"))]
+        {
+            assert_eq!(theme.font.effective_file, None);
+            assert_eq!(theme.font.effective_index, 0);
+            let json_text = resolved_theme_json(&theme).unwrap();
+            let decoded: Value = serde_json::from_str(&json_text).unwrap();
+            assert!(decoded["font"].get("effectiveFile").is_none());
+            assert!(decoded["font"].get("effectiveIndex").is_none());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

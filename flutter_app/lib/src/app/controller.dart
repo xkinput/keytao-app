@@ -413,6 +413,7 @@ class AppController extends ChangeNotifier {
     this.pickDesktopDirectory = getDirectoryPath,
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
+    this.pickFontFiles = _pickFontFiles,
     this.runDesktopOpen = Process.run,
     this.relaunchMacOsApp,
   });
@@ -456,6 +457,7 @@ class AppController extends ChangeNotifier {
   final Future<String?> Function() pickDesktopDirectory;
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
+  final Future<List<XFile>> Function() pickFontFiles;
   final Future<ProcessResult> Function(String, List<String>) runDesktopOpen;
   final Future<void> Function()? relaunchMacOsApp;
 
@@ -466,6 +468,34 @@ class AppController extends ChangeNotifier {
       const MethodChannel(
         'ink.rea.keytao/window',
       ).invokeMethod<String>('pickLocalSchemeSource');
+
+  static const _maxFontImportBytes = 100 * 1024 * 1024;
+  static const fontFileTypeGroup = XTypeGroup(
+    label: '字体文件',
+    extensions: ['ttf', 'otf', 'ttc', 'otc', 'woff', 'woff2'],
+    mimeTypes: [
+      'font/ttf',
+      'font/otf',
+      'font/collection',
+      'font/woff',
+      'font/woff2',
+      'application/x-font-ttf',
+      'application/x-font-otf',
+      'application/font-woff',
+      'application/font-woff2',
+    ],
+    uniformTypeIdentifiers: [
+      'public.font',
+      'public.truetype-ttf-font',
+      'public.opentype-font',
+      'public.truetype-collection-font',
+      'org.w3.woff',
+      'org.w3.woff2',
+    ],
+  );
+
+  static Future<List<XFile>> _pickFontFiles() =>
+      openFiles(acceptedTypeGroups: const [fontFileTypeGroup]);
 
   static Future<String?> _pickDesktopArchive() async {
     final file = await openFile(
@@ -7728,6 +7758,191 @@ class AppController extends ChangeNotifier {
 
   Future<List<SystemFontFamilyDto>> listSystemFontFamilies() =>
       core.listSystemFontFamilies();
+
+  Future<FontImportResultDto> importFonts({required List<String> paths}) async {
+    final result = await core.importFonts(paths: paths);
+    if (result.imported.isNotEmpty) {
+      skinRevision++;
+      _changed();
+    }
+    return result;
+  }
+
+  /// Picks and imports user font files. On Android uses the native document
+  /// picker so large fonts stream into a cache directory off the main thread.
+  /// Always deletes temporary copies after success, error, or cancel.
+  Future<FontImportResultDto?> pickAndImportFonts({
+    VoidCallback? onFilesPicked,
+  }) async {
+    if (isAndroid && identical(pickFontFiles, _pickFontFiles)) {
+      final picked = await android.pickFontFiles();
+      if (picked == null) return null;
+      final tempDirPath = picked['temporaryDirectory'] as String?;
+      try {
+        final paths = (picked['paths'] as List? ?? const []).cast<String>();
+        final preFailed = [
+          for (final item in (picked['failed'] as List? ?? const []))
+            FontImportFailureDto(
+              fileName: (item as Map)['fileName'] as String? ?? '',
+              reason: item['reason'] as String? ?? '读取失败',
+            ),
+        ];
+        if (paths.isEmpty && preFailed.isEmpty) return null;
+        onFilesPicked?.call();
+        if (paths.isEmpty) {
+          return FontImportResultDto(imported: const [], failed: preFailed);
+        }
+        final result = await importFonts(paths: paths);
+        return FontImportResultDto(
+          imported: result.imported,
+          failed: [...preFailed, ...result.failed],
+        );
+      } finally {
+        if (tempDirPath != null && tempDirPath.isNotEmpty) {
+          await _deleteTempDirectory(tempDirPath);
+        }
+      }
+    }
+    final files = await pickFontFiles();
+    if (files.isEmpty) return null;
+    try {
+      onFilesPicked?.call();
+      return await importFontFiles(files);
+    } catch (_) {
+      if (isIos) {
+        for (final file in files) {
+          await _deletePickedIosTempFile(file.path);
+        }
+      }
+      rethrow;
+    }
+  }
+
+  /// Imports user-picked font files. Copies content URIs or synthetic files to
+  /// a temporary directory and removes all temporary copies (including iOS
+  /// plugin Inbox copies inside the App temp dir) after success or error.
+  Future<FontImportResultDto> importFontFiles(List<XFile> files) async {
+    if (files.isEmpty) {
+      return const FontImportResultDto(imported: [], failed: []);
+    }
+    Directory? tempDir;
+    final preFailed = <FontImportFailureDto>[];
+    try {
+      final paths = <String>[];
+      for (var i = 0; i < files.length; i++) {
+        final file = files[i];
+        final rawPath = file.path;
+        final rawName = file.name.isNotEmpty
+            ? file.name
+            : rawPath.split(RegExp(r'[/\\]')).last;
+        final safeName = rawName
+            .split(RegExp(r'[/\\]'))
+            .last
+            .replaceAll(RegExp(r'[\x00-\x1F]'), '')
+            .trim();
+        final fileName =
+            safeName.isEmpty || safeName == '.' || safeName == '..'
+            ? 'font-$i'
+            : safeName;
+        final entityType = rawPath.isEmpty || rawPath.startsWith('content://')
+            ? FileSystemEntityType.notFound
+            : FileSystemEntity.typeSync(rawPath, followLinks: false);
+        final needsCopy =
+            rawPath.isEmpty ||
+            rawPath.startsWith('content://') ||
+            entityType == FileSystemEntityType.notFound;
+        if (!needsCopy) {
+          paths.add(rawPath);
+          continue;
+        }
+        Directory? slot;
+        try {
+          tempDir ??= await Directory.systemTemp.createTemp(
+            'keytao-font-import-',
+          );
+          slot = await Directory(
+            '${tempDir.path}${Platform.pathSeparator}$i',
+          ).create();
+          final dest = File('${slot.path}${Platform.pathSeparator}$fileName');
+          final sink = dest.openWrite();
+          var written = 0;
+          try {
+            await for (final chunk in file.openRead()) {
+              final remaining = (_maxFontImportBytes + 1) - written;
+              if (remaining <= 0) break;
+              if (chunk.length <= remaining) {
+                sink.add(chunk);
+                written += chunk.length;
+              } else {
+                sink.add(chunk.sublist(0, remaining));
+                written += remaining;
+                break;
+              }
+            }
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
+          paths.add(dest.path);
+        } catch (_) {
+          if (slot != null) {
+            await _deleteTempDirectory(slot.path);
+          }
+          preFailed.add(
+            FontImportFailureDto(fileName: fileName, reason: '读取失败'),
+          );
+        }
+      }
+      if (paths.isEmpty) {
+        return FontImportResultDto(imported: const [], failed: preFailed);
+      }
+      final result = await importFonts(paths: paths);
+      return FontImportResultDto(
+        imported: result.imported,
+        failed: [...preFailed, ...result.failed],
+      );
+    } finally {
+      if (tempDir != null) {
+        await _deleteTempDirectory(tempDir.path);
+      }
+      if (isIos) {
+        for (final file in files) {
+          await _deletePickedIosTempFile(file.path);
+        }
+      }
+    }
+  }
+
+  static Future<void> _deleteTempDirectory(String path) async {
+    try {
+      final dir = Directory(path);
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> _deletePickedIosTempFile(String rawPath) async {
+    if (rawPath.isEmpty || rawPath.startsWith('content://')) return;
+    try {
+      final type = await FileSystemEntity.type(rawPath, followLinks: false);
+      if (type != FileSystemEntityType.file) return;
+      final tempRoot = await Directory.systemTemp.resolveSymbolicLinks();
+      final prefix = tempRoot.endsWith(Platform.pathSeparator)
+          ? tempRoot
+          : '$tempRoot${Platform.pathSeparator}';
+      final file = File(rawPath);
+      final resolved = await file.resolveSymbolicLinks();
+      if (!resolved.startsWith(prefix)) return;
+      await file.delete();
+    } catch (_) {}
+  }
+
+  Future<void> deleteImportedFont({required String family}) async {
+    await core.deleteImportedFont(family: family);
+    skinRevision++;
+    _changed();
+  }
 
   Future<String?> systemFontPath({required String family}) =>
       core.systemFontPath(family: family);

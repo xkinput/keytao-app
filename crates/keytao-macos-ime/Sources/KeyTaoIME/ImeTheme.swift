@@ -110,6 +110,8 @@ struct ImeTheme: Codable {
     struct Font: Codable {
         var family: String?
         var effectiveFamily: String?
+        var effectiveFile: String?
+        var effectiveIndex: Int?
         var size: CGFloat
         var labelSize: CGFloat
         var commentSize: CGFloat
@@ -262,6 +264,9 @@ final class ImeThemeManager {
     var backgroundsDirectory: URL {
         URL(fileURLWithPath: userThemePath).deletingLastPathComponent().appendingPathComponent("theme-backgrounds")
     }
+    private var fontsDirectory: URL {
+        URL(fileURLWithPath: userThemePath).deletingLastPathComponent().appendingPathComponent("fonts", isDirectory: true)
+    }
     private let colorSchemeOverride: EffectiveThemeColorScheme?
     private let lock = NSLock()
     private var cachedTheme = ImeTheme.default
@@ -325,7 +330,8 @@ final class ImeThemeManager {
         let colorScheme = systemColorScheme()
         pushSystemColorSchemeLocked(colorScheme)
         let defaultSignature = defaultThemePath.map { fileSignature(for: $0) } ?? "missing"
-        let signature = "\(defaultSignature)|\(fileSignature(for: userThemePath))|\(colorScheme.rawValue)"
+        let fontsStamp = ThemeImportedFontRegistry.directoryMtimeSignature(at: fontsDirectory.path)
+        let signature = "\(defaultSignature)|\(fileSignature(for: userThemePath))|\(fontsStamp)|\(colorScheme.rawValue)"
 
         if signature == cachedSignature {
             return cachedTheme
@@ -336,6 +342,12 @@ final class ImeThemeManager {
             userPath: userThemePath,
             systemColorScheme: colorScheme
         ) ?? .default
+        ThemeImportedFontRegistry.shared.activate(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            directoryStamp: fontsStamp
+        )
         cachedSignature = signature
         cachedTheme = theme
         return theme

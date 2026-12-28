@@ -850,6 +850,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
+    internal fun hasTheme(candidate: KeytaoImeTheme): Boolean = theme === candidate
+
     fun updateTheme(next: KeytaoImeTheme) {
         val themeChanged = theme !== next
         if (pressFx != null || next.hasPressFx) {
@@ -859,6 +861,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             pressFx = fx.takeIf { next.hasPressFx }
         }
         theme = next
+        textPaint.typeface = next.typeface
         if (themeChanged) updateBackgroundGradient()
         updateKeyboardTexture()
         updateBackgroundImage()
@@ -5344,20 +5347,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (hint == null || !config.keyHintVisible) return
         val swipeHint = hint.length == 1
         if (swipeHint && !style.swipeHintVisible) return
-        textPaint.textSize = sp(keyHintSizeSp(keyRect.height()) * style.hintFontScale)
-        textPaint.color = (if (swipeHint) style.swipeHintForeground else style.hintForeground).toArgb()
+        val paint = if (usesIconFontForKeyHint(hint) && iconPaint.typeface != null) iconPaint else textPaint
+        paint.textSize = sp(keyHintSizeSp(keyRect.height()) * style.hintFontScale)
+        paint.color = (if (swipeHint) style.swipeHintForeground else style.hintForeground).toArgb()
         val x = when (align) {
             HintAlign.LEFT -> keyRect.left + dp(5f)
             HintAlign.CENTER -> keyRect.centerX()
             HintAlign.RIGHT -> keyRect.right - dp(5f)
         }
-        textPaint.textAlign = when (align) {
+        val previousAlign = paint.textAlign
+        paint.textAlign = when (align) {
             HintAlign.LEFT -> Paint.Align.LEFT
             HintAlign.CENTER -> Paint.Align.CENTER
             HintAlign.RIGHT -> Paint.Align.RIGHT
         }
-        val y = if (top) keyRect.top + dp(3f) - textPaint.ascent() else keyRect.bottom - dp(3f) - textPaint.descent()
-        canvas.drawText(hint, x, y, textPaint)
+        val y = if (top) keyRect.top + dp(3f) - paint.ascent() else keyRect.bottom - dp(3f) - paint.descent()
+        canvas.drawText(hint, x, y, paint)
+        paint.textAlign = previousAlign
     }
 
     private fun drawVoiceHintIcon(canvas: Canvas, keyRect: RectF, style: KeytaoKeyStyle) {
@@ -5417,8 +5423,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 canvas.drawText(it, rect.centerX(), topY, textPaint)
             }
             slots.topRight?.takeIf { it.isNotBlank() }?.let {
-                textPaint.textAlign = Paint.Align.RIGHT
-                canvas.drawText(it, content.right - dp(1f), topY, textPaint)
+                val paint = if (usesIconFontForKeyHint(it) && iconPaint.typeface != null) iconPaint else textPaint
+                val previousAlign = paint.textAlign
+                paint.textSize = sp(min(keyHintSizeSp(rect.height()), 9.5f) * style.hintFontScale)
+                paint.color = style.hintForeground.toArgb()
+                paint.textAlign = Paint.Align.RIGHT
+                val pm = paint.fontMetrics
+                val py = content.top + topBand / 2f - (pm.top + pm.bottom) / 2f
+                canvas.drawText(it, content.right - dp(1f), py, paint)
+                paint.textAlign = previousAlign
             }
         }
 
@@ -9091,6 +9104,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     companion object {
+        private val editHintGlyphs = setOf("☑", "✂", "❐", "▣")
+        internal fun usesIconFontForKeyHint(hint: String?): Boolean = hint != null && hint in editHintGlyphs
         private val backgroundImageExecutor = Executors.newSingleThreadExecutor()
         private const val FEEDBACK_SYSTEM_CACHE_TTL_MS = 3_000L
         @Volatile private var cachedEmojiKeywordIndex: Map<String, List<String>>? = null

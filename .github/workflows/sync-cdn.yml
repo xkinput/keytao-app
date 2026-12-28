@@ -2,8 +2,8 @@ name: Sync CDN
 
 'on':
   schedule:
-    # Schemes and add-ons. The App has no other source, so this is the delay of a new version.
-    # Not near the full sync below: a queued run replaces a release that waits in this group.
+    # Schemes and add-ons. A KeyTao release starts this workflow itself; the schedule is for the
+    # other schemes and a safety net, GitHub may start it late or not at all.
     - cron: '17 2-22/4 * * *'
     # Everything, also models and app releases: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
     - cron: '0 4 * * 3,6'
@@ -31,6 +31,8 @@ permissions:
 concurrency:
   group: sync-keytao-public-cdn
   cancel-in-progress: false
+  # Without it a new run cancels the one that waits, which can be an App release.
+  queue: max
 
 jobs:
   sync-cdn:

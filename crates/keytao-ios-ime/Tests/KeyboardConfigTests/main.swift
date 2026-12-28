@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -94,6 +95,33 @@ if let bundled {
     expect(keys["c"]?.asciiAlternates?.first?.label, "复制", "bundled c first asciiAlternate label")
     expect(keys["c"]?.asciiAlternates?.first?.action, KeyTaoKeyCommand.edit("copy"), "bundled c first asciiAlternate action")
     expect(keys["c"]?.asciiAlternates?.dropFirst().first?.value, ":", "bundled c second asciiAlternate value")
+}
+
+// Edit hints ☑ ✂ ❐ ▣ use KeyTaoIcons and map to real glyphs in keytao_icons.ttf.
+for hint in ["☑", "✂", "❐", "▣"] {
+    expect(KeyTaoEditHintGlyphs.usesIconFont(hint), true, "edit hint \(hint) uses KeyTaoIcons")
+}
+for hint in ["#", "1", "@", "全选", ""] {
+    expect(KeyTaoEditHintGlyphs.usesIconFont(hint), false, "plain hint \(hint) keeps text font")
+}
+let iconFontURL = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("Sources/KeyTaoIOSIME/Resources/keytao_icons.ttf")
+let descriptors = (CTFontManagerCreateFontDescriptorsFromURL(iconFontURL as CFURL) as? [CTFontDescriptor]) ?? []
+expect(descriptors.isEmpty, false, "keytao_icons.ttf loads font descriptor")
+if let descriptor = descriptors.first {
+    let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+    for (label, scalar) in [("☑", 0x2611), ("✂", 0x2702), ("❐", 0x2750), ("▣", 0x25A3)] {
+        var char = UniChar(scalar)
+        var glyph: CGGlyph = 0
+        let mapped = CTFontGetGlyphsForCharacters(ctFont, &char, &glyph, 1)
+        expect(mapped && glyph != 0, true, "keytao_icons.ttf maps \(label)")
+    }
+    var plainChar = UniChar(0x0023)
+    var plainGlyph: CGGlyph = 0
+    expect(CTFontGetGlyphsForCharacters(ctFont, &plainChar, &plainGlyph, 1), false, "keytao_icons.ttf does not map #")
 }
 
 if failures.isEmpty {

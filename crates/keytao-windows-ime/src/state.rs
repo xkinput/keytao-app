@@ -59,9 +59,16 @@ static HOST_EXECUTABLE_BASENAME: OnceLock<Option<String>> = OnceLock::new();
 
 struct ThemeCache {
     resolver: keytao_theme::ThemeResolver,
+    fonts_dir: Option<PathBuf>,
+    fonts_dir_stamp: Option<std::time::SystemTime>,
+    font_generation: u64,
     theme: Arc<keytao_theme::ResolvedImeTheme>,
     signature: u64,
     checked_at: Instant,
+}
+
+fn fonts_dir_stamp(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|meta| meta.modified().ok())
 }
 
 #[derive(Default)]
@@ -158,6 +165,7 @@ pub struct TsfState {
     pub(crate) deployment_hint: Option<String>,
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
     pub mode_hint_win: Option<crate::candidate_win::CandidateWindow>,
+    applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
     pub(crate) pending_window_update: Option<PendingWindowUpdate>,
@@ -347,6 +355,7 @@ impl TsfState {
             deployment_hint: None,
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
+            applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
             pending_window_update: None,
@@ -707,17 +716,31 @@ pub(crate) fn embedded_composition() -> bool {
 }
 
 pub(crate) fn current_theme() -> (Arc<keytao_theme::ResolvedImeTheme>, u64) {
-    let cache = current_theme_cache();
+    let cache = current_theme_cache(false);
     (Arc::clone(&cache.theme), cache.signature)
 }
 
 pub(crate) fn with_current_theme<R>(read: impl FnOnce(&keytao_theme::ResolvedImeTheme) -> R) -> R {
-    read(&current_theme_cache().theme)
+    read(&current_theme_cache(false).theme)
 }
 
-fn current_theme_cache() -> MutexGuard<'static, ThemeCache> {
+fn refresh_current_theme<R>(read: impl FnOnce(&keytao_theme::ResolvedImeTheme) -> R) -> R {
+    read(&current_theme_cache(true).theme)
+}
+
+fn current_theme_font_state() -> (Arc<keytao_theme::ResolvedImeTheme>, u64) {
+    let cache = current_theme_cache(false);
+    (Arc::clone(&cache.theme), cache.font_generation)
+}
+
+fn current_theme_cache(force_refresh: bool) -> MutexGuard<'static, ThemeCache> {
     let cache = THEME_CACHE.get_or_init(|| {
-        let theme_path = keytao_theme::default_user_theme_path()
+        let user_theme_path = keytao_theme::default_user_theme_path();
+        let fonts_dir = user_theme_path
+            .as_deref()
+            .map(keytao_theme::font_resolution::user_fonts_dir);
+        let fonts_dir_stamp = fonts_dir.as_deref().and_then(fonts_dir_stamp);
+        let theme_path = user_theme_path
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "missing".to_string());
         let resolver = crate::panel::windows_theme_resolver();
@@ -728,6 +751,9 @@ fn current_theme_cache() -> MutexGuard<'static, ThemeCache> {
         ));
         Mutex::new(ThemeCache {
             resolver,
+            fonts_dir,
+            fonts_dir_stamp,
+            font_generation: 1,
             signature: value_signature(&theme),
             theme: Arc::new(theme),
             checked_at: Instant::now(),
@@ -736,10 +762,17 @@ fn current_theme_cache() -> MutexGuard<'static, ThemeCache> {
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.checked_at.elapsed() >= THEME_POLL_INTERVAL {
+    if force_refresh || cache.checked_at.elapsed() >= THEME_POLL_INTERVAL {
         cache.checked_at = Instant::now();
         let theme = cache.resolver.current();
-        cache.signature = value_signature(&theme);
+        let signature = value_signature(&theme);
+        let next_fonts_stamp = cache.fonts_dir.as_deref().and_then(fonts_dir_stamp);
+        if force_refresh || signature != cache.signature || next_fonts_stamp != cache.fonts_dir_stamp
+        {
+            cache.font_generation = cache.font_generation.wrapping_add(1);
+        }
+        cache.fonts_dir_stamp = next_fonts_stamp;
+        cache.signature = signature;
         cache.theme = Arc::new(theme);
     }
     cache
@@ -788,7 +821,11 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
         .spawn(move || {
             let result = TsfState::build_engine(private);
             with_current_theme(|theme| {
-                let _ = crate::panel::load_font(theme.font.effective_family.as_deref());
+                let _ = crate::panel::load_font(
+                    theme.font.effective_family.as_deref(),
+                    theme.font.effective_file.as_deref(),
+                    theme.font.effective_index,
+                );
             });
             match &result {
                 Ok(_) => {
@@ -845,6 +882,11 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
     }
 
     hide_ime_windows(shared_state);
+    let _ = with_detached_windows(shared_state, true, |candidate_win, mode_hint_win| {
+        candidate_win.drop_renderer();
+        mode_hint_win.drop_renderer();
+    });
+    crate::panel::clear_font_cache();
 
     let (mailbox, private) = {
         let st = shared_state.borrow();
@@ -860,8 +902,12 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
         .name("keytao-ime-reload".into())
         .spawn(move || {
             let bundle = TsfState::build_engine(private);
-            with_current_theme(|theme| {
-                let _ = crate::panel::load_font(theme.font.effective_family.as_deref());
+            refresh_current_theme(|theme| {
+                let _ = crate::panel::load_font(
+                    theme.font.effective_family.as_deref(),
+                    theme.font.effective_file.as_deref(),
+                    theme.font.effective_index,
+                );
             });
             match &bundle {
                 Ok(_) => {
@@ -1980,6 +2026,27 @@ pub(crate) fn update_ime_windows(
             || !ime_state.candidates.is_empty()
             || !ime_state.preedit.is_empty()
             || ime_state.prediction_loading;
+        let (theme, font_generation) = current_theme_font_state();
+        let font_changed = shared_state.borrow().applied_font_generation != font_generation;
+        if font_changed {
+            let family = theme.font.effective_family.as_deref();
+            let file = theme.font.effective_file.as_deref();
+            let index = theme.font.effective_index;
+            if !show && !show_mode_hint {
+                // Nothing is being composed: drop all renderers and the static cache so
+                // no old/deleted font mapping stays open and a re-import loads fresh.
+                candidate_win.drop_renderer();
+                mode_hint_win.drop_renderer();
+                crate::panel::clear_font_cache();
+            } else {
+                candidate_win.drop_renderer_if_stale(family, file, index);
+                mode_hint_win.drop_renderer_if_stale(family, file, index);
+                candidate_win.drop_renderer_if_failed();
+                mode_hint_win.drop_renderer_if_failed();
+                crate::panel::drop_font_cache_if_stale(family, file, index);
+            }
+            shared_state.borrow_mut().applied_font_generation = font_generation;
+        }
         if show && allow_candidate_window {
             if let Some((caret, source)) = caret {
                 if candidate_win.show(
@@ -2145,6 +2212,13 @@ pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
     let _ = with_detached_windows(shared_state, true, |candidate_win, mode_hint_win| {
         candidate_win.hide();
         mode_hint_win.hide();
+        let (_, font_generation) = current_theme_font_state();
+        if shared_state.borrow().applied_font_generation != font_generation {
+            candidate_win.drop_renderer();
+            mode_hint_win.drop_renderer();
+            crate::panel::clear_font_cache();
+            shared_state.borrow_mut().applied_font_generation = font_generation;
+        }
         if shared_state.borrow().deployment_hint.is_none() {
             candidate_win.set_deployment_hint_polling(&Rc::downgrade(shared_state), false);
         }

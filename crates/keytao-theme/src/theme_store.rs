@@ -219,6 +219,11 @@ pub(crate) fn unchosen_theme(
     }
     let local = crate::resolve_legacy_theme_yaml(&value_yaml(base).ok()?, system_scheme).ui;
     let mut theme = resolve_theme_source(&built_in_theme(), local.effective_color_scheme);
+    if let Some(path) = theme_path {
+        theme
+            .font
+            .resolve_family_in(Some(&crate::font_resolution::user_fonts_dir(path)));
+    }
     let crate::UiTheme { accent_color, corner_radius, background_color, .. } = theme.ui;
     theme.ui = crate::UiTheme { accent_color, corner_radius, background_color, ..local };
     Some(theme)
@@ -929,6 +934,9 @@ fn editor_snapshot_unlocked(
     let local = crate::resolve_compiled_theme_yaml(&yaml, EffectiveColorScheme::Light).ui;
     let resolved = |scheme| {
         let mut theme = resolve_theme_source(&source, scheme);
+        theme
+            .font
+            .resolve_family_in(Some(&crate::font_resolution::user_fonts_dir(theme_path)));
         theme.ui.color_scheme = local.color_scheme;
         theme.ui.embedded_composition = local.embedded_composition;
         theme.ui.hide_candidate_panel = local.hide_candidate_panel;

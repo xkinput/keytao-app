@@ -266,8 +266,20 @@ void main() {
     );
     expect((pressed.foregroundDecoration! as BoxDecoration).border, isNull);
     for (final hint in const ['☑', '✂', '❐', '▣']) {
-      expect(find.text(hint), findsOneWidget, reason: 'built-in edit hint $hint');
+      final finder = find.text(hint);
+      expect(finder, findsOneWidget, reason: 'built-in edit hint $hint');
+      final text = tester.widget<Text>(finder);
+      expect(
+        text.style?.fontFamily,
+        'KeyTaoIcons',
+        reason: 'edit hint $hint uses KeyTaoIcons',
+      );
     }
+    expect(
+      tester.widget<Text>(find.text('#')).style?.fontFamily,
+      isNot('KeyTaoIcons'),
+      reason: 'plain hints stay on the regular font',
+    );
   }, variant: platform);
 
   test('a gradient can fill a box without a size', () {

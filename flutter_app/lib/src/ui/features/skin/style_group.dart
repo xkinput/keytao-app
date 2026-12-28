@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
+import '../../../rust/api/types.dart' show UiColorSchemeDto;
 import '../../components/components.dart';
 import 'color_picker.dart';
 import 'editor/theme_view.dart' show jsonAt;
@@ -25,36 +26,80 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
   SkinValues get _values => widget.values;
   AppController get _controller => _values.controller;
 
-  Future<void> _pickFont(Map<String, dynamic> font) async {
+  Future<void> _applyFont(String family) async {
     final c = _controller, fonts = SystemFontCatalog.forController(c);
+    // Each appearance has its own weight.
+    final theme = await c.getThemeEditor();
+    for (final (target, look) in const [
+      ('light', 'resolvedLight'),
+      ('dark', 'resolvedDark'),
+    ]) {
+      await c.updateThemeEditor(
+        target: target,
+        path: 'common.font',
+        value: {
+          'family': family,
+          'weight': closestThemeFontWeight(
+            jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
+            fonts.supportedWeights(family) ?? const [],
+          ),
+        },
+      );
+    }
+  }
+
+  Future<void> _clearDeletedFont(String deletedFamily) async {
+    final c = _controller;
+    final theme = await c.getThemeEditor();
+    for (final (target, look) in const [
+      ('light', 'resolvedLight'),
+      ('dark', 'resolvedDark'),
+    ]) {
+      final current = jsonAt(theme, '$look.font.family') as String? ?? '';
+      if (!fontFamilyMatches(current, deletedFamily)) continue;
+      await c.updateThemeEditor(
+        target: target,
+        path: 'common.font',
+        value: {
+          'family': '',
+          'weight': jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
+        },
+      );
+    }
+  }
+
+  Future<void> _pickFont(Map<String, dynamic> font) async {
+    final c = _controller;
+    final inUse = <String>[];
+    for (final scheme in const [
+      UiColorSchemeDto.light,
+      UiColorSchemeDto.dark,
+    ]) {
+      final used =
+          (skinTheme(context, _values, scheme)['font']
+                  as Map<String, dynamic>)['family']
+              as String?;
+      if (used != null && used.isNotEmpty) inUse.add(used);
+    }
     final family = await showThemeFontPicker(
       context,
       controller: c,
       selected: font['family'] as String? ?? '',
+      inUseFamilies: inUse,
+      onDeletedInUse: (deletedFamily) async {
+        try {
+          await _clearDeletedFont(deletedFamily);
+        } catch (failure) {
+          if (mounted) setState(() => _error = errorText(failure));
+        }
+      },
     );
     if (!mounted) return;
     // The list knows the name to show now.
     setState(() => _error = null);
     if (family == null) return;
     try {
-      // Each appearance has its own weight.
-      final theme = await c.getThemeEditor();
-      for (final (target, look) in const [
-        ('light', 'resolvedLight'),
-        ('dark', 'resolvedDark'),
-      ]) {
-        await c.updateThemeEditor(
-          target: target,
-          path: 'common.font',
-          value: {
-            'family': family,
-            'weight': closestThemeFontWeight(
-              jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
-              fonts.supportedWeights(family) ?? const [],
-            ),
-          },
-        );
-      }
+      await _applyFont(family);
     } catch (failure) {
       if (mounted) setState(() => _error = errorText(failure));
     }
@@ -70,12 +115,7 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
         ((theme['panel'] as Map<String, dynamic>)['cornerRadius'] as num)
             .roundToDouble();
     final family = font['family'] as String? ?? '';
-    final fontName =
-        SystemFontCatalog.forController(c).families
-            ?.where((font) => font.family == family)
-            .firstOrNull
-            ?.displayName ??
-        (family.isEmpty ? '默认' : family);
+    final fontCatalog = SystemFontCatalog.forController(c);
     void preview(SkinValue value, String hex, String saved) =>
         hex == saved ? _values.revert(value) : _values.show(value, hex);
     return Column(
@@ -125,10 +165,24 @@ class _SkinStyleGroupState extends State<SkinStyleGroup> {
                   ? () => _values.save(SkinValue.radius, null)
                   : null,
             ),
-            SettingTile.action(
-              label: '字体',
-              value: fontName,
-              onPress: canSave ? () => _pickFont(font) : null,
+            ListenableBuilder(
+              listenable: fontCatalog,
+              builder: (context, _) {
+                final fontName =
+                    fontCatalog.families
+                        ?.where(
+                          (item) =>
+                              item.family.toLowerCase() == family.toLowerCase(),
+                        )
+                        .firstOrNull
+                        ?.displayName ??
+                    (family.isEmpty ? '默认' : family);
+                return SettingTile.action(
+                  label: '字体',
+                  value: fontName,
+                  onPress: canSave ? () => _pickFont(font) : null,
+                );
+              },
             ),
           ],
         ),

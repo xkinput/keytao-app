@@ -10,6 +10,8 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.graphics.TypefaceCompat
 import androidx.core.provider.FontsContractCompat
 import java.io.File
@@ -233,18 +235,24 @@ data class KeytaoKeyStyle(
     }
 }
 
-class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
+class KeytaoImeTheme private constructor(
+    root: JSONObject,
+    context: Context,
+    fontsDirSignature: String = "-",
+    reloadStamp: String = "-",
+) {
     private val ui = root.getJSONObject("ui")
     private val font = root.getJSONObject("font")
     private val fontFamily = if (font.isNull("effectiveFamily")) {
         if (font.optString("family") == "serif") Typeface.SERIF else Typeface.DEFAULT
     } else {
-        val file = font.optString("effectiveFile").takeIf { it.isNotEmpty() }
-        val loaded = file?.let {
-            runCatching {
-                val face = FontsContractCompat.FontInfo(Uri.fromFile(File(it)), font.optInt("effectiveIndex"), 400, false, 0)
+        val file = if (font.isNull("effectiveFile")) null else font.optString("effectiveFile").takeIf { it.isNotEmpty() }
+        val loaded = file?.let { path ->
+            val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp)
+            fontLoadGate.load(key) { fontPath, index ->
+                val face = FontsContractCompat.FontInfo(Uri.fromFile(File(fontPath)), index, 400, false, 0)
                 TypefaceCompat.createFromFontInfo(context, null, arrayOf(face), Typeface.NORMAL)
-            }.getOrNull()
+            }
         }
         loaded ?: Typeface.create(font.getString("effectiveFamily"), Typeface.NORMAL)
     }
@@ -420,6 +428,7 @@ class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
     companion object {
         private var bundledDefault: String? = null
         private var defaultTheme: KeytaoImeTheme? = null
+        private val fontLoadGate = KeytaoFontLoadGate()
 
         fun loadDefault(context: Context) {
             if (bundledDefault == null) bundledDefault = context.assets.open("keytao-default-theme.json").bufferedReader().use { it.readText() }
@@ -434,8 +443,18 @@ class KeytaoImeTheme private constructor(root: JSONObject, context: Context) {
                 ?: error("The bundled theme has not been loaded")), context)).also { defaultTheme = it }
         }
 
-        fun fromJson(json: String?, context: Context): KeytaoImeTheme = runCatching {
-            KeytaoImeTheme(JSONObject(json ?: error("Theme resolution failed")), context)
+        fun fromJson(
+            json: String?,
+            context: Context,
+            fontsDirSignature: String = "-",
+            reloadStamp: String = "-",
+        ): KeytaoImeTheme = runCatching {
+            KeytaoImeTheme(
+                JSONObject(json ?: error("Theme resolution failed")),
+                context,
+                fontsDirSignature = fontsDirSignature,
+                reloadStamp = reloadStamp,
+            )
         }.getOrElse {
             KeytaoRuntimeLog.event("error", "theme_resolve_failed")
             fallback(context)
@@ -489,33 +508,171 @@ object KeytaoSystemPalette {
 }
 
 object KeytaoThemeResolver {
-    private var cachedSignature: String? = null
-    private var cachedTheme: KeytaoImeTheme? = null
+    private val cache = KeytaoThemeCache<KeytaoImeTheme>()
 
     @Synchronized
     fun resolve(context: Context): KeytaoImeTheme {
+        val userTheme = KeytaoAndroidPaths.themeFileOrNull(context)
+        return resolveLocked(context, userTheme, themeReloadStampSignature(userTheme?.parentFile))
+    }
+
+    @Synchronized
+    fun resolve(context: Context, reloadStamp: String?): KeytaoImeTheme {
+        val userTheme = KeytaoAndroidPaths.themeFileOrNull(context)
+        return resolveLocked(context, userTheme, effectiveReloadStamp(userTheme?.parentFile, reloadStamp))
+    }
+
+    @Synchronized
+    fun isStale(context: Context, reloadStamp: String?): Boolean {
+        val userTheme = KeytaoAndroidPaths.themeFileOrNull(context)
+        val userRoot = userTheme?.parentFile
+        val fontsDir = userRoot?.let { File(it, "fonts") }
+        val stamp = effectiveReloadStamp(userRoot, reloadStamp)
+        val signature = themeCacheSignature(userTheme, fontsDir, stamp, systemColorScheme(context))
+        return cache.isStale(signature)
+    }
+
+    private fun resolveLocked(context: Context, userTheme: File?, reloadStamp: String): KeytaoImeTheme {
         KeytaoSystemPalette.sync(context)
         KeytaoImeTheme.loadDefault(context)
-        val userTheme = KeytaoAndroidPaths.themeFileOrNull(context)
+        val fontsDir = userTheme?.parentFile?.let { File(it, "fonts") }
+        val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
-        val signature = "${fileSignature(userTheme)}|$scheme"
-        cachedTheme?.let { if (signature == cachedSignature) return it }
-        val theme = KeytaoImeTheme.fromJson(KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme), context)
-        cachedSignature = signature
-        cachedTheme = theme
-        return theme
+        val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
+        return cache.getOrLoad(signature) {
+            KeytaoImeTheme.fromJson(
+                KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme),
+                context,
+                fontsDirSignature = fontsDirSig,
+                reloadStamp = reloadStamp,
+            )
+        }
     }
 
     @Synchronized
     fun invalidate() {
-        cachedSignature = null
-        cachedTheme = null
+        cache.invalidate()
+    }
+
+    private fun effectiveReloadStamp(userRoot: File?, reloadStamp: String?): String = when {
+        reloadStamp != null -> reloadStamp
+        userRoot == null -> "-"
+        KeytaoNativeBridge.loaded -> "-"
+        else -> fileSignature(File(userRoot, "keytao-ime.reload"))
     }
 
     private fun systemColorScheme(context: Context): String {
         val nightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         return if (nightMode == Configuration.UI_MODE_NIGHT_YES) "dark" else "light"
     }
+}
+
+internal data class KeytaoFontLoadKey(
+    val path: String,
+    val index: Int,
+    val fontsDirSignature: String,
+    val reloadStamp: String,
+)
+
+internal class KeytaoFontLoadGate {
+    private var failedKey: KeytaoFontLoadKey? = null
+
+    @Synchronized
+    fun <T : Any> load(key: KeytaoFontLoadKey, loader: (String, Int) -> T?): T? {
+        if (failedKey == key) return null
+        val loaded = runCatching { loader(key.path, key.index) }.getOrNull()
+        failedKey = if (loaded == null) key else null
+        return loaded
+    }
+
+    @Synchronized
+    fun clear() {
+        failedKey = null
+    }
+}
+
+internal class KeytaoThemeCache<T : Any> {
+    private var cachedSignature: String? = null
+    private var cachedValue: T? = null
+
+    @Synchronized
+    fun isStale(signature: String): Boolean = cachedValue == null || signature != cachedSignature
+
+    @Synchronized
+    fun getOrLoad(signature: String, load: () -> T): T {
+        cachedValue?.let { if (signature == cachedSignature) return it }
+        cachedSignature = null
+        cachedValue = null
+        val loaded = load()
+        cachedSignature = signature
+        cachedValue = loaded
+        return loaded
+    }
+
+    @Synchronized
+    fun invalidate() {
+        cachedSignature = null
+        cachedValue = null
+    }
+}
+
+internal fun shouldRefreshThemeOnAvailability(
+    recovered: Boolean,
+    stampChanged: Boolean,
+    themeStale: Boolean,
+): Boolean = recovered || stampChanged || themeStale
+
+internal fun shouldApplyLiveTheme(
+    recovered: Boolean,
+    viewHasSameTheme: Boolean,
+): Boolean = recovered || !viewHasSameTheme
+
+internal fun themeReloadStampSignature(userRoot: File?): String {
+    if (userRoot == null) return "-"
+    if (KeytaoNativeBridge.loaded) {
+        return KeytaoNativeBridge.reloadStampSignature(userRoot.absolutePath) ?: "-"
+    }
+    return fileSignature(File(userRoot, "keytao-ime.reload"))
+}
+
+internal fun themeCacheSignature(
+    userTheme: File?,
+    fontsDirSignature: String,
+    reloadStamp: String?,
+    scheme: String,
+): String = "${fileSignature(userTheme)}|$fontsDirSignature|${reloadStamp ?: "-"}|$scheme"
+
+internal fun themeCacheSignature(
+    userTheme: File?,
+    fontsDir: File?,
+    reloadStamp: String?,
+    scheme: String,
+): String = themeCacheSignature(userTheme, directoryMtimeSignature(fontsDir), reloadStamp, scheme)
+
+internal fun directoryMtimeSignature(dir: File?): String {
+    if (dir == null) return "-"
+    val path = dir.absolutePath
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        return runCatching {
+            val st = Os.stat(path)
+            if (OsConstants.S_ISDIR(st.st_mode)) {
+                "$path:${st.st_dev}:${st.st_ino}:${st.st_mtim.tv_sec}:${st.st_mtim.tv_nsec}"
+            } else {
+                "$path:-"
+            }
+        }.getOrDefault("$path:-")
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        return runCatching {
+            val st = Os.stat(path)
+            if (OsConstants.S_ISDIR(st.st_mode)) {
+                "$path:${st.st_dev}:${st.st_ino}:${st.st_mtime}"
+            } else {
+                "$path:-"
+            }
+        }.getOrDefault("$path:-")
+    }
+    return if (dir.isDirectory) "$path:${dir.lastModified()}" else "$path:-"
 }
 
 internal fun fileSignature(file: java.io.File?): String {

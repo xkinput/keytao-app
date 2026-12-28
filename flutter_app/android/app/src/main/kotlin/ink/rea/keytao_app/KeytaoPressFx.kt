@@ -600,6 +600,8 @@ internal class KeytaoPressFx(private val view: View) {
     fun updateTheme(keyCount: Int) {
         clear(keyCount)
         rippleShaders.clear()
+        overlayFontSource = null
+        fxTextPaint.typeface = null
         readDurationScale()
     }
 
