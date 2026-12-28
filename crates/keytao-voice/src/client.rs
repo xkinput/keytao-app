@@ -1295,8 +1295,9 @@ mod tests {
 
     #[test]
     fn converting_heartbeats_extend_to_60s_total_and_silence_fails_at_15s() {
-        let base = Instant::now();
-        let at = |secs: u64| AwakeInstant::from_instant(base + Duration::from_secs(secs));
+        // One base for all points in time: the Windows clock moves in steps of up to 15 ms.
+        let base = AwakeInstant::now();
+        let at = |secs: u64| AwakeInstant(base.0 + Duration::from_secs(secs));
         let mut st = SharedState::new();
         st.active_child_gen = Some(1);
         st.dictation = 1;

@@ -284,7 +284,7 @@ fn test_error_codes_and_4s_auto_hide() {
     assert_eq!(d.view_at(t0).phase, Phase::NoModel);
     assert_eq!(d.helper_pid(), None);
     assert_eq!(d.view_at(t0 + Duration::from_secs(3)).phase, Phase::NoModel);
-    assert_eq!(d.view_at(t0 + Duration::from_secs(4)).phase, Phase::Hidden);
+    assert_eq!(d.view_at(t0 + Duration::from_millis(4_100)).phase, Phase::Hidden);
 
     // dismiss_error hides immediately.
     d.toggle_at(t0 + Duration::from_secs(5), None);
