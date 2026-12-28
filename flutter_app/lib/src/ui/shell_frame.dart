@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart'
     show SynchronousFuture, ValueListenable;
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:forui/forui.dart' show FBuildContext, FTooltip;
 import 'package:material_ui/material_ui.dart';
 
@@ -13,6 +14,8 @@ import 'app_icons.dart';
 import 'components/components.dart';
 import 'features/about/logs_page.dart';
 import 'features/account/login.dart';
+import 'features/search/app_search.dart' show showAppSearch;
+import 'features/search/search_reveal.dart' show SearchHost, SearchReveal;
 import 'menus.dart';
 import 'shell_cover.dart';
 import 'theme.dart' show AppSystemBars;
@@ -288,43 +291,53 @@ class ShellFrame extends StatelessWidget {
     final safe = media.viewPadding.bottom;
     final main = this.collapse != null;
     final collapse = compact ? this.collapse : null;
-    return AppSystemBars(
-      child: IconTheme(
-        data: context.theme.style.iconStyle,
-        child: AmbientGround(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Tab goes through one after the other, not line by line.
-              if (!compact)
-                FocusTraversalGroup(child: _SideNavigation(controller)),
-              Expanded(
-                key: const ValueKey('shell-page'),
-                child: FocusTraversalGroup(
-                  child: Stack(
-                    children: [
-                      MediaQuery(
-                        data: media.copyWith(
-                          padding: media.padding.copyWith(
-                            left: compact ? null : 0,
-                            bottom:
-                                safe + (collapse == null ? 0 : _bar + _barGap),
+    final reveal = SearchReveal.of(controller);
+    if (main) reveal.attachRootContext(context);
+    return SearchHost(
+      reveal: reveal,
+      child: _SearchShortcut(
+        controller: controller,
+        child: AppSystemBars(
+          child: IconTheme(
+            data: context.theme.style.iconStyle,
+            child: AmbientGround(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Tab goes through one after the other, not line by line.
+                  if (!compact)
+                    FocusTraversalGroup(child: _SideNavigation(controller)),
+                  Expanded(
+                    key: const ValueKey('shell-page'),
+                    child: FocusTraversalGroup(
+                      child: Stack(
+                        children: [
+                          MediaQuery(
+                            data: media.copyWith(
+                              padding: media.padding.copyWith(
+                                left: compact ? null : 0,
+                                bottom:
+                                    safe +
+                                    (collapse == null ? 0 : _bar + _barGap),
+                              ),
+                            ),
+                            child: _StartupFailure(
+                              controller,
+                              hidden:
+                                  main &&
+                                  controller.activePage == AppPage.input,
+                              child: child,
+                            ),
                           ),
-                        ),
-                        child: _StartupFailure(
-                          controller,
-                          hidden:
-                              main && controller.activePage == AppPage.input,
-                          child: child,
-                        ),
+                          if (collapse != null && media.viewInsets.bottom == 0)
+                            _bottom(collapse, safe),
+                        ],
                       ),
-                      if (collapse != null && media.viewInsets.bottom == 0)
-                        _bottom(collapse, safe),
-                    ],
+                    ),
                   ),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -504,6 +517,7 @@ class _SideNavigation extends StatelessWidget {
                         ),
                       ),
                     ),
+                    _SearchEntry(controller: controller, wide: wide),
                     Padding(
                       padding: EdgeInsets.symmetric(
                         horizontal: wide ? AppSpace.s12 : AppSpace.s8,
@@ -574,6 +588,174 @@ class _SideNavigation extends StatelessWidget {
 /// The name of every button that opens the account.
 String accountLabel(AppController controller) =>
     controller.accountUser == null ? '注册登录体验 AI 功能与云端同步' : '我的';
+
+/// Field-like search trigger under the sidebar logo, or a centered icon button
+/// in the narrow rail.
+class _SearchEntry extends StatelessWidget {
+  const _SearchEntry({required this.controller, required this.wide});
+  final AppController controller;
+  final bool wide;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final shortcut = controller.info.platform == BridgePlatform.macOs
+        ? '⌘K'
+        : 'Ctrl K';
+    final label = '搜索（$shortcut）';
+    void open() => showAppSearch(context, controller);
+    if (!wide) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(
+          AppSpace.s8,
+          0,
+          AppSpace.s8,
+          AppSpace.s8,
+        ),
+        child: Center(
+          child: FTooltip(
+            tipBuilder: (_, _) => Text(label),
+            child: Pressable(
+              key: const ValueKey('rail-search-button'),
+              label: label,
+              radius: AppRadius.sm,
+              onPress: open,
+              builder: (context, state) {
+                final ink = state == PressState.idle
+                    ? palette.muted
+                    : palette.ink;
+                return Container(
+                  width: 40,
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: AppDecoration(
+                    color: switch (state) {
+                      PressState.hovered => palette.hover,
+                      PressState.pressed => palette.control,
+                      _ => null,
+                    },
+                    radius: AppRadius.sm,
+                  ),
+                  child: Icon(
+                    AppIcons.search,
+                    size: AppIconSize.normal,
+                    color: ink,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpace.s12,
+        0,
+        AppSpace.s12,
+        AppSpace.s12,
+      ),
+      child: Pressable(
+        key: const ValueKey('sidebar-search-button'),
+        label: label,
+        radius: AppRadius.sm,
+        bounce: false,
+        onPress: open,
+        builder: (context, state) {
+          final hovered =
+              state == PressState.hovered || state == PressState.pressed;
+          final ink = hovered ? palette.ink : palette.muted;
+          return Container(
+            height: 32,
+            padding: const EdgeInsets.fromLTRB(
+              AppSpace.s12,
+              0,
+              AppSpace.s8,
+              0,
+            ),
+            decoration: AppDecoration(
+              color: hovered ? palette.surfaceFill : palette.fieldFill,
+              border: hovered ? palette.controlBorder : palette.line,
+              radius: AppRadius.sm,
+            ),
+            child: Row(
+              spacing: AppSpace.s8,
+              children: [
+                Icon(AppIcons.search, size: AppIconSize.small, color: ink),
+                Expanded(
+                  child: Text(
+                    '搜索',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppType.body.copyWith(color: ink),
+                  ),
+                ),
+                Text(
+                  shortcut,
+                  style: AppType.caption.copyWith(color: palette.muted),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Global ⌘K (macOS) / Ctrl+K (Windows, Linux) shortcut for App search.
+/// Inactive while a dialog/modal is above this route or while an IME composes.
+class _SearchShortcut extends StatefulWidget {
+  const _SearchShortcut({required this.controller, required this.child});
+  final AppController controller;
+  final Widget child;
+
+  @override
+  State<_SearchShortcut> createState() => _SearchShortcutState();
+}
+
+class _SearchShortcutState extends State<_SearchShortcut> {
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_onKey);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onKey);
+    super.dispose();
+  }
+
+  bool _isComposing() {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    final editable = focusContext.findAncestorStateOfType<EditableTextState>();
+    return editable?.currentTextEditingValue.composing.isValid == true;
+  }
+
+  bool _onKey(KeyEvent event) {
+    if (!mounted || event is! KeyDownEvent) return false;
+    final platform = widget.controller.info.platform;
+    if (platform == BridgePlatform.android || platform == BridgePlatform.ios) {
+      return false;
+    }
+    if (event.logicalKey != LogicalKeyboardKey.keyK) return false;
+    final kb = HardwareKeyboard.instance;
+    final mac = platform == BridgePlatform.macOs;
+    final rightModifier = mac
+        ? kb.isMetaPressed && !kb.isControlPressed
+        : kb.isControlPressed && !kb.isMetaPressed;
+    if (!rightModifier || kb.isAltPressed || kb.isShiftPressed) return false;
+    if (ModalRoute.isCurrentOf(context) != true) return false;
+    if (_isComposing()) return false;
+    showAppSearch(context, widget.controller);
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
 
 /// Tells people without an account what it is good for.
 class AccountAiDot extends StatelessWidget {

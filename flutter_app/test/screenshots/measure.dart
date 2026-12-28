@@ -38,7 +38,11 @@ Map<String, Object> measure(Element root, RenderBox boundary) {
       'StickySlot' => 'page',
       'GlassSurface' when layer == 'page' => _glassLayer(element),
       'DecoratedBox' when _isFade(element.widget as DecoratedBox) => 'nav',
-      _ => element.widget.key == const ValueKey('nav') ? 'nav' : layer,
+      _ => switch (element.widget.key) {
+        const ValueKey('nav') => 'nav',
+        const ValueKey('app-search-page') => 'overlay',
+        _ => layer,
+      },
     };
     preview =
         preview ||

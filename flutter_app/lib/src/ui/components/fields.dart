@@ -6,6 +6,7 @@ import 'package:forui/forui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
+import '../features/search/search_reveal.dart' show SearchMark;
 import '../theme/breakpoints.dart';
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
@@ -489,6 +490,7 @@ class AppSlider extends StatefulWidget {
   const AppSlider({
     super.key,
     required this.label,
+    this.labelWidget,
     this.semanticsLabel,
     required this.value,
     required this.min,
@@ -500,6 +502,9 @@ class AppSlider extends StatefulWidget {
   });
 
   final String label;
+
+  /// Drawn in place of [label] (e.g. with highlighted search match).
+  final Widget? labelWidget;
 
   /// When [label] alone does not say what the slider changes.
   final String? semanticsLabel;
@@ -545,7 +550,10 @@ class _AppSliderState extends State<AppSlider> {
     final density = AppDensity.of(context);
     final value = (_dragged ?? widget.value).clamp(widget.min, widget.max);
     final off = widget.onChanged == null;
-    return Column(
+    return SearchMark(
+      label: widget.label,
+      radius: AppRadius.md,
+      child: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -554,10 +562,12 @@ class _AppSliderState extends State<AppSlider> {
             spacing: AppSpace.s16,
             children: [
               Expanded(
-                child: Text(
-                  widget.label,
-                  style: density.labelStyle.copyWith(color: palette.ink),
-                ),
+                child:
+                    widget.labelWidget ??
+                    Text(
+                      widget.label,
+                      style: density.labelStyle.copyWith(color: palette.ink),
+                    ),
               ),
               Text(
                 widget.format(value),
@@ -619,6 +629,7 @@ class _AppSliderState extends State<AppSlider> {
           ),
         ),
       ],
+    ),
     );
   }
 }
