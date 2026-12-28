@@ -458,7 +458,7 @@ impl App {
             logical_width,
             logical_height,
             hit_areas,
-            box_rects: _,
+            box_rects,
         } = renderer.render_wayland(
             state,
             self.ascii_mode,
@@ -481,15 +481,21 @@ impl App {
                 return;
             }
         };
-        // Candidates take clicks; the transient mode hint lets them through.
+        // Only the drawn boxes take pointer events; the gap, empty space beside
+        // the narrower box, and transient mode hints let clicks through.
         if let Some(compositor) = self.compositor.as_ref() {
-            if hit_areas.candidates.is_empty() {
-                let region = compositor.create_region(qh, ());
-                surface.set_input_region(Some(&region));
-                region.destroy();
-            } else {
-                surface.set_input_region(None);
+            let region = compositor.create_region(qh, ());
+            for rect in &box_rects {
+                let rx = rect.x.floor().max(0.0) as i32;
+                let ry = rect.y.floor().max(0.0) as i32;
+                let rw = rect.width.ceil().max(0.0) as i32;
+                let rh = rect.height.ceil().max(0.0) as i32;
+                if rw > 0 && rh > 0 {
+                    region.add(rx, ry, rw, rh);
+                }
             }
+            surface.set_input_region(Some(&region));
+            region.destroy();
         }
         self.panel_scale
             .configure_surface(surface, logical_width, logical_height);

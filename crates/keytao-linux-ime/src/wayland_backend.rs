@@ -29,6 +29,7 @@ use wayland_client::{
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
         wl_registry,
         wl_seat::{self, WlSeat},
         wl_shm::WlShm,
@@ -370,7 +371,7 @@ impl App {
             logical_width,
             logical_height,
             hit_areas,
-            box_rects: _,
+            box_rects,
         } = renderer.render_wayland(
             state,
             self.ascii_mode,
@@ -393,6 +394,20 @@ impl App {
                 return;
             }
         };
+        if let Some(compositor) = self.compositor.as_ref() {
+            let region = compositor.create_region(qh, ());
+            for rect in &box_rects {
+                let rx = rect.x.floor().max(0.0) as i32;
+                let ry = rect.y.floor().max(0.0) as i32;
+                let rw = rect.width.ceil().max(0.0) as i32;
+                let rh = rect.height.ceil().max(0.0) as i32;
+                if rw > 0 && rh > 0 {
+                    region.add(rx, ry, rw, rh);
+                }
+            }
+            surface.set_input_region(Some(&region));
+            region.destroy();
+        }
 
         self.panel_scale
             .configure_surface(surface, logical_width, logical_height);
@@ -1352,6 +1367,7 @@ impl Dispatch<ZwpInputPopupSurfaceV2, ()> for App {
 }
 
 delegate_noop!(App: ignore WlCompositor);
+delegate_noop!(App: ignore WlRegion);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: ignore WlShmPool);
 delegate_noop!(App: ignore WpFractionalScaleManagerV1);

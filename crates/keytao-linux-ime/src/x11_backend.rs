@@ -29,10 +29,11 @@ use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
     panel::{
-        load_font, x11_monitor_rect_for_point, x11_panel_position_for_caret, x11_panel_visual,
-        PanelPointerState, PanelRenderer,
+        apply_x11_panel_shape, load_font, query_x11_shape_opcode, x11_monitor_rect_for_point,
+        x11_panel_position_with_options, x11_panel_visual, PanelPointerState, PanelRenderer,
+        RenderedPanel,
     },
-    panel_hit::{PanelClick, PanelHitAreas},
+    panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
 };
 
@@ -185,6 +186,8 @@ struct KeyTaoHandler {
     root: Window,
     panel_win: Window,
     panel_depth: u8,
+    supports_alpha: bool,
+    shape_opcode: Option<u8>,
     gc: Gcontext,
     panel_visible: bool,
     // Keycode → keysym table fetched from the X11 server at init time.
@@ -222,6 +225,7 @@ impl KeyTaoHandler {
         let root = screen.root;
         let (depth, visual, colormap, supports_alpha) =
             x11_panel_visual(conn.as_ref(), screen, screen_num);
+        let shape_opcode = query_x11_shape_opcode(conn.as_ref());
         let renderer =
             load_font().and_then(|source| PanelRenderer::new_x11(source, supports_alpha));
         let screen_width = screen.width_in_pixels as i32;
@@ -308,6 +312,8 @@ impl KeyTaoHandler {
             root,
             panel_win,
             panel_depth: depth,
+            supports_alpha,
+            shape_opcode,
             gc,
             panel_visible: false,
             keycode_map,
@@ -401,7 +407,19 @@ impl KeyTaoHandler {
             .unwrap_or((spot.x as i32, spot.y as i32))
     }
 
-    fn draw_panel(&mut self, pixels: &[u8], w: u32, h: u32, x: i32, y: i32, inset: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_panel(
+        &mut self,
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+        inset: i32,
+        native_offset_x: i32,
+        prefer_above: bool,
+        box_rects: &[PanelRect],
+    ) {
         if w == 0 || h == 0 {
             return;
         }
@@ -415,11 +433,13 @@ impl KeyTaoHandler {
             (x, y),
             (self.screen_width, self.screen_height),
         );
-        let (x, y) = x11_panel_position_for_caret(
+        let (x, y) = x11_panel_position_with_options(
             (x, y),
             0,
             (w, h),
             inset,
+            native_offset_x,
+            prefer_above,
             monitor,
             margin,
             PANEL_CARET_GAP,
@@ -430,6 +450,14 @@ impl KeyTaoHandler {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            box_rects,
+            (w, h),
+        );
 
         if !self.panel_visible {
             self.conn.map_window(self.panel_win).ok();
@@ -557,15 +585,31 @@ impl KeyTaoHandler {
         } else {
             state
         };
-        let (pixels, w, h, hit_areas) =
-            renderer.render_with_pointer(state, self.screen_width as f32, self.pointer);
-        let inset = renderer.candidate_shadow_inset();
+        let RenderedPanel {
+            pixels,
+            width: w,
+            height: h,
+            hit_areas,
+            box_rects,
+            shadow_inset: inset,
+            native_offset_x,
+        } = renderer.render_panel_with_pointer(state, self.screen_width as f32, self.pointer, None);
         self.panel_hit_areas = hit_areas;
         let (root_x, root_y) = self.last_anchor;
         // The panel now holds a composition, so the hint deadline must not be
         // allowed to unmap it later on.
         self.mode_hint_until = None;
-        self.draw_panel(&pixels, w, h, root_x, root_y, inset);
+        self.draw_panel(
+            &pixels,
+            w,
+            h,
+            root_x,
+            root_y,
+            inset,
+            native_offset_x,
+            false,
+            &box_rects,
+        );
     }
 
     fn handle_panel_motion(&mut self, x: i16, y: i16) {
@@ -668,7 +712,17 @@ impl KeyTaoHandler {
         self.pointer.clear();
         self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
-        self.draw_panel(&pixels, w, h, x - (w as i32 - inset * 2) / 2, y, inset);
+        self.draw_panel(
+            &pixels,
+            w,
+            h,
+            x - (w as i32 - inset * 2) / 2,
+            y,
+            inset,
+            0,
+            false,
+            &[],
+        );
         self.mode_hint_until = Some(Instant::now() + duration);
     }
 
@@ -684,7 +738,7 @@ impl KeyTaoHandler {
         self.pointer.clear();
         self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
-        self.draw_panel(&pixels, w, h, x, y, inset);
+        self.draw_panel(&pixels, w, h, x, y, inset, 0, false, &[]);
         self.conn.flush().ok();
     }
 

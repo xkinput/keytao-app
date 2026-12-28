@@ -921,15 +921,104 @@ pub struct X11OverlayPanel {
     panel_win: u32,
     gc: u32,
     depth: u8,
+    supports_alpha: bool,
+    shape_opcode: Option<u8>,
     screen_width: i32,
     screen_height: i32,
     visible: bool,
     last_window_size: (u32, u32),
     last_inset: i32,
+    last_native_offset_x: i32,
+    last_prefer_above: bool,
     last_centered: bool,
     renderer: PanelRenderer,
     hit_areas: PanelHitAreas,
     pointer: PanelPointerState,
+}
+
+const X11_SHAPE_KIND_BOUNDING: u8 = 0;
+const X11_SHAPE_KIND_INPUT: u8 = 2;
+
+pub(crate) fn query_x11_shape_opcode<C: x11rb::connection::Connection>(conn: &C) -> Option<u8> {
+    conn.query_extension(b"SHAPE")
+        .ok()?
+        .reply()
+        .ok()
+        .filter(|reply| reply.present)
+        .map(|reply| reply.major_opcode)
+}
+
+fn encode_x11_shape_rectangles(
+    opcode: u8,
+    dest_kind: u8,
+    window: u32,
+    rects: &[PanelRect],
+) -> Vec<u8> {
+    // X11 SHAPE extension ShapeRectangles (minor opcode 1):
+    // 16-byte header (4 u32 words) + 8 bytes (2 u32 words) per xproto::Rectangle.
+    let count = rects.len().min((u16::MAX as usize - 4) / 2);
+    let length_words = (4 + count * 2) as u16;
+    let mut buf = Vec::with_capacity(length_words as usize * 4);
+    buf.push(opcode);
+    buf.push(1); // X_ShapeRectangles
+    buf.extend_from_slice(&length_words.to_ne_bytes());
+    buf.push(0); // ShapeSet
+    buf.push(dest_kind);
+    buf.push(0); // Unsorted
+    buf.push(0); // pad
+    buf.extend_from_slice(&window.to_ne_bytes());
+    buf.extend_from_slice(&0_i16.to_ne_bytes()); // x_offset
+    buf.extend_from_slice(&0_i16.to_ne_bytes()); // y_offset
+    for rect in rects.iter().take(count) {
+        let x = rect.x.floor().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let y = rect.y.floor().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let w = rect.width.ceil().clamp(0.0, u16::MAX as f32) as u16;
+        let h = rect.height.ceil().clamp(0.0, u16::MAX as f32) as u16;
+        buf.extend_from_slice(&x.to_ne_bytes());
+        buf.extend_from_slice(&y.to_ne_bytes());
+        buf.extend_from_slice(&w.to_ne_bytes());
+        buf.extend_from_slice(&h.to_ne_bytes());
+    }
+    buf
+}
+
+fn send_x11_shape_rectangles<C: x11rb::connection::RequestConnection>(
+    conn: &C,
+    opcode: u8,
+    dest_kind: u8,
+    window: u32,
+    rects: &[PanelRect],
+) {
+    let buf = encode_x11_shape_rectangles(opcode, dest_kind, window, rects);
+    let slices = [std::io::IoSlice::new(&buf)];
+    let _ = conn.send_request_without_reply(&slices, Vec::new());
+}
+
+pub(crate) fn apply_x11_panel_shape<C: x11rb::connection::RequestConnection>(
+    conn: &C,
+    shape_opcode: Option<u8>,
+    window: u32,
+    supports_alpha: bool,
+    box_rects: &[PanelRect],
+    full_size: (u32, u32),
+) {
+    let Some(opcode) = shape_opcode else {
+        return;
+    };
+    send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_INPUT, window, box_rects);
+    if !supports_alpha {
+        if !box_rects.is_empty() {
+            send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, box_rects);
+        } else if full_size.0 > 0 && full_size.1 > 0 {
+            let full = [PanelRect {
+                x: 0.0,
+                y: 0.0,
+                width: full_size.0 as f32,
+                height: full_size.1 as f32,
+            }];
+            send_x11_shape_rectangles(conn, opcode, X11_SHAPE_KIND_BOUNDING, window, &full);
+        }
+    }
 }
 
 pub(crate) fn x11_shadow_supported(depth: u8, compositor_owner: u32) -> bool {
@@ -1004,11 +1093,14 @@ pub(crate) fn x11_monitor_rect_for_point<C: x11rb::connection::Connection>(
     select_monitor_rect(&monitors, point, fallback)
 }
 
-pub(crate) fn x11_panel_position_for_caret(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn x11_panel_position_with_options(
     caret_origin: (i32, i32),
     caret_height: i32,
     size: (u32, u32),
     inset: i32,
+    native_offset_x: i32,
+    prefer_above: bool,
     monitor: MonitorRect,
     margin: i32,
     caret_gap: i32,
@@ -1020,13 +1112,45 @@ pub(crate) fn x11_panel_position_for_caret(
     let max_y = (mon_bottom - size.1 as i32).max(min_y);
     let caret_top = caret_origin.1;
     let caret_bottom = caret_origin.1 + caret_height.max(0);
-    let mut y = caret_bottom + caret_gap - inset;
-    if y + size.1 as i32 > mon_bottom {
-        y = caret_top - caret_gap - size.1 as i32 + inset;
-    }
+    let below_y = caret_bottom + caret_gap - inset;
+    let above_y = caret_top - caret_gap - size.1 as i32 + inset;
+    let y = if prefer_above {
+        if above_y >= min_y {
+            above_y
+        } else {
+            below_y
+        }
+    } else if below_y + size.1 as i32 > mon_bottom {
+        above_y
+    } else {
+        below_y
+    };
     (
-        (caret_origin.0 - inset).clamp(min_x, max_x),
+        (caret_origin.0 - inset - native_offset_x).clamp(min_x, max_x),
         y.clamp(min_y, max_y),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn x11_panel_position_for_caret(
+    caret_origin: (i32, i32),
+    caret_height: i32,
+    size: (u32, u32),
+    inset: i32,
+    monitor: MonitorRect,
+    margin: i32,
+    caret_gap: i32,
+) -> (i32, i32) {
+    x11_panel_position_with_options(
+        caret_origin,
+        caret_height,
+        size,
+        inset,
+        0,
+        false,
+        monitor,
+        margin,
+        caret_gap,
     )
 }
 
@@ -1147,6 +1271,7 @@ impl X11OverlayPanel {
 
         let renderer =
             load_font().and_then(|source| PanelRenderer::new_x11(source, supports_alpha))?;
+        let shape_opcode = query_x11_shape_opcode(&conn);
 
         Some(Self {
             conn: std::sync::Arc::new(conn),
@@ -1154,11 +1279,15 @@ impl X11OverlayPanel {
             panel_win,
             gc,
             depth,
+            supports_alpha,
+            shape_opcode,
             screen_width,
             screen_height,
             visible: false,
             last_window_size: (0, 0),
             last_inset: 0,
+            last_native_offset_x: 0,
+            last_prefer_above: false,
             last_centered: false,
             hit_areas: PanelHitAreas::default(),
             pointer: PanelPointerState::default(),
@@ -1179,7 +1308,15 @@ impl X11OverlayPanel {
         )
     }
 
-    fn window_origin(&self, anchor: CursorAnchor, size: (u32, u32), inset: i32, centered: bool) -> (i32, i32) {
+    fn window_origin(
+        &self,
+        anchor: CursorAnchor,
+        size: (u32, u32),
+        inset: i32,
+        native_offset_x: i32,
+        prefer_above: bool,
+        centered: bool,
+    ) -> (i32, i32) {
         let monitor = self.monitor_for_anchor(anchor);
         let anchor_x = if centered {
             anchor.x - (size.0 as i32 - inset * 2) / 2
@@ -1187,11 +1324,13 @@ impl X11OverlayPanel {
             anchor.x
         };
         let caret_height = effective_caret_height(anchor.height, self.renderer.scale);
-        x11_panel_position_for_caret(
+        x11_panel_position_with_options(
             (anchor_x, anchor.y),
             caret_height,
             size,
             inset,
+            if centered { 0 } else { native_offset_x },
+            prefer_above,
             monitor,
             self.renderer.screen_margin(),
             self.caret_gap(),
@@ -1215,17 +1354,26 @@ impl X11OverlayPanel {
             self.pointer,
             None,
         );
-        let (pixels, w, h, hit_areas, inset) = (
-            rendered.pixels,
-            rendered.width,
-            rendered.height,
-            rendered.hit_areas,
-            rendered.shadow_inset,
-        );
+        let RenderedPanel {
+            pixels,
+            width: w,
+            height: h,
+            hit_areas,
+            box_rects,
+            shadow_inset: inset,
+            native_offset_x,
+        } = rendered;
+        if w == 0 || h == 0 {
+            self.hide();
+            return;
+        }
+        let prefer_above = false;
         self.hit_areas = hit_areas;
-        let (x, y) = self.window_origin(anchor, (w, h), inset, false);
+        let (x, y) = self.window_origin(anchor, (w, h), inset, native_offset_x, prefer_above, false);
         self.last_window_size = (w, h);
         self.last_inset = inset;
+        self.last_native_offset_x = native_offset_x;
+        self.last_prefer_above = prefer_above;
         self.last_centered = false;
         self.conn
             .configure_window(
@@ -1233,6 +1381,14 @@ impl X11OverlayPanel {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            &box_rects,
+            (w, h),
+        );
 
         if !self.visible {
             self.conn.map_window(self.panel_win).ok();
@@ -1275,6 +1431,8 @@ impl X11OverlayPanel {
             anchor,
             self.last_window_size,
             self.last_inset,
+            self.last_native_offset_x,
+            self.last_prefer_above,
             self.last_centered,
         );
         self.conn
@@ -1287,9 +1445,11 @@ impl X11OverlayPanel {
         self.hit_areas = PanelHitAreas::default();
         self.pointer.clear();
         let inset = self.renderer.hint_shadow_inset();
-        let (x, y) = self.window_origin(anchor, (w, h), inset, true);
+        let (x, y) = self.window_origin(anchor, (w, h), inset, 0, false, true);
         self.last_window_size = (w, h);
         self.last_inset = inset;
+        self.last_native_offset_x = 0;
+        self.last_prefer_above = false;
         self.last_centered = true;
         self.conn
             .configure_window(
@@ -1297,6 +1457,14 @@ impl X11OverlayPanel {
                 &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
             )
             .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            &[],
+            (w, h),
+        );
 
         if !self.visible {
             self.conn.map_window(self.panel_win).ok();
@@ -1607,11 +1775,6 @@ impl PanelRenderer {
             .ceil() as i32
     }
 
-    pub fn candidate_shadow_inset(&self) -> i32 {
-        let theme = self.theme_resolver.current();
-        self.shadow_inset(&theme, theme.panel.shadow)
-    }
-
     pub fn hint_shadow_inset(&self) -> i32 {
         let theme = self.theme_resolver.current();
         self.shadow_inset(&theme, theme.mode_hint.shadow)
@@ -1741,17 +1904,6 @@ impl PanelRenderer {
         screen_width: f32,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let rendered = self.render_panel_with_pointer(state, screen_width, PanelPointerState::default(), None);
-        (rendered.pixels, rendered.width, rendered.height, rendered.hit_areas)
-    }
-
-    /// Like `render_with_hit_areas`, drawing hover and pressed feedback.
-    pub fn render_with_pointer(
-        &mut self,
-        state: &ImeState,
-        screen_width: f32,
-        pointer: PanelPointerState,
-    ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
-        let rendered = self.render_panel_with_pointer(state, screen_width, pointer, None);
         (rendered.pixels, rendered.width, rendered.height, rendered.hit_areas)
     }
 
@@ -4313,8 +4465,9 @@ fn lerp(bg: u8, fg: u8, a: f32) -> u8 {
 #[cfg(test)]
 mod x11_shadow_tests {
     use super::{
-        effective_caret_height, select_monitor_rect, x11_panel_position,
-        x11_panel_position_for_caret, x11_shadow_supported, MonitorRect,
+        effective_caret_height, encode_x11_shape_rectangles, select_monitor_rect,
+        x11_panel_position, x11_panel_position_for_caret, x11_panel_position_with_options,
+        x11_shadow_supported, MonitorRect, PanelRect, X11_SHAPE_KIND_INPUT,
     };
 
     #[test]
@@ -4432,6 +4585,90 @@ mod x11_shadow_tests {
         assert_eq!(effective_caret_height(32, 2.0), 32);
         assert_eq!(effective_caret_height(0, 1.0), 20);
         assert_eq!(effective_caret_height(-4, 2.0), 40);
+    }
+
+    #[test]
+    fn native_offset_keeps_native_left_edge_at_caret_and_clamps_to_monitor() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Card wider than native by 80px -> native_offset_x = 80, inset = 24.
+        let origin = x11_panel_position_with_options(
+            (400, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(origin.0 + 24 + 80, 400);
+
+        // Near left screen edge, clamp window inside monitor margin.
+        let left_clamped = x11_panel_position_with_options(
+            (40, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(left_clamped.0, 8);
+
+        // Near right screen edge, clamp full window inside monitor margin.
+        let right_clamped = x11_panel_position_with_options(
+            (1890, 300),
+            20,
+            (360, 180),
+            24,
+            80,
+            false,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(right_clamped.0 + 360 + 8, 1920);
+    }
+
+    #[test]
+    fn xshape_rectangles_packet_matches_x11_shape_wire_format() {
+        let rects = [
+            PanelRect {
+                x: 24.0,
+                y: 80.0,
+                width: 200.0,
+                height: 44.0,
+            },
+            PanelRect {
+                x: 24.0,
+                y: 24.0,
+                width: 300.0,
+                height: 52.0,
+            },
+        ];
+        let packet = encode_x11_shape_rectangles(129, X11_SHAPE_KIND_INPUT, 0x1234_5678, &rects);
+        assert_eq!(packet.len(), (4 + 2 * 2) * 4);
+        assert_eq!(packet[0], 129);
+        assert_eq!(packet[1], 1); // X_ShapeRectangles
+        assert_eq!(u16::from_ne_bytes([packet[2], packet[3]]), 8);
+        assert_eq!(packet[4], 0); // ShapeSet
+        assert_eq!(packet[5], X11_SHAPE_KIND_INPUT);
+        assert_eq!(
+            u32::from_ne_bytes([packet[8], packet[9], packet[10], packet[11]]),
+            0x1234_5678
+        );
+        assert_eq!(i16::from_ne_bytes([packet[16], packet[17]]), 24);
+        assert_eq!(i16::from_ne_bytes([packet[18], packet[19]]), 80);
+        assert_eq!(u16::from_ne_bytes([packet[20], packet[21]]), 200);
+        assert_eq!(u16::from_ne_bytes([packet[22], packet[23]]), 44);
     }
 }
 
@@ -5027,6 +5264,34 @@ mod tests {
                 "expected red strikethrough pixels at scale={scale}"
             );
         }
+
+        // 6) Wayland render returns logical box_rects: 2 for composing+AI, 0 for hints.
+        let mut wl_renderer = PanelRenderer::with_scale(load_font().unwrap(), 2.0).unwrap();
+        let wl_two = wl_renderer.render_wayland(
+            Some(&comp_ai),
+            false,
+            2.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert_eq!(wl_two.box_rects.len(), 2);
+        for rect in &wl_two.box_rects {
+            assert!(rect.width > 0.0 && rect.height > 0.0);
+            assert!(rect.x + rect.width <= wl_two.logical_width as f32 + 1.0);
+            assert!(rect.y + rect.height <= wl_two.logical_height as f32 + 1.0);
+        }
+        let wl_hint = wl_renderer.render_wayland(
+            None,
+            false,
+            2.0,
+            1920.0,
+            Some("中"),
+            &theme,
+            PanelPointerState::default(),
+        );
+        assert!(wl_hint.box_rects.is_empty());
     }
 
     #[test]
