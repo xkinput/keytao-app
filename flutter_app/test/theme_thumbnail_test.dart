@@ -538,8 +538,9 @@ void main() {
       size: const Size(390, 844),
     );
     expect(app.isMobile, isTrue);
-    final strip = find.byType(ThemeStrip);
-    expect(strip, findsOneWidget);
+    // One row for 纯色 and one for 定制.
+    expect(find.byType(ThemeStrip), findsNWidgets(2));
+    final strip = find.byType(ThemeStrip).first;
     final cards = find.descendant(of: strip, matching: find.byType(ThemeCard));
     expect(cards, findsAtLeastNWidgets(2));
     final first = tester.getRect(cards.at(0));

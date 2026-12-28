@@ -72,6 +72,8 @@ void main() {
     (tester) async {
       final app = await _openSkin(
         tester,
+        // High enough for the controls and every theme card at once.
+        size: const Size(1280, 2600),
         setUp: (app) {
           app.core.unchosen = true;
           app.core.themes.add(
