@@ -11,7 +11,12 @@ internal sealed class KeytaoRimeSwitchPanelEntry {
         val enabled: Boolean,
     ) : KeytaoRimeSwitchPanelEntry() {
         val label: String get() = states.take(2).joinToString(" / ")
-        val stateLabel: String get() = states[if (enabled) 1 else 0]
+        val stateLabel: String
+            get() = if (states.size >= 2) {
+                states[if (enabled) 1 else 0]
+            } else {
+                if (enabled) "开" else "关"
+            }
     }
 
     data class RadioOption(
@@ -54,11 +59,11 @@ internal object KeytaoRimeSwitchPanel {
             if (schemaSwitch.options.isEmpty()) {
                 val name = schemaSwitch.name?.trim()?.takeIf(String::isNotEmpty) ?: continue
                 val off = schemaSwitch.states.getOrNull(0)?.trim()?.takeIf(String::isNotEmpty) ?: continue
-                val on = schemaSwitch.states.getOrNull(1)?.trim()?.takeIf(String::isNotEmpty) ?: continue
+                val on = schemaSwitch.states.getOrNull(1)?.trim()?.takeIf(String::isNotEmpty)
                 entries.add(
                     KeytaoRimeSwitchPanelEntry.Toggle(
                         name = name,
-                        states = listOf(off, on),
+                        states = if (on != null) listOf(off, on) else listOf(off),
                         enabled = options[name] == true,
                     )
                 )
@@ -181,5 +186,32 @@ internal object KeytaoRimeSwitchPanel {
             y += rowHeight + gap
         }
         return placements
+    }
+
+    fun clipVerticalRange(
+        top: Float,
+        bottom: Float,
+        minTop: Float,
+        maxBottom: Float,
+    ): Pair<Float, Float>? {
+        val clippedTop = max(top, minTop)
+        val clippedBottom = min(bottom, maxBottom)
+        return if (clippedBottom > clippedTop) clippedTop to clippedBottom else null
+    }
+
+    fun expandedPanelAccessibilitySignature(
+        expandedScrollY: Int,
+        items: List<Pair<String, Boolean>>,
+        rimeSchemaId: String?,
+        rimeOptions: Map<String, Boolean>,
+    ): String = buildString {
+        append(expandedScrollY).append('|')
+        for ((label, selected) in items) {
+            append(label).append('=').append(if (selected) '1' else '0').append(';')
+        }
+        append('|').append(rimeSchemaId.orEmpty()).append('|')
+        rimeOptions.entries.sortedBy { it.key }.forEach { (key, value) ->
+            append(key).append('=').append(if (value) '1' else '0').append(',')
+        }
     }
 }

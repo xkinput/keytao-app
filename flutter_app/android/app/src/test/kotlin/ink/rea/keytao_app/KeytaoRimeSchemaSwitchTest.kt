@@ -264,4 +264,55 @@ class KeytaoRimeSchemaSwitchTest {
         assertEquals(false, snapshot["s2t"])
         assertEquals(true, snapshot["s2tw"])
     }
+
+    @Test
+    fun `single-state toggle is shown like librime`() {
+        val switches = listOf(
+            KeytaoRimeSchemaSwitch("one_state", emptyList(), listOf("仅一态"), 0),
+        )
+        val offEntries = KeytaoRimeSwitchPanel.resolveEntries(switches, emptyMap(), hideAsciiMode = false)
+        assertEquals(1, offEntries.size)
+        val off = offEntries[0] as KeytaoRimeSwitchPanelEntry.Toggle
+        assertEquals("仅一态", off.label)
+        assertEquals("关", off.stateLabel)
+        assertFalse(off.enabled)
+
+        val onEntries = KeytaoRimeSwitchPanel.resolveEntries(switches, mapOf("one_state" to true), hideAsciiMode = false)
+        val on = onEntries[0] as KeytaoRimeSwitchPanelEntry.Toggle
+        assertEquals("仅一态", on.label)
+        assertEquals("开", on.stateLabel)
+        assertTrue(on.enabled)
+    }
+
+    @Test
+    fun `accessibility signature changes on scroll and radio selection with unchanged item count`() {
+        val before = KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
+            expandedScrollY = 0,
+            items = listOf("简体" to true, "通繁" to false, "港繁" to false),
+            rimeSchemaId = "wanxiang",
+            rimeOptions = mapOf("s2s" to true, "s2t" to false),
+        )
+        val afterTap = KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
+            expandedScrollY = 0,
+            items = listOf("简体" to false, "通繁" to true, "港繁" to false),
+            rimeSchemaId = "wanxiang",
+            rimeOptions = mapOf("s2s" to false, "s2t" to true),
+        )
+        val afterScroll = KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
+            expandedScrollY = 48,
+            items = listOf("简体" to true, "通繁" to false, "港繁" to false),
+            rimeSchemaId = "wanxiang",
+            rimeOptions = mapOf("s2s" to true, "s2t" to false),
+        )
+        assertTrue(before != afterTap)
+        assertTrue(before != afterScroll)
+    }
+
+    @Test
+    fun `expanded panel rect clipping cuts straddling rows at top and keyboardBottom`() {
+        assertEquals(280f to 300f, KeytaoRimeSwitchPanel.clipVerticalRange(280f, 324f, 44f, 300f))
+        assertEquals(44f to 68f, KeytaoRimeSwitchPanel.clipVerticalRange(24f, 68f, 44f, 300f))
+        assertEquals(null, KeytaoRimeSwitchPanel.clipVerticalRange(300f, 344f, 44f, 300f))
+        assertEquals(null, KeytaoRimeSwitchPanel.clipVerticalRange(0f, 44f, 44f, 300f))
+    }
 }

@@ -70,6 +70,7 @@ let switches: [KeyTaoRimeSchemaSwitch] = [
     KeyTaoRimeSchemaSwitch(name: "ascii_mode", options: [], states: ["中文", "英文"], reset: nil),
     KeyTaoRimeSchemaSwitch(name: "hidden_flag", options: [], states: [], reset: 1),
     KeyTaoRimeSchemaSwitch(name: "emoji", options: [], states: ["💀", "😄", "多余"], reset: 1),
+    KeyTaoRimeSchemaSwitch(name: "one_state", options: [], states: ["仅一态"], reset: nil),
     KeyTaoRimeSchemaSwitch(name: nil, options: ["user_predict_off", "user_predict_reorder", "user_predict_post"], states: ["关闭预测", "上下文调频", "弹出预测"], reset: nil),
     KeyTaoRimeSchemaSwitch(name: nil, options: ["raw_input", "tone_display", "full_pinyin"], states: ["原编码", "有声调", "无声调"], reset: nil),
     KeyTaoRimeSchemaSwitch(name: nil, options: ["s2s", "s2t", "s2hk", "s2tw"], states: ["简体", "通繁", "港繁"], reset: nil),
@@ -203,6 +204,9 @@ for (idx, cell) in longCells.enumerated() {
     expect(cell.width >= CGFloat(longLabels[idx].count) * 14 + 36 - 0.5, "cell \(idx) must not cut label")
 }
 
+// Single-state toggle is shown (matching librime has_state_label(option, 0)).
+expect(elems.contains { ($0.accessibilityLabel ?? "").contains("仅一态") }, "single-state toggle must be shown")
+
 // Chinese switch snapshot covers radio groups and unlabelled hidden switches.
 let snap = keyTaoChineseSwitchSnapshot(
     names: switches.flatMap(\.optionNames),
@@ -211,5 +215,32 @@ let snap = keyTaoChineseSwitchSnapshot(
 expect(snap["ascii_mode"] == nil, "ascii_mode excluded from snapshot")
 expect(snap["hidden_flag"] == true, "hidden unlabelled switch preserved in snapshot")
 expect(snap["s2t"] == true && snap["s2tw"] == false, "radio options preserved in snapshot")
+
+// Clipped panel edge: at 390x300, rows straddling keyboardBottom() (300) must have
+// VoiceOver and touch frames cut at keyboardBottom() and top, never extending past 300.
+view.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
+view.layoutSubviews()
+let compactElems = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+let panelElems = compactElems.filter { elem in
+    let label = elem.accessibilityLabel ?? ""
+    return ["关闭预测", "上下文调频", "弹出预测", "原编码", "有声调", "无声调", "简体", "通繁", "港繁", "乙", "丙", "仅此项"].contains(label)
+}
+expect(!panelElems.isEmpty, "expected visible panel elements at 390x300")
+for element in panelElems {
+    let frame = element.accessibilityFrameInContainerSpace
+    expect(frame.minY >= config.candidateBarHeightDp - 0.5,
+           "VoiceOver frame for '\(element.accessibilityLabel ?? "")' extended above panel top: \(frame)")
+    expect(frame.maxY <= 300.0 + 0.5,
+           "VoiceOver frame for '\(element.accessibilityLabel ?? "")' extended past keyboardBottom (300): \(frame)")
+}
+let straddling = panelElems.first { $0.accessibilityLabel == "关闭预测" }!
+expect(abs(straddling.accessibilityFrameInContainerSpace.maxY - 300.0) < 0.5,
+       "straddling cell must be clipped flush to keyboardBottom (300): \(straddling.accessibilityFrameInContainerSpace)")
+// Touch below keyboardBottom() must not reach the clipped-out lower portion of the cell.
+expect(!view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 310)),
+       "touch below keyboardBottom must be ignored")
+// Touch inside the visible upper portion above keyboardBottom() still hits the panel.
+expect(view.beginAuxiliaryTouch(at: CGPoint(x: straddling.accessibilityFrameInContainerSpace.midX, y: 290)),
+       "touch inside visible clipped rect must still hit panel")
 
 print("PASS: RimeSwitchPanelTests")

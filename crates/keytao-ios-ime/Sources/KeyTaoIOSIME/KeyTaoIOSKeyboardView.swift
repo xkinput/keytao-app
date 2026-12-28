@@ -1706,7 +1706,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     @objc private func secondaryCandidateClick(_ recognizer: UITapGestureRecognizer) {
         let point = recognizer.location(in: self)
-        let rects = point.y < config.candidateBarHeightDp ? inlineCandidateRects : expandedCandidateRects
+        let rects: [CandidateRect]
+        if point.y < config.candidateBarHeightDp {
+            rects = inlineCandidateRects
+        } else if point.y < keyboardBottom() {
+            rects = expandedCandidateRects
+        } else {
+            return
+        }
         if let candidate = rects.first(where: { $0.rect.contains(point) }) {
             presentCandidateMenu(candidate)
         }
@@ -1810,7 +1817,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         beginKeyTouch(identifier: identifier, key: key, keyIndex: keyIndex, point: point)
     }
 
-    private func beginAuxiliaryTouch(at point: CGPoint) -> Bool {
+    func beginAuxiliaryTouch(at point: CGPoint) -> Bool {
         gestureTouchStart = point
         if !backspacePreviewPendingSelection, backspacePreviewDismissRect?.contains(point) == true {
             backspacePreviewDismissPressed = true
@@ -1861,7 +1868,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             if pressedCandidate != nil, pressedCandidate?.command == nil {
                 scheduleCandidateLongPress()
             }
-        } else if pressedToolbar == nil && !candidateExpandPressed && candidatePanelExpanded && point.y >= config.candidateBarHeightDp {
+        } else if pressedToolbar == nil && !candidateExpandPressed && candidatePanelExpanded && point.y >= config.candidateBarHeightDp && point.y < keyboardBottom() {
             expandedTouchActive = true
             expandedScrollWasAnimatingAtDown = beginVerticalScrollGesture(at: point.y) == .expandedPanel
             touchStartScrollY = expandedCandidateScrollY
@@ -6503,6 +6510,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var rects: [CandidateRect] = []
         var sectionRects: [Int: CGRect] = [:]
         var deleteRects: [ClipboardDeleteRect] = []
+        let panelBounds = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bottom - top))
         let structuredRime = functionPanelActive && functionPanelMode == .rime
         var index = 0
         while index < items.count {
@@ -6541,21 +6549,24 @@ final class KeyTaoIOSKeyboardView: UIView {
                     )
                     groupBottom = max(groupBottom, drawingRect.maxY)
                     if drawingRect.maxY >= top && drawingRect.minY <= bottom {
-                        rects.append(
-                            CandidateRect(
-                                identifierIndex: groupItem.identifierIndex,
-                                selectIndex: groupItem.selectIndex,
-                                rect: drawingRect,
-                                global: false,
-                                command: groupItem.command,
-                                drawingRect: drawingRect,
-                                pageIndex: groupItem.identifierIndex,
-                                label: groupItem.text,
-                                comment: groupItem.comment,
-                                clipboardKey: nil,
-                                selected: groupItem.selected
+                        let clippedRect = drawingRect.intersection(panelBounds)
+                        if !clippedRect.isNull && !clippedRect.isEmpty {
+                            rects.append(
+                                CandidateRect(
+                                    identifierIndex: groupItem.identifierIndex,
+                                    selectIndex: groupItem.selectIndex,
+                                    rect: clippedRect,
+                                    global: false,
+                                    command: groupItem.command,
+                                    drawingRect: drawingRect,
+                                    pageIndex: groupItem.identifierIndex,
+                                    label: groupItem.text,
+                                    comment: groupItem.comment,
+                                    clipboardKey: nil,
+                                    selected: groupItem.selected
+                                )
                             )
-                        )
+                        }
                     }
                 }
                 contentBottom = max(contentBottom, groupBottom + visualScrollY)
@@ -6624,43 +6635,52 @@ final class KeyTaoIOSKeyboardView: UIView {
                         width: max(0, actions.pin.minX - drawingRect.minX),
                         height: drawingRect.height
                     )
-                    deleteRects.append(ClipboardDeleteRect(
-                        key: clipboardKey,
-                        isMedia: item.style == .media,
-                        rect: actions.pin,
-                        togglesPin: true,
-                        pinned: item.clipboardEntry?.pinned == true
-                    ))
-                    deleteRects.append(
-                        ClipboardDeleteRect(
+                    let clippedPin = actions.pin.intersection(panelBounds)
+                    if !clippedPin.isNull && !clippedPin.isEmpty {
+                        deleteRects.append(ClipboardDeleteRect(
                             key: clipboardKey,
                             isMedia: item.style == .media,
-                            rect: actions.delete
+                            rect: clippedPin,
+                            togglesPin: true,
+                            pinned: item.clipboardEntry?.pinned == true
+                        ))
+                    }
+                    let clippedDelete = actions.delete.intersection(panelBounds)
+                    if !clippedDelete.isNull && !clippedDelete.isEmpty {
+                        deleteRects.append(
+                            ClipboardDeleteRect(
+                                key: clipboardKey,
+                                isMedia: item.style == .media,
+                                rect: clippedDelete
+                            )
                         )
-                    )
+                    }
                 } else {
                     hitRect = drawingRect
                 }
                 if item.style == .section || item.style == .empty {
                     sectionRects[item.identifierIndex] = drawingRect
                 } else {
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: item.identifierIndex,
-                            selectIndex: item.selectIndex,
-                            rect: hitRect,
-                            global: item.global,
-                            command: item.command,
-                            drawingRect: drawingRect,
-                            pageIndex: item.identifierIndex,
-                            label: item.style == .media
-                                ? [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " ")
-                                : item.text,
-                            comment: item.comment,
-                            clipboardKey: item.clipboardKey,
-                            selected: item.selected
+                    let clippedHitRect = hitRect.intersection(panelBounds)
+                    if !clippedHitRect.isNull && !clippedHitRect.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: item.identifierIndex,
+                                selectIndex: item.selectIndex,
+                                rect: clippedHitRect,
+                                global: item.global,
+                                command: item.command,
+                                drawingRect: drawingRect,
+                                pageIndex: item.identifierIndex,
+                                label: item.style == .media || item.style == .option
+                                    ? [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " ")
+                                    : item.text,
+                                comment: item.comment,
+                                clipboardKey: item.clipboardKey,
+                                selected: item.selected
+                            )
                         )
-                    )
+                    }
                 }
             }
             contentBottom = max(contentBottom, drawingRect.maxY + visualScrollY)
@@ -6708,6 +6728,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var contentBottom = top
         var rects: [CandidateRect] = []
         var sectionRects: [Int: CGRect] = [:]
+        let panelBounds = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bottom - top))
         let footerItems = items.filter(isSettingsFooterItem)
         let availableFooterWidth = max(0, right - left)
         let naturalFooterWidths = footerItems.map(settingsFooterChipWidth)
@@ -6783,49 +6804,58 @@ final class KeyTaoIOSKeyboardView: UIView {
                     // The preview row draws as one item but exposes 取消 / 确定 as separate targets.
                     sectionRects[item.identifierIndex] = drawingRect
                     let chips = colorPickerChipRects(drawingRect)
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: Self.colorPickerCancelRectIndex,
-                            selectIndex: Self.colorPickerCancelRectIndex,
-                            rect: chips.cancel,
-                            global: false,
-                            command: .panel("colorPickerCancel"),
-                            drawingRect: chips.cancel,
-                            pageIndex: Self.colorPickerCancelRectIndex,
-                            label: "取消",
-                            comment: nil,
-                            clipboardKey: nil
+                    let clippedCancel = chips.cancel.intersection(panelBounds)
+                    if !clippedCancel.isNull && !clippedCancel.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: Self.colorPickerCancelRectIndex,
+                                selectIndex: Self.colorPickerCancelRectIndex,
+                                rect: clippedCancel,
+                                global: false,
+                                command: .panel("colorPickerCancel"),
+                                drawingRect: chips.cancel,
+                                pageIndex: Self.colorPickerCancelRectIndex,
+                                label: "取消",
+                                comment: nil,
+                                clipboardKey: nil
+                            )
                         )
-                    )
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: Self.colorPickerConfirmRectIndex,
-                            selectIndex: Self.colorPickerConfirmRectIndex,
-                            rect: chips.confirm,
-                            global: false,
-                            command: .panel("colorPickerConfirm"),
-                            drawingRect: chips.confirm,
-                            pageIndex: Self.colorPickerConfirmRectIndex,
-                            label: "确定",
-                            comment: nil,
-                            clipboardKey: nil
+                    }
+                    let clippedConfirm = chips.confirm.intersection(panelBounds)
+                    if !clippedConfirm.isNull && !clippedConfirm.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: Self.colorPickerConfirmRectIndex,
+                                selectIndex: Self.colorPickerConfirmRectIndex,
+                                rect: clippedConfirm,
+                                global: false,
+                                command: .panel("colorPickerConfirm"),
+                                drawingRect: chips.confirm,
+                                pageIndex: Self.colorPickerConfirmRectIndex,
+                                label: "确定",
+                                comment: nil,
+                                clipboardKey: nil
+                            )
                         )
-                    )
+                    }
                 } else {
-                    rects.append(
-                        CandidateRect(
-                            identifierIndex: item.identifierIndex,
-                            selectIndex: item.selectIndex,
-                            rect: settingsHitRect(item, rect: drawingRect),
-                            global: item.global,
-                            command: item.command,
-                            drawingRect: drawingRect,
-                            pageIndex: item.identifierIndex,
-                            label: [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " "),
-                            comment: item.comment,
-                            clipboardKey: item.clipboardKey
+                    let clippedHit = settingsHitRect(item, rect: drawingRect).intersection(panelBounds)
+                    if !clippedHit.isNull && !clippedHit.isEmpty {
+                        rects.append(
+                            CandidateRect(
+                                identifierIndex: item.identifierIndex,
+                                selectIndex: item.selectIndex,
+                                rect: clippedHit,
+                                global: item.global,
+                                command: item.command,
+                                drawingRect: drawingRect,
+                                pageIndex: item.identifierIndex,
+                                label: [item.label, item.text].filter { !$0.isEmpty }.joined(separator: " "),
+                                comment: item.comment,
+                                clipboardKey: item.clipboardKey
+                            )
                         )
-                    )
+                    }
                 }
             }
             if item.style != .colorPreview {
@@ -7235,7 +7265,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                                 identifierIndex: itemIndex,
                                 selectIndex: itemIndex,
                                 label: states.prefix(2).joined(separator: " / "),
-                                text: states[enabled ? 1 : 0],
+                                text: KeyTaoRimeSwitchPanel.toggleStateLabel(states: states, enabled: enabled),
                                 comment: nil,
                                 selected: enabled,
                                 global: false,

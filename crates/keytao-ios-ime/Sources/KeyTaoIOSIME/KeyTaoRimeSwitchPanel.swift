@@ -27,6 +27,13 @@ enum KeyTaoRimeSwitchPanel {
     static let radioMinCellWidth: CGFloat = 56
     static let radioRowHeight: CGFloat = 44
 
+    static func toggleStateLabel(states: [String], enabled: Bool) -> String {
+        if states.count >= 2 {
+            return states[enabled ? 1 : 0]
+        }
+        return enabled ? "开" : "关"
+    }
+
     static func resolveEntries(
         switches: [KeyTaoRimeSchemaSwitch],
         options: [String: Bool],
@@ -39,14 +46,16 @@ enum KeyTaoRimeSwitchPanel {
             }
             if schemaSwitch.options.isEmpty {
                 let name = schemaSwitch.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !name.isEmpty, schemaSwitch.states.count >= 2 else { continue }
-                let off = schemaSwitch.states[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                let on = schemaSwitch.states[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !off.isEmpty, !on.isEmpty else { continue }
+                guard !name.isEmpty, let rawOff = schemaSwitch.states.first else { continue }
+                let off = rawOff.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !off.isEmpty else { continue }
+                let on = schemaSwitch.states.count >= 2
+                    ? schemaSwitch.states[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
                 entries.append(
                     .toggle(
                         name: name,
-                        states: [off, on],
+                        states: on.isEmpty ? [off] : [off, on],
                         enabled: options[name] == true
                     )
                 )

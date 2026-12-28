@@ -1743,6 +1743,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 append(state.preedit).append('|')
             }
             append(candidateScrollX.roundToInt()).append('|')
+            append(
+                KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
+                    expandedScrollY = expandedCandidateScrollY.roundToInt(),
+                    items = expandedCandidateRects.map { it.label to it.selected },
+                    rimeSchemaId = rimeOptionsState.currentSchema?.id,
+                    rimeOptions = rimeOptionsState.options,
+                ),
+            ).append('|')
+            toolbarRects.forEach { append(if (it.selected) '1' else '0') }
+            append('|')
             append(clipboardClearConfirmationPending).append('|')
             append(candidateExpandRect != null).append('|')
             append(candidateSignature)
@@ -2779,10 +2789,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     groupBottom = max(groupBottom, rect.bottom)
                     if (rect.bottom >= top && rect.top <= bottom) {
                         drawingRects[groupItem.index] = rect
-                        if (groupItem.command != null) {
+                        val clippedRect = clipToExpandedPanel(rect, top, bottom)
+                        if (groupItem.command != null && clippedRect != null) {
                             nextRects += CandidateRect(
                                 index = groupItem.index,
-                                rect = rect,
+                                rect = clippedRect,
                                 global = false,
                                 command = groupItem.command,
                                 label = groupItem.text,
@@ -2856,12 +2867,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val rect = RectF(x, y, x + chipWidth, y + itemRowHeight)
             if (rect.bottom >= top && rect.top <= bottom) {
                 drawingRects[item.index] = rect
-                val hitRect = if (item.clipboardKey != null) {
-                    RectF(rect.left, rect.top, rect.right - dp(config.clipboardDeleteHitWidthDp + 64f), rect.bottom)
-                } else {
-                    rect
-                }
-                if (item.style != PanelItemStyle.SECTION && item.style != PanelItemStyle.EMPTY &&
+                val hitRect = clipToExpandedPanel(
+                    if (item.clipboardKey != null) {
+                        RectF(rect.left, rect.top, rect.right - dp(config.clipboardDeleteHitWidthDp + 64f), rect.bottom)
+                    } else {
+                        rect
+                    },
+                    top,
+                    bottom,
+                )
+                if (hitRect != null && item.style != PanelItemStyle.SECTION && item.style != PanelItemStyle.EMPTY &&
                     (!structuredRime || item.command != null)
                 ) {
                     nextRects += CandidateRect(
@@ -2877,17 +2892,31 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     )
                 }
                 item.clipboardKey?.let { clipboardKey ->
-                    nextClipboardDeleteRects += ClipboardDeleteRect(
-                        clipboardKey,
+                    clipToExpandedPanel(
                         RectF(rect.right - dp(config.clipboardDeleteHitWidthDp), rect.top, rect.right, rect.bottom),
-                        item.style == PanelItemStyle.MEDIA,
-                    )
-                    nextClipboardDeleteRects += ClipboardDeleteRect(
-                        clipboardKey,
-                        RectF(hitRect.right, rect.top, rect.right - dp(config.clipboardDeleteHitWidthDp), rect.bottom),
-                        item.style == PanelItemStyle.MEDIA,
-                        pin = true,
-                    )
+                        top,
+                        bottom,
+                    )?.let { deleteRect ->
+                        nextClipboardDeleteRects += ClipboardDeleteRect(
+                            clipboardKey,
+                            deleteRect,
+                            item.style == PanelItemStyle.MEDIA,
+                        )
+                    }
+                    if (hitRect != null) {
+                        clipToExpandedPanel(
+                            RectF(hitRect.right, rect.top, rect.right - dp(config.clipboardDeleteHitWidthDp), rect.bottom),
+                            top,
+                            bottom,
+                        )?.let { pinRect ->
+                            nextClipboardDeleteRects += ClipboardDeleteRect(
+                                clipboardKey,
+                                pinRect,
+                                item.style == PanelItemStyle.MEDIA,
+                                pin = true,
+                            )
+                        }
+                    }
                 }
             }
             contentBottom = max(contentBottom, rect.bottom + visualScrollY)
@@ -3006,30 +3035,36 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (item.style == PanelItemStyle.COLOR_PREVIEW) {
                     // The preview row draws as one item but exposes 取消 / 确定 as separate targets.
                     val (cancelRect, confirmRect) = colorPickerChipRects(drawingRect)
-                    nextRects += CandidateRect(
-                        index = colorPickerCancelRectIndex,
-                        rect = cancelRect,
-                        command = KeyCommand.panel("colorPickerCancel"),
-                        label = "取消",
-                        drawingRect = cancelRect,
-                    )
-                    nextRects += CandidateRect(
-                        index = colorPickerConfirmRectIndex,
-                        rect = confirmRect,
-                        command = KeyCommand.panel("colorPickerConfirm"),
-                        label = "确定",
-                        drawingRect = confirmRect,
-                    )
+                    clipToExpandedPanel(cancelRect, top, bottom)?.let { clipped ->
+                        nextRects += CandidateRect(
+                            index = colorPickerCancelRectIndex,
+                            rect = clipped,
+                            command = KeyCommand.panel("colorPickerCancel"),
+                            label = "取消",
+                            drawingRect = cancelRect,
+                        )
+                    }
+                    clipToExpandedPanel(confirmRect, top, bottom)?.let { clipped ->
+                        nextRects += CandidateRect(
+                            index = colorPickerConfirmRectIndex,
+                            rect = clipped,
+                            command = KeyCommand.panel("colorPickerConfirm"),
+                            label = "确定",
+                            drawingRect = confirmRect,
+                        )
+                    }
                 } else if (item.style != PanelItemStyle.SECTION && item.style != PanelItemStyle.EMPTY) {
-                    nextRects += CandidateRect(
-                        index = item.index,
-                        rect = settingsHitRect(item, drawingRect),
-                        global = item.global,
-                        command = item.command,
-                        label = listOf(item.label, item.text).filter(String::isNotBlank).joinToString(" "),
-                        clipboardKey = item.clipboardKey,
-                        drawingRect = drawingRect,
-                    )
+                    clipToExpandedPanel(settingsHitRect(item, drawingRect), top, bottom)?.let { clipped ->
+                        nextRects += CandidateRect(
+                            index = item.index,
+                            rect = clipped,
+                            global = item.global,
+                            command = item.command,
+                            label = listOf(item.label, item.text).filter(String::isNotBlank).joinToString(" "),
+                            clipboardKey = item.clipboardKey,
+                            drawingRect = drawingRect,
+                        )
+                    }
                 }
             }
             if (item.style != PanelItemStyle.COLOR_PREVIEW) {
@@ -3046,6 +3081,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (expandedCandidateScrollY != previousScrollY) {
             rebuildExpandedCandidateLayout()
         }
+    }
+
+    private fun clipToExpandedPanel(rect: RectF, top: Float, bottom: Float): RectF? {
+        val range = KeytaoRimeSwitchPanel.clipVerticalRange(rect.top, rect.bottom, top, bottom) ?: return null
+        return RectF(rect.left, range.first, rect.right, range.second)
     }
 
     /** Shrinks the SV square so hue strip + square + the pinned preview row always fit the panel. */
