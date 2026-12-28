@@ -1087,6 +1087,63 @@ pub async fn set_desktop_switcher_hotkey(
     result.map_err(CoreError::Other)
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAiShortcuts {
+    pub assistant: String,
+    pub live_translate: String,
+    pub live_polish: String,
+}
+
+impl From<keytao_core::ai_shortcuts::AiShortcuts> for DesktopAiShortcuts {
+    fn from(shortcuts: keytao_core::ai_shortcuts::AiShortcuts) -> Self {
+        use keytao_core::ai_shortcuts::AiShortcutAction;
+        Self {
+            assistant: shortcuts.setting_value(AiShortcutAction::Assistant),
+            live_translate: shortcuts.setting_value(AiShortcutAction::LiveTranslate),
+            live_polish: shortcuts.setting_value(AiShortcutAction::LivePolish),
+        }
+    }
+}
+
+pub fn get_desktop_ai_shortcuts(host: impl ImeHost) -> Result<DesktopAiShortcuts, CoreError> {
+    let result: Result<_, String> = (|| {
+        let root = host.user_root()?;
+        Ok(DesktopAiShortcuts::from(
+            keytao_core::ai_shortcuts::read_ai_shortcuts(&root),
+        ))
+    })();
+    result.map_err(CoreError::Other)
+}
+
+pub async fn set_desktop_ai_shortcut(
+    host: impl ImeHost,
+    action: String,
+    key: String,
+) -> Result<DesktopAiShortcuts, CoreError> {
+    let result: Result<_, String> = async {
+        tokio::task::spawn_blocking(move || {
+            use keytao_core::ai_shortcuts::{
+                AiShortcut, AiShortcutAction, AiShortcutPlatform, write_ai_shortcut,
+            };
+            #[cfg(target_os = "windows")]
+            use keytao_core::english_mode::{EnglishMode, read_english_mode};
+            let root = host.user_root()?;
+            let action = AiShortcutAction::from_id(&action)?;
+            let parsed = AiShortcut::parse(&key)?;
+            let saved = write_ai_shortcut(&root, AiShortcutPlatform::current(), action, &parsed)?;
+            #[cfg(target_os = "windows")]
+            host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
+            host.write_reload_stamp(&root)?;
+            Ok(DesktopAiShortcuts::from(saved))
+        })
+        .await
+        .map_err(|e| format!("保存 AI 快捷键失败：{e}"))?
+    }
+    .await;
+    result.map_err(CoreError::Other)
+}
+
 #[derive(Serialize)]
 pub struct SchemaList {
     pub current: Option<String>,

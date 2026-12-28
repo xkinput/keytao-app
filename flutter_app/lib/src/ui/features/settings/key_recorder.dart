@@ -13,6 +13,7 @@ Future<String?> showEnglishSwitchKeyDialog(
   required String currentKey,
   required bool isMacOs,
   List<String> schemaKeys = const [],
+  Map<String, String> takenKeys = const {},
 }) {
   final alt = isMacOs ? 'Option' : 'Alt';
   return _record(
@@ -27,6 +28,7 @@ Future<String?> showEnglishSwitchKeyDialog(
       byScheme: formatSchemaEnglishSwitchKeys(schemaKeys, isMacOs: isMacOs),
       isMacOs: isMacOs,
       single: true,
+      takenKeys: takenKeys,
       label: (key) =>
           englishSwitchKeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
     ),
@@ -39,6 +41,7 @@ Future<String?> showSwitcherHotkeyDialog(
   required String currentKey,
   required bool isMacOs,
   List<String> schemaKeys = const [],
+  Map<String, String> takenKeys = const {},
 }) {
   final alt = isMacOs ? 'Option' : 'Alt';
   return _record(
@@ -52,11 +55,36 @@ Future<String?> showSwitcherHotkeyDialog(
       byScheme: formatSchemaSwitcherHotkeys(schemaKeys, isMacOs: isMacOs),
       isMacOs: isMacOs,
       single: false,
+      takenKeys: takenKeys,
       label: (key) =>
           switcherHotkeyLabel(key, isMacOs: isMacOs, schemaKeys: schemaKeys),
     ),
   );
 }
+
+/// Records a desktop AI action shortcut on Windows and Linux.
+Future<String?> showAiShortcutDialog(
+  BuildContext context, {
+  required String title,
+  required String currentKey,
+  required String defaultKey,
+  Map<String, String> takenKeys = const {},
+}) => _record(
+  context,
+  (_) => _KeyRecorder(
+    title: title,
+    help:
+        '按下功能键（如 F8）或组合键（如 ${aiShortcutLabel(defaultKey).replaceAll(' + ', '+')}），'
+        '或点击「禁用」关闭快捷键。',
+    current: currentKey,
+    isMacOs: false,
+    single: false,
+    resetValue: defaultKey,
+    resetLabel: '恢复默认',
+    takenKeys: takenKeys,
+    label: aiShortcutLabel,
+  ),
+);
 
 Future<String?> _record(BuildContext context, WidgetBuilder builder) {
   FocusManager.instance.primaryFocus?.unfocus();
@@ -71,6 +99,9 @@ class _KeyRecorder extends StatefulWidget {
     this.byScheme,
     required this.isMacOs,
     required this.single,
+    this.resetValue = 'schema',
+    this.resetLabel = '恢复跟随方案',
+    this.takenKeys = const {},
     required this.label,
   });
 
@@ -82,6 +113,9 @@ class _KeyRecorder extends StatefulWidget {
 
   /// Takes a modifier alone, and cannot be switched off.
   final bool single;
+  final String resetValue;
+  final String resetLabel;
+  final Map<String, String> takenKeys;
   final String Function(String key) label;
 
   @override
@@ -178,18 +212,27 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     final isReserved =
         (ctrl && !alt && !shift && token == 'space') ||
         (ctrl && !alt && shift && token == 'Escape') ||
+        (ctrl && alt && !shift && token == 'Delete') ||
         (alt && const {'F4', 'Tab', 'Escape', 'space'}.contains(token));
     if (!widget.single && isReserved) {
       _refuse('不支持系统保留快捷键');
       return KeyEventResult.handled;
     }
+    final candidate = [
+      if (ctrl) 'Control',
+      if (alt) 'Alt',
+      if (shift) 'Shift',
+      token,
+    ].join('+');
+    final normalized = normalizeShortcutChord(candidate);
+    if (normalized != null) {
+      if (widget.takenKeys[normalized] case final owner?) {
+        _refuse('已用于「$owner」');
+        return KeyEventResult.handled;
+      }
+    }
     setState(() {
-      _captured = [
-        if (ctrl) 'Control',
-        if (alt) 'Alt',
-        if (shift) 'Shift',
-        token,
-      ].join('+');
+      _captured = candidate;
       _hint = null;
     });
     return KeyEventResult.handled;
@@ -226,11 +269,20 @@ class _KeyRecorderState extends State<_KeyRecorder> {
     return DialogPane(
       title: widget.title,
       actions: [
-        if (shown != 'schema')
+        if (shown != widget.resetValue)
           AppButton(
-            '恢复跟随方案',
+            widget.resetLabel,
             rank: ButtonRank.ghost,
-            onPress: () => Navigator.pop(context, 'schema'),
+            onPress: () {
+              final normalized = normalizeShortcutChord(widget.resetValue);
+              if (normalized != null) {
+                if (widget.takenKeys[normalized] case final owner?) {
+                  _refuse('已用于「$owner」');
+                  return;
+                }
+              }
+              Navigator.pop(context, widget.resetValue);
+            },
           ),
         if (!widget.single && shown != 'disabled')
           AppButton(

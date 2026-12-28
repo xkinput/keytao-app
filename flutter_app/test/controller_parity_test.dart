@@ -12,6 +12,7 @@ import 'package:keytao/src/rust/api/core.dart'
     show
         AddonStatusDto,
         BatchAddUserWordsDto,
+        DesktopAiShortcutsDto,
         DesktopEnglishSwitchKeyDto,
         DesktopSwitcherHotkeyDto,
         GrammarModelItemDto,
@@ -427,6 +428,9 @@ class FakeCore implements RustLibApi {
 
   String desktopSwitcherHotkey = 'schema';
   List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+  String desktopAiAssistantHotkey = 'Control+Alt+a';
+  String desktopAiLiveTranslateHotkey = 'Control+Alt+t';
+  String desktopAiLivePolishHotkey = 'Control+Alt+p';
 
   @override
   Future<DesktopSwitcherHotkeyDto>
@@ -443,6 +447,34 @@ class FakeCore implements RustLibApi {
     return DesktopSwitcherHotkeyDto(
       key: desktopSwitcherHotkey,
       schemaKeys: desktopSchemaSwitcherHotkeys,
+    );
+  }
+
+  @override
+  Future<DesktopAiShortcutsDto> crateApiCoreGetDesktopAiShortcuts() async =>
+      DesktopAiShortcutsDto(
+        assistant: desktopAiAssistantHotkey,
+        liveTranslate: desktopAiLiveTranslateHotkey,
+        livePolish: desktopAiLivePolishHotkey,
+      );
+
+  @override
+  Future<DesktopAiShortcutsDto> crateApiCoreSetDesktopAiShortcut({
+    required String action,
+    required String key,
+  }) async {
+    switch (action) {
+      case 'assistant':
+        desktopAiAssistantHotkey = key;
+      case 'live_translate':
+        desktopAiLiveTranslateHotkey = key;
+      case 'live_polish':
+        desktopAiLivePolishHotkey = key;
+    }
+    return DesktopAiShortcutsDto(
+      assistant: desktopAiAssistantHotkey,
+      liveTranslate: desktopAiLiveTranslateHotkey,
+      livePolish: desktopAiLivePolishHotkey,
     );
   }
 

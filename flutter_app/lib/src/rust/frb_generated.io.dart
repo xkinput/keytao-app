@@ -249,6 +249,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DeployStepDto dco_decode_deploy_step_dto(dynamic raw);
 
   @protected
+  DesktopAiShortcutsDto dco_decode_desktop_ai_shortcuts_dto(dynamic raw);
+
+  @protected
   DesktopEnglishSwitchKeyDto dco_decode_desktop_english_switch_key_dto(
     dynamic raw,
   );
@@ -986,6 +989,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DeployStepDto sse_decode_deploy_step_dto(SseDeserializer deserializer);
+
+  @protected
+  DesktopAiShortcutsDto sse_decode_desktop_ai_shortcuts_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   DesktopEnglishSwitchKeyDto sse_decode_desktop_english_switch_key_dto(
@@ -1939,6 +1947,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_deploy_step_dto(DeployStepDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_desktop_ai_shortcuts_dto(
+    DesktopAiShortcutsDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_desktop_english_switch_key_dto(

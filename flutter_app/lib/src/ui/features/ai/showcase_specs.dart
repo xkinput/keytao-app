@@ -119,6 +119,9 @@ List<ShowcaseFeatureSpec> showcaseFeaturesFor(BridgePlatform platform) {
   }
 
   final isMacOs = platform == BridgePlatform.macOs;
+  final liveTranslateKey = platform == BridgePlatform.linux
+      ? 'Ctrl+Alt+Y'
+      : 'Ctrl+Alt+T';
   return [
     const ShowcaseFeatureSpec(
       id: 'desktop-predict',
@@ -173,14 +176,14 @@ List<ShowcaseFeatureSpec> showcaseFeaturesFor(BridgePlatform platform) {
       title: 'AI 润色与翻译 · 边输边译 / 边输边润色',
       summary: isMacOs
           ? '支持边输边译、边输边润色实时条，以及 ⌃⌥A 完整浮窗；4 种润色风格与 8 国语言互译，按 Ctrl+回车 原地替换。'
-          : '支持 4 种润色风格与 8 国语言互译，以及边输边译、边输边润色；右键状态栏输入法图标即可一键直达工作台。',
+          : '支持 4 种润色风格与 8 国语言互译，以及边输边译、边输边润色；按快捷键或右键状态栏输入法图标即可直达工作台。',
       usage: isMacOs
           ? '按 ⌃⌥T 开启「边输边译」或按 ⌃⌥P 开启「边输边润色」（也可在菜单栏输入法菜单开启），停顿后自动给出建议，按 ⌃↩（Ctrl+回车）直接替换当前句；也可按 ⌃⌥A 打开完整浮窗。'
-          : '右键任务栏/托盘中的 KeyTao 输入法图标，选择「AI 润色与翻译」「边输边译」或「边输边润色」即可立即使用。',
+          : '按 Ctrl+Alt+A 打开「AI 润色与翻译」，按 $liveTranslateKey 开启「边输边译」，按 Ctrl+Alt+P 开启「边输边润色」（也可右键任务栏/托盘中的 KeyTao 输入法图标开启）。',
       demo: ShowcaseDemoKind.desktopAssistant,
       stepLabels: isMacOs
           ? const ['边输入/选中', '实时生成建议', '润色或译文就绪', '⌃↩ 原地替换']
-          : const ['右键输入法图标', '输入或开启边输', '润色或译文就绪', '一键复制使用'],
+          : const ['快捷键或右键菜单', '输入或开启边输', '润色或译文就绪', '一键复制使用'],
       stepDescriptions: isMacOs
           ? const [
               '选中文字「明天开会改到下午三点」，按 ⌃⌥A 呼出浮窗。',
@@ -188,8 +191,8 @@ List<ShowcaseFeatureSpec> showcaseFeaturesFor(BridgePlatform platform) {
               '生成正式版本「会议时间已调整至明天下午三点，请知悉。」，可点替换原文。',
               '已按 ⌃↩ 原地替换为「会议时间已调整至明天下午三点，请知悉。」。',
             ]
-          : const [
-              '右键状态栏 KeyTao 输入法图标，菜单提供 AI 润色与翻译、边输边译、边输边润色。',
+          : [
+              '按 Ctrl+Alt+A / $liveTranslateKey / Ctrl+Alt+P，或右键状态栏 KeyTao 输入法图标打开 AI 润色与翻译、边输边译、边输边润色。',
               '输入「明天开会改到下午三点」，浮窗正在按「正式」风格改写。',
               '生成正式版本「会议时间已调整至明天下午三点，请知悉。」，可点复制结果。',
               '已复制正式润色结果。',

@@ -158,7 +158,7 @@ void main() {
       expect(_hasActiveTimer(tester), isFalse);
       expect(_hasRunningAnimation(tester), isFalse);
 
-      // Windows/Linux assistant uses tray menu and copy actions instead of macOS shortcuts.
+      // Windows/Linux assistant names shortcuts first and tray menu second.
       final windows = _ShowcaseController(BridgePlatform.windows);
       await _mount(tester, windows, size: const Size(1024, 900));
       await tester.tap(
@@ -168,11 +168,19 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('demo-step-desktop-assistant-0')),
-          matching: find.text('右键输入法图标'),
+          matching: find.text('快捷键或右键菜单'),
         ),
         findsOneWidget,
       );
+      expect(find.textContaining('按 Ctrl+Alt+A'), findsOneWidget);
+      expect(find.textContaining('Ctrl+Alt+T'), findsOneWidget);
       expect(find.text('⌃↩ 原地替换'), findsNothing);
+
+      final linuxSpec = showcaseFeaturesFor(
+        BridgePlatform.linux,
+      ).firstWhere((spec) => spec.id == 'desktop-assistant');
+      expect(linuxSpec.usage, contains('Ctrl+Alt+Y'));
+      expect(linuxSpec.stepLabels.first, '快捷键或右键菜单');
 
       final mobile = _ShowcaseController(BridgePlatform.android)
         ..uiSettings = null;

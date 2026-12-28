@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/strings.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/settings/key_recorder.dart';
 import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/settings/switch_keys.dart';
@@ -16,6 +17,7 @@ class _SwitchKeyController extends ViewController {
 
   final List<String> savedSwitchKeys = [];
   final List<String> savedSwitcherHotkeys = [];
+  final List<(String, String)> savedAiShortcuts = [];
 
   @override
   Future<bool> saveDesktopEnglishSwitchKey(String value) async {
@@ -29,6 +31,21 @@ class _SwitchKeyController extends ViewController {
   Future<bool> saveDesktopSwitcherHotkey(String value) async {
     desktopSwitcherHotkey = value;
     savedSwitcherHotkeys.add(value);
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<bool> saveDesktopAiShortcut(String action, String value) async {
+    switch (action) {
+      case 'assistant':
+        desktopAiAssistantHotkey = value;
+      case 'live_translate':
+        desktopAiLiveTranslateHotkey = value;
+      case 'live_polish':
+        desktopAiLivePolishHotkey = value;
+    }
+    savedAiShortcuts.add((action, value));
     notifyListeners();
     return true;
   }
@@ -349,4 +366,125 @@ void main() {
     await tester.pumpAndSettle();
     expect(results, [null, 'F4']);
   });
+
+  testWidgets(
+    'AI shortcut rows show on Windows and Linux, stay absent on macOS, and refuse duplicate keys',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      // macOS must NOT render the three AI shortcut rows.
+      final mac = _SwitchKeyController(BridgePlatform.macOs);
+      addTearDown(mac.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: mac.info.platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: mac,
+              builder: (_, _) => InputSettingsPage(controller: mac),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('AI 润色与翻译'), findsNothing);
+      expect(find.text('边输边译'), findsNothing);
+      expect(find.text('边输边润色'), findsNothing);
+
+      // Linux defaults: Ctrl+Alt+A, Ctrl+Alt+Y, Ctrl+Alt+P.
+      final linux = _SwitchKeyController(BridgePlatform.linux);
+      addTearDown(linux.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: linux.info.platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: linux,
+              builder: (_, _) => InputSettingsPage(controller: linux),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('AI 润色与翻译'), findsOneWidget);
+      expect(find.text('边输边译'), findsOneWidget);
+      expect(find.text('边输边润色'), findsOneWidget);
+      expect(find.text('Ctrl + Alt + A'), findsOneWidget);
+      expect(find.text('Ctrl + Alt + Y'), findsOneWidget);
+      expect(find.text('Ctrl + Alt + P'), findsOneWidget);
+
+      // Windows defaults: Ctrl+Alt+A, Ctrl+Alt+T, Ctrl+Alt+P; refuse conflicts in recorder.
+      final win = _SwitchKeyController(BridgePlatform.windows)
+        ..desktopSwitcherHotkey = 'F8'
+        ..desktopEnglishSwitchKey = 'Control+Alt+e';
+      addTearDown(win.dispose);
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: win.info.platform,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: win,
+              builder: (_, _) => InputSettingsPage(controller: win),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Ctrl + Alt + T'), findsOneWidget);
+      for (final label in const ['AI 润色与翻译', '边输边译', '边输边润色']) {
+        final tile = tester.widget<SettingTile>(
+          find.byWidgetPredicate(
+            (widget) => widget is SettingTile && widget.label == label,
+          ),
+        );
+        expect(tile.description, isNull, reason: '$label must have no explaining text');
+      }
+
+      final recordButton = find.byKey(
+        const ValueKey('ai-assistant-hotkey-record-button'),
+      );
+      await tester.ensureVisible(recordButton);
+      await tester.pump();
+      await tester.tap(recordButton);
+      await tester.pumpAndSettle();
+
+      // Conflict with another AI action (Ctrl+Alt+T = 边输边译).
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(find.text('已用于「边输边译」'), findsOneWidget);
+
+      // Conflict with switcher hotkey (F8).
+      await tester.sendKeyEvent(LogicalKeyboardKey.f8);
+      await tester.pump();
+      expect(find.text('已用于「方案选单快捷键」'), findsOneWidget);
+
+      // Conflict with English switch key (Control+Alt+e).
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyE);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(find.text('已用于「切换中英键」'), findsOneWidget);
+
+      // Non-conflicting key (Ctrl+Alt+K) is accepted and saved.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(win.desktopAiAssistantHotkey, 'Control+Alt+k');
+      expect(win.savedAiShortcuts, [('assistant', 'Control+Alt+k')]);
+      expect(find.text('Ctrl + Alt + K'), findsOneWidget);
+    },
+  );
 }

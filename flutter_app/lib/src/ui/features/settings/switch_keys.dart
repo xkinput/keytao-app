@@ -235,3 +235,119 @@ String switcherHotkeyLabel(
   if (presets[trimmed] case final label?) return label;
   return englishSwitchKeyLabel(trimmed, isMacOs: isMacOs);
 }
+
+String aiShortcutDefault(String action, {required bool isLinux}) =>
+    switch (action) {
+      'assistant' => 'Control+Alt+a',
+      'live_translate' => isLinux ? 'Control+Alt+y' : 'Control+Alt+t',
+      'live_polish' => 'Control+Alt+p',
+      _ => 'disabled',
+    };
+
+String aiShortcutLabel(String value) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty ||
+      trimmed.toLowerCase() == 'disabled' ||
+      trimmed.toLowerCase() == 'off' ||
+      trimmed.toLowerCase() == 'none') {
+    return '禁用';
+  }
+  return englishSwitchKeyLabel(trimmed, isMacOs: false);
+}
+
+Map<String, String> aiShortcutPresets(String action, {required bool isLinux}) {
+  final defaultKey = aiShortcutDefault(action, isLinux: isLinux);
+  return {defaultKey: aiShortcutLabel(defaultKey), 'disabled': '禁用'};
+}
+
+/// Canonical chord key for conflict comparisons (`Control+Alt+A` == `Control+Alt+a`).
+String? normalizeShortcutChord(String value) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return null;
+  final lower = trimmed.toLowerCase();
+  if (lower == 'schema' ||
+      lower == 'disabled' ||
+      lower == 'off' ||
+      lower == 'none' ||
+      lower == 'default') {
+    return null;
+  }
+  final parts = trimmed.split('+').map((p) => p.trim()).toList();
+  if (parts.isEmpty || parts.any((p) => p.isEmpty)) return null;
+  final keyToken = parts.last;
+  var ctrl = false;
+  var alt = false;
+  var shift = false;
+  for (final mod in parts.take(parts.length - 1)) {
+    switch (mod.toLowerCase()) {
+      case 'control':
+      case 'ctrl':
+        ctrl = true;
+      case 'alt':
+      case 'mod1':
+      case 'option':
+        alt = true;
+      case 'shift':
+        shift = true;
+      default:
+        return null;
+    }
+  }
+  final fMatch = RegExp(r'^[fF]([1-9]|1\d|2[0-4])$').firstMatch(keyToken);
+  final normalizedKey = fMatch != null
+      ? 'F${fMatch.group(1)}'
+      : (keyToken.length == 1 && RegExp(r'^[A-Za-z]$').hasMatch(keyToken))
+      ? keyToken.toLowerCase()
+      : keyToken;
+  return [
+    if (ctrl) 'Control',
+    if (alt) 'Alt',
+    if (shift) 'Shift',
+    normalizedKey,
+  ].join('+');
+}
+
+/// Builds a map of canonical chord -> Chinese feature name for keys already
+/// assigned to other shortcuts.
+Map<String, String> buildShortcutConflicts({
+  required String englishSwitchKey,
+  required List<String> schemaEnglishSwitchKeys,
+  required String switcherHotkey,
+  required List<String> schemaSwitcherHotkeys,
+  required bool includeAiShortcuts,
+  required String aiAssistantHotkey,
+  required String aiLiveTranslateHotkey,
+  required String aiLivePolishHotkey,
+  String? excludeOwner,
+}) {
+  final taken = <String, String>{};
+  void add(String raw, String owner) {
+    if (owner == excludeOwner) return;
+    final chord = normalizeShortcutChord(raw);
+    if (chord != null) taken.putIfAbsent(chord, () => owner);
+  }
+
+  if (includeAiShortcuts) {
+    add(aiAssistantHotkey, 'AI 润色与翻译');
+    add(aiLiveTranslateHotkey, '边输边译');
+    add(aiLivePolishHotkey, '边输边润色');
+  }
+  if (switcherHotkey.trim().isEmpty ||
+      switcherHotkey.trim().toLowerCase() == 'schema') {
+    for (final key in schemaSwitcherHotkeys) {
+      add(key, '方案选单快捷键');
+    }
+  } else {
+    add(switcherHotkey, '方案选单快捷键');
+  }
+  if (englishSwitchKey.trim().isEmpty ||
+      englishSwitchKey.trim().toLowerCase() == 'schema') {
+    for (final key in schemaEnglishSwitchKeys) {
+      if (key.contains('+')) add(key, '切换中英键');
+    }
+  } else if (englishSwitchKey.contains('+') ||
+      RegExp(r'^[fF]([1-9]|1\d|2[0-4])$').hasMatch(englishSwitchKey.trim())) {
+    add(englishSwitchKey, '切换中英键');
+  }
+  return taken;
+}

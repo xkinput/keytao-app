@@ -1358,6 +1358,28 @@ class AppController extends ChangeNotifier {
   List<String> desktopSchemaEnglishSwitchKeys = const [];
   String desktopSwitcherHotkey = 'schema';
   List<String> desktopSchemaSwitcherHotkeys = const [];
+  String? _desktopAiAssistantHotkey;
+  String? _desktopAiLiveTranslateHotkey;
+  String? _desktopAiLivePolishHotkey;
+  String get desktopAiAssistantHotkey =>
+      _desktopAiAssistantHotkey ?? 'Control+Alt+a';
+  set desktopAiAssistantHotkey(String value) =>
+      _desktopAiAssistantHotkey = value;
+  String get desktopAiLiveTranslateHotkey =>
+      _desktopAiLiveTranslateHotkey ??
+      (isLinux ? 'Control+Alt+y' : 'Control+Alt+t');
+  set desktopAiLiveTranslateHotkey(String value) =>
+      _desktopAiLiveTranslateHotkey = value;
+  String get desktopAiLivePolishHotkey =>
+      _desktopAiLivePolishHotkey ?? 'Control+Alt+p';
+  set desktopAiLivePolishHotkey(String value) =>
+      _desktopAiLivePolishHotkey = value;
+
+  void _applyDesktopAiShortcuts(core.DesktopAiShortcutsDto shortcuts) {
+    _desktopAiAssistantHotkey = shortcuts.assistant;
+    _desktopAiLiveTranslateHotkey = shortcuts.liveTranslate;
+    _desktopAiLivePolishHotkey = shortcuts.livePolish;
+  }
   ComponentVersionsDto? versions;
   RuntimeLogSettingsDto? logSettings;
   DebugLogFileDto? runtimeLog;
@@ -3013,6 +3035,14 @@ class AppController extends ChangeNotifier {
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }
       } catch (_) {}
+      if (isWindows || isLinux) {
+        try {
+          final aiShortcuts = await core.getDesktopAiShortcuts();
+          if (!_disposed && request == _schemaSwitchesRequest) {
+            _applyDesktopAiShortcuts(aiShortcuts);
+          }
+        } catch (_) {}
+      }
     }
   }
 
@@ -3179,6 +3209,10 @@ class AppController extends ChangeNotifier {
           desktopSwitcherHotkey = switcherHotkey.key;
           desktopSchemaSwitcherHotkeys = switcherHotkey.schemaKeys;
         }),
+        if (isWindows || isLinux)
+          read(() async {
+            _applyDesktopAiShortcuts(await core.getDesktopAiShortcuts());
+          }),
       ],
     ]);
     if (!isAndroid || storageReady) {
@@ -7871,6 +7905,12 @@ class AppController extends ChangeNotifier {
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     await _persistSchemeSettings();
   }, waitForDeployment: true);
+  Future<bool> saveDesktopAiShortcut(String action, String value) =>
+      run(() async {
+        _applyDesktopAiShortcuts(
+          await core.setDesktopAiShortcut(action: action, key: value),
+        );
+      }, waitForDeployment: true);
 
   Future<bool> open(String value) async {
     if (_disposed) return false;
