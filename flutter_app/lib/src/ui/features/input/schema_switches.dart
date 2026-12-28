@@ -4,7 +4,6 @@ import '../../../app/controller.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
-import '../../theme/tokens.dart';
 
 /// The deployed scheme's own switches.
 class SchemaSwitchesSection extends StatelessWidget {
