@@ -462,8 +462,7 @@ pub(crate) fn compute_second_pass_span(
     let span_len = end.saturating_sub(start);
     // Only re-decode when the full piece is much longer than the word span plus margins (>= 25% trimmed)
     // and the word span itself is compact (<= 6 s).
-    if span_len >= MIN_TRANSCRIBE_SAMPLES
-        && span_len <= MAX_SECOND_PASS_SPAN_SAMPLES
+    if (MIN_TRANSCRIBE_SAMPLES..=MAX_SECOND_PASS_SPAN_SAMPLES).contains(&span_len)
         && span_len * 4 <= chunk_len * 3
     {
         Some((start, end))

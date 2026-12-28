@@ -777,21 +777,21 @@ impl RepeatGuard {
         if seg.text.is_empty() {
             return;
         }
-        if let Some(key) = seg.sparse_single_word {
-            if !self.has_other_speech {
-                if self.key.as_deref() == Some(key.as_str()) {
-                    self.count += 1;
-                    // Repeated identical sparse single word across >= 2 long pieces -> no speech.
-                    fixed.clear();
-                    *confirmed_heard = false;
-                    return;
-                } else if self.key.is_none() {
-                    self.key = Some(key);
-                    self.count = 1;
-                    *confirmed_heard = true;
-                    *fixed = join_segments(fixed, &seg.text);
-                    return;
-                }
+        if let Some(key) = seg.sparse_single_word
+            && !self.has_other_speech
+        {
+            if self.key.as_deref() == Some(key.as_str()) {
+                self.count += 1;
+                // Repeated identical sparse single word across >= 2 long pieces -> no speech.
+                fixed.clear();
+                *confirmed_heard = false;
+                return;
+            } else if self.key.is_none() {
+                self.key = Some(key);
+                self.count = 1;
+                *confirmed_heard = true;
+                *fixed = join_segments(fixed, &seg.text);
+                return;
             }
         }
         self.has_other_speech = true;
