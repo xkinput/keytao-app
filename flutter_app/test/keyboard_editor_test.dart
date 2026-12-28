@@ -850,4 +850,63 @@ void main() {
     );
     await _done(tester);
   });
+
+  testWidgets('edits symbol page entries in Section D grid', (tester) async {
+    final c = await _open(
+      tester,
+      size: _wide,
+      platform: BridgePlatform.macOs,
+      change: (layout) {
+        layout['symbolRows'] = [
+          [
+            {'label': '中文', 'action': {'type': 'keyboardMode', 'value': 'symbols'}},
+            {'label': '英文', 'action': {'type': 'keyboardMode', 'value': 'symbols_en'}},
+          ],
+          [
+            {'label': '【', 'value': '【'},
+            {'label': '】', 'value': '】'},
+          ],
+          [
+            {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+            {'label': '空格', 'action': {'type': 'space'}},
+          ],
+        ];
+        layout['layers'] = {
+          ...(layout['layers'] as Map<String, dynamic>? ?? const {}),
+          'symbols_en': [
+            [
+              {'label': '中文', 'action': {'type': 'keyboardMode', 'value': 'symbols'}},
+              {'label': '英文', 'action': {'type': 'keyboardMode', 'value': 'symbols_en'}},
+            ],
+            [
+              {'label': '[', 'value': '['},
+              {'label': ']', 'value': ']'},
+            ],
+            [
+              {'label': 'ABC', 'action': {'type': 'keyboardMode', 'value': 'letters'}},
+              {'label': '空格', 'action': {'type': 'space'}},
+            ],
+          ],
+        };
+      },
+    );
+
+    // Open 符号层: Section D page opens with the first entry (row 2, col 1: 【) selected.
+    await press(tester, byKey('keyboard-layer-menu'));
+    await press(tester, entry('符号层'));
+    expect(byKey('mobile-tabbed-page'), findsOneWidget);
+    expect(find.textContaining('第 2 行 · 第 1 键「【」'), findsOneWidget);
+
+    // Tap the second entry in the grid and edit its label.
+    await _key(tester, 1, 1);
+    expect(find.textContaining('第 2 行 · 第 2 键「】」'), findsOneWidget);
+    await _type(tester, byKey('key-label-input'), '》');
+    await _save(tester);
+    expect(c.saved.single.$2['symbolRows'][1][1]['label'], '》');
+
+    // Tapping a header tab switches to that category layer in the editor.
+    await press(tester, byKey('mobile-tabbed-tab-symbols_en'));
+    expect(find.textContaining('第 2 行 · 第 1 键「[」'), findsOneWidget);
+    await _done(tester);
+  });
 }
