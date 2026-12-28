@@ -54,7 +54,6 @@ pub struct AppUpdateInfo {
     pub runtime: String,
     pub channel: String,
     pub current_runtime: String,
-    pub requires_uninstall: bool,
 }
 
 #[derive(Serialize, Clone)]

@@ -8461,8 +8461,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AppUpdateDto dco_decode_app_update_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return AppUpdateDto(
       hasUpdate: dco_decode_bool(arr[0]),
       latestVersion: dco_decode_String(arr[1]),
@@ -8473,7 +8473,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       runtime: dco_decode_String(arr[6]),
       channel: dco_decode_String(arr[7]),
       currentRuntime: dco_decode_String(arr[8]),
-      requiresUninstall: dco_decode_bool(arr[9]),
     );
   }
 
@@ -10710,7 +10709,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_runtime = sse_decode_String(deserializer);
     var var_channel = sse_decode_String(deserializer);
     var var_currentRuntime = sse_decode_String(deserializer);
-    var var_requiresUninstall = sse_decode_bool(deserializer);
     return AppUpdateDto(
       hasUpdate: var_hasUpdate,
       latestVersion: var_latestVersion,
@@ -10721,7 +10719,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       runtime: var_runtime,
       channel: var_channel,
       currentRuntime: var_currentRuntime,
-      requiresUninstall: var_requiresUninstall,
     );
   }
 
@@ -13536,7 +13533,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.runtime, serializer);
     sse_encode_String(self.channel, serializer);
     sse_encode_String(self.currentRuntime, serializer);
-    sse_encode_bool(self.requiresUninstall, serializer);
   }
 
   @protected

@@ -23,6 +23,7 @@ import 'options.dart'
     show
         AppPage,
         SchemeLibraryTag,
+        installPageUrl,
         keytaoWordPlatformUrl,
         recommendedSchemes,
         schemeAssets,
@@ -279,7 +280,6 @@ enum AppUpdateAction {
   openPackage,
   restart,
   openLink,
-  uninstallRequired,
 }
 
 enum ImeBadgeState {
@@ -1004,21 +1004,11 @@ class AppController extends ChangeNotifier {
   Timer? _appUpdateRetryTimer;
   DateTime Function() appUpdateClock = DateTime.now;
 
-  bool get appUpdateRequiresUninstall {
-    final update = appUpdate;
-    if (update == null) return false;
-    return update.requiresUninstall ||
-        update.installMode == 'uninstall_required';
-  }
-
   AppUpdateAction get appUpdateAction {
     final update = appUpdate;
     if (update == null) return AppUpdateAction.openLink;
-    if (update.requiresUninstall ||
-        update.installMode == 'uninstall_required') {
-      return AppUpdateAction.uninstallRequired;
-    }
-    if ((update.installMode != 'package' && update.installMode != 'restart') ||
+    if (update.runtime != update.currentRuntime ||
+        (update.installMode != 'package' && update.installMode != 'restart') ||
         (isAndroid && _androidAppUpdateSource != 'package') ||
         _appUpdateMissingPackageVersion == update.latestVersion) {
       return AppUpdateAction.openLink;
@@ -1032,14 +1022,12 @@ class AppController extends ChangeNotifier {
   }
 
   bool get canChangeAppUpdateChannel => !appUpdateBusy && !checkingAppUpdate;
-  bool get canDownloadAppUpdate =>
-      canChangeAppUpdateChannel && !appUpdateRequiresUninstall;
+  bool get canDownloadAppUpdate => canChangeAppUpdateChannel;
   bool get canRunAppUpdate =>
       canChangeAppUpdateChannel &&
       ((!busy && !savingTheme) ||
           appUpdateAction == AppUpdateAction.download ||
-          appUpdateAction == AppUpdateAction.openLink ||
-          appUpdateAction == AppUpdateAction.uninstallRequired);
+          appUpdateAction == AppUpdateAction.openLink);
 
   List<InstalledPackageDto> installedPackages = [];
   List<IsolatedPackageDto> isolatedPackages = [];
@@ -8275,16 +8263,15 @@ class AppController extends ChangeNotifier {
           }
           if (!isWindows) await _open(path);
           return true;
-        case AppUpdateAction.uninstallRequired:
-          await _open(update.releaseUrl);
-          return true;
         case AppUpdateAction.openLink:
           await _open(
-            isAndroid &&
-                    _androidAppUpdateSource == 'play' &&
-                    !version.contains('-')
+            update.runtime == 'exact'
+                ? update.releaseUrl
+                : isAndroid &&
+                      _androidAppUpdateSource == 'play' &&
+                      !version.contains('-')
                 ? 'https://play.google.com/store/apps/details?id=ink.rea.keytao_app'
-                : update.releaseUrl,
+                : installPageUrl,
           );
           return true;
       }

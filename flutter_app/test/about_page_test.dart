@@ -191,7 +191,21 @@ void main() {
       );
     }
 
-    await _tap(tester, find.bySemanticsLabel('打开 KeyTao App 的 GitHub 首页'));
+    final webButton = find.bySemanticsLabel('打开 KeyTao 输入法网页');
+    final githubButton = find.bySemanticsLabel('打开 KeyTao App 的 GitHub 首页');
+    final webWidget = tester.widget<AppIconButton>(
+      find.ancestor(of: webButton, matching: find.byType(AppIconButton)).first,
+    );
+    final githubWidget = tester.widget<AppIconButton>(
+      find.ancestor(of: githubButton, matching: find.byType(AppIconButton)).first,
+    );
+    expect(webWidget.rank, ButtonRank.secondary);
+    expect(githubWidget.rank, ButtonRank.secondary);
+    expect(tester.getSize(webButton), tester.getSize(githubButton));
+    expect(tester.getRect(webButton).left, lessThan(tester.getRect(githubButton).left));
+
+    await _tap(tester, webButton);
+    await _tap(tester, githubButton);
     for (final name in [
       'librime',
       'libjd-engine',
@@ -206,6 +220,7 @@ void main() {
       await _tap(tester, _row(name));
     }
     expect(controller.openedUrls, [
+      installPageUrl,
       'https://github.com/xkinput/keytao-app',
       'https://github.com/rime/librime',
       'https://github.com/hronro/ime-jd',
@@ -217,6 +232,22 @@ void main() {
       'https://github.com/xkinput/keytao-next',
       'https://github.com/xkinput/keytao-bot',
     ]);
+
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 844);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _mount(tester, controller);
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(webButton), tester.getSize(githubButton));
+    final webRect = tester.getRect(webButton);
+    final githubRect = tester.getRect(githubButton);
+    expect(
+      webRect.top < githubRect.top ||
+          (webRect.top == githubRect.top && webRect.left < githubRect.left),
+      isTrue,
+    );
   });
 
   testWidgets('检查更新 says when there is none, why it failed, and opens a '
@@ -633,116 +664,79 @@ void main() {
     expect(await controller.openAppUpdate(), isTrue);
     expect(android.openedUrls, [
       'https://play.google.com/store/apps/details?id=ink.rea.keytao_app',
-      prereleaseUrl,
+      installPageUrl,
     ]);
     expect(core.downloads, isEmpty);
   });
 
   testWidgets(
-    'cross-runtime / cross-major update blocks one-click install and prompts uninstall first',
+    'major version upgrade downloads in one click and Flutter to Exact opens release link',
     (tester) async {
       final core = _AboutCore();
       RustLib.initMock(api: core);
       addTearDown(RustLib.dispose);
-      final android = _PlayHost();
-      final controller = AppController(
+      final controller = _AboutController(
         info: const BridgeInfo(
-          platform: BridgePlatform.android,
-          appVersion: '2.4.0',
-          userRoot: '/tmp/keytao',
+          platform: BridgePlatform.macOs,
+          appVersion: '3.0.4',
+          userRoot: '/isolated/keytao',
           appUpdatePrereleases: false,
-          appUpdateRuntime: 'exact',
+          appUpdateRuntime: 'flutter',
         ),
-        android: android,
       );
       addTearDown(controller.dispose);
-      const exactUrl =
-          'https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1';
       core.update.complete(
         const AppUpdateDto(
-          currentVersion: '2.4.0',
-          latestVersion: '6.0.0-alpha.1',
+          currentVersion: '3.0.4',
+          latestVersion: '4.0.0',
           hasUpdate: true,
-          releaseUrl: exactUrl,
-          installMode: 'uninstall_required',
-          tagName: 'exact-v6.0.0-alpha.1',
-          runtime: 'exact',
-          channel: 'alpha',
+          releaseUrl:
+              'https://github.com/xkinput/keytao-app/releases/tag/v4.0.0',
+          installMode: 'restart',
+          tagName: 'v4.0.0',
+          runtime: 'flutter',
+          channel: 'stable',
           currentRuntime: 'flutter',
-          requiresUninstall: true,
         ),
       );
       await controller.checkAppUpdateNow();
-      expect(controller.appUpdateAction, AppUpdateAction.uninstallRequired);
-      expect(controller.canDownloadAppUpdate, isFalse);
+      expect(controller.appUpdateAction, AppUpdateAction.download);
+      expect(controller.canDownloadAppUpdate, isTrue);
 
       await _mount(tester, controller);
-      expect(find.text('请先卸载当前版本后再安装'), findsOneWidget);
-      expect(find.text('前往发布页手动下载'), findsOneWidget);
-      expect(find.text('安装并重启'), findsNothing);
+      expect(find.text('下载升级包'), findsOneWidget);
+      expect(find.text('请先卸载当前版本后再安装'), findsNothing);
+      expect(find.text('前往发布页手动下载'), findsNothing);
+
+      const exactUrl =
+          'https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1';
+      core.update = Completer<AppUpdateDto>()
+        ..complete(
+          const AppUpdateDto(
+            currentVersion: '3.0.4',
+            latestVersion: '6.0.0-alpha.1',
+            hasUpdate: true,
+            releaseUrl: exactUrl,
+            installMode: 'link',
+            tagName: 'exact-v6.0.0-alpha.1',
+            runtime: 'exact',
+            channel: 'alpha',
+            currentRuntime: 'flutter',
+          ),
+        );
+      await controller.checkAppUpdateNow();
+      await tester.pumpAndSettle();
+      expect(controller.appUpdateAction, AppUpdateAction.openLink);
+      expect(find.text('前往下载'), findsOneWidget);
+      expect(find.text('请先卸载当前版本后再安装'), findsNothing);
       expect(find.text('下载升级包'), findsNothing);
 
       expect(await controller.openAppUpdate(), isTrue);
-      expect(android.openedUrls, [exactUrl]);
+      expect(controller.openedUrls, [exactUrl]);
       expect(core.downloads, isEmpty);
       expect(core.installerCalls, isEmpty);
     },
   );
-
-  testWidgets('a macOS update that needs an uninstall leads to its question', (
-    tester,
-  ) async {
-    final core = _AboutCore();
-    RustLib.initMock(api: core);
-    addTearDown(RustLib.dispose);
-    final controller = _AboutController(
-      info: const BridgeInfo(
-        platform: BridgePlatform.macOs,
-        appVersion: '2.4.0',
-        userRoot: '/isolated/keytao',
-      ),
-    );
-    addTearDown(controller.dispose);
-    core.update.complete(
-      const AppUpdateDto(
-        currentVersion: '2.4.0',
-        latestVersion: '6.0.0',
-        hasUpdate: true,
-        releaseUrl: 'https://example.com/releases/6',
-        installMode: 'uninstall_required',
-        tagName: 'exact-v6.0.0',
-        runtime: 'exact',
-        currentRuntime: 'flutter',
-        requiresUninstall: true,
-      ),
-    );
-    await _mount(tester, controller);
-    await tester.tap(find.byKey(const ValueKey('check-app-update')));
-    await tester.pumpAndSettle();
-    expect(
-      find.descendant(of: _dialog, matching: find.text('请先卸载当前版本后再安装')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(of: _dialog, matching: find.text('Exact')),
-      findsOneWidget,
-    );
-    await tester.tap(_button('前往发布页手动下载', of: _dialog));
-    await tester.pumpAndSettle();
-    expect(controller.openedUrls, ['https://example.com/releases/6']);
-    expect(core.downloads, isEmpty);
-
-    await tester.tap(_button('先卸载当前版本', of: _dialog));
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('uninstall-clear-user-data')),
-      findsOneWidget,
-    );
-    // Never 继续 here: this button removes the real App.
-    await tester.tap(_button('取消', of: _dialog));
-    await tester.pumpAndSettle();
-    expect(_dialog, findsNothing);
-  });
 
   testWidgets('without a package for this system the update is a link', (
     tester,
@@ -782,7 +776,7 @@ void main() {
     expect(_button('下载升级包', of: banner), findsNothing);
     await tester.tap(_button('前往下载', of: banner));
     await tester.pumpAndSettle();
-    expect(controller.openedUrls, ['https://example.com/releases/2']);
+    expect(controller.openedUrls, [installPageUrl]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

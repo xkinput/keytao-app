@@ -2,11 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
-import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../notices.dart';
-import 'uninstall.dart';
 
 /// Asks for a new version. A message says when there is none, a dialog
 /// takes a found one from the download to the installation.
@@ -24,7 +22,6 @@ Future<void> checkForUpdates(BuildContext context, AppController c) async {
     c.showToast(AppStrings.appUpToDate(locale));
     return;
   }
-  final page = context;
   await showAppDialog<void>(
     context,
     builder: (context) => ListenableBuilder(
@@ -35,16 +32,6 @@ Future<void> checkForUpdates(BuildContext context, AppController c) async {
           title: AppStrings.checkAppUpdate(locale),
           actions: [
             AppButton(AppStrings.close, onPress: () => Navigator.pop(context)),
-            if (c.info.platform == BridgePlatform.macOs &&
-                c.appUpdateAction == AppUpdateAction.uninstallRequired)
-              AppButton(
-                '先卸载当前版本',
-                rank: ButtonRank.danger,
-                onPress: () {
-                  Navigator.pop(context);
-                  if (page.mounted) uninstallKeyTao(page, c);
-                },
-              ),
             ...view.actions(dialog: true).reversed,
           ],
           child: Column(
@@ -73,7 +60,7 @@ Future<void> checkForUpdates(BuildContext context, AppController c) async {
                   StatusBadge(view.runtime),
                 ],
               ),
-              ?view.details(gap: AppSpace.s16),
+              ?view.details(),
             ],
           ),
         );
