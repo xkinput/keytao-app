@@ -29,9 +29,9 @@ use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
     panel::{
-        apply_x11_panel_shape, load_font, query_x11_shape_opcode, x11_monitor_rect_for_point,
-        x11_panel_position_with_options, x11_panel_visual, PanelPointerState, PanelRenderer,
-        RenderedPanel,
+        apply_x11_panel_shape, load_font, query_x11_shape_opcode, state_prefers_above_anchor,
+        x11_monitor_rect_for_point, x11_panel_position_with_options, x11_panel_visual,
+        CardEntrance, PanelPointerState, PanelRenderer, RenderedPanel,
     },
     panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
@@ -212,6 +212,7 @@ struct KeyTaoHandler {
     word_menu: Option<crate::engine::WordMenu>,
     panel_owner: Option<PanelOwner>,
     pointer: PanelPointerState,
+    card_entrance: CardEntrance,
     last_drawn_state: Option<ImeState>,
     /// State a panel click produced, owed to that IC's `last_state` so a spot
     /// update does not bring back the candidates the click replaced.
@@ -330,6 +331,7 @@ impl KeyTaoHandler {
             word_menu: None,
             panel_owner: None,
             pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
             last_drawn_state: None,
             clicked_state: None,
         }
@@ -353,6 +355,12 @@ impl KeyTaoHandler {
     fn tick_prediction_animation(&mut self) {
         if !self.panel_visible {
             return;
+        }
+        if self.card_entrance.is_active() {
+            if let Some(state) = self.last_drawn_state.clone() {
+                self.draw_candidates(&state);
+                return;
+            }
         }
         let Some(owner) = &self.panel_owner else {
             return;
@@ -585,6 +593,9 @@ impl KeyTaoHandler {
         } else {
             state
         };
+        let now = Instant::now();
+        self.card_entrance.update(state, true, now);
+        let entrance = self.card_entrance.sample(renderer.scale(), now);
         let RenderedPanel {
             pixels,
             width: w,
@@ -593,7 +604,12 @@ impl KeyTaoHandler {
             box_rects,
             shadow_inset: inset,
             native_offset_x,
-        } = renderer.render_panel_with_pointer(state, self.screen_width as f32, self.pointer, None);
+        } = renderer.render_panel_with_pointer(
+            state,
+            self.screen_width as f32,
+            self.pointer,
+            entrance,
+        );
         self.panel_hit_areas = hit_areas;
         let (root_x, root_y) = self.last_anchor;
         // The panel now holds a composition, so the hint deadline must not be
@@ -607,7 +623,7 @@ impl KeyTaoHandler {
             root_y,
             inset,
             native_offset_x,
-            false,
+            state_prefers_above_anchor(state),
             &box_rects,
         );
     }
@@ -710,6 +726,7 @@ impl KeyTaoHandler {
         let duration = renderer.mode_hint_duration();
         self.panel_hit_areas = PanelHitAreas::default();
         self.pointer.clear();
+        self.card_entrance.clear();
         self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
         self.draw_panel(
@@ -736,6 +753,7 @@ impl KeyTaoHandler {
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
         self.pointer.clear();
+        self.card_entrance.clear();
         self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
         self.draw_panel(&pixels, w, h, x, y, inset, 0, false, &[]);
@@ -823,6 +841,9 @@ impl KeyTaoHandler {
             }
             None => -1,
         };
+        if self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
+            timeout = 16;
+        }
         if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
             timeout = 50;
         }
@@ -854,6 +875,7 @@ impl KeyTaoHandler {
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
         self.pointer.clear();
+        self.card_entrance.clear();
         self.last_drawn_state = None;
         // A hidden panel has no composition a spot update may bring back.
         self.clicked_state = None;

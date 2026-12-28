@@ -934,6 +934,86 @@ pub struct X11OverlayPanel {
     renderer: PanelRenderer,
     hit_areas: PanelHitAreas,
     pointer: PanelPointerState,
+    card_entrance: CardEntrance,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CardEntrance {
+    was_visible: bool,
+    had_card: bool,
+    started: Option<Instant>,
+}
+
+fn state_shows_card(state: &ImeState) -> bool {
+    state.prediction_loading
+        || (state.prediction && !state.candidates.is_empty())
+        || state
+            .cloud_start
+            .is_some_and(|start| state.candidates.len() > start)
+}
+
+fn state_shows_native(state: &ImeState) -> bool {
+    !state.prediction
+        && (!state.preedit.is_empty()
+            || state
+                .cloud_start
+                .map_or(!state.candidates.is_empty(), |start| {
+                    !state.candidates.is_empty() && start > 0
+                }))
+}
+
+/// Rule 14: post-commit inline corrections prefer appearing above the caret line
+/// on X11 when there is room.
+pub(crate) fn state_prefers_above_anchor(state: &ImeState) -> bool {
+    if !state.prediction {
+        return false;
+    }
+    let selected = state
+        .candidates
+        .get(state.highlighted_candidate_index)
+        .filter(|candidate| candidate.replace.as_deref().is_some_and(|r| !r.is_empty()));
+    let target = selected.or_else(|| state.candidates.first());
+    target.is_some_and(|candidate| candidate.replace.as_deref().is_some_and(|r| !r.is_empty()))
+}
+
+impl CardEntrance {
+    /// Start the 180 ms slide/fade entrance only when the AI card appears above
+    /// a visible native panel (Rule 11). Linux offers this crate no cross-desktop
+    /// reduced-motion preference.
+    pub(crate) fn update(&mut self, state: &ImeState, visible: bool, now: Instant) {
+        let has_card = state_shows_card(state);
+        let has_native = state_shows_native(state);
+        if visible && has_card && has_native {
+            if !self.had_card || !self.was_visible {
+                self.started = Some(now);
+            }
+        } else {
+            self.started = None;
+        }
+        self.was_visible = visible && (has_card || has_native);
+        self.had_card = visible && has_card;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.was_visible = false;
+        self.had_card = false;
+        self.started = None;
+    }
+
+    pub(crate) fn sample(&mut self, scale: f32, now: Instant) -> Option<(f32, f32)> {
+        let started = self.started?;
+        match ai_card::entrance(now.saturating_duration_since(started), scale) {
+            Some(values) => Some(values),
+            None => {
+                self.started = None;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.started.is_some()
+    }
 }
 
 const X11_SHAPE_KIND_BOUNDING: u8 = 0;
@@ -1291,6 +1371,7 @@ impl X11OverlayPanel {
             last_centered: false,
             hit_areas: PanelHitAreas::default(),
             pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
             renderer,
         })
     }
@@ -1344,6 +1425,9 @@ impl X11OverlayPanel {
             return;
         }
         let monitor = self.monitor_for_anchor(anchor);
+        let now = Instant::now();
+        self.card_entrance.update(state, true, now);
+        let entrance = self.card_entrance.sample(self.renderer.scale, now);
         let rendered = self.renderer.render_panel(
             state,
             monitor.width as f32,
@@ -1352,7 +1436,7 @@ impl X11OverlayPanel {
             true,
             false,
             self.pointer,
-            None,
+            entrance,
         );
         let RenderedPanel {
             pixels,
@@ -1367,7 +1451,7 @@ impl X11OverlayPanel {
             self.hide();
             return;
         }
-        let prefer_above = false;
+        let prefer_above = state_prefers_above_anchor(state);
         self.hit_areas = hit_areas;
         let (x, y) = self.window_origin(anchor, (w, h), inset, native_offset_x, prefer_above, false);
         self.last_window_size = (w, h);
@@ -1444,6 +1528,7 @@ impl X11OverlayPanel {
     fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, anchor: CursorAnchor) {
         self.hit_areas = PanelHitAreas::default();
         self.pointer.clear();
+        self.card_entrance.clear();
         let inset = self.renderer.hint_shadow_inset();
         let (x, y) = self.window_origin(anchor, (w, h), inset, 0, false, true);
         self.last_window_size = (w, h);
@@ -1491,6 +1576,7 @@ impl X11OverlayPanel {
     pub fn hide(&mut self) {
         self.hit_areas = PanelHitAreas::default();
         self.pointer.clear();
+        self.card_entrance.clear();
         self.last_window_size = (0, 0);
         if self.visible {
             self.conn.unmap_window(self.panel_win).ok();
@@ -1563,8 +1649,11 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             CursorAnchor,
         )> = None;
         loop {
-            let msg = match mode_hint_until {
-                Some(deadline) => {
+            let animating = panel
+                .as_ref()
+                .is_some_and(|panel| panel.card_entrance.is_active());
+            let timeout = match (mode_hint_until, animating) {
+                (Some(deadline), true) => {
                     let now = Instant::now();
                     if now >= deadline {
                         if let Some(panel) = panel.as_mut() {
@@ -1577,15 +1666,53 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         mode_hint_until = None;
                         continue;
                     }
-                    rx.recv_timeout(deadline.saturating_duration_since(now))
-                        .ok()
+                    Some(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(16)),
+                    )
                 }
+                (Some(deadline), false) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        if let Some(panel) = panel.as_mut() {
+                            if let Some((state, _, _, anchor)) = composition.as_ref() {
+                                panel.show(state, *anchor);
+                            } else {
+                                panel.hide();
+                            }
+                        }
+                        mode_hint_until = None;
+                        continue;
+                    }
+                    Some(deadline.saturating_duration_since(now))
+                }
+                (None, true) => Some(Duration::from_millis(16)),
+                (None, false) => None,
+            };
+            let msg = match timeout {
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(msg) => Some(msg),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if animating {
+                            if let (Some(panel), Some((state, _, slot, anchor))) =
+                                (panel.as_mut(), composition.as_ref())
+                            {
+                                let menu_display = slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .map(|active| active.display());
+                                panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                },
                 None => rx.recv().ok(),
             };
             let Some(msg) = msg else {
-                if mode_hint_until.is_some() {
-                    continue;
-                }
                 break;
             };
             if let Some(panel) = panel.as_mut() {
@@ -1773,6 +1900,10 @@ impl PanelRenderer {
     pub fn screen_margin(&self) -> i32 {
         self.s(self.theme_resolver.current().panel.screen_margin)
             .ceil() as i32
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale
     }
 
     pub fn hint_shadow_inset(&self) -> i32 {
@@ -4466,8 +4597,9 @@ fn lerp(bg: u8, fg: u8, a: f32) -> u8 {
 mod x11_shadow_tests {
     use super::{
         effective_caret_height, encode_x11_shape_rectangles, select_monitor_rect,
-        x11_panel_position, x11_panel_position_for_caret, x11_panel_position_with_options,
-        x11_shadow_supported, MonitorRect, PanelRect, X11_SHAPE_KIND_INPUT,
+        state_prefers_above_anchor, x11_panel_position, x11_panel_position_for_caret,
+        x11_panel_position_with_options, x11_shadow_supported, CardEntrance, MonitorRect,
+        PanelRect, X11_SHAPE_KIND_INPUT,
     };
 
     #[test]
@@ -4669,6 +4801,110 @@ mod x11_shadow_tests {
         assert_eq!(i16::from_ne_bytes([packet[18], packet[19]]), 80);
         assert_eq!(u16::from_ne_bytes([packet[20], packet[21]]), 200);
         assert_eq!(u16::from_ne_bytes([packet[22], packet[23]]), 44);
+    }
+
+    #[test]
+    fn correction_prefers_above_caret_when_room_exists_and_flips_below_at_top_edge() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut correction = keytao_core::ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(state_prefers_above_anchor(&correction));
+
+        let mut plain = keytao_core::ImeState::empty();
+        plain.prediction = true;
+        plain.candidates = vec![keytao_core::Candidate {
+            text: "明天见".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert!(!state_prefers_above_anchor(&plain));
+
+        // Plenty of room above caret at y = 300: placed above caret line.
+        let above = x11_panel_position_with_options(
+            (400, 300),
+            24,
+            (248, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(above.1 + 108 - 24, 300 - 4);
+
+        // Caret near top edge (y = 20): no room above, flips below caret line.
+        let below = x11_panel_position_with_options(
+            (400, 20),
+            24,
+            (248, 108),
+            24,
+            0,
+            true,
+            monitor,
+            8,
+            4,
+        );
+        assert_eq!(below.1 + 24, 20 + 24 + 4);
+    }
+
+    #[test]
+    fn card_entrance_runs_180ms_only_when_card_appears_above_native_and_stops_at_rest() {
+        let t0 = std::time::Instant::now();
+        let mut entrance = CardEntrance::default();
+
+        // Card alone (post-commit suggestions) does not animate.
+        let mut suggestions = keytao_core::ImeState::empty();
+        suggestions.prediction = true;
+        suggestions.candidates = vec![keytao_core::Candidate {
+            text: "明天见".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.update(&suggestions, true, t0);
+        assert!(!entrance.is_active());
+        assert_eq!(entrance.sample(2.0, t0), None);
+
+        // Native panel appears, then AI card arrives above it -> starts 180 ms animation.
+        let mut native_only = keytao_core::ImeState::empty();
+        native_only.preedit = "nihk".into();
+        native_only.candidates = vec![keytao_core::Candidate {
+            text: "你好".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        entrance.clear();
+        entrance.update(&native_only, true, t0);
+        assert!(!entrance.is_active());
+
+        let mut with_card = native_only.clone();
+        with_card.cloud_start = Some(1);
+        with_card.candidates.push(keytao_core::Candidate {
+            text: "你好世界".into(),
+            ..keytao_core::Candidate::default()
+        });
+        entrance.update(&with_card, true, t0);
+        assert!(entrance.is_active());
+        let start = entrance.sample(2.0, t0).expect("initial frame");
+        assert!(start.0 > 0.0 && start.1 < 0.05);
+        let mid = entrance
+            .sample(2.0, t0 + std::time::Duration::from_millis(90))
+            .expect("mid frame");
+        assert!(mid.0 < start.0 && mid.1 > start.1 && mid.1 < 1.0);
+
+        // At 180 ms, sample returns None and deactivates so event loops sleep at rest.
+        assert_eq!(
+            entrance.sample(2.0, t0 + std::time::Duration::from_millis(180)),
+            None
+        );
+        assert!(!entrance.is_active());
     }
 }
 

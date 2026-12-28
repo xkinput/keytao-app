@@ -58,7 +58,7 @@ use crate::{
     },
     ibus_shared::is_shift_key,
     kimpanel::KimpanelHandle,
-    panel::{load_font, PanelPointerState, PanelRenderer, WaylandPanel},
+    panel::{load_font, CardEntrance, PanelPointerState, PanelRenderer, WaylandPanel},
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
     wayland_common::{
@@ -157,6 +157,7 @@ struct App {
     /// Pointer position over the panel surface, `None` when it is elsewhere.
     pointer_pos: Option<(f64, f64)>,
     panel_pointer: PanelPointerState,
+    card_entrance: CardEntrance,
     word_menu: Option<crate::engine::WordMenu>,
     ime_state: Option<ImeState>,
 }
@@ -207,6 +208,7 @@ impl App {
             pointer: None,
             pointer_pos: None,
             panel_pointer: PanelPointerState::default(),
+            card_entrance: CardEntrance::default(),
             word_menu: None,
             ime_state: None,
         }
@@ -265,6 +267,9 @@ impl App {
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
         let mut timeout = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
+        if self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
+            timeout = 16;
+        }
         if self.is_prediction_loading() && (timeout < 0 || timeout > 50) {
             timeout = 50;
         }
@@ -406,6 +411,7 @@ impl App {
         self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
         self.panel_pointer.clear();
+        self.card_entrance.clear();
         self.ime_state = None;
     }
 
@@ -450,6 +456,20 @@ impl App {
             return;
         };
         self.panel_redraw_pending = false;
+        let scale = self.panel_scale.scale(surface);
+        let now = Instant::now();
+        let entrance = if text_hint.is_none() {
+            if let Some(state) = state {
+                self.card_entrance.update(state, true, now);
+                self.card_entrance.sample(scale, now)
+            } else {
+                self.card_entrance.clear();
+                None
+            }
+        } else {
+            self.card_entrance.clear();
+            None
+        };
         let WaylandPanel {
             pixels,
             raster_width,
@@ -459,14 +479,15 @@ impl App {
             logical_height,
             hit_areas,
             box_rects,
-        } = renderer.render_wayland(
+        } = renderer.render_wayland_with_entrance(
             state,
             self.ascii_mode,
-            self.panel_scale.scale(surface),
+            scale,
             self.panel_scale.screen_width(),
             text_hint,
             theme,
             self.panel_pointer,
+            entrance,
         );
         if w == 0 || h == 0 {
             return;
@@ -1490,7 +1511,7 @@ fn run_event_loop(
             app.fire_key_repeat(&qh);
         }
 
-        if app.is_prediction_loading() {
+        if app.card_entrance.is_active() || app.is_prediction_loading() {
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }
