@@ -194,6 +194,12 @@ private enum KeyTaoToolbarIcon {
     case nextPage
     case edit
     case settings
+    case selectAll
+    case copy
+    case cut
+    case paste
+    case undo
+    case redo
 }
 
 private enum SettingsPanelLayout {
@@ -239,7 +245,39 @@ private enum SettingsPanelLayout {
 
 enum KeyTaoEditHintGlyphs {
     static let all: Set<String> = ["☑", "✂", "❐", "▣"]
-    static func usesIconFont(_ hint: String) -> Bool { all.contains(hint) }
+
+    static func iconGlyph(for text: String) -> String? {
+        let stripped = String(text.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch stripped {
+        case "\u{2611}": return "\u{2611}" // selectAll -> select-all
+        case "\u{2750}": return "\u{2750}" // copy -> copy
+        case "\u{2702}", "\u{2701}", "\u{2704}": return "\u{2702}" // cut -> scissors (incl. ✁ ✄)
+        case "\u{25A3}": return "\u{25A3}" // paste -> clipboard (key hint)
+        default: return nil
+        }
+    }
+
+    static func usesIconFont(_ hint: String) -> Bool {
+        iconGlyph(for: hint) != nil
+    }
+
+    static func resolvedGlyph(for text: String, isHintOrSlot: Bool, isEditAction: Bool) -> String? {
+        guard isHintOrSlot || isEditAction else { return nil }
+        return iconGlyph(for: text)
+    }
+
+    static func toolbarIconGlyph(forEditAction action: String?) -> String? {
+        switch action {
+        case "selectAll": return "\u{2611}"
+        case "copy": return "\u{2750}"
+        case "cut": return "\u{2702}"
+        case "paste": return "\u{f089}"
+        case "undo": return "\u{eb77}"
+        case "redo": return "\u{eb78}"
+        default: return nil
+        }
+    }
 }
 
 final class KeyTaoIOSKeyboardView: UIView {
@@ -420,6 +458,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let fx: KeyTaoIOSPressFx
         let rect: CGRect
         let value: String
+        var isEditAction: Bool = false
     }
 
     private enum MotionlessPressFx {
@@ -3395,7 +3434,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         let availableWidth = max(CGFloat(1), bounds.width - margin * 2)
         let style = theme.mobile.keyboard.key
         let font = themedFont(size: Self.alternatePanelTextSize * style.fontScale, weight: style.fontWeight)
-        let labelWidth = options.map { $0.label.size(withAttributes: [.font: font]).width }.max() ?? 0
+        let labelWidth = options.map { option -> CGFloat in
+            let resolved = Self.resolvedEditTextAndFont(
+                option.label,
+                baseFont: font,
+                isHintOrSlot: false,
+                isEditAction: option.command.type == KeyTaoCommandType.edit
+            )
+            return resolved.text.size(withAttributes: [.font: resolved.font]).width
+        }.max() ?? 0
         let desiredItemWidth = max(Self.alternatePanelMinimumItemWidth, key.rect.width, labelWidth + 12)
         let panelWidth = min(availableWidth, desiredItemWidth * CGFloat(options.count))
         let itemWidth = panelWidth / CGFloat(options.count)
@@ -6490,6 +6537,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .nextPage: (glyph, fallback) = ("\u{ea61}", "•")
         case .edit: (glyph, fallback) = ("\u{ea98}", "•")
         case .settings: (glyph, fallback) = ("\u{eb20}", "•")
+        case .selectAll: (glyph, fallback) = ("\u{2611}", "全选")
+        case .copy: (glyph, fallback) = ("\u{2750}", "复制")
+        case .cut: (glyph, fallback) = ("\u{2702}", "剪切")
+        case .paste: (glyph, fallback) = ("\u{f089}", "粘贴")
+        case .undo: (glyph, fallback) = ("\u{eb77}", "撤销")
+        case .redo: (glyph, fallback) = ("\u{eb78}", "重做")
         }
         drawIcon(glyph, in: rect, color: color, size: max(14, min(23, rect.width - 12, rect.height - 8)), fallback: fallback)
     }
@@ -6582,19 +6635,38 @@ final class KeyTaoIOSKeyboardView: UIView {
         let font = fittedFont(for: label, size: baseSize, maxWidth: keyRect.width - 10, weight: style.fontWeight)
         let foregroundProgress = fx.map { $0.swapForeground ? CGFloat(1) : 0 } ?? pressProgress
         let color = keyForegroundColor(style, pressProgress: foregroundProgress)
+        let isEditAction = command == KeyTaoCommandType.edit
         if let mnemonic = activeMnemonic,
            mnemonic.topText != nil || !mnemonic.resolvedBottomLines.isEmpty {
-            drawMnemonicKeyLabel(label, mnemonic: mnemonic, rect: keyRect, color: color, font: font, style: style)
+            drawMnemonicKeyLabel(
+                label,
+                mnemonic: mnemonic,
+                rect: keyRect,
+                color: color,
+                font: font,
+                style: style,
+                isEditAction: isEditAction
+            )
             return
         }
         if let slots = key.slots, slots.hasContent, !isEnglishMode, !state.asciiMode {
-            drawSlottedKeyLabel(label, slots: slots, rect: keyRect, color: color, font: font, style: style)
+            drawSlottedKeyLabel(
+                label,
+                slots: slots,
+                rect: keyRect,
+                color: color,
+                font: font,
+                style: style,
+                isEditAction: isEditAction
+            )
             return
         }
         let symbol: String?
         switch command {
         case KeyTaoCommandType.keyboardPicker: symbol = "\u{eb54}"
         case KeyTaoCommandType.dismissKeyboard: symbol = "\u{ea5f}"
+        case KeyTaoCommandType.edit:
+            symbol = KeyTaoEditHintGlyphs.resolvedGlyph(for: label, isHintOrSlot: false, isEditAction: true)
         case KeyTaoCommandType.mode where key.icon != "label"
             && (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
@@ -6649,11 +6721,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         return hint
     }
 
-    private static func keyHintFont(for hint: String, baseFont: UIFont) -> UIFont {
-        if KeyTaoEditHintGlyphs.usesIconFont(hint), let iconFont = Self.iconFont {
-            return iconFont.withSize(baseFont.pointSize)
+    static func resolvedEditTextAndFont(
+        _ text: String,
+        baseFont: UIFont,
+        isHintOrSlot: Bool,
+        isEditAction: Bool
+    ) -> (text: String, font: UIFont) {
+        if let glyph = KeyTaoEditHintGlyphs.resolvedGlyph(
+            for: text,
+            isHintOrSlot: isHintOrSlot,
+            isEditAction: isEditAction
+        ), let iconFont = Self.iconFont {
+            return (glyph, iconFont.withSize(baseFont.pointSize))
         }
-        return baseFont
+        return (text, baseFont)
     }
 
     private func drawKeyHint(
@@ -6664,11 +6745,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         font: UIFont,
         style: KeyTaoImeTheme.KeyStyle
     ) {
+        let resolved = Self.resolvedEditTextAndFont(hint, baseFont: font, isHintOrSlot: true, isEditAction: false)
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: Self.keyHintFont(for: hint, baseFont: font),
+            .font: resolved.font,
             .foregroundColor: (hint.count == 1 ? style.swipeHintForeground : style.hintForeground).uiColor,
         ]
-        let size = hint.size(withAttributes: attributes)
+        let size = resolved.text.size(withAttributes: attributes)
         let x: CGFloat
         switch align {
         case "center": x = rect.midX - size.width / 2
@@ -6676,7 +6758,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         default: x = rect.minX + 4
         }
         let y: CGFloat = top ? rect.minY + 1.5 : rect.maxY - size.height - 1.5
-        hint.draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
+        resolved.text.draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
     }
 
     private func drawSlottedKeyLabel(
@@ -6685,7 +6767,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         rect: CGRect,
         color: UIColor,
         font: UIFont,
-        style: KeyTaoImeTheme.KeyStyle
+        style: KeyTaoImeTheme.KeyStyle,
+        isEditAction: Bool = false
     ) {
         let content = rect.insetBy(dx: 3, dy: 2.5)
         let hasTop = !(slots.topLeft?.isEmpty ?? true)
@@ -6707,20 +6790,29 @@ final class KeyTaoIOSKeyboardView: UIView {
             let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
             return font.withSize(font.pointSize * max(0.01, scale))
         }
-        drawText(mainText, in: centerRect, color: color, font: fitting(mainText, font: font, rect: centerRect), alignment: .center)
+        let resolvedMain = Self.resolvedEditTextAndFont(mainText, baseFont: font, isHintOrSlot: false, isEditAction: isEditAction)
+        drawText(
+            resolvedMain.text,
+            in: centerRect,
+            color: color,
+            font: fitting(resolvedMain.text, font: resolvedMain.font, rect: centerRect),
+            alignment: .center
+        )
         let hintFont = themedFont(size: min(9.5, keyHintSize(keySize: rect.size)) * style.hintFontScale, weight: style.fontWeight)
         let hintColor = style.hintForeground.uiColor
         if hasTop, config.keyHintVisible {
             let topRect = CGRect(x: content.minX, y: content.minY, width: content.width, height: topBand)
             if let tl = slots.topLeft, !tl.isEmpty {
-                drawText(tl, in: topRect, color: hintColor, font: fitting(tl, font: hintFont, rect: topRect), alignment: .left)
+                let r = Self.resolvedEditTextAndFont(tl, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .left)
             }
             if let tc = slots.topCenter, !tc.isEmpty {
-                drawText(tc, in: topRect, color: hintColor, font: fitting(tc, font: hintFont, rect: topRect), alignment: .center)
+                let r = Self.resolvedEditTextAndFont(tc, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .center)
             }
             if let tr = slots.topRight, !tr.isEmpty {
-                let topRightFont = Self.keyHintFont(for: tr, baseFont: hintFont)
-                drawText(tr, in: topRect, color: hintColor, font: fitting(tr, font: topRightFont, rect: topRect), alignment: .right)
+                let r = Self.resolvedEditTextAndFont(tr, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .right)
             }
         }
         if !bottomLines.isEmpty {
@@ -6732,7 +6824,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                     width: content.width,
                     height: lineHeight
                 )
-                drawText(line, in: lineRect, color: hintColor, font: fitting(line, font: hintFont, rect: lineRect), alignment: .center)
+                let r = Self.resolvedEditTextAndFont(line, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+                drawText(r.text, in: lineRect, color: hintColor, font: fitting(r.text, font: r.font, rect: lineRect), alignment: .center)
             }
         }
     }
@@ -6743,7 +6836,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         rect: CGRect,
         color: UIColor,
         font: UIFont,
-        style: KeyTaoImeTheme.KeyStyle
+        style: KeyTaoImeTheme.KeyStyle,
+        isEditAction: Bool = false
     ) {
         let contentRect = rect.insetBy(dx: 3, dy: 3)
         let hintFont = themedFont(size: min(10, keyHintSize(keySize: rect.size)) * style.hintFontScale, weight: style.fontWeight)
@@ -6760,21 +6854,24 @@ final class KeyTaoIOSKeyboardView: UIView {
             let scale = min(1, rect.width / max(1, size.width), rect.height / max(1, size.height))
             return font.withSize(font.pointSize * max(0.01, scale))
         }
-        drawText(label, in: labelRect, color: color, font: fitting(label, font: font, rect: labelRect), alignment: .center)
+        let resolvedLabel = Self.resolvedEditTextAndFont(label, baseFont: font, isHintOrSlot: false, isEditAction: isEditAction)
+        drawText(resolvedLabel.text, in: labelRect, color: color, font: fitting(resolvedLabel.text, font: resolvedLabel.font, rect: labelRect), alignment: .center)
         let hintColor = style.hintForeground.uiColor
         if let topText = mnemonic.topText {
             let topRect = CGRect(
                 x: labelRect.maxX + 1, y: labelRect.minY,
                 width: contentRect.maxX - labelRect.maxX - 1, height: min(lineHeight, labelRect.height)
             )
-            drawText(topText, in: topRect, color: hintColor, font: fitting(topText, font: hintFont, rect: topRect), alignment: .center)
+            let r = Self.resolvedEditTextAndFont(topText, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+            drawText(r.text, in: topRect, color: hintColor, font: fitting(r.text, font: r.font, rect: topRect), alignment: .center)
         }
         for (index, line) in bottomLines.enumerated() {
             let lineRect = CGRect(
                 x: contentRect.minX, y: contentRect.maxY - bodyHeight + CGFloat(index) * lineHeight,
                 width: contentRect.width, height: lineHeight
             )
-            drawText(line, in: lineRect, color: hintColor, font: fitting(line, font: hintFont, rect: lineRect), alignment: .center)
+            let r = Self.resolvedEditTextAndFont(line, baseFont: hintFont, isHintOrSlot: true, isEditAction: false)
+            drawText(r.text, in: lineRect, color: hintColor, font: fitting(r.text, font: r.font, rect: lineRect), alignment: .center)
         }
     }
 
@@ -6800,9 +6897,16 @@ final class KeyTaoIOSKeyboardView: UIView {
 
             let label = stackLabelForMode(item)
             let baseSize = keyLabelSize(for: label, keySize: itemRect.size) * style.fontScale
-            let font = fittedFont(for: label, size: baseSize, maxWidth: itemRect.width - 10, weight: style.fontWeight)
+            let baseFont = fittedFont(for: label, size: baseSize, maxWidth: itemRect.width - 10, weight: style.fontWeight)
+            let itemAction = isEnglishMode ? (item.asciiAction ?? item.action) : item.action
+            let resolved = Self.resolvedEditTextAndFont(
+                label,
+                baseFont: baseFont,
+                isHintOrSlot: false,
+                isEditAction: itemAction?.type == KeyTaoCommandType.edit
+            )
             let color = keyForegroundColor(style, pressProgress: itemPressProgress)
-            drawText(label, in: itemRect, color: color, font: font, alignment: .center)
+            drawText(resolved.text, in: itemRect, color: color, font: resolved.font, alignment: .center)
         }
     }
 
@@ -6981,9 +7085,22 @@ final class KeyTaoIOSKeyboardView: UIView {
             if let panel = touch.alternatePanel {
                 drawAlternatePanel(panel)
             } else if let text = previewText(for: touch) {
-                drawKeyPreview(for: touch.key, text: text)
+                drawKeyPreview(for: touch.key, text: text, isEditAction: previewIsEditAction(for: touch))
             }
         }
+    }
+
+    private func previewIsEditAction(for touch: ActiveTouch) -> Bool {
+        let deltaX = touch.keyIndex == touch.originKeyIndex ? touch.currentTouchPoint.x - touch.touchStart.x : 0
+        let deltaY = touch.currentTouchPoint.y - touch.touchStart.y
+        let direction = keyTaoSwipeDirection(
+            dx: deltaX,
+            dy: deltaY,
+            threshold: config.swipeThresholdDp,
+            horizontalEnabled: horizontalSwipeEnabled(touch.originKey.spec)
+        )
+        let key = direction != .tap ? touch.originKey : touch.key
+        return resolveCommand(key.spec, deltaX: deltaX, deltaY: deltaY)?.type == KeyTaoCommandType.edit
     }
 
     private func previewText(for touch: ActiveTouch) -> String? {
@@ -7005,7 +7122,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         let swiping = direction != .tap
         let key = swiping ? touch.originKey : touch.key
-        guard isCharacterKey(key.spec) else {
+        let command = resolveCommand(key.spec, deltaX: deltaX, deltaY: deltaY)
+        let isEditIconPreview = command?.type == KeyTaoCommandType.edit
+            && KeyTaoEditHintGlyphs.iconGlyph(for: displayLabel(key.spec)) != nil
+        guard isCharacterKey(key.spec) || isEditIconPreview else {
             return nil
         }
         if !swiping {
@@ -7026,7 +7146,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                   ) {
             return nil
         }
-        guard let command = resolveCommand(key.spec, deltaX: deltaX, deltaY: deltaY), [
+        guard let command else { return nil }
+        if command.type == KeyTaoCommandType.edit {
+            let candidate = displayLabel(key.spec)
+            return KeyTaoEditHintGlyphs.iconGlyph(for: candidate) != nil ? candidate : nil
+        }
+        guard [
             KeyTaoCommandType.input,
             KeyTaoCommandType.directInput,
             KeyTaoCommandType.rimeInput,
@@ -7072,7 +7197,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         return CGRect(x: left, y: top, width: bubbleWidth, height: bubbleHeight)
     }
 
-    private func drawKeyPreview(for key: KeyRect, text: String) {
+    private func drawKeyPreview(for key: KeyRect, text: String, isEditAction: Bool = false) {
         let bubble = keyPreviewRect(for: key)
         let style = resolvedKeyStyle(key.spec, selected: isActiveKey(key.spec))
         let look = theme.mobile.keyboard.bubble
@@ -7087,12 +7212,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             border.lineWidth = style.borderWidth
             border.stroke()
         }
+        let size = look?.fontSize ?? Self.keyPreviewTextSize * style.fontScale
+        let baseFont = themedFont(size: size, weight: style.fontWeight)
+        let resolved = Self.resolvedEditTextAndFont(text, baseFont: baseFont, isHintOrSlot: false, isEditAction: isEditAction)
         drawText(
-            text,
+            resolved.text,
             in: bubble,
             color: (look?.foreground ?? style.pressedForeground).uiColor,
-            size: look?.fontSize ?? Self.keyPreviewTextSize * style.fontScale,
-            weight: style.fontWeight,
+            font: resolved.font,
             alignment: .center
         )
     }
@@ -7148,18 +7275,25 @@ final class KeyTaoIOSKeyboardView: UIView {
                 UIBezierPath(roundedRect: highlight, cornerRadius: max(4, style.cornerRadius - 2)).fill()
             }
             let labelRect = item.insetBy(dx: min(6, itemWidth / 4), dy: 0)
-            drawText(
+            let baseFont = fittedFont(
+                for: option.label,
+                size: Self.alternatePanelTextSize * style.fontScale,
+                maxWidth: labelRect.width,
+                weight: style.fontWeight
+            )
+            let resolved = Self.resolvedEditTextAndFont(
                 option.label,
+                baseFont: baseFont,
+                isHintOrSlot: false,
+                isEditAction: option.command.type == KeyTaoCommandType.edit
+            )
+            drawText(
+                resolved.text,
                 in: labelRect,
                 color: panel.selectedIndex == index
                     ? style.pressedForeground.uiColor
                     : style.foreground.uiColor,
-                font: fittedFont(
-                    for: option.label,
-                    size: Self.alternatePanelTextSize * style.fontScale,
-                    maxWidth: labelRect.width,
-                    weight: style.fontWeight
-                ),
+                font: resolved.font,
                 alignment: .center
             )
         }
@@ -8303,7 +8437,12 @@ final class KeyTaoIOSKeyboardView: UIView {
                 selected: true,
                 icon: functionPanelMode == .clipboard ? .clipboard : (functionPanelMode == .rime ? .function : .edit)
             )
-            let pasteAction = ToolbarAction(label: "粘贴", command: .edit("paste"))
+            let pasteAction = ToolbarAction(
+                label: "粘贴",
+                command: .edit("paste"),
+                icon: .paste,
+                accessibilityLabel: "粘贴"
+            )
             let clearAction = ToolbarAction(
                 label: clipboardClearConfirmationPending ? "确认清空" : "清空",
                 command: .panel("clearClipboardHistory")
@@ -9169,6 +9308,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                         icon = isEnglishMode ? .languageLatin : .languageChinese
                     }
                 }
+            } else if customAction.type == KeyTaoCommandType.edit {
+                if icon == nil, spec.label.isEmpty, let editIcon = defaultEditToolbarIcon(for: customAction.value) {
+                    icon = editIcon
+                    a11yLabel = defaultLabelForToolbarCommand(customAction)
+                } else {
+                    a11yLabel = nil
+                }
+                a11yHint = nil
             } else {
                 a11yLabel = nil
                 a11yHint = nil
@@ -9213,6 +9360,18 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private func defaultEditToolbarIcon(for action: String?) -> KeyTaoToolbarIcon? {
+        switch action {
+        case "selectAll": return .selectAll
+        case "copy": return .copy
+        case "cut": return .cut
+        case "paste": return .paste
+        case "undo": return .undo
+        case "redo": return .redo
+        default: return nil
+        }
+    }
+
     private func parseToolbarIcon(_ name: String?) -> KeyTaoToolbarIcon? {
         switch name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "ai": return .ai
@@ -9222,6 +9381,12 @@ final class KeyTaoIOSKeyboardView: UIView {
         case "alphabet_latin", "alphabet-latin", "latin", "english": return .languageLatin
         case "selection", "editor": return .selection
         case "clipboard": return .clipboard
+        case "clipboard_text", "clipboard-text", "paste": return .paste
+        case "selectall", "select_all", "select-all": return .selectAll
+        case "copy": return .copy
+        case "cut", "scissors": return .cut
+        case "undo", "arrow-back-up", "arrow_back_up": return .undo
+        case "redo", "arrow-forward-up", "arrow_forward_up": return .redo
         case "emoji": return .emoji
         case "layout", "floating", "onehanded", "one_handed": return .layout
         case "back": return .back
@@ -10587,14 +10752,20 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func enqueuePressFxGlyph(_ command: KeyTaoKeyCommand, fx: KeyTaoIOSPressFx, rect: CGRect) {
-        guard hasPressFx, !UIAccessibility.isReduceMotionEnabled, window != nil, !candidatePanelExpanded, !functionPanelActive,
-              let value = command.value, value.count == 1 else { return }
+        guard hasPressFx, !UIAccessibility.isReduceMotionEnabled, window != nil, !candidatePanelExpanded, !functionPanelActive else { return }
+        let value: String
+        let isEdit = command.type == KeyTaoCommandType.edit
         switch command.type {
-        case KeyTaoCommandType.input, KeyTaoCommandType.rimeInput, KeyTaoCommandType.directInput: break
+        case KeyTaoCommandType.input, KeyTaoCommandType.rimeInput, KeyTaoCommandType.directInput:
+            guard let v = command.value, v.count == 1 else { return }
+            value = v
+        case KeyTaoCommandType.edit:
+            guard let v = command.value, let glyph = KeyTaoEditHintGlyphs.iconGlyph(for: v) else { return }
+            value = glyph
         default: return
         }
         if pressFxGlyphQueue.count == 8 { pressFxGlyphQueue.removeFirst() }
-        pressFxGlyphQueue.append(PressFxGlyph(fx: fx, rect: rect, value: value))
+        pressFxGlyphQueue.append(PressFxGlyph(fx: fx, rect: rect, value: value, isEditAction: isEdit))
         startPressFxDisplayLink()
     }
 
@@ -10602,7 +10773,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard !pressFxGlyphQueue.isEmpty else { return }
         defer { pressFxGlyphQueue.removeAll(keepingCapacity: true) }
         guard !reduceMotion, !candidatePanelExpanded, !functionPanelActive, let window else { return }
-        let font = themedFont(size: 18, weight: .regular)
+        let baseFont = themedFont(size: 18, weight: .regular)
         for request in pressFxGlyphQueue {
             var target: CGPoint?
             if request.fx.overlay == .charFly {
@@ -10610,9 +10781,45 @@ final class KeyTaoIOSKeyboardView: UIView {
                 guard height > 0, bounds.height >= height, candidateBarContent() != .fullHeightSymbolKeyboard else { continue }
                 target = CGPoint(x: 20, y: height / 2)
             }
+            let resolved = Self.resolvedEditTextAndFont(
+                request.value,
+                baseFont: baseFont,
+                isHintOrSlot: false,
+                isEditAction: request.isEditAction
+            )
             overlayLayer().spawn(request.fx, rect: request.rect, origin: .zero,
-                                 glyph: request.value, font: font, target: target, contentsScale: window.screen.scale)
+                                 glyph: resolved.text, font: resolved.font, target: target, contentsScale: window.screen.scale)
         }
+    }
+
+    /// Test & screenshot helper: presses the key with matching label, optionally opening its long-press alternate popup.
+    func simulateKeyPressForTesting(label: String, openAlternates: Bool = false) {
+        guard let index = keyRects.firstIndex(where: { $0.role == .key && $0.spec.label == label }) else { return }
+        let key = keyRects[index]
+        let token = NSObject()
+        let id = ObjectIdentifier(token)
+        let center = CGPoint(x: key.rect.midX, y: key.rect.midY)
+        var touch = ActiveTouch(
+            key: key,
+            keyIndex: index,
+            originKey: key,
+            originKeyIndex: index,
+            touchStart: center,
+            currentTouchPoint: center,
+            touchStartUptime: ProcessInfo.processInfo.systemUptime,
+            longPressConsumed: openAlternates
+        )
+        if openAlternates {
+            let options = explicitAlternates(key.spec)
+            if !options.isEmpty {
+                var panel = createAlternatePanel(for: key, options: options, currentX: center.x)
+                panel.openedAt = CACurrentMediaTime() - 10
+                touch.alternatePanel = panel
+            }
+        }
+        activeTouches.begin(touch, for: id)
+        keyPressAnimations[index] = KeyPressAnimationState(progress: 1, startProgress: 1, target: 1, elapsed: 1)
+        setNeedsDisplay()
     }
 
     private func enqueuePressFxRelease(for index: Int) -> Bool {

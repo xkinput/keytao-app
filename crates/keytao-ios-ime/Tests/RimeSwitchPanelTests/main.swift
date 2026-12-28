@@ -721,4 +721,108 @@ do {
     expect(plainElems.contains(where: { $0.accessibilityLabel == "Rime" }), "plain tabless symbol layer keeps toolbar under Contract A")
 }
 
+// =========================================================================
+// 6. Section G: Edit actions use Tabler icon font across all draw paths
+//    and toolbar buttons; emoji/symbol typed entries and words stay text.
+// =========================================================================
+do {
+    let baseFont = UIFont.systemFont(ofSize: 18)
+    // Hint path with VS16 emoji variation selector (✂️) and cut look-alikes (✁, ✄)
+    for raw in ["✂️", "✂\u{FE0E}", "✁", "✄", "☑️", "❐", "▣"] {
+        let resolvedHint = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: true,
+            isEditAction: false
+        )
+        expect(resolvedHint.font.fontName == "KeyTaoIcons", "hint '\(raw)' must resolve to KeyTaoIcons font")
+        expect(!resolvedHint.text.unicodeScalars.contains { $0.value == 0xFE0F || $0.value == 0xFE0E },
+               "hint '\(raw)' must strip variation selector to avoid emoji fallback")
+
+        // Press bubble / long-press popup / edit key label path
+        let resolvedEdit = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: true
+        )
+        expect(resolvedEdit.font.fontName == "KeyTaoIcons", "edit bubble/popup '\(raw)' must resolve to KeyTaoIcons font")
+        if raw.contains("✂") || raw == "✁" || raw == "✄" {
+            expect(resolvedEdit.text == "\u{2702}", "cut sign '\(raw)' must normalize to U+2702")
+        }
+
+        // Typed emoji/symbol entry path (NOT hint/slot, NOT edit action) stays system font
+        let typedEntry = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            raw,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: false
+        )
+        expect(typedEntry.font.fontName != "KeyTaoIcons", "typed entry '\(raw)' must keep system font")
+        expect(typedEntry.text == raw, "typed entry '\(raw)' must preserve original text")
+    }
+
+    // Rule 4: words stay words even on edit actions
+    for word in ["全选", "复制", "剪切", "粘贴"] {
+        let resolved = KeyTaoIOSKeyboardView.resolvedEditTextAndFont(
+            word,
+            baseFont: baseFont,
+            isHintOrSlot: false,
+            isEditAction: true
+        )
+        expect(resolved.font.fontName != "KeyTaoIcons", "edit word '\(word)' must keep text font")
+        expect(resolved.text == word, "edit word '\(word)' must stay intact")
+    }
+
+    // Rule 3: toolbar buttons for the 6 edit actions show icons with icon width & Chinese VoiceOver labels;
+    // own labels and other edit actions keep their words.
+    var tbCfg = config
+    tbCfg.keyboardHeightDp = 238
+    tbCfg.candidateBarHeightDp = 50
+    tbCfg.toolbarButtons = [
+        KeyTaoToolbarButtonSpec(id: "tb_undo", label: "", action: .edit("undo")),
+        KeyTaoToolbarButtonSpec(id: "tb_redo", label: "", action: .edit("redo")),
+        KeyTaoToolbarButtonSpec(id: "tb_selectAll", label: "", action: .edit("selectAll")),
+        KeyTaoToolbarButtonSpec(id: "tb_copy", label: "", action: .edit("copy")),
+        KeyTaoToolbarButtonSpec(id: "tb_cut", label: "", action: .edit("cut")),
+        KeyTaoToolbarButtonSpec(id: "tb_paste", label: "", action: .edit("paste")),
+    ]
+    let tbKb = KeyTaoIOSKeyboardView(engine: engine, config: tbCfg, theme: theme, state: .empty)
+    tbKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    tbKb.layoutSubviews()
+    let tbElems = (tbKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let expectedLabels = ["撤销", "重做", "全选", "复制", "剪切", "粘贴"]
+    var widths: [CGFloat] = []
+    for label in expectedLabels {
+        guard let btn = tbElems.first(where: { $0.accessibilityLabel == label && $0.accessibilityFrameInContainerSpace.minY < 50 }) else {
+            fail("expected toolbar edit button with VoiceOver label '\(label)'")
+        }
+        widths.append(btn.accessibilityFrameInContainerSpace.width)
+    }
+    for w in widths {
+        expectNear(w, widths[0], "all six edit toolbar icon buttons must share the same icon key width")
+    }
+
+    // Own label keeps its word (wider than icon button); other edit action keeps its word.
+    var customLabelCfg = config
+    customLabelCfg.toolbarButtons = [
+        KeyTaoToolbarButtonSpec(id: "tb_undo", label: "", action: .edit("undo")),
+        KeyTaoToolbarButtonSpec(id: "tb_custom_paste", label: "自定粘贴", action: .edit("paste")),
+        KeyTaoToolbarButtonSpec(id: "tb_home", label: "", action: .edit("lineStart")),
+    ]
+    let customKb = KeyTaoIOSKeyboardView(engine: engine, config: customLabelCfg, theme: theme, state: .empty)
+    customKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    customKb.layoutSubviews()
+    let customElems = (customKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    guard let undoBtn = customElems.first(where: { $0.accessibilityLabel == "撤销" }),
+          let ownLabelBtn = customElems.first(where: { $0.accessibilityLabel == "自定粘贴" }),
+          let homeBtn = customElems.first(where: { $0.accessibilityLabel == "行首" }) else {
+        fail("expected undo, custom paste, and lineStart toolbar buttons")
+    }
+    expect(ownLabelBtn.accessibilityFrameInContainerSpace.width > undoBtn.accessibilityFrameInContainerSpace.width + 5,
+           "button with own label must keep its word width instead of collapsing to icon width")
+    expect(homeBtn.accessibilityFrameInContainerSpace.width >= undoBtn.accessibilityFrameInContainerSpace.width,
+           "other edit action keeps word label")
+}
+
 print("PASS: RimeSwitchPanelTests")

@@ -110,13 +110,39 @@ if let bundled {
     expect(keys["c"]?.asciiAlternates?.dropFirst().first?.value, ":", "bundled c second asciiAlternate value")
 }
 
-// Edit hints ☑ ✂ ❐ ▣ use KeyTaoIcons and map to real glyphs in keytao_icons.ttf.
-for hint in ["☑", "✂", "❐", "▣"] {
-    expect(KeyTaoEditHintGlyphs.usesIconFont(hint), true, "edit hint \(hint) uses KeyTaoIcons")
+// Section G: Edit hints ☑ ✂ ❐ ▣ (including VS15/VS16 and cut look-alikes ✁ ✄) use KeyTaoIcons.
+for (raw, canonical) in [
+    ("☑", "\u{2611}"),
+    ("☑\u{FE0E}", "\u{2611}"),
+    ("☑️", "\u{2611}"),
+    ("✂", "\u{2702}"),
+    ("✂\u{FE0E}", "\u{2702}"),
+    ("✂️", "\u{2702}"),
+    ("✁", "\u{2702}"),
+    ("✄", "\u{2702}"),
+    ("✄\u{FE0F}", "\u{2702}"),
+    ("❐", "\u{2750}"),
+    ("❐\u{FE0F}", "\u{2750}"),
+    ("▣", "\u{25A3}"),
+    ("▣\u{FE0F}", "\u{25A3}"),
+] {
+    expect(KeyTaoEditHintGlyphs.usesIconFont(raw), true, "edit hint \(raw) uses KeyTaoIcons")
+    expect(KeyTaoEditHintGlyphs.iconGlyph(for: raw), canonical, "edit hint \(raw) normalizes to canonical icon glyph")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: true, isEditAction: false), canonical, "hint/slot path maps \(raw)")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: false, isEditAction: true), canonical, "edit-action label/bubble/popup path maps \(raw)")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: raw, isHintOrSlot: false, isEditAction: false), nil, "typed emoji/symbol entry \(raw) stays system font")
 }
-for hint in ["#", "1", "@", "全选", ""] {
+for hint in ["#", "1", "@", "全选", "复制", "剪切", "粘贴", ""] {
     expect(KeyTaoEditHintGlyphs.usesIconFont(hint), false, "plain hint \(hint) keeps text font")
+    expect(KeyTaoEditHintGlyphs.resolvedGlyph(for: hint, isHintOrSlot: false, isEditAction: true), nil, "word \(hint) stays text even on edit action")
 }
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "selectAll"), "\u{2611}", "toolbar selectAll uses U+2611")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "copy"), "\u{2750}", "toolbar copy uses U+2750")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "cut"), "\u{2702}", "toolbar cut uses U+2702")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "paste"), "\u{f089}", "toolbar paste uses clipboard-text U+F089")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "undo"), "\u{eb77}", "toolbar undo uses arrow-back-up U+EB77")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "redo"), "\u{eb78}", "toolbar redo uses arrow-forward-up U+EB78")
+expect(KeyTaoEditHintGlyphs.toolbarIconGlyph(forEditAction: "lineStart"), nil, "other edit actions keep text")
 let iconFontURL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -131,6 +157,9 @@ if let descriptor = descriptors.first {
         ("✂", 0x2702),
         ("❐", 0x2750),
         ("▣", 0x25A3),
+        ("clipboard-text", 0xF089),
+        ("arrow-back-up", 0xEB77),
+        ("arrow-forward-up", 0xEB78),
         ("alphabet-chinese", 0xF8C5),
         ("alphabet-latin", 0xF1E1),
     ] {
