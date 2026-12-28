@@ -105,8 +105,10 @@ pub(crate) const API_BASE: &'static str = match option_env!("KEYTAO_DEV_API_BASE
     None => "https://keytao.rea.ink",
 };
 
+pub(crate) const CLOUD_PREDICTION_AUTH: &str = "cloud-prediction-auth.json";
+
 pub(crate) fn sync_prediction_auth(root: &Path, token: Option<&str>) {
-    let path = root.join("cloud-prediction-auth.json");
+    let path = root.join(CLOUD_PREDICTION_AUTH);
     let write = |token| -> Result<(), CoreError> {
         let mut temporary = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(
