@@ -1,0 +1,4 @@
+SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group
+
+Model card: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
+Model license: https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md

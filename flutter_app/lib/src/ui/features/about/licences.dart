@@ -132,6 +132,15 @@ bundledLicences = [
       _read(['opencc-LICENSE']),
     ]),
   ),
+  (
+    'SenseVoice / ggml',
+    'MIT',
+    () => Future.wait([
+      _read(['sensevoice-model-NOTICE'], 'SenseVoiceSmall Model'),
+      _read(['sensevoice-LICENSE'], 'SenseVoice / FunASR · MIT'),
+      _read(['ggml-LICENSE'], 'ggml · MIT'),
+    ]),
+  ),
 ];
 
 Future<void> showLicence(
