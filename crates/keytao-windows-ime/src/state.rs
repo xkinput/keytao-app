@@ -533,6 +533,12 @@ impl TsfState {
         }
     }
 
+    /// Marks `context` as the one in use, so a test key is not a focus change.
+    #[cfg(test)]
+    pub(crate) fn adopt_input_context(&mut self, context: &ITfContext) {
+        self.input_context_source = Some(context.clone());
+    }
+
     pub(crate) fn engine_ready(&self) -> bool {
         self.session.is_some()
             && self.private_engine == self.input_context.uses_private_runtime()

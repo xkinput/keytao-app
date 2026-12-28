@@ -921,6 +921,7 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
             let (state, sink) = state_and_sink(ime);
             {
                 let mut st = state.borrow_mut();
+                st.adopt_input_context(&context);
                 st.runtime = Some(backend.clone());
                 st.session = Some(EngineHandle {
                     schema_id: "keytao".into(),
@@ -964,6 +965,7 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
         let (state, sink) = state_and_sink(english);
         {
             let mut st = state.borrow_mut();
+            st.adopt_input_context(&context);
             st.runtime = Some(backend.clone());
             st.session = Some(EngineHandle {
                 schema_id: "keytao".into(),
