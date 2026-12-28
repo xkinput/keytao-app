@@ -927,13 +927,12 @@ impl ImeBackend for RimeBackend {
                             set_session_option(&self.session, name, index == selected);
                         }
                     }
-                    continue;
                 }
+                // Never leave a radio group with zero options on when the file
+                // names no option of this group as enabled.
+                continue;
             }
-            for name in switch.name.iter().chain(switch.options.iter()) {
-                if name.is_empty() {
-                    continue;
-                }
+            if let Some(name) = switch.name.as_deref().filter(|name| !name.is_empty()) {
                 if let Some(&enabled) = request.options.get(name) {
                     set_session_option(&self.session, name, enabled);
                 }

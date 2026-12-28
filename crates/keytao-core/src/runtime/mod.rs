@@ -950,10 +950,13 @@ impl ImeRuntime {
                         if deployment_in_progress(&dirs.user) {
                             return Err("Rime deployment is busy".into());
                         }
+                        let publish_live = session.policy.current() == InputContextPolicy::default()
+                            && session.context_ascii_mode.load(Ordering::Acquire) == 0;
                         ImeRuntimeSession::rebuild_engine(
                             &mut inner,
                             &dirs.user,
                             &session.pending,
+                            publish_live,
                         )?;
                         drop(rime);
                         changed.push(session.clone());
@@ -1156,7 +1159,7 @@ impl ImeRuntime {
                     engine.apply_ascii_mode(false);
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-                if self.0.ime_host {
+                let can_publish_live = if self.0.ime_host {
                     let mut global = lock_ignore_poison(&PROCESS_RIME.global_input);
                     let global = global_input::GlobalInput::get(
                         &mut global,
@@ -1173,7 +1176,12 @@ impl ImeRuntime {
                         schemas.clone(),
                     );
                     global.apply(engine.as_ref(), &schema_root)?;
-                }
+                    global.live_publishable
+                } else {
+                    false
+                };
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let can_publish_live = self.0.ime_host;
                 english_mode.configure_with_keys(
                     mode,
                     switch_key,
@@ -1188,7 +1196,7 @@ impl ImeRuntime {
                         Some(engine.as_ref()),
                         request.as_ref(),
                     )?;
-                } else if self.0.ime_host && !libjd {
+                } else if can_publish_live && !libjd {
                     let live = global_input::InputState::read(engine.as_ref());
                     PROCESS_RIME.publish_live_switches(&dirs.user, &schema_root, &live);
                 }

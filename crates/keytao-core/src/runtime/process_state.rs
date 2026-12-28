@@ -169,6 +169,7 @@ impl ProcessRimeState {
                     let before = global_input::InputState::read(engine);
                     engine.apply_switch_request(request, false)?;
                     global.publish(&before, &global_input::InputState::read(engine));
+                    global.live_publishable = true;
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 engine.apply_switch_request(request, false)?;
@@ -182,7 +183,7 @@ impl ProcessRimeState {
             if !inner.ime_host || inner.user_data_dir != root {
                 continue;
             }
-            ImeRuntimeSession::rebuild_engine(&mut inner, root, &session.pending)?;
+            ImeRuntimeSession::rebuild_engine(&mut inner, root, &session.pending, false)?;
             let ImeRuntimeSessionInner {
                 engine,
                 applied_input_version,

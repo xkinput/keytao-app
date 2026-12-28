@@ -228,17 +228,20 @@ fn applied_request_does_not_override_later_session_choices_on_rebuild() {
         .unwrap();
     session.select_candidate_on_page(index).unwrap();
     assert!(session.get_option("mars"));
+    // Recording the F4 choice advances and acknowledges generation 2 so later
+    // reloads keep the newer F4 choice instead of replaying generation 1.
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
     let fresh = runtime.create_session().unwrap();
     assert!(fresh.get_option("mars"));
     runtime.reload_without_deploy().unwrap();
     assert!(session.get_option("mars"));
     assert!(fresh.get_option("mars"));
-    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 1);
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
     set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "mars", 0).unwrap();
     runtime.reload().unwrap();
     assert!(!session.get_option("mars"));
     assert!(!fresh.get_option("mars"));
-    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
+    assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 3);
     drop(session);
     drop(fresh);
     std::fs::remove_dir_all(dir).unwrap();
@@ -376,7 +379,9 @@ fn reset_requests_are_defaults_after_schema_and_english_mode_changes() {
         session.current_schema().unwrap().id,
         smoke_fixture::SCHEMA_ID
     );
-    assert!(!session.get_option("mars"));
+    // After temporary English the snapshot has the last word; apply_reset_switch_request
+    // must not overwrite mars=true with the older App value.
+    assert!(session.get_option("mars"));
     assert_eq!(schema_switch_applied_generation(&dir).unwrap(), 2);
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
@@ -850,5 +855,310 @@ fn panel_switch_never_records_ascii_mode_in_request_file() {
         user_yaml.contains("ascii_mode: true"),
         "librime save_options should still record ascii_mode in user.yaml: {user_yaml}"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn panel_switch_carry_forward_preserves_other_schema_reset_options() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-carry-other-schema", false, |dir| {
+        let a_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&a_path).unwrap();
+        let a_schema = base.replace(
+            "engine:\n",
+            "  - name: only_a_opt\n    reset: 0\n    states: [关A, 开A]\nengine:\n",
+        );
+        std::fs::write(&a_path, &a_schema).unwrap();
+        let b_schema = base
+            .replace(smoke_fixture::SCHEMA_ID, "schema_b")
+            .replace("KeyTao Smoke", "Schema B")
+            .replace(
+                "engine:\n",
+                "  - name: only_b_opt\n    reset: 0\n    states: [关B, 开B]\nengine:\n",
+            );
+        std::fs::write(dir.join("schema_b.schema.yaml"), b_schema).unwrap();
+        std::fs::write(
+            dir.join("schema_b.dict.yaml"),
+            std::fs::read_to_string(dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID)))
+                .unwrap()
+                .replace(smoke_fixture::SCHEMA_ID, "schema_b"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: schema_b\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+    });
+
+    // Enable only_a_opt on Scheme A via panel.
+    let session = runtime.create_session().unwrap();
+    session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    session
+        .set_schema_switch_options(&[("only_a_opt".into(), true)])
+        .unwrap();
+    assert!(session.get_option("only_a_opt"));
+    session.select_schema("schema_b").unwrap();
+    drop(session);
+
+    // Reopen keyboard (fresh session on Scheme B) and tap only_b_opt.
+    let reopened = runtime.create_session().unwrap();
+    assert_eq!(reopened.current_schema().unwrap().id, "schema_b");
+    reopened
+        .set_schema_switch_options(&[("only_b_opt".into(), true)])
+        .unwrap();
+    let req = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(
+        req.options.get("only_a_opt"),
+        Some(&true),
+        "tapping a switch on Scheme B must not wipe Scheme A's saved option: {req:?}"
+    );
+    assert_eq!(req.options.get("only_b_opt"), Some(&true));
+
+    // Returning to Scheme A preserves only_a_opt=true.
+    reopened.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    assert!(reopened.get_option("only_a_opt"));
+
+    drop(reopened);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_option_names_across_schemas_never_leave_zero_radio_options_enabled() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-shared-radio-no-zero", false, |dir| {
+        let a_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&a_path).unwrap();
+        let a_schema = base.replace(
+            "engine:\n",
+            "  - options: [s2s, s2t]\n    reset: 1\n    states: [简体, 繁体]\nengine:\n",
+        );
+        std::fs::write(&a_path, &a_schema).unwrap();
+        let b_schema = base
+            .replace(smoke_fixture::SCHEMA_ID, "schema_b")
+            .replace("KeyTao Smoke", "Schema B")
+            .replace(
+                "engine:\n",
+                "  - options: [s2s, s2t, s2hk]\n    reset: 2\n    states: [简体, 繁体, 港繁]\nengine:\n",
+            );
+        std::fs::write(dir.join("schema_b.schema.yaml"), b_schema).unwrap();
+        std::fs::write(
+            dir.join("schema_b.dict.yaml"),
+            std::fs::read_to_string(dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID)))
+                .unwrap()
+                .replace(smoke_fixture::SCHEMA_ID, "schema_b"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: schema_b\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+    });
+
+    // Scheme B selects s2hk, recording {s2s: false, s2t: false, s2hk: true}.
+    let session = runtime.create_session().unwrap();
+    session.select_schema("schema_b").unwrap();
+    session
+        .set_schema_switch_options(&[
+            ("s2s".into(), false),
+            ("s2t".into(), false),
+            ("s2hk".into(), true),
+        ])
+        .unwrap();
+
+    // Switching to Scheme A (which only has [s2s, s2t], reset: 1) must NOT clear
+    // both options to false; its reset value (s2t=true) must stand.
+    session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    assert!(
+        session.get_option("s2s") || session.get_option("s2t"),
+        "Scheme A radio group must never have zero options enabled"
+    );
+    assert!(session.get_option("s2t"));
+    assert!(!session.get_option("s2s"));
+
+    drop(session);
+    // App reading Scheme A with no live session must also see reset: 1 (s2t).
+    let _ = std::fs::remove_file(dir.join(".keytao-live-switches.json"));
+    let switches = list_schema_switches(&dir).unwrap();
+    assert_eq!(switch(&switches, "s2s").value, 1);
+
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn f4_choice_overrides_older_app_request_and_temp_english_keeps_snapshot() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-f4-and-temp-en", false, |dir| {
+        let default = std::fs::read_to_string(dir.join("default.yaml")).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            format!("{default}menu:\n  page_size: 20\n"),
+        )
+        .unwrap();
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let patched = base.replace(
+            "engine:\n",
+            concat!(
+                "  - options: [raw_input, tone_display, full_pinyin]\n",
+                "    reset: 2\n",
+                "    states: [原编码, 有声调, 无声调]\n",
+                "engine:\n",
+            ),
+        );
+        std::fs::write(&path, &patched).unwrap();
+        std::fs::write(
+            dir.join("easy_en.schema.yaml"),
+            patched
+                .replace(
+                    &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                    "schema_id: easy_en",
+                )
+                .replace("KeyTao Smoke", "Easy English"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: easy_en\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("keytao-ime.json"), br#"{"englishMode":"schema"}"#).unwrap();
+    });
+
+    // App chooses raw_input (index 0) in reset:2 group.
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "raw_input", 0).unwrap();
+    let first = runtime.create_session().unwrap();
+    let second = runtime.create_session().unwrap();
+    assert!(first.get_option("raw_input"));
+    assert!(!first.get_option("tone_display"));
+
+    // User chooses tone_display via native F4 menu in session 1.
+    let menu = first.process_key_result(0xffc1, 0).unwrap();
+    let idx = menu
+        .state
+        .candidates
+        .iter()
+        .position(|c| c.text.contains("有声调"))
+        .unwrap_or_else(|| panic!("missing 有声调 in {:?}", menu.state.candidates));
+    first.select_candidate_on_page(idx).unwrap();
+    assert!(first.get_option("tone_display"));
+    assert!(!first.get_option("raw_input"));
+
+    // Request file now reflects F4's tone_display, and session 2 picks it up with no loop.
+    let req = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(req.options.get("tone_display"), Some(&true));
+    assert_eq!(req.options.get("raw_input"), Some(&false));
+    let gen_after_f4 = req.generation;
+    assert!(second.get_option("tone_display"));
+    assert_eq!(read_schema_switch_request(&dir).unwrap().generation, gen_after_f4);
+
+    // Even a non-recorded in-session toggle (e.g. scheme hotkey) survives temporary English!
+    first.set_option("tone_display", false);
+    first.set_option("full_pinyin", true);
+    first.set_english_mode(true).unwrap();
+    assert_eq!(first.current_schema().unwrap().id, "easy_en");
+    first.set_english_mode(false).unwrap();
+    assert_eq!(first.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(
+        first.get_option("full_pinyin"),
+        "temporary English return must keep snapshot instead of replaying older request"
+    );
+    assert!(!first.get_option("tone_display"));
+
+    drop((first, second));
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_window_toggle_never_leaks_live_switches_on_rebuild_or_new_session() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_mars_reset("switch-private-no-leak", false);
+    let session = runtime.create_session().unwrap();
+    assert!(!session.get_option("mars"));
+    assert_eq!(switch(&list_schema_switches(&dir).unwrap(), "mars").value, 0);
+
+    // Toggle mars=true inside a private window (learning=false).
+    session
+        .set_input_policy(keytao_core::InputContextPolicy::private())
+        .unwrap();
+    session.set_option("mars", true).unwrap();
+    assert!(session.get_option("mars"));
+    assert_eq!(switch(&list_schema_switches(&dir).unwrap(), "mars").value, 0);
+
+    // Rebuilding the engine (reload + prewarm) must not publish private-window mars=true.
+    runtime.reload_without_deploy().unwrap();
+    runtime.prewarm(Some(&session)).unwrap();
+    assert_eq!(
+        switch(&list_schema_switches(&dir).unwrap(), "mars").value,
+        0,
+        "rebuild_engine leaked private-window toggle to live switches"
+    );
+
+    // Creating a new session must also not publish private-window mars=true.
+    let other = runtime.create_session().unwrap();
+    assert_eq!(
+        switch(&list_schema_switches(&dir).unwrap(), "mars").value,
+        0,
+        "create_session leaked private-window toggle to live switches"
+    );
+
+    drop((session, other));
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn panel_switch_ignores_unknown_options_and_shows_single_state_toggles() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-unknown-and-single-state", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let schema = std::fs::read_to_string(&path).unwrap();
+        let extra = "  - name: one_label_toggle\n    states: [仅一态]\nengine:\n";
+        std::fs::write(&path, schema.replace("engine:\n", extra)).unwrap();
+    });
+    let session = runtime.create_session().unwrap();
+
+    // Single-state toggle is shown (matching librime has_state_label(option, 0))
+    // and can be switched between 0 and 1 via App API.
+    let switches = list_schema_switches(&dir).unwrap();
+    let one = switch(&switches, "one_label_toggle");
+    assert_eq!(one.states, vec!["仅一态"]);
+    assert_eq!(one.value, 0);
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "one_label_toggle", 1).unwrap();
+    assert!(session.get_option("one_label_toggle"));
+
+    // Unknown/foreign option names passed to set_schema_switch_options must be
+    // ignored and must never be written to .keytao-schema-switches.json.
+    let huge = "x".repeat(4096);
+    assert!(session
+        .set_schema_switch_options(&[(huge.clone(), true)])
+        .is_none());
+    let req = read_schema_switch_request(&dir).unwrap();
+    assert!(!req.options.contains_key(&huge));
+
+    // Mixed valid + unknown options: unknown is ignored, valid is applied.
+    session
+        .set_schema_switch_options(&[(huge.clone(), true), ("mars".into(), true)])
+        .unwrap();
+    assert!(session.get_option("mars"));
+    let req = read_schema_switch_request(&dir).unwrap();
+    assert_eq!(req.options.get("mars"), Some(&true));
+    assert!(!req.options.contains_key(&huge));
+
+    drop(session);
+    runtime.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

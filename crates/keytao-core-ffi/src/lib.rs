@@ -2180,16 +2180,7 @@ pub extern "C" fn keytao_session_set_switch_options_json(
 ) -> *mut c_char {
     session_json("keytao_session_set_switch_options_json", session, |s| {
         let raw = c_string_arg(options_json, "options_json").ok()?;
-        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let pairs: Vec<(String, bool)> = value
-            .as_array()?
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.get("name")?.as_str()?.to_owned();
-                let enabled = entry.get("enabled")?.as_bool()?;
-                Some((name, enabled))
-            })
-            .collect();
+        let pairs = keytao_core::parse_switch_option_updates_json(&raw)?;
         s.set_schema_switch_options(&pairs)
             .map(|state| state_json(state, false))
     })
@@ -3342,6 +3333,96 @@ light:
         assert!(updated["liveTranslate"].is_null());
         assert!(updated["livePolish"].is_null());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_switch_options_json_rejects_malformed_empty_overlong_and_unknown() {
+        let dir =
+            std::env::temp_dir().join(format!("keytao-ffi-switch-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            "config_version: \"1\"\nschema_list:\n  - schema: keytao_ffi_smoke\nswitcher:\n  hotkeys: [F4]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao_ffi_smoke\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_smoke.schema.yaml"),
+            concat!(
+                "schema:\n  schema_id: keytao_ffi_smoke\n  name: FFI Smoke\n",
+                "switches:\n",
+                "  - options: [s2s, s2t]\n    reset: 0\n    states: [简, 繁]\n",
+                "engine:\n  translators:\n    - table_translator\n",
+                "translator:\n  dictionary: keytao_ffi_smoke\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_smoke.dict.yaml"),
+            "---\nname: keytao_ffi_smoke\nversion: \"1\"\nsort: by_weight\n...\n好\ta\n",
+        )
+        .unwrap();
+
+        let runtime = keytao_core::ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+            .with_ime_host();
+        runtime.init().unwrap();
+        let session = Box::into_raw(Box::new(runtime.create_session().unwrap())).cast::<c_void>();
+
+        let call = |json: &str| {
+            let c = CString::new(json).unwrap();
+            let ptr = keytao_session_set_switch_options_json(session, c.as_ptr());
+            let was_null = ptr.is_null();
+            if !ptr.is_null() {
+                unsafe { keytao_free_string(ptr) };
+            }
+            !was_null
+        };
+
+        // Empty list returns null and changes nothing.
+        assert!(!call("[]"));
+        // Malformed mixed-type array must be all-or-nothing: returns null, s2s stays true.
+        assert!(!call(
+            r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":"not_a_bool"}]"#
+        ));
+        let s_ref = unsafe { &*(session as *const keytao_core::ImeRuntimeSession) };
+        assert!(s_ref.get_option("s2s"));
+        assert!(!s_ref.get_option("s2t"));
+
+        // More than 64 elements returns null and changes nothing.
+        let over_64 = serde_json::Value::Array(
+            (0..65)
+                .map(|_| serde_json::json!({"name": "s2t", "enabled": true}))
+                .collect(),
+        )
+        .to_string();
+        assert!(!call(&over_64));
+        assert!(!s_ref.get_option("s2t"));
+
+        // Huge unknown option name is ignored and never reaches the request file.
+        let huge_unknown = "z".repeat(4096);
+        let unknown_json =
+            serde_json::json!([{"name": huge_unknown, "enabled": true}]).to_string();
+        assert!(!call(&unknown_json));
+        assert!(!keytao_core::read_schema_switch_request(&dir)
+            .unwrap()
+            .options
+            .contains_key(&huge_unknown));
+
+        // Valid update succeeds.
+        assert!(call(
+            r#"[{"name":"s2s","enabled":false},{"name":"s2t","enabled":true}]"#
+        ));
+        assert!(!s_ref.get_option("s2s"));
+        assert!(s_ref.get_option("s2t"));
+
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -349,6 +349,26 @@ pub(crate) fn setup_switch_config(control_root: &Path, dirs: &RuntimeDirs) -> Re
     setup_resolved_runtime(control_root, dirs, DeployProcess::InProcess)
 }
 
+fn switch_request_option(
+    switches: &[SchemaSwitch],
+    request: &SchemaSwitchRequest,
+    name: &str,
+) -> Option<bool> {
+    let radio_group = switches
+        .iter()
+        .find(|switch| !switch.options.is_empty() && switch.options.iter().any(|opt| opt == name));
+    if let Some(group) = radio_group {
+        let has_selected = group
+            .options
+            .iter()
+            .any(|opt| !opt.is_empty() && request.options.get(opt) == Some(&true));
+        if !has_selected {
+            return None;
+        }
+    }
+    request.options.get(name).copied()
+}
+
 pub(crate) fn list_switch_settings(
     control_root: &Path,
     dirs: &RuntimeDirs,
@@ -365,23 +385,27 @@ pub(crate) fn list_switch_settings(
     let request = schema_switch_request::read_at(user_dir)?;
     let live = schema_switch_request::live_state(control_root, dirs, schema_id, request.generation);
     let pending = request.generation > schema_switch_applied_generation(user_dir)?;
-    Ok(visible_switch_settings(
+    let raw_switches = read_schema_switches_locked(schema_id);
+    Ok(visible_switch_entries(
         schema_id,
-        read_schema_switches_locked(schema_id),
+        &raw_switches,
         |name, has_reset| {
             if let Some(value) = live.as_ref().and_then(|state| state.option(name)) {
                 return Some(value);
             }
             if has_reset {
-                request.options.get(name).copied()
+                switch_request_option(&raw_switches, &request, name)
             } else {
                 pending
-                    .then(|| request.options.get(name).copied())
+                    .then(|| switch_request_option(&raw_switches, &request, name))
                     .flatten()
                     .or_else(|| user.get("var")?.get("option")?.get(name)?.as_bool())
             }
         },
-    ))
+    )
+    .into_iter()
+    .map(|(_, setting)| setting)
+    .collect())
 }
 
 pub(crate) fn set_switch_setting(
@@ -410,10 +434,10 @@ pub(crate) fn set_switch_setting(
             return Some(value);
         }
         if has_reset {
-            previous.options.get(name).copied()
+            switch_request_option(&raw_switches, &previous, name)
         } else {
             pending
-                .then(|| previous.options.get(name).copied())
+                .then(|| switch_request_option(&raw_switches, &previous, name))
                 .flatten()
                 .or_else(|| user.get("var")?.get("option")?.get(name)?.as_bool())
         }
@@ -422,22 +446,7 @@ pub(crate) fn set_switch_setting(
         .iter()
         .find(|(_, switch)| switch.name == switch_name)
         .ok_or("Rime switch is unavailable")?;
-    if value >= switch.states.len() {
-        return Err("Rime switch value is out of range".into());
-    }
-    let values: Vec<(String, bool)> = if switch.options.is_empty() {
-        vec![(switch.name.clone(), value != 0)]
-    } else {
-        let selected = &switch.options[value];
-        let mut pairs: Vec<(String, bool)> = raw_switches[*raw_index]
-            .options
-            .iter()
-            .filter(|name| !name.is_empty() && *name != selected)
-            .map(|name| (name.clone(), false))
-            .collect();
-        pairs.push((selected.clone(), true));
-        pairs
-    };
+    let values = crate::switch_option_updates(&raw_switches[*raw_index], switch, value)?;
     // Do not replay an old App preference over a newer F4 change to another switch.
     let carry_forward = previous
         .options

@@ -261,4 +261,30 @@ void main() {
       expect(controller.saved, ['hint_off:4', 's2s:3']);
     },
   );
+
+  testWidgets('renders single-state toggle as a switch and toggles 0 <-> 1', (
+    tester,
+  ) async {
+    final controller = _SwitchController(BridgePlatform.ios, const [
+      SchemaSwitchDto(
+        schemaId: 'wanxiang',
+        name: 'one_label_toggle',
+        states: ['仅一态'],
+        value: 0,
+        options: [],
+      ),
+    ]);
+    addTearDown(controller.dispose);
+    await _pumpSwitches(
+      tester,
+      controller,
+      width: 390,
+      brightness: Brightness.light,
+    );
+    expect(find.text('仅一态'), findsOneWidget);
+    expect(find.byType(AppSwitch), findsOneWidget);
+    await tester.tap(find.byType(AppSwitch));
+    await settle(tester);
+    expect(controller.saved, ['one_label_toggle:1']);
+  });
 }

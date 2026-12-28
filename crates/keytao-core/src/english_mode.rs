@@ -539,6 +539,7 @@ pub(crate) struct EnglishModeController {
     schemas: Vec<SchemaInfo>,
     chinese_schema: Option<String>,
     chinese_options: BTreeMap<String, bool>,
+    last_switch_restored_snapshot: bool,
 }
 
 impl EnglishModeController {
@@ -684,11 +685,16 @@ impl EnglishModeController {
         Ok(())
     }
 
+    pub(crate) fn take_restored_snapshot(&mut self) -> bool {
+        std::mem::take(&mut self.last_switch_restored_snapshot)
+    }
+
     pub fn switch(
         &mut self,
         engine: &dyn EnglishBackend,
         english: bool,
     ) -> Result<ImeState, String> {
+        self.last_switch_restored_snapshot = false;
         let current = engine
             .current_schema()
             .ok_or("Rime current schema is unavailable")?;
@@ -749,6 +755,7 @@ impl EnglishModeController {
                     engine.set_option(name, *enabled);
                 }
             }
+            self.last_switch_restored_snapshot = true;
         }
         Ok(engine.set_ascii_mode(false))
     }

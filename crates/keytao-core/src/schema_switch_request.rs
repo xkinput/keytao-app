@@ -210,28 +210,29 @@ fn filter_panel_updates(updates: &[(String, bool)]) -> Vec<(String, bool)> {
 fn read_panel_carry_forward(
     before: &SchemaSwitchRequest,
     applied: u64,
-    mut read_option: impl FnMut(&str) -> bool,
+    mut read_option: impl FnMut(&str) -> Option<bool>,
 ) -> Option<Vec<(String, bool)>> {
     (before.generation <= applied).then(|| {
         before
             .options
-            .keys()
-            .filter(|name| !name.is_empty() && name.as_str() != "ascii_mode")
-            .map(|name| (name.clone(), read_option(name)))
+            .iter()
+            .filter(|(name, _)| !name.is_empty() && name.as_str() != "ascii_mode")
+            .map(|(name, &previous)| (name.clone(), read_option(name).unwrap_or(previous)))
             .collect()
     })
 }
 
-/// Record options toggled from a mobile switch panel.
+/// Record options toggled from a mobile switch panel or F4 menu.
 ///
-/// Leaves `ascii_mode` out of both tapped and carried options, preserves any
-/// pending request (including one written concurrently by another process),
-/// and acknowledges only a generation known to contain exclusively this
-/// engine's applied state.
+/// Leaves `ascii_mode` out of both tapped and carried options, reads only active
+/// scheme options from the engine while preserving other schemas' entries as-is,
+/// preserves any pending request (including one written concurrently by another
+/// process), and acknowledges only a generation known to contain exclusively
+/// this engine's applied state.
 pub(crate) fn record_panel_options(
     root: &Path,
     updates: &[(String, bool)],
-    read_option: impl FnMut(&str) -> bool,
+    read_option: impl FnMut(&str) -> Option<bool>,
 ) -> Result<bool, String> {
     let updates = filter_panel_updates(updates);
     if updates.is_empty() {
@@ -331,7 +332,7 @@ impl ProcessSwitchState {
         &mut self,
         root: &Path,
         updates: &[(String, bool)],
-        read_option: impl FnMut(&str) -> bool,
+        read_option: impl FnMut(&str) -> Option<bool>,
     ) -> Result<bool, String> {
         let updates = filter_panel_updates(updates);
         if updates.is_empty() {
@@ -669,7 +670,7 @@ mod tests {
                     br#"{"generation":2,"options":{"mars":false},"schema_id":"second"}"#,
                 )
                 .unwrap();
-                true
+                Some(true)
             })
             .unwrap();
         assert!(!acknowledged);
@@ -690,7 +691,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join(SCHEMA_SWITCH_REQUEST_FILE),
-            br#"{"generation":1,"options":{"ascii_mode":true,"mars":true},"schema_id":"first"}"#,
+            br#"{"generation":1,"options":{"ascii_mode":true,"mars":true,"other_schema_opt":true},"schema_id":"first"}"#,
         )
         .unwrap();
         let mut process = ProcessSwitchState::default();
@@ -703,19 +704,26 @@ mod tests {
         assert!(!acknowledged);
         assert_eq!(read_at(&root).unwrap().generation, 1);
 
-        // Non-pending tap drops ascii_mode from carried + tapped options, clears applied
-        // schema_id, and acknowledges its own generation.
+        // Non-pending tap drops ascii_mode from carried + tapped options, preserves
+        // options belonging to other schemas when read_option returns None, clears
+        // applied schema_id, and acknowledges its own generation.
         let acknowledged = process
-            .record_panel_options(&root, &[("ascii_mode".into(), true), ("s2t".into(), true)], |name| {
-                assert_eq!(name, "mars");
-                false
-            })
+            .record_panel_options(
+                &root,
+                &[("ascii_mode".into(), true), ("s2t".into(), true)],
+                |name| match name {
+                    "mars" => Some(false),
+                    "other_schema_opt" => None,
+                    other => panic!("unexpected option {other}"),
+                },
+            )
             .unwrap();
         assert!(acknowledged);
         let saved = read_at(&root).unwrap();
         assert_eq!(saved.generation, 2);
         assert_eq!(saved.schema_id, None);
         assert_eq!(saved.options.get("mars"), Some(&false));
+        assert_eq!(saved.options.get("other_schema_opt"), Some(&true));
         assert_eq!(saved.options.get("s2t"), Some(&true));
         assert!(!saved.options.contains_key("ascii_mode"));
         assert!(process.pending(&root).unwrap().is_none());
@@ -741,6 +749,51 @@ mod tests {
         assert_eq!(pending.schema_id.as_deref(), Some("second"));
         assert_eq!(pending.options.get("mars"), Some(&true));
         assert_eq!(pending.options.get("s2hk"), Some(&true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_processes_apply_f4_recording_once_without_loop_or_lost_request() {
+        let root = std::env::temp_dir().join(format!("keytao-two-proc-f4-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut proc_a = ProcessSwitchState::default();
+        let mut proc_b = ProcessSwitchState::default();
+        assert!(proc_a.pending(&root).unwrap().is_none());
+        assert!(proc_b.pending(&root).unwrap().is_none());
+
+        // Process A records an F4 toggle -> acknowledged in A, delivered once to B.
+        assert!(proc_a
+            .record_panel_options(&root, &[("tone_display".into(), true)], |_| None)
+            .unwrap());
+        assert!(proc_a.pending(&root).unwrap().is_none());
+        let seen_by_b = proc_b.pending(&root).unwrap().unwrap();
+        assert_eq!(seen_by_b.generation, 1);
+        assert_eq!(seen_by_b.options.get("tone_display"), Some(&true));
+        proc_b.acknowledge(&root, seen_by_b.generation).unwrap();
+        // Neither process sees any further pending request (no ping-pong loop).
+        assert!(proc_a.pending(&root).unwrap().is_none());
+        assert!(proc_b.pending(&root).unwrap().is_none());
+        assert_eq!(read_at(&root).unwrap().generation, 1);
+
+        // App writes a pending schema+option request (gen 2); before A applies it,
+        // A records an F4 toggle -> gen 3 keeps schema_id and stays pending in A & B.
+        std::fs::write(
+            root.join(SCHEMA_SWITCH_REQUEST_FILE),
+            br#"{"generation":2,"options":{"mars":false},"schema_id":"other"}"#,
+        )
+        .unwrap();
+        assert!(!proc_a
+            .record_panel_options(&root, &[("s2t".into(), true)], |_| {
+                panic!("must not overwrite pending App request")
+            })
+            .unwrap());
+        let pending_a = proc_a.pending(&root).unwrap().unwrap();
+        let pending_b = proc_b.pending(&root).unwrap().unwrap();
+        assert_eq!(pending_a, pending_b);
+        assert_eq!(pending_a.generation, 3);
+        assert_eq!(pending_a.schema_id.as_deref(), Some("other"));
+        assert_eq!(pending_a.options.get("mars"), Some(&false));
+        assert_eq!(pending_a.options.get("s2t"), Some(&true));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

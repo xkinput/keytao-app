@@ -41,11 +41,15 @@ class SchemaSwitchesSection extends StatelessWidget {
           )
         else
           for (final entry in c.schemaSwitches)
-            if (entry.options.isEmpty && entry.states.length >= 2)
+            if (entry.options.isEmpty && entry.states.isNotEmpty)
               SettingTile(
-                label: entry.states[1],
+                label: entry.states.length >= 2
+                    ? entry.states[1]
+                    : entry.states[0],
                 control: AppSwitch(
-                  label: entry.states[1],
+                  label: entry.states.length >= 2
+                      ? entry.states[1]
+                      : entry.states[0],
                   value: entry.value == 1,
                   onChanged: c.busy
                       ? null

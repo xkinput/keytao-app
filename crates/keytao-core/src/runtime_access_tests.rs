@@ -1826,7 +1826,7 @@ fn panel_switch_tap_preserves_pending_app_request_until_applied() {
     let primary_path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
     let primary = std::fs::read_to_string(&primary_path).unwrap().replace(
         "engine:\n",
-        "  - name: mars\n    reset: 1\n    states: [普通, 火星文]\nengine:\n",
+        "  - name: mars\n    reset: 1\n    states: [普通, 火星文]\n  - name: full_shape\n    reset: 0\n    states: [半角, 全角]\nengine:\n",
     );
     std::fs::write(&primary_path, &primary).unwrap();
     let other_id = "other_schema";
@@ -1898,4 +1898,119 @@ fn panel_switch_tap_preserves_pending_app_request_until_applied() {
     runtime.shutdown().unwrap();
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning() {
+    let Some((runtime, root)) =
+        native_fixture("f4_package_menu_clears_unlabelled_radio_options_and_records_when_learning")
+    else {
+        return;
+    };
+    runtime.shutdown().unwrap();
+    std::fs::create_dir_all(root.join("runtime")).unwrap();
+    std::fs::write(
+        root.join(RuntimeDirs::MIGRATION_MARKER),
+        br#"{"version":1,"runtime_package":"first"}"#,
+    )
+    .unwrap();
+    let shared = crate::package_store::root(&root).join("cloud/first/files");
+    smoke_fixture::write(&shared).unwrap();
+    std::fs::write(
+        shared.join("default.yaml"),
+        format!(
+            "config_version: '1'\nswitcher:\n  caption: Schemas\n  hotkeys: [F4]\nmenu:\n  page_size: 20\nschema_list:\n  - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    let schema_path = shared.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+    let schema = std::fs::read_to_string(&schema_path).unwrap().replace(
+        "engine:\n",
+        concat!(
+            "  - options: [s2s, s2t, s2hk, s2tw]\n",
+            "    reset: 3\n",
+            "    states: [简体, 通繁, 港繁]\n",
+            "engine:\n",
+        ),
+    );
+    std::fs::write(&schema_path, schema).unwrap();
+    let user = root.join("runtime/first");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("default.custom.yaml"),
+        format!(
+            "patch:\n  schema_list:\n    - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    isolated_deploy::deploy_packages(
+        &root,
+        &root,
+        None,
+        &[isolated_deploy::PackageDeployTarget {
+            package_key: "first".into(),
+            package_name: "first".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }],
+        |_| {},
+    )
+    .unwrap();
+    runtime.switch_package("first").unwrap();
+    runtime.init_without_deploy().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    assert!(session.get_option("s2tw"));
+    assert!(!session.get_option("s2t"));
+
+    // Open KeyTao's F4 package menu, unfold switches, and choose 通繁 (s2t).
+    let pick_unfolded = |target: &str| {
+        let menu = session.process_key_result(key_policy::XK_F4, 0).unwrap();
+        assert!(menu.state.is_package_switcher(), "{:?}", menu.state);
+        let fold_idx = menu
+            .state
+            .candidates
+            .iter()
+            .position(|c| c.text.contains("／"))
+            .expect("folded switches entry");
+        let mut page = session.select_candidate_on_page(fold_idx).unwrap();
+        loop {
+            if let Some(idx) = page.candidates.iter().position(|c| c.text.starts_with(target)) {
+                session.select_candidate_on_page(idx).unwrap();
+                return;
+            }
+            assert!(!page.is_last_page, "missing {target} in {:?}", page.candidates);
+            page = session.change_page(false).unwrap();
+        }
+    };
+    pick_unfolded("通繁");
+
+    // Unlabelled sibling s2tw MUST be turned off when s2t is chosen.
+    assert!(session.get_option("s2t"));
+    assert!(!session.get_option("s2tw"));
+    assert!(!session.get_option("s2s"));
+    assert!(!session.get_option("s2hk"));
+
+    // Normal context F4 choice is recorded in schema_switch_request.
+    let req = read_schema_switch_request(&root).unwrap();
+    assert_eq!(req.options.get("s2t"), Some(&true));
+    assert_eq!(req.options.get("s2tw"), Some(&false));
+
+    // Private window F4 choice must NOT write to schema_switch_request.
+    let gen_before_private = req.generation;
+    session
+        .set_input_policy(InputContextPolicy::private())
+        .unwrap();
+    pick_unfolded("港繁");
+    assert!(session.get_option("s2hk"));
+    let req_after_private = read_schema_switch_request(&root).unwrap();
+    assert_eq!(req_after_private.generation, gen_before_private);
+    assert_eq!(req_after_private.options.get("s2t"), Some(&true));
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(root);
 }

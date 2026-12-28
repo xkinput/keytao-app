@@ -462,7 +462,6 @@ pub(crate) enum Decision {
     },
     ToggleSwitch {
         name: String,
-        options: Vec<String>,
         next_value: usize,
     },
     Pass,
@@ -482,7 +481,6 @@ enum Entry {
     },
     Switch {
         name: String,
-        options: Vec<String>,
         next_value: usize,
         text: String,
     },
@@ -689,28 +687,35 @@ impl Menu {
         let mut labels = Vec::new();
         for switch in active_switches {
             if switch.states.is_empty()
-                || switch.value >= switch.states.len()
-                || (switch.options.is_empty() && switch.states.len() < 2)
+                || (!switch.options.is_empty() && switch.value >= switch.states.len())
             {
                 continue;
             }
-            labels.push(switch.states[switch.value].clone());
             if switch.options.is_empty() {
-                let next_value = (switch.value + 1) % switch.states.len();
+                let current_label = switch
+                    .states
+                    .get(switch.value)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !current_label.is_empty() {
+                    labels.push(current_label.to_owned());
+                }
+                let next_value = usize::from(switch.value == 0);
+                let next_label = switch
+                    .states
+                    .get(next_value)
+                    .map(String::as_str)
+                    .unwrap_or("");
                 switches.push(Entry::Switch {
                     name: switch.name,
-                    options: switch.options,
                     next_value,
-                    text: format!(
-                        "{} → {}",
-                        switch.states[switch.value], switch.states[next_value]
-                    ),
+                    text: format!("{current_label} → {next_label}"),
                 });
             } else {
+                labels.push(switch.states[switch.value].clone());
                 for (next_value, label) in switch.states.into_iter().enumerate() {
                     switches.push(Entry::Switch {
                         name: switch.name.clone(),
-                        options: switch.options.clone(),
                         next_value,
                         text: if next_value == switch.value {
                             format!("{label} ✓")
@@ -825,12 +830,10 @@ impl Menu {
             },
             Some(Entry::Switch {
                 name,
-                options,
                 next_value,
                 ..
             }) => Decision::ToggleSwitch {
                 name: name.clone(),
-                options: options.clone(),
                 next_value: *next_value,
             },
             _ => Decision::Stay,
@@ -1042,7 +1045,6 @@ mod tests {
             menu.key(XK_RETURN, 0),
             Decision::ToggleSwitch {
                 name: "ascii_mode".into(),
-                options: Vec::new(),
                 next_value: 1,
             }
         );
@@ -1080,7 +1082,6 @@ mod tests {
             menu.select(1),
             Decision::ToggleSwitch {
                 name: "ascii_mode".into(),
-                options: Vec::new(),
                 next_value: 0,
             }
         );
