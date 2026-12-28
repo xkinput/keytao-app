@@ -1267,6 +1267,9 @@ mod tests {
         let ui_lock = Arc::new(Mutex::new(()));
         let entered_cb = Arc::new(AtomicBool::new(false));
 
+        // Main thread locks ui_lock BEFORE spawning worker so the callback is guaranteed to block.
+        let ui_guard = ui_lock.lock().unwrap();
+
         let shared_w = Arc::clone(&shared);
         let ui_w = Arc::clone(&ui_lock);
         let entered_w = Arc::clone(&entered_cb);
@@ -1290,8 +1293,6 @@ mod tests {
             worker_tid: worker.thread().id(),
         };
 
-        // Main thread holds ui_lock while worker enters the callback and blocks on ui_lock.
-        let ui_guard = ui_lock.lock().unwrap();
         let wait0 = Instant::now();
         while !entered_cb.load(Ordering::Acquire) {
             assert!(wait0.elapsed() < Duration::from_secs(2));
