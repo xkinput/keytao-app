@@ -20,6 +20,11 @@ pub const MAX_FACES_PER_FILE: u32 = 128;
 pub const MAX_TABLES_PER_FACE: u16 = 256;
 pub const MAX_NAME_TABLE_BYTES: u32 = 1024 * 1024;
 pub const MAX_FAMILY_NAME_CHARS: usize = 100;
+/// Maximum byte length of a single family `name` record before decoding
+/// (at most 4 bytes per Unicode scalar value in UTF-16).
+pub const MAX_FAMILY_NAME_RECORD_BYTES: usize = MAX_FAMILY_NAME_CHARS * 4;
+/// Maximum family `name` records kept per `name` table in file order.
+pub const MAX_FAMILY_NAME_RECORDS_PER_TABLE: usize = 1024;
 /// Maximum distinct family names kept per face (largest observed across real
 /// fonts on this computer: 32). Names above this bound are ignored so a hostile
 /// `name` table cannot grow memory or CPU while keeping the font usable.
@@ -624,10 +629,10 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
         if name_id != NAME_ID_FAMILY && name_id != NAME_ID_TYPOGRAPHIC_FAMILY {
             continue;
         }
-        let platform_id = u16::from_be_bytes([data[base], data[base + 1]]);
-        let encoding_id = u16::from_be_bytes([data[base + 2], data[base + 3]]);
-        let language_id = u16::from_be_bytes([data[base + 4], data[base + 5]]);
         let length = u16::from_be_bytes([data[base + 8], data[base + 9]]) as usize;
+        if length > MAX_FAMILY_NAME_RECORD_BYTES {
+            continue;
+        }
         let offset = u16::from_be_bytes([data[base + 10], data[base + 11]]) as usize;
         let Some(start) = string_offset.checked_add(offset) else {
             continue;
@@ -638,6 +643,9 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
         if end > data.len() {
             continue;
         }
+        let platform_id = u16::from_be_bytes([data[base], data[base + 1]]);
+        let encoding_id = u16::from_be_bytes([data[base + 2], data[base + 3]]);
+        let language_id = u16::from_be_bytes([data[base + 4], data[base + 5]]);
         records.push(NameRecord {
             platform_id,
             encoding_id,
@@ -645,6 +653,9 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
             name_id,
             raw: &data[start..end],
         });
+        if records.len() >= MAX_FAMILY_NAME_RECORDS_PER_TABLE {
+            break;
+        }
     }
 
     let collect_target = |target_id: u16| -> Vec<String> {
@@ -756,6 +767,145 @@ fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn build_valid_head_table() -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&SFNT_HEAD_MAGIC.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head
+    }
+
+    fn build_overlapping_name_table(record_count: u16, record_len: u16) -> Vec<u8> {
+        let mut table = Vec::with_capacity(6 + (record_count as usize) * 12);
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&record_count.to_be_bytes());
+        // string_offset = 6 points right into the NameRecord array so all
+        // records overlap the table itself without growing the file size.
+        table.extend_from_slice(&6u16.to_be_bytes());
+        for _ in 0..record_count {
+            table.extend_from_slice(&PLATFORM_WINDOWS.to_be_bytes());
+            table.extend_from_slice(&1u16.to_be_bytes());
+            table.extend_from_slice(&WIN_LANG_EN_US.to_be_bytes());
+            table.extend_from_slice(&NAME_ID_FAMILY.to_be_bytes());
+            table.extend_from_slice(&record_len.to_be_bytes());
+            table.extend_from_slice(&0u16.to_be_bytes());
+        }
+        table
+    }
+
+    fn pack_single_face_ttf(name_table: &[u8]) -> Vec<u8> {
+        let head = build_valid_head_table();
+        let mut ttf = Vec::with_capacity(128 + name_table.len());
+        ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttf.extend_from_slice(&2u16.to_be_bytes());
+        ttf.extend_from_slice(&32u16.to_be_bytes());
+        ttf.extend_from_slice(&1u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        let dir_start = ttf.len();
+        ttf.resize(dir_start + 32, 0);
+
+        let head_off = ttf.len() as u32;
+        ttf.extend_from_slice(&head);
+        while ttf.len() % 4 != 0 {
+            ttf.push(0);
+        }
+
+        let name_off = ttf.len() as u32;
+        ttf.extend_from_slice(name_table);
+        while ttf.len() % 4 != 0 {
+            ttf.push(0);
+        }
+
+        ttf[dir_start..dir_start + 4].copy_from_slice(b"head");
+        ttf[dir_start + 8..dir_start + 12].copy_from_slice(&head_off.to_be_bytes());
+        ttf[dir_start + 12..dir_start + 16].copy_from_slice(&(head.len() as u32).to_be_bytes());
+
+        ttf[dir_start + 16..dir_start + 20].copy_from_slice(b"name");
+        ttf[dir_start + 24..dir_start + 28].copy_from_slice(&name_off.to_be_bytes());
+        ttf[dir_start + 28..dir_start + 32]
+            .copy_from_slice(&(name_table.len() as u32).to_be_bytes());
+        ttf
+    }
+
+    fn pack_ttc_varying_name_lengths(base_name_table: &[u8], num_faces: usize) -> Vec<u8> {
+        let head = build_valid_head_table();
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&(num_faces as u32).to_be_bytes());
+        let offsets_pos = ttc.len();
+        ttc.resize(offsets_pos + num_faces * 4, 0);
+
+        let mut dir_starts = Vec::with_capacity(num_faces);
+        for i in 0..num_faces {
+            let face_off = ttc.len() as u32;
+            ttc[offsets_pos + i * 4..offsets_pos + (i + 1) * 4]
+                .copy_from_slice(&face_off.to_be_bytes());
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&2u16.to_be_bytes());
+            ttc.extend_from_slice(&32u16.to_be_bytes());
+            ttc.extend_from_slice(&1u16.to_be_bytes());
+            ttc.extend_from_slice(&0u16.to_be_bytes());
+            dir_starts.push(ttc.len());
+            ttc.resize(ttc.len() + 32, 0);
+        }
+
+        let head_off = ttc.len() as u32;
+        ttc.extend_from_slice(&head);
+        while ttc.len() % 4 != 0 {
+            ttc.push(0);
+        }
+
+        let name_off = ttc.len() as u32;
+        let base_len = base_name_table.len() as u32;
+        ttc.extend_from_slice(base_name_table);
+        ttc.resize(ttc.len() + num_faces.saturating_sub(1) * 4, 0);
+        while ttc.len() % 4 != 0 {
+            ttc.push(0);
+        }
+
+        for (face_idx, &dir) in dir_starts.iter().enumerate() {
+            ttc[dir..dir + 4].copy_from_slice(b"head");
+            ttc[dir + 8..dir + 12].copy_from_slice(&head_off.to_be_bytes());
+            ttc[dir + 12..dir + 16].copy_from_slice(&(head.len() as u32).to_be_bytes());
+
+            let name_len = base_len + (face_idx as u32) * 4;
+            ttc[dir + 16..dir + 20].copy_from_slice(b"name");
+            ttc[dir + 24..dir + 28].copy_from_slice(&name_off.to_be_bytes());
+            ttc[dir + 28..dir + 32].copy_from_slice(&name_len.to_be_bytes());
+        }
+        ttc
+    }
+
+    fn build_custom_name_table(records: &[(u16, u16, u16, u16, &str)]) -> Vec<u8> {
+        let mut string_data = Vec::new();
+        let mut entries = Vec::with_capacity(records.len());
+        for &(platform_id, encoding_id, language_id, name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((platform_id, encoding_id, language_id, name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (platform_id, encoding_id, language_id, name_id, len, offset) in entries {
+            table.extend_from_slice(&platform_id.to_be_bytes());
+            table.extend_from_slice(&encoding_id.to_be_bytes());
+            table.extend_from_slice(&language_id.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
 
     fn build_multi_name_table(names: &[String]) -> Vec<u8> {
         let mut string_data = Vec::new();
@@ -902,5 +1052,85 @@ mod tests {
         assert_eq!(sanitize_family_name("Line\nBreak"), None);
         assert_eq!(sanitize_family_name("Tab\tName"), None);
         assert_eq!(sanitize_family_name("Comma, Name"), None);
+    }
+
+    #[test]
+    fn overlapping_single_face_name_records_do_not_hang() {
+        let name_table = build_overlapping_name_table(65_534, 65_534);
+        let ttf = pack_single_face_ttf(&name_table);
+
+        let started = Instant::now();
+        let result = parse_font_metadata_from_bytes(&ttf);
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(FontMetadataError::NoUsableFamilyName));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "single-face overlapping name records took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn overlapping_128_face_ttc_name_records_do_not_hang() {
+        let name_table = build_overlapping_name_table(65_534, 65_534);
+        let ttc = pack_ttc_varying_name_lengths(&name_table, 128);
+
+        let started = Instant::now();
+        let result = parse_font_metadata_from_bytes(&ttc);
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(FontMetadataError::NoUsableFamilyName));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "128-face TTC overlapping name records took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn font_with_300_valid_name_records_keeps_its_names() {
+        let legacy_names: Vec<String> = (0..200).map(|i| format!("LegacyFam{i:03}")).collect();
+        let typo_names: Vec<String> = (0..98).map(|i| format!("TypoAlias{i:03}")).collect();
+        let mut entries: Vec<(u16, u16, u16, u16, &str)> = Vec::with_capacity(300);
+        for name in &legacy_names {
+            entries.push((PLATFORM_WINDOWS, 1, 0x0407, NAME_ID_FAMILY, name.as_str()));
+        }
+        for name in &typo_names {
+            entries.push((
+                PLATFORM_WINDOWS,
+                1,
+                0x0407,
+                NAME_ID_TYPOGRAPHIC_FAMILY,
+                name.as_str(),
+            ));
+        }
+        entries.push((
+            PLATFORM_WINDOWS,
+            1,
+            WIN_LANG_EN_US,
+            NAME_ID_TYPOGRAPHIC_FAMILY,
+            "Primary300",
+        ));
+        entries.push((
+            PLATFORM_WINDOWS,
+            1,
+            WIN_LANG_ZH_CN,
+            NAME_ID_TYPOGRAPHIC_FAMILY,
+            "三百记录字体",
+        ));
+        assert_eq!(entries.len(), 300);
+
+        let name_table = build_custom_name_table(&entries);
+        let ttf = pack_single_face_ttf(&name_table);
+        let parsed =
+            parse_font_metadata_from_bytes(&ttf).expect("font with 300 valid records must parse");
+        assert_eq!(parsed.faces.len(), 1);
+        let names = &parsed.faces[0].names;
+        assert_eq!(names.primary_family, "Primary300");
+        assert_eq!(names.display_name, "三百记录字体");
+        assert_eq!(names.families.len(), 100);
+        assert_eq!(names.families[0], "Primary300");
+        assert!(names.families.iter().any(|n| n == "TypoAlias000"));
+        assert!(names.families.iter().any(|n| n == "TypoAlias097"));
+        assert!(names.families.iter().any(|n| n == "三百记录字体"));
     }
 }
