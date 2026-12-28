@@ -1130,7 +1130,7 @@ fn private_window_panel_choice_is_visible_to_app_and_survives_restart() {
 }
 
 #[test]
-fn app_and_panel_switches_during_temporary_english_survive_return_to_chinese() {
+fn panel_switches_during_temporary_english_survive_return_to_chinese() {
     let _serialized = serialized();
     let (runtime, dir) = fixture_with_config("switch-during-temp-en", false, |dir| {
         let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
@@ -1172,34 +1172,10 @@ fn app_and_panel_switches_during_temporary_english_survive_return_to_chinese() {
     let session = runtime.create_session().unwrap();
     assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
     assert!(session.get_option("full_pinyin"));
-    assert!(!session.get_option("raw_input"));
+    assert!(!session.get_option("tone_display"));
     assert!(!session.get_option("full_shape"));
 
-    // Enter temporary English (easy_en).
-    session.set_english_mode(true).unwrap();
-    assert_eq!(session.current_schema().unwrap().id, "easy_en");
-
-    // Choose a reset radio option (raw_input) and full_shape in the App during temporary English.
-    set_schema_switch(&dir, "easy_en", "raw_input", 0).unwrap();
-    set_schema_switch(&dir, "easy_en", "full_shape", 1).unwrap();
-    // Apply while still in easy_en.
-    assert!(session.get_option("raw_input"));
-    assert!(session.get_option("full_shape"));
-
-    // Return to Chinese: both App choices made during temporary English must survive!
-    session.set_english_mode(false).unwrap();
-    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
-    assert!(
-        session.get_option("raw_input"),
-        "radio option with reset chosen in App during temporary English must survive return"
-    );
-    assert!(!session.get_option("full_pinyin"));
-    assert!(
-        session.get_option("full_shape"),
-        "full_shape chosen in App during temporary English must survive return"
-    );
-
-    // Also test a panel choice made during temporary English.
+    // Panel choice made during temporary English updates the snapshot and survives return.
     session.set_english_mode(true).unwrap();
     assert_eq!(session.current_schema().unwrap().id, "easy_en");
     session
@@ -1207,7 +1183,7 @@ fn app_and_panel_switches_during_temporary_english_survive_return_to_chinese() {
             ("raw_input".into(), false),
             ("tone_display".into(), true),
             ("full_pinyin".into(), false),
-            ("full_shape".into(), false),
+            ("full_shape".into(), true),
         ])
         .unwrap();
     session.set_english_mode(false).unwrap();
@@ -1216,8 +1192,8 @@ fn app_and_panel_switches_during_temporary_english_survive_return_to_chinese() {
         session.get_option("tone_display"),
         "panel radio choice made during temporary English must survive return"
     );
-    assert!(!session.get_option("raw_input"));
-    assert!(!session.get_option("full_shape"));
+    assert!(!session.get_option("full_pinyin"));
+    assert!(session.get_option("full_shape"));
 
     drop(session);
     runtime.shutdown().unwrap();
@@ -1293,6 +1269,165 @@ fn panel_switch_ignores_unknown_options_and_shows_single_state_toggles() {
     let req = read_schema_switch_request(&dir).unwrap();
     assert_eq!(req.options.get("mars"), Some(&true));
     assert!(!req.options.contains_key(&huge));
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn app_switch_during_temp_english_does_not_revert_non_reset_chinese_choices() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-r3-f1-temp-en", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let patched = base.replace(
+            "engine:\n",
+            concat!(
+                "  - options: [s2s, s2t, s2hk]\n",
+                "    states: [简体, 通繁, 港繁]\n",
+                "  - name: char_priority\n",
+                "    states: [词组先, 单字先]\n",
+                "  - name: full_shape\n",
+                "    states: [半角, 全角]\n",
+                "engine:\n",
+            ),
+        );
+        std::fs::write(&path, &patched).unwrap();
+        std::fs::write(
+            dir.join("easy_en.schema.yaml"),
+            base.replace(
+                &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                "schema_id: easy_en",
+            )
+            .replace("KeyTao Smoke", "Easy English")
+            .replace(
+                "engine:\n",
+                "  - name: full_shape\n    states: [半角, 全角]\nengine:\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: easy_en\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("keytao-ime.json"), br#"{"englishMode":"schema"}"#).unwrap();
+    });
+
+    // Earlier App set non-reset s2t and char_priority=true.
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "s2s", 1).unwrap();
+    set_schema_switch(&dir, smoke_fixture::SCHEMA_ID, "char_priority", 1).unwrap();
+    let session = runtime.create_session().unwrap();
+    assert!(session.get_option("s2t"));
+    assert!(session.get_option("char_priority"));
+
+    // User later changed them in Chinese (e.g. librime F4 / hotkey) to s2hk and char_priority=false.
+    session.set_option("s2t", false);
+    session.set_option("s2hk", true);
+    session.set_option("char_priority", false);
+    assert!(session.get_option("s2hk"));
+    assert!(!session.get_option("char_priority"));
+
+    // Enter temporary English, toggle unrelated full_shape=true in App, and return to Chinese.
+    session.set_english_mode(true).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, "easy_en");
+    set_schema_switch(&dir, "easy_en", "full_shape", 1).unwrap();
+    assert!(session.get_option("full_shape"));
+    session.set_english_mode(false).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(
+        session.get_option("s2hk"),
+        "non-reset radio s2hk must not revert to stale App s2t"
+    );
+    assert!(!session.get_option("s2t"));
+    assert!(
+        !session.get_option("char_priority"),
+        "non-reset char_priority=false must not revert to stale App char_priority=true"
+    );
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cross_schema_request_during_temp_english_never_leaves_zero_radio_options_on() {
+    let _serialized = serialized();
+    let (runtime, dir) = fixture_with_config("switch-r3-f2-zero-radio", false, |dir| {
+        let path = dir.join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let a_schema = base.replace(
+            "engine:\n",
+            concat!(
+                "  - options: [s2s, s2t]\n",
+                "    states: [简体, 繁体]\n",
+                "  - name: full_shape\n",
+                "    states: [半角, 全角]\n",
+                "engine:\n",
+            ),
+        );
+        std::fs::write(&path, &a_schema).unwrap();
+        let b_schema = base
+            .replace(
+                &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                "schema_id: schema_b",
+            )
+            .replace("KeyTao Smoke", "Schema B")
+            .replace(
+                "engine:\n",
+                "  - options: [s2s, s2t, s2hk]\n    states: [简体, 繁体, 港繁]\nengine:\n",
+            );
+        std::fs::write(dir.join("schema_b.schema.yaml"), b_schema).unwrap();
+        std::fs::write(
+            dir.join("easy_en.schema.yaml"),
+            base.replace(
+                &format!("schema_id: {}", smoke_fixture::SCHEMA_ID),
+                "schema_id: easy_en",
+            )
+            .replace("KeyTao Smoke", "Easy English")
+            .replace(
+                "engine:\n",
+                "  - name: full_shape\n    states: [半角, 全角]\nengine:\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            format!(
+                "patch:\n  schema_list:\n    - schema: {}\n    - schema: schema_b\n    - schema: easy_en\n",
+                smoke_fixture::SCHEMA_ID
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("keytao-ime.json"), br#"{"englishMode":"schema"}"#).unwrap();
+    });
+
+    // Scheme B wrote {s2s: false, s2t: false, s2hk: true} to .keytao-schema-switches.json.
+    let session = runtime.create_session().unwrap();
+    session.select_schema("schema_b").unwrap();
+    set_schema_switch(&dir, "schema_b", "s2s", 2).unwrap();
+    assert!(session.get_option("s2hk"));
+    session.select_schema(smoke_fixture::SCHEMA_ID).unwrap();
+    session.set_option("s2s", true);
+    session.set_option("s2t", false);
+    assert!(session.get_option("s2s"));
+
+    // Enter temporary English, toggle unrelated full_shape=true in App, and return to Scheme A.
+    session.set_english_mode(true).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, "easy_en");
+    set_schema_switch(&dir, "easy_en", "full_shape", 1).unwrap();
+    assert!(session.get_option("full_shape"));
+    session.set_english_mode(false).unwrap();
+    assert_eq!(session.current_schema().unwrap().id, smoke_fixture::SCHEMA_ID);
+    assert!(
+        session.get_option("s2s"),
+        "Scheme A [s2s, s2t] must keep s2s=true instead of leaving zero options on"
+    );
+    assert!(!session.get_option("s2t"));
 
     drop(session);
     runtime.shutdown().unwrap();
