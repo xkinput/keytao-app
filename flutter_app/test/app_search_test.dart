@@ -106,6 +106,8 @@ void main() {
       expect(matchesSearch('按键弧度', const ['按键圆角']), isTrue);
       expect(matchesSearch('大小', const ['候选字号']), isTrue);
       expect(matchesSearch('缝隙', const ['按键间距']), isTrue);
+      expect(matchesSearch('垂直间距', const ['行间距']), isTrue);
+      expect(matchesSearch('水平间距', const ['列间距']), isTrue);
       expect(matchesSearch('ASCII', const ['英文模式', 'ascii 英文方案']), isTrue);
       expect(matchesSearch('easy english', const ['Easy English']), isTrue);
 

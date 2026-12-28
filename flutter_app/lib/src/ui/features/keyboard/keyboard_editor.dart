@@ -446,24 +446,26 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
             ? null
             : wide
             ? problemBanner
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: AppSpace.s16,
+            : Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: AppSpace.s8,
+                runSpacing: AppSpace.s8,
                 children: [
-                  ?problemBanner,
-                  Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: AppSpace.s8,
-                    runSpacing: AppSpace.s8,
-                    children: [
-                      modes,
-                      if (draft != null || _summary != null) _state(),
-                    ],
-                  ),
+                  modes,
+                  if (draft != null || _summary != null) _state(),
                 ],
               ),
-        sticky: wide || _failed ? null : stage,
+        sticky: wide || _failed
+            ? null
+            : problemBanner == null
+            ? stage
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s12,
+                children: [problemBanner!, stage],
+              ),
         children: [
           if (_failed)
             AppCard(

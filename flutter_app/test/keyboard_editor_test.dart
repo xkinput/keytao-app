@@ -808,4 +808,46 @@ void main() {
       await _done(tester);
     },
   );
+
+  testWidgets('edits key side blanks and lists row gap before column gap', (
+    tester,
+  ) async {
+    final c = await _open(tester, size: _wide, platform: BridgePlatform.macOs);
+    expect(byKey('key-gap-left'), findsOneWidget);
+    expect(byKey('key-gap-right'), findsOneWidget);
+    expect(
+      tester.getTopLeft(byKey('key-gap-left')).dy,
+      greaterThan(tester.getTopLeft(byKey('key-weight')).dy),
+    );
+    expect(
+      tester.getTopLeft(byKey('key-gap-right')).dy,
+      greaterThan(tester.getTopLeft(byKey('key-gap-left')).dy),
+    );
+
+    tester.widget<AppSlider>(byKey('key-gap-left')).onChanged?.call(0.5);
+    tester.widget<AppSlider>(byKey('key-gap-right')).onChanged?.call(1.0);
+    await tester.pumpAndSettle();
+    await _save(tester);
+    final savedKey = c.saved.single.$2['rows'][0][0] as Map<String, dynamic>;
+    expect(savedKey['gapLeft'], 0.5);
+    expect(savedKey['gapRight'], 1.0);
+
+    // Setting back to 0 drops the field from the saved key.
+    tester.widget<AppSlider>(byKey('key-gap-left')).onChanged?.call(0.0);
+    await tester.pumpAndSettle();
+    await _save(tester);
+    final clearedKey = c.saved.last.$2['rows'][0][0] as Map<String, dynamic>;
+    expect(clearedKey.containsKey('gapLeft'), isFalse);
+    expect(clearedKey['gapRight'], 1.0);
+
+    // Switch to board geometry: 行间距 comes before 列间距.
+    await press(tester, find.text('整体布局').last);
+    expect(find.text('行间距'), findsOneWidget);
+    expect(find.text('列间距'), findsOneWidget);
+    expect(
+      tester.getTopLeft(byKey('board-verticalGap')).dy,
+      lessThan(tester.getTopLeft(byKey('board-horizontalGap')).dy),
+    );
+    await _done(tester);
+  });
 }

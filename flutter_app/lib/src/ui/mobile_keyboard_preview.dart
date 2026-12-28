@@ -236,6 +236,63 @@ class _KeyGlowPainter extends BoxPainter {
   }
 }
 
+/// Row geometry for a non-scrolling mobile keyboard layer (Contract A).
+@immutable
+class MobileKeyboardRowMetrics {
+  const MobileKeyboardRowMetrics({
+    required this.rowHeight,
+    required this.verticalGap,
+    required this.barInset,
+    required this.rowStart,
+  });
+
+  final double rowHeight;
+  final double verticalGap;
+  final double barInset;
+  final double rowStart;
+
+  double barItemHeight(double barHeight) =>
+      math.max(0.0, barHeight - 2 * barInset);
+}
+
+/// Computes row height, vertical gap, bar inset and first-row offset.
+MobileKeyboardRowMetrics computeMobileKeyboardRowMetrics({
+  required double keyboardHeight,
+  required double barHeight,
+  required int rows,
+  required double configuredGap,
+  required double minKeyHeight,
+}) {
+  final safeRows = math.max(1, rows);
+  final safeGap = math.max(0.0, configuredGap);
+  double barInsetFor(double gap) {
+    final maxInset = math.max(0.0, (barHeight - 30.0) / 2.0);
+    final minInset = math.min(4.0, maxInset);
+    return gap.clamp(minInset, maxInset);
+  }
+
+  var gap = safeGap;
+  var inset = barInsetFor(gap);
+  var start = math.max(0.0, gap - inset);
+  var rowHeight = (keyboardHeight - start - safeRows * gap) / safeRows;
+  if (rowHeight < minKeyHeight) {
+    final lower = math.min(2.0, safeGap);
+    gap = ((keyboardHeight - safeRows * minKeyHeight) / safeRows).clamp(
+      lower,
+      safeGap,
+    );
+    inset = barInsetFor(gap);
+    start = math.max(0.0, gap - inset);
+    rowHeight = (keyboardHeight - start - safeRows * gap) / safeRows;
+  }
+  return MobileKeyboardRowMetrics(
+    rowHeight: math.max(0.0, rowHeight),
+    verticalGap: gap,
+    barInset: inset,
+    rowStart: start,
+  );
+}
+
 class MobileKeyboardPreview extends StatelessWidget {
   const MobileKeyboardPreview({
     super.key,
@@ -567,7 +624,6 @@ class MobileKeyboardPreview extends StatelessWidget {
         (layout?['candidateBarHeight'] as num?)?.toDouble() ??
         50.0;
     var gapFloor = (layout?['verticalGap'] as num?)?.toDouble() ?? 6.0;
-    var maxKeyHeight = (layout?['maxKeyHeight'] as num?)?.toDouble() ?? 54.0;
     final baseRowCount =
         (layout?['rows'] as List?)?.length ?? _bundledRows.length;
     final asciiRowCount =
@@ -600,7 +656,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         160.0,
         android ? fittedBase.roundToDouble() : fittedBase,
       );
-      gapFloor = math.min(gapFloor, (fittedHeight - minimum) / (rowCount + 1));
+      gapFloor = math.min(gapFloor, (fittedHeight - minimum) / rowCount);
     }
     var configuredHeight = baseHeight * heightScale * numberFactor;
     if (compactLandscape && screen.height > 0) {
@@ -621,11 +677,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         final scale = fittedHeight / configuredHeight;
         gapFloor = math.min(
           gapFloor * scale,
-          (fittedHeight - minimum) / (rowCount + 1),
-        );
-        maxKeyHeight = math.max(
-          (ios ? 32.0 : 36.0) / heightScale,
-          maxKeyHeight * scale,
+          (fittedHeight - minimum) / rowCount,
         );
         configuredHeight = android
             ? (baseHeight * scale).roundToDouble() * heightScale * numberFactor
@@ -634,18 +686,17 @@ class MobileKeyboardPreview extends StatelessWidget {
     }
     final barHeight = showToolbar ? configuredBarHeight : 0.0;
     final outerInset = (layout?['outerInset'] as num?)?.toDouble() ?? 6.0;
-    final keyHeight = math.min(
-      maxKeyHeight * heightScale,
-      math.max(
-        ios && compactLandscape ? 32.0 : 36.0,
-        (configuredHeight - gapFloor * (rows.length + 1)) / rows.length,
-      ),
+    final rowMetrics = computeMobileKeyboardRowMetrics(
+      keyboardHeight: configuredHeight,
+      barHeight: configuredBarHeight,
+      rows: rows.length,
+      configuredGap: gapFloor,
+      minKeyHeight: ios && compactLandscape ? 32.0 : 36.0,
     );
-    final verticalGap = math.max(
-      gapFloor,
-      (configuredHeight - keyHeight * rows.length) / (rows.length + 1),
-    );
-    final rowStart = verticalGap;
+    final keyHeight = rowMetrics.rowHeight;
+    final verticalGap = rowMetrics.verticalGap;
+    final rowStart = rowMetrics.rowStart;
+    final barItemHeight = rowMetrics.barItemHeight(configuredBarHeight);
     final height = barHeight + configuredHeight;
     final fadeStart = barHeight + rowStart + keyHeight + verticalGap;
     final showFull = mobilePreview || editorPreview || fullHeight;
@@ -653,7 +704,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         ? height
         : math.min(height, fadeStart + keyHeight);
     double rowWeight(List<_PreviewKey> row) =>
-        row.fold(0.0, (weight, key) => weight + key.weight);
+        row.fold(0.0, (weight, key) => weight + key.spanWeight);
     final referenceRow = rows.reduce((a, b) {
       if (a.length != b.length) return a.length > b.length ? a : b;
       return rowWeight(a) >= rowWeight(b) ? a : b;
@@ -1566,12 +1617,13 @@ class MobileKeyboardPreview extends StatelessWidget {
     Rect keyRect(List<_PreviewKey> row, int index, int column) {
       final rowWidth = rowWidthFor(row, index);
       final unit = rowUnitWidth(row, rowWidth);
+      final spec = row[column];
       return Rect.fromLTWH(
         (width - rowWidth) / 2 +
-            unit * rowWeight(row.sublist(0, column)) +
+            unit * (rowWeight(row.sublist(0, column)) + spec.gapLeft) +
             horizontalGap * column,
         rowStart + index * (keyHeight + verticalGap) + insetY,
-        unit * row[column].weight,
+        unit * spec.weight,
         keyHeight,
       );
     }
@@ -1586,14 +1638,16 @@ class MobileKeyboardPreview extends StatelessWidget {
         children: [
           for (final (colIndex, spec) in row.indexed)
             Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: insetX,
-                vertical: insetY,
+              padding: EdgeInsets.only(
+                left: unitWidth * spec.gapLeft + insetX,
+                right: unitWidth * spec.gapRight + insetX,
+                top: insetY,
+                bottom: insetY,
               ),
               child: key(
                 spec,
-                width: unitWidth * spec.weight - 2 * insetX,
-                heightOverride: keyHeight - 2 * insetY,
+                width: math.max(0.0, unitWidth * spec.weight - 2 * insetX),
+                heightOverride: math.max(0.0, keyHeight - 2 * insetY),
                 accentSample: sampleAccent && spec.label == '，',
                 layerRow: layerRow,
                 layerCol: layerRow == null ? null : colIndex,
@@ -1650,19 +1704,21 @@ class MobileKeyboardPreview extends StatelessWidget {
         ];
         for (final (colIndex, spec) in row.indexed) {
           final w = unitWidth * spec.weight;
+          final placeW = unitWidth * spec.spanWeight;
+          final keyLeft = x + unitWidth * spec.gapLeft;
           final spanRows = math.min(spec.rowSpan, rows.length - rowIndex);
           final h = keyHeight * spanRows + verticalGap * (spanRows - 1);
           if (spec.stack.isEmpty && isPressed(spec)) {
-            raised.add(bubble(spec, Rect.fromLTWH(x, top + insetY, w, h)));
+            raised.add(bubble(spec, Rect.fromLTWH(keyLeft, top + insetY, w, h)));
           }
           positioned.add(
             Positioned(
-              left: x + insetX,
+              left: keyLeft + insetX,
               top: top + insetY,
               child: key(
                 spec,
-                width: w - 2 * insetX,
-                heightOverride: h - 2 * insetY,
+                width: math.max(0.0, w - 2 * insetX),
+                heightOverride: math.max(0.0, h - 2 * insetY),
                 accentSample: sampleAccent && spec.label == '，',
                 layerRow: layerRow,
                 layerCol: layerRow == null ? null : colIndex,
@@ -1670,9 +1726,9 @@ class MobileKeyboardPreview extends StatelessWidget {
             ),
           );
           if (spanRows > 1) {
-            nextSpans.add((weight: spec.weight, remaining: spanRows - 1));
+            nextSpans.add((weight: spec.spanWeight, remaining: spanRows - 1));
           }
-          x += w + horizontalGap;
+          x += placeW + horizontalGap;
         }
         activeSpans = nextSpans;
       }
@@ -1693,7 +1749,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       bool highlighted = false,
     }) => edit(
       Container(
-        height: math.min(34, barHeight - 12),
+        height: barItemHeight,
         alignment: Alignment.center,
         decoration: _KeySurfaceDecoration(
           color: _color(
@@ -1812,10 +1868,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         previewCandidates.asMap().keys.any(
           (index) => commentFor(index).trim().isNotEmpty,
         );
-    final candidateHeight = math.min(
-      alignStackedRow ? 44.8 : 38.0,
-      barHeight - 7.2,
-    );
+    final candidateHeight = barItemHeight;
     final commentFontSize =
         (candidateBar['commentFontSize'] as num?)?.toDouble() ??
         12 * candidateScale;
@@ -2660,6 +2713,8 @@ class _PreviewKey {
     this.icon,
     this.hasLongPressBinding = false,
     this.weight = 1,
+    this.gapLeft = 0,
+    this.gapRight = 0,
     this.accent = false,
     this.group,
     this.rowSpan = 1,
@@ -2693,6 +2748,8 @@ class _PreviewKey {
         (key['alternates'] as List?)?.isNotEmpty == true ||
         (key['asciiAlternates'] as List?)?.isNotEmpty == true,
     weight: math.max(0.25, (key['weight'] as num?)?.toDouble() ?? 1),
+    gapLeft: _parseGap(key['gapLeft']),
+    gapRight: _parseGap(key['gapRight']),
     accent: key['style'] == 'accent',
     group: key['group'] as String?,
     rowSpan: ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8),
@@ -2724,6 +2781,8 @@ class _PreviewKey {
   final String? icon;
   final bool hasLongPressBinding;
   final double weight;
+  final double gapLeft;
+  final double gapRight;
   final bool accent;
   final String? group;
   final int rowSpan;
@@ -2731,4 +2790,12 @@ class _PreviewKey {
   final List<Map<String, dynamic>> stack;
   final _PreviewSlots? slots;
   final _PreviewMnemonic? mnemonic;
+
+  double get spanWeight => gapLeft + weight + gapRight;
+
+  static double _parseGap(Object? raw) {
+    if (raw is! num) return 0;
+    final value = raw.toDouble();
+    return value.isFinite ? value.clamp(0.0, 3.0) : 0;
+  }
 }
