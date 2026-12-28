@@ -370,13 +370,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun isVoiceInputOffered(key: KeySpec): Boolean {
-        return !usesCategorizedSymbolKeyboard() && isSpaceKey(key) && KeytaoVoiceInput.isOffered(
+        return emojiSearchQuery == null && !usesCategorizedSymbolKeyboard() && isSpaceKey(key) && KeytaoVoiceInput.isOffered(
             recognitionAvailable = voiceRecognitionAvailable,
             privacyAllowed = voicePrivacyAllowed,
             hasComposition = hasActiveComposition(),
             hasConfiguredAction = key.longPress != null || key.asciiLongPress != null || !key.hint.isNullOrBlank() ||
                 key.alternates.isNotEmpty() || key.asciiAlternates.isNotEmpty(),
             permanentlyDenied = voicePermanentlyDenied,
+            searchActive = emojiSearchQuery != null,
         )
     }
 
@@ -9654,7 +9655,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             originKeyIndex = keyIndex,
             downX = x,
             downY = y,
-            cursorGesture = if (isSpaceKey(key.spec) && !hasActiveComposition()) {
+            cursorGesture = if (emojiSearchQuery == null && isSpaceKey(key.spec) && !hasActiveComposition()) {
                 CursorGestureTracker(
                     startX = x,
                     activationDistance = dp(KeytaoImeInteractionTuning.CURSOR_GESTURE_ACTIVATION_DP),

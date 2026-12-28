@@ -1,5 +1,7 @@
 package ink.rea.keytao_app
 
+import android.view.KeyEvent
+import android.view.inputmethod.InputConnection
 import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.floor
@@ -188,6 +190,132 @@ internal object KeytaoKeyPressLanguagePolicy {
     ): Boolean = chordComposer &&
         !isKeyPressEnglish(searchActive, searchEnglishMode, keyboardEnglishMode) &&
         allowsChordInput
+}
+
+/**
+ * Single host-InputConnection gate enforced while unified search is open.
+ * Every IME write/delete/selection/key/action targeting the host app passes
+ * through this gate so text is routed to the search query or dropped, never
+ * leaking into the host text field. Only [commitSearchResult] writes to the
+ * host app while search is open (Contract E).
+ */
+internal class KeytaoHostInputGate(
+    private val isSearchActive: () -> Boolean,
+    private val onSearchAppend: (String) -> Unit,
+    private val onSearchDeleteBefore: (deleteCodePoints: Int, replaceOriginal: String?) -> Unit = { _, _ -> },
+) {
+    fun hostConnection(connection: InputConnection?): InputConnection? =
+        if (isSearchActive()) null else connection
+
+    fun commitSearchResult(connection: InputConnection?, text: String): Boolean {
+        if (text.isEmpty() || connection == null) return false
+        return connection.commitText(text, 1)
+    }
+
+    fun commitText(connection: InputConnection?, text: String, routeToSearch: Boolean = true): Boolean {
+        if (text.isEmpty()) return false
+        if (isSearchActive()) {
+            if (routeToSearch) onSearchAppend(text)
+            return true
+        }
+        return connection?.commitText(text, 1) == true
+    }
+
+    fun setVoiceComposingText(connection: InputConnection?, text: String): Boolean {
+        if (isSearchActive()) return false
+        return connection?.setComposingText(text, 1) == true
+    }
+
+    fun commitVoiceText(connection: InputConnection?, text: String): Boolean {
+        if (text.isEmpty() || isSearchActive()) return false
+        return connection?.commitText(text, 1) == true
+    }
+
+    fun applyEngineState(
+        connection: InputConnection?,
+        deleteBefore: Int,
+        replaceOriginal: String?,
+        committed: String,
+        onHost: (InputConnection) -> Unit,
+    ): Boolean {
+        if (isSearchActive()) {
+            if (deleteBefore > 0) {
+                onSearchDeleteBefore(deleteBefore, replaceOriginal)
+            }
+            if (committed.isNotEmpty()) {
+                onSearchAppend(committed)
+            }
+            return true
+        }
+        connection?.let(onHost)
+        return false
+    }
+
+    fun commitLineBreak(connection: InputConnection?): Boolean {
+        if (isSearchActive()) return false
+        return connection?.commitText("\n", 1) == true
+    }
+
+    fun finishComposingText(connection: InputConnection?): Boolean {
+        if (isSearchActive()) return false
+        return connection?.finishComposingText() == true
+    }
+
+    fun deleteSurroundingText(connection: InputConnection?, beforeLength: Int, afterLength: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.deleteSurroundingText(beforeLength, afterLength) == true
+    }
+
+    fun deleteSurroundingTextInCodePoints(connection: InputConnection?, beforeLength: Int, afterLength: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.deleteSurroundingTextInCodePoints(beforeLength, afterLength) == true
+    }
+
+    fun setSelection(connection: InputConnection?, start: Int, end: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.setSelection(start, end) == true
+    }
+
+    fun sendKeyEvent(connection: InputConnection?, event: KeyEvent): Boolean {
+        if (isSearchActive()) return false
+        return connection?.sendKeyEvent(event) == true
+    }
+
+    fun performEditorAction(connection: InputConnection?, actionId: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.performEditorAction(actionId) == true
+    }
+
+    fun performContextMenuAction(connection: InputConnection?, actionId: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.performContextMenuAction(actionId) == true
+    }
+
+    fun clearMetaKeyStates(connection: InputConnection?, states: Int): Boolean {
+        if (isSearchActive()) return false
+        return connection?.clearMetaKeyStates(states) == true
+    }
+
+    companion object {
+        fun applyDeleteBeforeToQuery(
+            query: String,
+            deleteCodePoints: Int,
+            replaceOriginal: String?,
+        ): String {
+            if (query.isEmpty() || deleteCodePoints <= 0) return query
+            if (!replaceOriginal.isNullOrEmpty() && query.endsWith(replaceOriginal)) {
+                return query.dropLast(replaceOriginal.length)
+            }
+            var end = query.length
+            var remaining = deleteCodePoints
+            while (remaining > 0 && end > 0) {
+                val cp = Character.codePointBefore(query, end)
+                end -= Character.charCount(cp)
+                remaining--
+            }
+            return query.substring(0, end)
+        }
+    }
 }
 
 internal object KeytaoRecentEntriesPolicy {

@@ -1,5 +1,6 @@
 package ink.rea.keytao_app
 
+import android.view.inputmethod.InputConnection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Proxy
 
 class KeytaoPagesAndSearchTest {
     @Test
@@ -366,6 +368,130 @@ class KeytaoPagesAndSearchTest {
         assertTrue(
             "onChordKey must check unified English key-press state before invoking engine.processKey",
             onChordKeyBody.contains("isKeyPressEnglish()"),
+        )
+    }
+
+    @Test
+    fun `unified search suppresses voice input on space bar and gates all host input writes`() {
+        assertFalse(
+            KeytaoVoiceInput.isOffered(
+                recognitionAvailable = true,
+                privacyAllowed = true,
+                hasComposition = false,
+                hasConfiguredAction = false,
+                permanentlyDenied = false,
+                searchActive = true,
+            ),
+        )
+        assertTrue(
+            KeytaoVoiceInput.isOffered(
+                recognitionAvailable = true,
+                privacyAllowed = true,
+                hasComposition = false,
+                hasConfiguredAction = false,
+                permanentlyDenied = false,
+                searchActive = false,
+            ),
+        )
+
+        val calls = mutableListOf<String>()
+        val fakeConnection = Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java),
+        ) { _, method, args ->
+            calls.add("${method.name}(${args?.joinToString(",") ?: ""})")
+            when (method.returnType) {
+                java.lang.Boolean.TYPE -> true
+                java.lang.Integer.TYPE -> 0
+                else -> null
+            }
+        } as InputConnection
+
+        var searchQuery: String? = ""
+        val gate = KeytaoHostInputGate(
+            isSearchActive = { searchQuery != null },
+            onSearchAppend = { text -> searchQuery = searchQuery.orEmpty() + text },
+            onSearchDeleteBefore = { count, replaceOriginal ->
+                searchQuery = KeytaoHostInputGate.applyDeleteBeforeToQuery(
+                    query = searchQuery.orEmpty(),
+                    deleteCodePoints = count,
+                    replaceOriginal = replaceOriginal,
+                )
+            },
+        )
+
+        // 1. Voice dictation partial + final while search is open -> dropped, host untouched.
+        assertFalse(gate.setVoiceComposingText(fakeConnection, "测试语音"))
+        assertFalse(gate.commitVoiceText(fakeConnection, "测试语音"))
+
+        // 2. Direct commit / clipboard paste -> routed to query, host untouched.
+        assertTrue(gate.commitText(fakeConnection, "开心"))
+        assertEquals("开心", searchQuery)
+
+        // 3. Inline correction with deleteBefore + replaceOriginal -> updates query, host untouched.
+        assertTrue(
+            gate.applyEngineState(
+                connection = fakeConnection,
+                deleteBefore = 1,
+                replaceOriginal = "心",
+                committed = "星",
+            ) { conn ->
+                conn.deleteSurroundingText(1, 0)
+                conn.commitText("星", 1)
+            },
+        )
+        assertEquals("开星", searchQuery)
+
+        // 4. Ding-gong (顶功): commit previous word while starting new preedit -> query updated, host untouched.
+        assertTrue(
+            gate.applyEngineState(
+                connection = fakeConnection,
+                deleteBefore = 0,
+                replaceOriginal = null,
+                committed = "球",
+            ) { conn ->
+                conn.commitText("球", 1)
+                conn.setComposingText("ab", 1)
+            },
+        )
+        assertEquals("开星球", searchQuery)
+
+        // 5. Edit actions, line break, cursor selection, delete, context actions, AI hostConnection -> all blocked.
+        assertNull(gate.hostConnection(fakeConnection))
+        assertFalse(gate.commitLineBreak(fakeConnection))
+        assertFalse(gate.deleteSurroundingText(fakeConnection, 1, 0))
+        assertFalse(gate.deleteSurroundingTextInCodePoints(fakeConnection, 1, 0))
+        assertFalse(gate.setSelection(fakeConnection, 0, 0))
+        assertFalse(gate.finishComposingText(fakeConnection))
+        assertFalse(gate.performEditorAction(fakeConnection, 6))
+        assertFalse(gate.performContextMenuAction(fakeConnection, android.R.id.copy))
+        assertFalse(gate.performContextMenuAction(fakeConnection, android.R.id.cut))
+        assertFalse(gate.performContextMenuAction(fakeConnection, android.R.id.selectAll))
+        assertFalse(gate.clearMetaKeyStates(fakeConnection, 1))
+        assertTrue("Host InputConnection must remain completely untouched while search is open, saw: $calls", calls.isEmpty())
+
+        // 6. Contract exception: tapping a search result DOES commit to the host App.
+        assertTrue(gate.commitSearchResult(fakeConnection, "⭐"))
+        assertEquals(listOf("commitText(⭐,1)"), calls)
+
+        val viewSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val voiceOfferedBody = viewSource.substringAfter("private fun isVoiceInputOffered(")
+            .substringBefore("private var config:")
+        assertTrue(
+            "isVoiceInputOffered must return false while unified search is open",
+            voiceOfferedBody.contains("emojiSearchQuery == null"),
+        )
+
+        val serviceSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val voiceReqBody = serviceSource.substringAfter("override fun onVoiceInputRequested(")
+            .substringBefore("private fun commitCompositionBeforeDirectInput(")
+        assertTrue(
+            "onVoiceInputRequested must refuse voice input while unified search is open",
+            voiceReqBody.contains("emojiSearchQuery != null"),
+        )
+        assertTrue(
+            "KeytaoInputMethodService must route host InputConnection mutations through hostInputGate",
+            serviceSource.contains("hostInputGate"),
         )
     }
 }
