@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the shared Chinese emoji index from pinned Unicode CLDR data."""
+"""Generate the shared Chinese and English emoji index from pinned Unicode CLDR data."""
 
 import argparse
 import json
@@ -14,6 +14,8 @@ BASE_URL = f"https://raw.githubusercontent.com/unicode-org/cldr-json/{REVISION}/
 SOURCES = {
     "annotations.json": "cldr-json/cldr-annotations-full/annotations/zh/annotations.json",
     "annotationsDerived.json": "cldr-json/cldr-annotations-derived-full/annotationsDerived/zh/annotations.json",
+    "en_annotations.json": "cldr-json/cldr-annotations-full/annotations/en/annotations.json",
+    "en_annotationsDerived.json": "cldr-json/cldr-annotations-derived-full/annotationsDerived/en/annotations.json",
     "LICENSE": "LICENSE",
 }
 RESOURCES = ROOT / "crates/keytao-theme/resources"
@@ -38,19 +40,38 @@ def offered_emoji():
 
 
 def generate(sources):
-    annotations = {}
-    for filename, section in (("annotations.json", "annotations"),
-                              ("annotationsDerived.json", "annotationsDerived")):
-        annotations.update(json.loads(sources[filename])[section]["annotations"])
+    zh = {}
+    en = {}
+    for target, filename, section in (
+        (zh, "annotations.json", "annotations"),
+        (zh, "annotationsDerived.json", "annotationsDerived"),
+        (en, "en_annotations.json", "annotations"),
+        (en, "en_annotationsDerived.json", "annotationsDerived"),
+    ):
+        target.update(json.loads(sources[filename])[section]["annotations"])
     result = {}
     for emoji in offered_emoji():
         # CLDR omits emoji presentation selectors in annotation keys.
-        entry = annotations.get(emoji.replace("\ufe0f", ""))
-        if not entry or not entry.get("tts"):
+        key = emoji.replace("\ufe0f", "")
+        zh_entry = zh.get(key)
+        if not zh_entry or not zh_entry.get("tts"):
             raise ValueError(f"Missing CLDR Chinese annotation: {emoji!r}")
-        result[emoji] = list(dict.fromkeys(entry["tts"] + entry.get("default", [])))
-    assert all(words and all(isinstance(word, str) and word for word in words)
-               for words in result.values())
+        en_entry = en.get(key)
+        if not en_entry or not en_entry.get("tts"):
+            raise ValueError(f"Missing CLDR English annotation: {emoji!r}")
+        words = (
+            zh_entry["tts"]
+            + zh_entry.get("default", [])
+            + en_entry["tts"]
+            + en_entry.get("default", [])
+        )
+        result[emoji] = list(
+            dict.fromkeys(word.strip().lower() for word in words if word.strip())
+        )
+    assert all(
+        words and all(isinstance(word, str) and word for word in words)
+        for words in result.values()
+    )
     return (json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
