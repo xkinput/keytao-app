@@ -1071,6 +1071,13 @@ pub async fn set_desktop_switcher_hotkey(
             use keytao_core::english_mode::{EnglishMode, read_english_mode};
             let root = host.user_root()?;
             let parsed = SwitcherHotkey::parse(&key)?;
+            if let SwitcherHotkey::Shortcut { shortcut, .. } = &parsed {
+                keytao_core::ai_shortcuts::check_shortcut_conflict_with_ai(
+                    &root,
+                    keytao_core::ai_shortcuts::AiShortcutPlatform::current(),
+                    *shortcut,
+                )?;
+            }
             let saved = write_switcher_hotkey(&root, &parsed)?;
             #[cfg(target_os = "windows")]
             host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
@@ -1095,13 +1102,24 @@ pub struct DesktopAiShortcuts {
     pub live_polish: String,
 }
 
-impl From<keytao_core::ai_shortcuts::AiShortcuts> for DesktopAiShortcuts {
-    fn from(shortcuts: keytao_core::ai_shortcuts::AiShortcuts) -> Self {
+impl DesktopAiShortcuts {
+    fn from_effective(
+        shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
+        blocked: &[keytao_core::SchemaShortcut],
+    ) -> Self {
         use keytao_core::ai_shortcuts::AiShortcutAction;
+        let bindings = shortcuts.effective_bindings(blocked);
+        let value_for = |action| {
+            bindings
+                .iter()
+                .find(|(candidate, _, _)| *candidate == action)
+                .map(|(_, spec, _)| spec.clone())
+                .unwrap_or_else(|| "disabled".into())
+        };
         Self {
-            assistant: shortcuts.setting_value(AiShortcutAction::Assistant),
-            live_translate: shortcuts.setting_value(AiShortcutAction::LiveTranslate),
-            live_polish: shortcuts.setting_value(AiShortcutAction::LivePolish),
+            assistant: value_for(AiShortcutAction::Assistant),
+            live_translate: value_for(AiShortcutAction::LiveTranslate),
+            live_polish: value_for(AiShortcutAction::LivePolish),
         }
     }
 }
@@ -1109,9 +1127,9 @@ impl From<keytao_core::ai_shortcuts::AiShortcuts> for DesktopAiShortcuts {
 pub fn get_desktop_ai_shortcuts(host: impl ImeHost) -> Result<DesktopAiShortcuts, CoreError> {
     let result: Result<_, String> = (|| {
         let root = host.user_root()?;
-        Ok(DesktopAiShortcuts::from(
-            keytao_core::ai_shortcuts::read_ai_shortcuts(&root),
-        ))
+        let shortcuts = keytao_core::ai_shortcuts::read_ai_shortcuts(&root);
+        let blocked = keytao_core::ai_shortcuts::blocked_shortcuts_for_root(&root);
+        Ok(DesktopAiShortcuts::from_effective(&shortcuts, &blocked))
     })();
     result.map_err(CoreError::Other)
 }
@@ -1124,7 +1142,8 @@ pub async fn set_desktop_ai_shortcut(
     let result: Result<_, String> = async {
         tokio::task::spawn_blocking(move || {
             use keytao_core::ai_shortcuts::{
-                AiShortcut, AiShortcutAction, AiShortcutPlatform, write_ai_shortcut,
+                AiShortcut, AiShortcutAction, AiShortcutPlatform, blocked_shortcuts_for_root,
+                write_ai_shortcut,
             };
             #[cfg(target_os = "windows")]
             use keytao_core::english_mode::{EnglishMode, read_english_mode};
@@ -1135,7 +1154,8 @@ pub async fn set_desktop_ai_shortcut(
             #[cfg(target_os = "windows")]
             host.publish_english_settings(read_english_mode(&root) == EnglishMode::Schema)?;
             host.write_reload_stamp(&root)?;
-            Ok(DesktopAiShortcuts::from(saved))
+            let blocked = blocked_shortcuts_for_root(&root);
+            Ok(DesktopAiShortcuts::from_effective(&saved, &blocked))
         })
         .await
         .map_err(|e| format!("保存 AI 快捷键失败：{e}"))?
@@ -3683,5 +3703,217 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         assert_eq!(cleared["keySoundVolume"], 80);
         assert!(cleared.get("toolbarButtons").is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_ai_shortcuts_reflect_effective_bindings_and_restore_after_conflict() {
+        #[derive(Clone)]
+        struct Host(PathBuf);
+        impl ImeHost for Host {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.0.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(
+            root.join("build/default.yaml"),
+            "switcher:\n  hotkeys:\n    - F4\n    - Control+grave\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build/conflict.schema.yaml"),
+            "schema:\n  schema_id: conflict\n  name: Conflict\nkey_binder:\n  bindings:\n    - { when: always, accept: Control+Alt+a, toggle: ascii_mode }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build/clean.schema.yaml"),
+            "schema:\n  schema_id: clean\n  name: Clean\nascii_composer:\n  switch_key:\n    Shift_L: commit_code\n",
+        )
+        .unwrap();
+        let host = Host(root.to_path_buf());
+
+        // Scenario A: disable switcher, assign F4 to AI assistant, then switch switcher to 跟随方案 (schema default F4).
+        set_desktop_switcher_hotkey(host.clone(), "disabled".into())
+            .await
+            .unwrap();
+        let saved_f4 = set_desktop_ai_shortcut(host.clone(), "assistant".into(), "F4".into())
+            .await
+            .unwrap();
+        assert_eq!(saved_f4.assistant, "F4");
+
+        set_desktop_switcher_hotkey(host.clone(), "schema".into())
+            .await
+            .unwrap();
+        let shadowed = get_desktop_ai_shortcuts(host.clone()).unwrap();
+        assert_eq!(shadowed.assistant, "disabled");
+
+        // Saved value remains in keytao-ime.json while shadowed.
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("keytao-ime.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["aiAssistantHotkey"], "F4");
+
+        // set_desktop_ai_shortcut response also applies effective_bindings for unrelated shadowed actions.
+        let after_other_edit =
+            set_desktop_ai_shortcut(host.clone(), "live_polish".into(), "F9".into())
+                .await
+                .unwrap();
+        assert_eq!(after_other_edit.live_polish, "F9");
+        assert_eq!(after_other_edit.assistant, "disabled");
+
+        // Removing switcher conflict restores F4 automatically from file.
+        set_desktop_switcher_hotkey(host.clone(), "disabled".into())
+            .await
+            .unwrap();
+        let restored = get_desktop_ai_shortcuts(host.clone()).unwrap();
+        assert_eq!(restored.assistant, "F4");
+
+        // English switch key collision hides default AI assistant and restores when changed.
+        set_desktop_ai_shortcut(host.clone(), "assistant".into(), "default".into())
+            .await
+            .unwrap();
+        set_desktop_english_switch_key(host.clone(), "Control+Alt+a".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            get_desktop_ai_shortcuts(host.clone()).unwrap().assistant,
+            "disabled"
+        );
+        set_desktop_english_switch_key(host.clone(), "Shift_L".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            get_desktop_ai_shortcuts(host.clone()).unwrap().assistant,
+            "Control+Alt+a"
+        );
+
+        // Scenario B: active schema binding Control+Alt+a hides default AI assistant; switching schema restores it.
+        set_desktop_english_switch_key(host.clone(), "schema".into())
+            .await
+            .unwrap();
+        keytao_core::write_current_schema(root, "conflict").unwrap();
+        assert_eq!(
+            get_desktop_ai_shortcuts(host.clone()).unwrap().assistant,
+            "disabled"
+        );
+        keytao_core::write_current_schema(root, "clean").unwrap();
+        assert_eq!(
+            get_desktop_ai_shortcuts(host.clone()).unwrap().assistant,
+            "Control+Alt+a"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_desktop_switcher_hotkey_refuses_explicit_ai_collision_but_allows_schema() {
+        #[derive(Clone)]
+        struct Host(PathBuf);
+        impl ImeHost for Host {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.0.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(
+            root.join("build/default.yaml"),
+            "switcher:\n  hotkeys:\n    - F4\n    - Control+grave\n",
+        )
+        .unwrap();
+        let host = Host(root.to_path_buf());
+
+        set_desktop_switcher_hotkey(host.clone(), "disabled".into())
+            .await
+            .unwrap();
+        set_desktop_ai_shortcut(host.clone(), "assistant".into(), "F4".into())
+            .await
+            .unwrap();
+
+        let err_custom = set_desktop_switcher_hotkey(host.clone(), "F4".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_custom.contains("已用于「AI 润色与翻译」"),
+            "expected AI conflict message, got: {err_custom}"
+        );
+        assert_eq!(get_desktop_switcher_hotkey(host.clone()).unwrap().key, "disabled");
+
+        let err_default = set_desktop_switcher_hotkey(host.clone(), "Control+Alt+p".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_default.contains("已用于「边输边润色」"),
+            "expected AI default conflict message, got: {err_default}"
+        );
+
+        // 跟随方案 is allowed even though schema default includes F4; point 1 shadows the AI shortcut.
+        let schema_saved = set_desktop_switcher_hotkey(host.clone(), "schema".into())
+            .await
+            .unwrap();
+        assert_eq!(schema_saved.key, "schema");
+        assert_eq!(
+            get_desktop_ai_shortcuts(host.clone()).unwrap().assistant,
+            "disabled"
+        );
     }
 }

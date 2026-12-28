@@ -1,15 +1,21 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
+import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/strings.dart';
 import 'package:keytao/src/rust/api/types.dart';
+import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
+import 'package:keytao/src/ui/features/ai/showcase.dart';
+import 'package:keytao/src/ui/features/onboarding/ai_setup_guide.dart';
+import 'package:keytao/src/ui/features/settings/desktop_settings.dart';
 import 'package:keytao/src/ui/features/settings/key_recorder.dart';
 import 'package:keytao/src/ui/features/settings/settings_page.dart';
 import 'package:keytao/src/ui/features/settings/switch_keys.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'controller_parity_test.dart' show FakeCore, deployedLocal;
 import 'view_fixture.dart';
 
 class _SwitchKeyController extends ViewController {
@@ -556,4 +562,122 @@ void main() {
     expect(conflicts['F9'], '切换中英键');
     expect(conflicts.containsKey('Control+Alt+t'), isFalse);
   });
+
+  testWidgets(
+    'settings page, AI showcase, and setup guide update when switcher, English switch key, or active scheme shadows an AI shortcut',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final core = FakeCore()
+        ..local = deployedLocal
+        ..desktopSwitcherHotkey = 'disabled'
+        ..desktopAiAssistantHotkey = 'F4';
+      RustLib.initMock(api: core);
+      addTearDown(() async {
+        await core.events.close();
+        RustLib.dispose();
+      });
+
+      final controller = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.macOs,
+          appVersion: 'test',
+          userRoot: '/isolated/keytao',
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.refreshState();
+
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => SingleChildScrollView(
+                padding: const EdgeInsets.all(AppSpace.s16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s16,
+                  children: [
+                    DesktopSettings(controller: controller),
+                    AiSetupGuide(
+                      controller: controller,
+                      enablePrediction: () {},
+                      accessibility: const AiAccessibilityStep(
+                        effective: false,
+                        badgeLabel: '未授权',
+                        badgeTone: Tone.warning,
+                        description: 'test',
+                      ),
+                    ),
+                    AiFeatureShowcase(controller: controller),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      final assistantCard = find.byKey(
+        const ValueKey('ai-feature-card-desktop-assistant'),
+      );
+      await tester.ensureVisible(assistantCard);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(assistantCard);
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('F4'), findsWidgets);
+      expect(find.textContaining('也可按 F4 打开完整浮窗'), findsOneWidget);
+
+      // Switcher set to schema -> F4 shadowed -> settings, showcase, and setup guide show disabled/menu copy.
+      core.onSetDesktopSwitcherHotkey = (key) {
+        core.desktopAiAssistantHotkey = key == 'schema' ? 'disabled' : 'F4';
+      };
+      expect(await controller.saveDesktopSwitcherHotkey('schema'), isTrue);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(controller.desktopAiAssistantHotkey, 'disabled');
+      expect(find.text('禁用'), findsOneWidget);
+      expect(
+        find.textContaining('在菜单栏输入法菜单选择「AI 润色与翻译」'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('也可按 F4 打开完整浮窗'), findsNothing);
+
+      // English switch key shadows live_translate -> settings and showcase update.
+      core.onSetDesktopEnglishSwitchKey = (key) {
+        core.desktopAiLiveTranslateHotkey = key == 'Control+Alt+t'
+            ? 'disabled'
+            : 'Control+Alt+t';
+      };
+      expect(
+        await controller.saveDesktopEnglishSwitchKey('Control+Alt+t'),
+        isTrue,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(controller.desktopAiLiveTranslateHotkey, 'disabled');
+      expect(find.text('禁用'), findsNWidgets(2));
+      expect(find.textContaining('菜单栏输入法菜单开启「边输边译」'), findsOneWidget);
+
+      // Active scheme change restores assistant and shadows live_polish.
+      core.onSelectSchema = (schemaId) {
+        core.desktopAiAssistantHotkey = 'Control+Alt+a';
+        core.desktopAiLivePolishHotkey = schemaId == 'conflict'
+            ? 'disabled'
+            : 'Control+Alt+p';
+      };
+      expect(await controller.selectSchema('conflict'), isTrue);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(controller.desktopAiAssistantHotkey, 'Control+Alt+a');
+      expect(controller.desktopAiLivePolishHotkey, 'disabled');
+      expect(find.textContaining('也可按 ⌃⌥A 打开完整浮窗'), findsOneWidget);
+      expect(
+        find.textContaining('在菜单栏输入法菜单开启「边输边译」或「边输边润色」'),
+        findsOneWidget,
+      );
+    },
+  );
 }

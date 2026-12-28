@@ -6245,6 +6245,11 @@ class AppController extends ChangeNotifier {
       desktopSwitcherHotkey = saved.key;
       desktopSchemaSwitcherHotkeys = saved.schemaKeys;
     }
+    if (!isMobile &&
+        (settings.containsKey('desktop_english_switch_key') ||
+            settings.containsKey('desktop_switcher_hotkey'))) {
+      await _refreshDesktopAiShortcuts();
+    }
     _changed();
   }
 
@@ -7890,16 +7895,26 @@ class AppController extends ChangeNotifier {
     desktopEnglishMode = await core.setDesktopEnglishMode(mode: value);
     await _persistSchemeSettings();
   }, waitForDeployment: true);
+  Future<void> _refreshDesktopAiShortcuts() async {
+    if (isMobile || _disposed) return;
+    try {
+      final shortcuts = await core.getDesktopAiShortcuts();
+      if (!_disposed) _applyDesktopAiShortcuts(shortcuts);
+    } catch (_) {}
+  }
+
   Future<bool> saveDesktopEnglishSwitchKey(String value) => run(() async {
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
+    await _refreshDesktopAiShortcuts();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
     final saved = await core.setDesktopSwitcherHotkey(key: value);
     desktopSwitcherHotkey = saved.key;
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
+    await _refreshDesktopAiShortcuts();
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopAiShortcut(String action, String value) =>

@@ -557,6 +557,23 @@ pub fn read_active_menu_labels(root: &Path, platform: AiShortcutPlatform) -> [St
     ]
 }
 
+/// Check whether assigning an explicit shortcut (such as a custom switcher
+/// hotkey) collides with an active AI action shortcut.
+pub fn check_shortcut_conflict_with_ai(
+    root: &Path,
+    platform: AiShortcutPlatform,
+    candidate: SchemaShortcut,
+) -> Result<(), String> {
+    let blocked = blocked_shortcuts_for_root(root);
+    let current = read_ai_shortcuts_for_platform(root, platform);
+    for (action, _, shortcut) in current.effective_bindings(&blocked) {
+        if candidate.same_chord(shortcut) {
+            return Err(format!("已用于「{}」", action.label()));
+        }
+    }
+    Ok(())
+}
+
 /// Check whether assigning `candidate` to `target_action` collides with another
 /// active AI action, the switcher hotkey, or the English switch key.
 pub fn check_conflict_for_root(

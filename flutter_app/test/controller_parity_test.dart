@@ -194,6 +194,12 @@ class FakeCore implements RustLibApi {
   Future<List<SchemaSwitchDto>> crateApiCoreGetSchemaSwitches() async => [];
   @override
   Future<SchemaListDto> crateApiCoreGetSchemas() async => previewSchemaList;
+  void Function(String schemaId)? onSelectSchema;
+  @override
+  Future<void> crateApiCoreSelectSchema({required String schemaId}) async {
+    calls.add('selectSchema:$schemaId');
+    onSelectSchema?.call(schemaId);
+  }
   @override
   Future<String> crateApiCorePreviewCandidates({int? size}) async {
     previewCalls++;
@@ -407,6 +413,7 @@ class FakeCore implements RustLibApi {
 
   String desktopSwitchKey = 'schema';
   List<String> desktopSchemaSwitchKeys = const ['Shift_L'];
+  void Function(String key)? onSetDesktopEnglishSwitchKey;
 
   @override
   Future<DesktopEnglishSwitchKeyDto>
@@ -420,6 +427,7 @@ class FakeCore implements RustLibApi {
     required String key,
   }) async {
     desktopSwitchKey = key;
+    onSetDesktopEnglishSwitchKey?.call(key);
     return DesktopEnglishSwitchKeyDto(
       key: desktopSwitchKey,
       schemaKeys: desktopSchemaSwitchKeys,
@@ -428,6 +436,7 @@ class FakeCore implements RustLibApi {
 
   String desktopSwitcherHotkey = 'schema';
   List<String> desktopSchemaSwitcherHotkeys = const ['Control+grave'];
+  void Function(String key)? onSetDesktopSwitcherHotkey;
   String desktopAiAssistantHotkey = 'Control+Alt+a';
   String desktopAiLiveTranslateHotkey = 'Control+Alt+t';
   String desktopAiLivePolishHotkey = 'Control+Alt+p';
@@ -444,6 +453,7 @@ class FakeCore implements RustLibApi {
     required String key,
   }) async {
     desktopSwitcherHotkey = key;
+    onSetDesktopSwitcherHotkey?.call(key);
     return DesktopSwitcherHotkeyDto(
       key: desktopSwitcherHotkey,
       schemaKeys: desktopSchemaSwitcherHotkeys,
@@ -2076,6 +2086,51 @@ void main() {
       controller.onResume();
       await settle();
       expect(core.calls.where((call) => call == 'update').length, 3);
+    },
+  );
+
+  test(
+    'rereads desktop AI shortcuts after switcher hotkey, English switch key, and active scheme changes',
+    () async {
+      controller.dispose();
+      controller = create(mobile: false);
+      core.local = deployedLocal;
+      await controller.refreshState();
+      expect(controller.desktopAiAssistantHotkey, 'Control+Alt+a');
+
+      // Switcher hotkey change -> shadowed by schema default, then restored.
+      core.onSetDesktopSwitcherHotkey = (key) {
+        core.desktopAiAssistantHotkey = key == 'schema' ? 'disabled' : 'F4';
+      };
+      expect(await controller.saveDesktopSwitcherHotkey('schema'), isTrue);
+      expect(controller.desktopAiAssistantHotkey, 'disabled');
+      expect(await controller.saveDesktopSwitcherHotkey('disabled'), isTrue);
+      expect(controller.desktopAiAssistantHotkey, 'F4');
+
+      // English switch key change -> shadowed, then restored.
+      core.onSetDesktopEnglishSwitchKey = (key) {
+        core.desktopAiLiveTranslateHotkey = key == 'Control+Alt+t'
+            ? 'disabled'
+            : 'Control+Alt+t';
+      };
+      expect(
+        await controller.saveDesktopEnglishSwitchKey('Control+Alt+t'),
+        isTrue,
+      );
+      expect(controller.desktopAiLiveTranslateHotkey, 'disabled');
+      expect(await controller.saveDesktopEnglishSwitchKey('Shift_L'), isTrue);
+      expect(controller.desktopAiLiveTranslateHotkey, 'Control+Alt+t');
+
+      // Active scheme change -> shadowed by schema key_binder, then restored.
+      core.onSelectSchema = (schemaId) {
+        core.desktopAiLivePolishHotkey = schemaId == 'conflict'
+            ? 'disabled'
+            : 'Control+Alt+p';
+      };
+      expect(await controller.selectSchema('conflict'), isTrue);
+      expect(controller.desktopAiLivePolishHotkey, 'disabled');
+      expect(await controller.selectSchema('clean'), isTrue);
+      expect(controller.desktopAiLivePolishHotkey, 'Control+Alt+p');
     },
   );
 }
