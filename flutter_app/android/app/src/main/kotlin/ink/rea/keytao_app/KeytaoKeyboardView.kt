@@ -148,6 +148,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val clipboardKey: String? = null,
         val drawingRect: RectF = rect,
         val selected: Boolean = false,
+        val checked: Boolean? = null,
+    )
+    private data class ChoiceGroupSurface(
+        val title: String,
+        val titleRect: RectF,
+        val trackRect: RectF?,
     )
     private data class CandidateMenuState(
         val globalIndex: Int,
@@ -184,6 +190,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val step: Float? = null,
         val swatches: List<String> = emptyList(),
         val radioGroupId: Int = 0,
+        val radioGroupTitle: String = "",
     )
     private data class ToolbarAction(
         val label: String,
@@ -377,6 +384,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var candidateRects: List<CandidateRect> = emptyList()
     private var expandedCandidateRects: List<CandidateRect> = emptyList()
     private var expandedCandidateDrawingRects: Map<Int, RectF> = emptyMap()
+    private var expandedChoiceGroupSurfaces: List<ChoiceGroupSurface> = emptyList()
+    private var expandedSegmentedOptionIndexes: Set<Int> = emptySet()
     private var clipboardDeleteRects: List<ClipboardDeleteRect> = emptyList()
     private var expandedCandidates: List<KeytaoCandidate> = emptyList()
     private var expandedCandidateSource: CandidateWordTarget? = null
@@ -1523,6 +1532,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         candidateRects = emptyList()
         expandedCandidateRects = emptyList()
         expandedCandidateDrawingRects = emptyMap()
+        expandedChoiceGroupSurfaces = emptyList()
+        expandedSegmentedOptionIndexes = emptySet()
         clipboardDeleteRects = emptyList()
         toolbarRects = emptyList()
         candidateExpandRect = null
@@ -1770,7 +1781,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(
                 KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
                     expandedScrollY = expandedCandidateScrollY.roundToInt(),
-                    items = expandedCandidateRects.map { it.label to it.selected },
+                    items = expandedCandidateRects.map { it.label to (it.checked ?: it.selected) },
                     rimeSchemaId = rimeOptionsState.currentSchema?.id,
                     rimeOptions = rimeOptionsState.options,
                 ),
@@ -1856,6 +1867,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     candidate.label.ifBlank { "候选 ${candidate.index + 1}" },
                     candidate.rect,
                     selected = candidate.selected,
+                    checked = candidate.checked,
                 ) { activateExpandedCandidate(candidate) }
             )
         }
@@ -2724,10 +2736,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 }
                 canvas.drawText(message, width / 2f, top + panelHeight / 2f + textBaselineOffset(textPaint), textPaint)
             }
+            for (surface in expandedChoiceGroupSurfaces) {
+                drawRimeChoiceGroupSurface(canvas, surface)
+            }
             val stacked = items.any { belowComment(it) != null }
             for (item in items) {
                 expandedCandidateDrawingRects[item.index]?.let { rect ->
-                    drawCandidateOption(canvas, item, rect, stacked = stacked)
+                    val pressed = pressedExpandedCandidate?.index == item.index && expandedTouchActive && !expandedDragging
+                    drawCandidateOption(canvas, item, rect, pressed = pressed, stacked = stacked)
                 }
             }
             canvas.restore()
@@ -2775,11 +2791,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val nextRects = mutableListOf<CandidateRect>()
         val nextClipboardDeleteRects = mutableListOf<ClipboardDeleteRect>()
         val drawingRects = mutableMapOf<Int, RectF>()
+        val nextChoiceGroupSurfaces = mutableListOf<ChoiceGroupSurface>()
+        val nextSegmentedOptionIndexes = mutableSetOf<Int>()
+        val choiceTitleColumnWidth = if (structuredRime) {
+            val choiceTitles = buildList {
+                var seenGroup = 0
+                for (entry in items) {
+                    if (entry.style == PanelItemStyle.RADIO_OPTION && entry.radioGroupId != seenGroup) {
+                        seenGroup = entry.radioGroupId
+                        if (entry.radioGroupTitle.isNotBlank()) add(entry.radioGroupTitle)
+                    }
+                }
+            }
+            textPaint.textSize = sp(panelSecondaryTextSizeSp())
+            KeytaoRimeSwitchPanel.choiceTitleColumnWidth(
+                titles = choiceTitles,
+                availableWidth = (right - left).coerceAtLeast(0f),
+                measureTitle = { title -> textPaint.measureText(title) },
+            )
+        } else {
+            0f
+        }
         var index = 0
         while (index < items.size) {
             val item = items[index]
             if (structuredRime && item.style == PanelItemStyle.RADIO_OPTION) {
                 val groupId = item.radioGroupId
+                val groupTitle = item.radioGroupTitle
                 val groupStart = index
                 while (index < items.size &&
                     items[index].style == PanelItemStyle.RADIO_OPTION &&
@@ -2790,20 +2828,53 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val groupItems = items.subList(groupStart, index)
                 if (x > left) {
                     x = left
-                    y += dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP) + gap
+                    y += dp(KeytaoRimeSwitchPanel.TOGGLE_ROW_HEIGHT_DP) + gap
                 }
-                textPaint.textSize = sp(panelPrimaryTextSizeSp())
-                val placements = KeytaoRimeSwitchPanel.layoutRadioGroupCells(
+                textPaint.textSize = sp(panelSecondaryTextSizeSp())
+                val groupLayout = KeytaoRimeSwitchPanel.layoutChoiceGroup(
+                    title = groupTitle,
                     labels = groupItems.map { it.text },
                     availableWidth = (right - left).coerceAtLeast(0f),
-                    gap = gap,
+                    titleColumnWidth = choiceTitleColumnWidth,
+                    titleGap = dp(KeytaoRimeSwitchPanel.CHOICE_TITLE_GAP_DP),
                     rowHeight = dp(KeytaoRimeSwitchPanel.RADIO_ROW_HEIGHT_DP),
-                    horizontalChrome = dp(KeytaoRimeSwitchPanel.RADIO_HORIZONTAL_CHROME_DP),
-                    minCellWidth = dp(KeytaoRimeSwitchPanel.RADIO_MIN_CELL_WIDTH_DP),
-                    measureText = { label -> textPaint.measureText(label) },
+                    trackPadding = dp(KeytaoRimeSwitchPanel.CHOICE_TRACK_PADDING_DP),
+                    segmentGap = dp(KeytaoRimeSwitchPanel.CHOICE_SEGMENT_GAP_DP),
+                    segmentHorizontalPadding = dp(KeytaoRimeSwitchPanel.CHOICE_SEGMENT_HORIZONTAL_PADDING_DP),
+                    wrappedTitleHeight = dp(KeytaoRimeSwitchPanel.CHOICE_WRAPPED_TITLE_HEIGHT_DP),
+                    wrappedTitleGap = dp(KeytaoRimeSwitchPanel.CHOICE_WRAPPED_TITLE_GAP_DP),
+                    wrappedCellGap = gap,
+                    wrappedHorizontalChrome = dp(KeytaoRimeSwitchPanel.RADIO_HORIZONTAL_CHROME_DP),
+                    wrappedMinCellWidth = dp(KeytaoRimeSwitchPanel.RADIO_MIN_CELL_WIDTH_DP),
+                    measureChoice = { label -> textPaint.measureText(label) },
                 )
-                var groupBottom = y
-                for (placement in placements) {
+                val groupBottom = y + groupLayout.totalHeight
+                if (groupBottom >= top && y <= bottom) {
+                    val titleRect = RectF(
+                        left + groupLayout.titleLeft,
+                        y + groupLayout.titleTop,
+                        left + groupLayout.titleLeft + groupLayout.titleWidth,
+                        y + groupLayout.titleTop + groupLayout.titleHeight,
+                    )
+                    val trackRect = if (groupLayout.inlineTitle && groupLayout.trackWidth > 0f) {
+                        RectF(
+                            left + groupLayout.trackLeft,
+                            y + groupLayout.trackTop,
+                            left + groupLayout.trackLeft + groupLayout.trackWidth,
+                            y + groupLayout.trackTop + groupLayout.trackHeight,
+                        )
+                    } else {
+                        null
+                    }
+                    if (groupTitle.isNotBlank() || trackRect != null) {
+                        nextChoiceGroupSurfaces += ChoiceGroupSurface(
+                            title = groupTitle,
+                            titleRect = titleRect,
+                            trackRect = trackRect,
+                        )
+                    }
+                }
+                for (placement in groupLayout.cells) {
                     val groupItem = groupItems[placement.index]
                     val rect = RectF(
                         left + placement.left,
@@ -2811,9 +2882,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         left + placement.left + placement.width,
                         y + placement.top + placement.height,
                     )
-                    groupBottom = max(groupBottom, rect.bottom)
                     if (rect.bottom >= top && rect.top <= bottom) {
                         drawingRects[groupItem.index] = rect
+                        if (groupLayout.inlineTitle) {
+                            nextSegmentedOptionIndexes += groupItem.index
+                        }
                         val clippedRect = clipToExpandedPanel(rect, top, bottom)
                         if (groupItem.command != null && clippedRect != null) {
                             nextRects += CandidateRect(
@@ -2821,10 +2894,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                                 rect = clippedRect,
                                 global = false,
                                 command = groupItem.command,
-                                label = groupItem.text,
+                                label = KeytaoRimeSwitchPanel.choiceAccessibilityLabel(groupTitle, groupItem.text),
                                 comment = groupItem.comment,
                                 drawingRect = rect,
                                 selected = groupItem.selected,
+                                checked = groupItem.selected,
                             )
                         }
                     }
@@ -2848,7 +2922,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                     PanelItemStyle.SCHEMA, PanelItemStyle.OPTION -> {
                         chipWidth = (right - left - gap) / 2f
-                        itemRowHeight = dp(44f)
+                        itemRowHeight = dp(
+                            if (item.style == PanelItemStyle.OPTION) KeytaoRimeSwitchPanel.TOGGLE_ROW_HEIGHT_DP else 44f,
+                        )
                     }
                     PanelItemStyle.SLIDER -> {
                         if (x > left) {
@@ -2904,16 +2980,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (hitRect != null && item.style != PanelItemStyle.SECTION && item.style != PanelItemStyle.EMPTY &&
                     (!structuredRime || item.command != null)
                 ) {
+                    val isRimeToggle = structuredRime && item.style == PanelItemStyle.OPTION
                     nextRects += CandidateRect(
                         index = item.index,
                         rect = hitRect,
                         global = item.global,
                         command = item.command,
-                        label = if (item.global) item.text else listOf(item.label, item.text).filter(String::isNotBlank).joinToString(" "),
+                        label = when {
+                            item.global -> item.text
+                            isRimeToggle -> item.label
+                            else -> listOf(item.label, item.text).filter(String::isNotBlank).joinToString(" ")
+                        },
                         comment = item.comment,
                         clipboardKey = item.clipboardKey,
                         drawingRect = rect,
-                        selected = item.selected,
+                        selected = if (isRimeToggle) false else item.selected,
+                        checked = if (isRimeToggle) item.selected else null,
                     )
                 }
                 item.clipboardKey?.let { clipboardKey ->
@@ -2972,6 +3054,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         expandedCandidateRects = nextRects
         clipboardDeleteRects = nextClipboardDeleteRects
         expandedCandidateDrawingRects = drawingRects
+        expandedChoiceGroupSurfaces = nextChoiceGroupSurfaces
+        expandedSegmentedOptionIndexes = nextSegmentedOptionIndexes
         val previousScrollY = expandedCandidateScrollY
         coerceExpandedCandidateScroll()
         if (expandedCandidateScrollY != previousScrollY) {
@@ -3101,6 +3185,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         expandedCandidateRects = nextRects
         clipboardDeleteRects = emptyList()
         expandedCandidateDrawingRects = drawingRects
+        expandedChoiceGroupSurfaces = emptyList()
+        expandedSegmentedOptionIndexes = emptySet()
         val previousScrollY = expandedCandidateScrollY
         coerceExpandedCandidateScroll()
         if (expandedCandidateScrollY != previousScrollY) {
@@ -3239,13 +3325,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                             items.add(
                                 CandidateDrawItem(
                                     index = allocItemIndex(),
-                                    label = entry.label,
-                                    text = entry.stateLabel,
+                                    label = entry.title,
+                                    text = "",
                                     selected = entry.enabled,
                                     command = KeyCommand(
                                         KeyCommandTypes.RIME_OPTION,
-                                        entry.name,
-                                        (!entry.enabled).toString(),
+                                        entry.commandOptionName,
+                                        entry.commandAction,
                                     ),
                                     style = PanelItemStyle.OPTION,
                                 )
@@ -3253,7 +3339,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         }
                         is KeytaoRimeSwitchPanelEntry.RadioGroup -> {
                             val groupId = nextRadioGroupId++
-                            val action = KeytaoRimeSwitchPanel.encodeRadioGroupAction(entry.allRawOptions)
                             for (option in entry.options) {
                                 items.add(
                                     CandidateDrawItem(
@@ -3264,10 +3349,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                                         command = KeyCommand(
                                             KeyCommandTypes.RIME_OPTION,
                                             option.optionName,
-                                            action,
+                                            option.action,
                                         ),
                                         style = PanelItemStyle.RADIO_OPTION,
                                         radioGroupId = groupId,
+                                        radioGroupTitle = entry.title,
                                     )
                                 )
                             }
@@ -3387,6 +3473,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     append(schemaSwitch.states.joinToString(","))
                     append(':')
                     append(schemaSwitch.reset ?: "")
+                    append(':')
+                    append(schemaSwitch.title.orEmpty())
+                    append(':')
+                    append(schemaSwitch.toggle?.toString().orEmpty())
                 }
                 rimeOptionsState.options.toSortedMap().forEach { (name, enabled) ->
                     append('|')
@@ -3775,6 +3865,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (item.style == PanelItemStyle.EMPTY) {
             drawRimeEmptyState(canvas, item, rect)
             return
+        }
+        if (functionPanelActive && functionPanelMode == FunctionPanelMode.RIME) {
+            if (item.style == PanelItemStyle.OPTION) {
+                drawRimeOptionPill(canvas, item, rect, pressed)
+                return
+            }
+            if (item.style == PanelItemStyle.RADIO_OPTION && item.index in expandedSegmentedOptionIndexes) {
+                drawRimeSegmentedChoiceCell(canvas, item, rect, pressed)
+                return
+            }
         }
         val selected = item.selected || pressed
         val radius = dp(candidateCornerRadiusDp())
@@ -4308,6 +4408,103 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.drawText(name, textLeft, rect.centerY() + textBaselineOffset(textPaint), textPaint)
     }
 
+    private fun switchTrackRgba(): KeytaoRgba {
+        val pageBg = effectiveExpandedBackgroundRgba()
+        val rawChip = theme.toolbar.themeColor("buttonBackground").toRgba()
+        val compositedChip = KeytaoColorMath.compositeOver(rawChip, pageBg)
+        if (KeytaoColorMath.contrastRatio(compositedChip, pageBg) >= 1.14) {
+            return compositedChip
+        }
+        val fallback = if (theme.isDark) KeytaoRgba(255, 255, 255, 38) else KeytaoRgba(90, 110, 160, 44)
+        return KeytaoColorMath.compositeOver(fallback, pageBg)
+    }
+
+    private fun segmentedActiveSurfaceRgba(trackBg: KeytaoRgba): KeytaoRgba {
+        val pageBg = effectiveExpandedBackgroundRgba()
+        val candidates = if (theme.isDark) {
+            listOf(
+                KeytaoColorMath.compositeOver(theme.candidateSelectedBackground.toRgba(), pageBg),
+                KeytaoColorMath.compositeOver(theme.toolbar.themeColor("selectedBackground").toRgba(), pageBg),
+                KeytaoColorMath.compositeOver(theme.keyBackground.toRgba(), pageBg),
+                KeytaoRgba(90, 91, 120, 255),
+            )
+        } else {
+            listOf(
+                KeytaoColorMath.compositeOver(theme.keyBackground.toRgba(), pageBg),
+                KeytaoColorMath.compositeOver(theme.candidateSelectedBackground.toRgba(), pageBg),
+                KeytaoRgba(255, 255, 255, 255),
+            )
+        }
+        return candidates.firstOrNull { KeytaoColorMath.contrastRatio(it, trackBg) >= 1.18 }
+            ?: candidates.maxByOrNull { KeytaoColorMath.contrastRatio(it, trackBg) }
+            ?: candidates.last()
+    }
+
+    private fun drawRimeChoiceGroupSurface(canvas: Canvas, surface: ChoiceGroupSurface) {
+        if (surface.title.isNotBlank() && surface.titleRect.width() > 0f) {
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.textSize = sp(panelSecondaryTextSizeSp())
+            textPaint.color = theme.commentColor.toArgb()
+            val label = TextUtils.ellipsize(
+                surface.title,
+                textPaint,
+                surface.titleRect.width(),
+                TextUtils.TruncateAt.END,
+            ).toString()
+            canvas.drawText(
+                label,
+                surface.titleRect.left,
+                surface.titleRect.centerY() + textBaselineOffset(textPaint),
+                textPaint,
+            )
+        }
+        surface.trackRect?.let { trackRect ->
+            paint.style = Paint.Style.FILL
+            paint.color = switchTrackRgba().toArgb()
+            canvas.drawRoundRect(trackRect, dp(10f), dp(10f), paint)
+        }
+    }
+
+    private fun drawRimeSegmentedChoiceCell(
+        canvas: Canvas,
+        item: CandidateDrawItem,
+        rect: RectF,
+        pressed: Boolean,
+    ) {
+        val active = item.selected || pressed
+        val trackBg = switchTrackRgba()
+        val textBg = if (active) {
+            val fill = segmentedActiveSurfaceRgba(trackBg)
+            val radius = dp(7.5f)
+            if (item.selected && !theme.isDark) {
+                drawSurfaceShadow(canvas, rect, pressed = false)
+            }
+            paint.style = Paint.Style.FILL
+            paint.color = fill.toArgb()
+            canvas.drawRoundRect(rect, radius, radius, paint)
+            fill
+        } else {
+            trackBg
+        }
+        val preferredFg = if (active) theme.candidateForeground.toRgba() else theme.commentColor.toRgba()
+        val textColor = KeytaoColorMath.readableForeground(
+            preferred = preferredFg,
+            over = textBg,
+            minRatio = if (active) 4.5 else 3.5,
+        ).toArgb()
+        val previousTypeface = textPaint.typeface
+        if (item.selected) {
+            textPaint.typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+        }
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = sp(panelSecondaryTextSizeSp())
+        textPaint.color = textColor
+        val maxWidth = (rect.width() - dp(6f)).coerceAtLeast(0f)
+        val label = TextUtils.ellipsize(item.text, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(label, rect.centerX(), rect.centerY() + textBaselineOffset(textPaint), textPaint)
+        textPaint.typeface = previousTypeface
+    }
+
     private fun drawRimeRadioOptionCell(canvas: Canvas, item: CandidateDrawItem, rect: RectF) {
         val radioCenterX = rect.left + dp(15f)
         paint.style = Paint.Style.STROKE
@@ -4335,44 +4532,53 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.drawText(label, textLeft, rect.centerY() + textBaselineOffset(textPaint), textPaint)
     }
 
-    private fun drawRimeOptionPill(canvas: Canvas, item: CandidateDrawItem, rect: RectF) {
-        val statusWidth = dp(42f)
-        val statusHeight = dp(22f)
-        val statusRect = RectF(
-            rect.right - dp(8f) - statusWidth,
-            rect.centerY() - statusHeight / 2f,
-            rect.right - dp(8f),
-            rect.centerY() + statusHeight / 2f,
-        )
-        val textLeft = rect.left + dp(10f)
-        val maxWidth = (statusRect.left - dp(8f) - textLeft).coerceAtLeast(0f)
+    private fun drawRimeOptionPill(
+        canvas: Canvas,
+        item: CandidateDrawItem,
+        rect: RectF,
+        pressed: Boolean = false,
+    ) {
+        if (pressed) {
+            paint.style = Paint.Style.FILL
+            paint.color = switchTrackRgba().toArgb()
+            canvas.drawRoundRect(rect, dp(8f), dp(8f), paint)
+        }
+        val switchWidth = dp(42f)
+        val switchHeight = dp(25f)
+        val switchRight = rect.right - dp(6f)
+        val switchLeft = (switchRight - switchWidth).coerceAtLeast(rect.left)
+        val switchTop = rect.centerY() - switchHeight / 2f
+        val switchRect = RectF(switchLeft, switchTop, switchRight, switchTop + switchHeight)
+
+        val textLeft = rect.left + dp(6f)
+        val maxWidth = (switchLeft - dp(8f) - textLeft).coerceAtLeast(0f)
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.textSize = sp(panelPrimaryTextSizeSp())
-        textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
+        textPaint.color = theme.candidateForeground.toArgb()
         val label = TextUtils.ellipsize(item.label, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(label, textLeft, rect.centerY() - dp(7f) + textBaselineOffset(textPaint), textPaint)
-        textPaint.textSize = sp(panelSecondaryTextSizeSp())
-        textPaint.color = if (item.selected) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
-        val stateLabel = TextUtils.ellipsize(item.text, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(stateLabel, textLeft, rect.centerY() + dp(9f) + textBaselineOffset(textPaint), textPaint)
+        canvas.drawText(label, textLeft, rect.centerY() + textBaselineOffset(textPaint), textPaint)
 
         paint.style = Paint.Style.FILL
-        paint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateBorderColor.toArgb()
-        canvas.drawRoundRect(statusRect, statusHeight / 2f, statusHeight / 2f, paint)
-        textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = sp(panelBadgeTextSizeSp())
-        // Over the panel, because the selection may be translucent.
-        textPaint.color = if (item.selected) {
-            KeytaoColorMath.compositeOver(theme.candidateSelectedBackground.toRgba(), effectiveExpandedBackgroundRgba()).toArgb()
+        paint.color = if (item.selected) {
+            readableAccentArgb(effectiveExpandedBackgroundRgba())
         } else {
-            theme.commentColor.toArgb()
+            switchTrackRgba().toArgb()
         }
-        canvas.drawText(
-            item.statusLabel ?: if (item.selected) "ON" else "OFF",
-            statusRect.centerX(),
-            statusRect.centerY() + textBaselineOffset(textPaint),
-            textPaint,
-        )
+        canvas.drawRoundRect(switchRect, switchHeight / 2f, switchHeight / 2f, paint)
+
+        val thumbDiameter = dp(19f)
+        val thumbRadius = thumbDiameter / 2f
+        val thumbInset = (switchHeight - thumbDiameter) / 2f
+        val thumbCenterX = if (item.selected) {
+            switchRect.right - thumbInset - thumbRadius
+        } else {
+            switchRect.left + thumbInset + thumbRadius
+        }
+        val thumbCenterY = switchRect.centerY()
+        paint.color = Color.argb(56, 0, 0, 0)
+        canvas.drawCircle(thumbCenterX, thumbCenterY + dp(1f), thumbRadius, paint)
+        paint.color = Color.WHITE
+        canvas.drawCircle(thumbCenterX, thumbCenterY, thumbRadius, paint)
     }
 
     private fun drawCandidateGridCell(canvas: Canvas, item: CandidateDrawItem, rect: RectF) {
