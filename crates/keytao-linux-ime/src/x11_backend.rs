@@ -29,13 +29,14 @@ use crate::{
     engine::{inline_preedit, shift_key_modifiers, ControlAltTap, CoreEngine, ImeSession},
     ibus_shared::is_shift_key,
     panel::{
-        apply_x11_panel_shape, load_font, query_x11_shape_opcode, state_prefers_above_anchor,
-        x11_available_panel_body_height, x11_monitor_rect_for_point,
-        x11_panel_position_with_options, x11_panel_visual, CardEntrance, PanelPointerState,
-        PanelRenderer, RenderedPanel,
+        apply_x11_panel_shape, apply_x11_voice_shape, load_font, place_x11_voice_bar,
+        query_x11_shape_opcode, state_prefers_above_anchor, x11_available_panel_body_height,
+        x11_monitor_rect_for_point, x11_panel_position_with_options, x11_panel_visual,
+        CardEntrance, PanelPointerState, PanelRenderer, RenderedPanel,
     },
     panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
+    voice::{self, FieldId, KeyIntercept, ToggleOutcome},
 };
 
 /// X11 core protocol event numbers.
@@ -153,7 +154,23 @@ struct PanelOwner {
     input_context_id: NonZeroU16,
 }
 
+fn ic_field_id(ic: &InputContext) -> FieldId {
+    FieldId::X11 {
+        client_win: ic.client_win(),
+        im_id: ic.input_method_id().get(),
+        ic_id: ic.input_context_id().get(),
+    }
+}
+
 impl PanelOwner {
+    fn field_id(&self) -> FieldId {
+        FieldId::X11 {
+            client_win: self.client_win,
+            im_id: self.input_method_id.get(),
+            ic_id: self.input_context_id.get(),
+        }
+    }
+
     fn is(&self, ic: &InputContext) -> bool {
         self.client_win == ic.client_win()
             && self.input_method_id == ic.input_method_id()
@@ -220,10 +237,22 @@ struct KeyTaoHandler {
     root: Window,
     panel_win: Window,
     panel_depth: u8,
+    panel_visual: u32,
+    panel_colormap: u32,
     supports_alpha: bool,
     shape_opcode: Option<u8>,
     gc: Gcontext,
     panel_visible: bool,
+    voice_win: Option<Window>,
+    voice_gc: Option<Gcontext>,
+    voice_visible: bool,
+    voice_owner: Option<PanelOwner>,
+    voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
+    voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
+    voice_poll_ms: i32,
+    voice_last_body_size: (f32, f32),
+    voice_last_inset: i32,
+    voice_last_offset_y: f32,
     // Keycode → keysym table fetched from the X11 server at init time.
     // Layout: flat array, each keycode has `keysyms_per_keycode` slots.
     // keysym index 0 = unshifted, 1 = shifted.
@@ -351,10 +380,22 @@ impl KeyTaoHandler {
             root,
             panel_win,
             panel_depth: depth,
+            panel_visual: visual,
+            panel_colormap: colormap,
             supports_alpha,
             shape_opcode,
             gc,
             panel_visible: false,
+            voice_win: None,
+            voice_gc: None,
+            voice_visible: false,
+            voice_owner: None,
+            voice_buttons: Vec::new(),
+            voice_pressed: None,
+            voice_poll_ms: -1,
+            voice_last_body_size: (0.0, 0.0),
+            voice_last_inset: 0,
+            voice_last_offset_y: 0.0,
             keycode_map,
             min_keycode,
             keysyms_per_keycode,
@@ -440,6 +481,12 @@ impl KeyTaoHandler {
         self.hide_panel();
         self.deployment_text = None;
         self.deployment_input_state = None;
+        if !reload_bus::engine_enabled() {
+            voice::global().on_daemon_disabled();
+            self.hide_voice_bar();
+            self.voice_owner = None;
+            self.voice_poll_ms = -1;
+        }
     }
 
     /// Where the candidate window belongs, in root coordinates.
@@ -941,7 +988,250 @@ impl KeyTaoHandler {
         if self.deployment_text.is_some() && (timeout < 0 || timeout > 250) {
             timeout = 250;
         }
+        if self.voice_poll_ms >= 0 && (timeout < 0 || self.voice_poll_ms < timeout) {
+            timeout = self.voice_poll_ms;
+        }
         timeout
+    }
+
+    fn ensure_voice_window(&mut self) -> Option<(Window, Gcontext)> {
+        if let (Some(win), Some(gc)) = (self.voice_win, self.voice_gc) {
+            return Some((win, gc));
+        }
+        let win = self.conn.generate_id().ok()?;
+        self.conn
+            .create_window(
+                self.panel_depth,
+                win,
+                self.root,
+                0,
+                0,
+                160,
+                38,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                self.panel_visual,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .colormap(self.panel_colormap)
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .ok()?;
+        WmHints {
+            input: Some(false),
+            ..WmHints::new()
+        }
+        .set(self.conn.as_ref(), win)
+        .ok();
+        let class = b"keytao-voice\0keytao-voice\0";
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                win,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class,
+            )
+            .ok();
+        let gc = self.conn.generate_id().ok()?;
+        self.conn.create_gc(gc, win, &Default::default()).ok()?;
+        self.voice_win = Some(win);
+        self.voice_gc = Some(gc);
+        Some((win, gc))
+    }
+
+    fn voice_bar_origin(&self) -> (i32, i32) {
+        let scale = self.renderer.as_ref().map_or(1.0, PanelRenderer::scale);
+        let screen_margin = self
+            .renderer
+            .as_ref()
+            .map_or(12, PanelRenderer::screen_margin);
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
+            self.last_anchor,
+            (self.screen_width, self.screen_height),
+        );
+        let (caret_origin, caret_height) = xim_caret_rect(self.last_anchor, self.last_line_height);
+        place_x11_voice_bar(
+            caret_origin,
+            caret_height,
+            self.voice_last_body_size,
+            self.voice_last_inset,
+            self.voice_last_offset_y,
+            scale,
+            monitor,
+            screen_margin,
+        )
+    }
+
+    fn show_voice_bar(&mut self, frame: &voice::VoiceBarFrame) {
+        let Some(rendered) = self.renderer.as_mut().map(|r| r.render_voice_bar(frame)) else {
+            return;
+        };
+        if rendered.width == 0 || rendered.height == 0 || rendered.pixels.is_empty() {
+            self.hide_voice_bar();
+            return;
+        }
+        let Some((win, gc)) = self.ensure_voice_window() else {
+            return;
+        };
+        self.voice_last_body_size = (rendered.body_rect.width, rendered.body_rect.height);
+        self.voice_last_inset = rendered.shadow_inset;
+        self.voice_last_offset_y = frame.offset_y;
+        self.voice_buttons = rendered.buttons;
+        let button_rects: Vec<PanelRect> = self.voice_buttons.iter().map(|(r, _)| *r).collect();
+        let (x, y) = self.voice_bar_origin();
+        self.conn
+            .configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(rendered.width)
+                    .height(rendered.height),
+            )
+            .ok();
+        apply_x11_voice_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            win,
+            self.supports_alpha,
+            &button_rects,
+            rendered.body_rect,
+        );
+        if !self.voice_visible {
+            self.conn.map_window(win).ok();
+            self.voice_visible = true;
+        }
+        self.conn
+            .put_image(
+                ImageFormat::Z_PIXMAP,
+                win,
+                gc,
+                rendered.width as u16,
+                rendered.height as u16,
+                0,
+                0,
+                0,
+                self.panel_depth,
+                &rendered.pixels,
+            )
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    fn reposition_voice_bar(&mut self) {
+        if !self.voice_visible {
+            return;
+        }
+        let Some(win) = self.voice_win else {
+            return;
+        };
+        let (x, y) = self.voice_bar_origin();
+        self.conn
+            .configure_window(win, &ConfigureWindowAux::new().x(x).y(y))
+            .ok();
+        self.conn.flush().ok();
+    }
+
+    fn hide_voice_bar(&mut self) {
+        self.voice_buttons.clear();
+        self.voice_pressed = None;
+        if self.voice_visible {
+            if let Some(win) = self.voice_win {
+                self.conn.unmap_window(win).ok();
+                self.conn.flush().ok();
+            }
+            self.voice_visible = false;
+        }
+    }
+
+    fn cancel_voice_for(&mut self, field: FieldId) {
+        let cancelled = voice::global().on_focus_out(field);
+        if cancelled || self.voice_owner.as_ref().is_some_and(|o| o.field_id() == field) {
+            self.hide_voice_bar();
+            self.voice_owner = None;
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    fn apply_voice_tick(&mut self, server: &mut MyServer, tick: voice::VoiceTick) {
+        self.voice_poll_ms = tick.poll_timeout_ms();
+        if let Some(commit) = tick.commit {
+            if let Some(owner) = &self.voice_owner {
+                let ic = owner.input_context();
+                if commit.commit_composition_first {
+                    let committed = owner.session.commit_composition();
+                    if let Some(comp_text) = committed
+                        .committed
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                    {
+                        let _ = server.commit(&ic, comp_text);
+                    }
+                    self.hide_panel();
+                }
+                // Never log recognized voice text.
+                let ok = server.commit(&ic, &commit.text).is_ok();
+                voice::global().report_commit_result(owner.field_id(), commit.id, ok);
+            }
+        }
+        if let Some(frame) = tick.bar {
+            self.show_voice_bar(&frame);
+        } else {
+            self.hide_voice_bar();
+        }
+        if tick.next_poll.is_none() {
+            self.voice_owner = None;
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    fn tick_voice(&mut self, server: &mut MyServer) {
+        let Some(owner) = &self.voice_owner else {
+            self.voice_poll_ms = -1;
+            return;
+        };
+        let field = owner.field_id();
+        let state = owner.session.peek_state();
+        let comp_open = !state.preedit.is_empty() || !state.candidates.is_empty();
+        let tick = voice::global().tick(field, comp_open);
+        self.apply_voice_tick(server, tick);
+    }
+
+    fn voice_button_at(
+        &self,
+        x: i16,
+        y: i16,
+    ) -> Option<keytao_theme::voice_bar::VoiceBarButtonAction> {
+        let fx = x as f32;
+        let fy = y as f32;
+        self.voice_buttons.iter().find_map(|(r, action)| {
+            (fx >= r.x && fx <= r.x + r.width && fy >= r.y && fy <= r.y + r.height)
+                .then_some(*action)
+        })
+    }
+
+    fn handle_voice_button(&mut self, pressed: bool, x: i16, y: i16) {
+        let hit = self.voice_button_at(x, y);
+        if pressed {
+            self.voice_pressed = hit;
+            return;
+        }
+        if let (Some(p), Some(r)) = (self.voice_pressed.take(), hit) {
+            if p == r {
+                voice::launch_button_action(r);
+                if let Some(owner) = &self.voice_owner {
+                    voice::global().dismiss_error(owner.field_id());
+                }
+                self.hide_voice_bar();
+                self.voice_owner = None;
+                self.voice_poll_ms = -1;
+            }
+        }
     }
 
     fn expire_mode_hint(&mut self) {
@@ -1052,6 +1342,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             self.panel_owner = None;
             self.clicked_state = None;
         }
+        self.cancel_voice_for(ic_field_id(&user_ic.ic));
         self.hide_panel();
         Ok(())
     }
@@ -1069,6 +1360,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_input_state = None;
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
+        self.cancel_voice_for(ic_field_id(&user_ic.ic));
         self.hide_panel();
         Ok(String::new())
     }
@@ -1081,6 +1373,10 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // xim stores SpotLocation internally; read via user_ic.ic.preedit_spot().
         // Over-the-spot clients move the caret while composing, so follow it
         // instead of waiting for the next key.
+        if self.voice_owner.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.last_anchor = self.anchor_point(user_ic);
+            self.reposition_voice_bar();
+        }
         if user_ic.user_data.state_epoch != self.reload_epoch {
             // A reload replaced the dictionaries this state came from; moving
             // the caret must not bring those candidates back.
@@ -1112,6 +1408,11 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_text = None;
         self.deployment_input_state = None;
         self.panel_owner = None;
+        if voice::global().on_focus_in(ic_field_id(&user_ic.ic)) {
+            self.hide_voice_bar();
+            self.voice_owner = None;
+            self.voice_poll_ms = -1;
+        }
         self.hide_panel();
         Ok(())
     }
@@ -1132,6 +1433,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // "discard" half of the shared focus-loss contract.
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
+        self.cancel_voice_for(ic_field_id(&user_ic.ic));
         self.hide_panel();
         Ok(())
     }
@@ -1304,6 +1606,34 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         }
         user_ic.user_data.session.clear_inline_corrections();
         let before_state = user_ic.user_data.session.state();
+        let field = ic_field_id(&user_ic.ic);
+        let is_voice_shortcut =
+            key_policy::is_configured_voice_shortcut(keysym, effective_mods, &before_state);
+        match voice::global().on_key_press(
+            field,
+            keysym,
+            effective_mods,
+            key_policy::is_modifier_keysym(keysym),
+            is_voice_shortcut,
+        ) {
+            KeyIntercept::CancelAndSwallow => {
+                user_ic
+                    .user_data
+                    .swallowed_ai_keys
+                    .record_swallowed(physical_key);
+                self.tick_voice(server);
+                return Ok(true);
+            }
+            KeyIntercept::DismissedError => {
+                self.hide_voice_bar();
+                self.voice_owner = None;
+                self.voice_poll_ms = -1;
+            }
+            KeyIntercept::PassThrough => {}
+        }
+        if is_voice_shortcut && !voice::global().is_available() {
+            return Ok(false);
+        }
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {
             // System-reserved chords also bypass Rime while composing. They
@@ -1351,6 +1681,41 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                 .record_swallowed(physical_key);
             crate::ai_actions::launch_ai_action(action);
             return Ok(true);
+        }
+        if result.state.voice_toggle {
+            if !voice::global().is_available() {
+                return Ok(false);
+            }
+            user_ic
+                .user_data
+                .swallowed_ai_keys
+                .record_swallowed(physical_key);
+            if let Some(text) = result
+                .state
+                .committed
+                .as_deref()
+                .filter(|t| !t.is_empty())
+            {
+                draw_client_preedit(server, &mut user_ic.ic, "")?;
+                commit_text(server, &user_ic.ic, text)?;
+            }
+            draw_client_preedit(server, &mut user_ic.ic, "")?;
+            self.hide_panel();
+            user_ic.user_data.last_state = None;
+            self.last_anchor = self.anchor_point(user_ic);
+            self.voice_owner = Some(PanelOwner {
+                session: user_ic.user_data.session.clone(),
+                client_win: user_ic.ic.client_win(),
+                input_method_id: user_ic.ic.input_method_id(),
+                input_context_id: user_ic.ic.input_context_id(),
+            });
+            match voice::global().on_voice_toggle(field, true, reload_bus::engine_enabled()) {
+                ToggleOutcome::Handled(tick) => {
+                    self.apply_voice_tick(server, tick);
+                    return Ok(true);
+                }
+                ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => return Ok(false),
+            }
         }
 
         let consumed = result.accepted;
@@ -1418,6 +1783,18 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                             handler.handle_panel_leave();
                         }
                         Event::ButtonPress(ev)
+                            if handler.voice_win == Some(ev.event)
+                                && ev.detail == X_BUTTON_PRIMARY =>
+                        {
+                            handler.handle_voice_button(true, ev.event_x, ev.event_y);
+                        }
+                        Event::ButtonRelease(ev)
+                            if handler.voice_win == Some(ev.event)
+                                && ev.detail == X_BUTTON_PRIMARY =>
+                        {
+                            handler.handle_voice_button(false, ev.event_x, ev.event_y);
+                        }
+                        Event::ButtonPress(ev)
                             if ev.event == handler.panel_win && ev.detail == X_BUTTON_PRIMARY =>
                         {
                             handler.handle_panel_button(&mut server, true, ev.event_x, ev.event_y);
@@ -1447,6 +1824,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         handler.refresh_deployment_hint();
         handler.expire_mode_hint();
         handler.tick_prediction_animation();
+        handler.tick_voice(&mut server);
         if let Err(e) = conn.flush() {
             tracing::warn!("X11 flush error: {e}");
         }
