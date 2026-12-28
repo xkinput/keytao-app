@@ -38,11 +38,12 @@ pub(crate) struct VerifiedPackage {
 }
 
 pub(super) fn install_mode(info: &AppUpdateInfo) -> &'static str {
-    if info.requires_uninstall {
-        return "uninstall_required";
-    }
     let current_runtime =
         AppRuntime::from_str_opt(&info.current_runtime).unwrap_or(AppRuntime::Flutter);
+    let target_runtime = AppRuntime::from_str_opt(&info.runtime).unwrap_or(current_runtime);
+    if target_runtime != current_runtime {
+        return "link";
+    }
     match package_suffix(current_runtime) {
         None => "link",
         #[cfg(windows)]
@@ -387,6 +388,9 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
     let mut package = core.app_update_package.lock().await;
     let current_runtime = core.runtime();
     let target_runtime = update_runtime(core);
+    if target_runtime != current_runtime {
+        return Ok(false);
+    }
     let version = validate_version_for_runtime(
         &core.env().app_version,
         current_runtime,
@@ -394,17 +398,6 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
         requested,
         includes_prereleases(core),
     )?;
-    if super::update_requires_uninstall(
-        &core.env().app_version,
-        current_runtime,
-        target_runtime,
-        &version.to_string(),
-    ) {
-        return Err(
-            "跨版本或跨客户端版本线切换不支持一键安装，请先卸载当前版本后再前往发布页手动下载安装"
-                .into(),
-        );
-    }
     let Some(suffix) = tokio::task::spawn_blocking(move || package_suffix(current_runtime))
         .await
         .map_err(|error| error.to_string())?
@@ -491,24 +484,18 @@ pub async fn open_app_update_package(
     let _operation = AppOperation::start("open_app_update_package");
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut package = core.app_update_package.lock().await;
+    let current_runtime = core.runtime();
     let target_runtime = update_runtime(core);
+    if target_runtime != current_runtime {
+        return Err("跨客户端版本线切换不支持一键安装".into());
+    }
     let version = validate_version_for_runtime(
         &core.env().app_version,
-        core.runtime(),
+        current_runtime,
         target_runtime,
         requested,
         includes_prereleases(core),
     )?;
-    if super::update_requires_uninstall(
-        &core.env().app_version,
-        core.runtime(),
-        target_runtime,
-        &version.to_string(),
-    ) {
-        return Err(
-            "跨版本或跨客户端版本线切换不支持一键安装，请先卸载当前版本后再手动安装新版本".into(),
-        );
-    }
     #[cfg(target_os = "linux")]
     if restart && !linux_can_upgrade(&core.env().app_version, requested) {
         return Err("系统包版本排序需要手动安装此升级包".into());
@@ -811,19 +798,75 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_required_forces_manual_uninstall_install_mode() {
-        let info = AppUpdateInfo {
-            current_version: "2.4.0".into(),
-            latest_version: "6.0.0-alpha.1".into(),
-            has_update: true,
-            release_url: "https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1".into(),
-            install_mode: None,
-            tag_name: "exact-v6.0.0-alpha.1".into(),
-            runtime: "exact".into(),
-            channel: "alpha".into(),
-            current_runtime: "flutter".into(),
-            requires_uninstall: true,
-        };
-        assert_eq!(install_mode(&info), "uninstall_required");
+    fn major_upgrade_uses_one_click_mode_and_cross_runtime_uses_link() {
+        let minor = super::super::app_update_info_from_entries(
+            "3.0.4",
+            AppRuntime::Flutter,
+            AppRuntime::Flutter,
+            false,
+            &[("v3.0.5".into(), "https://example/v3.0.5".into())],
+        );
+        let major = super::super::app_update_info_from_entries(
+            "3.0.4",
+            AppRuntime::Flutter,
+            AppRuntime::Flutter,
+            false,
+            &[("v4.0.0".into(), "https://example/v4.0.0".into())],
+        );
+        assert!(major.has_update);
+        assert_eq!(install_mode(&major), install_mode(&minor));
+        if package_suffix(AppRuntime::Flutter).is_some() {
+            assert!(matches!(install_mode(&major), "package" | "restart"));
+        }
+
+        let to_exact = super::super::app_update_info_from_entries(
+            "3.0.4",
+            AppRuntime::Flutter,
+            AppRuntime::Exact,
+            true,
+            &[(
+                "exact-v6.0.0-alpha.1".into(),
+                "https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1".into(),
+            )],
+        );
+        assert!(to_exact.has_update);
+        assert_eq!(install_mode(&to_exact), "link");
+
+        let to_flutter = super::super::app_update_info_from_entries(
+            "6.0.0-alpha.1",
+            AppRuntime::Exact,
+            AppRuntime::Flutter,
+            false,
+            &[("v4.0.0".into(), "https://example/v4.0.0".into())],
+        );
+        assert!(to_flutter.has_update);
+        assert_eq!(install_mode(&to_flutter), "link");
+    }
+
+    #[tokio::test]
+    async fn download_app_update_refuses_other_client_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir: dir.path().to_owned(),
+                cache_dir: dir.path().join("cache"),
+                resource_dir: dir.path().join("resources"),
+                app_version: "3.0.4".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(crate::tests::NullSink),
+        )
+        .unwrap();
+        super::super::set_app_update_runtime(&core, "exact")
+            .await
+            .unwrap();
+        super::super::set_app_update_prereleases(&core, true)
+            .await
+            .unwrap();
+        let cdn = TestCdn::start().await;
+        let result = with_test_cdn_base(&cdn.base, download_app_update(&core, "6.0.0-alpha.1"))
+            .await;
+        assert_eq!(result, Ok(false));
+        assert!(cdn.requests().is_empty());
     }
 }
