@@ -1438,4 +1438,79 @@ void main() {
     expect(_pcText('2'), findsWidgets);
     expect(_pcText('啊'), findsOneWidget);
   });
+
+  testWidgets('Chinese candidates follow font weight in both desktop and mobile previews', (
+    tester,
+  ) async {
+    final controller = ViewController(BridgePlatform.macOs);
+    addTearDown(controller.dispose);
+    for (final (weightName, expectedWeight) in const [
+      ('regular', FontWeight.w400),
+      ('bold', FontWeight.w700),
+    ]) {
+      final theme = controller.resolveCandidatePanelPreview(
+        colorScheme: UiColorSchemeDto.light,
+        accentColor: '#3B73D9',
+        fontSize: 20,
+        systemDark: false,
+      );
+      (theme['font'] as Map<String, dynamic>)['weight'] = weightName;
+      (((theme['mobile'] as Map)['keyboard'] as Map)['key']
+          as Map)['fontWeight'] = weightName;
+
+      // Desktop candidate panel preview
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: CandidatePanelPreview(
+              theme: theme,
+              showPreedit: true,
+              preedit: 'f',
+              candidates: const [
+                (text: '这', comment: ''),
+                (text: '之', comment: ''),
+                (text: '支', comment: ''),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 3; i++) {
+        final text = tester.widget<Text>(
+          find.byKey(ValueKey('candidate-preview-text-$i')),
+        );
+        expect(text.style?.fontWeight, expectedWeight, reason: 'desktop candidate $i $weightName');
+      }
+
+      // Mobile keyboard candidate bar preview
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.ios,
+          home: FScaffold(
+            child: SizedBox(
+              width: 390,
+              child: CandidatePanelPreview(
+                theme: theme,
+                showPreedit: false,
+                keyboard: true,
+                showKeyboardCandidates: true,
+                candidates: const [
+                  (text: '这', comment: ''),
+                  (text: '之', comment: ''),
+                  (text: '支', comment: ''),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final word in const ['这', '之', '支']) {
+        final text = tester.widget<Text>(find.text(word).first);
+        expect(text.style?.fontWeight, expectedWeight, reason: 'mobile candidate $word $weightName');
+      }
+    }
+  });
 }

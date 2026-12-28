@@ -551,9 +551,10 @@ class CandidatePanelPreview extends StatelessWidget {
     final weight = _themeFontWeight(font['weight']);
     final fallback = appFontFallback(context);
     final useWindowsEmoji = context.platformVariant == FPlatformVariant.windows;
+    final resolvedFamily = family ?? DefaultTextStyle.of(context).style.fontFamily;
     TextStyle style(double size, Color color, FontWeight weight) => TextStyle(
       inherit: false,
-      fontFamily: family,
+      fontFamily: resolvedFamily,
       fontFamilyFallback: fallback,
       fontSize: size,
       fontWeight: weight,
