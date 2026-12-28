@@ -7,8 +7,10 @@ BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 SWIFTC="swiftc"
+CLANG="clang"
 if command -v xcrun >/dev/null 2>&1; then
     SWIFTC="xcrun swiftc"
+    CLANG="xcrun clang"
 fi
 
 VENDOR_DIR="$WORKSPACE_DIR/vendor/librime/macos-universal"
@@ -64,8 +66,13 @@ module CKeytaoCore [system] {
 }
 MMEOF
 
-# Link coordinator + SenseVoiceEngine + LiveSenseVoiceFFI against the REAL
-# libkeytao_core_ffi.dylib with Swift runtime exclusivity checks enabled.
+# Compile ObjC exception/identity bridge, then link coordinator + SenseVoiceEngine
+# + LiveSenseVoiceFFI against the REAL libkeytao_core_ffi.dylib with Swift runtime
+# exclusivity checks enabled.
+# shellcheck disable=SC2086
+$CLANG -fobjc-arc -g -c \
+    "$IME_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
+    -o "$BUILD_DIR/VoiceObjCBridge.o"
 # shellcheck disable=SC2086
 $SWIFTC \
     -DDEBUG \
@@ -85,6 +92,7 @@ $SWIFTC \
     -Xlinker -rpath -Xlinker "$FFI_LIB_DIR" \
     -Xlinker -rpath -Xlinker "$RIME_LIB_DIR" \
     -o "$BUILD_DIR/voice-ffi-tests" \
+    "$BUILD_DIR/VoiceObjCBridge.o" \
     "$IME_DIR/Sources/KeyTaoIME/AiShortcutPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/GlassBackdropPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ThemeFont.swift" \

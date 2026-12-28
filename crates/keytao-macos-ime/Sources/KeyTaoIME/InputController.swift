@@ -603,7 +603,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
                 guard inputContextGeneration.perform(generation, {
                     defer { invalidatePanelQueries() }
                     measureKeyStage(\.clientIPC) {
-                        client?.insertText(state.committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        _ = withObjCExceptionCatch {
+                            client?.insertText(state.committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        }
                     }
                 }) else { return }
             }
@@ -767,7 +769,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         invalidatePanelQueries()
         defer { invalidatePanelQueries() }
         measureKeyStage(\.clientIPC) {
-            client.setMarkedText(text, selectionRange: selectionRange, replacementRange: replacementRange)
+            _ = withObjCExceptionCatch {
+                client.setMarkedText(text, selectionRange: selectionRange, replacementRange: replacementRange)
+            }
         }
     }
 
@@ -1260,7 +1264,11 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         let queries = panelQueries(for: client)
         if let level = queries?.level { return level }
         let revision = panelQueryRevision
-        let clientLevel = Int(client.windowLevel())
+        var rawLevel: CGWindowLevel = 0
+        guard withObjCExceptionCatch({ rawLevel = client.windowLevel() }) else {
+            return .popUpMenu
+        }
+        let clientLevel = Int(rawLevel)
         guard panelQueryRevision == revision else { return nil }
         let level = clientLevel > 0
             ? NSWindow.Level(rawValue: max(clientLevel + 1, NSWindow.Level.popUpMenu.rawValue))
@@ -1323,8 +1331,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         // This IMKit API uses an inline-relative index. Without our own marked
         // text, zero requests the current selection, not document character 0.
         let inlineCursor = hasMarkedText ? lastPreeditCursor : 0
-        _ = client.attributes(forCharacterIndex: inlineCursor, lineHeightRectangle: &lineRect)
-        if let normalizedLineRect = normalizeTextInputRect(lineRect) {
+        if withObjCExceptionCatch({
+            _ = client.attributes(forCharacterIndex: inlineCursor, lineHeightRectangle: &lineRect)
+        }), let normalizedLineRect = normalizeTextInputRect(lineRect) {
             return normalizedLineRect
         }
 
@@ -1335,7 +1344,12 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         var triedRanges: Set<NSRange> = []
         for query in cursorRectQueries(for: client) where triedRanges.insert(query.range).inserted {
             var actualRange = NSRange(location: NSNotFound, length: 0)
-            let rect = client.firstRect(forCharacterRange: query.range, actualRange: &actualRange)
+            var rect = NSRect.zero
+            guard withObjCExceptionCatch({
+                rect = client.firstRect(forCharacterRange: query.range, actualRange: &actualRange)
+            }) else {
+                continue
+            }
             if let normalizedRect = normalizeTextInputRect(rect) {
                 return normalizedRect
             }
@@ -1355,8 +1369,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         var queries: [(source: String, range: NSRange)] = []
 
         if hasMarkedText {
-            let markedRange = client.markedRange()
-            if markedRange.location != NSNotFound {
+            var markedRange = NSRange(location: NSNotFound, length: 0)
+            if withObjCExceptionCatch({ markedRange = client.markedRange() }),
+               markedRange.location != NSNotFound {
                 let cursor = min(lastPreeditCursor, max(markedRange.length, 0))
                 queries.append((
                     source: "markedRange",
@@ -1365,8 +1380,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             }
         }
 
-        let selectedRange = client.selectedRange()
-        if selectedRange.location != NSNotFound {
+        var selectedRange = NSRange(location: NSNotFound, length: 0)
+        if withObjCExceptionCatch({ selectedRange = client.selectedRange() }),
+           selectedRange.location != NSNotFound {
             queries.append((
                 source: "selectedRange",
                 range: NSRange(location: selectedRange.location, length: 0)
@@ -1517,48 +1533,77 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     // MARK: Voice dictation bridge
 
     private func liveVoiceClient() -> IMKTextInput? {
-        self.client()
+        var live: IMKTextInput?
+        _ = withObjCExceptionCatch {
+            live = self.client()
+        }
+        return live
     }
 
     func prepareForVoiceDictation(client: AnyObject) -> Bool {
         guard let imkClient = client as? IMKTextInput else { return false }
         guard !IsSecureEventInputEnabled() else { return false }
         if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
-            commitComposition(imkClient)
+            let commitTarget = liveVoiceClient().flatMap {
+                sameVoiceClient(imkClient, $0) ? $0 : nil
+            } ?? imkClient
+            _ = withObjCExceptionCatch {
+                self.commitComposition(commitTarget)
+            }
         }
-        return isActive && liveVoiceClient() === imkClient && !hasMarkedText
+        guard isActive, !hasMarkedText, let live = liveVoiceClient() else { return false }
+        return sameVoiceClient(imkClient, live)
     }
 
     func commitCompositionForVoice(client: AnyObject) {
-        guard let imkClient = client as? IMKTextInput else { return }
+        guard let expectedClient = client as? IMKTextInput else { return }
+        let commitTarget = liveVoiceClient().flatMap {
+            sameVoiceClient(expectedClient, $0) ? $0 : nil
+        } ?? expectedClient
         if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
-            commitComposition(imkClient)
+            _ = withObjCExceptionCatch {
+                self.commitComposition(commitTarget)
+            }
         }
     }
 
-    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool {
-        guard let imkClient = client as? IMKTextInput,
-              !text.isEmpty,
+    func insertVoiceText(
+        _ text: String,
+        into client: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> Bool {
+        guard !text.isEmpty,
               !IsSecureEventInputEnabled(),
               isActive,
-              liveVoiceClient() === imkClient,
               !hasComposition,
-              !hasMarkedText else {
+              !hasMarkedText,
+              let liveClient = liveVoiceClient(),
+              sameVoiceClient(client, liveClient, aIdentifier: expectedClientID) else {
             return false
         }
         invalidatePanelQueries()
         keytao_clear_prediction_context()
         // Rule 2: `IMKTextInput.insertText` has no refusal return value; once called
         // after pre-write checks pass, the text counts as written even if the host
-        // synchronously invalidates context or re-enters `commitComposition`.
-        imkClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        // synchronously invalidates context, re-enters `commitComposition`, or raises
+        // an Objective-C `NSException`. Always write into the live client now.
+        _ = withObjCExceptionCatch {
+            liveClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
         return true
     }
 
-    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot {
+    func voiceContextSnapshot(
+        expectedClient: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> VoiceContextSnapshot {
         let currentClient = liveVoiceClient()
         let hostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let matchedClient = (currentClient === expectedClient) ? currentClient : nil
+        let matchedClient = sameVoiceClient(
+            expectedClient,
+            currentClient,
+            aIdentifier: expectedClientID
+        ) ? currentClient : nil
         let level = matchedClient.flatMap { panelLevel(for: $0) } ?? .popUpMenu
         let caret = matchedClient.flatMap { cursorRect(for: $0) }
         return VoiceContextSnapshot(

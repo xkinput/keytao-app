@@ -7,8 +7,10 @@ BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 SWIFTC="swiftc"
+CLANG="clang"
 if command -v xcrun >/dev/null 2>&1; then
     SWIFTC="xcrun swiftc"
+    CLANG="xcrun clang"
 fi
 
 HEADER_DIR="$BUILD_DIR/CKeytaoCore"
@@ -22,8 +24,13 @@ module CKeytaoCore [system] {
 }
 MMEOF
 
-# Compile coordinator, engines, AudioQueue recorder, state machine, layout, and
-# real VoiceBarPanel with Swift runtime exclusivity checks enabled.
+# Compile ObjC exception/identity bridge, then Swift coordinator, engines,
+# AudioQueue recorder, state machine, layout, and real VoiceBarPanel with
+# Swift runtime exclusivity checks enabled.
+# shellcheck disable=SC2086
+$CLANG -fobjc-arc -g -c \
+    "$IME_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
+    -o "$BUILD_DIR/VoiceObjCBridge.o"
 # shellcheck disable=SC2086
 $SWIFTC \
     -DDEBUG \
@@ -40,6 +47,7 @@ $SWIFTC \
     -I "$HEADER_DIR" \
     -Xfrontend -disable-autolink-library -Xfrontend keytao_core_ffi \
     -o "$BUILD_DIR/voice-tests" \
+    "$BUILD_DIR/VoiceObjCBridge.o" \
     "$IME_DIR/Sources/KeyTaoIME/AiShortcutPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/GlassBackdropPolicy.swift" \
     "$IME_DIR/Sources/KeyTaoIME/ThemeFont.swift" \

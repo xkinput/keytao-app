@@ -1,5 +1,68 @@
 import Foundation
 
+// MARK: - Objective-C Exception & IMKit Client Identity Helpers
+
+@_silgen_name("keytao_objc_try_catch")
+private func keytao_objc_try_catch(
+    _ block: @convention(block) () -> Void
+) -> ObjCBool
+
+@_silgen_name("keytao_objc_is_equal")
+private func keytao_objc_is_equal(
+    _ a: UnsafeRawPointer,
+    _ b: UnsafeRawPointer
+) -> ObjCBool
+
+@_silgen_name("keytao_objc_copy_unique_client_id")
+private func keytao_objc_copy_unique_client_id(
+    _ client: UnsafeRawPointer
+) -> UnsafeMutablePointer<CChar>?
+
+/// Executes `body` inside an Objective-C `@try/@catch (NSException *)` boundary.
+/// Returns `true` if `body` completed normally, or `false` if an `NSException` was caught.
+@discardableResult
+func withObjCExceptionCatch(_ body: () -> Void) -> Bool {
+    keytao_objc_try_catch(body).boolValue
+}
+
+/// Queries `IMKTextInput.uniqueClientIdentifierString()` safely (catching `NSException`).
+/// Returns a non-empty identifier string, or `nil` if unsupported, empty, or raised.
+func voiceClientUniqueIdentifier(_ client: AnyObject) -> String? {
+    let raw = Unmanaged.passUnretained(client).toOpaque()
+    guard let ptr = keytao_objc_copy_unique_client_id(raw) else { return nil }
+    defer { free(ptr) }
+    let value = String(cString: ptr)
+    return value.isEmpty ? nil : value
+}
+
+/// Compares two IMKit client references according to macOS system identity:
+/// 1. Same object (`===`),
+/// 2. Objective-C `isEqual:` (catching any `NSException`),
+/// 3. Same non-empty `uniqueClientIdentifierString()` (only queried when both
+///    object identity and `isEqual:` differ).
+///
+/// Optional lazy identifier providers let callers reuse an owner's cached
+/// identifier from the start of a dictation without repeating cross-process IPC.
+func sameVoiceClient(
+    _ a: AnyObject?,
+    _ b: AnyObject?,
+    aIdentifier: (() -> String?)? = nil,
+    bIdentifier: (() -> String?)? = nil
+) -> Bool {
+    guard let a, let b else { return false }
+    if a === b { return true }
+    let rawA = Unmanaged.passUnretained(a).toOpaque()
+    let rawB = Unmanaged.passUnretained(b).toOpaque()
+    if keytao_objc_is_equal(rawA, rawB).boolValue {
+        return true
+    }
+    let idA = aIdentifier != nil ? aIdentifier!() : voiceClientUniqueIdentifier(a)
+    guard let idA, !idA.isEmpty else { return false }
+    let idB = bIdentifier != nil ? bIdentifier!() : voiceClientUniqueIdentifier(b)
+    guard let idB, !idB.isEmpty else { return false }
+    return idA == idB
+}
+
 enum VoicePhase: String, Codable, Equatable {
     case hidden
     case starting
@@ -439,13 +502,53 @@ struct VoiceSessionPolicy {
     static let errorHideSeconds: TimeInterval = 4.0
 
     /// Strongly retains the owning IMKit client object while the dictation lives
-    /// so its memory address can never be reused by a new client (preventing ABA reuse).
+    /// so its memory address can never be reused by a new client (preventing ABA reuse),
+    /// carries the session generation ID, and lazily caches `uniqueClientIdentifierString()`
+    /// once if pointer identity and `isEqual:` ever differ.
     struct Owner: Equatable {
+        private final class ClientIdentifierCache {
+            private let client: AnyObject
+            private var resolved = false
+            private var cached: String?
+
+            init(client: AnyObject) {
+                self.client = client
+            }
+
+            func value() -> String? {
+                if !resolved {
+                    cached = voiceClientUniqueIdentifier(client)
+                    resolved = true
+                }
+                return cached
+            }
+        }
+
         let client: AnyObject
         let hostPID: Int32
+        let sessionID: UInt64
+        private let identifierCache: ClientIdentifierCache
+
+        init(client: AnyObject, hostPID: Int32, sessionID: UInt64 = 0) {
+            self.client = client
+            self.hostPID = hostPID
+            self.sessionID = sessionID
+            self.identifierCache = ClientIdentifierCache(client: client)
+        }
+
+        func resolveClientIdentifier() -> String? {
+            identifierCache.value()
+        }
 
         static func == (lhs: Owner, rhs: Owner) -> Bool {
-            lhs.client === rhs.client && lhs.hostPID == rhs.hostPID
+            lhs.sessionID == rhs.sessionID
+                && lhs.hostPID == rhs.hostPID
+                && sameVoiceClient(
+                    lhs.client,
+                    rhs.client,
+                    aIdentifier: lhs.resolveClientIdentifier,
+                    bIdentifier: rhs.resolveClientIdentifier
+                )
         }
     }
 
@@ -569,8 +672,8 @@ struct VoiceSessionPolicy {
         }
 
         if isVoiceShortcut {
-            guard voiceAvailable else {
-                // Helper missing -> voice does not exist; key goes to host program.
+            guard voiceAvailable || activePhase.isDictating else {
+                // Helper missing and no active dictation -> voice does not exist; key goes to host program.
                 return .passThrough
             }
             swallowedKeyCodes.insert(keyCode)
@@ -637,7 +740,7 @@ struct VoiceSessionPolicy {
             }
             return .unknownFieldWait
         }
-        if currentClient !== owner.client {
+        if !sameVoiceClient(owner.client, currentClient, aIdentifier: owner.resolveClientIdentifier) {
             unknownFieldSince = nil
             return .cancel
         }

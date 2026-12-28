@@ -350,10 +350,19 @@ for arch in x86_64 arm64; do
 done
 
 echo "==> Building universal Swift IME executable..."
+CLANG_FLAGS=(-g)
+if [ "$PROFILE" == "release" ]; then
+    CLANG_FLAGS=(-O2)
+fi
 SWIFT_SLICES=()
 for arch in arm64 x86_64; do
+    clang -fobjc-arc "${CLANG_FLAGS[@]}" -c \
+        -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
+        "$SCRIPT_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
+        -o "$BUILD_DIR/VoiceObjCBridge-$arch.o"
     swiftc \
         "$SCRIPT_DIR/Sources/KeyTaoIME/"*.swift \
+        "$BUILD_DIR/VoiceObjCBridge-$arch.o" \
         -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
         -module-name KeyTaoIME \
         -disable-bridging-pch \

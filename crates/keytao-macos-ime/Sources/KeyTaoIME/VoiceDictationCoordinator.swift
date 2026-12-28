@@ -53,8 +53,15 @@ struct VoiceContextSnapshot {
 protocol VoiceTextClientController: AnyObject {
     func prepareForVoiceDictation(client: AnyObject) -> Bool
     func commitCompositionForVoice(client: AnyObject)
-    func insertVoiceText(_ text: String, into client: AnyObject) -> Bool
-    func voiceContextSnapshot(expectedClient: AnyObject) -> VoiceContextSnapshot
+    func insertVoiceText(
+        _ text: String,
+        into client: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> Bool
+    func voiceContextSnapshot(
+        expectedClient: AnyObject,
+        expectedClientID: (() -> String?)?
+    ) -> VoiceContextSnapshot
 }
 
 /// Seam observing macOS sleep, screen lock, and fast user switching only while
@@ -165,14 +172,12 @@ final class VoiceDictationCoordinator {
     private var sessionActive = false
     private var isWritingPendingCommit = false
     private var captureToken: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
 
     private var isInPollTick = false
     private var needsRepoll = false
 
     private weak var ownerController: VoiceTextClientController?
-    /// Strongly retained from shortcut until dictation/pending commit ends (Rule 3: prevents ABA).
-    private var ownerClient: AnyObject?
-    private var ownerHostPID: Int32 = 0
     private weak var swallowedKeyController: VoiceTextClientController?
 
     init(
@@ -239,6 +244,10 @@ final class VoiceDictationCoordinator {
 
     var isObservingSystemEvents: Bool {
         observingSystemEvents
+    }
+
+    var isPolling: Bool {
+        pollTimer != nil
     }
 
     /// Evaluates a keyDown `NSEvent` from `KeyTaoInputController`.
@@ -384,8 +393,6 @@ final class VoiceDictationCoordinator {
         policy.resetSession()
         sessionActive = false
         ownerController = nil
-        ownerClient = nil
-        ownerHostPID = 0
         hideBarPanel(animated: false, releaseAfterHide: true)
         stopPolling()
         systemBackend?.shutdown()
@@ -398,6 +405,47 @@ final class VoiceDictationCoordinator {
 
     // MARK: - Toggle & Session Lifecycle
 
+    private func isSameOwner(
+        controller: VoiceTextClientController,
+        client: AnyObject,
+        owner: VoiceSessionPolicy.Owner
+    ) -> Bool {
+        guard ownerController === controller else { return false }
+        if let currentPID = frontmostHostPID(), currentPID != owner.hostPID {
+            return false
+        }
+        return sameVoiceClient(
+            owner.client,
+            client,
+            aIdentifier: owner.resolveClientIdentifier
+        )
+    }
+
+    private func prepareForVoiceDictationSafely(
+        controller: VoiceTextClientController,
+        client: AnyObject
+    ) -> Bool {
+        var prepared = false
+        let ok = withObjCExceptionCatch {
+            prepared = controller.prepareForVoiceDictation(client: client)
+        }
+        return ok && prepared
+    }
+
+    private func voiceContextSnapshotSafely(
+        controller: VoiceTextClientController,
+        owner: VoiceSessionPolicy.Owner
+    ) -> VoiceContextSnapshot? {
+        var snapshot: VoiceContextSnapshot?
+        let ok = withObjCExceptionCatch {
+            snapshot = controller.voiceContextSnapshot(
+                expectedClient: owner.client,
+                expectedClientID: owner.resolveClientIdentifier
+            )
+        }
+        return ok ? snapshot : nil
+    }
+
     private func toggle(
         controller: VoiceTextClientController,
         client: AnyObject,
@@ -407,17 +455,28 @@ final class VoiceDictationCoordinator {
 
         // Rule 6: fetch any finished-but-uncollected text BEFORE toggling and write it first.
         if let finished = activeBackend?.takeText(), !finished.isEmpty {
-            if ownerController === controller && ownerClient === client {
+            if let owner = policy.owner,
+               isSameOwner(controller: controller, client: client, owner: owner) {
                 policy.enqueuePendingCommit(text: finished, now: now)
             }
         }
         if policy.hasPendingCommit {
-            if ownerController === controller && ownerClient === client {
+            if let owner = policy.owner,
+               isSameOwner(controller: controller, client: client, owner: owner) {
+                let preWriteSessionID = owner.sessionID
                 if !isSecureInput() {
-                    _ = controller.prepareForVoiceDictation(client: client)
+                    _ = prepareForVoiceDictationSafely(controller: controller, client: client)
+                    if policy.owner?.sessionID != preWriteSessionID {
+                        return
+                    }
                 }
-                switch attemptPendingCommit(controller: controller, expectedClient: client, now: now) {
+                switch attemptPendingCommit(controller: controller, owner: owner, now: now) {
                 case .wrote, .idle:
+                    if policy.owner?.sessionID != preWriteSessionID {
+                        // A reentrant callback cancelled or started a new dictation:
+                        // touch nothing of the new session.
+                        return
+                    }
                     if currentEffectivePhase() == .hidden && !policy.hasPendingCommit {
                         stopAudioCapture(waitUntilDisposed: false)
                         stopSystemObservers()
@@ -426,6 +485,9 @@ final class VoiceDictationCoordinator {
                 case .cancelled:
                     return
                 case .waiting, .committedComposition:
+                    if policy.owner?.sessionID != preWriteSessionID {
+                        return
+                    }
                     ensurePolling()
                     return
                 }
@@ -437,10 +499,11 @@ final class VoiceDictationCoordinator {
 
         let phase = currentEffectivePhase()
 
-        // If already dictating on this client, toggle ends starting/listening (or is a no-op during Converting).
+        // If already dictating on this client, toggle ends starting/listening (or is a no-op during Converting),
+        // even if the user switched `voiceEngine` to an engine that is currently unavailable.
         if phase.isDictating {
-            guard ownerController === controller,
-                  ownerClient === client,
+            guard let owner = policy.owner,
+                  isSameOwner(controller: controller, client: client, owner: owner),
                   let backend = activeBackend else {
                 cancelAll(animated: false)
                 return
@@ -453,35 +516,39 @@ final class VoiceDictationCoordinator {
             return
         }
 
-        // Starting a new dictation: fresh password check, verify host, commit open composition.
+        // Starting a new dictation: verify target engine availability, fresh password check,
+        // verify host, and commit open composition.
+        guard isVoiceAvailable(for: engineChoice) else { return }
         guard !isSecureInput() else { return }
         guard let hostPID = frontmostHostPID(), hostPID != currentProcessPID else {
             return
         }
-        if !controller.prepareForVoiceDictation(client: client) {
+        if !prepareForVoiceDictationSafely(controller: controller, client: client) {
             return
         }
 
-        // Clear any stale error and bind ownership strongly to this exact client/host.
+        // Clear any stale error and bind ownership strongly to this exact client/host/session.
         policy.clearLocalError()
         activeBackend?.dismissError(now: now)
+        sessionGeneration &+= 1
         ownerController = controller
-        ownerClient = client
-        ownerHostPID = hostPID
-        policy.setOwner(VoiceSessionPolicy.Owner(client: client, hostPID: hostPID))
+        policy.setOwner(VoiceSessionPolicy.Owner(
+            client: client,
+            hostPID: hostPID,
+            sessionID: sessionGeneration
+        ))
 
         // Check permissions before starting audio or showing the bar.
         switch permissionChecker.checkAndRequest(for: engineChoice) {
         case .requestMicrophone, .requestSpeechRecognition:
             // Contract: first time only asks the system; no bar is shown.
-            // TCC dialog steals focus so keyUp may never arrive -> clear swallowed keys.
+            // TCC dialog steals focus so keyUp may never arrive -> clear swallowed keys,
+            // hide any previously visible error bar, and stop polling immediately.
             policy.clearSwallowedKeys()
             swallowedKeyController = nil
-            policy.setOwner(nil)
-            sessionActive = false
-            ownerController = nil
-            ownerClient = nil
-            ownerHostPID = 0
+            stopSystemObservers()
+            hideBarPanel(animated: false, releaseAfterHide: true)
+            stopPollingAndClearOwner()
             return
 
         case let .deny(kind):
@@ -659,8 +726,6 @@ final class VoiceDictationCoordinator {
         policy.resetSession()
         sessionActive = false
         ownerController = nil
-        ownerClient = nil
-        ownerHostPID = 0
         hideBarPanel(animated: animated, releaseAfterHide: true)
         stopPolling()
     }
@@ -675,17 +740,21 @@ final class VoiceDictationCoordinator {
 
     /// Single authoritative pending-text writer used by both `pollTick()` and `toggle()`.
     /// Performs the fresh pre-write context/password/composition checks once, takes the
-    /// text OUT of `policy` BEFORE calling `insertVoiceText`, and only restores it (with
-    /// its original `writeFirstAttemptAt` timestamp) on a definite refusal.
+    /// text OUT of `policy` BEFORE calling `insertVoiceText`, writes into the live client,
+    /// catches any Objective-C `NSException` from the host, and only restores the text
+    /// (preserving `writeFirstAttemptAt`) on a definite refusal within the same session.
     private func attemptPendingCommit(
         controller: VoiceTextClientController,
-        expectedClient: AnyObject,
+        owner: VoiceSessionPolicy.Owner,
         now: TimeInterval
     ) -> PendingCommitStepResult {
         guard policy.hasPendingCommit else { return .idle }
 
         let freshSecure = isSecureInput()
-        let freshSnap = controller.voiceContextSnapshot(expectedClient: expectedClient)
+        guard let freshSnap = voiceContextSnapshotSafely(controller: controller, owner: owner) else {
+            cancelAll(animated: false)
+            return .cancelled
+        }
         let freshHostPID = freshSnap.hostPID ?? frontmostHostPID()
         let freshDecision = policy.evaluateContext(
             now: now,
@@ -699,8 +768,10 @@ final class VoiceDictationCoordinator {
             return .cancelled
         }
 
+        let liveClient = freshSnap.client
         let canWriteField = (freshDecision == .valid)
-            && (freshSnap.client === expectedClient)
+            && (liveClient != nil)
+            && sameVoiceClient(owner.client, liveClient, aIdentifier: owner.resolveClientIdentifier)
             && !freshSecure
         let hasBlockingComposition = freshSnap.hasComposition || freshSnap.hasMarkedText
 
@@ -714,15 +785,35 @@ final class VoiceDictationCoordinator {
             return .waiting
         case .commitComposition:
             // Step (a): commit composition alone; do not touch voice text.
-            controller.commitCompositionForVoice(client: expectedClient)
+            guard let targetClient = liveClient else { return .waiting }
+            let ok = withObjCExceptionCatch {
+                controller.commitCompositionForVoice(client: targetClient)
+            }
+            if !ok {
+                cancelAll(animated: false)
+                return .cancelled
+            }
             return .committedComposition
         case let .writeText(pending):
             // Step (b): `pending` is already removed from `policy`, so any reentrant
             // callback during `insertVoiceText` finds nothing to write.
+            guard let targetClient = liveClient else {
+                let kept = policy.restoreRefusedPendingCommit(pending, now: now)
+                return kept ? .waiting : .idle
+            }
             isWritingPendingCommit = true
-            let written = controller.insertVoiceText(pending.text, into: expectedClient)
+            var written = true
+            let ok = withObjCExceptionCatch {
+                written = controller.insertVoiceText(
+                    pending.text,
+                    into: targetClient,
+                    expectedClientID: owner.resolveClientIdentifier
+                )
+            }
             isWritingPendingCommit = false
-            if written {
+            if !ok || written {
+                // Text that may have been written (including when the host raised an
+                // NSException during insertText) counts as written.
                 return .wrote
             }
             let kept = policy.restoreRefusedPendingCommit(pending, now: now)
@@ -751,8 +842,6 @@ final class VoiceDictationCoordinator {
         policy.setOwner(nil)
         sessionActive = false
         ownerController = nil
-        ownerClient = nil
-        ownerHostPID = 0
     }
 
     /// Drives one poll cycle. Reentrancy-safe: if a host/IMKit callback invokes
@@ -782,12 +871,16 @@ final class VoiceDictationCoordinator {
         }
         activeBackend?.tick(now: now)
 
-        guard let controller = ownerController, let expectedClient = ownerClient else {
+        guard let controller = ownerController, let owner = policy.owner else {
             cancelAll(animated: false)
             return
         }
+        let tickSessionID = owner.sessionID
 
-        let snapshot = controller.voiceContextSnapshot(expectedClient: expectedClient)
+        guard let snapshot = voiceContextSnapshotSafely(controller: controller, owner: owner) else {
+            cancelAll(animated: false)
+            return
+        }
         let secure = isSecureInput()
         let hostPID = snapshot.hostPID ?? frontmostHostPID()
         let contextDecision = policy.evaluateContext(
@@ -822,17 +915,21 @@ final class VoiceDictationCoordinator {
         if policy.hasPendingCommit {
             switch attemptPendingCommit(
                 controller: controller,
-                expectedClient: expectedClient,
+                owner: owner,
                 now: now
             ) {
             case .cancelled:
                 return
             case .committedComposition:
-                if needsRepoll {
+                if policy.owner?.sessionID != tickSessionID || needsRepoll {
                     return
                 }
             case .idle, .waiting, .wrote:
-                break
+                if policy.owner?.sessionID != tickSessionID {
+                    // A reentrant callback cancelled this session or started a new dictation:
+                    // touch nothing of the new session.
+                    return
+                }
             }
         }
 
