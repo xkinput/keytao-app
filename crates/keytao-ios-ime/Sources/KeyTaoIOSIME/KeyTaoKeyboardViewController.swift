@@ -690,7 +690,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case KeyTaoCommandType.shift:
             keyboardView?.toggleShift()
         case KeyTaoCommandType.mode:
-            handleMode(command.value)
+            if isHostTextProxyLockedBySearch {
+                keyboardView?.toggleSearchLanguage()
+            } else {
+                handleMode(command.value)
+            }
         case KeyTaoCommandType.keyboardPicker:
             // Reached only when the transparent handleInputModeList overlay is
             // not in place (expanded panel, custom layout position).
@@ -769,7 +773,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool {
         defer { releaseMemoryIfNeeded() }
         guard refreshInputDocumentIfNeeded() else { return false }
-        return commitPendingComposition()
+        let committed = commitPendingComposition()
+        flushPendingHostInsert()
+        return committed
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {
@@ -806,6 +812,30 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {
         guard let config = baseKeyboardConfig else { return }
         applyKeyboardPresentation(config: config)
+    }
+
+    func installKeyboardViewForTesting(_ view: KeyTaoIOSKeyboardView) {
+        keyboardView = view
+        view.delegate = self
+        inputAvailable = true
+        keyboardVisible = true
+    }
+
+    func applyStateForTesting(_ state: KeyTaoImeState) {
+        apply(state)
+    }
+
+    func setCurrentStateForTesting(_ state: KeyTaoImeState) {
+        currentState = state
+        updateKeyboardState()
+    }
+
+    func handleCommandForTesting(_ command: KeyTaoKeyCommand) {
+        performCommand(command)
+    }
+
+    func applyHostTraitsForTesting() {
+        applyHostTraits()
     }
 
     /// The layout drops paging keys when the runtime cannot turn a page
@@ -1062,6 +1092,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {
+        guard !isHostTextProxyLockedBySearch else { return }
         guard refreshInputDocumentIfNeeded() else { return }
         guard clipboardReadAllowed else {
             resetClipboardState()
@@ -1559,7 +1590,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             backspaceRestoreStack.append(deletedText)
             recordEditForUndo(.deleteBackward, text: deletedText)
             return true
-        }
+        } ?? false
     }
 
     /// `documentContextBeforeInput` only returns the slice the host chose to
@@ -1647,6 +1678,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             // Single cross-platform Enter semantics: hand XK_Return to Rime and
             // let the common layer decide, never commit the preedit literally.
             apply(engine.processEnter())
+            return
+        }
+        if isHostTextProxyLockedBySearch {
             return
         }
         let behavior = keyboardView?.currentConfig().enterKeyBehavior ?? KeyTaoEnterKeyBehavior.system
@@ -1919,8 +1953,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func handleEditAction(_ action: String, value: String?) {
-        if keyboardView?.isEmojiSearching == true,
-           !["paste", "pasteText", "tab", "repeatCommit"].contains(action) { return }
+        if isHostTextProxyLockedBySearch,
+           !["paste", "pasteText"].contains(action) { return }
         switch action {
         case "paste":
             pasteClipboard()
@@ -2528,9 +2562,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
-        if state.deleteBefore > 0, !state.committed.isEmpty {
-            if !applyInlineCorrection(state) {
-                invalidateCloudPredictionContext()
+        if state.deleteBefore > 0 {
+            if isHostTextProxyLockedBySearch {
+                _ = keyboardView?.applyEmojiSearchReplacement(
+                    deleteBefore: state.deleteBefore,
+                    replaceOriginal: state.replaceOriginal,
+                    committed: state.committed
+                )
+            } else if !state.committed.isEmpty {
+                if !applyInlineCorrection(state) {
+                    invalidateCloudPredictionContext()
+                }
             }
         } else if !state.committed.isEmpty {
             guard insertHostText(state.committed) else { return }
@@ -2826,14 +2868,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         baseKeyboardConfig?.hostMarkedTextEnabled ?? true
     }
 
-    /// Every write into the host goes through here so that our own
-    /// textWillChange / selectionWillChange callbacks do not look like the user
-    /// moving to a different field. The guard is released on the next main-queue
-    /// turn because the proxy notifies back asynchronously for some hosts.
+    private var isHostTextProxyLockedBySearch: Bool {
+        keyboardView?.isEmojiSearching == true
+    }
+
+    /// Single gate for every mutation of `textDocumentProxy`.
+    /// While Unified Search is open, only a tapped search result
+    /// (`allowDuringSearch: true`) may reach the host application's text field;
+    /// every other write, deletion, marked-text update, or cursor movement is
+    /// routed to the search query at its caller or dropped here.
+    /// Also tracks `hostTextMutationDepth` so our own callbacks do not look like
+    /// the user moving to a different field.
     @discardableResult
-    private func withHostTextMutation<Result>(_ body: () -> Result) -> Result {
+    private func withHostTextMutation<Result>(allowDuringSearch: Bool = false, _ body: () -> Result) -> Result? {
+        guard allowDuringSearch || !isHostTextProxyLockedBySearch else {
+            return nil
+        }
         // No write may overtake a commit that is still waiting for its turn.
-        flushPendingHostInsert()
+        flushPendingHostInsert(allowDuringSearch: allowDuringSearch)
         hostTextMutationDepth += 1
         let result = body()
         DispatchQueue.main.async { [weak self] in
@@ -2851,14 +2903,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return true
         }
         if intoSearch, keyboardView?.appendEmojiSearchText(text) == true { return true }
+        let allowDuringSearch = !intoSearch
+        guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return true }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         backspaceRestoreStack.removeAll()
         recordEditForUndo(.insert, text: text)
         let code = markedTextOwnership.text
-        if let pending = pendingHostInsert, pending.document == documentIdentifier {
+        if !allowDuringSearch, let pending = pendingHostInsert, pending.document == documentIdentifier {
             pendingHostInsert = (pending.text + text, pending.document)
-        } else if !code.isEmpty, let documentIdentifier, markedTextOwnership.release(for: documentIdentifier) {
+        } else if !allowDuringSearch, !code.isEmpty, let documentIdentifier, markedTextOwnership.release(for: documentIdentifier) {
             // Select the code now and insert over it a turn later. Hosts can keep a code
             // set to "" or apply a turn's insertText before its marked text, so only a
             // selection made in an earlier turn is sure to be what the commit replaces.
@@ -2868,24 +2922,29 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
             pendingHostInsert = (text, documentIdentifier)
         } else {
-            clearHostMarkedText()
-            guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
-            withHostTextMutation {
+            if !allowDuringSearch {
+                clearHostMarkedText()
+                guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
+            }
+            withHostTextMutation(allowDuringSearch: allowDuringSearch) {
                 textDocumentProxy.insertText(text)
             }
             hostInsertGeneration &+= 1
         }
-        scheduleHostMarkedText()
+        if !isHostTextProxyLockedBySearch {
+            scheduleHostMarkedText()
+        }
         return inputContextIsCurrent(generation, documentIdentifier: documentIdentifier)
     }
 
     /// Inserts the commit that waited a turn for its code to be selected, unless the
     /// field has changed since. A context reset in the same field does not drop it.
-    private func flushPendingHostInsert() {
+    private func flushPendingHostInsert(allowDuringSearch: Bool = false) {
+        guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return }
         guard let pending = pendingHostInsert else { return }
         pendingHostInsert = nil
         guard currentDocumentIdentifier() == pending.document else { return }
-        withHostTextMutation {
+        withHostTextMutation(allowDuringSearch: allowDuringSearch) {
             textDocumentProxy.insertText(pending.text)
         }
         hostInsertGeneration &+= 1
@@ -3159,6 +3218,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             )
         }
         guard traits != hostTraits else {
+            keyboardView?.learningEnabled = !traits.bypassesRime && !traits.isSensitive
             return
         }
         let previouslySensitive = hostTraits.isSensitive
@@ -3180,12 +3240,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// preedit, no candidates, and nothing that could be learnt into the user
     /// dictionary (D9).
     private func applyInputPolicyForHost() {
+        let bypass = hostTraits.bypassesRime
+        let composing = !bypass
+        let learning = composing && !hostTraits.isSensitive
+        keyboardView?.learningEnabled = learning
         guard engine.nativeReady else {
             return
         }
-        let bypass = hostTraits.bypassesRime
-        let composing = !bypass
-        let state = engine.setInputPolicy(composing: composing, learning: composing)
+        let state = engine.setInputPolicy(composing: composing, learning: learning)
         if !composing {
             clearHostMarkedText()
         }

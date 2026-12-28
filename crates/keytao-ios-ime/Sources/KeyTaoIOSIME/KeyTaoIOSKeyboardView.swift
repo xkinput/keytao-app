@@ -1662,6 +1662,30 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     @discardableResult
+    func applyEmojiSearchReplacement(deleteBefore: Int, replaceOriginal: String?, committed: String) -> Bool {
+        guard var session = searchSession else { return false }
+        var query = session.query
+        if let original = replaceOriginal, !original.isEmpty {
+            guard query.hasSuffix(original) else { return false }
+            query.removeLast(original.count)
+            query.append(committed)
+        } else if deleteBefore > 0 {
+            let removeCount = min(deleteBefore, query.count)
+            if removeCount > 0 { query.removeLast(removeCount) }
+            query.append(committed)
+        } else {
+            query.append(committed)
+        }
+        session.query = query
+        searchSession = session
+        searchResultScrollX = 0
+        refreshSearchResults()
+        invalidateLayoutAndDisplay()
+        announceSearchResultsIfNeeded()
+        return true
+    }
+
+    @discardableResult
     func deleteEmojiSearchText() -> Bool {
         guard searchSession != nil else { return false }
         if searchSession?.query.isEmpty == false {
@@ -9757,6 +9781,17 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
             && config.clipboardReturnAfterPaste && command.type == KeyTaoCommandType.edit && command.value == "paste"
+        if command.type == KeyTaoCommandType.mode, isEmojiSearching {
+            let value = command.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if value == "chinese" || value == "zh" || value == "cn" {
+                if isSearchEnglish { toggleSearchLanguage() }
+            } else if value == "english" || value == "ascii" || value == "en" {
+                if !isSearchEnglish { toggleSearchLanguage() }
+            } else {
+                toggleSearchLanguage()
+            }
+            return
+        }
         if command.type == KeyTaoCommandType.keyboardMode {
             if isEmojiSearching {
                 if command.value == "numbers" || command.value == "letters" {

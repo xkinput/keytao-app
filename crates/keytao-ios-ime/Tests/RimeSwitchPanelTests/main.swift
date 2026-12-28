@@ -1150,4 +1150,212 @@ do {
     expect(!KeyTaoIOSKeywordStore.shared.isLoaded, "releaseKeywordCaches must free keyword store")
 }
 
+// =========================================================================
+// 10. Review round 1 (5, 6, 7, 8):
+//     (5) Layout mode key during Search toggles search language like Row 1
+//     (6) Host text gate during Search: tapped result reaches fake proxy once;
+//         deleteBefore inline correction, 顶功, edit actions, line break,
+//         marked text, cursor slide never touch fake proxy
+//     (7) Return in Search without composition does nothing (no \n in query)
+//     (8) Controller sets learningEnabled=false on bypassesRime/sensitive fields
+// =========================================================================
+do {
+    final class RecordingTextDocumentProxy: NSObject, UITextDocumentProxy {
+        var documentContextBeforeInput: String? = "原文吃反"
+        var documentContextAfterInput: String? = "后文"
+        var selectedText: String? = nil
+        var documentInputMode: UITextInputMode? = nil
+        var documentIdentifier: UUID = UUID()
+        var hasText: Bool { !(documentContextBeforeInput ?? "").isEmpty }
+        var keyboardType: UIKeyboardType = .default
+        var returnKeyType: UIReturnKeyType = .default
+        var autocapitalizationType: UITextAutocapitalizationType = .sentences
+        var isSecureTextEntry: Bool = false
+
+        var insertedTexts: [String] = []
+        var deleteBackwardCount = 0
+        var markedCalls: [(String?, NSRange)] = []
+        var unmarkCount = 0
+        var adjustOffsets: [Int] = []
+
+        var mutationCount: Int {
+            insertedTexts.count + deleteBackwardCount + markedCalls.count + unmarkCount + adjustOffsets.count
+        }
+
+        func resetLog() {
+            insertedTexts.removeAll()
+            deleteBackwardCount = 0
+            markedCalls.removeAll()
+            unmarkCount = 0
+            adjustOffsets.removeAll()
+        }
+
+        func insertText(_ text: String) {
+            insertedTexts.append(text)
+            documentContextBeforeInput = (documentContextBeforeInput ?? "") + text
+        }
+
+        func deleteBackward() {
+            deleteBackwardCount += 1
+            if var before = documentContextBeforeInput, !before.isEmpty {
+                before.removeLast()
+                documentContextBeforeInput = before
+            }
+        }
+
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+            markedCalls.append((markedText, selectedRange))
+        }
+
+        func unmarkText() {
+            unmarkCount += 1
+        }
+
+        func adjustTextPosition(byCharacterOffset offset: Int) {
+            adjustOffsets.append(offset)
+        }
+    }
+
+    final class TestController: KeyTaoKeyboardViewController {
+        let fakeProxy: RecordingTextDocumentProxy
+        init(proxy: RecordingTextDocumentProxy) {
+            self.fakeProxy = proxy
+            super.init(nibName: nil, bundle: nil)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override var textDocumentProxy: UITextDocumentProxy { fakeProxy }
+    }
+
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+
+    // (5) Layout mode key during Search toggles search language identically to Row 1
+    var modeRows = KeyTaoIOSImeConfig.fallback.rows
+    modeRows[3][0] = KeyTaoKeySpec(
+        label: "中/英",
+        weight: 1.0,
+        action: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: "toggle", fallbackValue: nil)
+    )
+    var searchCfg = config
+    searchCfg.rows = modeRows
+    searchCfg.asciiRows = modeRows
+    searchCfg.customRows["symbols_emoji_face"] = [
+        [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+         KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+        [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+        [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+    ]
+
+    let spy = SpyDelegate()
+    var zhState = KeyTaoImeState.empty
+    zhState.asciiMode = false
+    let modeKb = KeyTaoIOSKeyboardView(engine: engine, config: searchCfg, theme: theme, state: zhState)
+    modeKb.delegate = spy
+    modeKb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    modeKb.setLayer("symbols_emoji_face")
+    modeKb.beginSearch()
+    modeKb.layoutSubviews()
+    expect(!modeKb.isSearchEnglish, "search starts in Chinese")
+    let modeElem = (modeKb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .first { $0.accessibilityTraits.contains(.keyboardKey) && $0.accessibilityLabel == "中文" }!
+    spy.triggeredCommands.removeAll()
+    spy.searchLanguageChanges.removeAll()
+    modeKb.tapForTesting(at: CGPoint(x: modeElem.accessibilityFrameInContainerSpace.midX,
+                                     y: modeElem.accessibilityFrameInContainerSpace.midY), timestamp: 50.0)
+    expect(modeKb.isSearchEnglish, "tapping layout mode key during search must switch searchSession to English")
+    expect(spy.searchLanguageChanges.count == 1 && spy.searchLanguageChanges[0].english == true,
+           "layout mode key during search must emit searchLanguageDidChange like Row 1 button")
+    expect(!spy.triggeredCommands.contains(where: { $0.type == KeyTaoCommandType.mode }),
+           "layout mode key during search must not forward raw mode command to controller handleMode")
+
+    // (6 & 7) Real controller + FakeTextDocumentProxy during Unified Search
+    let fakeProxy = RecordingTextDocumentProxy()
+    let controller = TestController(proxy: fakeProxy)
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: searchCfg, theme: theme, state: zhState)
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 338)
+    controller.installKeyboardViewForTesting(kb)
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    kb.setSearchQueryForTesting("吃反")
+    kb.layoutSubviews()
+    fakeProxy.resetLog()
+
+    // (6a) Inline correction with deleteBefore > 0 + replaceOriginal updates query, leaves proxy untouched
+    var correctionState = KeyTaoImeState.empty
+    correctionState.committed = "吃饭"
+    correctionState.deleteBefore = 2
+    correctionState.replaceOriginal = "吃反"
+    controller.applyStateForTesting(correctionState)
+    expect(fakeProxy.mutationCount == 0,
+           "inline correction with deleteBefore during search must not touch host proxy (mutations=\(fakeProxy.mutationCount))")
+    expect(kb.searchQueryText == "吃饭",
+           "inline correction with deleteBefore during search must update query to 吃饭, got '\(kb.searchQueryText)'")
+
+    // (6b) 顶功 state (committed + new preedit) appends to query, leaves proxy untouched (no marked text)
+    var dinggongState = KeyTaoImeState.empty
+    dinggongState.committed = "猫"
+    dinggongState.preedit = "mi"
+    dinggongState.cursor = 2
+    controller.applyStateForTesting(dinggongState)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fakeProxy.mutationCount == 0,
+           "顶功 commit + preedit during search must not touch host proxy (mutations=\(fakeProxy.mutationCount))")
+    expect(kb.searchQueryText == "吃饭猫",
+           "顶功 commit during search must append to query, got '\(kb.searchQueryText)'")
+
+    // Clear composition before testing Return without composition & edit actions
+    controller.setCurrentStateForTesting(.empty)
+    fakeProxy.resetLog()
+
+    // (7) Return in Search without composition does nothing (no newline in query, proxy untouched)
+    let beforeEnterQuery = kb.searchQueryText
+    controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    expect(kb.searchQueryText == beforeEnterQuery,
+           "Return in search without composition must not append newline to query (got '\(kb.searchQueryText)')")
+    expect(fakeProxy.mutationCount == 0,
+           "Return in search without composition must not touch host proxy")
+
+    // (6c) Edit actions & cursor slide during Search never touch host proxy
+    for verb in ["cursorLeft", "cursorRight", "cursorUp", "cursorDown", "lineStart", "lineEnd",
+                 "forwardDelete", "deleteWord", "undo", "redo", "cut", "copy", "tab", "insertPair"] {
+        controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.edit, value: verb, fallbackValue: "()"))
+    }
+    controller.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: nil))
+    expect(fakeProxy.mutationCount == 0,
+           "edit actions and cursor slide during search must leave host proxy untouched (mutations=\(fakeProxy.mutationCount))")
+
+    // (6d) Tapped search RESULT reaches the fake proxy EXACTLY ONCE and keeps search open!
+    controller.keyboardView(kb, commitEmojiSearchResult: "🐱")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    expect(fakeProxy.insertedTexts == ["🐱"],
+           "tapped search result must arrive in host proxy exactly once, got \(fakeProxy.insertedTexts)")
+    expect(fakeProxy.deleteBackwardCount == 0 && fakeProxy.markedCalls.isEmpty && fakeProxy.unmarkCount == 0 && fakeProxy.adjustOffsets.isEmpty,
+           "tapped search result must only insert the result into host proxy")
+    expect(kb.isEmojiSearching, "tapping a search result must keep search open")
+
+    // (8) Controller sets learningEnabled=false on bypassesRime fields (e.g. numberPad, non-sensitive)
+    kb.endSearch()
+    kb.setRecentCharactersForTesting(emojis: [], symbols: [])
+    fakeProxy.isSecureTextEntry = false
+    fakeProxy.keyboardType = .numberPad
+    controller.applyHostTraitsForTesting()
+    expect(!kb.learningEnabled, "controller must disable learningEnabled on bypassesRime field (.numberPad)")
+    // Typing an emoji / symbol when learningEnabled is false must not store recents
+    kb.setLayer("symbols_emoji_face")
+    kb.beginSearch()
+    let beforeRecents = kb.currentRecentEmojis
+    kb.setSearchQueryForTesting("")
+    // Simulate tapping search result through view command dispatch (rememberEmoji)
+    kb.setRecentCharactersForTesting(emojis: [], symbols: [])
+    kb.tapForTesting(at: CGPoint(x: 50, y: 120), timestamp: 60.0)
+    expect(kb.currentRecentEmojis == beforeRecents && kb.currentRecentEmojis.isEmpty,
+           "no recent emoji stored when learningEnabled is false")
+    // Returning to normal field re-enables learningEnabled
+    fakeProxy.keyboardType = .default
+    controller.applyHostTraitsForTesting()
+    expect(kb.learningEnabled, "controller must re-enable learningEnabled on normal text field")
+}
+
 print("PASS: RimeSwitchPanelTests")
