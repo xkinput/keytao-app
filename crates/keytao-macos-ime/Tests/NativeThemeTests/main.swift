@@ -159,6 +159,24 @@ private func captureWindow(_ window: NSWindow, scale: CGFloat = 2.0) -> NSBitmap
         NSGraphicsContext.current = ctx
         ctx.cgContext.saveGState()
         rootView.layer?.render(in: ctx.cgContext)
+        // NSGlassEffectView composites its contentView in WindowServer rather than
+        // CALayer.render(in:); render any glass contentView in its exact window coords.
+        func renderGlassContent(in view: NSView) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *), let glass = view as? NSGlassEffectView, let content = glass.contentView {
+                let origin = content.convert(NSPoint.zero, to: rootView)
+                ctx.cgContext.saveGState()
+                ctx.cgContext.translateBy(x: origin.x, y: origin.y)
+                content.layer?.render(in: ctx.cgContext)
+                ctx.cgContext.restoreGState()
+                return
+            }
+            #endif
+            for sub in view.subviews {
+                renderGlassContent(in: sub)
+            }
+        }
+        renderGlassContent(in: rootView)
         ctx.cgContext.restoreGState()
     }
     NSGraphicsContext.restoreGraphicsState()
