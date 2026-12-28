@@ -1,7 +1,11 @@
 !ifndef KEYTAO_UPGRADE_EXISTING_INCLUDED
 !define KEYTAO_UPGRADE_EXISTING_INCLUDED
+!ifndef KEYTAO_VOICE_EXE
+  !define KEYTAO_VOICE_EXE "keytao-voice.exe"
+!endif
 
 Function PrepareExistingInstallation
+  ExecWait '"$WINDIR\System32\taskkill.exe" /IM ${KEYTAO_VOICE_EXE} /F' $2
 !ifdef EXACT_RUNTIME
   ${If} ${FileExists} "$INSTDIR\flutter_windows.dll"
     Abort "Detected an existing KeyTao (Flutter) installation. Please uninstall the existing version before installing KeyTao Exact."

@@ -3,7 +3,8 @@ param(
     [string]$Arch = "native",
     [string]$Version = $env:LIBRIME_VERSION,
     [switch]$DebugBuild,
-    [switch]$SkipAppRuntime
+    [switch]$SkipAppRuntime,
+    [switch]$SkipVoice
 )
 
 $ErrorActionPreference = "Stop"
@@ -344,6 +345,11 @@ function Find-WindowsRuntimeDll([string]$Name, [string]$WindowsArch) {
 $cargoArgs = @("build", "-p", "keytao-windows-ime", "--target", $target)
 if ($Arch -ne "x86") {
     $cargoArgs += @("-p", "keytao-windows-ime-server", "-p", "keytao-setup-helper")
+    # Build keytao-voice.exe (ggml compiled via cc::Build + MSVC cl.exe; no cmake needed).
+    # CI needs Visual Studio C++ x64 (VC.Tools.x86.x64) + ARM64 (VC.Tools.ARM64) + Windows SDK.
+    if (-not $SkipVoice) {
+        $cargoArgs += @("-p", "keytao-voice-helper")
+    }
 }
 if (-not $DebugBuild) {
     $cargoArgs += "--release"
@@ -406,6 +412,10 @@ Copy-Item -Force -LiteralPath $dll -Destination $runtimeDir
 if ($Arch -ne "x86") {
     $server = Join-Path $cargoTargetRoot "$target\$profile\keytao-windows-ime-server.exe"
     Copy-Item -Force -LiteralPath $server -Destination $runtimeDir
+    if (-not $SkipVoice) {
+        $voice = Join-Path $cargoTargetRoot "$target\$profile\keytao-voice.exe"
+        Copy-Item -Force -LiteralPath $voice -Destination $runtimeDir
+    }
 }
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "crates\keytao-theme\default-theme.yaml") -Destination $runtimeDir
 Copy-Item -Force -LiteralPath (Join-Path $vendorDir "librime-features.txt") -Destination $runtimeDir

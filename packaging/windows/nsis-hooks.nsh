@@ -9,6 +9,9 @@
 !define KEYTAO_IME_REG_KEY "Software\KeyTao"
 !define KEYTAO_APP_PROTOCOL_KEY "Software\Classes\keytao"
 !define KEYTAO_IME_LEGACY_X86_DIR "$PROGRAMFILES32\KeyTao\keytao-windows-ime-runtime\x86"
+!ifndef KEYTAO_VOICE_EXE
+  !define KEYTAO_VOICE_EXE "keytao-voice.exe"
+!endif
 
 !macro NSIS_HOOK_POSTINSTALL
   ${If} ${RunningX64}
@@ -40,6 +43,15 @@
     DetailPrint "KeyTao input method server is missing from the installation: $4"
     Return
   ${EndIf}
+!ifndef EXACT_RUNTIME
+  ${If} ${AtLeastWin8}
+    ${IfNot} ${FileExists} "$4\${KEYTAO_VOICE_EXE}"
+      WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "missing voice helper: $4"
+      DetailPrint "KeyTao voice helper is missing from the installation: $4"
+      Return
+    ${EndIf}
+  ${EndIf}
+!endif
 
   ClearErrors
   GetTempFileName $R7
@@ -65,7 +77,13 @@
   StrCpy $R9 ""
 
   ClearErrors
-  ExecWait '"$WINDIR\System32\robocopy.exe" "$4" "$R8" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP' $2
+  ; Windows 7 receives no voice helper; exclude it when copying the versioned runtime.
+  ${If} ${AtLeastWin8}
+    ExecWait '"$WINDIR\System32\robocopy.exe" "$4" "$R8" /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP' $2
+  ${Else}
+    ExecWait '"$WINDIR\System32\robocopy.exe" "$4" "$R8" /E /XF "${KEYTAO_VOICE_EXE}" /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP' $2
+    Delete "$R8\${KEYTAO_VOICE_EXE}"
+  ${EndIf}
   ${If} ${Errors}
     WriteRegStr HKLM "${KEYTAO_IME_REG_KEY}" "WindowsImeInstallStatus" "native runtime copy failed to start"
     DetailPrint "KeyTao native input method runtime copy failed to start."
@@ -214,6 +232,7 @@
   ${EndIf}
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "KeyTaoImeServer"
   ExecWait '"$WINDIR\System32\taskkill.exe" /IM keytao-windows-ime-server.exe /F' $2
+  ExecWait '"$WINDIR\System32\taskkill.exe" /IM ${KEYTAO_VOICE_EXE} /F' $2
   ; An older installer must not remove another installation's handler.
   ReadRegStr $R0 HKLM "${KEYTAO_APP_PROTOCOL_KEY}\shell\open\command" ""
   ${If} $R0 == '$\"$INSTDIR\keytao-app.exe$\" $\"%1$\"'
