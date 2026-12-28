@@ -85,7 +85,7 @@ struct LoadingModel {
 enum ModelSlot {
     Empty,
     Loading(LoadingModel),
-    Ready(CachedModel),
+    Ready(Box<CachedModel>),
 }
 
 impl ModelSlot {
@@ -101,7 +101,7 @@ impl ModelSlot {
         };
         if let Some((path, res)) = done {
             *self = match res {
-                Some(Ok(recognizer)) => Self::Ready(CachedModel { path, recognizer }),
+                Some(Ok(recognizer)) => Self::Ready(Box::new(CachedModel { path, recognizer })),
                 _ => Self::Empty,
             };
         }
@@ -995,10 +995,10 @@ where
         match finish_rx.try_recv() {
             Ok((res, recognizer)) => {
                 if let Some(rec) = recognizer {
-                    *model_slot = ModelSlot::Ready(CachedModel {
+                    *model_slot = ModelSlot::Ready(Box::new(CachedModel {
                         path: model_path.to_path_buf(),
                         recognizer: rec,
-                    });
+                    }));
                 }
                 break Some(res);
             }
@@ -1157,10 +1157,10 @@ fn finish_cancelled_converting<C: FnOnce()>(
     };
     match finish_rx.recv_timeout(rem) {
         Ok((_, Some(recognizer))) => {
-            *model_slot = ModelSlot::Ready(CachedModel {
+            *model_slot = ModelSlot::Ready(Box::new(CachedModel {
                 path: model_path.to_path_buf(),
                 recognizer,
-            });
+            }));
             on_clean
         }
         Ok((_, None)) => on_clean,
@@ -1205,10 +1205,10 @@ fn close_resources_bounded(
         };
         match rx.recv_timeout(rem) {
             Ok(recognizer) => {
-                *model_slot = ModelSlot::Ready(CachedModel {
+                *model_slot = ModelSlot::Ready(Box::new(CachedModel {
                     path: model_path.to_path_buf(),
                     recognizer,
-                });
+                }));
             }
             Err(_) => return false,
         }
