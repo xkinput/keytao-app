@@ -68,6 +68,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     interface Listener {
         fun onUserInteraction()
         fun onVoiceInputRequested(): Boolean
+        fun onVoiceInputStopRequested() {}
         fun onBeforeDirectInsertPage()
         fun onKeyCommand(command: KeyCommand)
         fun allowsChordInput(): Boolean
@@ -366,6 +367,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             voiceLevelRedrawAtMs = now
             invalidate()
         }
+    }
+
+    private fun isVoiceTriggerKeyAt(x: Float, y: Float): Boolean {
+        if (interactiveRectsDirty) rebuildInteractiveRects()
+        val hit = findKey(x, y) ?: return false
+        return isSpaceKey(hit.spec)
     }
 
     private fun isVoiceInputOffered(key: KeySpec): Boolean {
@@ -2596,7 +2603,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (voiceBarRect().contains(x, y)) {
                 voiceBarTouchActive = true
                 clearActiveKeyTouches()
-                if (voiceCloseRect().contains(x, y)) listener?.onUserInteraction()
+                if (voiceCloseRect().contains(x, y)) {
+                    listener?.onUserInteraction()
+                } else if (voiceState == KeytaoVoiceInput.State.RECORDING) {
+                    listener?.onVoiceInputStopRequested()
+                }
+            } else if (voiceState == KeytaoVoiceInput.State.RECORDING && isVoiceTriggerKeyAt(x, y)) {
+                voiceBarTouchActive = true
+                clearActiveKeyTouches()
+                listener?.onVoiceInputStopRequested()
             }
         }
         if (voiceBarTouchActive) {
