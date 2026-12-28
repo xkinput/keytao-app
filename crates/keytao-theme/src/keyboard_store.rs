@@ -865,6 +865,7 @@ pub fn save_keyboard_document(
         }
     }
     layout.id = final_id.clone();
+    crate::mobile_layout::sanitize_layout_key_gaps(&mut layout);
 
     let yaml = layout_to_source_yaml(&layout)?;
     let mut resolved = resolve_mobile_layout_from_yaml(&yaml);
@@ -1684,5 +1685,53 @@ mod tests {
         assert!(rename_keyboard(&path, "keytao.qwerty26", "nope").is_err());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_duplicate_export_and_import_preserve_key_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-kb-gaps-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keyboard.yaml");
+
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let mut layout: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        layout["rows"][0][4]["gapRight"] = serde_json::json!(1.0);
+        layout["rows"][1][0]["gapLeft"] = serde_json::json!(0.5);
+        layout["rows"][1][1]["gapLeft"] = serde_json::json!(0.0);
+        layout["asciiRows"][0][4]["gapRight"] = serde_json::json!(0.75);
+
+        let saved = save_keyboard_document(&path, &doc.id, &layout.to_string(), false).unwrap();
+        let saved_doc = get_keyboard_document(&path, &saved.id).unwrap();
+        let saved_json: Value = serde_json::from_str(&saved_doc.layout_json).unwrap();
+        assert_eq!(saved_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(saved_json["rows"][1][0]["gapLeft"], 0.5);
+        assert!(saved_json["rows"][1][1].get("gapLeft").is_none());
+        assert_eq!(saved_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        let copied = duplicate_keyboard(&path, &saved.id, Some("副本")).unwrap();
+        let copied_json: Value =
+            serde_json::from_str(&get_keyboard_document(&path, &copied.id).unwrap().layout_json)
+                .unwrap();
+        assert_eq!(copied_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(copied_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        let exported = export_keyboard(&path, &saved.id).unwrap();
+        let imported = import_keyboard(&path, &exported.share_string, false).unwrap();
+        let imported_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &imported.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(imported_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(imported_json["rows"][1][0]["gapLeft"], 0.5);
+        assert_eq!(imported_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

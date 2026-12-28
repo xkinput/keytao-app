@@ -219,6 +219,10 @@ pub struct MobileKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_right: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
@@ -521,6 +525,8 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         key.stack_item_height = key.stack_item_height
             .filter(|height| height.is_finite())
             .map(|height| height.clamp(24.0, 96.0));
+        key.gap_left = sanitize_key_gap(key.gap_left);
+        key.gap_right = sanitize_key_gap(key.gap_right);
     }
     layout.floating.margin = clamp(layout.floating.margin, 0.0, 24.0);
     layout.floating.portrait.scale = clamp(layout.floating.portrait.scale, 0.70, 1.0);
@@ -565,6 +571,26 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         }
     }
     layout
+}
+
+fn sanitize_key_gap(gap: Option<f32>) -> Option<f32> {
+    let value = gap.filter(|v| v.is_finite())?.clamp(0.0, 3.0);
+    (value > 0.0).then_some(value)
+}
+
+pub(crate) fn sanitize_layout_key_gaps(layout: &mut MobileLayout) {
+    for key in layout
+        .rows
+        .iter_mut()
+        .chain(&mut layout.ascii_rows)
+        .chain(&mut layout.number_rows)
+        .chain(&mut layout.symbol_rows)
+        .chain(layout.layers.values_mut().flatten())
+        .flatten()
+    {
+        key.gap_left = sanitize_key_gap(key.gap_left);
+        key.gap_right = sanitize_key_gap(key.gap_right);
+    }
 }
 
 pub fn sanitize_toolbar_buttons(buttons: &mut Vec<MobileToolbarButton>) {
@@ -921,6 +947,44 @@ mod tests {
             assert_eq!(json["hintAlign"], "right");
             assert_eq!(json["rows"], default_rows_json());
         }
+    }
+
+    #[test]
+    fn key_gaps_round_trip_clamp_and_omit_zero_or_non_finite() {
+        let source = r#"
+rows:
+  - - { label: a, value: a, gapLeft: 0.5, gapRight: 4.5 }
+    - { label: b, value: b, gapLeft: 0, gapRight: -1 }
+    - { label: c, value: c, gapLeft: .nan, gapRight: .inf }
+asciiRows:
+  - - { label: A, value: a, gapRight: 1.25 }
+numberRows:
+  - - { label: "1", value: "1", gapLeft: 0.75 }
+symbolRows:
+  - - { label: "+", value: "+", gapRight: 0.25 }
+layers:
+  extra:
+    - - { label: x, value: x, gapLeft: 2.0, gapRight: 0.0 }
+"#;
+        for json in resolve_both_paths(source) {
+            assert_eq!(json["rows"][0][0]["gapLeft"], 0.5);
+            assert_eq!(json["rows"][0][0]["gapRight"], 3.0);
+            assert!(json["rows"][0][1].get("gapLeft").is_none());
+            assert!(json["rows"][0][1].get("gapRight").is_none());
+            assert!(json["rows"][0][2].get("gapLeft").is_none());
+            assert!(json["rows"][0][2].get("gapRight").is_none());
+            assert_eq!(json["asciiRows"][0][0]["gapRight"], 1.25);
+            assert_eq!(json["numberRows"][0][0]["gapLeft"], 0.75);
+            assert_eq!(json["symbolRows"][0][0]["gapRight"], 0.25);
+            assert_eq!(json["layers"]["extra"][0][0]["gapLeft"], 2.0);
+            assert!(json["layers"]["extra"][0][0].get("gapRight").is_none());
+        }
+        let layout = resolve_mobile_layout_from_yaml(source);
+        let preview: serde_json::Value =
+            serde_json::from_str(&mobile_layout_preview_json(&layout).unwrap()).unwrap();
+        assert_eq!(preview["rows"][0][0]["gapLeft"], 0.5);
+        assert_eq!(preview["rows"][0][0]["gapRight"], 3.0);
+        assert!(preview["rows"][0][1].get("gapLeft").is_none());
     }
 
     #[test]
