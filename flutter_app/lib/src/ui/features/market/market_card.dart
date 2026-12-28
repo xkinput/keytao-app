@@ -388,7 +388,6 @@ class _MarketThumbnail extends StatelessWidget {
             looks: entry.status == MarketPreviewStatus.ready
                 ? entry.themeLooks
                 : null,
-            centerCandidate: true,
           );
         }
         final kb = entry.status == MarketPreviewStatus.ready
@@ -403,7 +402,6 @@ class _MarketThumbnail extends StatelessWidget {
                 child: ThemeThumbnail.resolved(
                   controller: controller,
                   looks: null,
-                  centerCandidate: true,
                 ),
               ),
             ),

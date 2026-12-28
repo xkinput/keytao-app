@@ -385,7 +385,6 @@ class MarketLoadedThumb extends StatelessWidget {
           return ThemeThumbnail.resolved(
             controller: controller,
             looks: (light: light, dark: dark),
-            centerCandidate: true,
           );
         }
       } else if (data.keyboardPreview case final preview?) {

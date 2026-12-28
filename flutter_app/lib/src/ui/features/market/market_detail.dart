@@ -468,7 +468,6 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : buildMarketCandidatePreview(
@@ -488,7 +487,6 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : SizedBox(
@@ -548,7 +546,6 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                   child: ThemeThumbnail.resolved(
                     controller: c,
                     looks: null,
-                    centerCandidate: true,
                   ),
                 )
               : PhoneFrame(

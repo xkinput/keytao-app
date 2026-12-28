@@ -8,14 +8,12 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
-import '../../app_icons.dart';
 import '../../components/preview_stage.dart' show StageDots;
-import '../../keyboard_texture.dart';
-import '../../mobile_keyboard_preview.dart' show themePreviewGradient;
+import '../../mobile_keyboard_preview.dart';
 import '../../theme/palette.dart';
+import '../keyboard/keyboard_pictures.dart' show keyboardSchemeName;
 import 'candidate_panel_preview.dart';
 import 'system_font_picker.dart';
-import 'theme_background_preview.dart';
 
 typedef ThemeLooks = ({Map<String, dynamic> light, Map<String, dynamic> dark});
 
@@ -98,10 +96,9 @@ class ThemePictures extends ChangeNotifier {
   }
 }
 
-/// A picture of a theme, 160 by 104, scaled to the width it gets.
-///
-/// Mobile platforms show the phone keyboard (light left, dark right). Desktop
-/// platforms show the horizontal candidate box (light top, dark bottom).
+/// A picture of a theme (360 : 400): candidate window in the upper half and
+/// 26-key phone keyboard in the lower half, split diagonally into day (left)
+/// and night (right).
 class ThemeThumbnail extends StatelessWidget {
   const ThemeThumbnail({
     super.key,
@@ -109,18 +106,16 @@ class ThemeThumbnail extends StatelessWidget {
     required ThemeSummaryDto this.theme,
   }) : looks = null,
        lightColors = null,
-       darkColors = null,
-       centerCandidate = false;
+       darkColors = null;
 
   /// Draws from already-resolved [looks] (or fallback plain colors when
-  /// [looks] is null), sharing the exact same painter for the online market.
+  /// [looks] is null), sharing the exact same layout for the online market.
   const ThemeThumbnail.resolved({
     super.key,
     required this.controller,
     required this.looks,
     this.lightColors = defaultLightColors,
     this.darkColors = defaultDarkColors,
-    this.centerCandidate = false,
   }) : theme = null;
 
   final AppController controller;
@@ -129,11 +124,7 @@ class ThemeThumbnail extends StatelessWidget {
   final ThemePreviewColorsDto? lightColors;
   final ThemePreviewColorsDto? darkColors;
 
-  /// Centers the desktop candidate box horizontally (used on market cards that
-  /// have no corner menu button).
-  final bool centerCandidate;
-
-  static const ratio = 160 / 104;
+  static const ratio = 360 / 400;
 
   static const defaultLightColors = ThemePreviewColorsDto(
     background: '#FFFFFF',
@@ -157,7 +148,6 @@ class ThemeThumbnail extends StatelessWidget {
           looks: resolved,
           lightColors: summary.light,
           darkColors: summary.dark,
-          centerCandidate: false,
         ),
       );
     }
@@ -166,10 +156,90 @@ class ThemeThumbnail extends StatelessWidget {
       looks: looks,
       lightColors: lightColors ?? defaultLightColors,
       darkColors: darkColors ?? defaultDarkColors,
-      centerCandidate: centerCandidate,
     );
   }
 }
+
+const _previewCandidates = <({String text, String comment})>[
+  (text: '进', comment: ''),
+  (text: '今天', comment: ''),
+  (text: '近', comment: ''),
+];
+
+/// Plain built-in 26-key layout (360 x 200 key area) with top-row number hints
+/// as in the reference, identical across every platform.
+const _thumbKeyboardLayout = <String, dynamic>{
+  'id': 'keytao.thumb26',
+  'height': 200.0,
+  'candidateBarHeight': 50.0,
+  'horizontalGap': 4.0,
+  'verticalGap': 6.0,
+  'outerInset': 6.0,
+  'rows': <List<Map<String, dynamic>>>[
+    [
+      {'label': 'q', 'value': 'q', 'hint': '1'},
+      {'label': 'w', 'value': 'w', 'hint': '2'},
+      {'label': 'e', 'value': 'e', 'hint': '3'},
+      {'label': 'r', 'value': 'r', 'hint': '4'},
+      {'label': 't', 'value': 't', 'hint': '5'},
+      {'label': 'y', 'value': 'y', 'hint': '6'},
+      {'label': 'u', 'value': 'u', 'hint': '7'},
+      {'label': 'i', 'value': 'i', 'hint': '8'},
+      {'label': 'o', 'value': 'o', 'hint': '9'},
+      {'label': 'p', 'value': 'p', 'hint': '0'},
+    ],
+    [
+      {'label': 'a', 'value': 'a'},
+      {'label': 's', 'value': 's'},
+      {'label': 'd', 'value': 'd'},
+      {'label': 'f', 'value': 'f'},
+      {'label': 'g', 'value': 'g'},
+      {'label': 'h', 'value': 'h'},
+      {'label': 'j', 'value': 'j'},
+      {'label': 'k', 'value': 'k'},
+      {'label': 'l', 'value': 'l'},
+    ],
+    [
+      {
+        'label': '⇧',
+        'weight': 1.3,
+        'action': {'type': 'shift'},
+      },
+      {'label': 'z', 'value': 'z'},
+      {'label': 'x', 'value': 'x'},
+      {'label': 'c', 'value': 'c'},
+      {'label': 'v', 'value': 'v'},
+      {'label': 'b', 'value': 'b'},
+      {'label': 'n', 'value': 'n'},
+      {'label': 'm', 'value': 'm'},
+      {
+        'label': '⌫',
+        'weight': 1.3,
+        'action': {'type': 'backspace'},
+      },
+    ],
+    [
+      {
+        'label': '123',
+        'weight': 1.15,
+        'action': {'type': 'keyboardMode', 'value': 'numbers'},
+      },
+      {'label': '，', 'value': '，', 'asciiLabel': ','},
+      {
+        'label': '空格',
+        'weight': 4.2,
+        'action': {'type': 'space'},
+      },
+      {'label': '。', 'value': '。', 'asciiLabel': '.'},
+      {
+        'label': '换行',
+        'asciiLabel': 'Return',
+        'weight': 1.3,
+        'action': {'type': 'enter'},
+      },
+    ],
+  ],
+};
 
 class _ThemeThumbnailBody extends StatefulWidget {
   const _ThemeThumbnailBody({
@@ -177,105 +247,129 @@ class _ThemeThumbnailBody extends StatefulWidget {
     required this.looks,
     required this.lightColors,
     required this.darkColors,
-    required this.centerCandidate,
   });
 
   final AppController controller;
   final ThemeLooks? looks;
   final ThemePreviewColorsDto lightColors;
   final ThemePreviewColorsDto darkColors;
-  final bool centerCandidate;
 
   @override
   State<_ThemeThumbnailBody> createState() => _ThemeThumbnailBodyState();
 }
 
 class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
-  static const _width = 160.0;
-  static const _height = 104.0;
-  static const _halfHeight = _height / 2;
-  static const _boxLeft = 9.0;
-  static const _boxRightClearance = 40.0;
-  static const _boxVerticalInset = 6.0;
-  static const _boxMaxHeight = _halfHeight - _boxVerticalInset * 2;
-  static const _targetTextHeight = 11.0;
+  static const _keyboardWidth = 360.0;
+  static const _keyboardHeight = 200.0;
 
   ThemeLooks? _cachedLooks;
   ThemePreviewColorsDto? _cachedLight;
   ThemePreviewColorsDto? _cachedDark;
-  bool? _cachedCentered;
-  BridgePlatform? _cachedPlatform;
+  SystemFontCatalog? _cachedFontCatalog;
   String? _cachedUserRoot;
-  Widget? _cachedDesktop;
+  String? _cachedSchemeName;
+  Widget? _cachedContent;
 
-  double get _boxRight =>
-      widget.centerCandidate ? _boxLeft : _boxRightClearance;
-  double get _boxMaxWidth => _width - _boxLeft - _boxRight;
-  Alignment get _boxAlignment =>
-      widget.centerCandidate ? Alignment.center : Alignment.centerLeft;
-
-  Widget _desktopContent(ThemeLooks? looks) {
-    final platform = widget.controller.info.platform;
+  Widget _content() {
+    final looks = widget.looks;
+    final fontCatalog = SystemFontCatalog.forController(widget.controller);
     final userRoot = widget.controller.info.userRoot;
-    if (_cachedDesktop != null &&
+    final schemeName = keyboardSchemeName(widget.controller);
+    if (_cachedContent != null &&
         identical(_cachedLooks, looks) &&
         _cachedLight == widget.lightColors &&
         _cachedDark == widget.darkColors &&
-        _cachedCentered == widget.centerCandidate &&
-        _cachedPlatform == platform &&
-        _cachedUserRoot == userRoot) {
-      return _cachedDesktop!;
+        identical(_cachedFontCatalog, fontCatalog) &&
+        _cachedUserRoot == userRoot &&
+        _cachedSchemeName == schemeName) {
+      return _cachedContent!;
     }
     _cachedLooks = looks;
     _cachedLight = widget.lightColors;
     _cachedDark = widget.darkColors;
-    _cachedCentered = widget.centerCandidate;
-    _cachedPlatform = platform;
+    _cachedFontCatalog = fontCatalog;
     _cachedUserRoot = userRoot;
-    return _cachedDesktop = ExcludeSemantics(
-      child: Column(
-        key: const ValueKey('theme-thumb-candidate'),
-        children: [
-          _candidateHalf(looks?.light, widget.lightColors, dark: false),
-          _candidateHalf(looks?.dark, widget.darkColors, dark: true),
-        ],
+    _cachedSchemeName = schemeName;
+    return _cachedContent = ExcludeSemantics(
+      child: IgnorePointer(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _side(
+              looks?.light,
+              widget.lightColors,
+              dark: false,
+              fontCatalog: fontCatalog,
+              userRoot: userRoot,
+              schemeName: schemeName,
+            ),
+            ClipPath(
+              key: const ValueKey('theme-thumb-night-clip'),
+              clipper: const _NightClipper(),
+              child: _side(
+                looks?.dark,
+                widget.darkColors,
+                dark: true,
+                fontCatalog: fontCatalog,
+                userRoot: userRoot,
+                schemeName: schemeName,
+              ),
+            ),
+            const CustomPaint(
+              key: ValueKey('theme-thumb-slash'),
+              painter: _SlashPainter(),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   @override
-  Widget build(BuildContext context) {
-    final mobile = widget.controller.isMobile;
-    final looks = widget.looks;
-    return RepaintBoundary(
-      child: AspectRatio(
-        aspectRatio: ThemeThumbnail.ratio,
-        child: FittedBox(
-          child: SizedBox(
-            width: _width,
-            height: _height,
-            child: mobile
-                ? Row(
-                    key: const ValueKey('theme-thumb-keyboard'),
-                    children: [
-                      _keyboardHalf(
-                        context,
-                        looks?.light,
-                        widget.lightColors,
-                        dark: false,
-                      ),
-                      _keyboardHalf(
-                        context,
-                        looks?.dark,
-                        widget.darkColors,
-                        dark: true,
-                      ),
-                    ],
-                  )
-                : _desktopContent(looks),
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: AspectRatio(
+      aspectRatio: ThemeThumbnail.ratio,
+      child: _content(),
+    ),
+  );
+
+  Widget _side(
+    Map<String, dynamic>? look,
+    ThemePreviewColorsDto colors, {
+    required bool dark,
+    required SystemFontCatalog fontCatalog,
+    required String userRoot,
+    required String schemeName,
+  }) {
+    final sideKey = dark ? 'dark' : 'light';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: KeyedSubtree(
+            key: ValueKey('theme-thumb-upper-$sideKey'),
+            child: _candidateHalf(
+              look,
+              colors,
+              dark: dark,
+              fontCatalog: fontCatalog,
+              userRoot: userRoot,
+            ),
           ),
         ),
-      ),
+        Expanded(
+          child: KeyedSubtree(
+            key: ValueKey('theme-thumb-lower-$sideKey'),
+            child: _keyboardHalf(
+              look,
+              colors,
+              fontCatalog: fontCatalog,
+              userRoot: userRoot,
+              schemeName: schemeName,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -283,120 +377,168 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     Map<String, dynamic>? look,
     ThemePreviewColorsDto colors, {
     required bool dark,
+    required SystemFontCatalog fontCatalog,
+    required String userRoot,
   }) {
     final palette = AppPalette.resolve(
       dark ? Brightness.dark : Brightness.light,
       glass: false,
     );
-    return SizedBox(
-      width: _width,
-      height: _halfHeight,
-      child: ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ColoredBox(color: palette.stageFill),
-            CustomPaint(painter: StageDots(palette.dots)),
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                _boxLeft,
-                _boxVerticalInset,
-                _boxRight,
-                _boxVerticalInset,
-              ),
-              child: Align(
-                alignment: _boxAlignment,
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(color: palette.stageFill),
+          CustomPaint(painter: StageDots(palette.dots)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
                 child: look == null
                     ? CustomPaint(
                         key: const ValueKey('theme-thumb-candidate-summary'),
-                        size: const Size(106, 28),
+                        size: const Size(156, 36),
                         painter: _CandidateSummaryPainter(colors),
                       )
-                    : _scaledCandidateBox(look),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _scaledCandidateBox(Map<String, dynamic> look) {
-    final fontSize =
-        ((look['font'] as Map?)?['size'] as num?)?.toDouble() ?? 16.0;
-    final targetScale = (_targetTextHeight / fontSize.clamp(10.0, 36.0)).clamp(
-      0.25,
-      1.0,
-    );
-    final alignment = _boxAlignment;
-    final maxWidth = _boxMaxWidth;
-    return SizedBox(
-      width: maxWidth,
-      height: _boxMaxHeight,
-      child: FittedBox(
-        fit: BoxFit.contain,
-        alignment: alignment,
-        child: SizedBox(
-          width: maxWidth / targetScale,
-          height: _boxMaxHeight / targetScale,
-          child: Align(
-            alignment: alignment,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: alignment,
-              child: CandidatePanelPreview(
-                theme: look,
-                userRoot: widget.controller.info.userRoot,
-                fontCatalog: SystemFontCatalog.forController(widget.controller),
-                orientation: PanelOrientationDto.horizontal,
-                showPreedit: false,
-                showNavigation: false,
-                candidateCount: 3,
+                    : CandidatePanelPreview(
+                        theme: look,
+                        userRoot: userRoot,
+                        fontCatalog: fontCatalog,
+                        showPreedit: false,
+                        showNavigation: false,
+                        candidateCount: 3,
+                        selectedIndex: 1,
+                        candidates: _previewCandidates,
+                      ),
               ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
 
   Widget _keyboardHalf(
-    BuildContext context,
     Map<String, dynamic>? look,
     ThemePreviewColorsDto colors, {
-    required bool dark,
+    required SystemFontCatalog fontCatalog,
+    required String userRoot,
+    required String schemeName,
   }) {
-    final keyboard = ((look?['mobile'] as Map?)?['keyboard'] as Map?)
-        ?.cast<String, dynamic>();
-    final ground = keyboard == null ? null : _rgba(keyboard['background']);
-    final base = dark ? const Color(0xFF14161A) : const Color(0xFFFFFFFF);
-    return Expanded(
-      child: ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ColoredBox(color: base),
-            if (ground != null)
-              ?themePreviewImage(
-                widget.controller.info.userRoot,
-                keyboard!['backgroundImage'],
-                ground,
-              ),
-            CustomPaint(
-              painter: _HalfPainter(
-                look,
-                colors,
-                DefaultTextStyle.of(context).style.fontFamily,
-                keyboard == null
-                    ? null
-                    : keyboardTexturePainter(context, keyboard),
-              ),
-            ),
-          ],
+    if (look == null) {
+      return CustomPaint(
+        key: const ValueKey('theme-thumb-keyboard-summary'),
+        painter: _KeyboardSummaryPainter(colors),
+      );
+    }
+    return ClipRect(
+      child: FittedBox(
+        fit: BoxFit.contain,
+        alignment: Alignment.bottomCenter,
+        child: SizedBox(
+          width: _keyboardWidth,
+          height: _keyboardHeight,
+          child: _FontLoadedKeyboard(
+            theme: look,
+            userRoot: userRoot,
+            schemeName: schemeName,
+            fontCatalog: fontCatalog,
+          ),
         ),
       ),
     );
   }
+}
+
+class _FontLoadedKeyboard extends StatelessWidget {
+  const _FontLoadedKeyboard({
+    required this.theme,
+    required this.userRoot,
+    required this.schemeName,
+    required this.fontCatalog,
+  });
+
+  final Map<String, dynamic> theme;
+  final String userRoot;
+  final String schemeName;
+  final SystemFontCatalog fontCatalog;
+
+  Widget _keyboard(String? family) => MobileKeyboardPreview(
+    theme: theme,
+    userRoot: userRoot,
+    schemeName: schemeName,
+    layoutOverride: _thumbKeyboardLayout,
+    previewWidth: _ThemeThumbnailBodyState._keyboardWidth,
+    showToolbar: false,
+    fullHeight: true,
+    fontFamily: family,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final font = theme['font'] as Map<String, dynamic>?;
+    final family = font?['effectiveFamily'] as String?;
+    final effectiveFile = font?['effectiveFile'] as String?;
+    if (family == null || family.isEmpty) return _keyboard(family);
+    return ListenableBuilder(
+      listenable: fontCatalog,
+      builder: (context, _) {
+        final load = fontCatalog.load(family, importedFile: effectiveFile);
+        if (load == null) return _keyboard(family);
+        return FutureBuilder<String?>(
+          key: ValueKey((family, effectiveFile, fontCatalog.revision)),
+          future: load,
+          builder: (context, snapshot) => _keyboard(
+            snapshot.data ??
+                (fontCatalog.usesFontLoaderFor(
+                      family,
+                      importedFile: effectiveFile,
+                    )
+                    ? family
+                    : null),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _NightClipper extends CustomClipper<Path> {
+  const _NightClipper();
+
+  static const topX = 0.64;
+  static const bottomX = 0.36;
+
+  @override
+  Path getClip(Size size) => Path()
+    ..moveTo(size.width * topX, 0)
+    ..lineTo(size.width, 0)
+    ..lineTo(size.width, size.height)
+    ..lineTo(size.width * bottomX, size.height)
+    ..close();
+
+  @override
+  bool shouldReclip(_NightClipper oldClipper) => false;
+}
+
+class _SlashPainter extends CustomPainter {
+  const _SlashPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawLine(
+      Offset(size.width * _NightClipper.topX, 0),
+      Offset(size.width * _NightClipper.bottomX, size.height),
+      Paint()
+        ..color = const Color.fromRGBO(255, 255, 255, 0.85)
+        ..strokeWidth = 1.5
+        ..isAntiAlias = true,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SlashPainter oldDelegate) => false;
 }
 
 class _CandidateSummaryPainter extends CustomPainter {
@@ -410,7 +552,7 @@ class _CandidateSummaryPainter extends CustomPainter {
     final accent = _hex(colors.accent);
     final outer = RRect.fromRectAndRadius(
       Offset.zero & size,
-      const Radius.circular(7),
+      const Radius.circular(9),
     );
     canvas.drawRRect(outer, Paint()..color = bg);
     canvas.drawRRect(
@@ -420,28 +562,31 @@ class _CandidateSummaryPainter extends CustomPainter {
         ..strokeWidth = 1
         ..color = fg.withValues(alpha: 0.16),
     );
-    const pad = 4.0;
-    const gap = 4.0;
+    const pad = 5.0;
+    const gap = 5.0;
     final itemW = (size.width - pad * 2 - gap * 2) / 3;
     final itemH = size.height - pad * 2;
     for (var i = 0; i < 3; i++) {
+      final selected = i == 1;
       final left = pad + i * (itemW + gap);
       final rect = Rect.fromLTWH(left, pad, itemW, itemH);
-      if (i == 0) {
+      if (selected) {
         canvas.drawRRect(
-          RRect.fromRectAndRadius(rect, const Radius.circular(4.5)),
+          RRect.fromRectAndRadius(rect, const Radius.circular(6)),
           Paint()..color = accent.withValues(alpha: 0.24),
         );
       }
-      final barColor = (i == 0 ? accent : fg).withValues(alpha: i == 0 ? 0.9 : 0.55);
+      final barColor = (selected ? accent : fg).withValues(
+        alpha: selected ? 0.9 : 0.55,
+      );
       canvas.drawRRect(
         RRect.fromRectAndRadius(
           Rect.fromCenter(
             center: rect.center,
             width: itemW * 0.62,
-            height: 6,
+            height: 7,
           ),
-          const Radius.circular(3),
+          const Radius.circular(3.5),
         ),
         Paint()..color = barColor,
       );
@@ -452,16 +597,76 @@ class _CandidateSummaryPainter extends CustomPainter {
   bool shouldRepaint(_CandidateSummaryPainter old) => colors != old.colors;
 }
 
-Color _rgba(Object? value) => switch (value) {
-  {
-    'alpha': final int alpha,
-    'red': final int red,
-    'green': final int green,
-    'blue': final int blue,
-  } =>
-    Color.fromARGB(alpha, red, green, blue),
-  _ => const Color(0x00000000),
-};
+class _KeyboardSummaryPainter extends CustomPainter {
+  const _KeyboardSummaryPainter(this.colors);
+  final ThemePreviewColorsDto colors;
+
+  static const _rowWeights = <List<double>>[
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1.3, 1, 1, 1, 1, 1, 1, 1, 1.3],
+    [1.15, 1, 4.2, 1, 1.3],
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bg = _hex(colors.background);
+    final fg = _hex(colors.foreground);
+    final accent = _hex(colors.accent);
+    canvas.drawRect(Offset.zero & size, Paint()..color = bg);
+
+    const w = _ThemeThumbnailBodyState._keyboardWidth;
+    const h = _ThemeThumbnailBodyState._keyboardHeight;
+    canvas.save();
+    canvas.scale(size.width / w, size.height / h);
+
+    const outerInset = 6.0;
+    const hGap = 4.0;
+    const vGap = 6.0;
+    const keyH = (h - 4 * vGap) / 4;
+    const maxRowW = w - 2 * outerInset;
+    const refUnitW = (maxRowW - hGap * 9) / 10;
+
+    final charPaint = Paint()..color = fg.withValues(alpha: 0.10);
+    final fnPaint = Paint()..color = fg.withValues(alpha: 0.18);
+    final accentPaint = Paint()..color = accent;
+
+    for (var rowIdx = 0; rowIdx < _rowWeights.length; rowIdx++) {
+      final weights = _rowWeights[rowIdx];
+      final sumW = weights.reduce((a, b) => a + b);
+      final gapW = hGap * (weights.length - 1);
+      final rowW = rowIdx == 1
+          ? math.min(maxRowW, refUnitW * sumW + gapW)
+          : maxRowW;
+      final unitW = (rowW - gapW) / sumW;
+      var x = (w - rowW) / 2;
+      final y = rowIdx * (keyH + vGap);
+      for (var col = 0; col < weights.length; col++) {
+        final kw = unitW * weights[col];
+        final isEnter = rowIdx == 3 && col == weights.length - 1;
+        final isFn =
+            (rowIdx == 2 && (col == 0 || col == weights.length - 1)) ||
+            (rowIdx == 3 && col == 0);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(x, y, kw, keyH),
+            const Radius.circular(6),
+          ),
+          isEnter
+              ? accentPaint
+              : isFn
+              ? fnPaint
+              : charPaint,
+        );
+        x += kw + hGap;
+      }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_KeyboardSummaryPainter old) => colors != old.colors;
+}
 
 /// #RRGGBB or #RRGGBBAA, as in the summary of a theme.
 Color _hex(String text) {
@@ -470,302 +675,4 @@ Color _hex(String text) {
   return hex.length <= 6
       ? Color(0xFF000000 | value)
       : Color(((value & 0xff) << 24) | (value >> 8));
-}
-
-class _HalfPainter extends CustomPainter {
-  const _HalfPainter(this.look, this.colors, this.appFont, this.texture);
-
-  /// Null until the theme is resolved, or when that failed.
-  final Map<String, dynamic>? look;
-  final ThemePreviewColorsDto colors;
-
-  /// For themes without a font of their own.
-  final String? appFont;
-  final CustomPainter? texture;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final look = this.look;
-    if (look == null) {
-      _paintSummary(canvas, size);
-    } else {
-      _paintLook(canvas, size, look);
-    }
-  }
-
-  void _paintLook(Canvas canvas, Size size, Map<String, dynamic> look) {
-    final mobile = look['mobile'] as Map<String, dynamic>;
-    final keyboard = mobile['keyboard'] as Map<String, dynamic>;
-    final bar = mobile['candidateBar'] as Map<String, dynamic>;
-    final family =
-        (look['font'] as Map?)?['effectiveFamily'] as String? ?? appFont;
-    final area = Offset.zero & size;
-    if (keyboard['backgroundImage'] == null) {
-      canvas.drawRect(area, _paint(area, keyboard));
-    }
-    texture?.paint(canvas, size);
-
-    final top = Rect.fromLTWH(0, 0, size.width, 25);
-    canvas.drawRect(top, Paint()..color = _rgba(bar['background']));
-    final radius = _number(bar, 'cornerRadius') * .6;
-    final chosen = RRect.fromRectAndRadius(
-      const Rect.fromLTWH(5, 4, 27, 17),
-      Radius.circular(math.min(radius, 8.5)),
-    );
-    canvas.drawRRect(
-      chosen,
-      _paint(chosen.outerRect, bar, 'selectedBackground'),
-    );
-    final border = _number(bar, 'selectedBorderWidth') * .8;
-    if (border > 0) {
-      canvas.drawRRect(
-        chosen,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = border
-          ..color = _rgba(bar['selectedBorderColor']),
-      );
-    }
-    if (bar['selectedIndicatorColor'] case final Object mark) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          const Rect.fromLTWH(6.5, 9, 1.8, 8),
-          const Radius.circular(1),
-        ),
-        Paint()..color = _rgba(mark),
-      );
-    }
-    _text(
-      canvas,
-      '键',
-      chosen.center,
-      11,
-      _rgba(bar['selectedForeground']),
-      FontWeight.w600,
-      family,
-    );
-    _text(
-      canvas,
-      '道',
-      const Offset(47, 13),
-      11,
-      _rgba(bar['foreground']),
-      FontWeight.w500,
-      family,
-    );
-
-    final types = keyboard['keyTypes'] as Map<String, dynamic>;
-    final rows = keyboard['keyRows'], ids = keyboard['keyIds'];
-    // The same order as in the keyboard: later styles win.
-    Map<String, dynamic> style(
-      String type, {
-      String? action,
-      int? row,
-      String? id,
-    }) => {
-      ...keyboard['key'] as Map<String, dynamic>,
-      ...types[type] as Map<String, dynamic>,
-      if (row != null && rows is Map && rows['$row'] is Map)
-        ...(rows['$row'] as Map).cast<String, dynamic>(),
-      if (action != null) ...types[action] as Map<String, dynamic>,
-      if (id != null && ids is Map && ids[id] is Map)
-        ...(ids[id] as Map).cast<String, dynamic>(),
-    };
-    const gap = 4.0;
-    final rowHeight = (size.height - 25 - 3 * gap) / 3;
-    for (final (row, letters) in const ['qwer', 'asdf'].indexed) {
-      for (final (column, letter) in letters.split('').indexed) {
-        final rect = Rect.fromLTWH(
-          4.5 + column * 18.2,
-          25 + row * (rowHeight + gap),
-          16.2,
-          rowHeight,
-        );
-        final key = style('character', row: row, id: letter);
-        _key(canvas, rect, key);
-        _text(
-          canvas,
-          letter,
-          rect.center,
-          9.5,
-          _rgba(key['foreground']),
-          _weight(key['fontWeight']),
-          family,
-        );
-      }
-    }
-    final foot = 25 + 2 * (rowHeight + gap);
-    _key(
-      canvas,
-      Rect.fromLTWH(4.5, foot, 16.2, rowHeight),
-      style('function', id: 'numbers'),
-    );
-    _key(
-      canvas,
-      Rect.fromLTWH(22.7, foot, 34.4, rowHeight),
-      style('function', action: 'space', id: 'space'),
-    );
-    final enter = Rect.fromLTWH(59.1, foot, 16.4, rowHeight);
-    final key = style('function', action: 'enter', id: 'enter');
-    _key(canvas, enter, key);
-    _icon(canvas, AppIcons.cornerDownLeft, enter, _rgba(key['foreground']));
-  }
-
-  void _key(Canvas canvas, Rect rect, Map<String, dynamic> style) {
-    final shape = RRect.fromRectAndRadius(
-      rect,
-      Radius.circular(
-        math.min(_number(style, 'cornerRadius') / 2, rect.height / 2),
-      ),
-    );
-    void shadow(Object? color, double dx, double dy, double blur) {
-      final shade = _rgba(color);
-      if (shade.a == 0 || dx == 0 && dy == 0 && blur == 0) return;
-      canvas.drawRRect(
-        shape.shift(Offset(dx / 2, dy / 2)),
-        Paint()
-          ..color = shade
-          ..maskFilter = blur == 0
-              ? null
-              : MaskFilter.blur(
-                  BlurStyle.normal,
-                  Shadow.convertRadiusToSigma(blur / 2),
-                ),
-      );
-    }
-
-    shadow(
-      style['highlightColor'],
-      _number(style, 'highlightOffsetX'),
-      _number(style, 'highlightOffsetY'),
-      _number(style, 'highlightBlur'),
-    );
-    shadow(
-      style['shadowColor'],
-      _number(style, 'shadowOffsetX'),
-      math.max(0, _number(style, 'shadowOffsetY')),
-      _number(style, 'shadowBlur'),
-    );
-    canvas.drawRRect(shape, _paint(rect, style));
-    final border = _number(style, 'borderWidth') * .6;
-    if (border > 0) {
-      canvas.drawRRect(
-        shape.deflate(border / 2),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = border
-          ..color = _rgba(style['borderColor']),
-      );
-    }
-  }
-
-  /// Only the three colours of the summary: a board without keys of its own.
-  void _paintSummary(Canvas canvas, Size size) {
-    final ink = _hex(colors.foreground);
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()..color = _hex(colors.background),
-    );
-    void box(Rect rect, Color color) => canvas.drawRRect(
-      RRect.fromRectAndRadius(rect, const Radius.circular(4)),
-      Paint()..color = color,
-    );
-    box(const Rect.fromLTWH(5, 4, 27, 17), _hex(colors.accent));
-    final key = ink.withValues(alpha: .1);
-    const gap = 4.0;
-    final rowHeight = (size.height - 25 - 3 * gap) / 3;
-    for (var row = 0; row < 2; row++) {
-      for (var column = 0; column < 4; column++) {
-        box(
-          Rect.fromLTWH(
-            4.5 + column * 18.2,
-            25 + row * (rowHeight + gap),
-            16.2,
-            rowHeight,
-          ),
-          key,
-        );
-      }
-    }
-    final foot = 25 + 2 * (rowHeight + gap);
-    box(Rect.fromLTWH(4.5, foot, 16.2, rowHeight), key);
-    box(Rect.fromLTWH(22.7, foot, 34.4, rowHeight), key);
-    box(Rect.fromLTWH(59.1, foot, 16.4, rowHeight), _hex(colors.accent));
-  }
-
-  static double _number(Map<String, dynamic> style, String name) =>
-      (style[name] as num?)?.toDouble() ?? 0;
-
-  static Paint _paint(
-    Rect rect,
-    Map<String, dynamic> section, [
-    String field = 'background',
-  ]) {
-    final gradient = themePreviewGradient(section, field);
-    // The alpha of the color would dim the gradient.
-    return Paint()
-      ..color = gradient == null
-          ? _rgba(section[field])
-          : const Color(0xFF000000)
-      ..shader = gradient?.createShader(rect);
-  }
-
-  static FontWeight _weight(Object? name) => switch (name) {
-    'ultralight' || 'thin' || 'light' => FontWeight.w300,
-    'medium' => FontWeight.w500,
-    'semibold' => FontWeight.w600,
-    'bold' || 'heavy' || 'black' => FontWeight.w700,
-    _ => FontWeight.w400,
-  };
-
-  static void _text(
-    Canvas canvas,
-    String text,
-    Offset center,
-    double size,
-    Color color,
-    FontWeight weight,
-    String? family,
-  ) => _draw(
-    canvas,
-    TextSpan(
-      text: text,
-      style: TextStyle(
-        fontFamily: family,
-        fontFamilyFallback: const ['PingFang SC', 'Microsoft YaHei UI'],
-        fontSize: size,
-        height: 1,
-        color: color,
-        fontWeight: weight,
-      ),
-    ),
-    center,
-  );
-
-  static void _icon(Canvas canvas, IconData icon, Rect rect, Color color) =>
-      _draw(
-        canvas,
-        TextSpan(
-          text: String.fromCharCode(icon.codePoint),
-          style: TextStyle(
-            fontFamily: icon.fontFamily,
-            package: icon.fontPackage,
-            fontSize: 10,
-            height: 1,
-            color: color,
-          ),
-        ),
-        rect.center,
-      );
-
-  static void _draw(Canvas canvas, TextSpan span, Offset center) {
-    final text = TextPainter(text: span, textDirection: TextDirection.ltr)
-      ..layout();
-    text.paint(canvas, center - Offset(text.width, text.height) / 2);
-    text.dispose();
-  }
-
-  @override
-  bool shouldRepaint(_HalfPainter old) =>
-      !identical(look, old.look) || colors != old.colors;
 }

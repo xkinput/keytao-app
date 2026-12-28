@@ -383,6 +383,7 @@ class CandidatePanelPreview extends StatelessWidget {
     this.showNavigation = true,
     this.preedit,
     this.candidateCount = 6,
+    this.selectedIndex = 0,
     this.candidates = const [],
     this.keyboard = false,
     this.showKeyboardCandidates = false,
@@ -407,6 +408,7 @@ class CandidatePanelPreview extends StatelessWidget {
   final String? userRoot;
   final PanelOrientationDto? orientation;
   final int candidateCount;
+  final int selectedIndex;
   final List<({String text, String comment})> candidates;
   final bool keyboard;
   final bool showKeyboardCandidates;
@@ -693,7 +695,7 @@ class CandidatePanelPreview extends StatelessWidget {
           })
         >[];
     for (var index = 0; index < previewCandidates.length; index++) {
-      final selected = index == 0;
+      final selected = index == selectedIndex;
       final label = '${index + 1}${option['labelSuffix']}';
       final candidate = previewCandidates[index];
       final comment = candidate.comment;
