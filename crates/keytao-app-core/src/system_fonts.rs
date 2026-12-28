@@ -1,15 +1,20 @@
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use fontdb::{Database, ID, Language, Source, Style};
 use keytao_core::runtime_log::AppOperation;
-use keytao_theme::font_resolution::system_font_database;
+use keytao_theme::font_resolution::{system_font_database, user_fonts_dir};
 use ttf_parser::{Face, RawFace, Tag, name_id};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemFontFamily {
     pub family: String,
     pub display_name: String,
     pub weights: Vec<String>,
+    pub imported: bool,
 }
 
 struct FamilyEntry {
@@ -25,7 +30,7 @@ struct FontCatalog {
 
 static CATALOG: OnceLock<FontCatalog> = OnceLock::new();
 
-const WEIGHTS: [&str; 9] = [
+pub(crate) const WEIGHTS: [&str; 9] = [
     "ultralight",
     "thin",
     "light",
@@ -37,7 +42,7 @@ const WEIGHTS: [&str; 9] = [
     "black",
 ];
 
-fn theme_weight(weight: u16) -> &'static str {
+pub(crate) fn theme_weight(weight: u16) -> &'static str {
     WEIGHTS
         .iter()
         .enumerate()
@@ -50,7 +55,7 @@ fn supports_chinese(face: &Face<'_>) -> bool {
     face.glyph_index('中').is_some() && face.glyph_index('汉').is_some()
 }
 
-fn chinese_family_name(face: &Face<'_>) -> Option<String> {
+pub(crate) fn chinese_family_name(face: &Face<'_>) -> Option<String> {
     face.names()
         .into_iter()
         .filter_map(|name| {
@@ -104,6 +109,7 @@ fn catalog() -> &'static FontCatalog {
                         family: family.clone(),
                         display_name: display_name.clone().unwrap_or_else(|| family.clone()),
                         weights: Vec::new(),
+                        imported: false,
                     },
                     preview_face: info.id,
                     preview_weight: weight,
@@ -137,21 +143,67 @@ fn catalog() -> &'static FontCatalog {
     })
 }
 
+fn default_fonts_dir() -> Option<PathBuf> {
+    keytao_theme::default_user_theme_path().map(|path| user_fonts_dir(&path))
+}
+
+fn find_imported_entry(
+    fonts_dir: Option<&Path>,
+    family: &str,
+) -> Option<crate::user_fonts::ImportedFontCatalogEntry> {
+    let dir = fonts_dir?;
+    let imported = crate::user_fonts::scan_imported_font_families(dir);
+    imported
+        .values()
+        .find(|entry| entry.info.family == family)
+        .or_else(|| {
+            imported.values().find(|entry| {
+                entry.info.family.eq_ignore_ascii_case(family)
+                    || entry
+                        .all_names
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(family))
+            })
+        })
+        .cloned()
+}
+
 pub fn list_system_font_families() -> Result<Vec<SystemFontFamily>, String> {
-    let mut families: Vec<_> = catalog()
+    list_system_font_families_in(default_fonts_dir().as_deref())
+}
+
+pub fn list_system_font_families_in(fonts_dir: Option<&Path>) -> Result<Vec<SystemFontFamily>, String> {
+    let mut families: Vec<SystemFontFamily> = catalog()
         .families
         .values()
         .map(|entry| entry.info.clone())
         .collect();
+
+    if let Some(dir) = fonts_dir {
+        let imported = crate::user_fonts::scan_imported_font_families(dir);
+        for entry in imported.into_values() {
+            families.retain(|existing| !existing.family.eq_ignore_ascii_case(&entry.info.family));
+            families.push(entry.info);
+        }
+    }
+
     families.sort_by(|left, right| {
-        left.display_name
-            .cmp(&right.display_name)
+        (!left.imported)
+            .cmp(&!right.imported)
+            .then_with(|| left.display_name.cmp(&right.display_name))
             .then_with(|| left.family.cmp(&right.family))
     });
     Ok(families)
 }
 
 pub fn system_font_path(family: &str) -> Option<String> {
+    system_font_path_in(default_fonts_dir().as_deref(), family)
+}
+
+pub fn system_font_path_in(fonts_dir: Option<&Path>, family: &str) -> Option<String> {
+    if let Some(entry) = find_imported_entry(fonts_dir, family) {
+        return entry.preview_file.to_str().map(str::to_owned);
+    }
     let catalog = catalog();
     let face = catalog
         .database
@@ -163,7 +215,19 @@ pub fn system_font_path(family: &str) -> Option<String> {
 }
 
 pub fn load_system_font_bytes(family: String) -> Result<Vec<u8>, String> {
+    load_system_font_bytes_in(default_fonts_dir().as_deref(), family)
+}
+
+pub fn load_system_font_bytes_in(
+    fonts_dir: Option<&Path>,
+    family: String,
+) -> Result<Vec<u8>, String> {
     let _operation = AppOperation::start("load_system_font_bytes");
+    if let Some(entry) = find_imported_entry(fonts_dir, &family) {
+        let data = std::fs::read(&entry.preview_file)
+            .map_err(|error| format!("Failed to read imported font family {family}: {error}"))?;
+        return standalone_face(&data, entry.preview_index);
+    }
     let catalog = catalog();
     let entry = catalog
         .families

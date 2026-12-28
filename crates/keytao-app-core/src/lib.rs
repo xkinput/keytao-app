@@ -20,6 +20,7 @@ pub mod keyboard_library;
 pub mod learning;
 pub mod theme_library;
 pub mod system_fonts;
+pub mod user_fonts;
 pub mod rime_sync;
 pub mod ime_status;
 mod http_client;

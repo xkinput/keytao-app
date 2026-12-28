@@ -3,6 +3,10 @@ name = "keytao-app-core"
 version.workspace = true
 edition = "2024"
 
+[features]
+default = []
+font-import = ["dep:wuff", "dep:brotli-decompressor"]
+
 [dependencies]
 serde.workspace = true
 serde_json = "1"
@@ -28,6 +32,11 @@ dirs.workspace = true
 time = { version = "0.3", features = ["parsing"] }
 fontdb = "0.18.0"
 ttf-parser = "0.21"
+wuff = { version = "0.2.10", default-features = false, optional = true }
+brotli-decompressor = { version = "6", optional = true }
+
+[dev-dependencies]
+keytao-app-core = { path = ".", features = ["font-import"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
