@@ -80,7 +80,7 @@ struct StoreLock {
 }
 
 fn store_lock_path(theme_path: &Path) -> PathBuf {
-    source_path(theme_path, SYSTEM_THEME_ID).with_file_name(STORE_LOCK_FILE)
+    theme_path.with_file_name(STORE_LOCK_FILE)
 }
 
 fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, String> {
@@ -127,7 +127,7 @@ fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, Strin
     }
     let file = match fs::OpenOptions::new()
         .write(true)
-        .create(true)
+        .create(create_dir)
         .truncate(false)
         .open(&lock_path)
     {
@@ -1008,9 +1008,9 @@ pub fn import_theme(
     text: &str,
     overwrite: bool,
 ) -> Result<ThemeImportResult, String> {
+    let incoming = decode_theme_share(text)?;
     let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
-    let incoming = decode_theme_share(text)?;
     let resolution = resolve_store_import_conflict(theme_path, &incoming, overwrite)?;
     let source = resolution.source.as_ref().unwrap_or(&incoming);
     let disposition = match resolution.disposition {
@@ -2044,6 +2044,10 @@ fn migrate_theme_from_base_for(theme_path: &Path, base: &Value, os: &str) -> Res
 /// Refresh an installed source at App startup without overwriting manual edits.
 /// A conflicting compiled file is left intact for `resolve_manual_theme_edits_unlocked`.
 pub fn refresh_current_theme(theme_path: &Path) -> Result<bool, String> {
+    check_store_path(theme_path, theme_path)?;
+    if read_base_document(theme_path)?.1 {
+        return Ok(false);
+    }
     let _lock = lock_store_at(theme_path, true)?;
     refresh_current_theme_unlocked_for(theme_path, std::env::consts::OS)
 }

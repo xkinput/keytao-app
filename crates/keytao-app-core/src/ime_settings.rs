@@ -3244,7 +3244,12 @@ mod tests {
             assert!(!settings.embedded_composition);
             assert_eq!(settings.effective_embedded_composition, hide);
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != ".theme-store.lock")
+            .collect();
+        assert_eq!(entries.len(), 2, "unexpected entries: {entries:?}");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
