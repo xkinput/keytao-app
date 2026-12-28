@@ -7689,6 +7689,12 @@ class AppController extends ChangeNotifier {
   Future<List<SystemFontFamilyDto>> listSystemFontFamilies() =>
       core.listSystemFontFamilies();
 
+  Future<FontImportResultDto> importFonts({required List<String> paths}) =>
+      core.importFonts(paths: paths);
+
+  Future<void> deleteImportedFont({required String family}) =>
+      core.deleteImportedFont(family: family);
+
   Future<String?> systemFontPath({required String family}) =>
       core.systemFontPath(family: family);
 

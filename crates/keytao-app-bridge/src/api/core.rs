@@ -12,7 +12,11 @@ pub fn init_app() {
 /// Creates the process-wide Core, or returns its existing info when the resolved
 /// directories, platform and user root match. Restart the process to change them.
 pub fn init_core(config: BridgeConfig) -> Result<BridgeInfo, String> {
-    runtime::initialize(config)
+    let info = runtime::initialize(config)?;
+    if let Ok(state) = runtime::state() {
+        keytao_app_core::user_fonts::cleanup_trashed_fonts_for_host(&state.host);
+    }
+    Ok(info)
 }
 
 /// One active subscriber; registering again replaces/closes the previous stream.
@@ -2014,40 +2018,85 @@ pub fn get_theme_editor() -> Result<String, String> {
     keytao_app_core::theme_library::get_theme_editor(theme_library_host()?)
 }
 
+fn user_fonts_dir() -> Option<std::path::PathBuf> {
+    runtime::state()
+        .ok()
+        .and_then(|state| keytao_app_core::user_fonts::fonts_dir_for_host(&state.host).ok())
+}
+
 pub async fn list_system_font_families() -> Result<Vec<SystemFontFamilyDto>, String> {
-    tokio::task::spawn_blocking(|| {
-        keytao_app_core::system_fonts::list_system_font_families().map(|families| {
-            families
-                .into_iter()
-                .map(|font| SystemFontFamilyDto {
-                    family: font.family,
-                    display_name: font.display_name,
-                    weights: font.weights,
-                })
-                .collect()
-        })
+    let fonts_dir = user_fonts_dir();
+    tokio::task::spawn_blocking(move || {
+        keytao_app_core::system_fonts::list_system_font_families_in(fonts_dir.as_deref()).map(
+            |families| {
+                families
+                    .into_iter()
+                    .map(|font| SystemFontFamilyDto {
+                        family: font.family,
+                        display_name: font.display_name,
+                        weights: font.weights,
+                        imported: font.imported,
+                    })
+                    .collect()
+            },
+        )
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
 pub async fn system_font_path(family: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || keytao_app_core::system_fonts::system_font_path(&family))
-        .await
-        .map_err(|error| error.to_string())
+    let fonts_dir = user_fonts_dir();
+    tokio::task::spawn_blocking(move || {
+        keytao_app_core::system_fonts::system_font_path_in(fonts_dir.as_deref(), &family)
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub async fn load_system_font_bytes(
     family: String,
     receive: impl Fn(Vec<u8>) -> DartFnFuture<()> + Send + Sync,
 ) -> Result<(), String> {
+    let fonts_dir = user_fonts_dir();
     let bytes = tokio::task::spawn_blocking(move || {
-        keytao_app_core::system_fonts::load_system_font_bytes(family)
+        keytao_app_core::system_fonts::load_system_font_bytes_in(fonts_dir.as_deref(), family)
     })
     .await
     .map_err(|error| error.to_string())??;
     receive(bytes).await;
     Ok(())
+}
+
+pub async fn import_fonts(paths: Vec<String>) -> Result<FontImportResultDto, String> {
+    let host = runtime::state()?.host.clone();
+    let paths: Vec<std::path::PathBuf> = paths.into_iter().map(std::path::PathBuf::from).collect();
+    tokio::task::spawn_blocking(move || {
+        keytao_app_core::user_fonts::import_fonts(&host, &paths).map(|result| {
+            FontImportResultDto {
+                imported: result.imported,
+                failed: result
+                    .failed
+                    .into_iter()
+                    .map(|failure| FontImportFailureDto {
+                        file_name: failure.file_name,
+                        reason: failure.reason,
+                    })
+                    .collect(),
+            }
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub async fn delete_imported_font(family: String) -> Result<(), String> {
+    let host = runtime::state()?.host.clone();
+    tokio::task::spawn_blocking(move || {
+        keytao_app_core::user_fonts::delete_imported_font(&host, &family)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub fn update_theme_editor(
