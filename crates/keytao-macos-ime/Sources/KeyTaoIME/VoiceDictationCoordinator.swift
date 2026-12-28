@@ -124,6 +124,17 @@ final class SystemVoiceEventsObserver: VoiceSystemEventsObserving {
 final class VoiceDictationCoordinator {
     static let shared = VoiceDictationCoordinator()
 
+    /// Keeps audio capture open briefly after a manual 2nd press while listening so
+    /// AudioQueue buffers in flight (50 ms each) and the trailing syllable reach the
+    /// recognizer in order before recorder stop and `endAudio` / `finish`.
+    static let manualStopTailSeconds: TimeInterval = 0.15
+
+    private struct ManualStopTail {
+        let sessionID: UInt64
+        let startedAt: TimeInterval
+        let epoch: UInt64
+    }
+
     /// Runtime hooks wired at app startup so `VoiceDictationCoordinator.swift`
     /// compiles cleanly in tests without linking `EngineInit.swift`.
     private static var runtimeRefreshEngineChoice: () -> KeyTaoVoiceEngine = {
@@ -173,6 +184,8 @@ final class VoiceDictationCoordinator {
     private var isWritingPendingCommit = false
     private var captureToken: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
+    private var manualStopTail: ManualStopTail?
+    private var manualStopTailWorkItem: DispatchWorkItem?
 
     private var isInPollTick = false
     private var needsRepoll = false
@@ -387,6 +400,7 @@ final class VoiceDictationCoordinator {
         policy.clearSwallowedKeys()
         swallowedKeyController = nil
         let now = clock()
+        clearManualStopTail()
         stopAudioCapture(waitUntilDisposed: true)
         stopSystemObservers()
         activeBackend?.cancel(now: now)
@@ -499,8 +513,8 @@ final class VoiceDictationCoordinator {
 
         let phase = currentEffectivePhase()
 
-        // If already dictating on this client, toggle ends starting/listening (or is a no-op during Converting),
-        // even if the user switched `voiceEngine` to an engine that is currently unavailable.
+        // If already dictating on this client, toggle ends starting/listening (or is a no-op during Converting
+        // and during the 150 ms manual-stop tail), even if the user switched `voiceEngine` to an unavailable one.
         if phase.isDictating {
             guard let owner = policy.owner,
                   isSameOwner(controller: controller, client: client, owner: owner),
@@ -508,7 +522,10 @@ final class VoiceDictationCoordinator {
                 cancelAll(animated: false)
                 return
             }
-            if phase.isCapturingAudio {
+            if phase == .listening {
+                beginManualStopTail(for: backend, owner: owner, now: now)
+                pollTick()
+            } else if phase == .starting {
                 stopAudioCapture(waitUntilDisposed: false)
                 backend.toggle(now: now)
                 pollTick()
@@ -639,12 +656,23 @@ final class VoiceDictationCoordinator {
                       endedToken == self.captureToken,
                       self.activeBackend === backend else { return }
                 self.recordingActive = false
+                let wasInStopTail = self.manualStopTail != nil
+                self.clearManualStopTail(notifyBackend: false)
                 let ts = self.clock()
                 let currentView = backend.view(now: ts)
                 guard currentView.phase.isCapturingAudio else {
+                    backend.setManualStopTailActive(false)
                     self.pollTick()
                     return
                 }
+                if wasInStopTail && currentView.phase == .listening {
+                    // Recorder already closed during manual-stop tail: finish once with all captured audio.
+                    backend.toggle(now: ts)
+                    backend.setManualStopTailActive(false)
+                    self.pollTick()
+                    return
+                }
+                backend.setManualStopTailActive(false)
                 switch reason {
                 case let .deviceChanged(hasInputDevice):
                     if !hasInputDevice && backend.kind == .senseVoice && currentView.text.isEmpty {
@@ -668,6 +696,7 @@ final class VoiceDictationCoordinator {
                       self.activeBackend === backend else { return }
                 guard result != .started else { return }
                 self.recordingActive = false
+                self.clearManualStopTail()
                 let ts = self.clock()
                 let currentView = backend.view(now: ts)
                 guard currentView.phase.isCapturingAudio else {
@@ -682,6 +711,48 @@ final class VoiceDictationCoordinator {
                 self.pollTick()
             }
         )
+    }
+
+    private func beginManualStopTail(
+        for backend: VoiceRecognitionBackend,
+        owner: VoiceSessionPolicy.Owner,
+        now: TimeInterval
+    ) {
+        guard recordingActive else {
+            backend.toggle(now: now)
+            return
+        }
+        clearManualStopTail()
+        let currentEpoch = backend.view(now: now).epoch
+        let sessionID = owner.sessionID
+        manualStopTail = ManualStopTail(
+            sessionID: sessionID,
+            startedAt: now,
+            epoch: currentEpoch &+ 1
+        )
+        backend.setManualStopTailActive(true)
+        ensurePolling()
+        if autoScheduleTimer {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.manualStopTail?.sessionID == sessionID else { return }
+                self.pollTick()
+            }
+            manualStopTailWorkItem = item
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + Self.manualStopTailSeconds + 0.002,
+                execute: item
+            )
+        }
+    }
+
+    private func clearManualStopTail(notifyBackend: Bool = true) {
+        let hadTail = manualStopTail != nil || manualStopTailWorkItem != nil
+        manualStopTail = nil
+        manualStopTailWorkItem?.cancel()
+        manualStopTailWorkItem = nil
+        if hadTail && notifyBackend {
+            activeBackend?.setManualStopTailActive(false)
+        }
     }
 
     private func stopAudioCapture(waitUntilDisposed: Bool) {
@@ -720,6 +791,7 @@ final class VoiceDictationCoordinator {
 
     private func cancelAll(animated: Bool) {
         let now = clock()
+        clearManualStopTail()
         stopAudioCapture(waitUntilDisposed: false)
         stopSystemObservers()
         activeBackend?.cancel(now: now)
@@ -895,11 +967,29 @@ final class VoiceDictationCoordinator {
             return
         }
 
-        let backendView = activeBackend?.view(now: now) ?? .hidden
-        let view = policy.effectiveView(backendView: backendView)
+        if let tail = manualStopTail {
+            let tailBackendPhase = activeBackend?.view(now: now).phase ?? .hidden
+            if tail.sessionID != tickSessionID || tailBackendPhase != .listening {
+                clearManualStopTail()
+                if recordingActive && !tailBackendPhase.isCapturingAudio {
+                    stopAudioCapture(waitUntilDisposed: false)
+                }
+            } else if now - tail.startedAt + 1e-9 >= Self.manualStopTailSeconds {
+                // Tail elapsed: stop recorder first (synchronously draining any in-flight
+                // sample delivery), then trigger backend endAudio / finish exactly once.
+                clearManualStopTail(notifyBackend: false)
+                stopAudioCapture(waitUntilDisposed: false)
+                activeBackend?.toggle(now: now)
+                activeBackend?.setManualStopTailActive(false)
+            }
+        }
 
-        // Release the microphone as soon as we leave `.starting` / `.listening` (orange dot goes away).
-        if recordingActive && !view.phase.isCapturingAudio {
+        let backendView = activeBackend?.view(now: now) ?? .hidden
+        let view = effectiveView(backendView: backendView)
+
+        // Release the microphone as soon as we leave `.starting` / `.listening`
+        // (except while actively draining the manual-stop tail).
+        if recordingActive && !view.phase.isCapturingAudio && manualStopTail == nil {
             stopAudioCapture(waitUntilDisposed: false)
         }
         if !view.phase.isDictating {
@@ -1016,9 +1106,25 @@ final class VoiceDictationCoordinator {
         }
     }
 
+    private func effectiveView(backendView: VoiceView) -> VoiceView {
+        if policy.localError != nil {
+            return policy.effectiveView(backendView: backendView)
+        }
+        if let tail = manualStopTail, backendView.phase == .listening {
+            return VoiceView(
+                epoch: max(backendView.epoch, tail.epoch),
+                dictation: backendView.dictation,
+                phase: .converting,
+                text: backendView.text,
+                level: 0
+            )
+        }
+        return policy.effectiveView(backendView: backendView)
+    }
+
     private func currentEffectivePhase() -> VoicePhase {
         let now = clock()
         let backendView = activeBackend?.view(now: now) ?? .hidden
-        return policy.effectiveView(backendView: backendView).phase
+        return effectiveView(backendView: backendView).phase
     }
 }

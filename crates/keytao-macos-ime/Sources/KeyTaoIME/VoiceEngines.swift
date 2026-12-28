@@ -339,6 +339,12 @@ final class SystemVoiceEngine: VoiceRecognitionBackend {
         execute(actions, now: now)
     }
 
+    func setManualStopTailActive(_ active: Bool) {
+        lock.lock()
+        stateMachine.setManualStopTailActive(active)
+        lock.unlock()
+    }
+
     func shutdown() {
         let actions: [SystemVoiceStateMachine.Action]
         lock.lock()

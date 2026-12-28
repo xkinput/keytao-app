@@ -411,9 +411,21 @@ func testNormalDictationAndReentrantRetoggle(tmpDir: URL) {
     }
     check(sawSamples, "normal: audio samples pushed via real FFI must reach helper")
 
-    // Press shortcut again -> converting -> done -> text inserted ONCE!
+    // Press shortcut again -> bar shows converting immediately while recorder drains 150 ms tail,
+    // stops within 250 ms, then finish -> done -> text inserted ONCE!
+    let stopPress1At = ProcessInfo.processInfo.systemUptime
+    let stopsBefore1 = h.recorder.stopCount
     h.pressShortcut()
-    check(!h.coordinator.isRecordingAudio, "normal: mic must close as soon as converting starts")
+    check(h.panels.last?.lastView?.phase == .converting,
+          "normal: bar must show converting immediately at the 2nd press")
+    check(h.coordinator.isRecordingAudio,
+          "normal: recorder must keep running during the 150 ms tail")
+    let micClosed1 = waitUntil(timeout: 0.25, step: 0.01, poll: { h.coordinator.pollTick() }) {
+        !h.coordinator.isRecordingAudio
+    }
+    let closeElapsed1 = ProcessInfo.processInfo.systemUptime - stopPress1At
+    check(micClosed1 && closeElapsed1 <= 0.25 && h.recorder.stopCount == stopsBefore1 + 1,
+          "normal: mic must close at most 250 ms after 2nd press (elapsed=\(Int(closeElapsed1 * 1000))ms)")
     let inserted = waitUntil(timeout: 3.0, poll: { h.coordinator.pollTick() }) {
         !h.controller.insertedTexts.isEmpty && !h.coordinator.isHandlingSession
     }
@@ -432,14 +444,32 @@ func testNormalDictationAndReentrantRetoggle(tmpDir: URL) {
     check(waitUntil(timeout: 3.0, poll: { h.coordinator.pollTick() }) {
         h.panels.last?.lastView?.text == "你好(160)"
     })
-    // Trigger finish, wait for helper to finish WITHOUT polling coordinator yet so text sits in Dictation.take_text().
+    // Trigger finish: bar enters converting immediately while tail drains, mic stops <= 250 ms,
+    // then wait with a time limit (no pollTick) for helper Done to sit in Dictation.take_text()
+    // and be drained by the next shortcut with a reentrant host callback.
+    let stopPress2At = ProcessInfo.processInfo.systemUptime
+    let stopsBefore2 = h.recorder.stopCount
     h.pressShortcut()
-    Thread.sleep(forTimeInterval: 0.15)
+    check(h.panels.last?.lastView?.phase == .converting,
+          "normal: bar must show converting immediately at 2nd press")
+    check(h.coordinator.isRecordingAudio,
+          "normal: recorder must keep running during the 150 ms tail")
+    let micClosed2 = waitUntil(timeout: 0.25, step: 0.01, poll: { h.coordinator.pollTick() }) {
+        !h.coordinator.isRecordingAudio
+    }
+    let closeElapsed2 = ProcessInfo.processInfo.systemUptime - stopPress2At
+    check(micClosed2 && closeElapsed2 <= 0.25 && h.recorder.stopCount == stopsBefore2 + 1,
+          "normal: mic must close at most 250 ms after 2nd press (elapsed=\(Int(closeElapsed2 * 1000))ms)")
+    check(h.controller.insertedTexts.isEmpty,
+          "normal: finished text must not have been drained before reentrant shortcut")
     h.controller.onInsertText = { _ in
         h.coordinator.notifyCompositionChanged(controller: h.controller)
     }
-    h.pressShortcut()
+    let retoggled = waitUntil(timeout: 3.0, step: 0.015, poll: { h.pressShortcut() }) {
+        !h.controller.insertedTexts.isEmpty && h.coordinator.isRecordingAudio
+    }
     h.controller.onInsertText = nil
+    check(retoggled, "normal: reentrant quick second shortcut must drain text and start Dictation 2")
     check(h.controller.insertedTexts == ["完整识别:160"],
           "normal: reentrant quick second shortcut must write ONCE, got \(h.controller.insertedTexts)")
     check(h.coordinator.isRecordingAudio && h.coordinator.isHandlingSession,

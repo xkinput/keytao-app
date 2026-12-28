@@ -1071,6 +1071,8 @@ final class FakeSpeechTaskHandle: SpeechRecognitionTaskHandle {
     var appendedSamples: [Int16] = []
     var endAudioCalls = 0
     var cancelCalls = 0
+    var onAppend: (([Int16]) -> Void)?
+    var onEndAudio: (() -> Void)?
     let onResult: (UInt64, String, Bool) -> Void
     let onError: (UInt64, Bool) -> Void
 
@@ -1085,10 +1087,15 @@ final class FakeSpeechTaskHandle: SpeechRecognitionTaskHandle {
     }
 
     func append(samples: UnsafeBufferPointer<Int16>) {
-        appendedSamples.append(contentsOf: samples)
+        let copy = Array(samples)
+        appendedSamples.append(contentsOf: copy)
+        onAppend?(copy)
     }
 
-    func endAudio() { endAudioCalls += 1 }
+    func endAudio() {
+        endAudioCalls += 1
+        onEndAudio?()
+    }
     func cancel() { cancelCalls += 1 }
 }
 
@@ -1123,9 +1130,12 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
     var createdPaths: [String] = []
     var freedCount = 0
     var toggleCount = 0
+    var finishCount = 0
     var cancelCount = 0
     var viewJSONCalls = 0
     var pushedSamples: [Int16] = []
+    var onPush: (([Int16]) -> Void)?
+    var onFinish: (() -> Void)?
     /// Raw Rust-side phase (`.hidden` during `InternalStage::Starting`, paired with `isActive = true`).
     var rawPhase: String = "hidden"
     var isActive: Bool = false
@@ -1152,9 +1162,11 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
             return
         }
         if rawPhase == "listening" {
+            finishCount += 1
             rawPhase = "converting"
             level = 0
             epoch &+= 1
+            onFinish?()
             return
         }
         if rawPhase == "hidden" && isActive {
@@ -1194,6 +1206,16 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
         level = nextLevel
     }
 
+    func emitConverting(_ nextText: String? = nil) {
+        guard rawPhase == "listening" else { return }
+        if let nextText, !nextText.isEmpty {
+            text = nextText
+        }
+        rawPhase = "converting"
+        level = 0
+        epoch &+= 1
+    }
+
     func emitDone(_ finalText: String) {
         guard rawPhase == "listening" || rawPhase == "converting" else { return }
         if !finalText.isEmpty {
@@ -1224,7 +1246,9 @@ final class FakeSenseVoiceFFI: SenseVoiceFFI {
     }
 
     func push(_ handle: UnsafeMutableRawPointer, samples: UnsafePointer<Int16>, count: Int) {
-        pushedSamples.append(contentsOf: UnsafeBufferPointer(start: samples, count: count))
+        let copy = Array(UnsafeBufferPointer(start: samples, count: count))
+        pushedSamples.append(contentsOf: copy)
+        onPush?(copy)
     }
 
     func cancel(_ handle: UnsafeMutableRawPointer) {
@@ -1472,6 +1496,7 @@ final class FakeAudioCapture: VoiceAudioCapturing {
     var onAudio: ((UInt64, UnsafeBufferPointer<Int16>, Float) -> Void)?
     var onEnded: ((UInt64, VoiceRecorderEndReason) -> Void)?
     var onCompletion: ((UInt64, VoiceAudioRecorder.StartResult) -> Void)?
+    var onStop: (() -> Void)?
     var autoComplete: VoiceAudioRecorder.StartResult? = .started
 
     func hasDefaultInputDevice() -> Bool { hasDevice }
@@ -1509,6 +1534,7 @@ final class FakeAudioCapture: VoiceAudioCapturing {
             syncDisposeCount += 1
         }
         activeToken = nil
+        onStop?()
     }
 
     func emitAudio(_ samples: [Int16], now: TimeInterval) {
@@ -1965,10 +1991,15 @@ func testCoordinatorIntegration() {
     let lateEndedD2 = recorder.onEnded!
     let lateCompletionD2 = recorder.onCompletion!
     taskD2.onResult(taskD2.id, "转换中忽略迟到回调", false)
-    // Press shortcut again -> calls stopAudioCapture (bumps token) and enters `.converting`.
+    recorder.emitAudio([1, 2], now: 1520.8)
+    // Press shortcut again -> bar shows converting immediately, recorder drains 150 ms tail,
+    // then stops (bumping token) and calls endAudio.
     now = 1521.0
     check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
     _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting)
+    now = 1521.15
+    coordinator.pollTick()
     check(!coordinator.isRecordingAudio)
     // Fire late callbacks using the pre-stop token WITHOUT starting a new dictation!
     lateEndedD2(tokenD2, .error(hasInputDevice: false))
@@ -2819,12 +2850,17 @@ func testRepair3_5_ErrorBarPermissionAndEngineSwitch() {
 
     h.setEngine(.senseVoice)
     h.setHelperAvailable(false)
+    h.recorder.emitAudio([1, 2], now: 5410.8)
     h.setNow(5411.0)
     check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client),
           "R3-5b: shortcut during active system dictation must be consumed even when switched engine helper is missing")
     _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
+    check(coordinator.isRecordingAudio && h.panels().last?.lastView?.phase == .converting && activeSysTask.endAudioCalls == 0,
+          "R3-5b: shortcut must enter converting immediately and keep recording for the 150 ms tail")
+    h.setNow(5411.15)
+    coordinator.pollTick()
     check(!coordinator.isRecordingAudio && activeSysTask.endAudioCalls == 1,
-          "R3-5b: shortcut must stop the running system dictation")
+          "R3-5b: shortcut must stop the running system dictation after the 150 ms tail")
     activeSysTask.onResult(activeSysTask.id, "切引擎仍正常结束", true)
     h.setNow(5411.2)
     coordinator.pollTick()
@@ -2834,6 +2870,585 @@ func testRepair3_5_ErrorBarPermissionAndEngineSwitch() {
     // Once idle with missing helper, shortcut passes through to host program.
     check(!coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client),
           "R3-5b: when idle and new engine helper is missing, shortcut must pass through")
+}
+
+// MARK: - Manual Stop Tail (150 ms) Tests
+
+func testManualStopTail() {
+    var now: TimeInterval = 6000.0
+    var secureInput = false
+    var frontPID: Int32? = 4242
+    var engineChoice: KeyTaoVoiceEngine = .system
+
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let speechDriver = FakeSpeechRecognizerDriver()
+    let senseFFI = FakeSenseVoiceFFI()
+    var createdPanels: [FakeBarPanel] = []
+    let controller = FakeTextClientController()
+    let client = NSObject()
+    controller.currentClient = client
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { now },
+        isSecureInput: { secureInput },
+        frontmostHostPID: { frontPID },
+        currentProcessPID: 100,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in engineChoice },
+        helperAvailableProvider: { true },
+        recorderFactory: { recorder },
+        systemBackendFactory: { SystemVoiceEngine(driverFactory: { speechDriver }, clock: { now }) },
+        senseVoiceBackendFactory: { SenseVoiceEngine(helperPathProvider: { "/tmp/fake-helper" }, ffi: senseFFI, clock: { now }) },
+        barPanelFactory: {
+            let panel = FakeBarPanel()
+            createdPanels.append(panel)
+            return panel
+        },
+        themeProvider: { makeTheme(dark: false) },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: false
+    )
+
+    // 1. System recognizer: numbered samples during 150 ms tail arrive in order before stop -> endAudio once;
+    //    bar shows converting immediately at the press; 2 s auto-pause does NOT cut the tail short.
+    var events: [String] = []
+    recorder.onStop = { events.append("recorder_stop") }
+    now = 6000.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    let sysTask1 = speechDriver.tasks.last!
+    sysTask1.onAppend = { batch in events.append("sys_samples:\(batch)") }
+    sysTask1.onEndAudio = { events.append("sys_end_audio") }
+
+    // Emit pre-press numbered samples and a partial at t=6000.05; press stop at t=6002.00 (1.95 s later).
+    now = 6000.05
+    recorder.emitAudio([1, 2, 3], now: now)
+    sysTask1.onResult(sysTask1.id, "你好", false)
+    now = 6000.90
+    recorder.emitAudio([4, 5, 6], now: now)
+    now = 6001.80
+    recorder.emitAudio([7, 8, 9], now: now)
+    coordinator.pollTick()
+    check(createdPanels.last?.lastView?.phase == .listening)
+
+    // Second press at t=6002.00 (only 50 ms before the 2 s auto-pause would expire).
+    now = 6002.00
+    let stopsBeforeSys = recorder.stopCount
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(createdPanels.last?.lastView?.phase == .converting,
+          "tail-sys: bar must show converting immediately at the 2nd press")
+    check(createdPanels.last?.lastView?.text == "你好",
+          "tail-sys: bar must keep current text at the 2nd press")
+    check(coordinator.isRecordingAudio && recorder.stopCount == stopsBeforeSys,
+          "tail-sys: recorder must keep running during the 150 ms tail")
+    check(sysTask1.endAudioCalls == 0,
+          "tail-sys: endAudio must NOT be called before the 150 ms tail finishes")
+
+    // Tail buffers at +50 ms, +100 ms, +140 ms must all reach the recognizer in order.
+    now = 6002.05
+    recorder.emitAudio([10, 11, 12], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && sysTask1.endAudioCalls == 0,
+          "tail-sys: recorder must still run at +50 ms (and 2 s auto-pause must not preempt tail)")
+
+    now = 6002.10
+    recorder.emitAudio([13, 14, 15], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && sysTask1.endAudioCalls == 0,
+          "tail-sys: recorder must still run at +100 ms")
+
+    now = 6002.14
+    recorder.emitAudio([16, 17, 18], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && sysTask1.endAudioCalls == 0,
+          "tail-sys: recorder must still run at +140 ms")
+
+    // At +150 ms: recorder stops first, then endAudio runs once; samples after stop are dropped.
+    now = 6002.15
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && recorder.stopCount == stopsBeforeSys + 1,
+          "tail-sys: recorder must stop at +150 ms")
+    check(sysTask1.endAudioCalls == 1,
+          "tail-sys: endAudio must be called exactly once at +150 ms")
+    recorder.emitAudio([99, 100], now: 6002.16)
+    check(sysTask1.appendedSamples == Array(Int16(1)...Int16(18)),
+          "tail-sys: expected numbered samples 1...18 in order, got \(sysTask1.appendedSamples)")
+    check(events == [
+        "sys_samples:[1, 2, 3]",
+        "sys_samples:[4, 5, 6]",
+        "sys_samples:[7, 8, 9]",
+        "sys_samples:[10, 11, 12]",
+        "sys_samples:[13, 14, 15]",
+        "sys_samples:[16, 17, 18]",
+        "recorder_stop",
+        "sys_end_audio",
+    ], "tail-sys: exact order must be samples -> recorder_stop -> endAudio, got \(events)")
+    check(createdPanels.last?.lastView?.phase == .converting,
+          "tail-sys: bar must remain in converting after tail ends")
+
+    // Extra poll ticks do NOT call endAudio a second time.
+    now = 6002.25
+    coordinator.pollTick()
+    check(sysTask1.endAudioCalls == 1)
+
+    sysTask1.onResult(sysTask1.id, "你好呀", true)
+    now = 6002.30
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["你好呀"])
+    check(!coordinator.isHandlingSession && !coordinator.isPolling)
+
+    // 2. SenseVoice recognizer: numbered samples during 150 ms tail arrive in order before stop -> Finish once;
+    //    bar shows converting immediately at the press.
+    engineChoice = .senseVoice
+    controller.insertedTexts.removeAll()
+    senseFFI.pushedSamples.removeAll()
+    events.removeAll()
+    senseFFI.onPush = { batch in events.append("sv_samples:\(batch)") }
+    senseFFI.onFinish = { events.append("sv_finish") }
+
+    now = 6010.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    senseFFI.emitReady()
+    senseFFI.emitUpdate("本地识别")
+    coordinator.pollTick()
+    check(createdPanels.last?.lastView?.phase == .listening)
+
+    recorder.emitAudio([101, 102, 103], now: 6010.10)
+    recorder.emitAudio([104, 105, 106], now: 6010.20)
+
+    now = 6010.50
+    let stopsBeforeSV = recorder.stopCount
+    let finishesBeforeSV = senseFFI.finishCount
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(createdPanels.last?.lastView?.phase == .converting,
+          "tail-sv: bar must show converting immediately at the 2nd press")
+    check(createdPanels.last?.lastView?.text == "本地识别")
+    check(coordinator.isRecordingAudio && recorder.stopCount == stopsBeforeSV,
+          "tail-sv: recorder must keep running during the 150 ms tail")
+    check(senseFFI.finishCount == finishesBeforeSV,
+          "tail-sv: Finish must NOT be sent before the 150 ms tail finishes")
+
+    now = 6010.55
+    recorder.emitAudio([107, 108, 109], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && senseFFI.finishCount == finishesBeforeSV)
+
+    now = 6010.60
+    recorder.emitAudio([110, 111, 112], now: now)
+    senseFFI.emitUpdate("本地识别尾音")
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && senseFFI.finishCount == finishesBeforeSV)
+    check(createdPanels.last?.lastView?.phase == .converting && createdPanels.last?.lastView?.text == "本地识别尾音",
+          "tail-sv: bar must stay converting while reflecting updated text during tail")
+
+    now = 6010.64
+    recorder.emitAudio([113, 114, 115], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && senseFFI.finishCount == finishesBeforeSV)
+
+    now = 6010.65
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && recorder.stopCount == stopsBeforeSV + 1,
+          "tail-sv: recorder must stop at +150 ms")
+    check(senseFFI.finishCount == finishesBeforeSV + 1,
+          "tail-sv: Finish must be sent exactly once at +150 ms")
+    recorder.emitAudio([999, 1000], now: 6010.66)
+    check(senseFFI.pushedSamples == Array(Int16(101)...Int16(115)),
+          "tail-sv: expected numbered samples 101...115 in order, got \(senseFFI.pushedSamples)")
+    check(events == [
+        "sv_samples:[101, 102, 103]",
+        "sv_samples:[104, 105, 106]",
+        "sv_samples:[107, 108, 109]",
+        "sv_samples:[110, 111, 112]",
+        "sv_samples:[113, 114, 115]",
+        "recorder_stop",
+        "sv_finish",
+    ], "tail-sv: exact order must be samples -> recorder_stop -> finish, got \(events)")
+
+    senseFFI.emitDone("本地识别尾音。")
+    now = 6010.75
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["本地识别尾音。"])
+    check(!coordinator.isHandlingSession && !coordinator.isPolling)
+    senseFFI.onPush = nil
+    senseFFI.onFinish = nil
+    recorder.onStop = nil
+
+    // 3. Third press during the tail does nothing new (both System and SenseVoice).
+    for mode: KeyTaoVoiceEngine in [.system, .senseVoice] {
+        engineChoice = mode
+        controller.insertedTexts.removeAll()
+        senseFFI.pushedSamples.removeAll()
+        now = mode == .system ? 6020.0 : 6030.0
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        if mode == .senseVoice {
+            senseFFI.emitReady()
+            coordinator.pollTick()
+        }
+        let sysTask = speechDriver.tasks.last
+        let finishesBefore = senseFFI.finishCount
+        let stopsBefore = recorder.stopCount
+        recorder.emitAudio([1, 2], now: now + 0.1)
+
+        // 2nd press starts 150 ms tail.
+        let tPress = now + 0.5
+        now = tPress
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting)
+
+        // 3rd press at +60 ms is swallowed and does nothing new.
+        now = tPress + 0.06
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client),
+              "tail-3rd(\(mode)): 3rd press must be swallowed")
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)),
+              "tail-3rd(\(mode)): 3rd press keyUp must be swallowed")
+        check(coordinator.isRecordingAudio && recorder.stopCount == stopsBefore,
+              "tail-3rd(\(mode)): 3rd press must not stop recorder early")
+        if mode == .system {
+            check(sysTask!.endAudioCalls == 0, "tail-3rd(system): 3rd press must not call endAudio early")
+        } else {
+            check(senseFFI.finishCount == finishesBefore, "tail-3rd(senseVoice): 3rd press must not send Finish early")
+        }
+
+        // Tail sample at +100 ms still arrives!
+        now = tPress + 0.10
+        recorder.emitAudio([3, 4], now: now)
+        coordinator.pollTick()
+        check(coordinator.isRecordingAudio)
+
+        // Tail still expires at original tPress + 150 ms (NOT extended by 3rd press).
+        now = tPress + 0.15
+        coordinator.pollTick()
+        check(!coordinator.isRecordingAudio && recorder.stopCount == stopsBefore + 1,
+              "tail-3rd(\(mode)): tail must finish at original +150 ms, not extended by 3rd press")
+        if mode == .system {
+            check(sysTask!.endAudioCalls == 1)
+            check(sysTask!.appendedSamples == [1, 2, 3, 4])
+            sysTask!.onResult(sysTask!.id, "第三次按键无副作用", true)
+        } else {
+            check(senseFFI.finishCount == finishesBefore + 1)
+            check(senseFFI.pushedSamples == [1, 2, 3, 4])
+            senseFFI.emitDone("第三次按键无副作用")
+        }
+        now = tPress + 0.25
+        coordinator.pollTick()
+        check(controller.insertedTexts == ["第三次按键无副作用"])
+        check(!coordinator.isHandlingSession)
+    }
+
+    // 4. Cancel during the tail (Esc, focus change, password field, sleep/lock, another app)
+    //    ends tail at once without text, and a press after that starts cleanly.
+    enum TailCancelKind: CaseIterable {
+        case escape
+        case focusChangeNotify
+        case focusChangePoll
+        case passwordKeyDown
+        case passwordPoll
+        case sleepOrLock
+        case anotherApp
+    }
+
+    engineChoice = .system
+    for (idx, kind) in TailCancelKind.allCases.enumerated() {
+        controller.insertedTexts.removeAll()
+        controller.currentClient = client
+        controller.isActive = true
+        controller.hostPID = 4242
+        frontPID = 4242
+        secureInput = false
+
+        now = 6100.0 + Double(idx) * 10.0
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        let task = speechDriver.tasks.last!
+        task.onResult(task.id, "不应写入", false)
+        recorder.emitAudio([1, 2], now: now + 0.1)
+
+        // 2nd press starts 150 ms tail.
+        let tPress = now + 0.5
+        now = tPress
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting)
+
+        now = tPress + 0.05
+        switch kind {
+        case .escape:
+            check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client))
+            check(coordinator.handleKeyDown(makeEscKey(isRepeat: true), controller: controller, client: client))
+            check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)))
+        case .focusChangeNotify:
+            let otherClient = NSObject()
+            coordinator.notifyFocusOrClientChanged(controller: controller, client: otherClient, isActive: true)
+        case .focusChangePoll:
+            controller.currentClient = NSObject()
+            coordinator.pollTick()
+            controller.currentClient = client
+        case .passwordKeyDown:
+            secureInput = true
+            check(!coordinator.handleKeyDown(
+                VoiceKeyEvent(keyCode: UInt16(kVK_ANSI_A), characters: "a", charactersIgnoringModifiers: "a"),
+                controller: controller,
+                client: client
+            ))
+            secureInput = false
+        case .passwordPoll:
+            secureInput = true
+            coordinator.pollTick()
+            secureInput = false
+        case .sleepOrLock:
+            sysEvents.fireEvent()
+        case .anotherApp:
+            frontPID = 9999
+            controller.hostPID = 9999
+            coordinator.pollTick()
+            frontPID = 4242
+            controller.hostPID = 4242
+        }
+
+        check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession && !sysEvents.isObserving,
+              "tail-cancel(\(kind)): must end tail at once")
+        check(task.endAudioCalls == 0 && task.cancelCalls == 1,
+              "tail-cancel(\(kind)): must cancel backend without calling endAudio")
+        // Late samples and advancing past +150 ms do nothing and write nothing.
+        recorder.emitAudio([50, 51], now: tPress + 0.08)
+        now = tPress + 0.20
+        task.onResult(task.id, "迟到文本", true)
+        check(controller.insertedTexts.isEmpty, "tail-cancel(\(kind)): must write no text")
+
+        // A press right after cancel starts a fresh dictation cleanly!
+        now = tPress + 0.25
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        check(coordinator.isRecordingAudio && coordinator.isHandlingSession,
+              "tail-cancel(\(kind)): press after cancel must start a fresh dictation")
+        coordinator.cancelForDeactivate(controller: controller)
+    }
+
+    // Also verify Esc and focus change during tail on SenseVoice (no Finish sent, no text written).
+    engineChoice = .senseVoice
+    for cancelByEsc in [true, false] {
+        controller.insertedTexts.removeAll()
+        now = cancelByEsc ? 6200.0 : 6210.0
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        senseFFI.emitReady()
+        senseFFI.emitUpdate("本地取消前")
+        coordinator.pollTick()
+        let finishesBefore = senseFFI.finishCount
+        let cancelsBefore = senseFFI.cancelCount
+        now += 0.5
+        check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+        check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+        check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting)
+
+        now += 0.05
+        if cancelByEsc {
+            check(coordinator.handleKeyDown(makeEscKey(), controller: controller, client: client))
+            check(coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)))
+        } else {
+            coordinator.notifyFocusOrClientChanged(controller: controller, client: NSObject(), isActive: true)
+        }
+        check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession)
+        check(senseFFI.finishCount == finishesBefore && senseFFI.cancelCount == cancelsBefore + 1,
+              "tail-cancel-sv: must cancel without sending Finish")
+        check(controller.insertedTexts.isEmpty)
+    }
+
+    // 5. Automatic ends (2 s pause, 6 s silence, 55 s server limit, SenseVoice auto-end) need NO tail.
+    engineChoice = .system
+    // 5a. 2 s pause after text.
+    now = 6300.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    let autoTask2s = speechDriver.tasks.last!
+    autoTask2s.onResult(autoTask2s.id, "两秒停顿", false)
+    now = 6301.9
+    recorder.emitAudio([1], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && autoTask2s.endAudioCalls == 0)
+    now = 6302.0
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && autoTask2s.endAudioCalls == 1,
+          "auto-end 2s: must stop recorder and call endAudio immediately with no tail")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 5b. 6 s silence without text.
+    now = 6310.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    let autoTask6s = speechDriver.tasks.last!
+    for s in 1...5 {
+        now = 6310.0 + Double(s) * 0.9
+        recorder.emitAudio([0], now: now)
+        coordinator.pollTick()
+    }
+    now = 6315.4
+    recorder.emitAudio([0], now: now)
+    now = 6316.0
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && autoTask6s.endAudioCalls == 1,
+          "auto-end 6s: must stop recorder and call endAudio immediately with no tail")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 5c. 55 s server limit (onDevice == false).
+    speechDriver.supportsOnDeviceRecognition = false
+    now = 6400.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    let autoTask55s = speechDriver.tasks.last!
+    now = 6454.5
+    autoTask55s.onResult(autoTask55s.id, "五十五秒", false)
+    recorder.emitAudio([1], now: now)
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && autoTask55s.endAudioCalls == 0)
+    now = 6455.0
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && autoTask55s.endAudioCalls == 1,
+          "auto-end 55s: must stop recorder and call endAudio immediately with no tail")
+    coordinator.cancelForDeactivate(controller: controller)
+    speechDriver.supportsOnDeviceRecognition = true
+
+    // 5d. SenseVoice automatic end (helper sends Converting for 2 s pause / 6 s silence / 5 min cap).
+    engineChoice = .senseVoice
+    now = 6500.0
+    check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client))
+    check(coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    senseFFI.emitReady()
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio)
+    let finishesBeforeAutoSV = senseFFI.finishCount
+    senseFFI.emitConverting("自动结束")
+    now = 6500.1
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && senseFFI.finishCount == finishesBeforeAutoSV,
+          "auto-end sv: must close mic immediately with no tail and no extra Finish")
+    coordinator.cancelForDeactivate(controller: controller)
+
+    // 6. Real VoiceAudioRecorder + FakeAudioQueueDriver + real timer/RunLoop:
+    //    numbered samples emitted from audio thread during 150 ms tail arrive in order before
+    //    endAudio, mic closes <= 250 ms after press without blocking main thread, and no timer stays when idle.
+    let realDriver = FakeAudioQueueDriver()
+    let realAudioQueue = DispatchQueue(label: "test.voice.tail.realtime")
+    let realSpeechDriver = FakeSpeechRecognizerDriver()
+    let realPerms = FakePermissionChecker()
+    let realSysEvents = FakeSystemEventsObserver()
+    let realController = FakeTextClientController()
+    let realClient = NSObject()
+    realController.currentClient = realClient
+    var realPanels: [FakeBarPanel] = []
+
+    let realCoordinator = VoiceDictationCoordinator(
+        permissionChecker: realPerms,
+        systemEvents: realSysEvents,
+        clock: { ProcessInfo.processInfo.systemUptime },
+        isSecureInput: { false },
+        frontmostHostPID: { 4242 },
+        currentProcessPID: 100,
+        shortcutsProvider: { .defaults },
+        engineChoiceProvider: { _ in .system },
+        helperAvailableProvider: { true },
+        recorderFactory: {
+            VoiceAudioRecorder(
+                driver: realDriver,
+                clock: { ProcessInfo.processInfo.systemUptime },
+                dispatchCallback: { block in DispatchQueue.main.async(execute: block) },
+                queue: realAudioQueue
+            )
+        },
+        systemBackendFactory: {
+            SystemVoiceEngine(
+                driverFactory: { realSpeechDriver },
+                clock: { ProcessInfo.processInfo.systemUptime }
+            )
+        },
+        senseVoiceBackendFactory: {
+            SenseVoiceEngine(helperPathProvider: { nil }, ffi: FakeSenseVoiceFFI())
+        },
+        barPanelFactory: {
+            let p = FakeBarPanel()
+            realPanels.append(p)
+            return p
+        },
+        themeProvider: { makeTheme(dark: false) },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: true
+    )
+
+    check(realCoordinator.handleKeyDown(makeVoiceShortcutKey(), controller: realController, client: realClient))
+    check(realCoordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    realAudioQueue.sync {}
+    let aqSession = realDriver.createdSessions.last!
+    let rtTask = realSpeechDriver.tasks.last!
+
+    let disposeLock = NSLock()
+    var disposedAt: TimeInterval?
+    aqSession.onDispose = {
+        disposeLock.lock()
+        disposedAt = ProcessInfo.processInfo.systemUptime
+        disposeLock.unlock()
+    }
+
+    aqSession.emit([1, 2, 3, 4])
+    rtTask.onResult(rtTask.id, "实测尾音", false)
+
+    let pressAt = ProcessInfo.processInfo.systemUptime
+    check(realCoordinator.handleKeyDown(makeVoiceShortcutKey(), controller: realController, client: realClient))
+    let pressReturnDuration = ProcessInfo.processInfo.systemUptime - pressAt
+    check(pressReturnDuration < 0.05, "tail-rt: 2nd press must not block main thread (took \(pressReturnDuration)s)")
+    check(realCoordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    check(realPanels.last?.lastView?.phase == .converting, "tail-rt: bar must show converting immediately")
+    check(realCoordinator.isRecordingAudio && rtTask.endAudioCalls == 0)
+
+    // Emit tail buffers from a background queue at ~40 ms and ~100 ms after press,
+    // mimicking real AudioQueue 50 ms callbacks.
+    let bgEmitter = DispatchQueue(label: "test.voice.tail.bg-emit")
+    bgEmitter.asyncAfter(deadline: .now() + 0.04) {
+        aqSession.emit([5, 6, 7, 8])
+    }
+    bgEmitter.asyncAfter(deadline: .now() + 0.10) {
+        aqSession.emit([9, 10, 11, 12])
+    }
+
+    let deadline = pressAt + 0.40
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+        disposeLock.lock()
+        let done = disposedAt != nil && rtTask.endAudioCalls == 1
+        disposeLock.unlock()
+        if done { break }
+    }
+
+    disposeLock.lock()
+    let capturedDisposeAt = disposedAt
+    disposeLock.unlock()
+    check(capturedDisposeAt != nil, "tail-rt: AudioQueue must be stopped and disposed")
+    let closeDelay = capturedDisposeAt! - pressAt
+    check(closeDelay >= 0.14 && closeDelay <= 0.25,
+          "tail-rt: mic must close after 150 ms tail and <= 250 ms after press (got \(Int(closeDelay * 1000)) ms)")
+    check(!realCoordinator.isRecordingAudio && rtTask.endAudioCalls == 1)
+    check(rtTask.appendedSamples == Array(Int16(1)...Int16(12)),
+          "tail-rt: all numbered tail samples must reach recognizer in order, got \(rtTask.appendedSamples)")
+
+    rtTask.onResult(rtTask.id, "实测尾音完整", true)
+    realCoordinator.pollTick()
+    check(realController.insertedTexts == ["实测尾音完整"])
+    check(!realCoordinator.isHandlingSession && !realCoordinator.isPolling,
+          "tail-rt: no polling timer may remain when idle")
+    realCoordinator.cancelForShutdown()
 }
 
 // MARK: - Main
@@ -2851,5 +3466,6 @@ testRepair3_2_ObjCExceptionRecovery()
 testRepair3_3_RefusedTextSessionIsolation()
 testRepair3_4_ReentrantNewDictationAfterWrite()
 testRepair3_5_ErrorBarPermissionAndEngineSwitch()
+testManualStopTail()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")

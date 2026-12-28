@@ -174,7 +174,12 @@ protocol VoiceRecognitionBackend: AnyObject {
     func takeText() -> String?
     func handleDeviceChange(hasInputDevice: Bool, now: TimeInterval)
     func handleRecorderError(hasInputDevice: Bool, now: TimeInterval)
+    func setManualStopTailActive(_ active: Bool)
     func shutdown()
+}
+
+extension VoiceRecognitionBackend {
+    func setManualStopTailActive(_ active: Bool) {}
 }
 
 /// Pure, clock-driven state machine for macOS `SFSpeechRecognizer` (`system` engine).
@@ -204,7 +209,13 @@ struct SystemVoiceStateMachine {
 
     private enum Stage: Equatable {
         case idle
-        case listening(id: UInt64, startedAt: TimeInterval, lastTextChangeAt: TimeInterval?, onDevice: Bool)
+        case listening(
+            id: UInt64,
+            startedAt: TimeInterval,
+            lastTextChangeAt: TimeInterval?,
+            onDevice: Bool,
+            deferAutoEnd: Bool
+        )
         case converting(id: UInt64, since: TimeInterval, fromSilenceTimeout: Bool)
         case error(since: TimeInterval)
     }
@@ -250,7 +261,7 @@ struct SystemVoiceStateMachine {
         case .converting:
             // Contract: toggle during Converting does nothing.
             return actions
-        case let .listening(id, _, _, _):
+        case let .listening(id, _, _, _, _):
             level = 0
             stage = .converting(id: id, since: now, fromSilenceTimeout: text.isEmpty)
             setPhase(.converting)
@@ -266,7 +277,13 @@ struct SystemVoiceStateMachine {
             }
             text = ""
             level = 0
-            stage = .listening(id: id, startedAt: now, lastTextChangeAt: nil, onDevice: onDevice)
+            stage = .listening(
+                id: id,
+                startedAt: now,
+                lastTextChangeAt: nil,
+                onDevice: onDevice,
+                deferAutoEnd: false
+            )
             phase = .listening
             epoch &+= 1
             actions.append(.startRecognition(id: id))
@@ -282,7 +299,7 @@ struct SystemVoiceStateMachine {
     ) -> [Action] {
         guard id == dictation else { return [] }
         switch stage {
-        case let .listening(lid, startedAt, lastTextChangeAt, onDevice) where lid == id:
+        case let .listening(lid, startedAt, lastTextChangeAt, onDevice, deferAutoEnd) where lid == id:
             var updatedLastChange = lastTextChangeAt
             if !nextText.isEmpty && nextText != text {
                 text = nextText
@@ -300,7 +317,8 @@ struct SystemVoiceStateMachine {
                 id: lid,
                 startedAt: startedAt,
                 lastTextChangeAt: updatedLastChange,
-                onDevice: onDevice
+                onDevice: onDevice,
+                deferAutoEnd: deferAutoEnd
             )
             return []
 
@@ -322,8 +340,21 @@ struct SystemVoiceStateMachine {
         }
     }
 
+    mutating func setManualStopTailActive(_ active: Bool) {
+        guard case let .listening(id, startedAt, lastTextChangeAt, onDevice, _) = stage else {
+            return
+        }
+        stage = .listening(
+            id: id,
+            startedAt: startedAt,
+            lastTextChangeAt: lastTextChangeAt,
+            onDevice: onDevice,
+            deferAutoEnd: active
+        )
+    }
+
     mutating func onAudioLevel(id: UInt64, level nextLevel: Float) {
-        guard case let .listening(lid, _, _, _) = stage, lid == id else { return }
+        guard case let .listening(lid, _, _, _, _) = stage, lid == id else { return }
         level = nextLevel.isFinite ? min(max(nextLevel, 0), 1) : 0
     }
 
@@ -346,7 +377,7 @@ struct SystemVoiceStateMachine {
             }
             return []
 
-        case let .listening(lid, _, _, _) where lid == id:
+        case let .listening(lid, _, _, _, _) where lid == id:
             if !text.isEmpty {
                 // Rule 9: deliver already-recognized text instead of showing an error.
                 completedText = text
@@ -364,7 +395,7 @@ struct SystemVoiceStateMachine {
     }
 
     mutating func onDeviceChange(hasInputDevice: Bool, now: TimeInterval) -> [Action] {
-        guard case let .listening(id, _, _, _) = stage else { return [] }
+        guard case let .listening(id, _, _, _, _) = stage else { return [] }
         if !hasInputDevice && text.isEmpty {
             setError(.noMicrophone, now: now)
             return [.cancelRecognition(id: id)]
@@ -377,7 +408,7 @@ struct SystemVoiceStateMachine {
     }
 
     mutating func onRecorderError(hasInputDevice: Bool, now: TimeInterval) -> [Action] {
-        guard case let .listening(id, _, _, _) = stage else { return [] }
+        guard case let .listening(id, _, _, _, _) = stage else { return [] }
         if !text.isEmpty {
             // Rule 9 + 10: an error with recognized text delivers that text.
             completedText = text
@@ -392,7 +423,7 @@ struct SystemVoiceStateMachine {
     mutating func setError(_ errorPhase: VoicePhase, now: TimeInterval) -> [Action] {
         var actions: [Action] = []
         switch stage {
-        case let .listening(id, _, _, _), let .converting(id, _, _):
+        case let .listening(id, _, _, _, _), let .converting(id, _, _):
             actions.append(.cancelRecognition(id: id))
         case .idle, .error:
             break
@@ -408,7 +439,10 @@ struct SystemVoiceStateMachine {
         switch stage {
         case .idle:
             return []
-        case let .listening(id, startedAt, lastTextChangeAt, onDevice):
+        case let .listening(id, startedAt, lastTextChangeAt, onDevice, deferAutoEnd):
+            if deferAutoEnd {
+                return []
+            }
             // Server-backed SFSpeechRecognizer has an ~1-minute per-request limit;
             // end cleanly at 55 s like a pause. On-device recognition has no such cap.
             if !onDevice && now - startedAt >= Self.serverRequestLimitSeconds {
@@ -451,7 +485,7 @@ struct SystemVoiceStateMachine {
         completedText = nil
         var actions: [Action] = []
         switch stage {
-        case let .listening(id, _, _, _), let .converting(id, _, _):
+        case let .listening(id, _, _, _, _), let .converting(id, _, _):
             actions.append(.cancelRecognition(id: id))
         case .idle, .error:
             break
