@@ -446,6 +446,17 @@ jobs:
               | grep '_Z26rime_require_module_ime_lmv' >/dev/null
           done
 
+      - name: Cache Android SenseVoice speech libraries
+        id: android-speech
+        uses: actions/cache@v6
+        with:
+          path: target/keytao-android-speech/jniLibs
+          key: android-speech-${{ runner.os }}-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.rust-toolchain }}-${{ hashFiles('crates/keytao-speech/**', 'scripts/build-android-speech.sh', 'Cargo.lock') }}
+
+      - name: Build Android SenseVoice speech libraries
+        if: steps.android-speech.outputs.cache-hit != 'true'
+        run: scripts/build-android-speech.sh
+
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
@@ -472,10 +483,22 @@ jobs:
               echo "::error::Expected only lib/$abi/libjd-engine.so in $apk"
               exit 1
             fi
+            if [[ "$(grep -E '^lib/[^/]+/libkeytao_speech\.so$' <<< "$files")" != "lib/$abi/libkeytao_speech.so" ]]; then
+              echo "::error::Expected only lib/$abi/libkeytao_speech.so in $apk"
+              exit 1
+            fi
             engine="$RUNNER_TEMP/libjd-engine-$abi.so"
             unzip -p "$apk" "lib/$abi/libjd-engine.so" > "$engine"
             "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$engine" \
               | grep -F 'Shared library: [libc.so]'
+            if [[ "$abi" == "arm64-v8a" || "$abi" == "x86_64" ]]; then
+              speech="$RUNNER_TEMP/libkeytao_speech-$abi.so"
+              unzip -p "$apk" "lib/$abi/libkeytao_speech.so" > "$speech"
+              "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -lW "$speech" | awk '
+                $1 == "LOAD" { count++; if ($NF !~ /^0x0*4000$/) bad = 1 }
+                END { exit !count || bad }
+              '
+            fi
             cp "$apk" "dist/release-upload/keytao-app-${VERSION}-android-${arch}-release.apk"
           done
 

@@ -36,6 +36,13 @@ val libjdAbis = providers.gradleProperty("target-platform")
 val libjdBundleDir = "generated/keytao/libjd-engine/${libjdAbis.joinToString("_")}"
 val libjdJniDir = layout.buildDirectory.dir("$libjdBundleDir/jniLibs")
 val libjdNoticesDir = layout.buildDirectory.dir("$libjdBundleDir/assets")
+val speechOutDir = providers.environmentVariable("KEYTAO_ANDROID_SPEECH_OUT")
+    .map { File(it) }
+    .orElse(repoRoot.resolve("target/keytao-android-speech"))
+    .get()
+val speechSourceJniDir = speechOutDir.resolve("jniLibs")
+val speechBundleDir = "generated/keytao/speech/${libjdAbis.joinToString("_")}"
+val speechJniDir = layout.buildDirectory.dir("$speechBundleDir/jniLibs")
 val legacyGooglePlayDistribution = providers.gradleProperty("keytaoGooglePlayDistribution")
     .orElse("false")
     .get()
@@ -109,7 +116,10 @@ android {
         libjdNoticesDir.get().asFile,
         repoRoot.resolve("crates/keytao-theme/resources"),
     )
-    sourceSets.getByName("main").jniLibs.srcDir(libjdJniDir.get().asFile)
+    sourceSets.getByName("main").jniLibs.srcDirs(
+        libjdJniDir.get().asFile,
+        speechJniDir.get().asFile,
+    )
     if (!googlePlayDistribution) {
         sourceSets.getByName("release").manifest.srcFile("src/directRelease/AndroidManifest.xml")
     }
@@ -173,6 +183,72 @@ tasks.register<Exec>("bundleKeytaoLibjdEngine") {
     )
 }
 
+tasks.register("stageKeytaoSpeechLibs") {
+    group = "keytao"
+    description = "Stage prebuilt libkeytao_speech.so libraries and verify 16 KB page alignment."
+    val sourceJniRoot = speechSourceJniDir
+    val targetJniRoot = speechJniDir.get().asFile
+    val requiredAbis = libjdAbis
+    val ndkDir = androidComponents.sdkComponents.ndkDirectory.get().asFile
+    inputs.property("androidAbis", requiredAbis)
+    inputs.property("speechSourceDir", sourceJniRoot.absolutePath)
+    for (abi in requiredAbis) {
+        val candidate = sourceJniRoot.resolve("$abi/libkeytao_speech.so")
+        if (candidate.isFile) {
+            inputs.file(candidate)
+        }
+    }
+    outputs.dir(speechJniDir)
+    doLast {
+        val readelf = ndkDir.resolve("toolchains/llvm/prebuilt")
+            .listFiles()
+            ?.firstOrNull { it.isDirectory }
+            ?.resolve("bin/llvm-readelf")
+            ?.takeIf { it.isFile }
+        if (targetJniRoot.exists()) {
+            targetJniRoot.deleteRecursively()
+        }
+        targetJniRoot.mkdirs()
+        for (abi in requiredAbis) {
+            val source = sourceJniRoot.resolve("$abi/libkeytao_speech.so")
+            if (!source.isFile || source.length() == 0L) {
+                throw GradleException(
+                    "Missing libkeytao_speech.so for Android ABI $abi at ${source.absolutePath}. " +
+                        "Build it first with scripts/build-android-speech.sh $abi.",
+                )
+            }
+            if (abi == "arm64-v8a" || abi == "x86_64") {
+                val tool = readelf ?: throw GradleException(
+                    "Missing llvm-readelf in Android NDK at ${ndkDir.absolutePath} to verify 16 KB alignment.",
+                )
+                val proc = ProcessBuilder(tool.absolutePath, "-lW", source.absolutePath)
+                    .redirectErrorStream(true)
+                    .start()
+                val output = proc.inputStream.bufferedReader().readText()
+                val exitCode = proc.waitFor()
+                if (exitCode != 0) {
+                    throw GradleException("Failed to inspect ELF headers of ${source.absolutePath}: $output")
+                }
+                val loadLines = output.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.startsWith("LOAD ") || it.startsWith("LOAD\t") }
+                    .toList()
+                val aligned = loadLines.isNotEmpty() && loadLines.all { line ->
+                    line.split(Regex("\\s+")).lastOrNull()?.matches(Regex("^0x0*4000$")) == true
+                }
+                if (!aligned) {
+                    throw GradleException(
+                        "libkeytao_speech.so for $abi at ${source.absolutePath} is not 16 KB page-aligned (expected 0x4000 on every LOAD segment).",
+                    )
+                }
+            }
+            val destination = targetJniRoot.resolve("$abi/libkeytao_speech.so")
+            destination.parentFile.mkdirs()
+            source.copyTo(destination, overwrite = true)
+        }
+    }
+}
+
 tasks.named("preBuild") {
-    dependsOn("syncKeytaoAndroidAssets", "bundleKeytaoLibjdEngine")
+    dependsOn("syncKeytaoAndroidAssets", "bundleKeytaoLibjdEngine", "stageKeytaoSpeechLibs")
 }

@@ -65,12 +65,16 @@ build_abi() {
     (
         cd "$PROJECT_DIR"
         touch crates/keytao-speech/src/lib.rs crates/keytao-speech/build.rs 2>/dev/null || true
+        cargo_extra_flags=(--locked)
+        if [ "${KEYTAO_SPEECH_OFFLINE:-0}" = "1" ]; then
+            cargo_extra_flags+=(--offline)
+        fi
         env \
             "CC_${cc_target_key}=$cc_bin" \
             "CXX_${cc_target_key}=$cxx_bin" \
             "AR_${cc_target_key}=$AR" \
             "CARGO_TARGET_${cargo_env_target}_LINKER=$cc_bin" \
-            cargo rustc -p keytao-speech --release --offline --target "$rust_target" \
+            cargo rustc -p keytao-speech --release "${cargo_extra_flags[@]}" --target "$rust_target" \
                 --lib -- --crate-type cdylib
     )
 
@@ -89,12 +93,15 @@ build_abi() {
     echo "    staged: $staged ($bytes bytes / $(awk "BEGIN { printf \"%.2f MiB\", $bytes / 1048576 }"))"
 
     if [ "$abi" = "arm64-v8a" ] || [ "$abi" = "x86_64" ]; then
-        if ! "$READELF" -l "$staged" | grep -E 'LOAD' | grep -q '0x4000'; then
-            echo "ERROR: $staged is not 16 KB page-aligned" >&2
-            "$READELF" -l "$staged" >&2
+        if ! "$READELF" -lW "$staged" | awk '
+            $1 == "LOAD" { count++; if ($NF !~ /^0x0*4000$/) bad = 1 }
+            END { exit !count || bad }
+        '; then
+            echo "ERROR: $staged is not 16 KB page-aligned on every LOAD segment" >&2
+            "$READELF" -lW "$staged" >&2
             exit 1
         fi
-        echo "    16 KB LOAD alignment verified (0x4000)"
+        echo "    16 KB LOAD alignment verified (0x4000 on every LOAD segment)"
     fi
 }
 
