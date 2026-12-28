@@ -248,12 +248,27 @@ pub struct SchemaInfo {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct SchemaSwitch {
     pub name: Option<String>,
     pub options: Vec<String>,
     pub states: Vec<String>,
     pub reset: Option<i32>,
+}
+
+impl Serialize for SchemaSwitch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let (title, toggle) = switch_title_and_toggle(self);
+        let mut state = serializer.serialize_struct("SchemaSwitch", 6)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("options", &self.options)?;
+        state.serialize_field("states", &self.states)?;
+        state.serialize_field("reset", &self.reset)?;
+        state.serialize_field("title", &title)?;
+        state.serialize_field("toggle", &toggle)?;
+        state.end()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +278,260 @@ pub struct SchemaSwitchSetting {
     pub states: Vec<String>,
     pub value: usize,
     pub options: Vec<String>,
+    pub title: String,
+    pub toggle: bool,
+}
+
+/// Option IDs with fixed switch titles: `(option_id, title, always_toggle_for_two_states)`.
+const KNOWN_SWITCH_TITLES: &[(&str, &str, bool)] = &[
+    ("ascii_mode", "中英文", false),
+    ("ascii_punct", "标点", false),
+    ("full_shape", "全半角", false),
+    ("simplification", "简繁", false),
+    ("simplified", "简繁", false),
+    ("traditionalization", "简繁", false),
+    ("traditional", "简繁", false),
+    ("zh_simp", "简繁", false),
+    ("zh_trad", "简繁", false),
+    ("zh_hant", "简繁", false),
+    ("zh_hans", "简繁", false),
+    ("zh_hant_hk", "简繁", false),
+    ("zh_hant_tw", "简繁", false),
+    ("variants_hk", "简繁", false),
+    ("trad_tw", "简繁", false),
+    ("s2s", "简繁", false),
+    ("s2t", "简繁", false),
+    ("s2hk", "简繁", false),
+    ("s2tw", "简繁", false),
+    ("jffh", "简繁", false),
+    ("transcription", "简繁", false),
+    ("extended_charset", "字集", false),
+    ("charset_filter", "字集", false),
+    ("char_priority", "词序", false),
+    ("search_single_char", "查词顺序", false),
+    ("emoji", "表情", true),
+    ("emoji_suggestion", "表情", true),
+    ("emoji_cn", "表情", true),
+    ("emoji_cantonese_suggestion", "表情", true),
+    ("english", "英文候选", true),
+    ("user_predict_off", "输入预测", false),
+    ("user_predict_reorder", "输入预测", false),
+    ("user_predict_post", "输入预测", false),
+    ("raw_input", "编码显示", false),
+    ("tone_display", "编码显示", false),
+    ("full_pinyin", "编码显示", false),
+    ("lssp_quanpin", "编码显示", false),
+    ("lssp_ddpy", "编码显示", false),
+    ("lssp_zhuyin", "编码显示", false),
+    ("lssp_guoluo", "编码显示", false),
+    ("lssp_translator", "编码显示", false),
+    ("lsspaeo_quanpin", "编码显示", false),
+    ("lsspaeo_ddpy", "编码显示", false),
+    ("lsspaeo_zhuyin", "编码显示", false),
+    ("lsspaeo_guoluo", "编码显示", false),
+    ("lsspaeo_translator", "编码显示", false),
+    ("comment_off", "候选注释", false),
+    ("tone_hint", "候选注释", false),
+    ("toneless_hint", "候选注释", false),
+    ("fuzhu_hint", "候选注释", false),
+    ("hint_off", "候选注释", false),
+    ("chaifen_hint", "候选注释", false),
+    ("sbb_hint", "630 提示", true),
+    ("wxw_hint", "630 提示", true),
+    ("sbb_disable_full", "630 全码", false),
+    ("charset_comment_filter", "字集注释", true),
+    ("chaifen", "拆分提示", true),
+    ("mars", "火星文", true),
+];
+
+const SWITCH_OFF_MARKERS: &[&str] = &["关闭", "關閉", "关", "關", "off"];
+const SWITCH_ON_MARKERS: &[&str] = &["开启", "開啓", "開啟", "开", "開", "on"];
+
+fn strip_switch_marker<'a>(state: &'a str, markers: &[&str]) -> Option<&'a str> {
+    let trimmed = state.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in markers {
+        if marker.is_ascii() {
+            if let Some(rest) = lower.strip_prefix(marker) {
+                let tail = &trimmed[marker.len()..];
+                let ok_boundary = rest.is_empty()
+                    || !rest.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric());
+                if ok_boundary {
+                    return Some(tail.trim_start_matches([' ', '-', '_', ':', '：']));
+                }
+            }
+            if let Some(rest) = lower.strip_suffix(marker) {
+                let head = &trimmed[..trimmed.len() - marker.len()];
+                let ok_boundary = rest.is_empty()
+                    || !rest.chars().next_back().is_some_and(|ch| ch.is_ascii_alphanumeric());
+                if ok_boundary {
+                    return Some(head.trim_end_matches([' ', '-', '_', ':', '：']));
+                }
+            }
+        } else {
+            if let Some(rest) = trimmed.strip_prefix(marker) {
+                return Some(rest.trim_start_matches([' ', '-', '_', ':', '：']));
+            }
+            if let Some(rest) = trimmed.strip_suffix(marker) {
+                return Some(rest.trim_end_matches([' ', '-', '_', ':', '：']));
+            }
+        }
+    }
+    None
+}
+
+fn common_state_affix(states: &[String]) -> Option<String> {
+    if states.len() < 2 {
+        return None;
+    }
+    let chars_list: Vec<Vec<char>> = states.iter().map(|state| state.chars().collect()).collect();
+    let prefix_len = (0..chars_list[0].len())
+        .take_while(|&index| {
+            let ch = chars_list[0][index];
+            chars_list[1..].iter().all(|chars| chars.get(index) == Some(&ch))
+        })
+        .count();
+    let prefix: String = chars_list[0][..prefix_len].iter().collect();
+    let prefix = prefix.trim();
+    if prefix.chars().count() >= 2 {
+        return Some(prefix.to_owned());
+    }
+    let min_len = chars_list.iter().map(Vec::len).min().unwrap_or(0);
+    let suffix_len = (0..min_len)
+        .take_while(|&offset| {
+            let ch = chars_list[0][chars_list[0].len() - 1 - offset];
+            chars_list[1..]
+                .iter()
+                .all(|chars| chars[chars.len() - 1 - offset] == ch)
+        })
+        .count();
+    let suffix: String = chars_list[0][chars_list[0].len() - suffix_len..]
+        .iter()
+        .collect();
+    let suffix = suffix.trim();
+    if suffix.chars().count() >= 2 {
+        return Some(suffix.to_owned());
+    }
+    None
+}
+
+fn lookup_known_switch(ids: &[&str]) -> Option<(&'static str, bool)> {
+    ids.iter().find_map(|id| {
+        KNOWN_SWITCH_TITLES
+            .iter()
+            .find(|(known_id, _, _)| known_id == id)
+            .map(|&(_, title, always_toggle)| (title, always_toggle))
+    })
+}
+
+fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (String, bool) {
+    if states.is_empty() {
+        return (String::new(), !is_radio_group);
+    }
+    let known = lookup_known_switch(ids);
+    if is_radio_group {
+        if states.len() == 1 {
+            return (
+                known
+                    .map(|(title, _)| title.to_owned())
+                    .unwrap_or_else(|| states[0].clone()),
+                false,
+            );
+        }
+        let title = known
+            .map(|(title, _)| title.to_owned())
+            .or_else(|| common_state_affix(states))
+            .unwrap_or_else(|| "其他选项".to_owned());
+        return (title, false);
+    }
+    if states.len() == 1 {
+        return (
+            known
+                .map(|(title, _)| title.to_owned())
+                .unwrap_or_else(|| states[0].clone()),
+            true,
+        );
+    }
+    let off = states[0].as_str();
+    let on = states[1].as_str();
+    let off_stem = strip_switch_marker(off, SWITCH_OFF_MARKERS);
+    let on_stem = strip_switch_marker(on, SWITCH_ON_MARKERS);
+    if let (Some(off_stem), Some(on_stem)) = (off_stem, on_stem) {
+        if off_stem == on_stem {
+            let title = if let Some((known_title, _)) = known {
+                known_title.to_owned()
+            } else if off_stem.chars().any(char::is_alphabetic) {
+                off_stem.to_owned()
+            } else {
+                on.to_owned()
+            };
+            return (title, true);
+        }
+    }
+    if let Some(stem) = on_stem {
+        if off_stem.is_none() && stem == off.trim() {
+            let title = if let Some((known_title, _)) = known {
+                known_title.to_owned()
+            } else if stem.chars().any(char::is_alphabetic) {
+                stem.to_owned()
+            } else {
+                on.to_owned()
+            };
+            return (title, true);
+        }
+    }
+    if off_stem.is_some() && on_stem.is_none() {
+        let title = known
+            .map(|(title, _)| title.to_owned())
+            .unwrap_or_else(|| on.to_owned());
+        return (title, true);
+    }
+    if let Some((known_title, always_toggle)) = known {
+        return (known_title.to_owned(), always_toggle);
+    }
+    (on.to_owned(), true)
+}
+
+/// Computes the display `(title, toggle)` for a raw [`SchemaSwitch`].
+pub fn switch_title_and_toggle(switch: &SchemaSwitch) -> (String, bool) {
+    if switch.options.is_empty() {
+        let Some(name) = switch.name.as_deref().filter(|name| !name.is_empty()) else {
+            return (String::new(), true);
+        };
+        let Some(off) = switch.states.first().filter(|state| !state.is_empty()) else {
+            return (String::new(), true);
+        };
+        let states = match switch.states.get(1).filter(|state| !state.is_empty()) {
+            Some(on) => vec![off.clone(), on.clone()],
+            None => vec![off.clone()],
+        };
+        return classify_switch(&[name], &states, false);
+    }
+    let labelled: Vec<String> = switch
+        .options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option_name)| {
+            if option_name.is_empty() {
+                return None;
+            }
+            switch
+                .states
+                .get(index)
+                .filter(|state| !state.is_empty())
+                .cloned()
+        })
+        .collect();
+    if labelled.is_empty() {
+        return (String::new(), false);
+    }
+    let raw_ids: Vec<&str> = switch
+        .options
+        .iter()
+        .filter(|option_name| !option_name.is_empty())
+        .map(String::as_str)
+        .collect();
+    classify_switch(&raw_ids, &labelled, true)
 }
 
 pub(crate) fn visible_switch_settings(
@@ -302,6 +571,7 @@ pub(crate) fn visible_switch_entries(
                     .map(usize::from)
                     .unwrap_or(reset);
                 used_names.insert(name.clone());
+                let (title, toggle) = classify_switch(&[name.as_str()], &states, false);
                 return Some((
                     raw_index,
                     SchemaSwitchSetting {
@@ -310,6 +580,8 @@ pub(crate) fn visible_switch_entries(
                         states,
                         value,
                         options: Vec::new(),
+                        title,
+                        toggle,
                     },
                 ));
             }
@@ -366,7 +638,14 @@ pub(crate) fn visible_switch_entries(
                 unique
             };
             let options = labelled.iter().map(|(_, option_name, _)| option_name.clone()).collect();
-            let states = labelled.into_iter().map(|(_, _, label)| label).collect();
+            let states: Vec<String> = labelled.into_iter().map(|(_, _, label)| label).collect();
+            let raw_ids: Vec<&str> = switch
+                .options
+                .iter()
+                .filter(|option_name| !option_name.is_empty())
+                .map(String::as_str)
+                .collect();
+            let (title, toggle) = classify_switch(&raw_ids, &states, true);
             Some((
                 raw_index,
                 SchemaSwitchSetting {
@@ -375,6 +654,8 @@ pub(crate) fn visible_switch_entries(
                     states,
                     value,
                     options,
+                    title,
+                    toggle,
                 },
             ))
         })
@@ -782,5 +1063,138 @@ mod tests {
             ),
             vec![("single".into(), false)]
         );
+    }
+
+    #[test]
+    fn switch_titles_cover_wanxiang_keytao_and_rules_2_to_7() {
+        let plain = |name: &str, states: &[&str]| SchemaSwitch {
+            name: Some(name.into()),
+            options: Vec::new(),
+            states: states.iter().map(|s| (*s).into()).collect(),
+            reset: None,
+        };
+        let group = |options: &[&str], states: &[&str]| SchemaSwitch {
+            name: None,
+            options: options.iter().map(|s| (*s).into()).collect(),
+            states: states.iter().map(|s| (*s).into()).collect(),
+            reset: None,
+        };
+
+        let wanxiang = vec![
+            plain("ascii_mode", &["中文", "英文"]),
+            plain("ascii_punct", &["中标", "英标"]),
+            plain("full_shape", &["半角", "全角"]),
+            plain("emoji", &["表情关", "表情开"]),
+            plain("english_chinese", &["翻译关", "英译中"]),
+            group(
+                &["user_predict_off", "user_predict_reorder", "user_predict_post"],
+                &["关闭预测", "上下文调频", "弹出预测"],
+            ),
+            group(
+                &["raw_input", "tone_display", "full_pinyin"],
+                &["原编码", "有声调", "无声调"],
+            ),
+            group(&["s2s", "s2t", "s2hk", "s2tw"], &["简体", "通繁", "港繁", "臺繁"]),
+            plain("abbrev", &["简码关", "简码开"]),
+            group(
+                &["comment_off", "tone_hint", "toneless_hint"],
+                &["注释关", "有声调", "无声调"],
+            ),
+            plain("super_tips", &["提示关", "提示开"]),
+            plain("charset_filter", &["大字集", "小字集"]),
+            plain("char_priority", &["词组先", "单字先"]),
+            plain("english", &["英文关", "英文开"]),
+        ];
+        let wanxiang_settings = visible_switch_settings("wanxiang", wanxiang.clone(), |_, _| None);
+        let wanxiang_pairs: Vec<(&str, bool)> = wanxiang_settings
+            .iter()
+            .map(|s| (s.title.as_str(), s.toggle))
+            .collect();
+        assert_eq!(
+            wanxiang_pairs,
+            vec![
+                ("中英文", false),
+                ("标点", false),
+                ("全半角", false),
+                ("表情", true),
+                ("英译中", true),
+                ("输入预测", false),
+                ("编码显示", false),
+                ("简繁", false),
+                ("简码", true),
+                ("候选注释", false),
+                ("提示", true),
+                ("字集", false),
+                ("词序", false),
+                ("英文候选", true),
+            ]
+        );
+        let wanxiang_unique: std::collections::HashSet<&str> =
+            wanxiang_settings.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(wanxiang_unique.len(), wanxiang_settings.len());
+
+        let keytao = vec![
+            plain("ascii_mode", &["中文", "西文"]),
+            plain("full_shape", &["半角", "全角"]),
+            plain("simplification", &["简体", "繁體"]),
+            plain("emoji_cn", &["关表情", "开表情"]),
+            plain("danzi_mode", &["词组", "单字"]),
+            plain("sbb_hint", &["关₆₃₀", "开₆₃₀"]),
+            plain("sbb_disable_full", &["开₆₃₀全码", "关₆₃₀全码"]),
+            plain("topup_hint", &["关顶功提示", "开顶功提示"]),
+        ];
+        let keytao_settings = visible_switch_settings("keytao", keytao, |_, _| None);
+        let keytao_pairs: Vec<(&str, bool)> = keytao_settings
+            .iter()
+            .map(|s| (s.title.as_str(), s.toggle))
+            .collect();
+        assert_eq!(
+            keytao_pairs,
+            vec![
+                ("中英文", false),
+                ("全半角", false),
+                ("简繁", false),
+                ("表情", true),
+                ("单字", true),
+                ("630 提示", true),
+                ("630 全码", false),
+                ("顶功提示", true),
+            ]
+        );
+        let keytao_unique: std::collections::HashSet<&str> =
+            keytao_settings.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(keytao_unique.len(), keytao_settings.len());
+
+        // Rule 2: stem + on/off (suffix, prefix, English, stem without letters).
+        assert_eq!(switch_title_and_toggle(&plain("x", &["表情关", "表情开"])), ("表情".into(), true));
+        assert_eq!(switch_title_and_toggle(&plain("x", &["关表情", "开表情"])), ("表情".into(), true));
+        assert_eq!(switch_title_and_toggle(&plain("x", &["Emoji OFF", "Emoji ON"])), ("Emoji".into(), true));
+        assert_eq!(switch_title_and_toggle(&plain("x", &["关₆₃₀", "开₆₃₀"])), ("开₆₃₀".into(), true));
+        // Rule 3: only off state says 关/off.
+        assert_eq!(switch_title_and_toggle(&plain("x", &["翻译关", "英译中"])), ("英译中".into(), true));
+        // Rule 4: two real choices, known from table.
+        assert_eq!(switch_title_and_toggle(&plain("full_shape", &["半角", "全角"])), ("全半角".into(), false));
+        // Rule 5: two real choices, not in table.
+        assert_eq!(switch_title_and_toggle(&plain("fold_comments", &["展開", "疊起"])), ("疊起".into(), true));
+        // Rule 6: one state.
+        assert_eq!(switch_title_and_toggle(&plain("one_state", &["仅一态"])), ("仅一态".into(), true));
+        // Rule 7: unknown multi-option group -> common affix >= 2 chars, else 其他选项.
+        assert_eq!(
+            switch_title_and_toggle(&group(&["m1", "m2", "m3"], &["拼音模式", "五笔模式", "笔画模式"])),
+            ("模式".into(), false)
+        );
+        assert_eq!(
+            switch_title_and_toggle(&group(&["a", "b", "c"], &["甲", "乙", "丙"])),
+            ("其他选项".into(), false)
+        );
+
+        // Mobile JSON carries `title` and `toggle` alongside raw fields.
+        let json: serde_json::Value = serde_json::to_value(&wanxiang[0]).unwrap();
+        assert_eq!(json["name"], "ascii_mode");
+        assert_eq!(json["title"], "中英文");
+        assert_eq!(json["toggle"], false);
+        let toggle_json: serde_json::Value = serde_json::to_value(&wanxiang[3]).unwrap();
+        assert_eq!(toggle_json["title"], "表情");
+        assert_eq!(toggle_json["toggle"], true);
     }
 }
