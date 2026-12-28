@@ -533,10 +533,12 @@ impl TsfState {
         }
     }
 
-    /// Marks `context` as the one in use, so a test key is not a focus change.
+    /// Marks `context` as the one in use with its policy already applied, so a
+    /// test key is not a focus change and keeps the seeded `ime_state`.
     #[cfg(test)]
     pub(crate) fn adopt_input_context(&mut self, context: &ITfContext) {
         self.input_context_source = Some(context.clone());
+        self.input_policy_applied = Some(self.input_context.input_policy());
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
