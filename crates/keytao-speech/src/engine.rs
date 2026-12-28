@@ -39,6 +39,20 @@ struct KeytaoSvTensorDesc {
     data_offset: usize,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct KeytaoSvDecodeStats {
+    pub total_audio_frames: i32,
+    pub blank_frames: i32,
+    pub written_tokens: i32,
+    pub mean_token_prob: f32,
+    pub lang_id: i32,
+    pub emo_id: i32,
+    pub event_id: i32,
+    pub nospeech_prob: f32,
+    pub speech_event_prob: f32,
+}
+
 const KEYTAO_SV_OK: i32 = 0;
 const KEYTAO_SV_CANCELLED: i32 = 4;
 
@@ -64,7 +78,7 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
-    fn keytao_sv_transcribe_ids(
+    fn keytao_sv_transcribe_ids_ex(
         handle: *mut KeytaoSvHandle,
         pcm: *const i16,
         n_samples: usize,
@@ -72,6 +86,7 @@ unsafe extern "C" {
         out_ids: *mut i32,
         out_ids_cap: usize,
         out_len: *mut usize,
+        out_stats: *mut KeytaoSvDecodeStats,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
@@ -389,27 +404,26 @@ impl Recognizer {
         Ok(())
     }
 
-    /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
-    /// (including leading `<|lang|>`, `<|emo|>`, `<|event|>`, `<|itn|>` tags, matching `reference-cli --ids`).
-    pub fn transcribe_chunk_ids(
+    pub(crate) fn transcribe_chunk_with_stats(
         &mut self,
         samples: &[i16],
         cancel: &AtomicBool,
-    ) -> Result<Vec<i32>, Error> {
+    ) -> Result<(Vec<i32>, KeytaoSvDecodeStats), Error> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         self.verify_mapping_intact()?;
         if samples.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), KeytaoSvDecodeStats::default()));
         }
         let mut out_len: usize = 0;
+        let mut stats = KeytaoSvDecodeStats::default();
         let mut err_buf = [0 as c_char; 512];
         // SAFETY: AtomicBool has the exact size and alignment of u8/bool; C++ reads it
         // atomically with relaxed ordering.
         let cancel_ptr = (cancel as *const AtomicBool).cast::<u8>();
         let status = unsafe {
-            keytao_sv_transcribe_ids(
+            keytao_sv_transcribe_ids_ex(
                 self.handle,
                 samples.as_ptr(),
                 samples.len(),
@@ -417,6 +431,7 @@ impl Recognizer {
                 self.id_scratch.as_mut_ptr(),
                 self.id_scratch.len(),
                 &mut out_len,
+                &mut stats,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -427,7 +442,18 @@ impl Recognizer {
         if status != KEYTAO_SV_OK {
             return Err(Error::Engine(c_err_string(&err_buf)));
         }
-        Ok(self.id_scratch[..out_len].to_vec())
+        Ok((self.id_scratch[..out_len].to_vec(), stats))
+    }
+
+    /// Runs a single <= 30 s chunk through SenseVoice and returns the raw greedy CTC token IDs
+    /// (including leading `<|lang|>`, `<|emo|>`, `<|event|>`, `<|itn|>` tags, matching `reference-cli --ids`).
+    pub fn transcribe_chunk_ids(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<i32>, Error> {
+        let (ids, _stats) = self.transcribe_chunk_with_stats(samples, cancel)?;
+        Ok(ids)
     }
 
     /// Converts raw CTC token IDs into UTF-8 text with `<|...|>` metadata tags stripped.
@@ -448,6 +474,64 @@ impl Recognizer {
         }
         let replaced = s.replace('\u{2581}', " ");
         replaced.trim().to_string()
+    }
+
+    /// Evaluates SenseVoice's own language tag (`<|nospeech|>`), event tag (`<|Speech|>` vs
+    /// `<|BGM|>`/`<|Breath|>`/etc.), blank-frame share, and mean written-token probability
+    /// to reject noise/hum/breathing hallucinations while preserving quiet speech.
+    pub(crate) fn accept_decoded_speech(stats: &KeytaoSvDecodeStats, text: &str) -> bool {
+        const TOKEN_NOSPEECH: i32 = 24992;
+        const TOKEN_SPEECH_EVENT: i32 = 24993;
+
+        if text.is_empty() {
+            return false;
+        }
+        let has_content = text.chars().any(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '.' | ','
+                        | '?'
+                        | '!'
+                        | ':'
+                        | ';'
+                        | '-'
+                        | '—'
+                        | '…'
+                        | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '。'
+                        | '，'
+                        | '？'
+                        | '！'
+                        | '、'
+                        | '：'
+                        | '；'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                )
+        });
+        if !has_content || stats.written_tokens <= 0 || stats.total_audio_frames <= 0 {
+            return false;
+        }
+        if stats.lang_id == TOKEN_NOSPEECH || stats.nospeech_prob >= 0.5 {
+            return false;
+        }
+        if stats.event_id != TOKEN_SPEECH_EVENT && stats.speech_event_prob < 0.5 {
+            return false;
+        }
+        if stats.mean_token_prob < 0.62 {
+            return false;
+        }
+        let blank_ratio = stats.blank_frames as f32 / stats.total_audio_frames as f32;
+        if blank_ratio >= 0.94 && stats.mean_token_prob < 0.78 {
+            return false;
+        }
+        true
     }
 
     /// Transcribes 16 kHz mono PCM16 audio into text with metadata tags removed.
@@ -471,9 +555,9 @@ impl Recognizer {
             if chunk.len() < MIN_TRANSCRIBE_SAMPLES || !contains_speech(chunk) {
                 continue;
             }
-            let ids = self.transcribe_chunk_ids(chunk, cancel)?;
+            let (ids, stats) = self.transcribe_chunk_with_stats(chunk, cancel)?;
             let text = self.detokenize(&ids);
-            if !text.is_empty() {
+            if Self::accept_decoded_speech(&stats, &text) {
                 combined = join_segments(&combined, &text);
             }
         }
@@ -481,7 +565,8 @@ impl Recognizer {
     }
 
     /// Transcribes a pre-gated utterance segment (used by `Session` after its speech tracker
-    /// has already isolated speech). Still enforces `< 0.3 s` and `> 30 s` chunking.
+    /// has already isolated a candidate segment). Returns `Ok("")` if the model itself classifies
+    /// the segment as no-speech or low-confidence noise.
     pub(crate) fn transcribe_segment(
         &mut self,
         samples: &[i16],
@@ -503,9 +588,9 @@ impl Recognizer {
             if chunk.len() < MIN_TRANSCRIBE_SAMPLES {
                 continue;
             }
-            let ids = self.transcribe_chunk_ids(chunk, cancel)?;
+            let (ids, stats) = self.transcribe_chunk_with_stats(chunk, cancel)?;
             let text = self.detokenize(&ids);
-            if !text.is_empty() {
+            if Self::accept_decoded_speech(&stats, &text) {
                 combined = join_segments(&combined, &text);
             }
         }

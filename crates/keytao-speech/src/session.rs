@@ -4,8 +4,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
 
 use crate::audio::{
-    FRAME_SAMPLES, SAMPLE_RATE, calm_open_text, find_quietest_cut, is_speech_like_frame,
-    join_segments, rms_level,
+    FRAME_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX, NOISE_FLOOR_RATIO, SAMPLE_RATE,
+    calm_open_text, find_quietest_cut, is_speech_like_frame_with_ratio, join_segments, rms_level,
 };
 use crate::engine::Recognizer;
 use crate::error::Error;
@@ -53,9 +53,6 @@ pub struct Update {
     /// while `heard` is false. Counted in pushed samples, not wall-clock time.
     pub silence_ms: u32,
 }
-
-/// Incoming backlog threshold (1 s) above which live passes are skipped to catch up.
-const BACKLOG_SKIP_LIVE_BATCH_SAMPLES: usize = SAMPLE_RATE; // 16_000
 
 /// Soft capacity cap kept on reusable worker buffers during a session (2 s = 64 KB).
 const WORKER_BUF_SHRINK_CAP: usize = SAMPLE_RATE * 2;
@@ -134,6 +131,15 @@ pub struct Session {
     cached_final: Option<Result<String, bool>>,
 }
 
+/// Recent stationary window for fast adaptation to quiet background noise after speech (300 ms).
+const QUIET_FLOOR_WINDOW_FRAMES: usize = 15;
+
+/// Sliding window length for upward noise-floor adaptation to loud steady noise (~0.8 s).
+const FLOOR_WINDOW_FRAMES: usize = 40;
+
+/// Minimum frames collected before the sliding window can raise the floor for loud noise (~0.5 s).
+const FLOOR_RAISE_MIN_FRAMES: usize = 25;
+
 /// Pure-Rust frame-level speech/pause tracker shared by cuts and `Update::{heard, silence_ms}`.
 pub(crate) struct SpeechTracker {
     frame_buf: Vec<i16>,
@@ -141,12 +147,15 @@ pub(crate) struct SpeechTracker {
     pending_onset: Vec<i16>,
     onset_frames: usize,
     noise_floor: f32,
-    noise_frames: u32,
+    rms_ring: [f32; FLOOR_WINDOW_FRAMES],
+    rms_ring_pos: usize,
+    rms_ring_len: usize,
 
     pub(crate) open_pcm: Vec<i16>,
     pub(crate) in_utterance: bool,
     utterance_silence_samples: usize,
     session_silence_samples: u64,
+    total_ingested_samples: u64,
     pub(crate) heard: bool,
     pub(crate) last_level: f32,
     pub(crate) samples_since_emit: usize,
@@ -160,12 +169,15 @@ impl SpeechTracker {
             pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES + FRAME_SAMPLES),
             pending_onset: Vec::with_capacity(FRAME_SAMPLES * ONSET_FRAMES),
             onset_frames: 0,
-            noise_floor: 0.002,
-            noise_frames: 0,
+            noise_floor: 0.0015,
+            rms_ring: [0.0; FLOOR_WINDOW_FRAMES],
+            rms_ring_pos: 0,
+            rms_ring_len: 0,
             open_pcm: Vec::new(),
             in_utterance: false,
             utterance_silence_samples: 0,
             session_silence_samples: 0,
+            total_ingested_samples: 0,
             heard: false,
             last_level: 0.0,
             samples_since_emit: 0,
@@ -176,6 +188,60 @@ impl SpeechTracker {
     pub(crate) fn silence_ms(&self) -> u32 {
         let ms = self.session_silence_samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
         u32::try_from(ms).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn total_ms(&self) -> u32 {
+        let ms = self.total_ingested_samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
+        u32::try_from(ms).unwrap_or(u32::MAX)
+    }
+
+    fn update_noise_floor(&mut self, level: f32, active: bool) {
+        self.rms_ring[self.rms_ring_pos] = level;
+        self.rms_ring_pos = (self.rms_ring_pos + 1) % FLOOR_WINDOW_FRAMES;
+        if self.rms_ring_len < FLOOR_WINDOW_FRAMES {
+            self.rms_ring_len += 1;
+        }
+
+        if !active {
+            if level < self.noise_floor {
+                // Fast release when audio drops to quiet room or silence (~150 ms).
+                self.noise_floor = self.noise_floor * 0.80 + level * 0.20;
+            } else {
+                self.noise_floor = self.noise_floor * 0.94 + level * 0.06;
+            }
+        }
+
+        // Fast adaptation to quiet steady background noise (e.g. room hiss after speech ends):
+        // check only the most recent 300 ms so trailing speech frames don't delay floor recovery.
+        if self.rms_ring_len >= QUIET_FLOOR_WINDOW_FRAMES {
+            let mut recent = [0.0f32; QUIET_FLOOR_WINDOW_FRAMES];
+            for (k, slot) in recent.iter_mut().enumerate() {
+                let idx = (self.rms_ring_pos + FLOOR_WINDOW_FRAMES - 1 - k) % FLOOR_WINDOW_FRAMES;
+                *slot = self.rms_ring[idx];
+            }
+            recent.sort_by(|a, b| a.total_cmp(b));
+            let p15 = recent[QUIET_FLOOR_WINDOW_FRAMES * 15 / 100];
+            let p90 = recent[QUIET_FLOOR_WINDOW_FRAMES * 90 / 100];
+            if p15 > self.noise_floor && p15 <= 0.008 && p90 <= p15 * 1.35 {
+                self.noise_floor = self.noise_floor * 0.55 + p15 * 0.45;
+            }
+        }
+
+        // Steady loud noise (white noise / 50-60 Hz hum up to RMS 0.06) raises the tracked floor
+        // within ~1 s: a stationary 0.5..0.8 s window has narrow dynamic range (p90 / p15 <= 1.6),
+        // whereas human speech is syllable-modulated (p90 / p15 >> 2) so speech never inflates it.
+        if self.rms_ring_len >= FLOOR_RAISE_MIN_FRAMES {
+            let mut tmp = [0.0f32; FLOOR_WINDOW_FRAMES];
+            tmp[..self.rms_ring_len].copy_from_slice(&self.rms_ring[..self.rms_ring_len]);
+            tmp[..self.rms_ring_len].sort_by(|a, b| a.total_cmp(b));
+            let p15 = tmp[self.rms_ring_len * 15 / 100];
+            let p90 = tmp[self.rms_ring_len * 90 / 100];
+            if p15 > self.noise_floor && p90 <= p15 * 1.6 {
+                self.noise_floor = self.noise_floor * 0.78 + p15 * 0.22;
+            }
+        }
+
+        self.noise_floor = self.noise_floor.clamp(0.0001, NOISE_FLOOR_MAX);
     }
 
     fn push_pre_roll(&mut self, samples: &[i16]) {
@@ -211,6 +277,7 @@ impl SpeechTracker {
         let partial = std::mem::take(&mut self.frame_buf);
         self.last_level = rms_level(&partial);
         self.samples_since_emit += partial.len();
+        self.total_ingested_samples += partial.len() as u64;
         if self.in_utterance {
             self.open_pcm.extend_from_slice(&partial);
         }
@@ -221,19 +288,15 @@ impl SpeechTracker {
         let level = rms_level(frame);
         self.last_level = level;
         self.samples_since_emit += FRAME_SAMPLES;
+        self.total_ingested_samples += FRAME_SAMPLES as u64;
 
-        let active = is_speech_like_frame(frame, self.noise_floor);
-
-        if !active {
-            if self.noise_frames < 10 {
-                self.noise_floor = (self.noise_floor * self.noise_frames as f32 + level)
-                    / (self.noise_frames as f32 + 1.0);
-                self.noise_frames += 1;
-            } else {
-                self.noise_floor = self.noise_floor * 0.96 + level * 0.04;
-            }
-            self.noise_floor = self.noise_floor.clamp(0.0005, 0.008);
-        }
+        let ratio = if self.in_utterance {
+            NOISE_FLOOR_HOLD_RATIO
+        } else {
+            NOISE_FLOOR_RATIO
+        };
+        let active = is_speech_like_frame_with_ratio(frame, self.noise_floor, ratio);
+        self.update_noise_floor(level, active);
 
         if !self.in_utterance {
             if active {
@@ -566,9 +629,18 @@ fn emit_update(
 struct WorkerTextState<'a> {
     fixed: &'a mut String,
     open_text: &'a mut String,
+    confirmed_heard: &'a mut bool,
     tracker: &'a mut SpeechTracker,
     shared: &'a (Mutex<SharedState>, Condvar),
     callback: &'a mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
+}
+
+fn reported_silence_ms(confirmed_heard: bool, tracker: &SpeechTracker) -> u32 {
+    if confirmed_heard {
+        tracker.silence_ms()
+    } else {
+        tracker.total_ms()
+    }
 }
 
 fn process_cuts(
@@ -583,6 +655,7 @@ fn process_cuts(
         }
         let seg_text = recognizer.transcribe_segment(&cut_seg, cancel_flag)?;
         if !seg_text.is_empty() {
+            *ws.confirmed_heard = true;
             *ws.fixed = join_segments(ws.fixed, &seg_text);
         }
         ws.open_text.clear();
@@ -595,8 +668,8 @@ fn process_cuts(
                 fixed: ws.fixed.clone(),
                 open: String::new(),
                 level: ws.tracker.last_level,
-                heard: ws.tracker.heard,
-                silence_ms: ws.tracker.silence_ms(),
+                heard: *ws.confirmed_heard,
+                silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker),
             },
         ) {
             return Err(Error::Cancelled);
@@ -615,6 +688,7 @@ fn worker_loop(
     let mut tracker = SpeechTracker::new();
     let mut fixed = String::new();
     let mut open_text = String::new();
+    let mut confirmed_heard = false;
     let mut pending_cuts: Vec<Vec<i16>> = Vec::new();
     let mut local_in: Vec<i16> = Vec::new();
 
@@ -637,7 +711,6 @@ fn worker_loop(
             break Err(Error::Cancelled);
         }
 
-        let ingested_batch = local_in.len();
         let mut ran_cuts = false;
 
         // Ingest incoming audio in slices of <= 200 ms so periodic status updates
@@ -659,6 +732,7 @@ fn worker_loop(
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    confirmed_heard: &mut confirmed_heard,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback,
@@ -682,8 +756,8 @@ fn worker_loop(
                         fixed: fixed.clone(),
                         open: open_text.clone(),
                         level: tracker.last_level,
-                        heard: tracker.heard,
-                        silence_ms: tracker.silence_ms(),
+                        heard: confirmed_heard,
+                        silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                     },
                 ) {
                     had_err = Some(Error::Cancelled);
@@ -717,6 +791,7 @@ fn worker_loop(
                 let mut ws = WorkerTextState {
                     fixed: &mut fixed,
                     open_text: &mut open_text,
+                    confirmed_heard: &mut confirmed_heard,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback,
@@ -735,6 +810,7 @@ fn worker_loop(
                 match recognizer.transcribe_segment(&tracker.open_pcm, &cancel_flag) {
                     Ok(tail_text) => {
                         if !tail_text.is_empty() {
+                            confirmed_heard = true;
                             fixed = join_segments(&fixed, &tail_text);
                         }
                     }
@@ -751,8 +827,8 @@ fn worker_loop(
                     fixed: fixed.clone(),
                     open: String::new(),
                     level: tracker.last_level,
-                    heard: tracker.heard,
-                    silence_ms: tracker.silence_ms(),
+                    heard: confirmed_heard,
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                 },
             );
             break Ok(fixed.clone());
@@ -771,7 +847,6 @@ fn worker_loop(
         }
         let falling_behind = pending_finish
             || queued_backlog >= UPDATE_CADENCE_SAMPLES
-            || ingested_batch >= BACKLOG_SKIP_LIVE_BATCH_SAMPLES
             || (ran_cuts && queued_backlog > 0);
 
         // Live pass: start when >= 300 ms of new speech audio accumulated; never queue.
@@ -784,6 +859,7 @@ fn worker_loop(
                     tracker.last_live_len = run_len;
                     let calm = calm_open_text(&raw_text);
                     if !calm.is_empty() {
+                        confirmed_heard = true;
                         open_text = calm;
                     }
                     tracker.samples_since_emit = 0;
@@ -796,8 +872,8 @@ fn worker_loop(
                             fixed: fixed.clone(),
                             open: open_text.clone(),
                             level: tracker.last_level,
-                            heard: tracker.heard,
-                            silence_ms: tracker.silence_ms(),
+                            heard: confirmed_heard,
+                            silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                         },
                     ) {
                         break Err(Error::Cancelled);
@@ -825,8 +901,8 @@ fn worker_loop(
                     fixed: fixed.clone(),
                     open: open_text.clone(),
                     level: tracker.last_level,
-                    heard: tracker.heard,
-                    silence_ms: tracker.silence_ms(),
+                    heard: confirmed_heard,
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
                 },
             ) {
                 break Err(Error::Cancelled);

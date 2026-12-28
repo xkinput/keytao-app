@@ -1338,3 +1338,146 @@ fn model_c_api_handles_double_close_close_during_finish_and_callbacks() {
         keytao_speech_close(h);
     }
 }
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_quiet_speech_and_noise_rejection_matrix() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let cancel = AtomicBool::new(false);
+
+    let scale_pcm = |pcm: &[i16], factor: f32| -> Vec<i16> {
+        pcm.iter()
+            .map(|&s| ((s as f32 * factor).round()).clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let white_rms = |secs: f32, target_rms: f32, seed: u32| -> Vec<i16> {
+        let n = (secs * SAMPLE_RATE as f32) as usize;
+        let mut x = seed;
+        let amp = target_rms * 3.0f32.sqrt();
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((x >> 8) as f32 / 16777216.0) * 2.0 - 1.0;
+                (u * amp * 32767.0).clamp(-32768.0, 32767.0) as i16
+            })
+            .collect()
+    };
+    let hum_rms = |secs: f32, freq: f32, target_rms: f32| -> Vec<i16> {
+        let n = (secs * SAMPLE_RATE as f32) as usize;
+        let amp = target_rms * 2.0f32.sqrt();
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                ((2.0 * std::f32::consts::PI * freq * t).sin() * amp * 32767.0)
+                    .clamp(-32768.0, 32767.0) as i16
+            })
+            .collect()
+    };
+    let breath_rms = |secs: f32, target_rms: f32| -> Vec<i16> {
+        let raw = white_rms(secs, 1.0, 0xCAFE_BABE);
+        let mut y = 0.0f32;
+        let mut out = Vec::with_capacity(raw.len());
+        let mut sum_sq = 0.0f64;
+        for (i, &s) in raw.iter().enumerate() {
+            let x = s as f32 / 32768.0;
+            y = 0.85 * y + 0.15 * x;
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let env = (0.5 - 0.5 * (2.0 * std::f32::consts::PI * 0.4 * t).cos()).powf(1.5);
+            let v = y * env;
+            sum_sq += f64::from(v) * f64::from(v);
+            out.push(v);
+        }
+        let cur_rms = (sum_sq / out.len() as f64).sqrt() as f32;
+        let g = if cur_rms > 1e-6 { target_rms / cur_rms } else { 0.0 };
+        out.into_iter()
+            .map(|v| (v * g * 32767.0).clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let mix_add = |a: &[i16], b: &[i16]| -> Vec<i16> {
+        a.iter().zip(b.iter()).map(|(&x, &y)| x.saturating_add(y)).collect()
+    };
+
+    let mut rec = Recognizer::open(&model).expect("open");
+
+    // 1. Quiet speech (100, 20, 10, 5, 2 %) + speech over white noise at 15 dB SNR + 5% with -60 dBFS room noise.
+    for (name, needle) in [
+        ("zh.wav", "时间早上9点至下午5点"),
+        ("en.wav", "called for the boy and presented him with 50 pieces of"),
+        ("yue.wav", "呢几个字都表达唔到"),
+        ("ko.wav", "편할 거야"),
+    ] {
+        let pcm = make_wav_pcm16(&samples_dir.join(name));
+        for pct in [100usize, 20, 10, 5, 2] {
+            let scaled = scale_pcm(&pcm, pct as f32 / 100.0);
+            let t_tr = rec.transcribe(&scaled, &cancel).unwrap();
+            assert!(t_tr.contains(needle), "{name}@{pct}% transcribe got: {t_tr:?}");
+
+            let mut sess = Session::new(rec);
+            for chunk in scaled.chunks(FRAME_SAMPLES) {
+                sess.push(chunk);
+            }
+            let t_se = sess.finish().unwrap();
+            rec = sess.into_recognizer();
+            assert!(t_se.contains(needle), "{name}@{pct}% session got: {t_se:?}");
+        }
+
+        // Speech over white noise at 15 dB SNR
+        let sp_rms = keytao_speech::audio::rms_level(&pcm);
+        let noise15 = white_rms(pcm.len() as f32 / SAMPLE_RATE as f32, sp_rms / 10.0f32.powf(15.0 / 20.0), 0x5555_1234);
+        let mixed15 = mix_add(&pcm, &noise15);
+        let t_tr15 = rec.transcribe(&mixed15, &cancel).unwrap();
+        assert!(t_tr15.contains(needle), "{name}+15dB transcribe got: {t_tr15:?}");
+        let mut sess = Session::new(rec);
+        for chunk in mixed15.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se15 = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert!(t_se15.contains(needle), "{name}+15dB session got: {t_se15:?}");
+
+        // 5% speech + -60 dBFS room noise in Session
+        let scaled5 = scale_pcm(&pcm, 0.05);
+        let room60 = white_rms(scaled5.len() as f32 / SAMPLE_RATE as f32, 0.001, 0x1357_2468);
+        let mixed5 = mix_add(&scaled5, &room60);
+        let mut sess = Session::new(rec);
+        for chunk in mixed5.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se5 = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert!(t_se5.contains(needle), "{name}@5%+room60 session got: {t_se5:?}");
+    }
+
+    // 2. Noise rejection: white noise & 50/60 Hz hum up to RMS 0.06, breathing up to RMS 0.05, key clicks.
+    let noise_cases: Vec<(&str, Vec<i16>)> = vec![
+        ("white@0.015", white_rms(3.0, 0.015, 0x1111_2222)),
+        ("white@0.060", white_rms(3.0, 0.060, 0x1111_2222)),
+        ("hum50@0.020", hum_rms(3.0, 50.0, 0.020)),
+        ("hum50@0.060", hum_rms(3.0, 50.0, 0.060)),
+        ("hum60@0.020", hum_rms(3.0, 60.0, 0.020)),
+        ("hum60@0.060", hum_rms(3.0, 60.0, 0.060)),
+        ("breath@0.025", breath_rms(3.0, 0.025)),
+        ("breath@0.050", breath_rms(3.0, 0.050)),
+        ("clicks@0.1s", make_keyboard_clicks(3.0, 0.1)),
+    ];
+    for (label, pcm) in &noise_cases {
+        let t_tr = rec.transcribe(pcm, &cancel).unwrap();
+        assert_eq!(t_tr, "", "{label}: transcribe must return empty text, got {t_tr:?}");
+
+        let heard_any = Arc::new(AtomicBool::new(false));
+        let hc = Arc::clone(&heard_any);
+        let mut sess = Session::with_callback(rec, move |u| {
+            if u.heard {
+                hc.store(true, Ordering::Relaxed);
+            }
+        });
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert_eq!(t_se, "", "{label}: session must return empty text, got {t_se:?}");
+        assert!(!heard_any.load(Ordering::Relaxed), "{label}: heard must remain false");
+    }
+}
