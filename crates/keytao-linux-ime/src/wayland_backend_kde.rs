@@ -58,7 +58,7 @@ use crate::{
     },
     ibus_shared::is_shift_key,
     kimpanel::KimpanelHandle,
-    panel::{load_font, PanelRenderer, WaylandPanel},
+    panel::{load_font, PanelPointerState, PanelRenderer, WaylandPanel},
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
     wayland_common::{
@@ -156,7 +156,7 @@ struct App {
     pointer: Option<WlPointer>,
     /// Pointer position over the panel surface, `None` when it is elsewhere.
     pointer_pos: Option<(f64, f64)>,
-    pressed_click: Option<PanelClick>,
+    panel_pointer: PanelPointerState,
     word_menu: Option<crate::engine::WordMenu>,
     ime_state: Option<ImeState>,
 }
@@ -206,7 +206,7 @@ impl App {
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
-            pressed_click: None,
+            panel_pointer: PanelPointerState::default(),
             word_menu: None,
             ime_state: None,
         }
@@ -405,7 +405,7 @@ impl App {
         self.panel_redraw_pending = false;
         self.panel_visible = false;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.panel_pointer.clear();
         self.ime_state = None;
     }
 
@@ -446,7 +446,7 @@ impl App {
         let Some(slot) = self.panel_buffers.available_slot() else {
             self.panel_redraw_pending = true;
             self.panel_hit_areas = PanelHitAreas::default();
-            self.pressed_click = None;
+            self.panel_pointer.clear();
             return;
         };
         self.panel_redraw_pending = false;
@@ -465,6 +465,7 @@ impl App {
             self.panel_scale.screen_width(),
             text_hint,
             theme,
+            self.panel_pointer,
         );
         if w == 0 || h == 0 {
             return;
@@ -504,9 +505,9 @@ impl App {
 
     fn show_panel(&mut self, state: ImeState, theme: &ResolvedImeTheme, qh: &QueueHandle<Self>) {
         self.word_menu = None;
-        // The content changes, so a press on what was drawn before must not
-        // select what is drawn now.
-        self.pressed_click = None;
+        // The content changes, so a press or hover on what was drawn before
+        // must not carry over to what is drawn now.
+        self.panel_pointer.clear();
         let has_content = self.renderer.is_some() && panel_has_composition(&state, &theme.ui);
         if state.switch_hint.is_some() {
             self.mode_hint_until = Some(mode_hint_deadline(
@@ -922,7 +923,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
         if let wl_registry::Event::GlobalRemove { name } = &event {
             state.panel_scale.remove_global(*name);
             if state.panel_visible {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 state.redraw_panel(qh);
             }
             return;
@@ -938,7 +939,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                 .bind_global(registry, name, &interface, version, qh)
             {
                 if state.panel_visible {
-                    state.pressed_click = None;
+                    state.panel_pointer.clear();
                     state.redraw_panel(qh);
                 }
                 return;
@@ -1168,7 +1169,7 @@ impl Dispatch<WlSeat, ()> for App {
                     }
                 }
                 state.pointer_pos = None;
-                state.pressed_click = None;
+                state.panel_pointer.clear();
             }
         }
     }
@@ -1193,12 +1194,24 @@ impl Dispatch<WlPointer, ()> for App {
                 surface_y,
                 ..
             } => {
-                state.pointer_pos = (state.panel_surface.as_ref() == Some(&surface))
-                    .then_some((surface_x, surface_y));
+                if state.panel_surface.as_ref() == Some(&surface) {
+                    state.pointer_pos = Some((surface_x, surface_y));
+                    let click = state.panel_hit_areas.click_at(surface_x, surface_y);
+                    if state.panel_pointer.set_hover(click) {
+                        state.redraw_panel(qh);
+                    }
+                } else {
+                    state.pointer_pos = None;
+                    if state.panel_pointer.leave() {
+                        state.redraw_panel(qh);
+                    }
+                }
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_pos = None;
-                state.pressed_click = None;
+                if state.panel_pointer.leave() {
+                    state.redraw_panel(qh);
+                }
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1207,6 +1220,10 @@ impl Dispatch<WlPointer, ()> for App {
             } => {
                 if state.pointer_pos.is_some() {
                     state.pointer_pos = Some((surface_x, surface_y));
+                    let click = state.panel_hit_areas.click_at(surface_x, surface_y);
+                    if state.panel_pointer.set_hover(click) {
+                        state.redraw_panel(qh);
+                    }
                 }
             }
             wl_pointer::Event::Button {
@@ -1214,7 +1231,7 @@ impl Dispatch<WlPointer, ()> for App {
                 state: WEnum::Value(wl_pointer::ButtonState::Released),
                 ..
             } => {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 if state.word_menu.take().is_none() {
                     if let Some(PanelClick::Candidate(index)) = state
                         .pointer_pos
@@ -1241,12 +1258,17 @@ impl Dispatch<WlPointer, ()> for App {
                 };
                 let click = state.panel_hit_areas.click_at(x, y);
                 match button_state {
-                    WEnum::Value(wl_pointer::ButtonState::Pressed) => state.pressed_click = click,
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        if state.panel_pointer.press(click) {
+                            state.redraw_panel(qh);
+                        }
+                    }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        if let Some(click) =
-                            state.pressed_click.take().filter(|p| click == Some(*p))
-                        {
+                        let (confirmed, changed) = state.panel_pointer.release(click);
+                        if let Some(click) = confirmed {
                             state.handle_panel_click(click, qh);
+                        } else if changed {
+                            state.redraw_panel(qh);
                         }
                     }
                     _ => {}
@@ -1294,7 +1316,7 @@ impl Dispatch<ZxdgOutputV1, u32> for App {
         if let zxdg_output_v1::Event::LogicalSize { width, .. } = event {
             state.panel_scale.output_logical_width(*name, width);
             if state.panel_visible {
-                state.pressed_click = None;
+                state.panel_pointer.clear();
                 state.redraw_panel(qh);
             }
         }
@@ -1315,7 +1337,7 @@ impl Dispatch<WlSurface, ()> for App {
         }
         state.panel_scale.surface_event(&event);
         if state.panel_visible {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }
@@ -1337,7 +1359,7 @@ impl Dispatch<WlOutput, u32> for App {
                 wl_output::Event::Scale { .. } | wl_output::Event::Done
             )
         {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }
@@ -1354,7 +1376,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for App {
     ) {
         state.panel_scale.fractional_event(&event);
         if state.panel_visible {
-            state.pressed_click = None;
+            state.panel_pointer.clear();
             state.redraw_panel(qh);
         }
     }

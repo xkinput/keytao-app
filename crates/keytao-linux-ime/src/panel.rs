@@ -31,7 +31,9 @@ use panel_background::{
     draw_finished_rect, draw_rounded_rect, shadow_backdrop, Finish, PanelBackground,
 };
 
-use crate::panel_hit::{fit_candidate_widths, layout, PanelGeometry, PanelHitAreas, PanelRect};
+use crate::panel_hit::{
+    fit_candidate_widths, layout, PanelClick, PanelGeometry, PanelHitAreas, PanelRect,
+};
 use x11rb::{
     connection::Connection as _,
     protocol::{
@@ -781,6 +783,58 @@ pub(crate) struct MonitorRect {
     pub height: i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelPointerState {
+    pub hovered: Option<PanelClick>,
+    pub pressed: Option<PanelClick>,
+}
+
+impl PanelPointerState {
+    pub fn active_pressed(self) -> Option<PanelClick> {
+        self.pressed.filter(|pressed| self.hovered == Some(*pressed))
+    }
+
+    pub fn visual_pair(self) -> (Option<PanelClick>, Option<PanelClick>) {
+        (self.hovered, self.active_pressed())
+    }
+
+    pub fn set_hover(&mut self, next: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = next;
+        self.visual_pair() != before
+    }
+
+    pub fn leave(&mut self) -> bool {
+        let before = self.visual_pair();
+        self.hovered = None;
+        self.pressed = None;
+        self.visual_pair() != before
+    }
+
+    pub fn press(&mut self, target: Option<PanelClick>) -> bool {
+        let before = self.visual_pair();
+        self.hovered = target;
+        self.pressed = target;
+        self.visual_pair() != before
+    }
+
+    pub fn release(&mut self, target: Option<PanelClick>) -> (Option<PanelClick>, bool) {
+        let before = self.visual_pair();
+        self.hovered = target;
+        let confirmed = self
+            .pressed
+            .take()
+            .filter(|pressed| target == Some(*pressed));
+        let changed = self.visual_pair() != before;
+        (confirmed, changed)
+    }
+
+    pub fn clear(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+    }
+}
+
 pub enum OverlayPanelMessage {
     Show {
         state: ImeState,
@@ -790,6 +844,16 @@ pub enum OverlayPanelMessage {
     },
     Move {
         anchor: CursorAnchor,
+    },
+    PointerMotion {
+        x: i16,
+        y: i16,
+    },
+    PointerLeave,
+    ButtonPress {
+        button: u8,
+        x: i16,
+        y: i16,
     },
     Button {
         button: u8,
@@ -825,6 +889,7 @@ pub struct X11OverlayPanel {
     last_centered: bool,
     renderer: PanelRenderer,
     hit_areas: PanelHitAreas,
+    pointer: PanelPointerState,
 }
 
 pub(crate) fn x11_shadow_supported(depth: u8, compositor_owner: u32) -> bool {
@@ -1027,7 +1092,13 @@ impl X11OverlayPanel {
                 .background_pixel(0)
                 .border_pixel(0)
                 .colormap(colormap)
-                .event_mask(EventMask::BUTTON_RELEASE | EventMask::STRUCTURE_NOTIFY),
+                .event_mask(
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW
+                        | EventMask::STRUCTURE_NOTIFY,
+                ),
         )
         .ok()?;
 
@@ -1050,6 +1121,7 @@ impl X11OverlayPanel {
             last_inset: 0,
             last_centered: false,
             hit_areas: PanelHitAreas::default(),
+            pointer: PanelPointerState::default(),
             renderer,
         })
     }
@@ -1093,11 +1165,13 @@ impl X11OverlayPanel {
             return;
         }
         let monitor = self.monitor_for_anchor(anchor);
-        let (pixels, w, h, hit_areas) = self.renderer.render_themed(
+        let (pixels, w, h, hit_areas) = self.renderer.render_themed_with_pointer(
             state,
             monitor.width as f32,
             &theme,
             !theme.ui.effective_embedded_composition(),
+            true,
+            self.pointer,
         );
         self.hit_areas = hit_areas;
         let inset = self.renderer.candidate_shadow_inset();
@@ -1163,6 +1237,7 @@ impl X11OverlayPanel {
 
     fn show_hint_pixels(&mut self, pixels: &[u8], w: u32, h: u32, anchor: CursorAnchor) {
         self.hit_areas = PanelHitAreas::default();
+        self.pointer.clear();
         let inset = self.renderer.hint_shadow_inset();
         let (x, y) = self.window_origin(anchor, (w, h), inset, true);
         self.last_window_size = (w, h);
@@ -1199,6 +1274,7 @@ impl X11OverlayPanel {
 
     pub fn hide(&mut self) {
         self.hit_areas = PanelHitAreas::default();
+        self.pointer.clear();
         self.last_window_size = (0, 0);
         if self.visible {
             self.conn.unmap_window(self.panel_win).ok();
@@ -1231,6 +1307,25 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                 while let Ok(event) = conn.wait_for_event() {
                     match event {
                         x11rb::protocol::Event::DestroyNotify(_) => break,
+                        x11rb::protocol::Event::MotionNotify(event) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::PointerMotion {
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
+                        x11rb::protocol::Event::LeaveNotify(_) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::PointerLeave);
+                        }
+                        x11rb::protocol::Event::ButtonPress(event) => {
+                            let Some(tx) = tx.upgrade() else { break };
+                            let _ = tx.send(OverlayPanelMessage::ButtonPress {
+                                button: event.detail,
+                                x: event.event_x,
+                                y: event.event_y,
+                            });
+                        }
                         x11rb::protocol::Event::ButtonRelease(event) => {
                             let Some(tx) = tx.upgrade() else { break };
                             let _ = tx.send(OverlayPanelMessage::Button {
@@ -1280,7 +1375,11 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             if let Some(panel) = panel.as_mut() {
                 if !matches!(
                     msg,
-                    OverlayPanelMessage::Button { .. } | OverlayPanelMessage::Move { .. }
+                    OverlayPanelMessage::Button { .. }
+                        | OverlayPanelMessage::ButtonPress { .. }
+                        | OverlayPanelMessage::PointerMotion { .. }
+                        | OverlayPanelMessage::PointerLeave
+                        | OverlayPanelMessage::Move { .. }
                 ) {
                     if let Some((_, _, slot, _)) = composition.as_ref() {
                         slot.lock()
@@ -1289,6 +1388,50 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                     }
                 }
                 match msg {
+                    OverlayPanelMessage::PointerMotion { x, y } => {
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        let hit = panel.hit_areas.click_at(x.into(), y.into());
+                        if panel.pointer.set_hover(hit) {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
+                    OverlayPanelMessage::PointerLeave => {
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        if panel.pointer.leave() {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
+                    OverlayPanelMessage::ButtonPress { button, x, y } => {
+                        if button != 1 {
+                            continue;
+                        }
+                        let Some((state, _, slot, anchor)) = composition.as_ref() else {
+                            continue;
+                        };
+                        let hit = panel.hit_areas.click_at(x.into(), y.into());
+                        if panel.pointer.press(hit) {
+                            let menu_display = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .map(|active| active.display());
+                            panel.show(menu_display.as_ref().unwrap_or(state), *anchor);
+                        }
+                    }
                     OverlayPanelMessage::Button { button, x, y } => {
                         let Some((state, session, slot, anchor)) = composition.as_ref() else {
                             continue;
@@ -1298,6 +1441,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let hit = panel.hit_areas.click_at(x.into(), y.into());
                         if let Some(active) = menu.take() {
+                            panel.pointer.clear();
                             if let (1, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                                 (button, hit)
                             {
@@ -1307,11 +1451,17 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         } else if let (3, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                             (button, hit)
                         {
+                            panel.pointer.clear();
                             if let Some(active) = state.candidates.get(index).and_then(|word| {
                                 crate::engine::WordMenu::capture(session, index, &word.text)
                             }) {
                                 panel.show(&active.display(), *anchor);
                                 *menu = Some(active);
+                            }
+                        } else if button == 1 {
+                            let (_, changed) = panel.pointer.release(hit);
+                            if changed {
+                                panel.show(state, *anchor);
                             }
                         }
                     }
@@ -1322,6 +1472,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         anchor,
                     } => {
                         mode_hint_until = None;
+                        panel.pointer.clear();
                         panel.show(&state, anchor);
                         composition = Some((state, session, menu, anchor));
                     }
@@ -1427,6 +1578,7 @@ impl PanelRenderer {
         resolved_panel_shadow(enabled && self.supports_alpha, &theme.panel.shadow_layers)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_wayland(
         &mut self,
         state: Option<&ImeState>,
@@ -1435,6 +1587,7 @@ impl PanelRenderer {
         screen_width: f32,
         text_hint: Option<&str>,
         theme: &keytao_theme::ResolvedImeTheme,
+        pointer: PanelPointerState,
     ) -> WaylandPanel {
         if self.scale != scale {
             self.scale = scale;
@@ -1448,12 +1601,13 @@ impl PanelRenderer {
             let (pixels, width, height) = self.render_text_hint_with_shadow(text, theme, false);
             (pixels, width, height, PanelHitAreas::default())
         } else if let Some(state) = state {
-            self.render_themed_with_shadow(
+            self.render_themed_with_pointer(
                 state,
                 screen_width * scale,
                 theme,
                 !theme.ui.effective_embedded_composition(),
                 false,
+                pointer,
             )
         } else {
             let model = theme.mode_hint_model(ascii_mode);
@@ -1497,14 +1651,33 @@ impl PanelRenderer {
     }
 
     /// Like `render`, plus where each candidate and paging button was drawn.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_with_hit_areas(
         &mut self,
         state: &ImeState,
         screen_width: f32,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
-        self.render_themed(state, screen_width, &self.theme_resolver.current(), true)
+        self.render_with_pointer(state, screen_width, PanelPointerState::default())
     }
 
+    /// Like `render_with_hit_areas`, drawing hover and pressed feedback.
+    pub fn render_with_pointer(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        pointer: PanelPointerState,
+    ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
+        self.render_themed_with_pointer(
+            state,
+            screen_width,
+            &self.theme_resolver.current(),
+            true,
+            true,
+            pointer,
+        )
+    }
+
+    #[cfg(test)]
     fn render_themed(
         &mut self,
         state: &ImeState,
@@ -1515,6 +1688,7 @@ impl PanelRenderer {
         self.render_themed_with_shadow(state, screen_width, theme, include_preedit, true)
     }
 
+    #[cfg(test)]
     fn render_themed_with_shadow(
         &mut self,
         state: &ImeState,
@@ -1522,6 +1696,25 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         include_preedit: bool,
         allow_shadow: bool,
+    ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
+        self.render_themed_with_pointer(
+            state,
+            screen_width,
+            theme,
+            include_preedit,
+            allow_shadow,
+            PanelPointerState::default(),
+        )
+    }
+
+    fn render_themed_with_pointer(
+        &mut self,
+        state: &ImeState,
+        screen_width: f32,
+        theme: &keytao_theme::ResolvedImeTheme,
+        include_preedit: bool,
+        allow_shadow: bool,
+        pointer: PanelPointerState,
     ) -> (Vec<u8>, u32, u32, PanelHitAreas) {
         let theme = scaled_candidate_panel(theme);
         self.update_theme_font_with_weight(
@@ -1541,13 +1734,8 @@ impl PanelRenderer {
             input.preedit = with_caret;
             Some(caret_index)
         };
-        let model = theme.candidate_panel_model(
-            input,
-            &UiCapabilities {
-                supports_hover: false,
-                ..UiCapabilities::full_custom()
-            },
-        );
+        let model = theme.candidate_panel_model(input, &UiCapabilities::full_custom());
+        let (hovered, pressed) = pointer.visual_pair();
         let font_size = self.s(theme.font.size);
         let label_size = self.s(theme.font.label_size);
         let comment_size = self.s(theme.font.comment_size);
@@ -2174,6 +2362,8 @@ impl PanelRenderer {
                 &theme,
                 align_stacked_row,
                 rect.width < natural_widths[index],
+                hovered == Some(PanelClick::Candidate(candidate.index)),
+                pressed == Some(PanelClick::Candidate(candidate.index)),
             );
             if theme.candidate.separator_visible && last_visible.is_some_and(|last| index < last) {
                 let (x, y, width, height) = if model.orientation == PanelOrientation::Vertical {
@@ -2204,9 +2394,19 @@ impl PanelRenderer {
                 );
             }
         }
-        for (rect, glyph) in [(areas.previous_page, "‹"), (areas.next_page, "›")] {
+        for (rect, glyph, target) in [
+            (areas.previous_page, "‹", PanelClick::PreviousPage),
+            (areas.next_page, "›", PanelClick::NextPage),
+        ] {
             if let Some(rect) = rect {
-                self.draw_navigation_button(&mut pm, rect, glyph, nav_font_size, &theme);
+                self.draw_navigation_button(
+                    &mut pm,
+                    rect,
+                    glyph,
+                    nav_font_size,
+                    &theme,
+                    hovered == Some(target) || pressed == Some(target),
+                );
             }
         }
         let (pm, inset) = with_panel_shadow(
@@ -2353,6 +2553,8 @@ impl PanelRenderer {
         theme: &keytao_theme::ResolvedImeTheme,
         align_stacked_row: bool,
         constrained: bool,
+        hovered: bool,
+        pressed: bool,
     ) {
         let PanelRect {
             x,
@@ -2361,8 +2563,12 @@ impl PanelRenderer {
             height,
         } = rect;
         let candidate_theme = &theme.candidate;
-        let background = if candidate.selected {
+        let background = if pressed {
+            candidate_theme.pressed_background
+        } else if candidate.selected {
             candidate_theme.selected_background
+        } else if hovered {
+            candidate_theme.hover_background
         } else {
             candidate_theme.background
         };
@@ -2371,7 +2577,7 @@ impl PanelRenderer {
         } else {
             candidate_theme.border_color
         };
-        let finish = if candidate.selected {
+        let finish = if candidate.selected && !pressed {
             Finish::selection(theme)
         } else {
             Finish::default()
@@ -2436,7 +2642,9 @@ impl PanelRenderer {
         } else {
             candidate_theme.label_color
         };
-        let text_color = if candidate.selected {
+        let text_color = if pressed {
+            candidate_theme.pressed_foreground
+        } else if candidate.selected {
             candidate_theme.selected_foreground
         } else {
             candidate_theme.foreground
@@ -2528,7 +2736,21 @@ impl PanelRenderer {
         glyph: &str,
         font_size: f32,
         theme: &keytao_theme::ResolvedImeTheme,
+        hovered: bool,
     ) {
+        if hovered {
+            draw_rounded_rect(
+                pm,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                self.s(theme.navigation.corner_radius),
+                theme.navigation.hover_background,
+                theme.navigation.hover_background,
+                0.0,
+            );
+        }
         let (left, top, right, bottom) =
             self.text_bounds_weighted(glyph, font_size, FontWeight::Regular);
         let x = rect.x + (rect.width - (right - left)) * 0.5 - left;
@@ -4055,7 +4277,15 @@ mod tests {
         let include_preedit = !theme.ui.effective_embedded_composition();
         let (_, shadow_w, shadow_h, shadow_areas) =
             renderer.render_themed_with_shadow(&state, 1920.0, &theme, include_preedit, true);
-        let wayland = renderer.render_wayland(Some(&state), false, 1.0, 1920.0, None, &theme);
+        let wayland = renderer.render_wayland(
+            Some(&state),
+            false,
+            1.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
 
         // X11 shadow adds 24px margin on all four sides (48px total width/height).
         assert_eq!(wayland.width + 48, shadow_w);
@@ -4068,7 +4298,15 @@ mod tests {
         // Mode hint and loading pill also omit exterior shadow padding on Wayland.
         let (_, hint_shadow_w, hint_shadow_h) =
             renderer.render_text_hint_with_shadow("中", &theme, true);
-        let wayland_hint = renderer.render_wayland(None, false, 1.0, 1920.0, Some("中"), &theme);
+        let wayland_hint = renderer.render_wayland(
+            None,
+            false,
+            1.0,
+            1920.0,
+            Some("中"),
+            &theme,
+            PanelPointerState::default(),
+        );
         assert_eq!(wayland_hint.width + 48, hint_shadow_w);
         assert_eq!(wayland_hint.height + 48, hint_shadow_h);
 
@@ -4076,7 +4314,15 @@ mod tests {
         loading.prediction_loading = true;
         let (_, pill_shadow_w, pill_shadow_h, _) =
             renderer.render_themed_with_shadow(&loading, 1920.0, &theme, false, true);
-        let wayland_pill = renderer.render_wayland(Some(&loading), false, 1.0, 1920.0, None, &theme);
+        let wayland_pill = renderer.render_wayland(
+            Some(&loading),
+            false,
+            1.0,
+            1920.0,
+            None,
+            &theme,
+            PanelPointerState::default(),
+        );
         assert_eq!(wayland_pill.width + 48, pill_shadow_w);
         assert_eq!(wayland_pill.height + 48, pill_shadow_h);
     }
@@ -4922,6 +5168,119 @@ mod tests {
                 "expected muted caret pixels for {text:?}@{caret_index}"
             );
         }
+    }
+
+    #[test]
+    fn pointer_hover_and_pressed_states_draw_feedback_and_redraw_only_on_change() {
+        let mut pointer = PanelPointerState::default();
+        assert!(!pointer.set_hover(None));
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert!(!pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert!(pointer.press(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.active_pressed(), Some(PanelClick::Candidate(1)));
+        // Dragging away clears visual pressed without losing the pressed target.
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(0))));
+        assert_eq!(pointer.active_pressed(), None);
+        // Dragging back restores visual pressed.
+        assert!(pointer.set_hover(Some(PanelClick::Candidate(1))));
+        assert_eq!(pointer.active_pressed(), Some(PanelClick::Candidate(1)));
+        // Release over same item confirms click.
+        assert_eq!(
+            pointer.release(Some(PanelClick::Candidate(1))),
+            (Some(PanelClick::Candidate(1)), true)
+        );
+        // Leave when hovered triggers one redraw; second leave does not.
+        assert!(pointer.leave());
+        assert!(!pointer.leave());
+
+        let Some(mut renderer) = load_font().and_then(|src| PanelRenderer::with_scale(src, 1.0))
+        else {
+            eprintln!("skipping hover/pressed render test: no CJK font found");
+            return;
+        };
+        let mut state = ImeState::empty();
+        state.is_last_page = false;
+        state.candidates = vec![
+            Candidate {
+                text: "你好".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "您好".into(),
+                ..Candidate::default()
+            },
+        ];
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.panel.background = RgbaColor {
+            red: 20,
+            green: 20,
+            blue: 20,
+            alpha: 255,
+        };
+        theme.candidate.hover_background = RgbaColor {
+            red: 0,
+            green: 200,
+            blue: 0,
+            alpha: 255,
+        };
+        theme.candidate.pressed_background = RgbaColor {
+            red: 200,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+        theme.navigation.hover_background = RgbaColor {
+            red: 0,
+            green: 0,
+            blue: 200,
+            alpha: 255,
+        };
+
+        let (base_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState::default(),
+        );
+        let (hover_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::Candidate(1)),
+                pressed: None,
+            },
+        );
+        let (press_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::Candidate(1)),
+                pressed: Some(PanelClick::Candidate(1)),
+            },
+        );
+        let (nav_hover_px, _, _, _) = renderer.render_themed_with_pointer(
+            &state,
+            1920.0,
+            &theme,
+            false,
+            false,
+            PanelPointerState {
+                hovered: Some(PanelClick::NextPage),
+                pressed: None,
+            },
+        );
+        assert_ne!(hover_px, base_px);
+        assert_ne!(press_px, hover_px);
+        assert_ne!(nav_hover_px, base_px);
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::{
     ibus_shared::is_shift_key,
     panel::{
         load_font, x11_monitor_rect_for_point, x11_panel_position_for_caret, x11_panel_visual,
-        PanelRenderer,
+        PanelPointerState, PanelRenderer,
     },
     panel_hit::{PanelClick, PanelHitAreas},
     reload_bus,
@@ -208,7 +208,8 @@ struct KeyTaoHandler {
     panel_words: Vec<String>,
     word_menu: Option<crate::engine::WordMenu>,
     panel_owner: Option<PanelOwner>,
-    pressed_click: Option<PanelClick>,
+    pointer: PanelPointerState,
+    last_drawn_state: Option<ImeState>,
     /// State a panel click produced, owed to that IC's `last_state` so a spot
     /// update does not bring back the candidates the click replaced.
     clicked_state: Option<ImeState>,
@@ -244,7 +245,11 @@ impl KeyTaoHandler {
                 .border_pixel(0)
                 .colormap(colormap)
                 .event_mask(
-                    EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
                 ),
         )
         .expect("create panel window");
@@ -318,7 +323,8 @@ impl KeyTaoHandler {
             panel_words: Vec::new(),
             word_menu: None,
             panel_owner: None,
-            pressed_click: None,
+            pointer: PanelPointerState::default(),
+            last_drawn_state: None,
             clicked_state: None,
         }
     }
@@ -513,6 +519,7 @@ impl KeyTaoHandler {
     /// Draw a composition at the last anchor.
     fn draw_composition(&mut self, state: &ImeState) {
         self.word_menu = None;
+        self.pointer.clear();
         self.panel_words = state
             .candidates
             .iter()
@@ -521,10 +528,21 @@ impl KeyTaoHandler {
         self.draw_candidates(state);
     }
 
+    fn redraw_for_pointer(&mut self) {
+        if !self.panel_visible {
+            return;
+        }
+        let Some(state) = self.last_drawn_state.clone() else {
+            return;
+        };
+        self.draw_candidates(&state);
+    }
+
     fn draw_candidates(&mut self, state: &ImeState) {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        self.last_drawn_state = Some(state.clone());
         // XIM clients cannot embed preedit, so keep it visible without candidates.
         let mut preedit_only;
         let state = if renderer.hide_candidate_panel() && !state.is_package_switcher() {
@@ -540,7 +558,7 @@ impl KeyTaoHandler {
             state
         };
         let (pixels, w, h, hit_areas) =
-            renderer.render_with_hit_areas(state, self.screen_width as f32);
+            renderer.render_with_pointer(state, self.screen_width as f32, self.pointer);
         let inset = renderer.candidate_shadow_inset();
         self.panel_hit_areas = hit_areas;
         let (root_x, root_y) = self.last_anchor;
@@ -550,15 +568,34 @@ impl KeyTaoHandler {
         self.draw_panel(&pixels, w, h, root_x, root_y, inset);
     }
 
+    fn handle_panel_motion(&mut self, x: i16, y: i16) {
+        let click = self.panel_hit_areas.click_at(x as f64, y as f64);
+        if self.pointer.set_hover(click) {
+            self.redraw_for_pointer();
+        }
+    }
+
+    fn handle_panel_leave(&mut self) {
+        if self.pointer.leave() {
+            self.redraw_for_pointer();
+        }
+    }
+
     /// Primary-button press/release on the panel window, in window pixels.
     /// Selection happens on release over the candidate that was pressed.
     fn handle_panel_button(&mut self, server: &mut MyServer, pressed: bool, x: i16, y: i16) {
         let click = self.panel_hit_areas.click_at(x as f64, y as f64);
         if pressed {
-            self.pressed_click = click;
+            if self.pointer.press(click) {
+                self.redraw_for_pointer();
+            }
             return;
         }
-        let Some(click) = self.pressed_click.take().filter(|p| click == Some(*p)) else {
+        let (confirmed, changed) = self.pointer.release(click);
+        let Some(click) = confirmed else {
+            if changed {
+                self.redraw_for_pointer();
+            }
             return;
         };
         let Some(owner) = &self.panel_owner else {
@@ -593,7 +630,7 @@ impl KeyTaoHandler {
     }
 
     fn show_word_menu(&mut self, x: i16, y: i16) {
-        self.pressed_click = None;
+        self.pointer.clear();
         let Some(owner) = &self.panel_owner else {
             return;
         };
@@ -628,7 +665,8 @@ impl KeyTaoHandler {
         let inset = renderer.hint_shadow_inset();
         let duration = renderer.mode_hint_duration();
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.pointer.clear();
+        self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
         self.draw_panel(&pixels, w, h, x - (w as i32 - inset * 2) / 2, y, inset);
         self.mode_hint_until = Some(Instant::now() + duration);
@@ -643,7 +681,8 @@ impl KeyTaoHandler {
         let inset = renderer.hint_shadow_inset();
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.pointer.clear();
+        self.last_drawn_state = None;
         let (x, y) = self.last_anchor;
         self.draw_panel(&pixels, w, h, x, y, inset);
         self.conn.flush().ok();
@@ -709,7 +748,7 @@ impl KeyTaoHandler {
             .is_some_and(PanelRenderer::hide_candidate_panel);
         let (preedit, _) = inline_preedit(&ime_state, hidden);
         draw_client_preedit(server, &mut user_ic.ic, preedit)?;
-        self.pressed_click = None;
+        self.pointer.clear();
         self.show_panel(user_ic, &ime_state);
         self.clicked_state = None;
         user_ic.user_data.last_state = Some(ime_state);
@@ -760,7 +799,8 @@ impl KeyTaoHandler {
         self.word_menu = None;
         self.mode_hint_until = None;
         self.panel_hit_areas = PanelHitAreas::default();
-        self.pressed_click = None;
+        self.pointer.clear();
+        self.last_drawn_state = None;
         // A hidden panel has no composition a spot update may bring back.
         self.clicked_state = None;
         if self.panel_visible {
@@ -1202,6 +1242,12 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                         tracing::error!("XIM error: {e}");
                     }
                     match &event {
+                        Event::MotionNotify(ev) if ev.event == handler.panel_win => {
+                            handler.handle_panel_motion(ev.event_x, ev.event_y);
+                        }
+                        Event::LeaveNotify(ev) if ev.event == handler.panel_win => {
+                            handler.handle_panel_leave();
+                        }
                         Event::ButtonPress(ev)
                             if ev.event == handler.panel_win && ev.detail == X_BUTTON_PRIMARY =>
                         {
