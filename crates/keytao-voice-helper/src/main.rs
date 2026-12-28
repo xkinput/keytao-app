@@ -4,7 +4,7 @@ mod mic;
 
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use keytao_voice::{
     ClientMessage, ErrorCode, HelperMessage, join_text, read_client_frame, write_helper_frame,
 };
 
-use crate::mic::{AudioChunk, AudioStream, MicError, open_audio};
+use crate::mic::{AudioChunk, AudioStream, MicError, PendingMic, start_open_audio};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PRE_BUFFER_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s
@@ -22,6 +22,40 @@ const SILENCE_AFTER_SPEECH_MS: u32 = 2_000;
 const SILENCE_NO_SPEECH_MS: u32 = 6_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(350);
 const LOOP_POLL_STEP: Duration = Duration::from_millis(20);
+const STDIN_EOF_GRACE: Duration = Duration::from_millis(60);
+
+const MIC_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const FINISH_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+const NO_AUDIO_TIMEOUT: Duration = Duration::from_secs(3);
+const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_DICTATION_SECS: u64 = 5 * 60;
+const MAX_DICTATION_SAMPLES: u64 = (SAMPLE_RATE as u64) * MAX_DICTATION_SECS;
+
+#[derive(Clone, Copy)]
+struct DictationLimits {
+    mic_open_timeout: Duration,
+    close_timeout: Duration,
+    finish_drain_timeout: Duration,
+    no_audio_timeout: Duration,
+    model_load_timeout: Duration,
+    max_dictation_samples: u64,
+    max_dictation_duration: Duration,
+}
+
+impl Default for DictationLimits {
+    fn default() -> Self {
+        Self {
+            mic_open_timeout: MIC_OPEN_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
+            finish_drain_timeout: FINISH_DRAIN_TIMEOUT,
+            no_audio_timeout: NO_AUDIO_TIMEOUT,
+            model_load_timeout: MODEL_LOAD_TIMEOUT,
+            max_dictation_samples: MAX_DICTATION_SAMPLES,
+            max_dictation_duration: Duration::from_secs(MAX_DICTATION_SECS),
+        }
+    }
+}
 
 enum StdinEvent {
     Message(ClientMessage),
@@ -32,12 +66,62 @@ enum StdinEvent {
 enum DictationOutcome {
     Idle,
     NextStart { id: u64, model: String, mic: bool },
-    Exit,
+    ExitNow,
 }
 
 struct CachedModel {
     path: PathBuf,
     recognizer: Recognizer,
+}
+
+struct LoadingModel {
+    path: PathBuf,
+    rx: Receiver<Result<Recognizer, SpeechError>>,
+}
+
+enum ModelSlot {
+    Empty,
+    Loading(LoadingModel),
+    Ready(CachedModel),
+}
+
+impl ModelSlot {
+    /// Promotes a completed background load if ready without blocking.
+    fn poll_idle(&mut self) {
+        let done = match self {
+            Self::Loading(loading) => match loading.rx.try_recv() {
+                Ok(res) => Some((loading.path.clone(), Some(res))),
+                Err(TryRecvError::Disconnected) => Some((loading.path.clone(), None)),
+                Err(TryRecvError::Empty) => None,
+            },
+            _ => None,
+        };
+        if let Some((path, res)) = done {
+            *self = match res {
+                Some(Ok(recognizer)) => Self::Ready(CachedModel { path, recognizer }),
+                _ => Self::Empty,
+            };
+        }
+    }
+
+    fn has_validated_path(&self, path: &Path) -> bool {
+        match self {
+            Self::Ready(c) => c.path == path,
+            Self::Loading(l) => l.path == path,
+            Self::Empty => false,
+        }
+    }
+
+    fn spawn_load(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let load_path = path.clone();
+        let _ = thread::Builder::new()
+            .name("keytao-voice-load".into())
+            .spawn(move || {
+                let _ = tx.send(Recognizer::open(&load_path));
+            });
+        *self = Self::Loading(LoadingModel { path, rx });
+    }
 }
 
 fn parse_args() -> Result<Option<PathBuf>, ()> {
@@ -46,8 +130,8 @@ fn parse_args() -> Result<Option<PathBuf>, ()> {
 
     while let Some(arg) = args.next() {
         if arg == "--wav" {
-            let allowed = cfg!(test)
-                || std::env::var("KEYTAO_VOICE_TEST").as_deref() == Ok("1");
+            let allowed =
+                cfg!(test) || std::env::var("KEYTAO_VOICE_TEST").as_deref() == Ok("1");
             if !allowed {
                 return Err(());
             }
@@ -78,7 +162,7 @@ fn map_mic_error(err: MicError) -> ErrorCode {
     }
 }
 
-fn send_frame(out: &mut BufWriter<io::Stdout>, msg: &HelperMessage) -> bool {
+fn send_frame<W: Write>(out: &mut W, msg: &HelperMessage) -> bool {
     write_helper_frame(out, msg).is_ok()
 }
 
@@ -98,11 +182,15 @@ fn spawn_stdin_reader() -> Receiver<StdinEvent> {
                     }
                     Ok(None) => {
                         let _ = tx.send(StdinEvent::Eof);
-                        break;
+                        // Give the main thread a brief window to release resources cleanly,
+                        // then end the process unconditionally whatever main is blocked in.
+                        thread::sleep(STDIN_EOF_GRACE);
+                        std::process::exit(0);
                     }
                     Err(_) => {
                         let _ = tx.send(StdinEvent::ProtocolError);
-                        break;
+                        thread::sleep(STDIN_EOF_GRACE);
+                        std::process::exit(1);
                     }
                 }
             }
@@ -117,10 +205,11 @@ fn main() {
 
     let stdin_rx = spawn_stdin_reader();
     let mut out = BufWriter::new(io::stdout());
-    let mut cached_model: Option<CachedModel> = None;
+    let mut model_slot = ModelSlot::Empty;
     let mut last_id: u64 = 0;
     let mut idle_since = Instant::now();
     let mut pending_start: Option<(u64, String, bool)> = None;
+    let limits = DictationLimits::default();
 
     loop {
         let (id, model, mic) = if let Some(next) = pending_start.take() {
@@ -152,7 +241,8 @@ fn main() {
             wav_override.as_deref(),
             &stdin_rx,
             &mut out,
-            &mut cached_model,
+            &mut model_slot,
+            limits,
         ) {
             DictationOutcome::Idle => {
                 idle_since = Instant::now();
@@ -164,31 +254,207 @@ fn main() {
                     idle_since = Instant::now();
                 }
             }
-            DictationOutcome::Exit => break,
+            DictationOutcome::ExitNow => {
+                let _ = out.flush();
+                std::process::exit(0);
+            }
         }
     }
 
-    drop(cached_model);
+    drop(model_slot);
     let _ = out.flush();
+}
+
+enum OpenAudioResult {
+    Ready(AudioStream),
+    Outcome(DictationOutcome),
+}
+
+fn open_audio_bounded<W: Write>(
+    id: u64,
+    wav_override: Option<&Path>,
+    stdin_rx: &Receiver<StdinEvent>,
+    out: &mut W,
+    limits: DictationLimits,
+) -> OpenAudioResult {
+    let mut pending: PendingMic = match start_open_audio(wav_override) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = send_frame(
+                out,
+                &HelperMessage::Error {
+                    id,
+                    code: map_mic_error(err),
+                },
+            );
+            return OpenAudioResult::Outcome(DictationOutcome::Idle);
+        }
+    };
+
+    let deadline = Instant::now() + limits.mic_open_timeout;
+    loop {
+        if let Some(res) = pending.try_ready() {
+            match res {
+                Ok(stream) => return OpenAudioResult::Ready(stream),
+                Err(err) => {
+                    let _ = send_frame(
+                        out,
+                        &HelperMessage::Error {
+                            id,
+                            code: map_mic_error(err),
+                        },
+                    );
+                    if !pending.cancel_and_wait(Duration::from_millis(200)) {
+                        return OpenAudioResult::Outcome(DictationOutcome::ExitNow);
+                    }
+                    return OpenAudioResult::Outcome(DictationOutcome::Idle);
+                }
+            }
+        }
+
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = send_frame(
+                out,
+                &HelperMessage::Error {
+                    id,
+                    code: ErrorCode::NoMicrophone,
+                },
+            );
+            if !pending.cancel_and_wait(Duration::from_millis(50)) {
+                return OpenAudioResult::Outcome(DictationOutcome::ExitNow);
+            }
+            return OpenAudioResult::Outcome(DictationOutcome::Idle);
+        };
+
+        match stdin_rx.recv_timeout(rem.min(LOOP_POLL_STEP)) {
+            Ok(StdinEvent::Message(ClientMessage::Cancel { id: cid })) if cid == id => {
+                if !pending.cancel_and_wait(limits.close_timeout) {
+                    return OpenAudioResult::Outcome(DictationOutcome::ExitNow);
+                }
+                return OpenAudioResult::Outcome(DictationOutcome::Idle);
+            }
+            Ok(StdinEvent::Message(ClientMessage::Start {
+                id: nid,
+                model: nm,
+                mic: nmic,
+            })) if nid > id => {
+                if !pending.cancel_and_wait(limits.close_timeout) {
+                    return OpenAudioResult::Outcome(DictationOutcome::ExitNow);
+                }
+                return OpenAudioResult::Outcome(DictationOutcome::NextStart {
+                    id: nid,
+                    model: nm,
+                    mic: nmic,
+                });
+            }
+            Ok(StdinEvent::Eof | StdinEvent::ProtocolError)
+            | Err(RecvTimeoutError::Disconnected) => {
+                let _ = pending.cancel_and_wait(Duration::from_millis(50));
+                return OpenAudioResult::Outcome(DictationOutcome::ExitNow);
+            }
+            Ok(StdinEvent::Message(_)) | Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 enum FinishTrigger {
     None,
     Finish,
     SilenceNoSpeech,
+    NoAudioOrDeviceLost,
+    ModelTimeout,
+    ModelError(ErrorCode),
     Cancel,
     NextStart { id: u64, model: String, mic: bool },
     Exit,
 }
 
-fn run_dictation(
+struct AudioTrack<'a> {
+    session: &'a Option<Session>,
+    pre_buffer: &'a mut Vec<i16>,
+    last_level: &'a mut f32,
+    last_sample_at: &'a mut Instant,
+    got_new_samples: &'a mut bool,
+    total_samples: &'a mut u64,
+}
+
+impl AudioTrack<'_> {
+    fn ingest(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        *self.last_sample_at = Instant::now();
+        *self.got_new_samples = true;
+        *self.total_samples = self.total_samples.saturating_add(samples.len() as u64);
+        push_audio_samples(samples, self.session, self.pre_buffer, self.last_level);
+    }
+}
+
+/// Polls `model_slot` without blocking. If the target model finished loading, creates `Session`
+/// and flushes `pre_buffer`. If an older load for a different path finished, discards it and
+/// begins loading `model_path` so at most one model load runs at a time.
+fn poll_model_slot(
+    model_slot: &mut ModelSlot,
+    model_path: &Path,
+    pre_buffer: &mut Vec<i16>,
+) -> Result<Option<Session>, ErrorCode> {
+    let event = match model_slot {
+        ModelSlot::Loading(loading) => match loading.rx.try_recv() {
+            Ok(res) => Some((loading.path.clone(), Some(res))),
+            Err(TryRecvError::Disconnected) => Some((loading.path.clone(), None)),
+            Err(TryRecvError::Empty) => None,
+        },
+        ModelSlot::Ready(c) if c.path == model_path => {
+            let ModelSlot::Ready(cached) = std::mem::replace(model_slot, ModelSlot::Empty) else {
+                unreachable!()
+            };
+            let s = Session::new(cached.recognizer);
+            if !pre_buffer.is_empty() {
+                s.push(pre_buffer);
+                pre_buffer.clear();
+                pre_buffer.shrink_to_fit();
+            }
+            return Ok(Some(s));
+        }
+        _ => None,
+    };
+
+    let Some((loaded_path, res)) = event else {
+        return Ok(None);
+    };
+    *model_slot = ModelSlot::Empty;
+
+    if loaded_path != model_path {
+        // Older load for a different model finished: drop it and start the requested model now.
+        model_slot.spawn_load(model_path.to_path_buf());
+        return Ok(None);
+    }
+
+    match res {
+        Some(Ok(recognizer)) => {
+            let s = Session::new(recognizer);
+            if !pre_buffer.is_empty() {
+                s.push(pre_buffer);
+                pre_buffer.clear();
+                pre_buffer.shrink_to_fit();
+            }
+            Ok(Some(s))
+        }
+        Some(Err(err)) => Err(map_speech_open_error(&err)),
+        None => Err(ErrorCode::Failed),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dictation<W: Write>(
     id: u64,
     model: String,
     mic: bool,
     wav_override: Option<&Path>,
     stdin_rx: &Receiver<StdinEvent>,
-    out: &mut BufWriter<io::Stdout>,
-    cached_model: &mut Option<CachedModel>,
+    out: &mut W,
+    model_slot: &mut ModelSlot,
+    limits: DictationLimits,
 ) -> DictationOutcome {
     if model.is_empty() {
         let _ = send_frame(
@@ -202,12 +468,10 @@ fn run_dictation(
     }
 
     let model_path = PathBuf::from(&model);
-    let has_cached = cached_model
-        .as_ref()
-        .is_some_and(|c| c.path == model_path);
+    model_slot.poll_idle();
 
     // Fast header-only model check before opening the microphone.
-    if !has_cached
+    if !model_slot.has_validated_path(&model_path)
         && let Err(err) = check_model(&model_path)
     {
         let _ = send_frame(
@@ -222,93 +486,62 @@ fn run_dictation(
 
     // Open microphone BEFORE loading the full model so the first words are never lost.
     let mut audio_stream: Option<AudioStream> = if mic {
-        match open_audio(wav_override) {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                let _ = send_frame(
-                    out,
-                    &HelperMessage::Error {
-                        id,
-                        code: map_mic_error(err),
-                    },
-                );
-                return DictationOutcome::Idle;
-            }
+        match open_audio_bounded(id, wav_override, stdin_rx, out, limits) {
+            OpenAudioResult::Ready(stream) => Some(stream),
+            OpenAudioResult::Outcome(outcome) => return outcome,
         }
     } else {
         None
     };
 
-    // Start model loading concurrently (or reuse the warm cached Recognizer).
+    // Reuse cached recognizer, wait on an already-running load (one load at a time), or start one.
     let mut session: Option<Session> = None;
-    let mut model_rx: Option<Receiver<Result<Recognizer, SpeechError>>> = None;
-
-    if has_cached {
-        let cached = cached_model.take().unwrap();
-        session = Some(Session::new(cached.recognizer));
-    } else {
-        // Drop any different cached model first so two models are never resident at once.
-        cached_model.take();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let load_path = model_path.clone();
-        let _ = thread::Builder::new()
-            .name("keytao-voice-load".into())
-            .spawn(move || {
-                let _ = tx.send(Recognizer::open(&load_path));
-            });
-        model_rx = Some(rx);
+    match model_slot {
+        ModelSlot::Ready(c) if c.path == model_path => {
+            let ModelSlot::Ready(cached) = std::mem::replace(model_slot, ModelSlot::Empty) else {
+                unreachable!()
+            };
+            session = Some(Session::new(cached.recognizer));
+        }
+        ModelSlot::Loading(_) => {
+            // Keep the single in-flight load running; `poll_model_slot` uses it if paths match
+            // or starts the new path right after it completes.
+        }
+        ModelSlot::Ready(_) | ModelSlot::Empty => {
+            // Drop any different cached model first so two models are never resident at once.
+            *model_slot = ModelSlot::Empty;
+            model_slot.spawn_load(model_path.clone());
+        }
     }
 
     if !send_frame(out, &HelperMessage::Ready { id }) {
-        drop(audio_stream);
-        reclaim_session(session, &model_path, cached_model);
-        return DictationOutcome::Exit;
+        let deadline = Instant::now() + limits.close_timeout;
+        let _ = close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline);
+        return DictationOutcome::ExitNow;
     }
 
+    let ready_at = Instant::now();
     let mut pre_buffer: Vec<i16> = Vec::new();
     let mut last_fixed = String::new();
     let mut last_open = String::new();
     let mut last_level: f32 = 0.0;
     let mut last_heard = false;
-    let mut last_update_sent = Instant::now();
+    let mut last_update_sent = ready_at;
+    let mut last_sample_at = ready_at;
+    let mut got_new_samples = false;
+    let mut total_samples: u64 = 0;
 
     let trigger = loop {
-        // 1. Check if background model load has finished.
-        if let Some(rx) = &model_rx {
-            match rx.try_recv() {
-                Ok(Ok(recognizer)) => {
-                    let s = Session::new(recognizer);
-                    if !pre_buffer.is_empty() {
-                        s.push(&pre_buffer);
-                        pre_buffer.clear();
-                        pre_buffer.shrink_to_fit();
+        // 1. Check if background model load has finished or timed out (20 s after ready).
+        if session.is_none() {
+            match poll_model_slot(model_slot, &model_path, &mut pre_buffer) {
+                Ok(Some(s)) => session = Some(s),
+                Ok(None) => {
+                    if ready_at.elapsed() >= limits.model_load_timeout {
+                        break FinishTrigger::ModelTimeout;
                     }
-                    session = Some(s);
-                    model_rx = None;
                 }
-                Ok(Err(err)) => {
-                    drop(audio_stream.take());
-                    let _ = send_frame(
-                        out,
-                        &HelperMessage::Error {
-                            id,
-                            code: map_speech_open_error(&err),
-                        },
-                    );
-                    return DictationOutcome::Idle;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    drop(audio_stream.take());
-                    let _ = send_frame(
-                        out,
-                        &HelperMessage::Error {
-                            id,
-                            code: ErrorCode::Failed,
-                        },
-                    );
-                    return DictationOutcome::Idle;
-                }
+                Err(code) => break FinishTrigger::ModelError(code),
             }
         }
 
@@ -318,21 +551,25 @@ fn run_dictation(
             loop {
                 match stream.rx.try_recv() {
                     Ok(AudioChunk::Samples(samples)) => {
-                        push_audio_samples(&samples, &session, &mut pre_buffer, &mut last_level);
+                        let mut track = AudioTrack {
+                            session: &session,
+                            pre_buffer: &mut pre_buffer,
+                            last_level: &mut last_level,
+                            last_sample_at: &mut last_sample_at,
+                            got_new_samples: &mut got_new_samples,
+                            total_samples: &mut total_samples,
+                        };
+                        track.ingest(&samples);
                     }
-                    Ok(AudioChunk::DeviceLost) => {
+                    Ok(AudioChunk::DeviceLost) | Err(TryRecvError::Disconnected) => {
                         device_lost = true;
                         break;
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        device_lost = true;
-                        break;
-                    }
+                    Err(TryRecvError::Empty) => break,
                 }
             }
             if device_lost {
-                break FinishTrigger::Finish;
+                break FinishTrigger::NoAudioOrDeviceLost;
             }
         }
 
@@ -359,6 +596,7 @@ fn run_dictation(
                     break;
                 }
                 last_update_sent = Instant::now();
+                got_new_samples = false;
 
                 if last_heard && upd.silence_ms >= SILENCE_AFTER_SPEECH_MS {
                     end_trigger = FinishTrigger::Finish;
@@ -374,8 +612,8 @@ fn run_dictation(
             }
         }
 
-        // 4. Guarantee at least two `update` frames per second while listening.
-        if last_update_sent.elapsed() >= HEARTBEAT_INTERVAL {
+        // 4. Send `update` at least every 350 ms ONLY when new sound arrived since the last one.
+        if got_new_samples && last_update_sent.elapsed() >= HEARTBEAT_INTERVAL {
             if !send_frame(
                 out,
                 &HelperMessage::Update {
@@ -389,14 +627,31 @@ fn run_dictation(
                 break FinishTrigger::Exit;
             }
             last_update_sent = Instant::now();
+            got_new_samples = false;
         }
 
-        // 5. Wait up to 20 ms for client frames (audio, finish, cancel, newer start, or EOF).
+        // 5. End dictation on 3 s without new samples or at 5-minute maximum duration.
+        if last_sample_at.elapsed() >= limits.no_audio_timeout {
+            break FinishTrigger::NoAudioOrDeviceLost;
+        }
+        if total_samples >= limits.max_dictation_samples
+            || ready_at.elapsed() >= limits.max_dictation_duration
+        {
+            break FinishTrigger::Finish;
+        }
+
+        // 6. Wait up to 20 ms for client frames (audio, finish, cancel, newer start, or EOF).
         match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
             Ok(StdinEvent::Message(msg)) => {
-                if let Some(t) =
-                    handle_listening_client_msg(id, mic, msg, &session, &mut pre_buffer, &mut last_level)
-                {
+                let mut track = AudioTrack {
+                    session: &session,
+                    pre_buffer: &mut pre_buffer,
+                    last_level: &mut last_level,
+                    last_sample_at: &mut last_sample_at,
+                    got_new_samples: &mut got_new_samples,
+                    total_samples: &mut total_samples,
+                };
+                if let Some(t) = handle_listening_client_msg(id, mic, msg, &mut track) {
                     break t;
                 }
                 // Drain any immediately queued stdin frames without sleeping.
@@ -404,14 +659,7 @@ fn run_dictation(
                 while let Ok(ev) = stdin_rx.try_recv() {
                     match ev {
                         StdinEvent::Message(m) => {
-                            if let Some(t) = handle_listening_client_msg(
-                                id,
-                                mic,
-                                m,
-                                &session,
-                                &mut pre_buffer,
-                                &mut last_level,
-                            ) {
+                            if let Some(t) = handle_listening_client_msg(id, mic, m, &mut track) {
                                 follow_trigger = Some(t);
                                 break;
                             }
@@ -434,16 +682,18 @@ fn run_dictation(
         }
     };
 
-    // Always close the microphone immediately when leaving the listening phase.
-    drop(audio_stream.take());
-
-    match trigger {
+    let no_mic_if_empty = match trigger {
         FinishTrigger::Exit => {
-            reclaim_session(session, &model_path, cached_model);
-            return DictationOutcome::Exit;
+            let deadline = Instant::now() + limits.close_timeout;
+            let _ =
+                close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline);
+            return DictationOutcome::ExitNow;
         }
         FinishTrigger::Cancel => {
-            reclaim_session(session, &model_path, cached_model);
+            let deadline = Instant::now() + limits.close_timeout;
+            if !close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline) {
+                return DictationOutcome::ExitNow;
+            }
             return DictationOutcome::Idle;
         }
         FinishTrigger::NextStart {
@@ -451,7 +701,10 @@ fn run_dictation(
             model: next_model,
             mic: next_mic,
         } => {
-            reclaim_session(session, &model_path, cached_model);
+            let deadline = Instant::now() + limits.close_timeout;
+            if !close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline) {
+                return DictationOutcome::ExitNow;
+            }
             return DictationOutcome::NextStart {
                 id: next_id,
                 model: next_model,
@@ -459,7 +712,6 @@ fn run_dictation(
             };
         }
         FinishTrigger::SilenceNoSpeech => {
-            reclaim_session(session, &model_path, cached_model);
             if !send_frame(
                 out,
                 &HelperMessage::Done {
@@ -467,11 +719,78 @@ fn run_dictation(
                     text: String::new(),
                 },
             ) {
-                return DictationOutcome::Exit;
+                return DictationOutcome::ExitNow;
+            }
+            let deadline = Instant::now() + limits.close_timeout;
+            if !close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline) {
+                return DictationOutcome::ExitNow;
             }
             return DictationOutcome::Idle;
         }
-        FinishTrigger::Finish | FinishTrigger::None => {}
+        FinishTrigger::ModelTimeout => {
+            let _ = send_frame(
+                out,
+                &HelperMessage::Error {
+                    id,
+                    code: ErrorCode::Failed,
+                },
+            );
+            let deadline = Instant::now() + limits.close_timeout;
+            if !close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline) {
+                return DictationOutcome::ExitNow;
+            }
+            return DictationOutcome::Idle;
+        }
+        FinishTrigger::ModelError(code) => {
+            let _ = send_frame(out, &HelperMessage::Error { id, code });
+            let deadline = Instant::now() + limits.close_timeout;
+            if !close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline) {
+                return DictationOutcome::ExitNow;
+            }
+            return DictationOutcome::Idle;
+        }
+        FinishTrigger::NoAudioOrDeviceLost => {
+            let has_text_or_speech =
+                last_heard || !last_fixed.trim().is_empty() || !last_open.trim().is_empty();
+            if !has_text_or_speech {
+                let _ = send_frame(
+                    out,
+                    &HelperMessage::Error {
+                        id,
+                        code: ErrorCode::NoMicrophone,
+                    },
+                );
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(
+                    audio_stream,
+                    session,
+                    &model_path,
+                    model_slot,
+                    deadline,
+                ) {
+                    return DictationOutcome::ExitNow;
+                }
+                return DictationOutcome::Idle;
+            }
+            true
+        }
+        FinishTrigger::Finish | FinishTrigger::None => false,
+    };
+
+    // Drain any samples recorded up to the moment of `finish` (until channel closes, max 300 ms).
+    if let Some(stream) = audio_stream.as_mut() {
+        stream.request_finish();
+        let drain_deadline = Instant::now() + limits.finish_drain_timeout;
+        while let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) {
+            match stream.rx.recv_timeout(rem) {
+                Ok(AudioChunk::Samples(samples)) => {
+                    push_audio_samples(&samples, &session, &mut pre_buffer, &mut last_level);
+                }
+                Ok(AudioChunk::DeviceLost)
+                | Err(RecvTimeoutError::Disconnected)
+                | Err(RecvTimeoutError::Timeout) => break,
+            }
+        }
     }
 
     // Finishing / converting phase.
@@ -483,36 +802,20 @@ fn run_dictation(
             text: preview,
         },
     ) {
-        reclaim_session(session, &model_path, cached_model);
-        return DictationOutcome::Exit;
+        let deadline = Instant::now() + limits.close_timeout;
+        let _ = close_resources_bounded(audio_stream, session, &model_path, model_slot, deadline);
+        return DictationOutcome::ExitNow;
     }
 
-    // If the model was still loading when finish arrived, wait for it while watching cancel/EOF.
-    if session.is_none()
-        && let Some(rx) = model_rx.take()
-    {
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(recognizer)) => {
-                    let s = Session::new(recognizer);
-                    if !pre_buffer.is_empty() {
-                        s.push(&pre_buffer);
-                        pre_buffer.clear();
-                    }
-                    session = Some(s);
-                    break;
-                }
-                Ok(Err(err)) => {
-                    let _ = send_frame(
-                        out,
-                        &HelperMessage::Error {
-                            id,
-                            code: map_speech_open_error(&err),
-                        },
-                    );
-                    return DictationOutcome::Idle;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
+    // If the model was still loading when finish arrived, wait while watching cancel/EOF/20 s cap.
+    while session.is_none() {
+        match poll_model_slot(model_slot, &model_path, &mut pre_buffer) {
+            Ok(Some(s)) => {
+                session = Some(s);
+                break;
+            }
+            Ok(None) => {
+                if ready_at.elapsed() >= limits.model_load_timeout {
                     let _ = send_frame(
                         out,
                         &HelperMessage::Error {
@@ -520,32 +823,57 @@ fn run_dictation(
                             code: ErrorCode::Failed,
                         },
                     );
+                    let deadline = Instant::now() + limits.close_timeout;
+                    if !close_resources_bounded(
+                        audio_stream,
+                        None,
+                        &model_path,
+                        model_slot,
+                        deadline,
+                    ) {
+                        return DictationOutcome::ExitNow;
+                    }
                     return DictationOutcome::Idle;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
-
-            match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
-                Ok(StdinEvent::Message(ClientMessage::Cancel { id: cid })) if cid == id => {
-                    return DictationOutcome::Idle;
+            Err(code) => {
+                let _ = send_frame(out, &HelperMessage::Error { id, code });
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                    return DictationOutcome::ExitNow;
                 }
-                Ok(StdinEvent::Message(ClientMessage::Start {
+                return DictationOutcome::Idle;
+            }
+        }
+
+        match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
+            Ok(StdinEvent::Message(ClientMessage::Cancel { id: cid })) if cid == id => {
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                    return DictationOutcome::ExitNow;
+                }
+                return DictationOutcome::Idle;
+            }
+            Ok(StdinEvent::Message(ClientMessage::Start {
+                id: nid,
+                model: nm,
+                mic: nmic,
+            })) if nid > id => {
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                    return DictationOutcome::ExitNow;
+                }
+                return DictationOutcome::NextStart {
                     id: nid,
                     model: nm,
                     mic: nmic,
-                })) if nid > id => {
-                    return DictationOutcome::NextStart {
-                        id: nid,
-                        model: nm,
-                        mic: nmic,
-                    };
-                }
-                Ok(StdinEvent::Eof | StdinEvent::ProtocolError)
-                | Err(RecvTimeoutError::Disconnected) => {
-                    return DictationOutcome::Exit;
-                }
-                _ => {}
+                };
             }
+            Ok(StdinEvent::Eof | StdinEvent::ProtocolError)
+            | Err(RecvTimeoutError::Disconnected) => {
+                return DictationOutcome::ExitNow;
+            }
+            _ => {}
         }
     }
 
@@ -560,18 +888,81 @@ fn run_dictation(
         return DictationOutcome::Idle;
     };
 
-    let finish_res = sess.finish();
-    let recognizer = sess.into_recognizer();
-    *cached_model = Some(CachedModel {
-        path: model_path,
-        recognizer,
-    });
+    // Run `sess.finish()` on a worker thread so stdin Cancel / NextStart / EOF is observed
+    // immediately without blocking the main loop.
+    let (finish_tx, finish_rx) = mpsc::sync_channel(1);
+    let _ = thread::Builder::new()
+        .name("keytao-voice-finish".into())
+        .spawn(move || {
+            let res = sess.finish();
+            let rec = sess.into_recognizer();
+            let _ = finish_tx.send((res, rec));
+        });
 
-    // Check whether cancel / EOF / newer start arrived while `finish()` ran.
+    let finish_hard_deadline = Instant::now() + Duration::from_secs(30);
+    let finish_res = loop {
+        match finish_rx.try_recv() {
+            Ok((res, recognizer)) => {
+                *model_slot = ModelSlot::Ready(CachedModel {
+                    path: model_path.clone(),
+                    recognizer,
+                });
+                break Some(res);
+            }
+            Err(TryRecvError::Disconnected) => break None,
+            Err(TryRecvError::Empty) => {}
+        }
+
+        if Instant::now() >= finish_hard_deadline {
+            return DictationOutcome::ExitNow;
+        }
+
+        match stdin_rx.recv_timeout(LOOP_POLL_STEP) {
+            Ok(StdinEvent::Message(ClientMessage::Cancel { id: cid })) if cid == id => {
+                return finish_cancelled_converting(
+                    audio_stream,
+                    finish_rx,
+                    &model_path,
+                    model_slot,
+                    limits.close_timeout,
+                    DictationOutcome::Idle,
+                );
+            }
+            Ok(StdinEvent::Message(ClientMessage::Start {
+                id: nid,
+                model: nm,
+                mic: nmic,
+            })) if nid > id => {
+                return finish_cancelled_converting(
+                    audio_stream,
+                    finish_rx,
+                    &model_path,
+                    model_slot,
+                    limits.close_timeout,
+                    DictationOutcome::NextStart {
+                        id: nid,
+                        model: nm,
+                        mic: nmic,
+                    },
+                );
+            }
+            Ok(StdinEvent::Eof | StdinEvent::ProtocolError)
+            | Err(RecvTimeoutError::Disconnected) => {
+                return DictationOutcome::ExitNow;
+            }
+            Ok(StdinEvent::Message(_)) | Err(RecvTimeoutError::Timeout) => {}
+        }
+    };
+
+    // Check whether cancel / EOF / newer start arrived right as `finish()` returned.
     while let Ok(ev) = stdin_rx.try_recv() {
         match ev {
-            StdinEvent::Eof | StdinEvent::ProtocolError => return DictationOutcome::Exit,
+            StdinEvent::Eof | StdinEvent::ProtocolError => return DictationOutcome::ExitNow,
             StdinEvent::Message(ClientMessage::Cancel { id: cid }) if cid == id => {
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                    return DictationOutcome::ExitNow;
+                }
                 return DictationOutcome::Idle;
             }
             StdinEvent::Message(ClientMessage::Start {
@@ -579,6 +970,10 @@ fn run_dictation(
                 model: nm,
                 mic: nmic,
             }) if nid > id => {
+                let deadline = Instant::now() + limits.close_timeout;
+                if !close_resources_bounded(audio_stream, None, &model_path, model_slot, deadline) {
+                    return DictationOutcome::ExitNow;
+                }
                 return DictationOutcome::NextStart {
                     id: nid,
                     model: nm,
@@ -589,27 +984,123 @@ fn run_dictation(
         }
     }
 
-    match finish_res {
-        Ok(text) => {
-            if !send_frame(out, &HelperMessage::Done { id, text }) {
-                return DictationOutcome::Exit;
+    // Send `done` (or `error`) FIRST, then ensure microphone is closed within 500 ms or exit.
+    let send_ok = match finish_res {
+        Some(Ok(text)) => {
+            if no_mic_if_empty && text.trim().is_empty() {
+                send_frame(
+                    out,
+                    &HelperMessage::Error {
+                        id,
+                        code: ErrorCode::NoMicrophone,
+                    },
+                )
+            } else {
+                send_frame(out, &HelperMessage::Done { id, text })
             }
         }
-        Err(SpeechError::Cancelled) => {}
-        Err(_) => {
-            if !send_frame(
-                out,
-                &HelperMessage::Error {
-                    id,
-                    code: ErrorCode::Failed,
-                },
-            ) {
-                return DictationOutcome::Exit;
-            }
-        }
+        Some(Err(SpeechError::Cancelled)) => true,
+        Some(Err(_)) | None => send_frame(
+            out,
+            &HelperMessage::Error {
+                id,
+                code: ErrorCode::Failed,
+            },
+        ),
+    };
+    if !send_ok {
+        return DictationOutcome::ExitNow;
+    }
+
+    if let Some(stream) = audio_stream.take()
+        && !stream.close(limits.close_timeout)
+    {
+        return DictationOutcome::ExitNow;
     }
 
     DictationOutcome::Idle
+}
+
+fn finish_cancelled_converting(
+    mut audio_stream: Option<AudioStream>,
+    finish_rx: Receiver<(Result<String, SpeechError>, Recognizer)>,
+    model_path: &Path,
+    model_slot: &mut ModelSlot,
+    close_timeout: Duration,
+    on_clean: DictationOutcome,
+) -> DictationOutcome {
+    let deadline = Instant::now() + close_timeout;
+    if let Some(stream) = audio_stream.take() {
+        stream.request_cancel();
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return DictationOutcome::ExitNow;
+        };
+        if !stream.close(rem) {
+            return DictationOutcome::ExitNow;
+        }
+    }
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return DictationOutcome::ExitNow;
+    };
+    match finish_rx.recv_timeout(rem) {
+        Ok((_, recognizer)) => {
+            *model_slot = ModelSlot::Ready(CachedModel {
+                path: model_path.to_path_buf(),
+                recognizer,
+            });
+            on_clean
+        }
+        Err(_) => DictationOutcome::ExitNow,
+    }
+}
+
+fn close_resources_bounded(
+    mut audio_stream: Option<AudioStream>,
+    session: Option<Session>,
+    model_path: &Path,
+    model_slot: &mut ModelSlot,
+    deadline: Instant,
+) -> bool {
+    if let Some(stream) = audio_stream.as_ref() {
+        stream.request_cancel();
+    }
+    let reclaim_rx = session.map(|sess| {
+        sess.cancel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = thread::Builder::new()
+            .name("keytao-voice-reclaim".into())
+            .spawn(move || {
+                let rec = sess.into_recognizer();
+                let _ = tx.send(rec);
+            });
+        rx
+    });
+
+    if let Some(stream) = audio_stream.take() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if !stream.close(rem) {
+            return false;
+        }
+    }
+
+    if let Some(rx) = reclaim_rx {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        match rx.recv_timeout(rem) {
+            Ok(recognizer) => {
+                *model_slot = ModelSlot::Ready(CachedModel {
+                    path: model_path.to_path_buf(),
+                    recognizer,
+                });
+            }
+            Err(_) => return false,
+        }
+    }
+
+    true
 }
 
 fn push_audio_samples(
@@ -637,14 +1128,12 @@ fn handle_listening_client_msg(
     id: u64,
     mic: bool,
     msg: ClientMessage,
-    session: &Option<Session>,
-    pre_buffer: &mut Vec<i16>,
-    last_level: &mut f32,
+    track: &mut AudioTrack<'_>,
 ) -> Option<FinishTrigger> {
     match msg {
         ClientMessage::Audio(samples) => {
             if !mic {
-                push_audio_samples(&samples, session, pre_buffer, last_level);
+                track.ingest(&samples);
             }
             None
         }
@@ -663,17 +1152,195 @@ fn handle_listening_client_msg(
     }
 }
 
-fn reclaim_session(
-    session: Option<Session>,
-    model_path: &Path,
-    cached_model: &mut Option<CachedModel>,
-) {
-    if let Some(sess) = session {
-        sess.cancel();
-        let recognizer = sess.into_recognizer();
-        *cached_model = Some(CachedModel {
-            path: model_path.to_path_buf(),
-            recognizer,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keytao_voice::read_helper_frame;
+    use std::io::Cursor;
+
+    fn decode_all_frames(buf: &[u8]) -> Vec<HelperMessage> {
+        let mut cursor = Cursor::new(buf);
+        let mut out = Vec::new();
+        while let Ok(Some(msg)) = read_helper_frame(&mut cursor) {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[test]
+    fn model_not_loaded_timeout_emits_error_failed() {
+        let model_path = PathBuf::from("/fake/stuck-model.gguf");
+        // Keep sender alive so the model load never completes.
+        let (_model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
         });
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        // Feed audio samples periodically so the 3 s no-audio timeout does not trigger first.
+        let feeder = thread::spawn(move || {
+            for _ in 0..20 {
+                if stdin_tx
+                    .send(StdinEvent::Message(ClientMessage::Audio(vec![100i16; 320])))
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut out = Vec::new();
+        let limits = DictationLimits {
+            model_load_timeout: Duration::from_millis(120),
+            no_audio_timeout: Duration::from_secs(3),
+            ..DictationLimits::default()
+        };
+
+        let outcome = run_dictation(
+            1,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            limits,
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        drop(stdin_rx);
+        let _ = feeder.join();
+
+        let frames = decode_all_frames(&out);
+        assert!(matches!(frames.first(), Some(HelperMessage::Ready { id: 1 })));
+        assert!(matches!(
+            frames.last(),
+            Some(HelperMessage::Error {
+                id: 1,
+                code: ErrorCode::Failed
+            })
+        ));
+    }
+
+    #[test]
+    fn no_audio_sends_zero_updates_and_errors_no_microphone() {
+        let model_path = PathBuf::from("/fake/no-audio-model.gguf");
+        let (_model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
+        });
+
+        let (_stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let mut out = Vec::new();
+        let limits = DictationLimits {
+            no_audio_timeout: Duration::from_millis(500),
+            model_load_timeout: Duration::from_secs(20),
+            ..DictationLimits::default()
+        };
+
+        let outcome = run_dictation(
+            2,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            limits,
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+
+        let frames = decode_all_frames(&out);
+        assert_eq!(
+            frames,
+            vec![
+                HelperMessage::Ready { id: 2 },
+                HelperMessage::Error {
+                    id: 2,
+                    code: ErrorCode::NoMicrophone,
+                },
+            ],
+            "must emit zero Update frames when no audio arrives"
+        );
+    }
+
+    #[test]
+    fn quick_cancel_and_restart_reuses_running_model_load() {
+        let model_path = PathBuf::from("/fake/shared-load.gguf");
+        let (_model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        stdin_tx
+            .send(StdinEvent::Message(ClientMessage::Cancel { id: 1 }))
+            .unwrap();
+
+        let mut out = Vec::new();
+        let outcome = run_dictation(
+            1,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            DictationLimits::default(),
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        // The single running load must still be in `model_slot` for the next Start to reuse.
+        assert!(
+            matches!(&model_slot, ModelSlot::Loading(l) if l.path == model_path),
+            "running model load must be preserved across quick cancel"
+        );
+    }
+
+    #[test]
+    fn max_dictation_cap_triggers_converting() {
+        let model_path = PathBuf::from("/fake/max-dur.gguf");
+        let (model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        // Push samples exceeding the configured max_dictation_samples cap, then drop model_tx
+        // so converting terminates cleanly once triggered.
+        let feeder = thread::spawn(move || {
+            let _ = stdin_tx.send(StdinEvent::Message(ClientMessage::Audio(vec![100i16; 640])));
+            thread::sleep(Duration::from_millis(60));
+            drop(model_tx);
+        });
+
+        let mut out = Vec::new();
+        let limits = DictationLimits {
+            max_dictation_samples: 640,
+            ..DictationLimits::default()
+        };
+
+        let _ = run_dictation(
+            3,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            limits,
+        );
+        let _ = feeder.join();
+
+        let frames = decode_all_frames(&out);
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, HelperMessage::Converting { id: 3, .. })),
+            "hitting max_dictation_samples must enter Converting like after a pause, got {frames:?}"
+        );
     }
 }
