@@ -165,10 +165,19 @@ impl WlrootsFieldSnapshot {
         {
             return false;
         }
+        let within_popup_grace = || {
+            last_popup_transition
+                .is_some_and(|t| now.saturating_duration_since(t) <= WLROOTS_POPUP_GRACE)
+        };
         match (&self.surrounding, new_surrounding) {
-            (Some(before), Some(after)) => before == after,
-            (None, None) => last_popup_transition
-                .is_some_and(|t| now.saturating_duration_since(t) <= WLROOTS_POPUP_GRACE),
+            (Some(before), Some(after)) if before == after => {
+                if before.0.is_empty() {
+                    within_popup_grace()
+                } else {
+                    true
+                }
+            }
+            (None, None) => within_popup_grace(),
             _ => false,
         }
     }
@@ -1892,5 +1901,72 @@ mod tests {
 
         // Focus into another field forwards on_focus_in cleanly.
         assert!(!x11.on_focus_in(f2, &voice));
+    }
+
+    #[test]
+    fn two_empty_fields_cancel_without_popup_grace_and_continue_with_it() {
+        let voice = FakeVoice::available();
+        let mut wl = WlrootsVoiceState::new();
+        let t0 = Instant::now();
+
+        // Activate Window A's empty input field: surrounding ("", 0, 0).
+        wl.on_activate();
+        wl.on_surrounding_text(String::new(), 0, 0);
+        wl.on_content_type(0, 0);
+        wl.on_done(t0, &voice);
+        let epoch_a = wl.field_epoch;
+
+        // Switch focus to Window B's empty input field within 180 ms (NO popup transition):
+        // empty ("", 0, 0) says as little as None -> MUST cancel and rotate field_epoch!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(20), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text(String::new(), 0, 0);
+        wl.on_content_type(0, 0);
+        let eff_switch = wl.on_done(t0 + Duration::from_millis(60), &voice);
+        assert!(
+            !eff_switch.continued_field,
+            "switching between two empty fields without a popup transition must not continue dictation"
+        );
+        assert!(eff_switch.voice_ended);
+        assert_ne!(wl.field_epoch, epoch_a);
+
+        // Same empty field when deactivate+activate happens inside one done (no popup transition): MUST cancel!
+        let epoch_b = wl.field_epoch;
+        wl.on_deactivate();
+        wl.on_activate();
+        wl.on_surrounding_text(String::new(), 0, 0);
+        wl.on_content_type(0, 0);
+        let eff_single_done = wl.on_done(t0 + Duration::from_millis(120), &voice);
+        assert!(!eff_single_done.continued_field);
+        assert!(eff_single_done.voice_ended);
+        assert_ne!(wl.field_epoch, epoch_b);
+
+        // Own popup transition within WLROOTS_POPUP_GRACE on an empty field -> CONTINUES!
+        let epoch_c = wl.field_epoch;
+        wl.note_popup_mapped(t0 + Duration::from_millis(150));
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(170), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text(String::new(), 0, 0);
+        wl.on_content_type(0, 0);
+        let eff_popup = wl.on_done(t0 + Duration::from_millis(200), &voice);
+        assert!(
+            eff_popup.continued_field,
+            "own popup transition within WLROOTS_POPUP_GRACE must continue empty field"
+        );
+        assert!(!eff_popup.voice_ended);
+        assert_eq!(wl.field_epoch, epoch_c);
+
+        // Expired popup transition (> 300 ms ago) on an empty field -> CANCELS!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(600), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text(String::new(), 0, 0);
+        wl.on_content_type(0, 0);
+        let eff_expired = wl.on_done(t0 + Duration::from_millis(620), &voice);
+        assert!(!eff_expired.continued_field);
+        assert!(eff_expired.voice_ended);
+        assert_ne!(wl.field_epoch, epoch_c);
     }
 }

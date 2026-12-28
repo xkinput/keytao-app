@@ -8669,7 +8669,9 @@ mod tests {
 
     #[test]
     fn panel_renderer_renders_voice_bar_and_wayland_voice_bar_with_scaled_buttons() {
-        let source = load_font().expect("system font required for Linux panel renderer test");
+        let Some(source) = load_font() else {
+            return;
+        };
         let mut renderer = PanelRenderer::new_x11(source, true).expect("build X11 PanelRenderer");
         let theme = renderer.theme_resolver.current();
         let no_model = crate::voice::VoiceBarFrame {
