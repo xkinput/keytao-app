@@ -77,7 +77,7 @@ internal class KeytaoSpeechConnection(
         var lastPartialText: String = ""
         var readyReceived: Boolean = false
         var startDispatched: Boolean = false
-        var stopPending: Boolean = false
+        var stopRequested: Boolean = false
         var retriedAfterBindRace: Boolean = false
         var finished: Boolean = false
     }
@@ -130,28 +130,20 @@ internal class KeytaoSpeechConnection(
 
     fun stopSession(sessionId: Long) {
         val session = activeSession?.takeIf { it.id == sessionId && !it.finished } ?: return
-        when (bindingState) {
-            BindingState.CONNECTED -> {
-                if (session.startDispatched) {
-                    if (!transport.sendStop(currentBindingId, sessionId)) {
-                        handleDisconnected(currentBindingId)
-                    }
-                } else {
-                    session.stopPending = true
-                }
+        if (session.stopRequested) return
+        session.stopRequested = true
+        if (!session.startDispatched) {
+            // Stopped before MSG_START was sent: send nothing at all and end cleanly.
+            finishAfterProcessDeath(session)
+            scheduleIdleUnbind()
+            return
+        }
+        if (bindingState == BindingState.CONNECTED && currentBindingId != 0L) {
+            if (!transport.sendStop(currentBindingId, sessionId)) {
+                handleDisconnected(currentBindingId)
             }
-            BindingState.BINDING -> {
-                // Stopped before the remote process finished binding; end cleanly without audio.
-                session.finished = true
-                activeSession = null
-                scheduleIdleUnbind()
-                session.listener.onError(SpeechRecognizer.ERROR_NO_MATCH)
-            }
-            BindingState.DISCONNECTED, BindingState.UNBINDING -> {
-                session.finished = true
-                activeSession = null
-                session.listener.onError(SpeechRecognizer.ERROR_NO_MATCH)
-            }
+        } else {
+            finishAfterProcessDeath(session)
         }
     }
 
@@ -210,6 +202,7 @@ internal class KeytaoSpeechConnection(
     }
 
     private fun dispatchStartOrRetry(session: ClientSession) {
+        if (session.finished || session.stopRequested) return
         val bindingId = currentBindingId
         if (bindingId == 0L || bindingState != BindingState.CONNECTED) {
             beginBind(session)
@@ -218,19 +211,13 @@ internal class KeytaoSpeechConnection(
         val sent = transport.sendStart(bindingId, session.id, session.model, session.testAudioPath)
         if (sent) {
             session.startDispatched = true
-            if (session.stopPending) {
-                session.stopPending = false
-                if (!transport.sendStop(bindingId, session.id)) {
-                    handleDisconnected(bindingId)
-                }
-            }
             return
         }
         // The bound process died before accepting MSG_START (e.g. start-during-unbinding race).
         currentBindingId = 0L
         bindingState = BindingState.DISCONNECTED
         transport.unbind(bindingId)
-        if (!session.retriedAfterBindRace) {
+        if (!session.stopRequested && !session.retriedAfterBindRace) {
             session.retriedAfterBindRace = true
             session.startDispatched = false
             beginBind(session)
@@ -243,7 +230,7 @@ internal class KeytaoSpeechConnection(
         if (bindingId != currentBindingId || bindingState != BindingState.BINDING) return
         bindingState = BindingState.CONNECTED
         val session = activeSession
-        if (session != null && !session.finished && !session.startDispatched) {
+        if (session != null && !session.finished && !session.startDispatched && !session.stopRequested) {
             dispatchStartOrRetry(session)
         } else if (session == null) {
             scheduleIdleUnbind()
@@ -260,7 +247,7 @@ internal class KeytaoSpeechConnection(
 
         val session = activeSession
         if (session != null && !session.finished) {
-            if (!session.readyReceived && !session.retriedAfterBindRace) {
+            if (!session.stopRequested && !session.readyReceived && !session.retriedAfterBindRace) {
                 session.retriedAfterBindRace = true
                 session.startDispatched = false
                 beginBind(session)

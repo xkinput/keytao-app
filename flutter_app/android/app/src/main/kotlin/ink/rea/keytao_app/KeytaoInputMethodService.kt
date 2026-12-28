@@ -1,11 +1,14 @@
 package ink.rea.keytao_app
 
 import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -43,6 +46,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.inputmethod.EditorInfoCompat
@@ -77,6 +81,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var voiceEditorInfo: EditorInfo? = null
     private var voiceRecognitionAvailable = false
     private var voiceNoSpeechTimeoutRunnable: Runnable? = null
+    private var voiceScreenOffReceiver: BroadcastReceiver? = null
     private val candidateExecutor = Executors.newSingleThreadExecutor()
     private val aiExecutor = Executors.newSingleThreadExecutor()
     private var aiSelectionStart = -1
@@ -4265,7 +4270,34 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
     }
 
+    private fun registerVoiceScreenOffReceiver() {
+        if (voiceScreenOffReceiver != null || serviceDestroyed) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF && voiceInput.state == KeytaoVoiceInput.State.RECORDING) {
+                    cancelVoiceInput()
+                }
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            voiceScreenOffReceiver = receiver
+        }
+    }
+
+    private fun unregisterVoiceScreenOffReceiver() {
+        val receiver = voiceScreenOffReceiver ?: return
+        voiceScreenOffReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+
     private fun cancelVoiceInput() {
+        unregisterVoiceScreenOffReceiver()
         cancelVoiceNoSpeechTimeout()
         // Clear the captured connection, never a different editor that now has focus.
         val connection = voiceInputConnection?.takeIf {
@@ -4302,6 +4334,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onVoiceInputStopRequested() {
         if (voiceInput.state != KeytaoVoiceInput.State.RECORDING) return
+        unregisterVoiceScreenOffReceiver()
         cancelVoiceNoSpeechTimeout()
         voiceInput.transcribe()
         refreshVoiceInput()
@@ -4337,6 +4370,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         voiceInputConnection = connection
         voiceEditorInfo = currentInputEditorInfo
         val token = voiceInput.start(connection)
+        registerVoiceScreenOffReceiver()
         refreshVoiceInput()
         try {
             val recognizer = KeytaoVoiceSupport.createRecognizer(this)
@@ -4360,6 +4394,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 }
                 override fun onBufferReceived(buffer: ByteArray?) = voiceInput.runIfCurrent(token) { }
                 override fun onEndOfSpeech() = voiceInput.runIfCurrent(token) {
+                    unregisterVoiceScreenOffReceiver()
                     cancelVoiceNoSpeechTimeout()
                     voiceInput.transcribe()
                     refreshVoiceInput()
