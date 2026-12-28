@@ -24,7 +24,7 @@ mod win_job {
     unsafe impl Send for JobGuard {}
 
     impl JobGuard {
-        pub fn attach_child(child: &Child) -> io::Result<Self> {
+        pub fn create() -> io::Result<Self> {
             // SAFETY: Creating an unnamed job object with null security attributes and name
             // has no pointer preconditions.
             let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
@@ -45,13 +45,15 @@ mod win_job {
             }
             .map_err(|e| io::Error::other(format!("SetInformationJobObject failed: {e}")))?;
 
-            let proc_handle = HANDLE(child.as_raw_handle());
-            // SAFETY: `guard.0` is a valid job object handle and `proc_handle` is the live
-            // process handle owned by `child`.
-            unsafe { AssignProcessToJobObject(guard.0, proc_handle) }
-                .map_err(|e| io::Error::other(format!("AssignProcessToJobObject failed: {e}")))?;
-
             Ok(guard)
+        }
+
+        pub fn assign(&self, child: &Child) -> io::Result<()> {
+            let proc_handle = HANDLE(child.as_raw_handle());
+            // SAFETY: `self.0` is a valid job object handle and `proc_handle` is the live
+            // process handle owned by `child`.
+            unsafe { AssignProcessToJobObject(self.0, proc_handle) }
+                .map_err(|e| io::Error::other(format!("AssignProcessToJobObject failed: {e}")))
         }
 
         pub fn terminate(&self) {
@@ -71,11 +73,21 @@ mod win_job {
 pub struct SpawnedChild {
     child: Child,
     #[cfg(windows)]
-    job: Option<win_job::JobGuard>,
+    job: win_job::JobGuard,
 }
 
 impl SpawnedChild {
     pub fn spawn(spec: &HelperSpec) -> io::Result<(Self, ChildStdin, ChildStdout)> {
+        if !spec.program.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "helper program path must be absolute",
+            ));
+        }
+
+        #[cfg(windows)]
+        let job = win_job::JobGuard::create()?;
+
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .stdin(Stdio::piped())
@@ -90,6 +102,14 @@ impl SpawnedChild {
         }
 
         let mut child = cmd.spawn()?;
+
+        #[cfg(windows)]
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+
         let stdin = child
             .stdin
             .take()
@@ -98,9 +118,6 @@ impl SpawnedChild {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("helper stdout pipe unavailable"))?;
-
-        #[cfg(windows)]
-        let job = win_job::JobGuard::attach_child(&child).ok();
 
         Ok((
             Self {
@@ -119,9 +136,7 @@ impl SpawnedChild {
 
     pub fn kill(&mut self) {
         #[cfg(windows)]
-        if let Some(ref job) = self.job {
-            job.terminate();
-        }
+        self.job.terminate();
         let _ = self.child.kill();
     }
 
