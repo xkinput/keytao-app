@@ -126,7 +126,14 @@ let descriptors = (CTFontManagerCreateFontDescriptorsFromURL(iconFontURL as CFUR
 expect(descriptors.isEmpty, false, "keytao_icons.ttf loads font descriptor")
 if let descriptor = descriptors.first {
     let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
-    for (label, scalar) in [("☑", 0x2611), ("✂", 0x2702), ("❐", 0x2750), ("▣", 0x25A3)] {
+    for (label, scalar) in [
+        ("☑", 0x2611),
+        ("✂", 0x2702),
+        ("❐", 0x2750),
+        ("▣", 0x25A3),
+        ("alphabet-chinese", 0xF8C5),
+        ("alphabet-latin", 0xF1E1),
+    ] {
         var char = UniChar(scalar)
         var glyph: CGGlyph = 0
         let mapped = CTFontGetGlyphsForCharacters(ctFont, &char, &glyph, 1)

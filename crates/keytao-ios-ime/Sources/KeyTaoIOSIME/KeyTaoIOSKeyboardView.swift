@@ -92,6 +92,8 @@ private enum KeyTaoPanelItemStyle {
 private enum KeyTaoToolbarIcon {
     case ai
     case function
+    case languageChinese
+    case languageLatin
     case selection
     case clipboard
     case emoji
@@ -5312,16 +5314,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         let color = (selected ? toolbar.selectedForeground : toolbar.foreground).uiColor
         if let icon = item.action.icon {
             drawToolbarIcon(icon, in: rect, color: color)
-        } else if isIconSizedCharacterToolbarAction(item.action) {
-            let scale = min(rect.width / 44, rect.height / 38)
-            let size = max(12, min(20, 18 * scale))
-            drawText(
-                item.action.label,
-                in: rect,
-                color: color,
-                font: themedFont(size: size, weight: .semiBold),
-                alignment: .center
-            )
         } else {
             drawText(
                 item.action.label,
@@ -5390,12 +5382,6 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func isAccentToolbar(_ action: ToolbarAction) -> Bool {
         action.command != Self.emojiSearchFieldCommand
-    }
-
-    private func isIconSizedCharacterToolbarAction(_ action: ToolbarAction) -> Bool {
-        action.icon == nil
-            && (action.secondaryLabel?.isEmpty ?? true)
-            && (action.id == "language" || (action.command.type == KeyTaoCommandType.mode && action.label.count == 1))
     }
 
     static let iconFont: UIFont? = {
@@ -5481,6 +5467,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func drawToolbarIcon(_ icon: KeyTaoToolbarIcon, in rect: CGRect, color: UIColor) {
         let glyph: String
+        let fallback: String
         switch icon {
         case .ai:
             let size = min(20, rect.width - 8, rect.height - 6)
@@ -5491,23 +5478,25 @@ final class KeyTaoIOSKeyboardView: UIView {
                 loadingPhase: aiSparklePhase()
             )
             return
-        case .function: glyph = "\u{edba}"
-        case .selection: glyph = "\u{ee6d}"
-        case .clipboard: glyph = "\u{ea6f}"
-        case .emoji: glyph = "\u{eaf7}"
+        case .function: (glyph, fallback) = ("\u{edba}", "•")
+        case .languageChinese: (glyph, fallback) = ("\u{f8c5}", "中")
+        case .languageLatin: (glyph, fallback) = ("\u{f1e1}", "英")
+        case .selection: (glyph, fallback) = ("\u{ee6d}", "•")
+        case .clipboard: (glyph, fallback) = ("\u{ea6f}", "•")
+        case .emoji: (glyph, fallback) = ("\u{eaf7}", "•")
         case .layout:
             switch layoutPresentation.displayedMode {
-            case .oneHanded: glyph = layoutPresentation.side == .left ? "\u{eada}" : "\u{ead9}"
-            case .split: glyph = "\u{ead4}"
-            case .full: glyph = "\u{ebd6}"
+            case .oneHanded: (glyph, fallback) = (layoutPresentation.side == .left ? "\u{eada}" : "\u{ead9}", "•")
+            case .split: (glyph, fallback) = ("\u{ead4}", "•")
+            case .full: (glyph, fallback) = ("\u{ebd6}", "•")
             }
-        case .back: glyph = "\u{ea19}"
-        case .previousPage: glyph = "\u{ea60}"
-        case .nextPage: glyph = "\u{ea61}"
-        case .edit: glyph = "\u{ea98}"
-        case .settings: glyph = "\u{eb20}"
+        case .back: (glyph, fallback) = ("\u{ea19}", "•")
+        case .previousPage: (glyph, fallback) = ("\u{ea60}", "•")
+        case .nextPage: (glyph, fallback) = ("\u{ea61}", "•")
+        case .edit: (glyph, fallback) = ("\u{ea98}", "•")
+        case .settings: (glyph, fallback) = ("\u{eb20}", "•")
         }
-        drawIcon(glyph, in: rect, color: color, size: max(14, min(23, rect.width - 12, rect.height - 8)), fallback: "•")
+        drawIcon(glyph, in: rect, color: color, size: max(14, min(23, rect.width - 12, rect.height - 8)), fallback: fallback)
     }
 
     private func drawLogo(in rect: CGRect) {
@@ -5611,6 +5600,14 @@ final class KeyTaoIOSKeyboardView: UIView {
         switch command {
         case KeyTaoCommandType.keyboardPicker: symbol = "\u{eb54}"
         case KeyTaoCommandType.dismissKeyboard: symbol = "\u{ea5f}"
+        case KeyTaoCommandType.mode where key.icon != "label"
+            && (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            switch actionForMode(key).value {
+            case "chinese": symbol = "\u{f8c5}"
+            case "ascii": symbol = "\u{f1e1}"
+            default: symbol = isEnglishMode ? "\u{f1e1}" : "\u{f8c5}"
+            }
         case KeyTaoCommandType.shift where key.icon != "label":
             let filled = key.icon == "filled" || isShiftKeyHighlighted
             if shiftState == .locked {
@@ -7813,8 +7810,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func toolbarChipWidth(_ action: ToolbarAction, horizontalPadding: CGFloat = 22, minimumWidth: CGFloat? = nil) -> CGFloat {
-        if (action.icon != nil && (action.secondaryLabel?.isEmpty ?? true))
-            || isIconSizedCharacterToolbarAction(action) {
+        if action.icon != nil && (action.secondaryLabel?.isEmpty ?? true) {
             return minimumWidth ?? 46
         }
         let labelWidth = textWidth(action.label, size: labelSize)
@@ -7971,6 +7967,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                 if var builtIn = byID[spec.id] {
                     if !spec.label.isEmpty {
                         builtIn.label = spec.label
+                        if spec.icon == nil, spec.id == "language" {
+                            builtIn.icon = nil
+                        }
                     }
                     if let longPress = spec.longPress {
                         builtIn.longPressCommand = longPress
@@ -7996,17 +7995,23 @@ final class KeyTaoIOSKeyboardView: UIView {
             let label = spec.label.isEmpty ? defaultLabelForToolbarCommand(customAction) : spec.label
             let a11yLabel: String?
             let a11yHint: String?
+            var icon = parseToolbarIcon(spec.icon)
             if customAction.type == KeyTaoCommandType.mode {
                 switch customAction.value {
                 case "chinese":
                     a11yLabel = "中文"
                     a11yHint = nil
+                    if icon == nil, spec.label.isEmpty { icon = .languageChinese }
                 case "ascii":
                     a11yLabel = "英文"
                     a11yHint = nil
+                    if icon == nil, spec.label.isEmpty { icon = .languageLatin }
                 default:
                     a11yLabel = isEnglishMode ? "英文" : "中文"
                     a11yHint = isEnglishMode ? "点按切换到中文" : "点按切换到英文"
+                    if icon == nil, spec.label.isEmpty {
+                        icon = isEnglishMode ? .languageLatin : .languageChinese
+                    }
                 }
             } else {
                 a11yLabel = nil
@@ -8017,7 +8022,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     label: label,
                     command: customAction,
                     selected: isToolbarCommandSelected(customAction),
-                    icon: parseToolbarIcon(spec.icon),
+                    icon: icon,
                     longPressCommand: spec.longPress,
                     id: spec.id,
                     accessibilityLabel: a11yLabel,
@@ -8056,6 +8061,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         switch name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "ai": return .ai
         case "function", "rime": return .function
+        case "language": return isEnglishMode ? .languageLatin : .languageChinese
+        case "alphabet_chinese", "alphabet-chinese", "chinese": return .languageChinese
+        case "alphabet_latin", "alphabet-latin", "latin", "english": return .languageLatin
         case "selection", "editor": return .selection
         case "clipboard": return .clipboard
         case "emoji": return .emoji
@@ -8188,6 +8196,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         ToolbarAction(
             label: isEnglishMode ? "英" : "中",
             command: KeyTaoKeyCommand(type: KeyTaoCommandType.mode, value: nil, fallbackValue: nil),
+            icon: isEnglishMode ? .languageLatin : .languageChinese,
             longPressCommand: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols:last", fallbackValue: nil),
             id: "language",
             accessibilityLabel: isEnglishMode ? "英文" : "中文",
@@ -9794,6 +9803,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             return state.schemaName.isEmpty ? key.label : state.schemaName
         }
         if key.action?.type == KeyTaoCommandType.mode {
+            let own = (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !own.isEmpty { return own }
             return isEnglishMode ? theme.modeHint.englishText : theme.modeHint.chineseText
         }
         if key.action?.type == KeyTaoCommandType.keyboardMode,
