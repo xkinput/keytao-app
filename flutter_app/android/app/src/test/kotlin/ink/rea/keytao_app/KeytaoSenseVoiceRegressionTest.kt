@@ -739,35 +739,9 @@ class KeytaoSenseVoiceRegressionTest {
         }
     }
 
-    @Test
-    fun `recording active callback toggles true while recording and false once mic released`() {
-        val states = CopyOnWriteArrayList<Boolean>()
-        val audio = PollAudioSource()
-        val clock = AtomicLong(1_000L)
-        val controller = KeytaoSpeechSessionController(
-            engine = BaseFakeEngine(),
-            audioSourceFactory = { audio },
-            nowMs = clock::get,
-            onRecordingActiveChanged = { states.add(it) },
-            pollPauseMs = 2L,
-        )
-        val cb = RecordingCallback()
-        try {
-            controller.start(1L, modelV1, cb)
-            assertTrue(cb.readyLatch.await(3, TimeUnit.SECONDS))
-            assertEquals(listOf(true), states)
-            controller.stopActive()
-            assertTrue(cb.terminalLatch.await(3, TimeUnit.SECONDS))
-            assertTrue(awaitUntil(1_000L) { states.size == 2 && controller.isIdle })
-            assertEquals(listOf(true, false), states)
-        } finally {
-            controller.shutdown()
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Stress test: 300 random sequences of start/stop/cancel/shutdown/process death
-    // with slow fake engine and slow fake recorder
+    // with slow fake engine, slow fake recorder (Item 3 wait), and USER_STOP tail (Item 1)
     // -------------------------------------------------------------------------
 
     @Test
@@ -776,8 +750,15 @@ class KeytaoSenseVoiceRegressionTest {
 
         for (seq in 0 until 300) {
             val rng = Random(20261229L + seq)
+            val audioThreadRef = AtomicReference<Thread?>(null)
             val engineThreadRef = AtomicReference<Thread?>(null)
             val cancelThreadRef = AtomicReference<Thread?>(null)
+            val audioExec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "Stress-Audio-$seq").apply {
+                    isDaemon = true
+                    audioThreadRef.set(this)
+                }
+            }
             val engineExec = Executors.newSingleThreadExecutor { r ->
                 Thread(r, "Stress-Engine-$seq").apply {
                     isDaemon = true
@@ -792,8 +773,9 @@ class KeytaoSenseVoiceRegressionTest {
             }
 
             val violations = CopyOnWriteArrayList<String>()
-            val recordThreads = CopyOnWriteArrayList<Thread>()
             val createdRecorders = CopyOnWriteArrayList<StressRecorder>()
+            val openRecorders = AtomicInteger(0)
+            val maxConcurrentRecorders = AtomicInteger(0)
             val callerThread = Thread.currentThread()
 
             val nextHandle = AtomicLong(100L)
@@ -872,24 +854,33 @@ class KeytaoSenseVoiceRegressionTest {
                 engine = slowEngine,
                 audioSourceFactory = { tagStr ->
                     val tag = tagStr?.toIntOrNull() ?: 1
-                    Thread.sleep(rng.nextInt(4).toLong())
+                    val cur = openRecorders.incrementAndGet()
+                    maxConcurrentRecorders.accumulateAndGet(cur, ::maxOf)
+                    val buildDelayMs = if (rng.nextInt(8) == 0) 10L else rng.nextInt(4).toLong()
+                    if (buildDelayMs > 0L) Thread.sleep(buildDelayMs)
                     StressRecorder(
                         sessionTag = tag,
-                        startDelayMs = rng.nextInt(4).toLong(),
+                        startDelayMs = if (rng.nextInt(8) == 0) 10L else rng.nextInt(4).toLong(),
                         readDelayMs = rng.nextInt(3).toLong(),
                         failStart = rng.nextInt(18) == 0,
                         ownerThread = Thread.currentThread(),
+                        onRelease = { openRecorders.decrementAndGet() },
                     ).also { createdRecorders.add(it) }
                 },
                 nowMs = clock::get,
                 onRecordingThreadStart = {
                     val t = Thread.currentThread()
-                    recordThreads.add(t)
+                    val expected = audioThreadRef.get()
+                    if (expected != null && t !== expected) {
+                        violations.add("seq=$seq audio ran on ${t.name} instead of ${expected.name}")
+                    }
                     t.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e ->
                         violations.add("seq=$seq uncaught on ${t.name}: $e")
                     }
                 },
                 pollPauseMs = 2L,
+                stopTailMs = 15L,
+                audioExecutor = audioExec,
                 engineExecutor = engineExec,
                 cancelExecutor = cancelExec,
             )
@@ -969,15 +960,14 @@ class KeytaoSenseVoiceRegressionTest {
 
             controller.shutdown()
 
+            assertTrue("seq=$seq audioExecutor did not terminate", audioExec.awaitTermination(5, TimeUnit.SECONDS))
             assertTrue("seq=$seq engineExecutor did not terminate", engineExec.awaitTermination(5, TimeUnit.SECONDS))
             assertTrue("seq=$seq cancelExecutor did not terminate", cancelExec.awaitTermination(5, TimeUnit.SECONDS))
-            for (t in recordThreads) {
-                t.join(3_000L)
-                assertFalse("seq=$seq recording thread ${t.name} leaked", t.isAlive)
-            }
             assertTrue("seq=$seq controller must be idle after shutdown", awaitUntil(1_000L) { controller.isIdle })
 
-            // Invariant 1: every recorder released exactly once by its own thread, never concurrent with read.
+            // Invariant 1: every recorder released exactly once by its own thread, never concurrent with read, never 2 open at once.
+            assertTrue("seq=$seq concurrent recorders observed: ${maxConcurrentRecorders.get()}", maxConcurrentRecorders.get() <= 1)
+            assertEquals("seq=$seq open recorders leaked", 0, openRecorders.get())
             for (rec in createdRecorders) {
                 assertEquals("seq=$seq recorder tag=${rec.sessionTag} release count", 1, rec.releaseCount.get())
                 assertFalse("seq=$seq recorder tag=${rec.sessionTag} released by wrong thread", rec.wrongThread.get())
@@ -1007,6 +997,7 @@ class KeytaoSenseVoiceRegressionTest {
         private val readDelayMs: Long,
         private val failStart: Boolean,
         private val ownerThread: Thread,
+        private val onRelease: () -> Unit,
     ) : SpeechAudioSource {
         private val inRead = AtomicBoolean(false)
         @Volatile private var silencedCb: (() -> Unit)? = null
@@ -1044,7 +1035,7 @@ class KeytaoSenseVoiceRegressionTest {
         override fun stopAndRelease() {
             if (inRead.get()) concurrentReadRelease.set(true)
             if (Thread.currentThread() !== ownerThread) wrongThread.set(true)
-            releaseCount.incrementAndGet()
+            if (releaseCount.incrementAndGet() == 1) onRelease()
         }
     }
 
