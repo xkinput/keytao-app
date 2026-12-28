@@ -745,7 +745,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (!next.clipboardSuggestionEnabled || config.clipboardSuggestionTimeoutSec != next.clipboardSuggestionTimeoutSec) {
             clearRecentClipboardSuggestion()
         }
-        val symbolsChanged = config.keyboardId != next.keyboardId || config.symbolRows != next.symbolRows
+        val symbolsChanged = !config.symbolLayersEqual(next)
         if (!next.clipboardHistoryEnabled && pressedToolbar?.command == KeyCommand.panel("clipboard")) {
             longPressHandler.removeCallbacks(toolbarLongPressRunnable)
             pressedToolbar = null
@@ -10557,10 +10557,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keyboardVerticalGap(): Float {
         return dp(config.verticalGapDp)
-    }
-
-    private fun keyboardMaxKeyHeight(): Float {
-        return dp(config.maxKeyHeightDp * config.keyboardHeightScaleFactor)
     }
 
     private fun keyRowSpan(key: KeySpec): Int {

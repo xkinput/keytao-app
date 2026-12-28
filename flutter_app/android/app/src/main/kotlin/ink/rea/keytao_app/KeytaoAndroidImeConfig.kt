@@ -286,6 +286,13 @@ data class KeytaoAndroidImeConfig(
         }
     }
 
+    fun symbolLayersEqual(other: KeytaoAndroidImeConfig): Boolean {
+        if (keyboardId != other.keyboardId || symbolRows != other.symbolRows) return false
+        val currentSymbolCustom = customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
+        val otherSymbolCustom = other.customRows.filterKeys { KeytaoPageLayout.isSymbolFamilyLayer(it) }
+        return currentSymbolCustom == otherSymbolCustom
+    }
+
     fun firstEmojiLayer(): String {
         if (hasLayer(KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER)) {
             return KeytaoPageLayout.DEFAULT_FIRST_EMOJI_LAYER

@@ -300,6 +300,25 @@ class KeytaoRowLayoutTest {
                 }
             }
         }
+        // Assert barInset and startOffset individually with theme vertical key insets
+        // so dropping keyInsetY from barInset cannot be masked by startOffset.
+        val androidDefault = KeytaoRowLayout.computeRowStack(
+            availableHeight = 238f, rowCount = 4, barHeight = 50f, verticalGap = 6f, keyInsetY = 1.5f,
+        )
+        assertEquals(7.5f, androidDefault.barInset, 0.001f)
+        assertEquals(0f, androidDefault.startOffset, 0.001f)
+
+        val iosDefault = KeytaoRowLayout.computeRowStack(
+            availableHeight = 238f, rowCount = 4, barHeight = 50f, verticalGap = 6f, keyInsetY = 2.5f,
+        )
+        assertEquals(8.5f, iosDefault.barInset, 0.001f)
+        assertEquals(0f, iosDefault.startOffset, 0.001f)
+
+        val androidLargeGap = KeytaoRowLayout.computeRowStack(
+            availableHeight = 340f, rowCount = 4, barHeight = 50f, verticalGap = 20f, keyInsetY = 1.5f,
+        )
+        assertEquals(10f, androidLargeGap.barInset, 0.001f)
+        assertEquals(11.5f, androidLargeGap.startOffset, 0.001f)
     }
 
     @Test
@@ -321,5 +340,27 @@ class KeytaoRowLayoutTest {
         assertEquals(0f, parsed[1].gapRight, 0.001f)
         assertEquals(0.5f, parsed[2].gapLeft, 0.001f)
         assertEquals(1.2f, parsed[2].gapRight, 0.001f)
+    }
+
+    @Test
+    fun `updateConfig detects customRows symbol layer edits and unused keyboardMaxKeyHeight is removed`() {
+        val viewSource = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        assertTrue(
+            "unused keyboardMaxKeyHeight() helper must be removed",
+            !viewSource.contains("fun keyboardMaxKeyHeight("),
+        )
+        val updateConfigBody = viewSource.substringAfter("fun updateConfig(")
+            .substringBefore("fun currentConfig(")
+        assertTrue(
+            "updateConfig must detect changes in customRows symbol layers under the same keyboardId",
+            updateConfigBody.contains("symbolLayersEqual"),
+        )
+        val base = KeytaoAndroidImeConfig.parse("{}")
+        val same = base.copy()
+        assertTrue(base.symbolLayersEqual(same))
+        val editedMath = base.copy(
+            customRows = base.customRows + ("symbols_math" to listOf(listOf(KeySpec(label = "∞", value = "∞")))),
+        )
+        assertTrue("editing customRows symbol layer under same keyboardId must be detected", !base.symbolLayersEqual(editedMath))
     }
 }
