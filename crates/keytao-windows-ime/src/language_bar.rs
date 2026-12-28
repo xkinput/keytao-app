@@ -48,14 +48,24 @@ const MENU_AI_LIVE_TRANSLATE: u32 = 4;
 const MENU_AI_LIVE_POLISH: u32 = 5;
 
 enum ContextMenuEntry {
+    AiItem(u32, keytao_core::ai_shortcuts::AiShortcutAction),
     Item(u32, &'static str),
     Separator,
 }
 
 const MODE_MENU_ITEMS: [ContextMenuEntry; 6] = [
-    ContextMenuEntry::Item(MENU_AI_ASSISTANT, "AI 润色与翻译"),
-    ContextMenuEntry::Item(MENU_AI_LIVE_TRANSLATE, "边输边译"),
-    ContextMenuEntry::Item(MENU_AI_LIVE_POLISH, "边输边润色"),
+    ContextMenuEntry::AiItem(
+        MENU_AI_ASSISTANT,
+        keytao_core::ai_shortcuts::AiShortcutAction::Assistant,
+    ),
+    ContextMenuEntry::AiItem(
+        MENU_AI_LIVE_TRANSLATE,
+        keytao_core::ai_shortcuts::AiShortcutAction::LiveTranslate,
+    ),
+    ContextMenuEntry::AiItem(
+        MENU_AI_LIVE_POLISH,
+        keytao_core::ai_shortcuts::AiShortcutAction::LivePolish,
+    ),
     ContextMenuEntry::Separator,
     ContextMenuEntry::Item(MENU_REDEPLOY, "重新部署"),
     ContextMenuEntry::Item(MENU_OPEN_APP, "打开 App"),
@@ -119,10 +129,36 @@ impl Drop for OwnedMenu {
     }
 }
 
+fn read_ai_shortcuts_for_menu() -> keytao_core::ai_shortcuts::AiShortcuts {
+    use keytao_core::ai_shortcuts::{
+        read_ai_shortcuts_for_platform, AiShortcutPlatform, AiShortcuts,
+    };
+    let root = if crate::appcontainer::is_appcontainer().unwrap_or(false) {
+        crate::appcontainer::public_schema_root().ok()
+    } else {
+        keytao_core::default_user_data_dir()
+    };
+    match root {
+        Some(root) => read_ai_shortcuts_for_platform(&root, AiShortcutPlatform::Windows),
+        None => AiShortcuts::for_platform(AiShortcutPlatform::Windows),
+    }
+}
+
 fn create_context_menu() -> Result<OwnedMenu> {
+    create_context_menu_with_shortcuts(&read_ai_shortcuts_for_menu())
+}
+
+fn create_context_menu_with_shortcuts(
+    shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
+) -> Result<OwnedMenu> {
     let menu = OwnedMenu(unsafe { CreatePopupMenu()? });
     for entry in MODE_MENU_ITEMS {
         match entry {
+            ContextMenuEntry::AiItem(id, action) => {
+                let label = shortcuts.menu_label(action);
+                let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
+            }
             ContextMenuEntry::Item(id, label) => {
                 let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };

@@ -58,10 +58,10 @@ use crate::{
     globals::DllActivityGuard,
     guard,
     key_map::{
-        ascii_mode_rejects_key, chord_keysym_for_vk, current_mod_mask, is_application_shortcut,
-        is_caps_lock_vk, is_enter_vk, modifier_tap_is_alone, modifier_tap_keysym,
-        rime_mod_mask_for_vk, schema_shortcut_key, should_bypass_empty_composition,
-        should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
+        ai_shortcut_key, ascii_mode_rejects_key, chord_keysym_for_vk, current_mod_mask,
+        is_application_shortcut, is_caps_lock_vk, is_enter_vk, modifier_tap_is_alone,
+        modifier_tap_keysym, rime_mod_mask_for_vk, schema_shortcut_key,
+        should_bypass_empty_composition, should_eat_key, vk_to_keysym, RIME_RELEASE_MASK,
     },
     panel_anchor::{start_panel_anchor, PanelAnchor},
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
@@ -3527,6 +3527,10 @@ pub(crate) fn flush_deferred_keys(state: &SharedState) {
                 break;
             };
             state.borrow_mut().deferred_keys.pop();
+            if let Some(action) = result.state.ai_action {
+                let _ = crate::app_actions::launch_action(action.into());
+                continue;
+            }
             if key.modifier_tap {
                 if !modifier_tap_should_apply(
                     result.accepted,
@@ -3669,11 +3673,23 @@ fn prepare_engine_for_key(
 pub(crate) struct KeyEventSink {
     pub(crate) state: WeakState,
     pub(crate) _dll_guard: DllActivityGuard,
+    pub(crate) swallowed_ai_keys: RefCell<Vec<(u16, u32)>>,
+}
+
+impl KeyEventSink {
+    pub(crate) fn new(state: WeakState, dll_guard: DllActivityGuard) -> Self {
+        Self {
+            state,
+            _dll_guard: dll_guard,
+            swallowed_ai_keys: RefCell::new(Vec::new()),
+        }
+    }
 }
 
 impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
         guard(|| {
+            self.swallowed_ai_keys.borrow_mut().clear();
             let Some(state) = upgrade_state(&self.state) else {
                 return Ok(());
             };
@@ -3721,7 +3737,10 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 let ime_state = st.ime_state.as_ref();
                 (
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                    ime_state.and_then(|ime| {
+                        schema_shortcut_key(vk, lparam.0, mods, ime)
+                            .or_else(|| ai_shortcut_key(vk, lparam.0, mods, ime))
+                    }),
                 )
             };
             if schema_shortcut.is_none() && is_application_shortcut(vk, mods, composing) {
@@ -3734,7 +3753,10 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 let ime_state = st.ime_state.as_ref();
                 (
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                    ime_state.and_then(|ime| {
+                        schema_shortcut_key(vk, lparam.0, mods, ime)
+                            .or_else(|| ai_shortcut_key(vk, lparam.0, mods, ime))
+                    }),
                     ime_state
                         .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
                 )
@@ -3764,7 +3786,10 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                     st.engine_ready(),
                     reload_needed,
                     ime_state.is_some_and(has_visible_state),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                    ime_state.and_then(|ime| {
+                        schema_shortcut_key(vk, lparam.0, mods, ime)
+                            .or_else(|| ai_shortcut_key(vk, lparam.0, mods, ime))
+                    }),
                     ime_state
                         .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
                     ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
@@ -3815,6 +3840,14 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if self
+                .swallowed_ai_keys
+                .borrow()
+                .iter()
+                .any(|&(swallowed_vk, _)| swallowed_vk == vk)
+            {
+                return Ok(BOOL::from(true));
+            }
             let modifier = modifier_tap_keysym(vk, lparam.0);
             if let Some(keysym) = modifier {
                 if !modifier_tap_pending(&state.borrow(), keysym, current_mod_mask()) {
@@ -3893,27 +3926,31 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             // Some hosts call OnKeyDown without OnTestKeyDown. Apply the same
             // shortcut policy before context inspection, warmup, or Enter's
             // modifier-free process_enter path.
-            let (composing, schema_shortcut) = {
+            let (composing, schema_shortcut, ai_shortcut) = {
                 let st = state.borrow();
                 let ime_state = st.ime_state.as_ref();
                 (
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                     ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                    ime_state.and_then(|ime| ai_shortcut_key(vk, lparam.0, mods, ime)),
                 )
             };
-            if !claimed && schema_shortcut.is_none() && is_application_shortcut(vk, mods, composing) {
+            let shortcut_hit = schema_shortcut.or(ai_shortcut);
+            if !claimed && shortcut_hit.is_none() && is_application_shortcut(vk, mods, composing) {
                 return Ok(BOOL::from(false));
             }
             poll_engine_builds(&state);
-            let (schema_shortcut, composing, ascii_mode) = {
+            let (schema_shortcut, ai_shortcut, composing, ascii_mode) = {
                 let st = state.borrow();
                 let ime_state = st.ime_state.as_ref();
                 (
                     ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                    ime_state.and_then(|ime| ai_shortcut_key(vk, lparam.0, mods, ime)),
                     ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
                     ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
                 )
             };
+            let schema_shortcut = schema_shortcut.or(ai_shortcut);
             if !claimed
                 && schema_shortcut.is_none()
                 && !composing
@@ -4009,6 +4046,21 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             };
             state.borrow_mut().deferred_keys.reset();
             state.borrow_mut().deployment_loaded_cached();
+            if result.state.ai_action.is_some() || (ai_shortcut.is_some() && result.accepted) {
+                {
+                    let mut swallowed = self.swallowed_ai_keys.borrow_mut();
+                    if !swallowed.iter().any(|&(existing_vk, _)| existing_vk == vk) {
+                        swallowed.push((vk, keysym));
+                    }
+                }
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
+                if !is_repeat {
+                    if let Some(action) = result.state.ai_action {
+                        let _ = crate::app_actions::launch_action(action.into());
+                    }
+                }
+                return Ok(BOOL::from(true));
+            }
             complete_unhandled_key(keysym, mods, &mut result);
             let ime_state = result.state;
 
@@ -4057,6 +4109,19 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
             let vk = (wparam.0 & 0xFFFF) as u16;
+            let swallowed_ai = {
+                let mut swallowed = self.swallowed_ai_keys.borrow_mut();
+                swallowed
+                    .iter()
+                    .position(|&(swallowed_vk, _)| swallowed_vk == vk)
+                    .map(|index| swallowed.swap_remove(index))
+            };
+            if let Some((_, keysym)) = swallowed_ai {
+                if let Some(session) = runtime_session(&state) {
+                    let _ = session.process_key(keysym, RIME_RELEASE_MASK);
+                }
+                return Ok(BOOL::from(true));
+            }
             let modifier = modifier_tap_keysym(vk, lparam.0);
             let is_modifier_tap = modifier.is_some();
             let (keysym, mods) = if let Some(keysym) = modifier {
