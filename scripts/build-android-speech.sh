@@ -75,7 +75,12 @@ build_abi() {
             "AR_${cc_target_key}=$AR" \
             "CARGO_TARGET_${cargo_env_target}_LINKER=$cc_bin" \
             cargo rustc -p keytao-speech --release "${cargo_extra_flags[@]}" --target "$rust_target" \
-                --lib -- --crate-type cdylib
+                --lib -- --crate-type cdylib \
+                -C link-arg=-Wl,--start-group \
+                -C link-arg=-lc++_static \
+                -C link-arg=-lc++abi \
+                -C link-arg=-Wl,--end-group \
+                -C link-arg=-Wl,--no-undefined
     )
 
     local target_dir="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
@@ -92,6 +97,12 @@ build_abi() {
     bytes="$(stat -c '%s' "$staged" 2>/dev/null || stat -f '%z' "$staged")"
     echo "    staged: $staged ($bytes bytes / $(awk "BEGIN { printf \"%.2f MiB\", $bytes / 1048576 }"))"
 
+    local nm_bin="$TOOLCHAIN_BIN/llvm-nm"
+    if "$nm_bin" -D -u "$staged" | grep -qE '(^|[[:space:]])(_Z|__cxa_throw|__cxa_begin_catch)'; then
+        echo "ERROR: $staged has unresolved C++ ABI symbols" >&2
+        "$nm_bin" -D -u "$staged" | grep -E '(^|[[:space:]])(_Z|__cxa_throw|__cxa_begin_catch)' >&2
+        exit 1
+    fi
     if [ "$abi" = "arm64-v8a" ] || [ "$abi" = "x86_64" ]; then
         if ! "$READELF" -lW "$staged" | awk '
             $1 == "LOAD" { count++; if ($NF !~ /^0x0*4000$/) bad = 1 }
