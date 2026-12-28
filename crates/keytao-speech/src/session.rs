@@ -4,12 +4,16 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::audio::{
-    FRAME_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX, NOISE_FLOOR_RATIO, SAMPLE_RATE,
-    SPEECH_FRAME_RMS_MIN, calm_open_text, find_quietest_cut, is_speech_like_frame_with_ratio,
-    is_tonal_voice_frame, join_segments, rms_level,
+    FRAME_SAMPLES, MIN_TRANSCRIBE_SAMPLES, NOISE_FLOOR_HOLD_RATIO, NOISE_FLOOR_MAX,
+    NOISE_FLOOR_RATIO, SAMPLE_RATE, SPEECH_FRAME_RMS_MIN, calm_open_text, find_quietest_cut,
+    is_speech_like_frame_with_ratio, is_tonal_voice_frame, join_segments, rms_level,
 };
-use crate::engine::Recognizer;
+use crate::engine::{Recognizer, SegmentDecode};
 use crate::error::Error;
+
+/// Pre-roll kept before speech onset for live passes only (200 ms).
+/// Full contiguous audio remains in `open_pcm` for cuts and finish so no sound is ever lost.
+const LIVE_PRE_ROLL_SAMPLES: usize = SAMPLE_RATE / 5; // 3200
 
 /// Minimum new samples in the open buffer before starting another live recognition pass (300 ms).
 const LIVE_STEP_SAMPLES: usize = SAMPLE_RATE * 3 / 10; // 4800
@@ -172,6 +176,12 @@ const FLOOR_WINDOW_FRAMES: usize = 40;
 /// Minimum frames collected before the sliding window can raise the floor for loud noise (~0.5 s).
 const FLOOR_RAISE_MIN_FRAMES: usize = 25;
 
+#[derive(Debug, Clone)]
+pub(crate) struct CutSegment {
+    pub(crate) pcm: Vec<i16>,
+    pub(crate) live_start: usize,
+}
+
 /// Pure-Rust frame-level speech/pause tracker for `heard`, pause counting, and cut placement.
 /// Never drops speech audio: segments handed to the model are contiguous (end of one == start
 /// of the next), omitting only the middle of > 3 s stretches of sub-floor silence.
@@ -185,6 +195,7 @@ pub(crate) struct SpeechTracker {
     rms_ring_len: usize,
 
     pub(crate) open_pcm: Vec<i16>,
+    pub(crate) live_start: usize,
     pub(crate) speech_in_open: bool,
     utterance_silence_samples: usize,
     silent_run_samples: usize,
@@ -207,6 +218,7 @@ impl SpeechTracker {
             rms_ring_pos: 0,
             rms_ring_len: 0,
             open_pcm: Vec::new(),
+            live_start: 0,
             speech_in_open: false,
             utterance_silence_samples: 0,
             silent_run_samples: 0,
@@ -307,7 +319,7 @@ impl SpeechTracker {
         }
     }
 
-    pub(crate) fn ingest(&mut self, samples: &[i16], cuts_out: &mut Vec<Vec<i16>>) {
+    pub(crate) fn ingest(&mut self, samples: &[i16], cuts_out: &mut Vec<CutSegment>) {
         let mut idx = 0usize;
         while idx < samples.len() {
             let need = FRAME_SAMPLES - self.frame_buf.len();
@@ -336,7 +348,7 @@ impl SpeechTracker {
         self.session_silence_samples += partial.len() as u64;
     }
 
-    fn process_frame(&mut self, frame: &[i16; FRAME_SAMPLES], cuts_out: &mut Vec<Vec<i16>>) {
+    fn process_frame(&mut self, frame: &[i16; FRAME_SAMPLES], cuts_out: &mut Vec<CutSegment>) {
         let level = rms_level(frame);
         self.last_level = level;
         self.samples_since_emit += FRAME_SAMPLES;
@@ -368,6 +380,13 @@ impl SpeechTracker {
                     self.utterance_silence_samples = 0;
                     self.session_silence_samples = 0;
                     self.onset_frames = 0;
+                    // Skip leading silence/room noise in live passes (keeping 200 ms pre-roll)
+                    // while retaining contiguous audio in `open_pcm` for final/cut passes.
+                    self.live_start = self
+                        .open_pcm
+                        .len()
+                        .saturating_sub(ONSET_FRAMES * FRAME_SAMPLES + LIVE_PRE_ROLL_SAMPLES);
+                    self.last_live_len = self.live_start;
                 }
             } else {
                 self.onset_frames = 0;
@@ -397,7 +416,9 @@ impl SpeechTracker {
             }
 
             // 600 ms post-speech pause cut at the quietest place near the cut (contiguous).
-            if self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
+            // Never fire a pause cut while active speech frames are arriving (avoids slicing
+            // the start of a resumed word during the 3-frame resume confirmation window).
+            if !active && self.utterance_silence_samples >= PAUSE_CUT_SAMPLES {
                 let pause_start = self
                     .open_pcm
                     .len()
@@ -405,6 +426,7 @@ impl SpeechTracker {
                 let search_start = (pause_start + SAMPLE_RATE / 5).min(self.open_pcm.len());
                 let cut = find_quietest_cut(&self.open_pcm, search_start, self.open_pcm.len())
                     .clamp(pause_start.max(1), self.open_pcm.len());
+                let cut_live_start = self.live_start.min(cut);
                 let cut_seg = self.open_pcm[..cut].to_vec();
                 self.open_pcm.drain(..cut);
                 if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
@@ -413,10 +435,14 @@ impl SpeechTracker {
                 self.speech_in_open = false;
                 self.utterance_silence_samples = 0;
                 self.onset_frames = 0;
+                self.live_start = 0;
                 self.last_live_len = 0;
                 self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
                 if !cut_seg.is_empty() {
-                    cuts_out.push(cut_seg);
+                    cuts_out.push(CutSegment {
+                        pcm: cut_seg,
+                        live_start: cut_live_start,
+                    });
                 }
                 return;
             }
@@ -430,14 +456,19 @@ impl SpeechTracker {
                 MAX_OPEN_SAMPLES,
             )
             .clamp(MAX_OPEN_CUT_MIN_SAMPLES, self.open_pcm.len());
+            let cut_live_start = self.live_start.min(cut);
             let cut_seg = self.open_pcm[..cut].to_vec();
             self.open_pcm.drain(..cut);
             self.utterance_silence_samples =
                 self.utterance_silence_samples.min(self.open_pcm.len());
             self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
+            self.live_start = self.live_start.saturating_sub(cut);
             self.last_live_len = 0;
             if !cut_seg.is_empty() {
-                cuts_out.push(cut_seg);
+                cuts_out.push(CutSegment {
+                    pcm: cut_seg,
+                    live_start: cut_live_start,
+                });
             }
         }
     }
@@ -724,10 +755,58 @@ fn emit_update(
     true
 }
 
+struct RepeatGuard {
+    key: Option<String>,
+    count: usize,
+    has_other_speech: bool,
+}
+
+impl RepeatGuard {
+    fn new() -> Self {
+        Self {
+            key: None,
+            count: 0,
+            has_other_speech: false,
+        }
+    }
+
+    /// Applies a finalized segment to `fixed` and `confirmed_heard`.
+    /// Suppresses repeated identical single short words coming from long sparse non-speech
+    /// pieces (e.g. "The. The. The." over 60 s music) without dropping real speech.
+    fn apply(&mut self, seg: SegmentDecode, fixed: &mut String, confirmed_heard: &mut bool) {
+        if seg.text.is_empty() {
+            return;
+        }
+        if let Some(key) = seg.sparse_single_word {
+            if !self.has_other_speech {
+                if self.key.as_deref() == Some(key.as_str()) {
+                    self.count += 1;
+                    // Repeated identical sparse single word across >= 2 long pieces -> no speech.
+                    fixed.clear();
+                    *confirmed_heard = false;
+                    return;
+                } else if self.key.is_none() {
+                    self.key = Some(key);
+                    self.count = 1;
+                    *confirmed_heard = true;
+                    *fixed = join_segments(fixed, &seg.text);
+                    return;
+                }
+            }
+        }
+        self.has_other_speech = true;
+        self.key = None;
+        self.count = 0;
+        *confirmed_heard = true;
+        *fixed = join_segments(fixed, &seg.text);
+    }
+}
+
 struct WorkerTextState<'a> {
     fixed: &'a mut String,
     open_text: &'a mut String,
     confirmed_heard: &'a mut bool,
+    repeat_guard: &'a mut RepeatGuard,
     tracker: &'a mut SpeechTracker,
     shared: &'a (Mutex<SharedState>, Condvar),
     callback: &'a mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
@@ -741,9 +820,30 @@ fn reported_silence_ms(confirmed_heard: bool, tracker: &SpeechTracker) -> u32 {
     }
 }
 
+fn decode_cut_or_tail(
+    recognizer: &mut Recognizer,
+    pcm: &[i16],
+    live_start: usize,
+    had_open_text: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<SegmentDecode, Error> {
+    let mut seg = recognizer.transcribe_segment(pcm, cancel_flag)?;
+    // If full-piece decode returned empty despite leading quiet/noise before confirmed onset
+    // (especially when the live pass on `&pcm[live_start..]` already showed words to the user),
+    // decode from `live_start` so live text and final text agree and short answers are not lost.
+    if seg.text.is_empty()
+        && live_start > 0
+        && (had_open_text || live_start >= SAMPLE_RATE)
+        && pcm.len().saturating_sub(live_start) >= MIN_TRANSCRIBE_SAMPLES
+    {
+        seg = recognizer.transcribe_segment(&pcm[live_start..], cancel_flag)?;
+    }
+    Ok(seg)
+}
+
 fn process_cuts(
     recognizer: &mut Recognizer,
-    cuts: &mut Vec<Vec<i16>>,
+    cuts: &mut Vec<CutSegment>,
     cancel_flag: &AtomicBool,
     ws: &mut WorkerTextState<'_>,
 ) -> Result<(), Error> {
@@ -751,11 +851,16 @@ fn process_cuts(
         if cancel_flag.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let seg_text = recognizer.transcribe(&cut_seg, cancel_flag)?;
-        if !seg_text.is_empty() {
-            *ws.confirmed_heard = true;
-            *ws.fixed = join_segments(ws.fixed, &seg_text);
-        }
+        let had_open = !ws.open_text.is_empty();
+        let seg = decode_cut_or_tail(
+            recognizer,
+            &cut_seg.pcm,
+            cut_seg.live_start,
+            had_open,
+            cancel_flag,
+        )?;
+        ws.repeat_guard
+            .apply(seg, ws.fixed, ws.confirmed_heard);
         ws.open_text.clear();
         ws.tracker.samples_since_emit = 0;
         if !emit_update(
@@ -787,7 +892,8 @@ fn worker_loop(
     let mut fixed = String::new();
     let mut open_text = String::new();
     let mut confirmed_heard = false;
-    let mut pending_cuts: Vec<Vec<i16>> = Vec::new();
+    let mut repeat_guard = RepeatGuard::new();
+    let mut pending_cuts: Vec<CutSegment> = Vec::new();
     let mut local_in: Vec<i16> = Vec::new();
 
     let final_res: Result<String, Error> = loop {
@@ -831,6 +937,7 @@ fn worker_loop(
                     fixed: &mut fixed,
                     open_text: &mut open_text,
                     confirmed_heard: &mut confirmed_heard,
+                    repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback: &mut callback,
@@ -890,6 +997,7 @@ fn worker_loop(
                     fixed: &mut fixed,
                     open_text: &mut open_text,
                     confirmed_heard: &mut confirmed_heard,
+                    repeat_guard: &mut repeat_guard,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback: &mut callback,
@@ -905,16 +1013,22 @@ fn worker_loop(
             }
             tracker.flush_partial();
             if !tracker.open_pcm.is_empty() {
-                match recognizer.transcribe(&tracker.open_pcm, &cancel_flag) {
-                    Ok(tail_text) => {
-                        if !tail_text.is_empty() {
-                            confirmed_heard = true;
-                            fixed = join_segments(&fixed, &tail_text);
-                        }
+                let had_open = !open_text.is_empty();
+                let tail_live_start = tracker.live_start.min(tracker.open_pcm.len());
+                match decode_cut_or_tail(
+                    &mut recognizer,
+                    &tracker.open_pcm,
+                    tail_live_start,
+                    had_open,
+                    &cancel_flag,
+                ) {
+                    Ok(seg) => {
+                        repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
                     }
                     Err(e) => break Err(e),
                 }
                 tracker.open_pcm.clear();
+                tracker.live_start = 0;
                 open_text.clear();
             }
             let _ = emit_update(
@@ -948,11 +1062,14 @@ fn worker_loop(
             || (ran_cuts && queued_backlog > 0);
 
         // Live pass: start when >= 300 ms of new speech audio accumulated; never queue.
+        // Skip leading silence before `live_start` to keep live CPU low without dropping audio
+        // from `open_pcm`.
         let mut emitted = false;
         let new_open = tracker.open_pcm.len().saturating_sub(tracker.last_live_len);
         if !falling_behind && tracker.speech_in_open && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
-            match recognizer.transcribe(&tracker.open_pcm, &live_abort) {
+            let live_slice = &tracker.open_pcm[tracker.live_start.min(run_len)..];
+            match recognizer.transcribe(live_slice, &live_abort) {
                 Ok(raw_text) => {
                     tracker.last_live_len = run_len;
                     let calm = calm_open_text(&raw_text);
@@ -1188,12 +1305,33 @@ mod tests {
         assert!(!cuts.is_empty(), "expected at least one pause cut");
         let mut reconstructed = Vec::with_capacity(input.len());
         for seg in &cuts {
-            reconstructed.extend_from_slice(seg);
+            reconstructed.extend_from_slice(&seg.pcm);
         }
         reconstructed.extend_from_slice(&tr.open_pcm);
         assert_eq!(
             reconstructed, input,
             "session segments must be strictly contiguous from sample 0 to end"
+        );
+    }
+
+    #[test]
+    fn tracker_live_start_skips_leading_silence_while_preserving_open_pcm() {
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        // 2.0 s of -53 dBFS quiet room noise followed by 0.8 s speech tone.
+        let mut input = make_quiet_noise(2.0, 0.004);
+        input.extend(make_sine(0.8, 320.0, 0.25));
+        for chunk in input.chunks(FRAME_SAMPLES) {
+            tr.ingest(chunk, &mut cuts);
+        }
+        assert!(tr.speech_in_open);
+        assert!(cuts.is_empty());
+        assert_eq!(tr.open_pcm.len(), input.len(), "open_pcm must stay full and contiguous");
+        // live_start skips most of the 2.0 s leading room noise while keeping 200 ms pre-roll.
+        assert!(
+            tr.live_start >= SAMPLE_RATE * 15 / 10 && tr.live_start <= SAMPLE_RATE * 19 / 10,
+            "expected live_start near 1.8 s, got {} samples",
+            tr.live_start
         );
     }
 

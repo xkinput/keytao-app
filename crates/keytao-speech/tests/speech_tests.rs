@@ -2054,3 +2054,198 @@ fn model_session_matches_transcribe_across_noise_music_singing_and_review_cases(
         failures.join("\n")
     );
 }
+
+#[test]
+#[ignore = "requires KEYTAO_SPEECH_MODEL"]
+fn model_short_answers_after_room_noise_and_music_hum_rejection() {
+    let model = model_path_from_env();
+    let samples_dir = sample_dir_from_env();
+    let cancel = AtomicBool::new(false);
+
+    let scale_rms = |v: &[f32], target: f32| -> Vec<i16> {
+        let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let cur = (sq / v.len().max(1) as f64).sqrt() as f32;
+        let g = if cur > 1e-9 { target / cur } else { 0.0 };
+        v.iter()
+            .map(|&x| (x * g * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let make_white = |n: usize, rms: f32, mut seed: u32| -> Vec<i16> {
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / 16777216.0) * 2.0 - 1.0
+            })
+            .collect();
+        scale_rms(&v, rms)
+    };
+    let scale_pcm = |pcm: &[i16], factor: f32| -> Vec<i16> {
+        pcm.iter()
+            .map(|&s| (s as f32 * factor).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    };
+    let make_plucked_arpeggio = |n: usize, rms: f32| -> Vec<i16> {
+        let arp_notes: [f32; 8] = [196.0, 246.94, 293.66, 392.0, 329.63, 293.66, 246.94, 220.0];
+        let step = SAMPLE_RATE / 4;
+        let mut v = vec![0.0f32; n];
+        let mut pos = 0usize;
+        let mut ni = 0usize;
+        while pos < n {
+            let f = arp_notes[ni % arp_notes.len()];
+            let nd = (SAMPLE_RATE * 12 / 10).min(n - pos);
+            for k in 0..nd {
+                let t = k as f32 / SAMPLE_RATE as f32;
+                let env = (1.0 - (-t * 250.0).exp()) * (-t * 5.0).exp();
+                let p = 2.0 * std::f32::consts::PI * f * t;
+                let s = p.sin()
+                    + 0.5 * (2.0 * p).sin() * (-t * 2.0).exp()
+                    + 0.25 * (3.0 * p).sin() * (-t * 4.0).exp()
+                    + 0.15 * (4.0 * p).sin() * (-t * 6.0).exp();
+                v[pos + k] += s * env;
+            }
+            pos += step;
+            ni += 1;
+        }
+        scale_rms(&v, rms)
+    };
+    let make_formant_hum = |n: usize, rms: f32| -> Vec<i16> {
+        let mut phase = 0.0f64;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let f0 = 180.0
+                * (1.0
+                    + 0.08 * (2.0 * std::f32::consts::PI * 0.5 * t).sin()
+                    + 0.02 * (2.0 * std::f32::consts::PI * 5.5 * t).sin());
+            phase += 2.0 * std::f64::consts::PI * f64::from(f0) / SAMPLE_RATE as f64;
+            let f1 = 600.0 + 120.0 * (2.0 * std::f32::consts::PI * 0.6 * t).sin();
+            let f2 = 1400.0 + 300.0 * (2.0 * std::f32::consts::PI * 0.4 * t).cos();
+            let mut s = 0.0f32;
+            for h in 1..=16 {
+                let fh = f0 * h as f32;
+                let w1 = (-((fh - f1) / 140.0).powi(2)).exp();
+                let w2 = 0.7 * (-((fh - f2) / 220.0).powi(2)).exp();
+                s += (w1 + w2) * (phase as f32 * h as f32).sin();
+            }
+            let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 0.9 * t).sin();
+            v.push(s * env);
+        }
+        scale_rms(&v, rms)
+    };
+
+    let zh = make_wav_pcm16(&samples_dir.join("zh.wav"));
+    let en = make_wav_pcm16(&samples_dir.join("en.wav"));
+    let yue = make_wav_pcm16(&samples_dir.join("yue.wav"));
+    let ko = make_wav_pcm16(&samples_dir.join("ko.wav"));
+
+    let short_cuts: &[(&str, &[i16])] = &[
+        ("zh_kaifan", &zh[SAMPLE_RATE * 68 / 100..SAMPLE_RATE * 182 / 100]),
+        ("zh_zaoshang", &zh[SAMPLE_RATE * 185 / 100..SAMPLE_RATE * 255 / 100]),
+        ("en_tribal", &en[SAMPLE_RATE * 105 / 100..SAMPLE_RATE * 195 / 100]),
+        ("yue_geigo", &yue[SAMPLE_RATE * 88 / 100..SAMPLE_RATE * 150 / 100]),
+        ("ko_jogeum", &ko[SAMPLE_RATE * 72 / 100..SAMPLE_RATE * 145 / 100]),
+    ];
+
+    let room50 = make_white(SAMPLE_RATE * 12, 0.00316, 0x2002_0002);
+    let room45 = make_white(SAMPLE_RATE * 12, 0.00562, 0x3003_0003);
+
+    let mut rec = Recognizer::open(&model).expect("open");
+
+    // 1. Short answers after 3, 5, 8 s of -50 / -45 dBFS room noise at 100% and 20% volume
+    //    must appear in both `transcribe` and `Session`.
+    for &(name, cut) in short_cuts {
+        for &vol in &[100usize, 20] {
+            let scaled = scale_pcm(cut, vol as f32 / 100.0);
+            for &lead_s in &[3usize, 5, 8] {
+                for &(r_label, r_buf) in &[("-50dBFS", &room50), ("-45dBFS", &room45)] {
+                    let lead_n = lead_s * SAMPLE_RATE;
+                    let total_n = lead_n + scaled.len() + SAMPLE_RATE;
+                    let mut clip = r_buf[..total_n].to_vec();
+                    for (i, &s) in scaled.iter().enumerate() {
+                        clip[lead_n + i] = clip[lead_n + i].saturating_add(s);
+                    }
+                    let t_tr = rec.transcribe(&clip, &cancel).unwrap();
+                    assert!(
+                        !t_tr.is_empty(),
+                        "{name}@{vol}% lead={lead_s}s {r_label}: transcribe dropped short answer"
+                    );
+                    let mut sess = Session::new(rec);
+                    for chunk in clip.chunks(FRAME_SAMPLES) {
+                        sess.push(chunk);
+                    }
+                    let t_se = sess.finish().unwrap();
+                    rec = sess.into_recognizer();
+                    assert!(
+                        !t_se.is_empty(),
+                        "{name}@{vol}% lead={lead_s}s {r_label}: Session dropped short answer (tr={t_tr:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Live-vs-final agreement: words seen in `open` after waiting in -50 dBFS room noise
+    //    must not be dropped at finish.
+    {
+        let lead_n = 3 * SAMPLE_RATE;
+        let word = short_cuts[1].1; // zh_zaoshang (0.70 s)
+        let mut clip = room50[..lead_n + word.len() + SAMPLE_RATE].to_vec();
+        for (i, &s) in word.iter().enumerate() {
+            clip[lead_n + i] = clip[lead_n + i].saturating_add(s);
+        }
+        let saw_open = Arc::new(Mutex::new(String::new()));
+        let so = Arc::clone(&saw_open);
+        let mut sess = Session::with_callback(rec, move |u| {
+            if !u.open.is_empty() {
+                *so.lock().unwrap() = u.open;
+            }
+        });
+        // Push the 3 s room noise fast, then push the spoken word + tail in real-time 20 ms chunks
+        // so live passes actually fire during the word.
+        for chunk in clip[..lead_n].chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        thread::sleep(Duration::from_millis(60));
+        for chunk in clip[lead_n..].chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let final_text = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        let live_seen = saw_open.lock().unwrap().clone();
+        assert!(!live_seen.is_empty(), "expected non-empty live open text during short answer");
+        assert!(
+            !final_text.is_empty(),
+            "final text must not drop words seen in live open ({live_seen:?})"
+        );
+    }
+
+    // 3. Hard non-speech (plucked acoustic arpeggio 5s/15s/60s and formant humming 2s/5s)
+    //    must stay empty with heard == false in both `transcribe` and `Session`.
+    let ns_cases: Vec<(&str, Vec<i16>)> = vec![
+        ("pluck_5s_0.06", make_plucked_arpeggio(5 * SAMPLE_RATE, 0.06)),
+        ("pluck_15s_0.12", make_plucked_arpeggio(15 * SAMPLE_RATE, 0.12)),
+        ("pluck_60s_0.08", make_plucked_arpeggio(60 * SAMPLE_RATE, 0.08)),
+        ("fhum_2s_0.08", make_formant_hum(2 * SAMPLE_RATE, 0.08)),
+        ("fhum_5s_0.08", make_formant_hum(5 * SAMPLE_RATE, 0.08)),
+    ];
+    for (label, pcm) in &ns_cases {
+        let t_tr = rec.transcribe(pcm, &cancel).unwrap();
+        assert_eq!(t_tr, "", "{label}: transcribe must stay empty, got {t_tr:?}");
+
+        let heard_any = Arc::new(AtomicBool::new(false));
+        let hc = Arc::clone(&heard_any);
+        let mut sess = Session::with_callback(rec, move |u| {
+            if u.heard {
+                hc.store(true, Ordering::Relaxed);
+            }
+        });
+        for chunk in pcm.chunks(FRAME_SAMPLES) {
+            sess.push(chunk);
+        }
+        let t_se = sess.finish().unwrap();
+        rec = sess.into_recognizer();
+        assert_eq!(t_se, "", "{label}: Session must stay empty, got {t_se:?}");
+        assert!(!heard_any.load(Ordering::Relaxed), "{label}: heard must remain false");
+    }
+}
