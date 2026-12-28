@@ -186,6 +186,12 @@ pub fn get_theme_adjustments(host: impl ImeHost) -> Result<ThemeAdjustments, Str
     theme_store::get_theme_adjustments(&theme_path(&host)?)
 }
 
+pub fn clear_theme_adjustments(host: impl ImeHost, id: &str) -> Result<(), String> {
+    let path = theme_path(&host)?;
+    theme_store::clear_theme_adjustments(&path, id)?;
+    notify_mobile(&host, &path)
+}
+
 pub fn set_theme_adjustment(
     host: impl ImeHost,
     key: &str,

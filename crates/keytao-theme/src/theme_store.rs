@@ -70,11 +70,104 @@ const SOLID_BUILT_IN_IDS: &[&str] = &[BLANK_THEME_ID, "keytao.peach", "keytao.ph
 const RETIRED_THEMES_JSON: &str = include_str!("../presets/retired.json");
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+const STORE_LOCK_FILE: &str = ".theme-store.lock";
+const STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const STORE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-fn lock_store() -> MutexGuard<'static, ()> {
-    STORE_LOCK
+struct StoreLock {
+    _file: Option<fs::File>,
+    _in_process: MutexGuard<'static, ()>,
+}
+
+fn store_lock_path(theme_path: &Path) -> PathBuf {
+    source_path(theme_path, SYSTEM_THEME_ID).with_file_name(STORE_LOCK_FILE)
+}
+
+fn lock_store_at(theme_path: &Path, create_dir: bool) -> Result<StoreLock, String> {
+    let in_process = STORE_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = store_lock_path(theme_path);
+    if check_store_path(theme_path, &lock_path).is_err() {
+        return Ok(StoreLock {
+            _file: None,
+            _in_process: in_process,
+        });
+    }
+    let dir = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let dir_exists = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => {
+            return Ok(StoreLock {
+                _file: None,
+                _in_process: in_process,
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => {
+            return Ok(StoreLock {
+                _file: None,
+                _in_process: in_process,
+            });
+        }
+    };
+    if !dir_exists {
+        if !create_dir || fs::create_dir_all(dir).is_err() {
+            return Ok(StoreLock {
+                _file: None,
+                _in_process: in_process,
+            });
+        }
+    }
+    if fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!(
+            "Invalid theme store lock path: {}",
+            lock_path.display()
+        ));
+    }
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(_) if !create_dir => {
+            return Ok(StoreLock {
+                _file: None,
+                _in_process: in_process,
+            });
+        }
+        Err(error) => {
+            return Err(format!(
+                "Open theme store lock {}: {error}",
+                lock_path.display()
+            ));
+        }
+    };
+    let deadline = std::time::Instant::now() + STORE_LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                return Ok(StoreLock {
+                    _file: Some(file),
+                    _in_process: in_process,
+                });
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "Theme store lock timed out: {}",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(STORE_LOCK_POLL);
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(format!("Lock theme store {}: {error}", lock_path.display()));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -252,7 +345,7 @@ fn is_unchosen(theme_path: &Path, base: &Value) -> Result<bool, String> {
 
 /// Public check for whether `theme_path` is in the unchosen platform-default state.
 pub fn is_theme_unchosen(theme_path: &Path) -> Result<bool, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
     is_unchosen(theme_path, &base)
@@ -573,7 +666,7 @@ fn offered_sources_for(
 
 /// List offered presets for `os` (platform default first in `custom`) and validated own sources.
 pub fn list_themes_for(theme_path: &Path, os: &str) -> Result<Vec<ThemeSummary>, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     check_store_path(theme_path, theme_path)?;
     let base = read_base(theme_path)?;
     let has_palette = system_source(theme_path).is_some();
@@ -688,7 +781,7 @@ fn write_compiled(theme_path: &Path, source: &ThemeSource, base: &Value) -> Resu
 
 /// Apply an existing source, preserving local UI settings and manual edits.
 pub fn apply_theme(theme_path: &Path, id: &str) -> Result<(), String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
     let source = read_drawn_source(theme_path, id)?;
     resolve_manual_theme_edits_unlocked(theme_path)?;
@@ -736,7 +829,7 @@ fn write_store_file_atomic(path: &Path, content: &str) -> Result<(), String> {
 /// Duplicate into the editable namespace without changing the active theme.
 /// Adjustments on the source theme are baked into the duplicate, which starts with no record.
 pub fn duplicate_theme(theme_path: &Path, id: &str) -> Result<String, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     let base_doc = read_base(theme_path)?;
     let key = adjustments_key_for_id(theme_path, &base_doc, id)?;
     let mut source = drawn_source_for(Some(theme_path), read_source(theme_path, id)?, &key)?;
@@ -756,7 +849,7 @@ pub fn duplicate_theme(theme_path: &Path, id: &str) -> Result<String, String> {
 
 /// Rename an editable source without changing its identity or compiled appearance.
 pub fn rename_theme(theme_path: &Path, id: &str, name: &str) -> Result<(), String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     crate::source::validate_theme_id(id)?;
     if is_built_in(id) {
         return Err("Built-in themes cannot be renamed".into());
@@ -789,7 +882,7 @@ pub fn rename_theme(theme_path: &Path, id: &str, name: &str) -> Result<(), Strin
 
 /// Deleting the active installed theme safely selects the embedded default.
 pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     crate::source::validate_theme_id(id)?;
     if is_built_in(id) {
         return Err("Built-in themes cannot be deleted".into());
@@ -812,15 +905,23 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
             backup_manual_theme(theme_path)?;
         }
     }
+    let original_record = read_adjustments_for(theme_path, id);
     remove_adjustments_for(theme_path, id)?;
     if active {
-        write_compiled_unchosen(theme_path, &read_base(theme_path)?)?;
+        if let Err(error) = write_compiled_unchosen(theme_path, &read_base(theme_path)?) {
+            let _ = write_adjustments_for(theme_path, id, &original_record);
+            return Err(error);
+        }
     }
-    fs::remove_file(path).map_err(|error| error.to_string())
+    if let Err(error) = fs::remove_file(path).map_err(|error| error.to_string()) {
+        let _ = write_adjustments_for(theme_path, id, &original_record);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn export_theme(theme_path: &Path, id: &str) -> Result<ThemeExport, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     let base = read_base(theme_path)?;
     let key = adjustments_key_for_id(theme_path, &base, id)?;
     let source = drawn_source_for(Some(theme_path), read_source(theme_path, id)?, &key)?;
@@ -842,6 +943,18 @@ fn resolve_store_import_conflict(
 ) -> Result<ThemeImportResolution, String> {
     let mut resolution =
         resolve_import_conflict(incoming, &installed_sources(theme_path)?, overwrite)?;
+    if overwrite
+        && !is_built_in(incoming.id())
+        && resolution.disposition == ThemeImportDisposition::AlreadyInstalled
+        && !read_adjustments_for(theme_path, incoming.id()).is_empty()
+    {
+        let portable =
+            crate::source::parse_theme_source_json(&export_theme_source_json(incoming)?)?;
+        resolution = ThemeImportResolution {
+            disposition: ThemeImportDisposition::Overwrite,
+            source: Some(portable),
+        };
+    }
     if matches!(
         resolution.disposition,
         ThemeImportDisposition::Install | ThemeImportDisposition::SaveAsCopy
@@ -877,7 +990,7 @@ fn resolve_store_import_conflict(
 }
 
 pub fn preview_theme_import(theme_path: &Path, text: &str) -> Result<ThemeImportPreview, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     let incoming = decode_theme_share(text)?;
     let resolution = resolve_store_import_conflict(theme_path, &incoming, false)?;
     let conflict = resolution.disposition == ThemeImportDisposition::SaveAsCopy;
@@ -895,7 +1008,7 @@ pub fn import_theme(
     text: &str,
     overwrite: bool,
 ) -> Result<ThemeImportResult, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
     let incoming = decode_theme_share(text)?;
     let resolution = resolve_store_import_conflict(theme_path, &incoming, overwrite)?;
@@ -916,15 +1029,29 @@ pub fn import_theme(
                 backup_manual_theme(theme_path)?;
             }
         }
+        let original_record = read_adjustments_for(theme_path, source.id());
+        let cleared_record = resolution.disposition == ThemeImportDisposition::Overwrite
+            && !original_record.is_empty();
         if resolution.disposition == ThemeImportDisposition::Overwrite {
             remove_adjustments_for(theme_path, source.id())?;
         }
         if active {
             let drawn = drawn_source_for(Some(theme_path), source.clone(), source.id())?;
-            save_library_source(theme_path, source)?;
-            write_compiled(theme_path, &drawn, &read_base(theme_path)?)?;
-        } else {
-            save_library_source(theme_path, source)?;
+            let write_result = (|| {
+                save_library_source(theme_path, source)?;
+                write_compiled(theme_path, &drawn, &read_base(theme_path)?)
+            })();
+            if let Err(error) = write_result {
+                if cleared_record {
+                    let _ = write_adjustments_for(theme_path, source.id(), &original_record);
+                }
+                return Err(error);
+            }
+        } else if let Err(error) = save_library_source(theme_path, source) {
+            if cleared_record {
+                let _ = write_adjustments_for(theme_path, source.id(), &original_record);
+            }
+            return Err(error);
         }
     }
     Ok(ThemeImportResult {
@@ -1381,12 +1508,36 @@ fn active_adjustments_unlocked(theme_path: &Path) -> Result<ThemeAdjustments, St
 
 /// Return the active theme's quick-control adjustments record.
 pub fn get_theme_adjustments(theme_path: &Path) -> Result<ThemeAdjustments, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     active_adjustments_unlocked(theme_path)
 }
 
+/// Remove the quick-control adjustment record for a specific theme id (e.g. when hiding a built-in).
+pub fn clear_theme_adjustments(theme_path: &Path, id: &str) -> Result<(), String> {
+    crate::source::validate_theme_id(id)?;
+    let _lock = lock_store_at(theme_path, true)?;
+    check_store_path(theme_path, theme_path)?;
+    let original_record = read_adjustments_for(theme_path, id);
+    if original_record.is_empty() {
+        return Ok(());
+    }
+    remove_adjustments_for(theme_path, id)?;
+    let base = read_base(theme_path)?;
+    if !is_unchosen(theme_path, &base)?
+        && base.get("themeId").and_then(Value::as_str) == Some(id)
+    {
+        if let Ok(raw) = read_source(theme_path, id) {
+            if let Err(error) = write_compiled(theme_path, &raw, &base) {
+                let _ = write_adjustments_for(theme_path, id, &original_record);
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn current_changed_controls(theme_path: &Path) -> Result<ChangedControls, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     Ok(active_adjustments_unlocked(theme_path)?.to_changed_controls())
 }
 
@@ -1482,7 +1633,7 @@ pub fn set_theme_adjustment(
     let mut probe = ThemeAdjustments::default();
     apply_single_adjustment(&mut probe, key, value.clone())?;
 
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     resolve_manual_theme_edits_unlocked(theme_path)?;
     let base = read_base(theme_path)?;
     let was_unchosen = is_unchosen(theme_path, &base)?;
@@ -1503,13 +1654,20 @@ pub fn set_theme_adjustment(
     let original_record = record.clone();
     apply_single_adjustment(&mut record, key, value)?;
     let drawn = adjusted(&raw_source, &record)?;
-    if record != original_record {
+    let changed = record != original_record;
+    if changed {
         write_adjustments_for(theme_path, &adj_key, &record)?;
     }
-    if was_unchosen {
-        write_compiled_unchosen(theme_path, &base)?;
+    let compiled_result = if was_unchosen {
+        write_compiled_unchosen(theme_path, &base)
     } else {
-        write_compiled(theme_path, &drawn, &base)?;
+        write_compiled(theme_path, &drawn, &base)
+    };
+    if let Err(error) = compiled_result {
+        if changed {
+            let _ = write_adjustments_for(theme_path, &adj_key, &original_record);
+        }
+        return Err(error);
     }
     Ok(record)
 }
@@ -1543,7 +1701,7 @@ pub(crate) fn apply_synced_theme_for(
     };
     let theme_id = theme_id.map(str::trim).filter(|id| !id.is_empty());
 
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
 
     if let Some(id) = theme_id {
@@ -1551,15 +1709,21 @@ pub(crate) fn apply_synced_theme_for(
             return Ok(false);
         };
         resolve_manual_theme_edits_unlocked(theme_path)?;
+        let original_record = read_adjustments_for(theme_path, id);
         let effective = match incoming_record {
             Some(record) => {
                 write_adjustments_for(theme_path, id, &record)?;
                 record
             }
-            None => read_adjustments_for(theme_path, id),
+            None => original_record.clone(),
         };
         let drawn = adjusted(&raw_source, &effective)?;
-        write_compiled(theme_path, &drawn, &read_base(theme_path)?)?;
+        if let Err(error) = write_compiled(theme_path, &drawn, &read_base(theme_path)?) {
+            if effective != original_record {
+                let _ = write_adjustments_for(theme_path, id, &original_record);
+            }
+            return Err(error);
+        }
         return Ok(true);
     }
 
@@ -1569,8 +1733,18 @@ pub(crate) fn apply_synced_theme_for(
     }
     if let Some(record) = incoming_record {
         resolve_manual_theme_edits_unlocked(theme_path)?;
+        let original_record = read_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY);
         write_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY, &record)?;
-        write_compiled_unchosen_for(theme_path, os, &read_base(theme_path)?)?;
+        if let Err(error) = write_compiled_unchosen_for(theme_path, os, &read_base(theme_path)?) {
+            if record != original_record {
+                let _ = write_adjustments_for(
+                    theme_path,
+                    DEFAULT_ADJUSTMENTS_KEY,
+                    &original_record,
+                );
+            }
+            return Err(error);
+        }
     }
     Ok(true)
 }
@@ -1607,24 +1781,35 @@ fn editor_snapshot_unlocked(
     let unchosen = is_unchosen(theme_path, &base)?;
     let stored_source = read_current_theme_source(theme_path)?;
     let has_stored_source = stored_source.is_some() && !unchosen;
-    let (mut source, changed_controls) = match stored_source {
-        _ if unchosen => (
-            drawn_default_source(Some(theme_path))?,
-            read_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY).to_changed_controls(),
-        ),
+    let (mut source, raw_source, changed_controls) = match stored_source {
+        _ if unchosen => {
+            let raw = default_theme_source(Some(theme_path));
+            (
+                drawn_source_for(Some(theme_path), raw.clone(), DEFAULT_ADJUSTMENTS_KEY)?,
+                Some(raw),
+                read_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY).to_changed_controls(),
+            )
+        }
         Some(raw) => {
             let record = read_adjustments_for(theme_path, raw.id());
             (
                 drawn_source_for(Some(theme_path), raw.clone(), raw.id())?,
+                Some(raw),
                 record.to_changed_controls(),
             )
         }
         None => (
             migrate_v2_theme(&yaml, CURRENT_THEME_ID, MIGRATED_THEME_NAME)?,
+            None,
             ChangedControls::default(),
         ),
     };
-    if has_stored_source && compiled_theme_has_manual_edits(&source, &yaml)? {
+    if has_stored_source
+        && raw_source.as_ref().map_or_else(
+            || compiled_theme_has_manual_edits(&source, &yaml),
+            |raw| compiled_theme_has_manual_edits_for_pair(raw, &source, &yaml),
+        )?
+    {
         let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
         source = preserve_manual_changes(source.clone(), &base, &id).unwrap_or(source);
     }
@@ -1659,7 +1844,7 @@ pub fn get_theme_editor(
     theme_path: &Path,
     platform: crate::editor::EditorPlatform,
 ) -> Result<String, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, false)?;
     editor_snapshot_unlocked(theme_path, platform)
 }
 
@@ -1680,7 +1865,7 @@ pub fn update_theme_editor(
         path,
         value.clone(),
     )?;
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     resolve_manual_theme_edits_unlocked(theme_path)?;
     let base = read_base(theme_path)?;
     let old_key = if is_unchosen(theme_path, &base)? {
@@ -1695,15 +1880,35 @@ pub fn update_theme_editor(
     let mut next = crate::editor::edit_theme_source_field(&source, target, path, value)?;
     let changed = canonical_source_json(&source)? != canonical_source_json(&next)?;
     if changed {
-        if is_built_in(source.id()) {
+        let forked = is_built_in(source.id());
+        if forked {
             let (id, name) = fork_identity(theme_path, &source)?;
             next.value["meta"]["id"] = json!(id);
             next.value["meta"]["name"] = json!(name);
             next = parse_source_value(next.value)?;
         }
+        let original_record = read_adjustments_for(theme_path, &old_key);
+        let original_source_bytes = (!forked)
+            .then(|| fs::read(source_path(theme_path, next.id())).ok())
+            .flatten();
         save_library_source(theme_path, &next)?;
-        remove_adjustments_for(theme_path, &old_key)?;
-        write_compiled(theme_path, &next, &base)?;
+        if let Err(error) = remove_adjustments_for(theme_path, &old_key) {
+            if forked {
+                let _ = fs::remove_file(source_path(theme_path, next.id()));
+            } else if let Some(bytes) = original_source_bytes {
+                let _ = fs::write(source_path(theme_path, next.id()), bytes);
+            }
+            return Err(error);
+        }
+        if let Err(error) = write_compiled(theme_path, &next, &base) {
+            let _ = write_adjustments_for(theme_path, &old_key, &original_record);
+            if forked {
+                let _ = fs::remove_file(source_path(theme_path, next.id()));
+            } else if let Some(bytes) = original_source_bytes {
+                let _ = fs::write(source_path(theme_path, next.id()), bytes);
+            }
+            return Err(error);
+        }
     }
     editor_snapshot_unlocked(theme_path, platform)
 }
@@ -1714,7 +1919,7 @@ pub fn set_theme_editor_color_scheme(
     platform: crate::editor::EditorPlatform,
     color_scheme: Option<UiColorScheme>,
 ) -> Result<String, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
     let (mut base, _) = read_yaml_for_update(theme_path)?;
     let root = base.as_mapping_mut().ok_or("Theme must be a mapping")?;
@@ -1748,7 +1953,7 @@ fn migrate_current_theme_once(theme_path: &Path) -> Result<bool, String> {
 
 #[cfg(test)]
 fn migrate_current_theme_once_for(theme_path: &Path, os: &str) -> Result<bool, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
     let (base, _) = read_base_for_update(theme_path)?;
     migrate_theme_from_base_for(theme_path, &base, os)
@@ -1839,7 +2044,7 @@ fn migrate_theme_from_base_for(theme_path: &Path, base: &Value, os: &str) -> Res
 /// Refresh an installed source at App startup without overwriting manual edits.
 /// A conflicting compiled file is left intact for `resolve_manual_theme_edits_unlocked`.
 pub fn refresh_current_theme(theme_path: &Path) -> Result<bool, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     refresh_current_theme_unlocked_for(theme_path, std::env::consts::OS)
 }
 
@@ -1855,21 +2060,24 @@ fn refresh_current_theme_unlocked_for(theme_path: &Path, os: &str) -> Result<boo
     if is_unchosen(theme_path, &base)? {
         return Ok(false);
     }
-    let source = if base.get("themeId").and_then(Value::as_str) == Some(SYSTEM_THEME_ID) {
+    let (raw, source) = if base.get("themeId").and_then(Value::as_str) == Some(SYSTEM_THEME_ID) {
         let Some(raw) = system_source(theme_path) else {
             return write_compiled_unchosen_if_changed_for(theme_path, os, &base);
         };
-        drawn_source_for(Some(theme_path), raw, SYSTEM_THEME_ID)?
+        let drawn = drawn_source_for(Some(theme_path), raw.clone(), SYSTEM_THEME_ID)?;
+        (raw, drawn)
     } else {
         let id = base
             .get("themeId")
             .and_then(Value::as_str)
             .ok_or("Missing current theme source")?;
-        read_drawn_source(theme_path, id)?
+        let raw = read_source(theme_path, id)?;
+        let drawn = drawn_source_for(Some(theme_path), raw.clone(), id)?;
+        (raw, drawn)
     };
     let base = read_base(theme_path)?;
     let yaml = value_yaml(&base)?;
-    if compiled_theme_has_manual_edits(&source, &yaml)? {
+    if compiled_theme_has_manual_edits_for_pair(&raw, &source, &yaml)? {
         return Ok(false);
     }
     let compiled = compile_theme(&source, &yaml)?;
@@ -1891,7 +2099,7 @@ fn set_system_palette_for(
     palette: Option<&str>,
     os: &str,
 ) -> Result<bool, String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     check_store_path(theme_path, theme_path)?;
     let path = system_palette_path(theme_path);
     check_store_path(theme_path, &path)?;
@@ -1974,6 +2182,26 @@ pub fn compiled_theme_has_manual_edits(
     Ok(false)
 }
 
+/// Like `compiled_theme_has_manual_edits`, but also recognizes a clean legacy
+/// `theme.yaml` (without `compiledHash`) compiled from the untouched `raw`
+/// source before an adjustment record was written, so startup can self-repair it.
+fn compiled_theme_has_manual_edits_for_pair(
+    raw: &ThemeSource,
+    drawn: &ThemeSource,
+    compiled_yaml: &str,
+) -> Result<bool, String> {
+    if !compiled_theme_has_manual_edits(drawn, compiled_yaml)? {
+        return Ok(false);
+    }
+    let actual = yaml_object(compiled_yaml)?;
+    if actual.get("compiledHash").is_none()
+        && !compiled_theme_has_manual_edits(raw, compiled_yaml)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Resolve a compiled-file conflict by saving the current v2 look as a new source.
 /// Return the active source path. Unrepresentable edits are backed up beside the
 /// compilation and logged before reapplying the source. A failed backup leaves the
@@ -1995,9 +2223,10 @@ fn resolve_manual_theme_edits_unlocked(theme_path: &Path) -> Result<PathBuf, Str
         .get("themeId")
         .and_then(Value::as_str)
         .ok_or("Missing current theme source")?;
-    let source = read_drawn_source(theme_path, id)?;
+    let raw = read_source(theme_path, id)?;
+    let source = drawn_source_for(Some(theme_path), raw.clone(), id)?;
     let yaml = value_yaml(&base)?;
-    if !compiled_theme_has_manual_edits(&source, &yaml)? {
+    if !compiled_theme_has_manual_edits_for_pair(&raw, &source, &yaml)? {
         if backup.is_some() {
             write_compiled(theme_path, &source, &base)?;
         }
@@ -2185,7 +2414,7 @@ pub(crate) fn write_source_settings(
     font_size: Option<f32>,
     changed_fields: Option<u8>,
 ) -> Result<(), String> {
-    let _lock = lock_store();
+    let _lock = lock_store_at(theme_path, true)?;
     resolve_manual_theme_edits_unlocked(theme_path)?;
     let mut base = read_base(theme_path)?;
     let was_unchosen = is_unchosen(theme_path, &base)?;
@@ -2263,18 +2492,26 @@ pub(crate) fn write_source_settings(
     }
 
     let drawn = adjusted(&raw_source, &record)?;
-    if record != original_record {
+    let changed = record != original_record;
+    if changed {
         write_adjustments_for(theme_path, &adj_key, &record)?;
     }
     if !base["ui"].is_object() {
         base["ui"] = json!({});
     }
     base["ui"]["colorScheme"] = serde_json::to_value(color_scheme).map_err(|e| e.to_string())?;
-    if was_unchosen {
+    let compiled_result = if was_unchosen {
         write_compiled_unchosen(theme_path, &base)
     } else {
         write_compiled(theme_path, &drawn, &base)
+    };
+    if let Err(error) = compiled_result {
+        if changed {
+            let _ = write_adjustments_for(theme_path, &adj_key, &original_record);
+        }
+        return Err(error);
     }
+    Ok(())
 }
 
 pub(crate) fn matches_shortcut_color(color: Option<crate::RgbaColor>, hex: &str) -> bool {
@@ -7490,5 +7727,233 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn import_overwrite_identical_source_clears_adjustments() {
+        let dir = TempDir::new();
+        let path = dir.theme();
+        let raw_json = json!({
+            "version": 3,
+            "meta": {"id": "my.identical-own", "name": "Identical Own", "appearance": "both"},
+            "common": {"accentColor": "#2D6A4F", "backgroundColor": "#FAF3E0"}
+        })
+        .to_string();
+        assert_eq!(import_theme(&path, &raw_json, false).unwrap().disposition, "installed");
+
+        // Active theme adjusted -> re-importing identical JSON with overwrite: true clears record & recompiles.
+        apply_theme(&path, "my.identical-own").unwrap();
+        set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+        assert_eq!(drawn(&path).ui.accent_color, crate::parse_color("#D87A32"));
+        let res = import_theme(&path, &raw_json, true).unwrap();
+        assert_eq!(res.disposition, "overwritten");
+        assert!(get_theme_adjustments(&path).unwrap().is_empty());
+        assert_eq!(drawn(&path).ui.accent_color, crate::parse_color("#2D6A4F"));
+
+        // Inactive theme adjusted -> re-importing identical JSON with overwrite: true also clears record.
+        set_theme_adjustment(&path, "cornerRadius", Some(json!(22.0))).unwrap();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        assert_eq!(read_adjustments_for(&path, "my.identical-own").corner_radius, Some(22.0));
+        let res = import_theme(&path, &raw_json, true).unwrap();
+        assert_eq!(res.disposition, "overwritten");
+        assert!(read_adjustments_for(&path, "my.identical-own").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_theme_yaml_write_rolls_back_adjustments_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.theme();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        fs::create_dir_all(path.with_file_name("themes")).unwrap();
+        // Make theme.yaml's parent dir read-only while themes/ remains writable:
+        // write_adjustments_for succeeds, then write_compiled fails and must roll back.
+        let orig_perms = fs::metadata(&dir.0).unwrap().permissions();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32")));
+        fs::set_permissions(&dir.0, orig_perms.clone()).unwrap();
+        assert!(err.is_err(), "write_compiled should fail in read-only parent dir");
+        assert!(
+            get_theme_adjustments(&path).unwrap().is_empty(),
+            "failed write must roll back .theme-adjustments.json"
+        );
+        assert!(!has_adjustments_file(&path));
+
+        // Also verify rollback restores a prior non-empty record.
+        set_theme_adjustment(&path, "cornerRadius", Some(json!(6.0))).unwrap();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32")));
+        fs::set_permissions(&dir.0, orig_perms).unwrap();
+        assert!(err.is_err());
+        let after = get_theme_adjustments(&path).unwrap();
+        assert_eq!(after.corner_radius, Some(6.0));
+        assert_eq!(after.accent_color, None);
+    }
+
+    #[test]
+    fn startup_repairs_stale_theme_yaml_without_compiled_hash() {
+        let dir = TempDir::new();
+        let path = dir.theme();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        // Strip compiledHash to simulate a legacy compiled theme.yaml.
+        let mut base = read_base(&path).unwrap();
+        base.as_object_mut().unwrap().remove("compiledHash");
+        fs::write(&path, value_yaml(&base).unwrap()).unwrap();
+        // Crash between writing record and writing theme.yaml.
+        write_adjustments_for(
+            &path,
+            BLANK_THEME_ID,
+            &ThemeAdjustments { accent_color: Some("#0F9F8F".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(refresh_current_theme(&path).unwrap(), "must repair without compiledHash");
+        assert_eq!(drawn(&path).ui.accent_color, crate::parse_color("#0F9F8F"));
+        assert!(read_base(&path).unwrap().get("compiledHash").is_some());
+
+        // Real manual edit without compiledHash must still be preserved, not overwritten.
+        let dir2 = TempDir::new();
+        let path2 = dir2.theme();
+        apply_theme(&path2, BLANK_THEME_ID).unwrap();
+        let mut base2 = read_base(&path2).unwrap();
+        base2.as_object_mut().unwrap().remove("compiledHash");
+        base2["font"]["size"] = json!(27.0);
+        fs::write(&path2, value_yaml(&base2).unwrap()).unwrap();
+        write_adjustments_for(
+            &path2,
+            BLANK_THEME_ID,
+            &ThemeAdjustments { accent_color: Some("#0F9F8F".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(!refresh_current_theme(&path2).unwrap(), "manual edit must not be overwritten");
+        assert_eq!(read_base(&path2).unwrap()["font"]["size"], json!(27.0));
+    }
+
+    #[test]
+    fn clear_theme_adjustments_removes_builtin_record_active_and_inactive() {
+        let dir = TempDir::new();
+        let path = dir.theme();
+        apply_theme(&path, "keytao.peach").unwrap();
+        set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        set_theme_adjustment(&path, "cornerRadius", Some(json!(5.0))).unwrap();
+
+        // Clearing inactive built-in removes only its record.
+        clear_theme_adjustments(&path, "keytao.peach").unwrap();
+        assert!(read_adjustments_for(&path, "keytao.peach").is_empty());
+        assert_eq!(get_theme_adjustments(&path).unwrap().corner_radius, Some(5.0));
+
+        // Clearing active built-in removes its record and recompiles theme.yaml.
+        clear_theme_adjustments(&path, BLANK_THEME_ID).unwrap();
+        assert!(get_theme_adjustments(&path).unwrap().is_empty());
+        assert!(!has_adjustments_file(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_theme_adjustments_is_ignored_on_read_and_rejected_on_write() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new();
+        let path = dir.theme();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        let outside = TempDir::new();
+        let target = outside.0.join("evil-adjustments.json");
+        fs::write(&target, r##"{"keytao.blank":{"accentColor":"#D87A32"}}"##).unwrap();
+        let adj_file = adjustments_path(&path);
+        fs::create_dir_all(adj_file.parent().unwrap()).unwrap();
+        symlink(&target, &adj_file).unwrap();
+
+        assert!(!has_adjustments_file(&path));
+        assert!(
+            get_theme_adjustments(&path).unwrap().is_empty(),
+            "symlink .theme-adjustments.json must never be followed on read"
+        );
+        assert_ne!(drawn(&path).ui.accent_color, crate::parse_color("#D87A32"));
+        assert!(
+            set_theme_adjustment(&path, "cornerRadius", Some(json!(8.0))).is_err(),
+            "writing through symlink .theme-adjustments.json must fail"
+        );
+    }
+
+    #[test]
+    fn cross_process_store_lock_serializes_writes_times_out_and_stays_hidden() {
+        const CHILD_MODE: &str = "KEYTAO_THEME_LOCK_CHILD";
+        const CHILD_PATH: &str = "KEYTAO_THEME_LOCK_PATH";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            let theme_path = PathBuf::from(std::env::var(CHILD_PATH).unwrap());
+            if mode == "write_radius" {
+                set_theme_adjustment(&theme_path, "cornerRadius", Some(json!(12.0))).unwrap();
+            } else if mode == "hold_lock" {
+                let _lock = lock_store_at(&theme_path, true).unwrap();
+                fs::write(theme_path.with_file_name("lock-ready"), "1").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
+            return;
+        }
+
+        // 1. Concurrent OS processes writing accentColor & cornerRadius lose zero updates.
+        let exe = std::env::current_exe().unwrap();
+        for round in 0..8 {
+            let dir = TempDir::new();
+            let path = dir.theme();
+            apply_theme(&path, BLANK_THEME_ID).unwrap();
+            let mut child = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "theme_store::tests::cross_process_store_lock_serializes_writes_times_out_and_stays_hidden",
+                ])
+                .env(CHILD_MODE, "write_radius")
+                .env(CHILD_PATH, &path)
+                .spawn()
+                .unwrap();
+            set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32"))).unwrap();
+            assert!(child.wait().unwrap().success(), "round {round} child failed");
+            let rec = get_theme_adjustments(&path).unwrap();
+            assert_eq!(rec.accent_color.as_deref(), Some("#D87A32"), "round {round} lost accentColor");
+            assert_eq!(rec.corner_radius, Some(12.0), "round {round} lost cornerRadius");
+            let r = drawn(&path);
+            assert_eq!(r.ui.accent_color, crate::parse_color("#D87A32"), "round {round} yaml accent desync");
+            assert_eq!(r.panel.corner_radius, 12.0, "round {round} yaml radius desync");
+
+            // Lock file never appears in lists, switcher, or export.
+            assert!(store_lock_path(&path).is_file());
+            assert!(list_themes(&path).unwrap().iter().all(|t| !t.id.contains("lock")));
+            assert!(list_switcher_themes(&path).unwrap().iter().all(|t| !t.id.contains("lock")));
+            assert!(!export_theme(&path, BLANK_THEME_ID).unwrap().json.contains("theme-store.lock"));
+        }
+
+        // 2. Holding the lock in another process causes a ~2s timeout error.
+        let dir = TempDir::new();
+        let path = dir.theme();
+        apply_theme(&path, BLANK_THEME_ID).unwrap();
+        let ready = path.with_file_name("lock-ready");
+        let mut holder = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "theme_store::tests::cross_process_store_lock_serializes_writes_times_out_and_stays_hidden",
+            ])
+            .env(CHILD_MODE, "hold_lock")
+            .env(CHILD_PATH, &path)
+            .spawn()
+            .unwrap();
+        let wait_start = std::time::Instant::now();
+        while !ready.exists() && wait_start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "holder process did not acquire lock");
+        let start = std::time::Instant::now();
+        let result = set_theme_adjustment(&path, "accentColor", Some(json!("#D87A32")));
+        let elapsed = start.elapsed();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(result.is_err(), "expected lock timeout error");
+        assert!(
+            result.unwrap_err().contains("timed out"),
+            "error should report lock timeout"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1800),
+            "lock timeout returned too early: {elapsed:?}"
+        );
     }
 }

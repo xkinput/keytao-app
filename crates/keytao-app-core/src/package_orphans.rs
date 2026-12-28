@@ -1223,6 +1223,8 @@ mod tests {
         for (relative, bytes) in [
             ("theme.yaml", b"ui: {}\n".as_slice()),
             ("themes/my.custom.yaml", b"id: my.custom\n"),
+            ("themes/.theme-store.lock", b""),
+            ("themes/.theme-adjustments.json", b"{}"),
             ("theme-backgrounds/dune-light.png", b"png-bytes"),
             ("keyboard.yaml", b"layers: {}\n"),
             ("keyboards/my.custom.yaml", b"id: my.custom\n"),
