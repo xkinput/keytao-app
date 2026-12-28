@@ -60,9 +60,9 @@ Future<({SkinController app, SkinCore core})> _pumpApp(
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
   }
 
-  final core = _SearchTestCore()..current = 'keytao.standard';
-  core.fork(core.find('keytao.celadon'), name: '青瓷 · 夏');
-  core.fork(core.find('keytao.night-watch'), name: '夜航（副本）');
+  final core = _SearchTestCore()..current = 'keytao.blank';
+  core.fork(core.find('keytao.peach'), name: '青瓷 · 夏');
+  core.fork(core.find('keytao.keycap'), name: '夜航（副本）');
   RustLib.initMock(api: core);
   addTearDown(RustLib.dispose);
 

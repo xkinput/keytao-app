@@ -215,13 +215,16 @@ void main() {
       final root = Directory.systemTemp.createTempSync('keytao-mode-backdrop-');
       addTearDown(() => root.deleteSync(recursive: true));
       Directory('${root.path}/theme-backgrounds').createSync();
-      File('../docs/themes/recipes/theme-backgrounds/ink-mist.png')
-          .copySync('${root.path}/theme-backgrounds/ink-mist.png');
+      File('../crates/keytao-theme/backgrounds/ridge-day.png')
+          .copySync('${root.path}/theme-backgrounds/ridge-day.png');
       final theme = controller.resolveCandidatePanelPreview(
         colorScheme: UiColorSchemeDto.light,
         accentColor: '#3B73D9',
         fontSize: 20,
         systemDark: false,
+      );
+      theme['modeHint']['background'] = Map<String, dynamic>.from(
+        theme['panel']['background'] as Map,
       );
       theme['panel']['material'] = 'liquid';
       Widget preview() => KeyTaoTheme(
@@ -239,7 +242,7 @@ void main() {
       );
       expect(material, findsOneWidget);
 
-      theme['panel']['backgroundImage'] = 'ink-mist';
+      theme['panel']['backgroundImage'] = 'ridge-day';
       await tester.pumpWidget(preview());
       final wallpaper = find.descendant(
         of: find.byType(ModeHintBadge),
@@ -247,6 +250,18 @@ void main() {
       );
       expect(tester.widget<Image>(wallpaper).fit, BoxFit.none);
       expect(material, findsOneWidget);
+
+      // A mode hint with its own background (e.g. leaves' accent badge) must
+      // not be covered by the panel's wallpaper or glass backdrop.
+      theme['modeHint']['background'] = {
+        'red': 62,
+        'green': 91,
+        'blue': 58,
+        'alpha': 255,
+      };
+      await tester.pumpWidget(preview());
+      expect(wallpaper, findsNothing);
+      expect(material, findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -331,14 +346,14 @@ void main() {
         fontSize: 20,
         systemDark: false,
       );
-      theme['panel']['backgroundImage'] = 'ink-mist';
+      theme['panel']['backgroundImage'] = 'ridge-day';
       theme['panel']['background']['alpha'] = 153;
-      theme['mobile']['keyboard']['backgroundImage'] = 'tidal-blue';
+      theme['mobile']['keyboard']['backgroundImage'] = 'sky-day';
       theme['mobile']['keyboard']['background']['alpha'] = 64;
       theme['mobile']['keyboard']['backgroundOpacity'] = 0.5;
       for (final (keyboard, id, alpha) in [
-        (false, 'ink-mist', 153),
-        (true, 'tidal-blue', 64),
+        (false, 'ridge-day', 153),
+        (true, 'sky-day', 64),
       ]) {
         await tester.pumpWidget(
           KeyTaoTheme(

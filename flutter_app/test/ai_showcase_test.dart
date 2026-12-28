@@ -628,35 +628,35 @@ void main() {
         if (tempRoot.existsSync()) tempRoot.deleteSync(recursive: true);
       });
       Link('${tempRoot.path}/theme-backgrounds').createSync(
-        Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+        Directory('../crates/keytao-theme/backgrounds').absolute.path,
       );
       await tester.pumpWidget(const SizedBox());
       await tester.runAsync(() async {
         final context = tester.element(find.byType(SizedBox));
-        for (final id in const ['ink-mist', 'tidal-blue']) {
+        for (final id in const ['ridge-day', 'sky-day']) {
           final img = themeBackgroundImage(tempRoot.path, id)!;
           await precacheImage(img, context);
         }
       });
 
-      // 1. All preset image, glass, and DIY themes through all 16 steps per
+      // 1. All preset image, glass, and custom themes through all 16 steps per
       // platform (light + dark), plus vertical centring checks on image/glass
       // themes with real background pictures loaded from tempRoot.
       const centredThemes = {
-        'keytao.art-ink',
-        'keytao.art-tide',
-        'keytao.frosted-glass',
-        'keytao.celadon',
+        'keytao.ridge',
+        'keytao.sky',
+        'keytao.liquid-glass',
+        'keytao.peach',
       };
       for (final themeId in const [
-        'keytao.art-ink',
-        'keytao.art-tide',
-        'keytao.frosted-glass',
-        'keytao.celadon',
-        'keytao.neon',
-        'keytao.eink',
-        'keytao.high-contrast',
-        'keytao.candy-pill',
+        'keytao.ridge',
+        'keytao.sky',
+        'keytao.leaves',
+        'keytao.liquid-glass',
+        'keytao.flow',
+        'keytao.phosphor',
+        'keytao.keycap',
+        'keytao.peach',
       ]) {
         final preset = core.find(themeId);
         for (final platform in const [
@@ -734,7 +734,7 @@ void main() {
 
       // 2. Corrupt panel themes and mutated themes targeting every guard check.
       Map<String, dynamic> validCopy() => Map<String, dynamic>.from(
-        (core.find('keytao.default').looks['light'] as Map<String, dynamic>).map(
+        (core.find('keytao.blank').looks['light'] as Map<String, dynamic>).map(
           (k, v) => MapEntry(k, v),
         ),
       );

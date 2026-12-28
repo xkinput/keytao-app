@@ -26,7 +26,7 @@ void main() {
   setUpAll(() {
     if (pictures.existsSync()) pictures.deleteSync();
     pictures.createSync(
-      Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+      Directory('../crates/keytao-theme/backgrounds').absolute.path,
     );
   });
   group('browse', () => _shots(_browse));
@@ -72,7 +72,7 @@ class _Market {
     bool openBrowse = true,
   }) async {
     RustLib.dispose();
-    core = MarketCore()..current = 'keytao.standard';
+    core = MarketCore()..current = 'keytao.blank';
     RustLib.initMock(api: core);
     app = MarketController(s.platform, core, userRoot: _root);
     app.candidatePageSize = 5;
@@ -318,7 +318,7 @@ Future<void> _narrowScale(_Market m) async {
   if (parity != null || !m.s.phone) return;
   final s = m.s;
   RustLib.dispose();
-  final core = MarketCore()..current = 'keytao.standard';
+  final core = MarketCore()..current = 'keytao.blank';
   RustLib.initMock(api: core);
   final kbItem = core.keyboardSeeds.first.item;
   for (final (tag, width, scale) in const [

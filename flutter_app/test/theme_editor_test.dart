@@ -272,15 +272,15 @@ void main() {
     final app = await _edit(tester);
     await _open(tester, '面板');
     await _tap(tester, byLabel('面板阴影'));
-    app.core.current = 'keytao.calm';
-    app.activeThemeId = 'keytao.calm';
+    app.core.current = 'keytao.peach';
+    app.activeThemeId = 'keytao.peach';
     app.uiSettings = null;
     app.notifyListeners();
     await _settle(tester);
     expect(byLabel('面板，已改 1'), findsOneWidget);
     await _tap(tester, find.text('保存'));
     expect(app.core.calls, [
-      'apply keytao.default',
+      'apply keytao.blank',
       'update light pc.panel.shadow false',
     ]);
   });
@@ -295,7 +295,7 @@ void main() {
     await _tap(tester, byLabel('主题，更多'));
     await _tap(tester, find.text('导出文件'));
     // The library knows only the theme that it was made from.
-    expect(app.shared, ['${app.core.find('keytao.default').name}.json']);
+    expect(app.shared, ['${app.core.find('keytao.blank').name}.json']);
   });
 
   testWidgets('a theme.yaml that was edited by hand can be renamed', (
@@ -399,16 +399,16 @@ void main() {
     await _tap(tester, byLabel('面板阴影'));
     unawaited(
       app.themeLibraryAction(
-        () => core.applyTheme(id: 'keytao.calm'),
+        () => core.applyTheme(id: 'keytao.peach'),
         refresh: true,
-        appliedThemeId: 'keytao.calm',
+        appliedThemeId: 'keytao.peach',
       ),
     );
     await _settle(tester);
     final own = app.core.themes.singleWhere((theme) => !theme.builtIn);
     await _tap(tester, find.text('保存'));
     expect(app.core.calls, [
-      'apply keytao.calm',
+      'apply keytao.peach',
       'apply ${own.id}',
       'update light pc.panel.shadow false',
     ]);
@@ -429,7 +429,7 @@ void main() {
     await _tap(tester, byLabel('面板阴影'));
     app.core
       ..themes.removeWhere((theme) => theme.id == own)
-      ..current = 'keytao.default';
+      ..current = 'keytao.blank';
     await _tap(tester, find.text('保存'));
     expect(app.core.calls, ['apply $own']);
     expect(find.textContaining('No such file'), findsOneWidget);
@@ -521,7 +521,7 @@ void main() {
             of: find.byKey(const ValueKey('theme-color-popup')),
             matching: find.byType(EditableText),
           ),
-          '#102030',
+          '#102030FF',
         );
         await tester.pump(const Duration(milliseconds: 80));
         const picked = {'red': 16, 'green': 32, 'blue': 48, 'alpha': 255};
@@ -614,7 +614,7 @@ void main() {
         tester,
         platform: BridgePlatform.ios,
         size: const Size(390, 844),
-        setUp: (app) => app.selectTheme('keytao.standard'),
+        setUp: (app) => app.selectTheme('keytao.peach'),
       );
       await _open(tester, '功能键');
 
@@ -645,12 +645,12 @@ void main() {
         const {'red': 15, 'green': 159, 'blue': 143, 'alpha': 255},
       );
 
-      final back = tester.widget<Container>(
-        find.byKey(const ValueKey('keyboard-preview-key-⌫')).last,
+      final fnKey = tester.widget<Container>(
+        find.byKey(const ValueKey('keyboard-preview-key-123')).last,
       );
-      final backDeco = back.decoration as BoxDecoration;
-      expect(backDeco.gradient, isNull);
-      expect(backDeco.color, const Color(0xFFCFE7E2));
+      final fnDeco = fnKey.decoration as BoxDecoration;
+      expect(fnDeco.gradient, isNull);
+      expect(fnDeco.color, const Color(0xFFCFE7E2));
 
       final enter = tester.widget<Container>(
         find
@@ -832,6 +832,9 @@ void main() {
         tester,
         setUp: (app) {
           for (final look in ['light', 'dark']) {
+            (app.core.theme.source[look]?['common'] as Map?)?.remove(
+              'accentColor',
+            );
             app.core.theme.looks[look]['ui']['accentColor'] = accent;
           }
         },
@@ -1002,12 +1005,11 @@ void main() {
     expect(tester.widget<Pressable>(byLabel('重命名')).onPress, isNull);
     await _tap(tester, find.text('切换主题'));
     expect(find.byType(ThemeLibrarySection), findsOneWidget);
-    await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
-    await _tap(tester, byLabel('应用主题 青瓷'));
+    await _tap(tester, byLabel('应用主题 蜜桃'));
     expect(app.core.calls, ['apply ${app.core.current}']);
     await _tap(tester, find.text('完成'));
     expect(find.byType(ThemeLibrarySection), findsNothing);
-    expect(find.text('青瓷'), findsWidgets);
+    expect(find.text('蜜桃'), findsWidgets);
     expect(_dirty(tester), isFalse);
   });
 
@@ -1238,7 +1240,7 @@ void main() {
       );
       await _tap(tester, find.text('PC'));
       await _open(tester, '背景与材质');
-      await _tap(tester, find.text('磨砂玻璃'));
+      await _tap(tester, find.text('液态玻璃'));
       expect(byLabel('背景材质：恢复默认'), findsOneWidget);
       expect(cutSegments(tester), isEmpty);
       expect(smallestSegments(tester), greaterThan(.9));

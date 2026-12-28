@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
@@ -20,6 +21,7 @@ class SyncCore implements RustLibApi {
   String? writtenAccent;
   double? radius;
   String background = '';
+  String? themePath;
   ImeUiSettingsDto get ui => ImeUiSettingsDto(
     colorScheme: UiColorSchemeDto.auto,
     effectiveColorScheme: EffectiveColorSchemeDto.dark,
@@ -34,6 +36,7 @@ class SyncCore implements RustLibApi {
     cornerRadius: radius,
     backgroundColor: background,
     themeExists: true,
+    themePath: themePath,
     message: '',
   );
   final profile = <String, dynamic>{
@@ -545,6 +548,41 @@ void main() {
       expect(api.appliedThemes, ['keytao.liquid_glass']);
       expect(controller.lastSchemeSyncAt, '2026-12-04T10:00:00Z');
       expect(api.lastSyncAt, '2026-12-04T10:00:00Z');
+    },
+  );
+
+  testWidgets(
+    'unchosen platform default does not travel as a chosen theme_id in sync',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('keytao-sync-unchosen-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final themeFile = File('${dir.path}/theme.yaml')
+        ..writeAsStringSync('version: 2\nui:\n  colorScheme: dark\n');
+
+      api
+        ..themePath = themeFile.path
+        ..radius = 15
+        ..background = '#F9F9F9';
+      controller.activeThemeId = 'keytao.macos';
+
+      // Unchosen theme.yaml (no themeId) must not export theme_id or theme-owned style fields.
+      expect(await controller.saveUi(colorScheme: UiColorSchemeDto.dark), isTrue);
+      final unchosenUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
+      expect(unchosenUi.containsKey('theme_id'), isFalse);
+      expect(unchosenUi.containsKey('corner_radius'), isFalse);
+      expect(unchosenUi.containsKey('background_color'), isFalse);
+      expect(unchosenUi['color_scheme'], 'auto');
+
+      // Once user explicitly chooses a theme (themeId written), theme_id travels in sync.
+      themeFile.writeAsStringSync(
+        'version: 2\nthemeId: keytao.blank\nui:\n  colorScheme: dark\n',
+      );
+      controller.activeThemeId = 'keytao.blank';
+      expect(await controller.saveUi(colorScheme: UiColorSchemeDto.dark), isTrue);
+      final chosenUi = api.savedSettings!['ime_ui'] as Map<String, dynamic>;
+      expect(chosenUi['theme_id'], 'keytao.blank');
+      expect(chosenUi['corner_radius'], 15.0);
+      expect(chosenUi['background_color'], '#F9F9F9');
     },
   );
 }

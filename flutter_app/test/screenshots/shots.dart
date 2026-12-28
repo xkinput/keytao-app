@@ -61,7 +61,7 @@ final _standardTheme =
             ) as Map<String, dynamic>)['themes']
             as List)
         .cast<Map<String, dynamic>>()
-        .firstWhere((theme) => theme['id'] == 'keytao.standard');
+        .firstWhere((theme) => theme['id'] == 'keytao.blank');
 
 /// The core behind the pages. Extend it for calls that a page makes itself.
 class ShotCore implements RustLibApi {

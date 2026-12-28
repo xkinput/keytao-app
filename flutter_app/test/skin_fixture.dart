@@ -26,7 +26,14 @@ Map<String, dynamic> _copy(Map<String, dynamic> value) =>
     jsonDecode(jsonEncode(value)) as Map<String, dynamic>;
 
 class SkinTheme {
-  SkinTheme(this.id, this.name, this.source, this.looks, {this.builtIn = true});
+  SkinTheme(
+    this.id,
+    this.name,
+    this.source,
+    this.looks, {
+    this.builtIn = true,
+    this.category = 'custom',
+  });
   factory SkinTheme._preset(Map<String, dynamic> theme) => SkinTheme(
     theme['id'] as String,
     theme['name'] as String,
@@ -36,12 +43,14 @@ class SkinTheme {
       for (final look in const ['light', 'dark'])
         look: _copy(theme[look] as Map<String, dynamic>),
     },
+    category: theme['category'] as String? ?? 'custom',
   );
   final String id;
   String name;
   final Map<String, dynamic> source;
   final Map<String, dynamic> looks;
   final bool builtIn;
+  final String category;
 }
 
 /// The theme library of the core, in memory.
@@ -50,8 +59,8 @@ class SkinCore extends ShotCore {
     for (final theme in _capture['themes'] as List) SkinTheme._preset(theme),
   ];
 
-  /// A theme without values of its own, so every field can be told apart.
-  String current = 'keytao.default';
+  /// The default solid theme for fixture tests.
+  String current = 'keytao.blank';
 
   /// The calls that change a theme, such as `apply keytao.calm`.
   final calls = <String>[];
@@ -318,7 +327,7 @@ class SkinCore extends ShotCore {
         final id = text(#id);
         return _call('delete $id', () {
           themes.removeWhere((theme) => theme.id == id);
-          if (current == id) current = 'keytao.standard';
+          if (current == id) current = 'keytao.blank';
         });
       case #crateApiCoreGetImeUiSettings:
         // Never the same object, as from the core.
@@ -351,14 +360,7 @@ class SkinCore extends ShotCore {
   ImeUiSettingsDto? settings;
 
   String? _accentOverride() {
-    if (theme.builtIn &&
-        const {
-          'keytao.standard',
-          'keytao.system',
-          'keytao.material-you',
-        }.contains(theme.id)) {
-      return null;
-    }
+    if (theme.builtIn) return null;
     final own =
         (theme.source['common'] as Map?)?['accentColor'] as String? ??
         (theme.source['light'] as Map?)?['common']?['accentColor'] as String?;
@@ -565,11 +567,8 @@ class SkinCore extends ShotCore {
     }
   }
 
-  static String _category(SkinTheme theme) => !theme.builtIn
-      ? 'diy'
-      : theme.looks['light']['mobile']['keyboard']['backgroundImage'] != null
-      ? 'image'
-      : 'solid';
+  static String _category(SkinTheme theme) =>
+      theme.builtIn ? theme.category : 'custom';
 
   static Map<String, int> _rgba(String hex) {
     final value = int.parse(hex.substring(1).padRight(8, 'F'), radix: 16);

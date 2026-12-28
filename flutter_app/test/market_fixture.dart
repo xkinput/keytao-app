@@ -83,7 +83,7 @@ MarketItemDto makeMarketKeyboard({
 /// Prototype catalog matching `.agent-runs/redesign/parity/market-states.md`.
 List<MarketSeedItem> prototypeThemeSeeds() => [
   MarketSeedItem(
-    backingThemeId: 'keytao.celadon',
+    backingThemeId: 'keytao.peach',
     item: makeMarketTheme(
       id: 't-01',
       name: '青瓷微雨',
@@ -94,7 +94,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.night-watch',
+    backingThemeId: 'keytao.keycap',
     item: makeMarketTheme(
       id: 't-02',
       name: '琥珀夜航',
@@ -105,7 +105,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.art-ink',
+    backingThemeId: 'keytao.ridge',
     item: makeMarketTheme(
       id: 't-03',
       name: '雾竹烟雨',
@@ -116,7 +116,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.sakura-plum',
+    backingThemeId: 'keytao.peach',
     item: makeMarketTheme(
       id: 't-04',
       name: '早樱微醺',
@@ -127,7 +127,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.paper-ink',
+    backingThemeId: 'keytao.blank',
     item: makeMarketTheme(
       id: 't-05',
       name: '旧纸松烟',
@@ -138,7 +138,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.sea-salt',
+    backingThemeId: 'keytao.sky',
     item: makeMarketTheme(
       id: 't-06',
       name: '海盐气泡',
@@ -149,7 +149,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.aurora',
+    backingThemeId: 'keytao.flow',
     item: makeMarketTheme(
       id: 't-07',
       name: '北境极光',
@@ -160,7 +160,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.keycap-latte',
+    backingThemeId: 'keytao.keycap',
     item: makeMarketTheme(
       id: 't-08',
       name: '热拿铁键帽',
@@ -171,7 +171,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.art-tide',
+    backingThemeId: 'keytao.sky',
     item: makeMarketTheme(
       id: 't-09',
       name: '深海潮汐',
@@ -182,7 +182,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.dunhuang',
+    backingThemeId: 'keytao.ridge',
     item: makeMarketTheme(
       id: 't-10',
       name: '莫高飞天',
@@ -193,7 +193,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.candy-pill',
+    backingThemeId: 'keytao.peach',
     item: makeMarketTheme(
       id: 't-11',
       name: '薄荷糖果胶囊',
@@ -204,7 +204,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.eink',
+    backingThemeId: 'keytao.blank',
     item: makeMarketTheme(
       id: 't-12',
       name: '水墨阅读器高对比度极简清晰护眼版',
@@ -215,7 +215,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.cinnabar',
+    backingThemeId: 'keytao.keycap',
     item: makeMarketTheme(
       id: 't-13',
       name: '朱砂印泥',
@@ -226,7 +226,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.nebula',
+    backingThemeId: 'keytao.flow',
     item: makeMarketTheme(
       id: 't-14',
       name: '深空星云',
@@ -237,7 +237,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.terminal',
+    backingThemeId: 'keytao.phosphor',
     item: makeMarketTheme(
       id: 't-15',
       name: '琥珀终端机',
@@ -248,7 +248,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.qinghua',
+    backingThemeId: 'keytao.leaves',
     item: makeMarketTheme(
       id: 't-16',
       name: '青花釉里',
@@ -259,7 +259,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.sunset',
+    backingThemeId: 'keytao.peach',
     item: makeMarketTheme(
       id: 't-17',
       name: '橘海余晖',
@@ -271,7 +271,7 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
     ),
   ),
   MarketSeedItem(
-    backingThemeId: 'keytao.frosted-glass',
+    backingThemeId: 'keytao.liquid-glass',
     item: makeMarketTheme(
       id: 't-18',
       name: '霜雪毛玻璃',
@@ -405,7 +405,7 @@ class MarketCore extends SkinCore {
   /// Seeds a downloaded theme directly into the local theme store and installed map.
   SkinTheme seedInstalledTheme(String marketId, {bool active = false}) {
     final seed = themeSeeds.firstWhere((s) => s.item.id == marketId);
-    final base = this.find(seed.backingThemeId ?? 'keytao.celadon');
+    final base = this.find(seed.backingThemeId ?? 'keytao.peach');
     final copy = fork(base, name: seed.item.name);
     installed[marketId] = InstalledMarketItemDto(
       kind: MarketKindDto.theme,
@@ -457,7 +457,7 @@ class MarketCore extends SkinCore {
   /// Removes a theme locally (simulating user deleting it on 皮肤与键盘).
   void deleteLocalTheme(String localId) {
     themes.removeWhere((t) => t.id == localId);
-    if (current == localId) current = 'keytao.standard';
+    if (current == localId) current = 'keytao.blank';
   }
 
   /// Removes a keyboard locally (simulating user deleting it on 键盘方案).
@@ -549,7 +549,7 @@ class MarketCore extends SkinCore {
           message: '需要更新 App',
         );
       }
-      final backing = this.find(seed?.backingThemeId ?? 'keytao.celadon');
+      final backing = this.find(seed?.backingThemeId ?? 'keytao.peach');
       Map<String, dynamic> withFont(Map<String, dynamic> raw) {
         final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
         final font = copy['font'];
@@ -644,7 +644,7 @@ class MarketCore extends SkinCore {
     }
     final seed = _findSeed(item.id);
     if (item.kind == MarketKindDto.theme) {
-      final base = this.find(seed?.backingThemeId ?? 'keytao.celadon');
+      final base = this.find(seed?.backingThemeId ?? 'keytao.peach');
       final copy = fork(base, name: item.name);
       installed[item.id] = InstalledMarketItemDto(
         kind: MarketKindDto.theme,
@@ -846,7 +846,7 @@ class UpdateRequest {
 /// In-memory Rust core mock for market share and "我的分享" tests.
 class MarketShareCore extends SkinCore {
   MarketShareCore({bool withOwnItems = true, bool signedIn = true}) {
-    current = 'keytao.standard';
+    current = 'keytao.blank';
     if (signedIn) {
       account = const AccountUserDto(
         id: 7,
@@ -895,9 +895,9 @@ class MarketShareCore extends SkinCore {
 
   void _addPrototypeOwnThemes() {
     for (final (id, name, from, accent, radius, ownPic) in const [
-      ('my.celadon', '青瓷 · 夏', 'keytao.celadon', '#0B7F73', 18, false),
-      ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32', null, false),
-      ('my.mist', '山雾 · 自选图', 'keytao.celadon', '#176553', 14, true),
+      ('my.celadon', '青瓷 · 夏', 'keytao.peach', '#0B7F73', 18, false),
+      ('my.night', '夜航（副本）', 'keytao.keycap', '#D87A32', null, false),
+      ('my.mist', '山雾 · 自选图', 'keytao.ridge', '#176553', 14, true),
     ]) {
       final base = this.find(from);
       final source = jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
@@ -969,7 +969,7 @@ class MarketShareCore extends SkinCore {
     ];
     itemThemeIds['m-01'] = 'my.celadon';
     itemKeyboardLayouts['m-02'] = kbLayout;
-    itemThemeIds['m-03'] = 'keytao.sunset';
+    itemThemeIds['m-03'] = 'keytao.peach';
   }
 
   /// Registers a custom keyboard on [controller] and in this mock core.
@@ -1242,7 +1242,7 @@ class MarketShareCore extends SkinCore {
     loadRequests.add('${item.id}:${item.contentHash}');
     if (loadError case final error?) throw error;
     if (item.kind == MarketKindDto.theme) {
-      final themeId = itemThemeIds[item.id] ?? 'keytao.celadon';
+      final themeId = itemThemeIds[item.id] ?? 'keytao.peach';
       final theme = this.find(themeId);
       return MarketLoadedItemDto(
         kind: MarketKindDto.theme,

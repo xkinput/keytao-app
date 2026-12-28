@@ -67,7 +67,7 @@ void main() {
   for (final (platform, size) in const [
     (BridgePlatform.macOs, Size(1440, 1600)),
     (BridgePlatform.windows, Size(700, 1600)),
-    (BridgePlatform.ios, Size(390, 1600)),
+    (BridgePlatform.ios, Size(390, 1900)),
   ]) {
     testWidgets('applying a theme changes no colour and no size of the App '
         'at ${size.width}', (tester) async {
@@ -96,7 +96,6 @@ void main() {
         return bytes;
       }))!;
 
-      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       // Lets the logo load.
       await shoot();
       await tester.pumpAndSettle();
@@ -162,7 +161,6 @@ void main() {
         size: Size(width, 1600),
         textScale: 1.5,
       );
-      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       List<Rect> places() => [
         for (final button in [find.byType(AppButton), find.byType(ThemeCard)])
           for (final element in button.evaluate())
@@ -192,7 +190,7 @@ void main() {
       tester,
       size: const Size(1200, 1600),
       setUp: (app) {
-        app.selectTheme('keytao.standard');
+        app.selectTheme('keytao.blank');
         final current = app.uiSettings!;
         app.uiSettings = app.core.settings = ImeUiSettingsDto(
           colorScheme: UiColorSchemeDto.dark,
@@ -241,7 +239,7 @@ void main() {
     expect(after.embeddedComposition, isFalse);
     expect(after.hideCandidatePanel, isFalse);
     expect(after.fontSize, 22);
-    expect(after.cornerRadius, 20);
+    expect(after.cornerRadius, 12);
     expect(after.backgroundColor, '#EDF1F6');
     expect(after.candidatePanelMaxWidth, 720);
   });
@@ -391,11 +389,11 @@ void main() {
         }
       }
       await _tap(tester, find.text(SkinTab.theme.label));
-      // The groups of the library, its menus and the pickers.
-      for (final group in ['图片', '我的', '内置', 'KeyTao 与系统']) {
-        await _tap(tester, find.textContaining(RegExp('^$group \\d+\$')));
-        expect(tester.takeException(), isNull, reason: group);
-      }
+      // Both library groups appear on one page without tabs.
+      expect(find.byKey(const ValueKey('theme-groups')), findsNothing);
+      expect(find.text('纯色'), findsOneWidget);
+      expect(find.text('定制'), findsOneWidget);
+      expect(tester.takeException(), isNull);
       await _tap(tester, byLabel('主题库操作'));
       expect(find.text('粘贴导入'), findsOneWidget);
       expect(tester.takeException(), isNull);
