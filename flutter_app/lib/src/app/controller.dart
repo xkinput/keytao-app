@@ -1542,6 +1542,18 @@ class AppController extends ChangeNotifier {
   final Set<String> syncedSchemes = {};
   String? lastSchemeSyncAt;
   String? activeThemeId;
+  ThemeAdjustmentsDto themeAdjustments = const ThemeAdjustmentsDto();
+  Set<String> _knownThemeIds = const {};
+  final LinkedHashMap<
+    String,
+    ({
+      (bool, String?) themeTarget,
+      Object? value,
+      bool? hideCandidatePanel,
+      List<Completer<bool>> waiters,
+    })
+  > _queuedThemeAdjustments = LinkedHashMap();
+  Future<void>? _drainingThemeAdjustments;
   List<Map<String, dynamic>> cloudPackages = [];
   bool schemeSyncBusy = false;
   String? schemeSyncError;
@@ -5884,6 +5896,25 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  bool get _hasExplicitThemeChoice => _hasExplicitThemeChoiceFor(uiSettings);
+
+  bool _hasExplicitThemeChoiceFor(ImeUiSettingsDto? ui) {
+    if (ui == null) return activeThemeId != null;
+    if (!ui.themeExists) return false;
+    final path = ui.themePath;
+    if (path == null || path.isEmpty) return activeThemeId != null;
+    try {
+      final file = File(path);
+      if (!file.existsSync()) return false;
+      return RegExp(
+        r'^themeId\s*:\s*\S',
+        multiLine: true,
+      ).hasMatch(file.readAsStringSync());
+    } catch (_) {
+      return activeThemeId != null;
+    }
+  }
+
   Map<String, dynamic> _schemeSettingsSnapshot() {
     final input = androidSettings;
     final ui = uiSettings;
@@ -5935,24 +5966,7 @@ class AppController extends ChangeNotifier {
           'floating_landscape_scale': input.floatingLandscapeScale,
         },
       if (ui != null)
-        'ime_ui': {
-          if (activeThemeId case final String id when id.isNotEmpty)
-            'theme_id': id,
-          'color_scheme': ui.colorScheme.name,
-          if (ui.accentColorOverride != null)
-            'accent_color': ui.accentColorOverride,
-          'corner_radius': ui.cornerRadius,
-          'background_color': ui.backgroundColor,
-          if (!isMobile) ...{
-            'orientation': ui.orientation.name,
-            'font_size': ui.fontSize,
-            'embedded_composition': ui.embeddedComposition,
-            'hide_candidate_panel': ui.hideCandidatePanel,
-            if (ui.candidatePanelMaxWidth != null)
-              'candidate_panel_max_width': ui.candidatePanelMaxWidth,
-          },
-          if (isWindows) 'show_tray_mode_indicator': ui.showTrayModeIndicator,
-        },
+        'ime_ui': _imeUiSyncSnapshot(ui),
       if (!isMobile && _desktopEnglishMode != null)
         'desktop_english_mode': desktopEnglishMode.name,
       if (!isMobile) 'desktop_english_switch_key': desktopEnglishSwitchKey,
@@ -5960,10 +5974,54 @@ class AppController extends ChangeNotifier {
     };
   }
 
-  Future<void> _persistSchemeSettings({bool schedule = true}) {
+  static Map<String, dynamic> themeAdjustmentsToJson(
+    ThemeAdjustmentsDto record,
+  ) => {
+    if (record.accentColor case final String v when v.isNotEmpty)
+      'accentColor': v,
+    if (record.backgroundColor case final String v when v.isNotEmpty)
+      'backgroundColor': v,
+    if (record.cornerRadius case final double v) 'cornerRadius': v,
+    if (record.fontFamily case final String v when v.isNotEmpty) 'fontFamily': v,
+    if (record.fontWeight case final String v when v.isNotEmpty) 'fontWeight': v,
+    if (record.fontSize case final double v) 'fontSize': v,
+    if (record.orientation case final String v when v.isNotEmpty)
+      'orientation': v,
+  };
+
+  static bool _fontFamilyMatches(String raw, String family) {
+    if (family.isEmpty || raw.isEmpty) return false;
+    final lower = family.toLowerCase();
+    return raw
+        .split(',')
+        .map((part) => part.trim())
+        .any((part) => part.isNotEmpty && part.toLowerCase() == lower);
+  }
+
+  Map<String, dynamic> _imeUiSyncSnapshot(ImeUiSettingsDto ui) {
+    final hasChoice = _hasExplicitThemeChoice;
+    final id = activeThemeId;
+    final hasThemeId = hasChoice && id != null && id.isNotEmpty;
+    return {
+      if (hasThemeId) 'theme_id': id,
+      'color_scheme': ui.colorScheme.name,
+      'theme_adjustments': themeAdjustmentsToJson(themeAdjustments),
+      if (!isMobile) ...{
+        'embedded_composition': ui.embeddedComposition,
+        'hide_candidate_panel': ui.hideCandidatePanel,
+        if (ui.candidatePanelMaxWidth != null)
+          'candidate_panel_max_width': ui.candidatePanelMaxWidth,
+      },
+      if (isWindows) 'show_tray_mode_indicator': ui.showTrayModeIndicator,
+    };
+  }
+
+  Future<void> _persistSchemeSettings({bool schedule = true, bool? markDirty}) {
     if (_applyingCloudProfile || _disposed || _initializeBridge != null) {
       return Future.value();
     }
+    if (markDirty == true) _schemeProfileDirty = true;
+    final effectiveDirty = markDirty ?? (schedule ? null : _schemeProfileDirty);
     final snapshot = _schemeSettingsLoaded ? _schemeSettingsSnapshot() : null;
     final write = (_schemeSettingsWrite ?? Future<void>.value()).then((
       _,
@@ -5975,9 +6033,14 @@ class AppController extends ChangeNotifier {
             return;
           }
         }
+        final base = snapshot ?? _schemeSettingsSnapshot();
+        final payload = <String, dynamic>{
+          ...base,
+          '_sync_dirty': ?effectiveDirty,
+        };
         _readSchemeSyncState(
           await core.setSchemeSyncPreferences(
-            settingsJson: jsonEncode(snapshot ?? _schemeSettingsSnapshot()),
+            settingsJson: jsonEncode(payload),
           ),
         );
         if (schedule) scheduleSchemeProfileSync();
@@ -6043,9 +6106,17 @@ class AppController extends ChangeNotifier {
     return jsonEncode(sorted(value));
   }
 
-  bool _cloudProfileDiffers(Map cloud, Map local) {
-    Map<String, dynamic> normalize(Map raw, Map other) {
-      final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+  bool _isKnownThemeId(String id) =>
+      _knownThemeIds.isEmpty || _knownThemeIds.contains(id);
+
+  (Map<String, dynamic>, Map<String, dynamic>) _normalizedProfilePair(
+    Map cloud,
+    Map local,
+  ) {
+    final cloudCopy = jsonDecode(jsonEncode(cloud)) as Map<String, dynamic>;
+    final localCopy = jsonDecode(jsonEncode(local)) as Map<String, dynamic>;
+
+    void normalizeSettings(Map<String, dynamic> copy, Map<String, dynamic> other) {
       final settings = copy['settings'];
       final otherSettings = other['settings'];
       if (settings is Map<String, dynamic> && otherSettings is Map) {
@@ -6068,8 +6139,6 @@ class AppController extends ChangeNotifier {
         if (ui is Map<String, dynamic> && otherUi is Map) {
           if (isMobile) {
             for (final key in const [
-              'orientation',
-              'font_size',
               'embedded_composition',
               'hide_candidate_panel',
               'show_tray_mode_indicator',
@@ -6083,13 +6152,87 @@ class AppController extends ChangeNotifier {
           }
         }
       }
-      return copy;
     }
 
-    final normalizedCloud = normalize(cloud, local);
-    final normalizedLocal = normalize(local, cloud);
-    return _comparableProfile(normalizedCloud) !=
-        _comparableProfile(normalizedLocal);
+    normalizeSettings(cloudCopy, localCopy);
+    normalizeSettings(localCopy, cloudCopy);
+    return (cloudCopy, localCopy);
+  }
+
+  /// Exact profile equality (including look: `theme_id` and `theme_adjustments`),
+  /// without ignoring old writers, unknown themes, or unchosen cloud profiles.
+  bool _cloudProfileRawDiffers(Map cloud, Map local) {
+    final (cloudCopy, localCopy) = _normalizedProfilePair(cloud, local);
+    final cloudSettings = cloudCopy['settings'];
+    final localSettings = localCopy['settings'];
+    if (cloudSettings is Map<String, dynamic> &&
+        localSettings is Map<String, dynamic>) {
+      final cloudUi = cloudSettings['ime_ui'];
+      final localUi = localSettings['ime_ui'];
+      if (cloudUi is Map<String, dynamic> && localUi is Map<String, dynamic>) {
+        if ((cloudUi['theme_id'] as String?)?.isEmpty ?? false) {
+          cloudUi.remove('theme_id');
+        }
+        if ((localUi['theme_id'] as String?)?.isEmpty ?? false) {
+          localUi.remove('theme_id');
+        }
+        if (cloudUi['theme_adjustments'] is Map &&
+            localUi['theme_adjustments'] is! Map) {
+          localUi['theme_adjustments'] = <String, dynamic>{};
+        }
+      }
+    }
+    return _comparableProfile(cloudCopy) != _comparableProfile(localCopy);
+  }
+
+  bool _cloudProfileDiffers(Map cloud, Map local) {
+    final (cloudCopy, localCopy) = _normalizedProfilePair(cloud, local);
+
+    final cloudSettings = cloudCopy['settings'];
+    final localSettings = localCopy['settings'];
+    if (cloudSettings is Map<String, dynamic> &&
+        localSettings is Map<String, dynamic>) {
+      final cloudUi = cloudSettings['ime_ui'];
+      final localUi = localSettings['ime_ui'];
+      if (cloudUi is Map<String, dynamic> && localUi is Map<String, dynamic>) {
+        final cloudHasAdj = cloudUi['theme_adjustments'] is Map;
+        final cloudThemeId = cloudUi['theme_id'] as String?;
+        final localThemeId = localUi['theme_id'] as String?;
+        final hasCloudTheme = cloudThemeId != null && cloudThemeId.isNotEmpty;
+        final hasLocalTheme = localThemeId != null && localThemeId.isNotEmpty;
+        final cloudThemeKnown = !hasCloudTheme || _isKnownThemeId(cloudThemeId);
+
+        if (!cloudHasAdj) {
+          // A profile written by an older version (no `theme_adjustments`) says
+          // nothing about the look: ignore both `theme_id` and record, except
+          // when this device has no chosen theme and cloud names a known theme.
+          cloudUi.remove('theme_adjustments');
+          localUi.remove('theme_adjustments');
+          final takeThemeOnFreshInstall =
+              !hasLocalTheme && hasCloudTheme && cloudThemeKnown;
+          if (!takeThemeOnFreshInstall) {
+            cloudUi.remove('theme_id');
+            localUi.remove('theme_id');
+          }
+        } else if ((hasCloudTheme && !cloudThemeKnown) ||
+            (!hasCloudTheme && hasLocalTheme)) {
+          // Unknown theme_id or unchosen cloud against a chosen local theme:
+          // applySyncedTheme is a no-op, so neither theme_id nor adjustments
+          // should trigger prompts or uploads unless local is dirty.
+          cloudUi.remove('theme_id');
+          localUi.remove('theme_id');
+          cloudUi.remove('theme_adjustments');
+          localUi.remove('theme_adjustments');
+        } else {
+          // Missing on one side and {} on the other is no difference.
+          if (localUi['theme_adjustments'] is! Map) {
+            localUi['theme_adjustments'] = <String, dynamic>{};
+          }
+        }
+      }
+    }
+
+    return _comparableProfile(cloudCopy) != _comparableProfile(localCopy);
   }
 
   bool _cloudIsNewerThanLastSync(String? cloudAt, String? syncedAt) {
@@ -6131,19 +6274,37 @@ class AppController extends ChangeNotifier {
     _checkingSchemeSyncAccount = account;
     _schemeSyncDebounce?.cancel();
     final knownSyncAt = lastSchemeSyncAt;
+    final wasDirty = _schemeProfileDirty;
     try {
       if (followAccountSync) {
         final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
         final profile = envelope['profile'];
         final cloudUpdateAt = envelope['updateAt'] as String?;
-        await _persistSchemeSettings(schedule: false);
+        await _refreshKnownThemeIds();
+        await _persistSchemeSettings(schedule: false, markDirty: wasDirty);
         final local = jsonDecode(await core.exportSchemeProfile());
         if (accountUser?.id != account || _disposed) return;
         _readySchemeSyncAccount = account;
         _checkedSchemeSyncAccounts.add(account);
         if (profile is Map && local is Map) {
           final differs = _cloudProfileDiffers(profile, local);
-          if (!differs) {
+          final rawDiffers = _cloudProfileRawDiffers(profile, local);
+          if (!differs && !rawDiffers) {
+            _schemeProfileDirty = false;
+            pendingCloudProfile = null;
+            _pendingCloudProfileUpdateAt = null;
+            if (cloudUpdateAt != null && cloudUpdateAt.isNotEmpty) {
+              lastSchemeSyncAt = cloudUpdateAt;
+              await _persistSyncMeta(ackSyncAt: cloudUpdateAt, dirty: false);
+            }
+          } else if (!differs && wasDirty) {
+            // Dirty and only an ignored look part differs (cloud unchosen,
+            // unknown theme, or old writer): keep dirty and upload.
+            pendingCloudProfile = null;
+            _pendingCloudProfileUpdateAt = null;
+            _schemeProfileDirty = true;
+          } else if (!differs) {
+            // Not dirty and only an ignored look part differs: do nothing.
             _schemeProfileDirty = false;
             pendingCloudProfile = null;
             _pendingCloudProfileUpdateAt = null;
@@ -6361,38 +6522,50 @@ class AppController extends ChangeNotifier {
     if (settings['ime_ui'] is Map) {
       if (isAndroid) await _requireStorage();
       final ui = settings['ime_ui'] as Map;
-      if (ui['theme_id'] case final String themeId when themeId.isNotEmpty) {
+      final incomingThemeId = ui['theme_id'] as String?;
+      final hasIncomingTheme =
+          incomingThemeId != null && incomingThemeId.isNotEmpty;
+      final hasAdjustments = ui['theme_adjustments'] is Map;
+      final adjustmentsJson = hasAdjustments
+          ? jsonEncode(ui['theme_adjustments'])
+          : null;
+      final applyOldThemeToUnchosen =
+          !hasAdjustments && !_hasExplicitThemeChoice && hasIncomingTheme;
+      var appliedTheme = false;
+      if (hasAdjustments || applyOldThemeToUnchosen) {
         try {
-          await core.applyTheme(id: themeId);
-          activeThemeId = themeId;
-          themeLibraryRevision++;
-          skinRevision++;
+          appliedTheme = await core.applySyncedTheme(
+            themeId: hasIncomingTheme ? incomingThemeId : null,
+            adjustmentsJson: adjustmentsJson,
+          );
+          if (appliedTheme) {
+            themeLibraryRevision++;
+            skinRevision++;
+          }
         } catch (_) {
-          // Local device may not have a custom theme ID; still apply UI overrides below.
+          // Local device may not have this theme ID or may reject invalid adjustments.
         }
       }
       final current = await core.getImeUiSettings();
-      uiSettings = await core.setImeUiSettings(
-        colorScheme: UiColorSchemeDto.values.firstWhere(
-          (value) => value.name == ui['color_scheme'],
-          orElse: () => current.colorScheme,
-        ),
-        orientation: isMobile
-            ? current.orientation
-            : PanelOrientationDto.values.firstWhere(
-                (value) => value.name == ui['orientation'],
-                orElse: () => current.orientation,
-              ),
-        accentColor: ui['accent_color'] as String?,
-        cornerRadius: ui.containsKey('corner_radius')
-            ? (ui['corner_radius'] as num?)?.toDouble()
-            : current.cornerRadius,
-        backgroundColor:
-            ui['background_color'] as String? ?? current.backgroundColor,
-        fontSize: isMobile
-            ? current.fontSize
-            : (ui['font_size'] as num?)?.toDouble() ?? current.fontSize,
-      );
+      if (ui['color_scheme'] case final String schemeName) {
+        uiSettings = await core.setImeUiSettings(
+          colorScheme: UiColorSchemeDto.values.firstWhere(
+            (value) => value.name == schemeName,
+            orElse: () => current.colorScheme,
+          ),
+          orientation: current.orientation,
+          accentColor: null,
+          cornerRadius: current.cornerRadius,
+          backgroundColor: current.backgroundColor,
+          fontSize: current.fontSize,
+          changedFields: 0,
+        );
+      } else {
+        uiSettings = current;
+      }
+      if (appliedTheme) {
+        await _refreshActiveThemeId();
+      }
       if (ui['embedded_composition'] case final bool value when !isMobile) {
         uiSettings = await core.setImeEmbeddedComposition(embedded: value);
       }
@@ -6441,14 +6614,21 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
-  Future<bool> applyCloudProfile() {
+  Future<bool> applyCloudProfile() async {
     final profile = pendingCloudProfile;
     final cloudUpdateAt = _pendingCloudProfileUpdateAt;
-    if (profile == null || savingTheme) return Future.value(false);
-    return _schemeCloudAction(() async {
-      _applyingCloudProfile = true;
-      _schemeSyncDebounce?.cancel();
-      try {
+    if (profile == null ||
+        savingTheme ||
+        schemeSyncBusy ||
+        _applyingCloudProfile) {
+      return false;
+    }
+    _applyingCloudProfile = true;
+    _schemeSyncDebounce?.cancel();
+    _changed();
+    try {
+      return await _schemeCloudAction(() async {
+        await _drainingThemeAdjustments;
         _schemeSettings = Map<String, dynamic>.from(
           profile['settings'] as Map? ?? const {},
         );
@@ -6476,10 +6656,11 @@ class AppController extends ChangeNotifier {
         }
         _pendingCloudPackageUploads.clear();
         _schemeProfileDirty = false;
-      } finally {
-        _applyingCloudProfile = false;
-      }
-    });
+      });
+    } finally {
+      _applyingCloudProfile = false;
+      _changed();
+    }
   }
 
   Future<bool> refreshCloudPackages() => _schemeCloudAction(() async {
@@ -7935,16 +8116,31 @@ class AppController extends ChangeNotifier {
     ),
   ) as Map<String, dynamic>;
 
+  Future<void> _refreshThemeAdjustments() async {
+    try {
+      themeAdjustments = await core.getThemeAdjustments();
+    } catch (_) {}
+  }
+
+  Future<void> _refreshKnownThemeIds() async {
+    try {
+      final themes = await core.getThemeLibrary();
+      _knownThemeIds = {for (final theme in themes) theme.id};
+    } catch (_) {}
+  }
+
   Future<void> _refreshActiveThemeId() async {
     try {
       final themes = await core.getThemeLibrary();
+      _knownThemeIds = {for (final theme in themes) theme.id};
       for (final theme in themes) {
         if (theme.current) {
           activeThemeId = theme.id;
-          return;
+          break;
         }
       }
     } catch (_) {}
+    await _refreshThemeAdjustments();
   }
 
   /// Signals listeners that a theme was added or changed outside
@@ -7966,6 +8162,7 @@ class AppController extends ChangeNotifier {
     savingTheme = true;
     _changed();
     try {
+      await _drainingThemeAdjustments;
       if (isAndroid) await _requireStorage();
       final result = await action();
       if (appliedThemeId != null && appliedThemeId.isNotEmpty) {
@@ -7975,12 +8172,14 @@ class AppController extends ChangeNotifier {
         uiSettings = await core.getImeUiSettings();
         if (appliedThemeId == null) {
           await _refreshActiveThemeId();
+        } else {
+          await _refreshThemeAdjustments();
         }
         skinRevision++;
       }
       if (refresh || libraryChanged) themeLibraryRevision++;
       if (refresh && syncSchemeSettings) {
-        await _persistSchemeSettings();
+        await _persistSchemeSettings(markDirty: true);
       }
       return result;
     } finally {
@@ -8222,6 +8421,11 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteImportedFont({required String family}) async {
     await core.deleteImportedFont(family: family);
+    if (themeAdjustments.fontFamily case final current?
+        when _fontFamilyMatches(current, family)) {
+      await setThemeAdjustment('fontFamily', null);
+      return;
+    }
     skinRevision++;
     _changed();
   }
@@ -8293,69 +8497,157 @@ class AppController extends ChangeNotifier {
         }
       });
 
-  Future<bool> saveUi({
-    UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
-  }) async {
-    final normalizedAccent = accentColor?.trim().toUpperCase();
-    final normalizedBackground = backgroundColor?.trim().toUpperCase();
-    // Match the Rust IME_UI_*_CHANGED flags.
-    const radiusChanged = 1;
-    const backgroundChanged = 2;
-    const orientationChanged = 4;
-    const fontSizeChanged = 8;
-    final changedFields =
-        (resetCornerRadius || cornerRadius != null ? radiusChanged : 0) |
-        (backgroundColor != null ? backgroundChanged : 0) |
-        (orientation != null ? orientationChanged : 0) |
-        (fontSize != null ? fontSizeChanged : 0);
-    if (normalizedAccent != null &&
-        !RegExp(r'^#[0-9A-F]{6}$').hasMatch(normalizedAccent)) {
-      return false;
+  }) {
+    if (_disposed || !canSaveTheme) return Future.value(false);
+    Object? normalized = value;
+    switch (key) {
+      case 'accentColor' || 'backgroundColor':
+        if (value == null) {
+          normalized = null;
+        } else if (value is String) {
+          final trimmed = value.trim().toUpperCase();
+          if (trimmed.isEmpty) {
+            normalized = null;
+          } else if (RegExp(r'^#[0-9A-F]{6}$').hasMatch(trimmed)) {
+            normalized = trimmed;
+          } else {
+            return Future.value(false);
+          }
+        } else {
+          return Future.value(false);
+        }
+      case 'cornerRadius':
+        if (value != null) {
+          if (value is! num || !value.isFinite) return Future.value(false);
+          normalized = value.clamp(0, 28).toDouble();
+        }
+      case 'fontSize':
+        if (value != null) {
+          if (value is! num || !value.isFinite) return Future.value(false);
+          normalized = value.clamp(10, 36).toDouble();
+        }
+      case 'fontFamily':
+        if (value is String) {
+          final trimmed = value.trim();
+          normalized = trimmed.isEmpty ? null : trimmed;
+        } else if (value != null) {
+          return Future.value(false);
+        }
+      case 'fontWeight' || 'orientation':
+        if (value is String) {
+          final trimmed = value.trim();
+          normalized = trimmed.isEmpty ? null : trimmed;
+        } else if (value != null) {
+          return Future.value(false);
+        }
+      default:
+        return Future.value(false);
     }
-    if ((cornerRadius != null && !cornerRadius.isFinite) ||
-        (normalizedBackground != null &&
-            normalizedBackground.isNotEmpty &&
-            !RegExp(r'^#[0-9A-F]{6}$').hasMatch(normalizedBackground))) {
-      return false;
-    }
-    return _saveAppearance(() async {
-      final current = await core.getImeUiSettings();
-      uiSettings = await core.setImeUiSettings(
-        colorScheme: colorScheme ?? current.colorScheme,
-        orientation: orientation ?? current.orientation,
-        accentColor: normalizedAccent,
-        cornerRadius: resetCornerRadius
-            ? null
-            : (cornerRadius ?? current.cornerRadius)?.clamp(0, 28),
-        backgroundColor: normalizedBackground ?? current.backgroundColor,
-        fontSize: (fontSize ?? current.fontSize).clamp(10, 36),
-        changedFields: changedFields,
-      );
-      if (hideCandidatePanel != null &&
-          hideCandidatePanel != current.hideCandidatePanel) {
-        uiSettings = await core.setImeHideCandidatePanel(
-          hide_: hideCandidatePanel,
-        );
+
+    final targetTheme = _currentAdjustmentTarget;
+    final waiter = Completer<bool>();
+    final existing = _queuedThemeAdjustments.remove(key);
+    final List<Completer<bool>> waiters;
+    bool? effectiveHide = hideCandidatePanel;
+    if (existing != null && existing.themeTarget != targetTheme) {
+      for (final oldWaiter in existing.waiters) {
+        if (!oldWaiter.isCompleted) oldWaiter.complete(false);
       }
-    });
+      waiters = [waiter];
+    } else {
+      effectiveHide ??= existing?.hideCandidatePanel;
+      waiters = [...?existing?.waiters, waiter];
+    }
+    _queuedThemeAdjustments[key] = (
+      themeTarget: targetTheme,
+      value: normalized,
+      hideCandidatePanel: effectiveHide,
+      waiters: waiters,
+    );
+    _drainingThemeAdjustments ??= _drainThemeAdjustments();
+    return waiter.future;
   }
 
-  Future<bool> resetAccentColor() => _saveAppearance(() async {
-    for (final target in const ['light', 'dark']) {
-      await core.updateThemeEditor(
-        target: target,
-        path: 'common.accentColor',
-        valueJson: null,
+  (bool, String?) get _currentAdjustmentTarget =>
+      (_hasExplicitThemeChoice, activeThemeId);
+
+  Future<void> _drainThemeAdjustments() async {
+    var anySucceeded = false;
+    try {
+      while (_queuedThemeAdjustments.isNotEmpty) {
+        final key = _queuedThemeAdjustments.keys.first;
+        final entry = _queuedThemeAdjustments.remove(key)!;
+        var ok = false;
+        try {
+          if (_disposed || entry.themeTarget != _currentAdjustmentTarget) {
+            for (final waiter in entry.waiters) {
+              if (!waiter.isCompleted) waiter.complete(false);
+            }
+            continue;
+          }
+          if (isAndroid) await _requireStorage();
+          final next = await core.setThemeAdjustment(
+            key: key,
+            valueJson: entry.value == null ? null : jsonEncode(entry.value),
+          );
+          if (!_disposed) {
+            themeAdjustments = next;
+            if (entry.hideCandidatePanel case final bool hide
+                when uiSettings?.hideCandidatePanel != hide) {
+              uiSettings = await core.setImeHideCandidatePanel(hide_: hide);
+            }
+          }
+          ok = !_disposed;
+          if (ok) anySucceeded = true;
+        } catch (failure) {
+          if (!_disposed) showToast(errorText(failure));
+        }
+
+        if (_queuedThemeAdjustments.isEmpty && anySucceeded && !_disposed) {
+          try {
+            uiSettings = await core.getImeUiSettings();
+          } catch (_) {}
+          skinRevision++;
+          themeLibraryRevision++;
+          _changed();
+          await _persistSchemeSettings(markDirty: true);
+          anySucceeded = false;
+        }
+        for (final waiter in entry.waiters) {
+          if (!waiter.isCompleted) waiter.complete(ok);
+        }
+      }
+    } finally {
+      _drainingThemeAdjustments = null;
+    }
+  }
+
+  Future<bool> saveUi({
+    UiColorSchemeDto? colorScheme,
+    bool? hideCandidatePanel,
+  }) => _saveAppearance(() async {
+    final current = await core.getImeUiSettings();
+    if (colorScheme != null) {
+      uiSettings = await core.setImeUiSettings(
+        colorScheme: colorScheme,
+        orientation: current.orientation,
+        accentColor: null,
+        cornerRadius: current.cornerRadius,
+        backgroundColor: current.backgroundColor,
+        fontSize: current.fontSize,
+        changedFields: 0,
       );
     }
-    uiSettings = await core.getImeUiSettings();
+    if (hideCandidatePanel != null &&
+        hideCandidatePanel != current.hideCandidatePanel) {
+      uiSettings = await core.setImeHideCandidatePanel(
+        hide_: hideCandidatePanel,
+      );
+    }
   });
 
   Future<bool> _saveAppearance(Future<void> Function() save) async {
@@ -8364,6 +8656,11 @@ class AppController extends ChangeNotifier {
       await themeLibraryAction(
         () async {
           await save();
+          if (uiSettings?.themePath != null) {
+            await _refreshActiveThemeId();
+          } else {
+            await _refreshThemeAdjustments();
+          }
           await _persistSchemeSettings();
         },
         syncSchemeSettings: false,

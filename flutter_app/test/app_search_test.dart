@@ -60,9 +60,9 @@ Future<({SkinController app, SkinCore core})> _pumpApp(
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
   }
 
-  final core = _SearchTestCore()..current = 'keytao.standard';
-  core.fork(core.find('keytao.celadon'), name: '青瓷 · 夏');
-  core.fork(core.find('keytao.night-watch'), name: '夜航（副本）');
+  final core = _SearchTestCore()..current = 'keytao.blank';
+  core.fork(core.find('keytao.peach'), name: '青瓷 · 夏');
+  core.fork(core.find('keytao.keycap'), name: '夜航（副本）');
   RustLib.initMock(api: core);
   addTearDown(RustLib.dispose);
 
@@ -764,5 +764,42 @@ void main() {
         expect(app.schemeLibraryTags, initialTags);
       });
     }
+  });
+
+  testWidgets('searching 字重 finds and leads to the 字重 row in 调整输入主题', (
+    tester,
+  ) async {
+    final (:app, :core) = await _pumpApp(
+      tester,
+      platform: BridgePlatform.windows,
+    );
+    app.selectPage(AppPage.input);
+    await _settle(tester);
+
+    final data = await loadSearchCatalogData(app);
+    final entries = buildSearchIndex(app, data: data);
+    final sections = filterSearchEntries(
+      entries,
+      '字重',
+      isPhone: false,
+      fromSkin: false,
+    );
+    expect(sections, isNotEmpty);
+    expect(sections.first.group, SearchGroup.setting);
+    final entry = sections.first.entries.first;
+    expect(entry.id, 'setting:skin:theme:字重');
+    expect(entry.path, '皮肤与键盘 › 调整输入主题');
+
+    final openContext = SearchReveal.of(app).rootContext!;
+    await entry.open(openContext, app);
+    await _settle(tester, 6);
+
+    expect(app.activePage, AppPage.skin);
+    final mark = find.byKey(const ValueKey('search-mark-active'));
+    expect(mark, findsOneWidget);
+    final host = find.ancestor(of: mark, matching: find.byType(SearchMark));
+    expect(tester.widget<SearchMark>(host).label, '字重');
+    expect(find.descendant(of: host, matching: find.text('字重')), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1600));
   });
 }

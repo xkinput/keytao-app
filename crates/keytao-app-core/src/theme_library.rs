@@ -1,16 +1,16 @@
 //! Theme library operations use the same platform paths as appearance settings.
 use crate::ime_host::ImeHost;
 use keytao_theme::theme_store::{
-    self, ThemeExport, ThemeImportPreview, ThemeImportResult, ThemeSummary,
+    self, ThemeAdjustments, ThemeExport, ThemeImportPreview, ThemeImportResult, ThemeSummary,
 };
 use std::path::{Path, PathBuf};
 
-macro_rules! recipe_image {
+macro_rules! bundled_image {
     ($id:literal) => {
         (
             $id,
             include_bytes!(concat!(
-                "../../../docs/themes/recipes/theme-backgrounds/",
+                "../../keytao-theme/backgrounds/",
                 $id,
                 ".png"
             )),
@@ -19,13 +19,18 @@ macro_rules! recipe_image {
 }
 
 const IMAGES: &[(&str, &[u8])] = &[
-    recipe_image!("ink-mist"),
-    recipe_image!("tidal-blue"),
-    recipe_image!("dune-light"),
-    recipe_image!("custom-f80ae9090305f6bd85369eb7bc27d3043777686b797c73c12c6bc2bad96c913d"),
-    recipe_image!("custom-61a9f343dfbf3ec5b7497b2852f82aaffc86e4572105f0f95c03deec0e6b756c"),
-    recipe_image!("custom-8f75a438425e92b4c4ab56b7e1de1e8bf09664f4360ecdd7670dae871809d665"),
-    recipe_image!("custom-8c35907987edab6f94e4a850c1a860af159914ef5e3f7cc242f7ce0511bc6f65"),
+    bundled_image!("ridge-day"),
+    bundled_image!("ridge-day-panel"),
+    bundled_image!("ridge-night"),
+    bundled_image!("ridge-night-panel"),
+    bundled_image!("sky-day"),
+    bundled_image!("sky-day-panel"),
+    bundled_image!("sky-night"),
+    bundled_image!("sky-night-panel"),
+    bundled_image!("leaves-day"),
+    bundled_image!("leaves-day-panel"),
+    bundled_image!("leaves-night"),
+    bundled_image!("leaves-night-panel"),
 ];
 
 pub(crate) fn is_bundled_background(id: &str) -> bool {
@@ -177,6 +182,49 @@ pub fn apply_theme_at(theme_path: &Path, id: &str) -> Result<(), String> {
     theme_store::apply_theme(theme_path, id)
 }
 
+pub fn get_theme_adjustments(host: impl ImeHost) -> Result<ThemeAdjustments, String> {
+    theme_store::get_theme_adjustments(&theme_path(&host)?)
+}
+
+pub fn clear_theme_adjustments(host: impl ImeHost, id: &str) -> Result<(), String> {
+    let path = theme_path(&host)?;
+    theme_store::clear_theme_adjustments(&path, id)?;
+    notify_mobile(&host, &path)
+}
+
+pub fn set_theme_adjustment(
+    host: impl ImeHost,
+    key: &str,
+    value_json: Option<&str>,
+) -> Result<ThemeAdjustments, String> {
+    let value = value_json
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("Invalid theme adjustment JSON: {error}"))?;
+    let path = theme_path(&host)?;
+    let record = theme_store::set_theme_adjustment(&path, key, value)?;
+    notify_mobile(&host, &path)?;
+    Ok(record)
+}
+
+pub fn apply_synced_theme(
+    host: impl ImeHost,
+    theme_id: Option<&str>,
+    adjustments_json: Option<&str>,
+) -> Result<bool, String> {
+    let path = theme_path(&host)?;
+    if theme_id.is_some_and(|id| !id.trim().is_empty())
+        && let Err(error) = install_theme_backgrounds(&path)
+    {
+        tracing::warn!(%error, "Could not install theme backgrounds");
+    }
+    let applied = theme_store::apply_synced_theme(&path, theme_id, adjustments_json)?;
+    if applied {
+        notify_mobile(&host, &path)?;
+    }
+    Ok(applied)
+}
+
 pub fn duplicate_theme(host: impl ImeHost, id: &str) -> Result<String, String> {
     theme_store::duplicate_theme(&theme_path(&host)?, id)
 }
@@ -227,30 +275,39 @@ mod tests {
             let bytes = std::fs::read(images.join(format!("{id}.png"))).unwrap();
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(bytes.as_slice(), embedded);
-            if let Some(hash) = id.strip_prefix("custom-") {
-                use sha2::{Digest, Sha256};
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
-            }
+            assert!(is_bundled_background(id));
+        }
+        // Retired pictures are no longer bundled, and existing files in theme-backgrounds stay.
+        for retired in ["ink-mist", "tidal-blue", "dune-light"] {
+            assert!(!is_bundled_background(retired));
         }
         let mut preset_images = std::collections::BTreeSet::new();
-        for preset in theme_store::list_themes(&theme).unwrap() {
-            if !preset.built_in || !preset.id.starts_with("keytao.art-") {
-                continue;
-            }
-            let exported = theme_store::export_theme(&theme, &preset.id).unwrap();
+        for id in ["keytao.ridge", "keytao.sky", "keytao.leaves"] {
+            let exported = theme_store::export_theme(&theme, id).unwrap();
             let source: serde_json::Value = serde_json::from_str(&exported.json).unwrap();
-            let id = source["pc"]["panel"]["backgroundImage"].as_str().unwrap();
-            assert_eq!(source["mobile"]["keyboard"]["backgroundImage"], id);
-            assert!(images.join(format!("{id}.png")).is_file());
-            assert!(preset_images.insert(id.to_owned()));
+            for variant in ["light", "dark"] {
+                let panel_id = source[variant]["pc"]["panel"]["backgroundImage"]
+                    .as_str()
+                    .unwrap();
+                let kb_id = source[variant]["mobile"]["keyboard"]["backgroundImage"]
+                    .as_str()
+                    .unwrap();
+                assert!(images.join(format!("{panel_id}.png")).is_file());
+                assert!(images.join(format!("{kb_id}.png")).is_file());
+                assert!(preset_images.insert(panel_id.to_owned()));
+                assert!(preset_images.insert(kb_id.to_owned()));
+            }
         }
-        assert_eq!(preset_images.len(), 7);
+        assert_eq!(preset_images.len(), 12);
         let custom = images.join("custom-image.png");
+        let old_installed = images.join("ink-mist.png");
         std::fs::write(&custom, b"personal").unwrap();
-        std::fs::remove_file(images.join("tidal-blue.png")).unwrap();
+        std::fs::write(&old_installed, b"old-installed").unwrap();
+        std::fs::remove_file(images.join("ridge-day.png")).unwrap();
         install_theme_backgrounds(&theme).unwrap();
-        assert!(images.join("tidal-blue.png").is_file());
+        assert!(images.join("ridge-day.png").is_file());
         assert_eq!(std::fs::read(custom).unwrap(), b"personal");
+        assert_eq!(std::fs::read(old_installed).unwrap(), b"old-installed");
     }
 
     #[test]
@@ -290,5 +347,26 @@ mod tests {
             linux_editor_platform(&engine, true, false),
             EditorPlatform::LinuxKimpanel
         );
+    }
+
+    #[test]
+    fn theme_library_adjustments_and_synced_theme_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.yaml");
+        apply_theme_at(&path, theme_store::BLANK_THEME_ID).unwrap();
+        let rec = theme_store::set_theme_adjustment(
+            &path,
+            "accentColor",
+            Some(serde_json::json!("#D87A32")),
+        )
+        .unwrap();
+        assert_eq!(rec.accent_color.as_deref(), Some("#D87A32"));
+        assert_eq!(
+            theme_store::get_theme_adjustments(&path).unwrap().accent_color.as_deref(),
+            Some("#D87A32")
+        );
+        assert!(!theme_store::apply_synced_theme(&path, Some("my.missing"), Some("{}")).unwrap());
+        assert!(theme_store::apply_synced_theme(&path, Some(theme_store::BLANK_THEME_ID), Some("{}")).unwrap());
+        assert!(theme_store::get_theme_adjustments(&path).unwrap().is_empty());
     }
 }

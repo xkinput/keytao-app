@@ -4,18 +4,21 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/widgets.dart';
 
 const themeBackgroundPresets = {
-  'ink-mist': '雾山',
-  'tidal-blue': '潮汐',
-  'dune-light': '沙丘',
-  'custom-f80ae9090305f6bd85369eb7bc27d3043777686b797c73c12c6bc2bad96c913d':
-      '苔石',
-  'custom-61a9f343dfbf3ec5b7497b2852f82aaffc86e4572105f0f95c03deec0e6b756c':
-      '贝母',
-  'custom-8f75a438425e92b4c4ab56b7e1de1e8bf09664f4360ecdd7670dae871809d665':
-      '紫晶星云',
-  'custom-8c35907987edab6f94e4a850c1a860af159914ef5e3f7cc242f7ce0511bc6f65':
-      '蓝晒植物',
+  'ridge-day': '远山（浅色）',
+  'ridge-day-panel': '远山候选框（浅色）',
+  'ridge-night': '远山（深色）',
+  'ridge-night-panel': '远山候选框（深色）',
+  'sky-day': '晴空（浅色）',
+  'sky-day-panel': '晴空候选框（浅色）',
+  'sky-night': '晴空（深色）',
+  'sky-night-panel': '晴空候选框（深色）',
+  'leaves-day': '叶影（浅色）',
+  'leaves-day-panel': '叶影候选框（浅色）',
+  'leaves-night': '叶影（深色）',
+  'leaves-night-panel': '叶影候选框（深色）',
 };
+
+const _retiredThemeBackgrounds = {'ink-mist', 'tidal-blue', 'dune-light'};
 
 final _customBackgroundId = RegExp(r'^custom-[a-f0-9]{64}$');
 
@@ -24,6 +27,7 @@ FileImage? themeBackgroundImage(String? root, Object? id) {
       root.isEmpty ||
       id is! String ||
       !(themeBackgroundPresets.containsKey(id) ||
+          _retiredThemeBackgrounds.contains(id) ||
           _customBackgroundId.hasMatch(id))) {
     return null;
   }

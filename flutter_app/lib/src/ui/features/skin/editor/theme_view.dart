@@ -36,6 +36,24 @@ const _editableGradients = {
 void editThemeSource(Json source, String target, String path, Object? value) {
   final names = path.split('.');
   if (value == null) {
+    if (path == 'common.font.weight') {
+      final hasTarget =
+          jsonAt(source[target], path) != null ||
+          jsonAt(source[target], 'mobile.keyboard.key.fontWeight') != null;
+      if (hasTarget) {
+        _remove(source, [target, ...names]);
+        _remove(source, [
+          target,
+          'mobile',
+          'keyboard',
+          'key',
+          'fontWeight',
+        ]);
+        return;
+      }
+      _remove(source, names);
+      return;
+    }
     _remove(source, names);
     _remove(source, [target, ...names]);
     return;
@@ -45,6 +63,13 @@ void editThemeSource(Json source, String target, String path, Object? value) {
     layer = (layer[name] ??= <String, dynamic>{}) as Json;
   }
   layer[names.last] = value;
+  if (path == 'common.font.weight') {
+    var keyLayer = source;
+    for (final name in [target, 'mobile', 'keyboard', 'key']) {
+      keyLayer = (keyLayer[name] ??= <String, dynamic>{}) as Json;
+    }
+    keyLayer['fontWeight'] = value;
+  }
   // A solid color picked over a gradient without a control of its own replaces
   // it, matching `crates/keytao-theme/src/editor.rs` (`edit_theme_source_field`).
   final gradient = '${path}Gradient';

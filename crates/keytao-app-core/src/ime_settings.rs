@@ -121,10 +121,10 @@ fn ime_ui_settings_from_paths(
     reload_stamp_path: Option<PathBuf>,
     message: String,
 ) -> Result<ImeUiSettings, String> {
-    if theme_path.is_file() {
-        if let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme_path) {
-            tracing::warn!(%error, "Failed to refresh theme; reading with resolver defaults");
-        }
+    if (theme_path.is_file() || keytao_theme::theme_store::has_adjustments_file(&theme_path))
+        && let Err(error) = keytao_theme::theme_store::refresh_current_theme(&theme_path)
+    {
+        tracing::warn!(%error, "Failed to refresh theme; reading with resolver defaults");
     }
     let theme = keytao_theme::ThemeResolver::new(None, Some(theme_path.clone())).current();
     if cfg!(any(target_os = "android", target_os = "ios"))
@@ -2816,20 +2816,25 @@ mod tests {
     #[test]
     fn startup_recovers_only_bundled_images_for_existing_custom_themes() {
         use keytao_theme::theme_store;
-        for name in ["moss", "pearl", "amethyst", "cyanotype", "personal"] {
+        for name in ["ridge", "sky", "leaves", "personal"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("theme.yaml");
             let bundled = name != "personal";
-            let base = if bundled { name } else { "moss" };
-            let source = theme_store::export_theme(&path, &format!("keytao.art-{base}")).unwrap();
+            let base = if bundled { name } else { "ridge" };
+            let source = theme_store::export_theme(&path, &format!("keytao.{base}")).unwrap();
             let mut recipe: serde_json::Value = serde_json::from_str(&source.json).unwrap();
             recipe["meta"]["id"] = format!("preview.{name}").into();
             if !bundled {
                 let id = format!("custom-{}", "a".repeat(64));
-                recipe["pc"]["panel"]["backgroundImage"] = id.clone().into();
-                recipe["mobile"]["keyboard"]["backgroundImage"] = id.into();
+                recipe["light"]["pc"]["panel"]["backgroundImage"] = id.clone().into();
+                recipe["light"]["mobile"]["keyboard"]["backgroundImage"] = id.clone().into();
+                recipe["dark"]["pc"]["panel"]["backgroundImage"] = id.clone().into();
+                recipe["dark"]["mobile"]["keyboard"]["backgroundImage"] = id.into();
             }
-            let id = recipe["pc"]["panel"]["backgroundImage"].as_str().unwrap();
+            let id = recipe["light"]["pc"]["panel"]["backgroundImage"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             let imported = theme_store::import_theme(&path, &recipe.to_string(), false).unwrap();
             theme_store::apply_theme(&path, &imported.id).unwrap();
             let images = dir.path().join("theme-backgrounds");
@@ -3399,7 +3404,12 @@ mod tests {
             assert!(!settings.embedded_composition);
             assert_eq!(settings.effective_embedded_composition, hide);
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != ".theme-store.lock")
+            .collect();
+        assert_eq!(entries.len(), 2, "unexpected entries: {entries:?}");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3494,13 +3504,10 @@ mod tests {
             let written: serde_yaml::Value =
                 serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert!(written["ui"].get("accentColor").is_none());
-            let source = keytao_theme::theme_store::read_current_theme_source(&path)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                source.value()["common"]["accentColor"].as_str(),
-                accent.as_ref().map(|value| format!("{value}FF")).as_deref()
-            );
+            let record = keytao_theme::theme_store::get_theme_adjustments(&path).unwrap();
+            assert_eq!(record.accent_color, accent);
+            assert_eq!(record.corner_radius, Some(24.0));
+            assert_eq!(record.background_color.as_deref(), Some("#654321"));
         }
     }
 
@@ -3529,27 +3536,38 @@ mod tests {
             .unwrap();
         };
         assert_eq!(own(), None);
-        for id in ["keytao.calm", "keytao.default", DEFAULT_THEME_ID] {
+        for id in [
+            "keytao.peach",
+            "keytao.flow",
+            "keytao.liquid-glass",
+            "keytao.macos",
+            "keytao.windows",
+            "keytao.gnome",
+            DEFAULT_THEME_ID,
+        ] {
             theme_store::apply_theme(&path, id).unwrap();
-            if id == DEFAULT_THEME_ID {
-                assert_eq!(own(), None);
+            assert_eq!(own(), None, "{id}");
+            if id != "keytao.peach" {
                 pick(None, Some(4.0));
-                assert_eq!(own(), None);
+                assert_eq!(own(), None, "{id} after radius");
             }
             for accent in ["#D87A32", DEFAULT_ACCENT] {
                 pick(Some(accent), None);
                 assert_eq!(own().as_deref(), Some(accent), "{id}");
             }
         }
-        // The theme editor sets one appearance.
+        // The full theme editor bakes its edit into a copy with no quick adjustment record.
         theme_store::apply_theme(&path, DEFAULT_THEME_ID).unwrap();
-        for accent in ["#D87A32", DEFAULT_ACCENT] {
-            let platform = keytao_theme::editor::EditorPlatform::Macos;
-            let value = Some(accent.into());
-            theme_store::update_theme_editor(&path, platform, "light", "common.accentColor", value)
-                .unwrap();
-            assert_eq!(own().as_deref(), Some(accent));
-        }
+        let platform = keytao_theme::editor::EditorPlatform::Macos;
+        theme_store::update_theme_editor(
+            &path,
+            platform,
+            "light",
+            "common.accentColor",
+            Some(serde_json::json!("#D87A32")),
+        )
+        .unwrap();
+        assert_eq!(own(), None);
     }
 
     #[test]
@@ -3577,22 +3595,34 @@ mod tests {
         let copy_id = theme_store::duplicate_theme(&path, SYSTEM_THEME_ID).unwrap();
         theme_store::apply_theme(&path, &copy_id).unwrap();
         let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
-        assert_eq!(settings.accent_color_override.as_deref(), Some("#475D92"));
-
-        // 系统默认 has the accent of the running system, which is not an override either.
-        theme_store::apply_theme(&path, theme_store::SYSTEM_DEFAULT_THEME_ID).unwrap();
-        let settings = ime_ui_settings_from_paths(path, None, String::new()).unwrap();
+        // Untouched copy of Material You still matches its origin accent -> no override yet.
+        assert_eq!(settings.accent_color, "#475D92");
         assert_eq!(settings.accent_color_override, None);
+
+        // Once the user picks a different accent on the copy, it counts as an override.
+        keytao_theme::write_ime_ui_settings_to_path_with_changes(
+            &path,
+            keytao_theme::UiColorScheme::Light,
+            settings.orientation,
+            Some("#D87A32".into()),
+            settings.font_size,
+            settings.corner_radius,
+            settings.background_color,
+            Some(0),
+        )
+        .unwrap();
+        let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
+        assert_eq!(settings.accent_color_override.as_deref(), Some("#D87A32"));
     }
 
     #[test]
-    fn saving_shown_settings_keeps_the_system_theme() {
+    fn saving_shown_settings_keeps_the_default_theme() {
         use keytao_theme::{theme_store, UiColorScheme};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("theme.yaml");
         std::fs::write(&path, "ui:\n  colorScheme: light\n").unwrap();
-        theme_store::apply_theme(&path, theme_store::SYSTEM_DEFAULT_THEME_ID).unwrap();
+        theme_store::apply_theme(&path, theme_store::DEFAULT_THEME_ID).unwrap();
 
         // The App writes back what it reads: with no change flag from the skin page, with no
         // flags at all after a scheme profile was fetched.
@@ -3611,7 +3641,7 @@ mod tests {
             .unwrap();
             let saved: serde_yaml::Value =
                 serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(saved["themeId"], theme_store::SYSTEM_DEFAULT_THEME_ID);
+            assert_eq!(saved["themeId"], theme_store::DEFAULT_THEME_ID);
             assert_eq!(saved["ui"]["colorScheme"], serde_yaml::to_value(scheme).unwrap());
         }
     }

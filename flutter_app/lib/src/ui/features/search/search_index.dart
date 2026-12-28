@@ -550,6 +550,13 @@ List<SearchEntry> buildSearchIndex(
         SkinTab.theme,
         '字体族 导入字体',
       );
+      addSkinSetting(
+        '字重',
+        '皮肤与键盘 › 调整输入主题',
+        AppIcons.typography,
+        SkinTab.theme,
+        '粗细 字体',
+      );
     }
     if (!mobile && c.uiSettings != null) {
       addSkinSetting(

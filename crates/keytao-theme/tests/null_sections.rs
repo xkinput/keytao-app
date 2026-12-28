@@ -48,7 +48,12 @@ fn empty_sections_do_not_block_refresh_or_create_manual_backups() {
     fs::write(&theme_path, serde_yaml::to_string(&compiled).unwrap()).unwrap();
     assert!(refresh_current_theme(&theme_path).unwrap());
     assert!(!refresh_current_theme(&theme_path).unwrap());
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".theme-store.lock")
+        .collect();
+    assert_eq!(entries.len(), 3, "unexpected entries in store dir: {entries:?}");
     assert_eq!(fs::read_dir(dir.join("themes")).unwrap().count(), 1);
     fs::remove_dir_all(dir).unwrap();
 }

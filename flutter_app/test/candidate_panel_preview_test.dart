@@ -61,25 +61,56 @@ class _PreviewController extends ViewController {
   @override
   Future<bool> saveUi({
     UiColorSchemeDto? colorScheme,
-    PanelOrientationDto? orientation,
     bool? hideCandidatePanel,
-    String? accentColor,
-    double? cornerRadius,
-    bool resetCornerRadius = false,
-    String? backgroundColor,
-    double? fontSize,
   }) async {
-    if (fontSize != null) savedFonts.add(fontSize);
     if (saveGate != null) await saveGate!.future;
-    updateSettings(
-      colorScheme: colorScheme,
-      orientation: orientation,
-      accentColor: accentColor,
-      cornerRadius: cornerRadius,
-      resetCornerRadius: resetCornerRadius,
-      backgroundColor: backgroundColor,
-      fontSize: fontSize,
+    updateSettings(colorScheme: colorScheme);
+    return true;
+  }
+
+  @override
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
+    bool? hideCandidatePanel,
+  }) async {
+    if (key == 'fontSize' && value is num) savedFonts.add(value.toDouble());
+    if (saveGate != null) await saveGate!.future;
+    final cur = themeAdjustments;
+    themeAdjustments = ThemeAdjustmentsDto(
+      accentColor: key == 'accentColor' ? value as String? : cur.accentColor,
+      backgroundColor: key == 'backgroundColor'
+          ? value as String?
+          : cur.backgroundColor,
+      cornerRadius: key == 'cornerRadius'
+          ? (value as num?)?.toDouble()
+          : cur.cornerRadius,
+      fontFamily: key == 'fontFamily' ? value as String? : cur.fontFamily,
+      fontWeight: key == 'fontWeight' ? value as String? : cur.fontWeight,
+      fontSize: key == 'fontSize' ? (value as num?)?.toDouble() : cur.fontSize,
+      orientation: key == 'orientation' ? value as String? : cur.orientation,
     );
+    switch (key) {
+      case 'accentColor':
+        updateSettings(accentColor: value as String? ?? '#3B73D9');
+      case 'backgroundColor':
+        updateSettings(backgroundColor: value as String? ?? '');
+      case 'cornerRadius':
+        updateSettings(
+          cornerRadius: (value as num?)?.toDouble(),
+          resetCornerRadius: value == null,
+        );
+      case 'fontSize':
+        updateSettings(fontSize: (value as num?)?.toDouble() ?? 20);
+      case 'orientation':
+        updateSettings(
+          orientation: value == null
+              ? PanelOrientationDto.horizontal
+              : PanelOrientationDto.values.byName(value as String),
+        );
+      default:
+        notifyListeners();
+    }
     return true;
   }
 
@@ -215,13 +246,16 @@ void main() {
       final root = Directory.systemTemp.createTempSync('keytao-mode-backdrop-');
       addTearDown(() => root.deleteSync(recursive: true));
       Directory('${root.path}/theme-backgrounds').createSync();
-      File('../docs/themes/recipes/theme-backgrounds/ink-mist.png')
-          .copySync('${root.path}/theme-backgrounds/ink-mist.png');
+      File('../crates/keytao-theme/backgrounds/ridge-day.png')
+          .copySync('${root.path}/theme-backgrounds/ridge-day.png');
       final theme = controller.resolveCandidatePanelPreview(
         colorScheme: UiColorSchemeDto.light,
         accentColor: '#3B73D9',
         fontSize: 20,
         systemDark: false,
+      );
+      theme['modeHint']['background'] = Map<String, dynamic>.from(
+        theme['panel']['background'] as Map,
       );
       theme['panel']['material'] = 'liquid';
       Widget preview() => KeyTaoTheme(
@@ -239,7 +273,7 @@ void main() {
       );
       expect(material, findsOneWidget);
 
-      theme['panel']['backgroundImage'] = 'ink-mist';
+      theme['panel']['backgroundImage'] = 'ridge-day';
       await tester.pumpWidget(preview());
       final wallpaper = find.descendant(
         of: find.byType(ModeHintBadge),
@@ -247,6 +281,18 @@ void main() {
       );
       expect(tester.widget<Image>(wallpaper).fit, BoxFit.none);
       expect(material, findsOneWidget);
+
+      // A mode hint with its own background (e.g. leaves' accent badge) must
+      // not be covered by the panel's wallpaper or glass backdrop.
+      theme['modeHint']['background'] = {
+        'red': 62,
+        'green': 91,
+        'blue': 58,
+        'alpha': 255,
+      };
+      await tester.pumpWidget(preview());
+      expect(wallpaper, findsNothing);
+      expect(material, findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -331,14 +377,14 @@ void main() {
         fontSize: 20,
         systemDark: false,
       );
-      theme['panel']['backgroundImage'] = 'ink-mist';
+      theme['panel']['backgroundImage'] = 'ridge-day';
       theme['panel']['background']['alpha'] = 153;
-      theme['mobile']['keyboard']['backgroundImage'] = 'tidal-blue';
+      theme['mobile']['keyboard']['backgroundImage'] = 'sky-day';
       theme['mobile']['keyboard']['background']['alpha'] = 64;
       theme['mobile']['keyboard']['backgroundOpacity'] = 0.5;
       for (final (keyboard, id, alpha) in [
-        (false, 'ink-mist', 153),
-        (true, 'tidal-blue', 64),
+        (false, 'ridge-day', 153),
+        (true, 'sky-day', 64),
       ]) {
         await tester.pumpWidget(
           KeyTaoTheme(
@@ -1422,5 +1468,80 @@ void main() {
 
     expect(_pcText('2'), findsWidgets);
     expect(_pcText('啊'), findsOneWidget);
+  });
+
+  testWidgets('Chinese candidates follow font weight in both desktop and mobile previews', (
+    tester,
+  ) async {
+    final controller = ViewController(BridgePlatform.macOs);
+    addTearDown(controller.dispose);
+    for (final (weightName, expectedWeight) in const [
+      ('regular', FontWeight.w400),
+      ('bold', FontWeight.w700),
+    ]) {
+      final theme = controller.resolveCandidatePanelPreview(
+        colorScheme: UiColorSchemeDto.light,
+        accentColor: '#3B73D9',
+        fontSize: 20,
+        systemDark: false,
+      );
+      (theme['font'] as Map<String, dynamic>)['weight'] = weightName;
+      (((theme['mobile'] as Map)['keyboard'] as Map)['key']
+          as Map)['fontWeight'] = weightName;
+
+      // Desktop candidate panel preview
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.macOs,
+          home: FScaffold(
+            child: CandidatePanelPreview(
+              theme: theme,
+              showPreedit: true,
+              preedit: 'f',
+              candidates: const [
+                (text: '这', comment: ''),
+                (text: '之', comment: ''),
+                (text: '支', comment: ''),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 3; i++) {
+        final text = tester.widget<Text>(
+          find.byKey(ValueKey('candidate-preview-text-$i')),
+        );
+        expect(text.style?.fontWeight, expectedWeight, reason: 'desktop candidate $i $weightName');
+      }
+
+      // Mobile keyboard candidate bar preview
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.ios,
+          home: FScaffold(
+            child: SizedBox(
+              width: 390,
+              child: CandidatePanelPreview(
+                theme: theme,
+                showPreedit: false,
+                keyboard: true,
+                showKeyboardCandidates: true,
+                candidates: const [
+                  (text: '这', comment: ''),
+                  (text: '之', comment: ''),
+                  (text: '支', comment: ''),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final word in const ['这', '之', '支']) {
+        final text = tester.widget<Text>(find.text(word).first);
+        expect(text.style?.fontWeight, expectedWeight, reason: 'mobile candidate $word $weightName');
+      }
+    }
   });
 }

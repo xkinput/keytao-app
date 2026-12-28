@@ -129,7 +129,7 @@ pub(crate) fn material_you_source(palette_json: &str) -> Result<ThemeSource, Str
 pub(crate) mod tests {
     use super::*;
     use crate::source::resolve_theme_source;
-    use crate::theme_store::tests::{assert_mobile_contrast, assert_solid_theme};
+    use crate::theme_store::tests::{assert_custom_theme, assert_mobile_contrast};
     use crate::{contrast_ratio, EffectiveColorScheme};
 
     // Android SDK 36, platforms/android-36/data/res/values/colors.xml.
@@ -217,7 +217,7 @@ pub(crate) mod tests {
                 "{name}: {:?}",
                 source.report
             );
-            assert_solid_theme(&source);
+            assert_custom_theme(&source);
 
             for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
                 let theme = resolve_theme_source(&source, scheme);

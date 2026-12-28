@@ -44,6 +44,7 @@ class _FontController extends ViewController {
   List<XFile> pickedFiles = const [];
   final importCalls = <List<String>>[];
   final deleteCalls = <String>[];
+  final adjustmentCalls = <(String, Object?)>[];
   Future<FontImportResultDto> Function(List<String> paths)? onImport;
   Future<void> Function(String family)? onDelete;
   Future<Uint8List> Function(String family)? onLoadBytes;
@@ -94,6 +95,29 @@ class _FontController extends ViewController {
     currentFonts?.removeWhere((f) => f.imported && f.family == family);
     skinRevision++;
     notifyListeners();
+  }
+
+  @override
+  Future<bool> setThemeAdjustment(
+    String key,
+    Object? value, {
+    bool? hideCandidatePanel,
+  }) async {
+    adjustmentCalls.add((key, value));
+    if (key == 'fontFamily') {
+      themeAdjustments = ThemeAdjustmentsDto(
+        accentColor: themeAdjustments.accentColor,
+        backgroundColor: themeAdjustments.backgroundColor,
+        cornerRadius: themeAdjustments.cornerRadius,
+        fontFamily: value as String?,
+        fontWeight: themeAdjustments.fontWeight,
+        fontSize: themeAdjustments.fontSize,
+        orientation: themeAdjustments.orientation,
+      );
+      skinRevision++;
+      notifyListeners();
+    }
+    return true;
   }
 
   @override
@@ -1242,7 +1266,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('SkinStyleGroup counts both light and dark fonts as in use and replaces deleted font', (
+  testWidgets('SkinStyleGroup counts in-use fonts, clears deleted font from adjustment record, and never edits theme files', (
     tester,
   ) async {
     final controller = _FontController(BridgePlatform.linux);
@@ -1269,6 +1293,9 @@ void main() {
         weights: ['regular'],
       ),
     ];
+    controller.themeAdjustments = const ThemeAdjustmentsDto(
+      fontFamily: 'DarkOnlyFont',
+    );
     controller.themeSource['light'] = {
       'common': {
         'font': {'family': 'LightFont', 'weight': 'regular'},
@@ -1300,7 +1327,7 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
 
-    // Deleting a font only used in dark mode must still ask for confirmation.
+    // Deleting a font used in the adjustment record asks for confirmation.
     await tester.tap(find.bySemanticsLabel('删除深色专用字体'));
     await tester.pumpAndSettle();
     expect(find.text('删除「深色专用字体」？'), findsOneWidget);
@@ -1312,15 +1339,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(controller.deleteCalls, ['DarkOnlyFont']);
-    expect(
-      controller.writeTargets.any(
-        (w) =>
-            w.$1 == 'dark' &&
-            w.$2 == 'common.font' &&
-            (w.$3 as Map)['family'] == '',
-      ),
-      isTrue,
-    );
+    expect(controller.adjustmentCalls, [('fontFamily', null)]);
+    expect(controller.themeAdjustments.fontFamily, isNull);
+    expect(controller.writeTargets, isEmpty);
     expect(tester.takeException(), isNull);
   });
 

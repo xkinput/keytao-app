@@ -220,7 +220,7 @@ void main() {
             )['themes']
             as List;
     final look = themes.firstWhere(
-      (theme) => theme['id'] == 'keytao.standard',
+      (theme) => theme['id'] == 'keytao.peach',
     )['light'];
     await tester.pumpWidget(
       KeyTaoTheme(
@@ -569,6 +569,106 @@ void main() {
   );
 
   testWidgets(
+    'rounded corners move key hints inward by the spec formula and hard-shadow sink drops its shadow',
+    (tester) async {
+      configureScreen(tester);
+      final themes =
+          jsonDecode(
+                utf8.decode(
+                  gzip.decode(
+                    File('test/fixtures/themes.json.gz').readAsBytesSync(),
+                  ),
+                ),
+              )['themes']
+              as List;
+      Map<String, dynamic> lightOf(String id) =>
+          themes.firstWhere((theme) => theme['id'] == id)['light']
+              as Map<String, dynamic>;
+
+      // 1. Rounded-corner hint inset: peach (r=24) insets farther than keycap (r=6).
+      Future<Offset> hintOffset(String id) async {
+        await tester.pumpWidget(
+          KeyTaoTheme(
+            platform: BridgePlatform.android,
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 390,
+                child: MobileKeyboardPreview(
+                  theme: lightOf(id),
+                  schemeName: '键道6',
+                  fullHeight: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final keyRect = tester.getRect(
+          find.byKey(const ValueKey('keyboard-preview-key-q')),
+        );
+        final hintRect = tester.getRect(
+          find.descendant(
+            of: find.byKey(const ValueKey('keyboard-preview-key-q')),
+            matching: find.text('1'),
+          ),
+        );
+        return hintRect.topLeft - keyRect.topLeft;
+      }
+
+      final keycapHint = await hintOffset('keytao.keycap');
+      final peachHint = await hintOffset('keytao.peach');
+      expect(keycapHint.dx, closeTo(5.0, 0.25));
+      expect(keycapHint.dy, closeTo(3.0, 0.25));
+      expect(peachHint.dx, greaterThan(keycapHint.dx + 2.5));
+      expect(peachHint.dy, greaterThan(keycapHint.dy + 1.0));
+
+      // 2. Hard-shadow sink (keycap: shadowBlur=0, shadowOffsetY=4) moves down by 4px and hides shadow.
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 390,
+              child: MobileKeyboardPreview(
+                theme: lightOf('keytao.keycap'),
+                schemeName: '键道6',
+                fullHeight: true,
+                editorPreview: true,
+                onEditField: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final keyFinder = find.byKey(const ValueKey('keyboard-preview-key-q'));
+      final beforeRect = tester.getRect(keyFinder);
+      final beforeShadows =
+          (tester.widget<Container>(keyFinder).decoration! as BoxDecoration)
+              .boxShadow;
+      expect(beforeShadows, isNotNull);
+      expect(beforeShadows!.last.offset.dy, closeTo(4.0, 0.01));
+
+      final gesture = await tester.startGesture(beforeRect.center);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final pressedRect = tester.getRect(keyFinder);
+      final pressedShadows =
+          (tester.widget<Container>(keyFinder).decoration! as BoxDecoration)
+              .boxShadow;
+      expect(pressedRect.top - beforeRect.top, closeTo(4.0, 0.25));
+      expect(pressedShadows, isNull);
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+    },
+    variant: platform,
+  );
+
+  testWidgets(
     'visible toolbar-to-row0 gap equals row0-to-row1 gap on themes with keyInsetY',
     (tester) async {
       configureScreen(tester);
@@ -582,7 +682,7 @@ void main() {
                   )['themes']
                   as List)
               .cast<Map<String, dynamic>>();
-      for (final themeId in const ['keytao.standard', 'keytao.android', 'keytao.ios']) {
+      for (final themeId in const ['keytao.keycap', 'keytao.material-you', 'keytao.liquid-glass']) {
         final look =
             themes.firstWhere((t) => t['id'] == themeId)['light']
                 as Map<String, dynamic>;

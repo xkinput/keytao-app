@@ -26,7 +26,14 @@ Map<String, dynamic> _copy(Map<String, dynamic> value) =>
     jsonDecode(jsonEncode(value)) as Map<String, dynamic>;
 
 class SkinTheme {
-  SkinTheme(this.id, this.name, this.source, this.looks, {this.builtIn = true});
+  SkinTheme(
+    this.id,
+    this.name,
+    this.source,
+    this.looks, {
+    this.builtIn = true,
+    this.category = 'custom',
+  });
   factory SkinTheme._preset(Map<String, dynamic> theme) => SkinTheme(
     theme['id'] as String,
     theme['name'] as String,
@@ -36,12 +43,14 @@ class SkinTheme {
       for (final look in const ['light', 'dark'])
         look: _copy(theme[look] as Map<String, dynamic>),
     },
+    category: theme['category'] as String? ?? 'custom',
   );
   final String id;
   String name;
   final Map<String, dynamic> source;
   final Map<String, dynamic> looks;
   final bool builtIn;
+  final String category;
 }
 
 /// The theme library of the core, in memory.
@@ -50,8 +59,180 @@ class SkinCore extends ShotCore {
     for (final theme in _capture['themes'] as List) SkinTheme._preset(theme),
   ];
 
-  /// A theme without values of its own, so every field can be told apart.
-  String current = 'keytao.default';
+  /// The default solid theme for fixture tests.
+  String current = 'keytao.blank';
+
+  /// When true, no theme was explicitly chosen and adjustments live under `default`.
+  bool unchosen = false;
+
+  /// Per-theme quick adjustment records (`default` when unchosen).
+  final adjustments = <String, ThemeAdjustmentsDto>{};
+
+  /// Optional map of real Rust-core `adjusted()` + `resolve_theme_source()`
+  /// fixtures keyed by [adjustmentFixtureKey]. When set (required for
+  /// `ADJUST_SHOTS_DIR` screenshots), the Dart imitation in [adjustedSource]
+  /// is bypassed and missing entries throw instead of falling back.
+  Map<String, Map<String, dynamic>>? realCoreFixtures;
+
+  static String adjustmentFixtureKey(String id, ThemeAdjustmentsDto record) {
+    final map = <String, Object?>{
+      if (record.accentColor != null) 'accentColor': record.accentColor,
+      if (record.backgroundColor != null)
+        'backgroundColor': record.backgroundColor,
+      if (record.cornerRadius != null)
+        'cornerRadius': record.cornerRadius!.toDouble(),
+      if (record.fontFamily != null) 'fontFamily': record.fontFamily,
+      if (record.fontSize != null) 'fontSize': record.fontSize!.toDouble(),
+      if (record.fontWeight != null) 'fontWeight': record.fontWeight,
+      'id': id,
+      if (record.orientation != null) 'orientation': record.orientation,
+    };
+    final keys = map.keys.toList()..sort();
+    return jsonEncode({for (final k in keys) k: map[k]});
+  }
+
+  String get activeAdjustmentKey => unchosen ? 'default' : current;
+
+  ThemeAdjustmentsDto adjustmentFor(String key) =>
+      adjustments[key] ?? const ThemeAdjustmentsDto();
+
+  ThemeAdjustmentsDto get activeAdjustment => adjustmentFor(activeAdjustmentKey);
+
+  String _adjustmentKeyForId(String id) =>
+      unchosen && id == current ? 'default' : id;
+
+  Map<String, dynamic> adjustedSource(
+    SkinTheme base,
+    ThemeAdjustmentsDto record,
+  ) {
+    if (_isEmptyAdjustment(record)) return _copy(base.source);
+    if (realCoreFixtures case final fixtures?) {
+      final key = adjustmentFixtureKey(base.id, record);
+      final entry = fixtures[key];
+      if (entry == null) {
+        throw StateError(
+          'Missing real-core adjusted fixture for $key (imitation disabled)',
+        );
+      }
+      return _copy(entry['source'] as Map<String, dynamic>);
+    }
+    final source = _copy(base.source);
+    if (record.accentColor case final String accent) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'common.accentColor', jsonEncode(accent));
+      }
+    }
+    if (record.backgroundColor case final String bg) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'common.backgroundColor', jsonEncode(bg));
+      }
+    }
+    if (record.cornerRadius case final double radius) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'common.cornerRadius', jsonEncode(radius));
+        _write(source, look, 'pc.panel.cornerRadius', jsonEncode(radius));
+      }
+    }
+    if (record.fontFamily case final String family) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'common.font.family', jsonEncode(family));
+      }
+    }
+    if (record.fontWeight case final String weight) {
+      for (final look in const ['light', 'dark']) {
+        _write(source, look, 'common.font.weight', jsonEncode(weight));
+      }
+    }
+    if (record.fontSize case final double size) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'pc.font.size', jsonEncode(size));
+      }
+    }
+    if (record.orientation case final String orientation) {
+      for (final look in const ['base', 'light', 'dark']) {
+        _write(source, look, 'pc.panel.orientation', jsonEncode(orientation));
+      }
+    }
+    return source;
+  }
+
+  Map<String, dynamic> resolveFor(
+    SkinTheme base,
+    ThemeAdjustmentsDto record,
+    bool dark,
+  ) {
+    if (realCoreFixtures case final fixtures?) {
+      final key = adjustmentFixtureKey(base.id, record);
+      final entry = fixtures[key];
+      if (entry != null) {
+        return _copy(entry[dark ? 'dark' : 'light'] as Map<String, dynamic>);
+      }
+      if (!_isEmptyAdjustment(record)) {
+        throw StateError(
+          'Missing real-core resolved fixture for $key (imitation disabled)',
+        );
+      }
+    }
+    return resolve(adjustedSource(base, record), dark);
+  }
+
+  Map<String, dynamic> drawnSourceFor(SkinTheme base) =>
+      adjustedSource(base, adjustmentFor(_adjustmentKeyForId(base.id)));
+
+  static ThemeAdjustmentsDto _parseAdjustmentsMap(Map<String, dynamic> map) =>
+      ThemeAdjustmentsDto(
+        accentColor: map['accentColor'] as String?,
+        backgroundColor: map['backgroundColor'] as String?,
+        cornerRadius: (map['cornerRadius'] as num?)?.toDouble(),
+        fontFamily: map['fontFamily'] as String?,
+        fontWeight: map['fontWeight'] as String?,
+        fontSize: (map['fontSize'] as num?)?.toDouble(),
+        orientation: map['orientation'] as String?,
+      );
+
+  static ThemeAdjustmentsDto _withSingleAdjustment(
+    ThemeAdjustmentsDto current,
+    String key,
+    Object? value,
+  ) {
+    final normalizedColor = value is String ? value.trim().toUpperCase() : null;
+    return ThemeAdjustmentsDto(
+      accentColor: key == 'accentColor'
+          ? (normalizedColor == null || normalizedColor.isEmpty
+                ? null
+                : normalizedColor)
+          : current.accentColor,
+      backgroundColor: key == 'backgroundColor'
+          ? (normalizedColor == null || normalizedColor.isEmpty
+                ? null
+                : normalizedColor)
+          : current.backgroundColor,
+      cornerRadius: key == 'cornerRadius'
+          ? (value as num?)?.toDouble()
+          : current.cornerRadius,
+      fontFamily: key == 'fontFamily'
+          ? (value is String && value.trim().isNotEmpty ? value.trim() : null)
+          : current.fontFamily,
+      fontWeight: key == 'fontWeight'
+          ? (value as String?)
+          : current.fontWeight,
+      fontSize: key == 'fontSize'
+          ? (value as num?)?.toDouble()
+          : current.fontSize,
+      orientation: key == 'orientation'
+          ? (value as String?)
+          : current.orientation,
+    );
+  }
+
+  static bool _isEmptyAdjustment(ThemeAdjustmentsDto record) =>
+      record.accentColor == null &&
+      record.backgroundColor == null &&
+      record.cornerRadius == null &&
+      record.fontFamily == null &&
+      record.fontWeight == null &&
+      record.fontSize == null &&
+      record.orientation == null;
 
   /// The calls that change a theme, such as `apply keytao.calm`.
   final calls = <String>[];
@@ -109,15 +290,28 @@ class SkinCore extends ShotCore {
   SkinTheme find(String id) => themes.firstWhere((theme) => theme.id == id);
 
   /// Adds a theme of the user and returns it.
-  SkinTheme fork(SkinTheme from, {String? name}) {
-    final id = 'my.${themes.length}';
+  SkinTheme fork(
+    SkinTheme from, {
+    String? name,
+    Map<String, dynamic>? sourceOverride,
+  }) {
+    final baseId = from.id.startsWith('keytao.')
+        ? 'my.${from.id.substring(7)}'
+        : 'my.${themes.length}';
+    var n = 2;
+    var id = from.id.startsWith('keytao.') ? '$baseId-$n' : baseId;
+    while (themes.any((t) => t.id == id)) {
+      n++;
+      id = '$baseId-$n';
+    }
     final label = name ?? '${from.name}（副本）';
+    final copySource = _copy(sourceOverride ?? from.source)
+      ..['meta']['id'] = id
+      ..['meta']['name'] = label;
     final copy = SkinTheme(
       id,
       label,
-      _copy(from.source)
-        ..['meta']['id'] = id
-        ..['meta']['name'] = label,
+      copySource,
       {
         for (final look in const ['light', 'dark'])
           look: _copy(from.looks[look] as Map<String, dynamic>),
@@ -208,21 +402,87 @@ class SkinCore extends ShotCore {
               builtIn: theme.builtIn,
               category: _category(theme),
               current: theme.id == current,
-              light: _colors(theme.looks['light']),
-              dark: _colors(theme.looks['dark']),
+              light: _colors(
+                resolveFor(
+                  theme,
+                  adjustmentFor(_adjustmentKeyForId(theme.id)),
+                  false,
+                ),
+              ),
+              dark: _colors(
+                resolveFor(
+                  theme,
+                  adjustmentFor(_adjustmentKeyForId(theme.id)),
+                  true,
+                ),
+              ),
             ),
         ]);
       case #crateApiCoreExportTheme:
         final theme = find(text(#id));
+        final drawn = drawnSourceFor(theme);
         return Future.value(
           ThemeExportDto(
             id: theme.id,
             fileName: '${theme.name}.json',
-            json: jsonEncode(theme.source),
+            json: jsonEncode(drawn),
             shareString: 'keytao-theme:${theme.id}',
             useFile: longShare,
           ),
         );
+      case #crateApiCoreGetThemeAdjustments:
+        return Future.value(activeAdjustment);
+      case #crateApiCoreClearThemeAdjustments:
+        final id = text(#id);
+        return _call('clearAdjust $id', () {
+          adjustments.remove(id);
+        });
+      case #crateApiCoreSetThemeAdjustment:
+        final key = text(#key);
+        final valueJson = args[#valueJson] as String?;
+        return _call('adjust $key $valueJson', () {
+          final decoded = valueJson == null ? null : jsonDecode(valueJson);
+          final next = _withSingleAdjustment(activeAdjustment, key, decoded);
+          if (_isEmptyAdjustment(next)) {
+            adjustments.remove(activeAdjustmentKey);
+          } else {
+            adjustments[activeAdjustmentKey] = next;
+          }
+          return next;
+        });
+      case #crateApiCoreApplySyncedTheme:
+        final themeId = args[#themeId] as String?;
+        final adjustmentsJson = args[#adjustmentsJson] as String?;
+        return _call('syncTheme $themeId $adjustmentsJson', () {
+          final parsed = adjustmentsJson == null
+              ? null
+              : _parseAdjustmentsMap(
+                  Map<String, dynamic>.from(jsonDecode(adjustmentsJson) as Map),
+                );
+          if (themeId != null && themeId.trim().isNotEmpty) {
+            final trimmed = themeId.trim();
+            if (themes.every((t) => t.id != trimmed)) return false;
+            unchosen = false;
+            current = trimmed;
+            if (parsed != null) {
+              if (_isEmptyAdjustment(parsed)) {
+                adjustments.remove(trimmed);
+              } else {
+                adjustments[trimmed] = parsed;
+              }
+            }
+            return true;
+          }
+          if (!unchosen) return false;
+          if (parsed != null) {
+            if (_isEmptyAdjustment(parsed)) {
+              adjustments.remove('default');
+            } else {
+              adjustments['default'] = parsed;
+            }
+          }
+          return true;
+        });
       case #crateApiCoreSetImeUiSettings:
         return _call('settings', () {
           final now = settings!;
@@ -284,7 +544,7 @@ class SkinCore extends ShotCore {
             showTrayModeIndicator: now.showTrayModeIndicator,
             effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
             accentColor: accent ?? now.accentColor,
-            accentColorOverride: accent ?? _accentOverride(),
+            accentColorOverride: accent ?? activeAdjustment.accentColor,
             cornerRadius: radiusChanged ? radius : now.cornerRadius,
             backgroundColor: bgChanged ? bg : now.backgroundColor,
             fontSize: args[#fontSize] as double? ?? now.fontSize,
@@ -303,11 +563,15 @@ class SkinCore extends ShotCore {
             throw StateError('Read theme source $id.yaml: No such file');
           }
           _keepHandEdits();
+          unchosen = false;
           current = id;
         });
       case #crateApiCoreDuplicateTheme:
         final id = text(#id);
-        return _call('duplicate $id', () => fork(find(id)).id);
+        return _call('duplicate $id', () {
+          final original = find(id);
+          return fork(original, sourceOverride: drawnSourceFor(original)).id;
+        });
       case #crateApiCoreRenameTheme:
         final id = text(#id), name = text(#name);
         return _call('rename $id $name', () {
@@ -318,7 +582,11 @@ class SkinCore extends ShotCore {
         final id = text(#id);
         return _call('delete $id', () {
           themes.removeWhere((theme) => theme.id == id);
-          if (current == id) current = 'keytao.standard';
+          adjustments.remove(id);
+          if (current == id) {
+            current = 'keytao.blank';
+            unchosen = true;
+          }
         });
       case #crateApiCoreGetImeUiSettings:
         // Never the same object, as from the core.
@@ -332,8 +600,18 @@ class SkinCore extends ShotCore {
         final value = args[#valueJson] as String?;
         return _call('update $target $path $value', () {
           _keepHandEdits();
-          if (theme.builtIn) current = fork(theme).id;
+          final oldKey = activeAdjustmentKey;
+          final baked = drawnSourceFor(theme);
+          if (theme.builtIn) {
+            current = fork(theme, sourceOverride: baked).id;
+            unchosen = false;
+          } else {
+            theme.source
+              ..clear()
+              ..addAll(baked);
+          }
           _write(theme.source, target, path, value);
+          adjustments.remove(oldKey);
           return jsonEncode(editor());
         });
       case #crateApiCoreResolveThemeEditorPreview:
@@ -350,43 +628,37 @@ class SkinCore extends ShotCore {
   /// Set by the controller.
   ImeUiSettingsDto? settings;
 
-  String? _accentOverride() {
-    if (theme.builtIn &&
-        const {
-          'keytao.standard',
-          'keytao.system',
-          'keytao.material-you',
-        }.contains(theme.id)) {
-      return null;
-    }
-    final own =
-        (theme.source['common'] as Map?)?['accentColor'] as String? ??
-        (theme.source['light'] as Map?)?['common']?['accentColor'] as String?;
-    return own?.toUpperCase();
-  }
-
   ImeUiSettingsDto currentUiSettings() {
     final now = settings!;
-    final resolved = resolve(theme.source, false);
+    final rec = activeAdjustment;
+    final resolved = resolveFor(theme, rec, false);
     final accent = switch (resolved['ui']['accentColor']) {
       null => now.accentColor,
       final value => _hex(value).substring(0, 7).toUpperCase(),
     };
-    final ownRadius =
-        ((theme.source['common'] as Map?)?['cornerRadius'] as num?)?.toDouble();
+    final orientation = rec.orientation != null
+        ? PanelOrientationDto.values.firstWhere(
+            (v) => v.name == rec.orientation,
+            orElse: () => now.orientation,
+          )
+        : now.orientation;
+    final fontSize =
+        rec.fontSize ??
+        ((resolved['font'] as Map?)?['size'] as num?)?.toDouble() ??
+        now.fontSize;
     return ImeUiSettingsDto(
       colorScheme: now.colorScheme,
       effectiveColorScheme: now.effectiveColorScheme,
-      orientation: now.orientation,
+      orientation: orientation,
       embeddedComposition: now.embeddedComposition,
       hideCandidatePanel: now.hideCandidatePanel,
       showTrayModeIndicator: now.showTrayModeIndicator,
       effectiveEmbeddedComposition: now.effectiveEmbeddedComposition,
       accentColor: accent,
-      accentColorOverride: _accentOverride(),
-      cornerRadius: ownRadius ?? now.cornerRadius,
-      backgroundColor: now.backgroundColor,
-      fontSize: now.fontSize,
+      accentColorOverride: rec.accentColor,
+      cornerRadius: rec.cornerRadius,
+      backgroundColor: rec.backgroundColor ?? '',
+      fontSize: fontSize,
       candidatePanelMaxWidth: now.candidatePanelMaxWidth,
       themeExists: now.themeExists,
       themePath: now.themePath,
@@ -394,29 +666,48 @@ class SkinCore extends ShotCore {
     );
   }
 
-  Map<String, dynamic> editor() => {
-    // A copy, as from the core.
-    'source': _copy((_handEdited ?? theme).source),
-    'resolvedLight': resolve((_handEdited ?? theme).source, false),
-    'resolvedDark': resolve((_handEdited ?? theme).source, true),
-    'colorScheme': 'auto',
-    'capabilities': phone
-        ? {
-            'platform': 'ios',
-            'supportedFields': [
-              for (final category in mobileThemeCategories)
-                for (final field in category.fields) ...field.paths,
-            ],
-          }
-        : {
-            'platform': 'macos',
-            'supportedFields': [
-              for (final path
-                  in _capture['editor']['capabilities']['supportedFields'])
-                if (path != unsupported) path,
-            ],
-          },
-  };
+  Map<String, dynamic> editor() {
+    final source = _handEdited != null
+        ? _copy(_handEdited!.source)
+        : drawnSourceFor(theme);
+    final rec = activeAdjustment;
+    return {
+      // A copy, as from the core.
+      'source': source,
+      'resolvedLight': _handEdited != null
+          ? resolve(source, false)
+          : resolveFor(theme, rec, false),
+      'resolvedDark': _handEdited != null
+          ? resolve(source, true)
+          : resolveFor(theme, rec, true),
+      'colorScheme': 'auto',
+      'changedControls': {
+        'accent': rec.accentColor != null,
+        'background': rec.backgroundColor != null,
+        'cornerRadius': rec.cornerRadius != null,
+        'fontFamily': rec.fontFamily != null,
+        'fontWeight': rec.fontWeight != null,
+        'orientation': rec.orientation != null,
+        'fontSize': rec.fontSize != null,
+      },
+      'capabilities': phone
+          ? {
+              'platform': 'ios',
+              'supportedFields': [
+                for (final category in mobileThemeCategories)
+                  for (final field in category.fields) ...field.paths,
+              ],
+            }
+          : {
+              'platform': 'macos',
+              'supportedFields': [
+                for (final path
+                    in _capture['editor']['capabilities']['supportedFields'])
+                  if (path != unsupported) path,
+              ],
+            },
+    };
+  }
 
   /// A setting that has no effect on this system.
   String? unsupported;
@@ -527,6 +818,20 @@ class SkinCore extends ShotCore {
           }
         }
       }
+      if (layer['common'] case {'backgroundColor': final String bg}) {
+        if (bg.isNotEmpty) {
+          final rgba = _rgba(bg);
+          if (look['panel'] case final Map<String, dynamic> panel) {
+            panel['background'] = rgba;
+            panel['backgroundGradient'] = const <Map<String, int>>[];
+          }
+          if ((look['mobile'] as Map?)?['keyboard']
+              case final Map<String, dynamic> kb) {
+            kb['background'] = rgba;
+            kb['backgroundGradient'] = const <Map<String, int>>[];
+          }
+        }
+      }
       if (layer['common'] case {'cornerRadius': final num radius}) {
         look['panel']['cornerRadius'] = radius.toDouble();
       }
@@ -548,28 +853,49 @@ class SkinCore extends ShotCore {
     String? json,
   ) {
     final names = path.split('.');
-    void write(Map<String, dynamic> layer) {
-      for (final name in names.take(names.length - 1)) {
+    void write(Map<String, dynamic> layer, List<String> parts) {
+      for (final name in parts.take(parts.length - 1)) {
         layer = (layer[name] ??= <String, dynamic>{}) as Map<String, dynamic>;
       }
       if (json == null) {
-        layer.remove(names.last);
+        layer.remove(parts.last);
       } else {
-        layer[names.last] = jsonDecode(json);
+        layer[parts.last] = jsonDecode(json);
       }
     }
 
-    if (target == 'base' || json == null) write(source);
+    if (path == 'common.font.weight' && target != 'base') {
+      final layer = (source[target] ??= <String, dynamic>{}) as Map<String, dynamic>;
+      if (json == null) {
+        final hadTarget =
+            (layer['common'] as Map?)?['font']?['weight'] != null ||
+            ((layer['mobile'] as Map?)?['keyboard'] as Map?)?['key']
+                    ?['fontWeight'] !=
+                null;
+        if (hadTarget) {
+          write(layer, names);
+          write(layer, const ['mobile', 'keyboard', 'key', 'fontWeight']);
+        } else {
+          write(source, names);
+        }
+      } else {
+        write(layer, names);
+        write(layer, const ['mobile', 'keyboard', 'key', 'fontWeight']);
+      }
+      return;
+    }
+
+    if (target == 'base' || json == null) write(source, names);
     if (target != 'base') {
-      write((source[target] ??= <String, dynamic>{}) as Map<String, dynamic>);
+      write(
+        (source[target] ??= <String, dynamic>{}) as Map<String, dynamic>,
+        names,
+      );
     }
   }
 
-  static String _category(SkinTheme theme) => !theme.builtIn
-      ? 'diy'
-      : theme.looks['light']['mobile']['keyboard']['backgroundImage'] != null
-      ? 'image'
-      : 'solid';
+  static String _category(SkinTheme theme) =>
+      theme.builtIn ? theme.category : 'custom';
 
   static Map<String, int> _rgba(String hex) {
     final value = int.parse(hex.substring(1).padRight(8, 'F'), radix: 16);
@@ -825,11 +1151,13 @@ class SkinController extends ShotController {
       ..settings = uiSettings
       ..phone = isMobile;
     activeThemeId = core.current;
+    themeAdjustments = core.activeAdjustment;
   }
   final SkinCore core;
 
   void selectTheme(String id) {
     activeThemeId = core.current = id;
+    themeAdjustments = core.activeAdjustment;
     uiSettings = core.currentUiSettings();
   }
 
@@ -863,7 +1191,45 @@ class SkinController extends ShotController {
     final dark =
         colorScheme == UiColorSchemeDto.dark ||
         colorScheme == UiColorSchemeDto.auto && systemDark;
-    final look = core.resolve(core.theme.source, dark);
+    final rec = core.activeAdjustment;
+    final savedLook = core.resolveFor(core.theme, rec, dark);
+    final savedAccent = switch (savedLook['ui']['accentColor']) {
+      final Map value when value['red'] is int =>
+        SkinCore._hex(value).substring(0, 7).toUpperCase(),
+      _ => uiSettings?.accentColor ?? '',
+    };
+    final savedFontSize = (savedLook['font']['size'] as num?)?.toDouble();
+    final uiAccent = (uiSettings?.accentColor ?? '').toUpperCase();
+    final uiFontSize = uiSettings?.fontSize;
+    final previewRecord = ThemeAdjustmentsDto(
+      accentColor:
+          accentColor.toUpperCase() != savedAccent &&
+              accentColor.toUpperCase() != uiAccent
+          ? accentColor.toUpperCase()
+          : rec.accentColor,
+      backgroundColor: backgroundColor.isEmpty
+          ? null
+          : backgroundColor.toUpperCase(),
+      cornerRadius: cornerRadius,
+      fontFamily: rec.fontFamily,
+      fontWeight: rec.fontWeight,
+      fontSize:
+          (savedFontSize != null &&
+              (fontSize - savedFontSize).abs() > 1e-6 &&
+              (uiFontSize == null || (fontSize - uiFontSize).abs() > 1e-6))
+          ? fontSize
+          : rec.fontSize,
+      orientation: rec.orientation,
+    );
+    if (core.realCoreFixtures != null) {
+      final look = core.resolveFor(core.theme, previewRecord, dark);
+      if (!isMobile) look['font']['effectiveFamily'] ??= 'packages/forui/Inter';
+      return look;
+    }
+    final look = core.resolve(
+      core.adjustedSource(core.theme, previewRecord),
+      dark,
+    );
     look['font']['size'] = fontSize;
     if (cornerRadius != null) {
       look['panel']['cornerRadius'] = cornerRadius;

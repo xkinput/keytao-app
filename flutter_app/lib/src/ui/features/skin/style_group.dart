@@ -1,10 +1,13 @@
+import 'dart:async' show unawaited;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../rust/api/types.dart' show UiColorSchemeDto;
+import '../../app_icons.dart';
 import '../../components/components.dart';
+import '../search/search_reveal.dart' show SearchMark;
 import 'color_picker.dart';
-import 'editor/theme_view.dart' show jsonAt;
 import 'reset_slider.dart';
 import 'skin_previews.dart';
 import 'skin_values.dart';
@@ -12,179 +15,191 @@ import 'system_font_picker.dart';
 
 /// 调整输入主题: colours, radius and font of the input theme. The App itself
 /// does not change with them.
-class SkinStyleGroup extends StatefulWidget {
+class SkinStyleGroup extends StatelessWidget {
   const SkinStyleGroup({super.key, required this.values});
   final SkinValues values;
 
-  @override
-  State<SkinStyleGroup> createState() => _SkinStyleGroupState();
-}
+  AppController get _controller => values.controller;
 
-class _SkinStyleGroupState extends State<SkinStyleGroup> {
-  String? _error;
-
-  SkinValues get _values => widget.values;
-  AppController get _controller => _values.controller;
-
-  Future<void> _applyFont(String family) async {
-    final c = _controller, fonts = SystemFontCatalog.forController(c);
-    // Each appearance has its own weight.
-    final theme = await c.getThemeEditor();
-    for (final (target, look) in const [
-      ('light', 'resolvedLight'),
-      ('dark', 'resolvedDark'),
-    ]) {
-      await c.updateThemeEditor(
-        target: target,
-        path: 'common.font',
-        value: {
-          'family': family,
-          'weight': closestThemeFontWeight(
-            jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
-            fonts.supportedWeights(family) ?? const [],
-          ),
-        },
-      );
-    }
-  }
-
-  Future<void> _clearDeletedFont(String deletedFamily) async {
+  Future<void> _pickFont(BuildContext context, Map<String, dynamic> font) async {
     final c = _controller;
-    final theme = await c.getThemeEditor();
-    for (final (target, look) in const [
-      ('light', 'resolvedLight'),
-      ('dark', 'resolvedDark'),
-    ]) {
-      final current = jsonAt(theme, '$look.font.family') as String? ?? '';
-      if (!fontFamilyMatches(current, deletedFamily)) continue;
-      await c.updateThemeEditor(
-        target: target,
-        path: 'common.font',
-        value: {
-          'family': '',
-          'weight': jsonAt(theme, '$look.font.weight') as String? ?? 'regular',
-        },
-      );
-    }
-  }
-
-  Future<void> _pickFont(Map<String, dynamic> font) async {
-    final c = _controller;
-    final inUse = <String>[];
+    final inUse = <String>[
+      if (c.themeAdjustments.fontFamily case final String used
+          when used.isNotEmpty)
+        used,
+    ];
     for (final scheme in const [
       UiColorSchemeDto.light,
       UiColorSchemeDto.dark,
     ]) {
       final used =
-          (skinTheme(context, _values, scheme)['font']
+          (skinTheme(context, values, scheme)['font']
                   as Map<String, dynamic>)['family']
               as String?;
-      if (used != null && used.isNotEmpty) inUse.add(used);
+      if (used != null && used.isNotEmpty && !inUse.contains(used)) {
+        inUse.add(used);
+      }
     }
     final family = await showThemeFontPicker(
       context,
       controller: c,
-      selected: font['family'] as String? ?? '',
+      selected: c.themeAdjustments.fontFamily ?? (font['family'] as String? ?? ''),
       inUseFamilies: inUse,
       onDeletedInUse: (deletedFamily) async {
-        try {
-          await _clearDeletedFont(deletedFamily);
-        } catch (failure) {
-          if (mounted) setState(() => _error = errorText(failure));
+        final current = c.themeAdjustments.fontFamily;
+        if (current != null && fontFamilyMatches(current, deletedFamily)) {
+          await c.setThemeAdjustment('fontFamily', null);
         }
       },
     );
-    if (!mounted) return;
-    // The list knows the name to show now.
-    setState(() => _error = null);
-    if (family == null) return;
-    try {
-      await _applyFont(family);
-    } catch (failure) {
-      if (mounted) setState(() => _error = errorText(failure));
-    }
+    if (!context.mounted || family == null) return;
+    await c.setThemeAdjustment('fontFamily', family.isEmpty ? null : family);
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([_controller, values]),
+    builder: (context, _) => _buildContent(context),
+  );
+
+  Widget _buildContent(BuildContext context) {
     final c = _controller, canSave = c.canSaveTheme;
-    final theme = skinTheme(context, _values);
+    final adj = c.themeAdjustments;
+    final theme = skinTheme(context, values);
     final font = theme['font'] as Map<String, dynamic>;
     final radius =
-        _values.radius ??
+        values.radius ??
         ((theme['panel'] as Map<String, dynamic>)['cornerRadius'] as num)
             .roundToDouble();
-    final family = font['family'] as String? ?? '';
+    final family = adj.fontFamily ?? (font['family'] as String? ?? '');
+    final effectiveFamily = font['effectiveFamily'] as String?;
+    final weightFamily =
+        adj.fontFamily ??
+        ((effectiveFamily != null && effectiveFamily.isNotEmpty)
+            ? effectiveFamily
+            : family);
+    final rawWeight =
+        values.fontWeightOverride ?? (font['weight'] as String? ?? 'regular');
     final fontCatalog = SystemFontCatalog.forController(c);
+    if (weightFamily.isNotEmpty && fontCatalog.families == null) {
+      unawaited(
+        fontCatalog.list().then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
     void preview(SkinValue value, String hex, String saved) =>
-        hex == saved ? _values.revert(value) : _values.show(value, hex);
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s12,
+        hex == saved ? values.revert(value) : values.show(value, hex);
+    return SettingGroup(
+      title: '调整输入主题',
       children: [
-        if (_error case final error?)
-          NoticeBanner(
-            tone: Tone.error,
-            title: '字体没有保存',
-            description: error,
-            onDismiss: () => setState(() => _error = null),
+        AccentPicker(
+          controller: c,
+          selected: values.accentOverride,
+          hasOverride: values.hasAccentOverride,
+          onPreview: (hex) => hex.isEmpty
+              ? values.revert(SkinValue.accent)
+              : preview(SkinValue.accent, hex, values.accent),
+          onChanged: (hex) =>
+              values.save(SkinValue.accent, hex.isEmpty ? null : hex),
+        ),
+        BackgroundPicker(
+          controller: c,
+          selected: values.backgroundOverride,
+          hasOverride: values.hasBackgroundOverride,
+          onPreview: (hex) => preview(
+            SkinValue.background,
+            hex,
+            values.background,
           ),
-        SettingGroup(
-          title: '调整输入主题',
-          children: [
-            AccentPicker(
-              controller: c,
-              onPreview: (hex) => hex.isEmpty
-                  ? _values.revert(SkinValue.accent)
-                  : preview(SkinValue.accent, hex, c.uiSettings!.accentColor),
-              onChanged: (hex) =>
-                  _values.save(SkinValue.accent, hex.isEmpty ? null : hex),
-            ),
-            BackgroundPicker(
-              controller: c,
-              onPreview: (hex) => preview(
-                SkinValue.background,
-                hex,
-                c.uiSettings!.backgroundColor,
+          onChanged: (hex) =>
+              values.save(SkinValue.background, hex.isEmpty ? null : hex),
+        ),
+        ResetSlider(
+          slider: AppSlider(
+            label: '圆角',
+            value: radius,
+            min: 0,
+            max: 28,
+            onChanged: canSave
+                ? (value) => values.show(SkinValue.radius, value)
+                : null,
+            onChangeEnd: (value) => values.save(SkinValue.radius, value),
+          ),
+          onReset: canSave && values.hasRadiusOverride
+              ? () => values.save(SkinValue.radius, null)
+              : null,
+        ),
+        ListenableBuilder(
+          listenable: fontCatalog,
+          builder: (context, _) {
+            final fontName =
+                fontCatalog.families
+                    ?.where(
+                      (item) =>
+                          item.family.toLowerCase() == family.toLowerCase(),
+                    )
+                    .firstOrNull
+                    ?.displayName ??
+                (family.isEmpty ? '默认' : family);
+            return SettingTile.action(
+              label: '字体',
+              value: fontName,
+              onPress: canSave ? () => _pickFont(context, font) : null,
+            );
+          },
+        ),
+        ListenableBuilder(
+          listenable: fontCatalog,
+          builder: (context, _) {
+            final supported = fontCatalog.supportedWeights(weightFamily);
+            final shownWeight =
+                supported != null && supported.isNotEmpty
+                    ? closestThemeFontWeight(rawWeight, supported)
+                    : rawWeight;
+            return SearchMark(
+              label: '字重',
+              radius: AppRadius.md,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: AppDensity.of(context).row,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    AppSpace.s16,
+                    AppSpace.s4,
+                    AppSpace.s8,
+                    AppSpace.s4,
+                  ),
+                  child: Row(
+                    spacing: AppSpace.s8,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '字重',
+                          style: AppDensity.of(context).labelStyle,
+                        ),
+                      ),
+                      ThemeFontWeightSelect(
+                        catalog: fontCatalog,
+                        family: weightFamily,
+                        value: shownWeight,
+                        onChanged: canSave
+                            ? (value) =>
+                                  values.save(SkinValue.fontWeight, value)
+                            : null,
+                      ),
+                      AppIconButton(
+                        AppIcons.arrowBackUp,
+                        label: '字重：恢复默认',
+                        onPress: canSave && values.hasFontWeightOverride
+                            ? () => values.save(SkinValue.fontWeight, null)
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              onChanged: (hex) => _values.save(SkinValue.background, hex),
-            ),
-            ResetSlider(
-              slider: AppSlider(
-                label: '圆角',
-                value: radius,
-                min: 0,
-                max: 28,
-                onChanged: canSave
-                    ? (value) => _values.show(SkinValue.radius, value)
-                    : null,
-                onChangeEnd: (value) => _values.save(SkinValue.radius, value),
-              ),
-              onReset: canSave && c.uiSettings!.cornerRadius != null
-                  ? () => _values.save(SkinValue.radius, null)
-                  : null,
-            ),
-            ListenableBuilder(
-              listenable: fontCatalog,
-              builder: (context, _) {
-                final fontName =
-                    fontCatalog.families
-                        ?.where(
-                          (item) =>
-                              item.family.toLowerCase() == family.toLowerCase(),
-                        )
-                        .firstOrNull
-                        ?.displayName ??
-                    (family.isEmpty ? '默认' : family);
-                return SettingTile.action(
-                  label: '字体',
-                  value: fontName,
-                  onPress: canSave ? () => _pickFont(font) : null,
-                );
-              },
-            ),
-          ],
+            );
+          },
         ),
       ],
     );

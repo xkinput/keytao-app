@@ -89,8 +89,8 @@ class CandidateSettings extends StatelessWidget {
                   : null,
               onChangeEnd: (value) => values.save(SkinValue.fontSize, value),
             ),
-            onReset: enabled && values.fontSize != 17
-                ? () => values.save(SkinValue.fontSize, 17.0)
+            onReset: enabled && values.hasFontSizeOverride
+                ? () => values.save(SkinValue.fontSize, null)
                 : null,
           ),
         ],

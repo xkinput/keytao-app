@@ -546,6 +546,18 @@ pub struct ThemeImportResultDto {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeAdjustmentsDto {
+    pub accent_color: Option<String>,
+    pub background_color: Option<String>,
+    pub corner_radius: Option<f32>,
+    pub font_family: Option<String>,
+    pub font_weight: Option<String>,
+    pub font_size: Option<f32>,
+    pub orientation: Option<String>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImeUiSettingsDto {

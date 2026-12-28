@@ -469,7 +469,7 @@ void main() {
       await tester.pump();
       expect(find.descendant(of: card3, matching: find.text('下载中')), findsOneWidget);
 
-      final localCopy = core.fork(core.find('keytao.art-ink'), name: '雾竹烟雨');
+      final localCopy = core.fork(core.find('keytao.ridge'), name: '雾竹烟雨');
       core.installed['t-03'] = InstalledMarketItemDto(
         kind: MarketKindDto.theme,
         localId: localCopy.id,
@@ -1345,7 +1345,7 @@ void main() {
           contentHash: marketHash('hash-v3'),
         );
 
-        final readyLook = core.find('keytao.celadon');
+        final readyLook = core.find('keytao.peach');
         MarketLoadedItemDto loadedFor(MarketItemDto item) => MarketLoadedItemDto(
           kind: MarketKindDto.theme,
           contentHash: item.contentHash,

@@ -1,0 +1,858 @@
+{
+  "candidate": {
+    "background": {
+      "alpha": 0,
+      "blue": 0,
+      "green": 0,
+      "red": 0
+    },
+    "borderColor": {
+      "alpha": 0,
+      "blue": 0,
+      "green": 0,
+      "red": 0
+    },
+    "borderWidth": 0.0,
+    "commentColor": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "commentPosition": "inline",
+    "cornerRadius": 8.0,
+    "foreground": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "hoverBackground": {
+      "alpha": 15,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "inlineGap": 3.0,
+    "labelColor": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "labelSuffix": "",
+    "maxWidth": 190.0,
+    "minHeight": 28.0,
+    "paddingX": 13.0,
+    "paddingY": 4.0,
+    "preeditCaretColor": {
+      "alpha": 89,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "pressedBackground": {
+      "alpha": 255,
+      "blue": 16,
+      "green": 17,
+      "red": 17
+    },
+    "pressedForeground": {
+      "alpha": 255,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "selectedBackground": {
+      "alpha": 0,
+      "blue": 24,
+      "green": 26,
+      "red": 26
+    },
+    "selectedBorderColor": {
+      "alpha": 0,
+      "blue": 0,
+      "green": 0,
+      "red": 0
+    },
+    "selectedCommentColor": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "selectedForeground": {
+      "alpha": 255,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "selectedIndicatorColor": {
+      "alpha": 255,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "selectedLabelColor": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "separatorColor": {
+      "alpha": 36,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "separatorVisible": false,
+    "verticalFullWidth": false
+  },
+  "font": {
+    "commentSize": 13.0,
+    "effectiveFamily": null,
+    "family": "",
+    "labelSize": 12.0,
+    "preeditSize": 13.0,
+    "size": 19.0,
+    "weight": "regular"
+  },
+  "mobile": {
+    "candidateBar": {
+      "background": {
+        "alpha": 0,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "borderColor": {
+        "alpha": 0,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "borderWidth": 0.0,
+      "commentColor": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "commentPosition": "inline",
+      "cornerRadius": 8.0,
+      "expandedBackground": {
+        "alpha": 255,
+        "blue": 16,
+        "green": 17,
+        "red": 17
+      },
+      "fontScale": 1.08,
+      "foreground": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "inlineGap": 3.0,
+      "itemBackground": {
+        "alpha": 0,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "labelColor": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "labelSuffix": "",
+      "paddingX": 13.0,
+      "preeditBackground": {
+        "alpha": 0,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "preeditForeground": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "selectedBackground": {
+        "alpha": 0,
+        "blue": 16,
+        "green": 17,
+        "red": 17
+      },
+      "selectedBorderColor": {
+        "alpha": 0,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "selectedBorderWidth": 0.0,
+      "selectedCommentColor": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "selectedForeground": {
+        "alpha": 255,
+        "blue": 236,
+        "green": 240,
+        "red": 241
+      },
+      "selectedIndicatorColor": {
+        "alpha": 255,
+        "blue": 236,
+        "green": 240,
+        "red": 241
+      },
+      "selectedLabelColor": {
+        "alpha": 255,
+        "blue": 144,
+        "green": 152,
+        "red": 154
+      },
+      "separatorColor": {
+        "alpha": 36,
+        "blue": 236,
+        "green": 240,
+        "red": 241
+      },
+      "showComment": true
+    },
+    "isDark": true,
+    "keyboard": {
+      "background": {
+        "alpha": 255,
+        "blue": 16,
+        "green": 17,
+        "red": 17
+      },
+      "backgroundTexture": "dots",
+      "backgroundTextureColor": {
+        "alpha": 31,
+        "blue": 236,
+        "green": 240,
+        "red": 241
+      },
+      "backgroundTextureScale": 1.0,
+      "bubble": {
+        "background": {
+          "alpha": 255,
+          "blue": 236,
+          "green": 240,
+          "red": 241
+        },
+        "borderColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "cornerRadius": 26.0,
+        "fontSize": 28.0,
+        "foreground": {
+          "alpha": 255,
+          "blue": 16,
+          "green": 17,
+          "red": 17
+        },
+        "gap": 6.0,
+        "height": 52.0,
+        "shadowLayers": [
+          {
+            "blurRadius": 16.0,
+            "color": {
+              "alpha": 128,
+              "blue": 0,
+              "green": 0,
+              "red": 0
+            },
+            "offsetY": 6.0
+          }
+        ],
+        "width": 52.0
+      },
+      "enterIcon": true,
+      "floating": {
+        "borderColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "shadowColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        }
+      },
+      "key": {
+        "background": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "borderColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "borderWidth": 0.0,
+        "cornerRadius": 16.0,
+        "fontScale": 1.18,
+        "fontWeight": "regular",
+        "foreground": {
+          "alpha": 255,
+          "blue": 236,
+          "green": 240,
+          "red": 241
+        },
+        "hintFontScale": 1.0,
+        "hintForeground": {
+          "alpha": 255,
+          "blue": 144,
+          "green": 152,
+          "red": 154
+        },
+        "pressDuration": 90.0,
+        "pressEffect": "scale",
+        "pressEffectColor": {
+          "alpha": 255,
+          "blue": 236,
+          "green": 240,
+          "red": 241
+        },
+        "pressedBackground": {
+          "alpha": 255,
+          "blue": 43,
+          "green": 45,
+          "red": 46
+        },
+        "pressedForeground": {
+          "alpha": 255,
+          "blue": 236,
+          "green": 240,
+          "red": 241
+        },
+        "shadowColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "shadowOffsetY": 0.0,
+        "swipeHintForeground": {
+          "alpha": 255,
+          "blue": 144,
+          "green": 152,
+          "red": 154
+        },
+        "swipeHintVisible": true
+      },
+      "keyClasses": {
+        "accent": {
+          "background": {
+            "alpha": 0,
+            "blue": 0,
+            "green": 0,
+            "red": 0
+          },
+          "foreground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        }
+      },
+      "keyStates": {
+        "selected": {
+          "background": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "backgroundGradient": [],
+          "foreground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "softBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          }
+        },
+        "shiftOn": {
+          "background": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "backgroundGradient": [],
+          "borderColor": {
+            "alpha": 0,
+            "blue": 0,
+            "green": 0,
+            "red": 0
+          },
+          "foreground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        }
+      },
+      "keyTypes": {
+        "backspace": {
+          "background": {
+            "alpha": 0,
+            "blue": 0,
+            "green": 0,
+            "red": 0
+          },
+          "foreground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        },
+        "character": {},
+        "enter": {
+          "background": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "cornerRadius": 24.0,
+          "foreground": {
+            "alpha": 255,
+            "blue": 16,
+            "green": 17,
+            "red": 17
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 16,
+            "green": 17,
+            "red": 17
+          },
+          "pressOverlay": "ring",
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 198,
+            "green": 205,
+            "red": 207
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 16,
+            "green": 17,
+            "red": 17
+          }
+        },
+        "function": {
+          "background": {
+            "alpha": 0,
+            "blue": 0,
+            "green": 0,
+            "red": 0
+          },
+          "fontScale": 1.0,
+          "foreground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        },
+        "shift": {
+          "background": {
+            "alpha": 0,
+            "blue": 0,
+            "green": 0,
+            "red": 0
+          },
+          "foreground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        },
+        "space": {
+          "background": {
+            "alpha": 255,
+            "blue": 28,
+            "green": 30,
+            "red": 30
+          },
+          "borderColor": {
+            "alpha": 31,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          },
+          "borderWidth": 1.0,
+          "cornerRadius": 24.0,
+          "foreground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "hintForeground": {
+            "alpha": 255,
+            "blue": 171,
+            "green": 179,
+            "red": 181
+          },
+          "pressedBackground": {
+            "alpha": 255,
+            "blue": 43,
+            "green": 45,
+            "red": 46
+          },
+          "pressedForeground": {
+            "alpha": 255,
+            "blue": 236,
+            "green": 240,
+            "red": 241
+          }
+        }
+      },
+      "motion": {
+        "keyPressDuration": 90.0,
+        "panelTransitionDuration": 200.0,
+        "popupEnterDuration": 120.0,
+        "tabSwitchDuration": 160.0
+      },
+      "pageBackground": {
+        "alpha": 255,
+        "blue": 16,
+        "green": 17,
+        "red": 17
+      },
+      "toolbar": {
+        "activeBackground": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "activeBorderColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "background": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "buttonBackground": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "buttonBorderColor": {
+          "alpha": 0,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "buttonBorderWidth": 0.0,
+        "buttonCornerRadius": 16.0,
+        "foreground": {
+          "alpha": 255,
+          "blue": 205,
+          "green": 212,
+          "red": 214
+        },
+        "pressedBackground": {
+          "alpha": 255,
+          "blue": 43,
+          "green": 45,
+          "red": 46
+        },
+        "selectedBackground": {
+          "alpha": 255,
+          "blue": 43,
+          "green": 45,
+          "red": 46
+        },
+        "selectedForeground": {
+          "alpha": 255,
+          "blue": 236,
+          "green": 240,
+          "red": 241
+        }
+      }
+    }
+  },
+  "modeHint": {
+    "background": {
+      "alpha": 217,
+      "blue": 24,
+      "green": 26,
+      "red": 26
+    },
+    "borderColor": {
+      "alpha": 26,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "borderWidth": 1.0,
+    "chineseText": "中",
+    "cornerRadius": 12.0,
+    "duration": 0.75,
+    "englishText": "英",
+    "fontSize": 18.0,
+    "foreground": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "height": 30.0,
+    "shadow": true,
+    "shadowStyle": {
+      "blurRadius": 28.0,
+      "color": {
+        "alpha": 102,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "margin": 38.0,
+      "offsetY": 10.0
+    },
+    "textOutlineColor": {
+      "alpha": 240,
+      "blue": 16,
+      "green": 16,
+      "red": 16
+    },
+    "width": 38.0
+  },
+  "navigation": {
+    "buttonSize": 24.0,
+    "cornerRadius": 7.384615421295166,
+    "disabledForeground": {
+      "alpha": 36,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "foreground": {
+      "alpha": 255,
+      "blue": 144,
+      "green": 152,
+      "red": 154
+    },
+    "hideHorizontal": false,
+    "hideHorizontalEmbedded": false,
+    "hideVertical": false,
+    "hideVerticalEmbedded": false,
+    "hoverBackground": {
+      "alpha": 15,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    }
+  },
+  "panel": {
+    "background": {
+      "alpha": 217,
+      "blue": 24,
+      "green": 26,
+      "red": 26
+    },
+    "borderColor": {
+      "alpha": 26,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "borderWidth": 1.0,
+    "cornerRadius": 12.0,
+    "gap": 2.0,
+    "material": "frosted",
+    "maxHeight": 460.0,
+    "maxWidth": 320.0,
+    "minWidth": 0.0,
+    "orientation": "horizontal",
+    "paddingBottom": 9.0,
+    "paddingLeft": 6.0,
+    "paddingRight": 6.0,
+    "paddingTop": 9.0,
+    "paddingX": 6.0,
+    "paddingY": 9.0,
+    "preeditGap": 8.0,
+    "preeditPaddingX": 13.0,
+    "screenMargin": 8.0,
+    "shadow": true,
+    "shadowLayers": [
+      {
+        "blurRadius": 28.0,
+        "color": {
+          "alpha": 102,
+          "blue": 0,
+          "green": 0,
+          "red": 0
+        },
+        "offsetY": 10.0
+      }
+    ],
+    "shadowStyle": {
+      "blurRadius": 28.0,
+      "color": {
+        "alpha": 102,
+        "blue": 0,
+        "green": 0,
+        "red": 0
+      },
+      "margin": 38.0,
+      "offsetY": 10.0
+    }
+  },
+  "ui": {
+    "accentColor": {
+      "alpha": 255,
+      "blue": 236,
+      "green": 240,
+      "red": 241
+    },
+    "backgroundColor": {
+      "alpha": 255,
+      "blue": 16,
+      "green": 17,
+      "red": 17
+    },
+    "colorScheme": "auto",
+    "cornerRadius": 12.0,
+    "effectiveColorScheme": "dark",
+    "effectiveEmbeddedComposition": true,
+    "embeddedComposition": true,
+    "hideCandidatePanel": false,
+    "showTrayModeIndicator": true
+  },
+  "version": 2
+}

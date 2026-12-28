@@ -21,8 +21,8 @@ import 'shots.dart';
 /// The themes that the prototype shows: its default one, the presets that it
 /// had, and two of the user.
 SkinCore _prototype() {
-  final core = SkinCore()..current = 'keytao.standard';
-  final standard = core.find('keytao.standard');
+  final core = SkinCore()..current = 'keytao.blank';
+  final standard = core.find('keytao.blank');
   // Match the prototype's sample defaults where the core can hold them.
   for (final look in const ['light', 'dark']) {
     final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
@@ -38,18 +38,9 @@ SkinCore _prototype() {
         standard.source[look]?['mobile']?['keyboard']?['key'] as Map?;
     if (sourceKey != null) sourceKey['fontScale'] = 1.0;
   }
-  core.themes.removeWhere(
-    (theme) => const {
-      'keytao.art-dune',
-      'keytao.art-moss',
-      'keytao.art-pearl',
-      'keytao.art-amethyst',
-      'keytao.art-cyanotype',
-    }.contains(theme.id),
-  );
   for (final (id, name, from, accent) in const [
-    ('my.celadon', '青瓷 · 夏', 'keytao.celadon', '#0B7F73'),
-    ('my.night', '夜航（副本）', 'keytao.night-watch', '#D87A32'),
+    ('my.celadon', '青瓷 · 夏', 'keytao.peach', '#0B7F73'),
+    ('my.night', '夜航（副本）', 'keytao.keycap', '#D87A32'),
   ]) {
     final base = core.find(from);
     final source = jsonDecode(jsonEncode(base.source)) as Map<String, dynamic>
@@ -107,7 +98,7 @@ void main() {
   setUpAll(() {
     if (pictures.existsSync()) pictures.deleteSync();
     pictures.createSync(
-      Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+      Directory('../crates/keytao-theme/backgrounds').absolute.path,
     );
   });
   group('page', () => _shots(_page));
@@ -154,16 +145,7 @@ class _Skin {
     RustLib.dispose();
     final core = _prototype();
     if (s.phone) {
-      // On iOS, keytao.system follows the iOS look rather than macOS.
-      final system = core.find('keytao.system');
-      final ios = core.find('keytao.ios');
-      system.source
-        ..clear()
-        ..addAll(jsonDecode(jsonEncode(ios.source)) as Map<String, dynamic>)
-        ..['meta'] = {'id': 'keytao.system', 'name': '系统默认'};
-      for (final look in const ['light', 'dark']) {
-        system.looks[look] = jsonDecode(jsonEncode(ios.looks[look]));
-      }
+      core.current = 'keytao.liquid-glass';
     }
     RustLib.initMock(api: core);
     app = SkinController(platform ?? s.platform, core, userRoot: _root);
@@ -213,7 +195,7 @@ class _Skin {
   }) async {
     await open(
       setUp: (app) {
-        final standard = app.core.find('keytao.standard');
+        final standard = app.core.find('keytao.blank');
         // The prototype editor shows the first gradient stop (#FFFFFF) of panel.fill.
         standard.looks['light']['panel']['background'] = {
           'red': 255,
@@ -460,7 +442,7 @@ Future<void> _dialogs(_Skin skin) async {
       app.core
         ..importId = 'rain-sky-2'
         ..importName = '雨过天青'
-        ..importBaseId = 'keytao.celadon'
+        ..importBaseId = 'keytao.peach'
         ..importAccent = '#0284C7'
         ..importRadius = 12
         ..importRenamedFrom = 'rain-sky'
@@ -483,11 +465,9 @@ Future<void> _dialogs(_Skin skin) async {
   await skin.menu('主题库操作', '粘贴导入');
   await s.shoot('skin-clash');
   await skin.open();
-  await skin.text('我的 2');
   await skin.menu('夜航（副本） 主题操作', '删除');
   await s.shoot('skin-remove');
   await skin.open();
-  await skin.text('我的 2');
   await skin.menu('夜航（副本） 主题操作', '重命名');
   await s.shoot('skin-rename');
 }
@@ -495,17 +475,14 @@ Future<void> _dialogs(_Skin skin) async {
 Future<void> _states(_Skin skin) async {
   final s = skin.s;
   await skin.open();
-  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
   await s.shootFull('skin-builtin');
   await skin.open(
     setUp: (app) => app.core.themes.removeWhere((theme) => !theme.builtIn),
   );
-  await skin.text('我的 0');
   await s.shootFull('skin-empty');
   await skin.open(
     setUp: (app) => app.selectTheme('my.night'),
   );
-  await skin.text('我的 2');
   await s.shootFull('skin-mine');
   await skin.open();
   await skin.press('草绿 #16A34A');
@@ -527,8 +504,7 @@ Future<void> _states(_Skin skin) async {
   );
   await s.shootFull('skin-big');
   await skin.open(setUp: (app) => app.core.failing = 'apply');
-  await skin.tap(find.textContaining(RegExp(r'^内置 \d')));
-  await skin.press('应用主题 青瓷');
+  await skin.press('应用主题 蜜桃');
   await s.shoot('skin-error');
   await skin.open(
     setUp: (app) => app

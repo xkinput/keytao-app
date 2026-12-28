@@ -260,23 +260,13 @@ class ThemeFieldTile extends StatelessWidget {
   }
 
   /// The weights that the font does not have are off.
-  Widget _weights() {
-    final has = SystemFontCatalog.forController(
-      draft.controller,
-    ).supportedWeights(draft.look['font']['effectiveFamily'] as String? ?? '');
-    final chosen = draft.value(field.path) as String?;
-    final options = {
-      for (final MapEntry(key: weight, value: name) in themeFontWeights.entries)
-        if (has == null || has.contains(weight) || weight == chosen)
-          weight: name,
-    };
-    return AppSelect<String>(
-      label: field.label,
-      options: options,
-      value: chosen ?? 'regular',
-      onChanged: _on ? (value) => draft.set({field.path: value}) : null,
-    );
-  }
+  Widget _weights() => ThemeFontWeightSelect(
+    label: field.label,
+    catalog: SystemFontCatalog.forController(draft.controller),
+    family: draft.look['font']['effectiveFamily'] as String? ?? '',
+    value: draft.value(field.path) as String?,
+    onChanged: _on ? (value) => draft.set({field.path: value}) : null,
+  );
 
   Widget _tempo() {
     final usual = tempos['默认']!;

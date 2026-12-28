@@ -10,7 +10,7 @@ trap 'chown -R "$UID_GID" /out/deb /out/rpm 2>/dev/null || true' EXIT
 tar -C /app --exclude=target --exclude=build --exclude=.build --exclude=.gradle \
   --exclude=.dart_tool --exclude=.swiftpm --exclude=ephemeral \
   -cf - Cargo.toml Cargo.lock .cargo crates \
-  docs/themes/recipes packaging/icons \
+  packaging/icons \
   flutter_app/pubspec.yaml flutter_app/pubspec.lock flutter_app/lib \
   flutter_app/assets flutter_app/hook flutter_app/linux packaging/linux scripts \
   | tar -C "$WORK_DIR" -xf -

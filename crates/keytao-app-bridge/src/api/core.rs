@@ -2132,6 +2132,38 @@ pub fn apply_theme(id: String) -> Result<(), String> {
     keytao_app_core::theme_library::apply_theme(theme_library_host()?, &id)
 }
 
+pub fn get_theme_adjustments() -> Result<ThemeAdjustmentsDto, String> {
+    runtime::dto(keytao_app_core::theme_library::get_theme_adjustments(
+        theme_library_host()?,
+    )?)
+}
+
+pub fn clear_theme_adjustments(id: String) -> Result<(), String> {
+    keytao_app_core::theme_library::clear_theme_adjustments(theme_library_host()?, &id)
+}
+
+pub fn set_theme_adjustment(
+    key: String,
+    value_json: Option<String>,
+) -> Result<ThemeAdjustmentsDto, String> {
+    runtime::dto(keytao_app_core::theme_library::set_theme_adjustment(
+        theme_library_host()?,
+        &key,
+        value_json.as_deref(),
+    )?)
+}
+
+pub fn apply_synced_theme(
+    theme_id: Option<String>,
+    adjustments_json: Option<String>,
+) -> Result<bool, String> {
+    keytao_app_core::theme_library::apply_synced_theme(
+        theme_library_host()?,
+        theme_id.as_deref(),
+        adjustments_json.as_deref(),
+    )
+}
+
 pub fn duplicate_theme(id: String) -> Result<String, String> {
     keytao_app_core::theme_library::duplicate_theme(theme_library_host()?, &id)
 }
@@ -2278,17 +2310,34 @@ pub fn resolve_candidate_panel_preview(
     corner_radius: Option<f32>,
     background_color: String,
 ) -> Result<String, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     let user_theme_path = runtime::state()
         .and_then(|state| state.host.user_root())
         .ok()
         .map(|root| root.join("theme.yaml"))
         .or_else(keytao_theme::default_user_theme_path);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let user_theme_path = keytao_theme::default_user_theme_path();
+    resolve_candidate_panel_preview_in(
+        user_theme_path.as_deref(),
+        color_scheme,
+        &accent_color,
+        font_size,
+        system_dark,
+        corner_radius,
+        &background_color,
+    )
+}
+
+fn resolve_candidate_panel_preview_in(
+    user_theme_path: Option<&std::path::Path>,
+    color_scheme: UiColorSchemeDto,
+    accent_color: &str,
+    font_size: f32,
+    system_dark: bool,
+    corner_radius: Option<f32>,
+    background_color: &str,
+) -> Result<String, String> {
     let theme = keytao_theme::resolve_candidate_panel_preview_from_paths(
         keytao_theme::default_bundled_theme_path().as_deref(),
-        user_theme_path.as_deref(),
+        user_theme_path,
         if system_dark {
             keytao_theme::EffectiveColorScheme::Dark
         } else {
@@ -2299,10 +2348,10 @@ pub fn resolve_candidate_panel_preview(
             UiColorSchemeDto::Light => keytao_theme::UiColorScheme::Light,
             UiColorSchemeDto::Dark => keytao_theme::UiColorScheme::Dark,
         },
-        &accent_color,
+        accent_color,
         font_size,
         corner_radius,
-        &background_color,
+        background_color,
     )?;
     keytao_theme::resolved_renderer_theme_json(&theme).map_err(|error| error.to_string())
 }
@@ -3274,39 +3323,44 @@ mod tests {
 
     #[test]
     fn candidate_preview_resolves_pending_settings_and_rejects_invalid_inputs() {
-        let json = resolve_candidate_panel_preview(
+        let temp = tempfile::tempdir().unwrap();
+        let theme_path = temp.path().join("theme.yaml");
+        let json = resolve_candidate_panel_preview_in(
+            Some(&theme_path),
             UiColorSchemeDto::Auto,
-            "#123456".into(),
+            "#123456",
             15.0,
             true,
             Some(24.0),
-            "#654321".into(),
+            "#654321",
         )
         .unwrap();
         let theme: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(theme["ui"]["colorScheme"], "auto");
         assert_eq!(theme["ui"]["effectiveColorScheme"], "dark");
         assert_eq!(theme["font"]["size"], 15.0);
-        assert_eq!(theme["candidate"]["selectedLabelColor"]["red"], 0x12);
+        assert_eq!(theme["ui"]["accentColor"]["red"], 0x12);
         assert_eq!(theme["panel"]["cornerRadius"], 24.0);
         assert_eq!(theme["panel"]["background"]["red"], 0x65);
-        assert!(resolve_candidate_panel_preview(
+        assert!(resolve_candidate_panel_preview_in(
+            Some(&theme_path),
             UiColorSchemeDto::Light,
-            "invalid".into(),
+            "invalid",
             20.0,
             false,
             None,
-            String::new(),
+            "",
         )
         .is_err());
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(resolve_candidate_panel_preview(
+            assert!(resolve_candidate_panel_preview_in(
+                Some(&theme_path),
                 UiColorSchemeDto::Light,
-                "#123456".into(),
+                "#123456",
                 invalid,
                 false,
                 None,
-                String::new(),
+                "",
             )
             .is_err());
         }

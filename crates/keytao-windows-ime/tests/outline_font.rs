@@ -516,3 +516,147 @@ fn hostile_composite_dag_segment_overflow_and_extreme_metrics_count_as_missing()
     assert_eq!(ext_metrics, outline_font::Metrics::default());
     assert!(ext_bitmap.is_empty());
 }
+
+fn build_named_weighted_ttf_tables(
+    family: &str,
+    advance: u16,
+    x_min: i16,
+    x_max: i16,
+    weight_class: u16,
+) -> Vec<([u8; 4], Vec<u8>)> {
+    let mut tables = build_test_ttf_tables(advance, x_min, x_max);
+    let mut os2 = vec![0u8; 78];
+    os2[4..6].copy_from_slice(&weight_class.to_be_bytes());
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // Normal width
+    if weight_class >= 700 {
+        os2[62..64].copy_from_slice(&0x0020u16.to_be_bytes());
+    }
+    tables.push((*b"OS/2", os2));
+
+    let utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    name.extend_from_slice(&1u16.to_be_bytes()); // 1 record
+    name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+    name.extend_from_slice(&3u16.to_be_bytes()); // Windows platform
+    name.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+    name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+    name.extend_from_slice(&1u16.to_be_bytes()); // Font Family name
+    name.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&utf16);
+    tables.push((*b"name", name));
+
+    tables.sort_by_key(|(tag, _)| *tag);
+    tables
+}
+
+fn build_weighted_ttc(faces: &[(&str, u16, i16, i16, u16)]) -> Vec<u8> {
+    let table_sets: Vec<_> = faces
+        .iter()
+        .map(|&(family, adv, x0, x1, weight)| {
+            build_named_weighted_ttf_tables(family, adv, x0, x1, weight)
+        })
+        .collect();
+    let header_len = 12 + table_sets.len() * 4;
+    let mut dir_offsets = Vec::with_capacity(table_sets.len());
+    let mut cursor = header_len as u32;
+    for tables in &table_sets {
+        dir_offsets.push(cursor);
+        cursor += (12 + tables.len() * 16) as u32;
+    }
+    let mut all_offsets = Vec::with_capacity(table_sets.len());
+    for tables in &table_sets {
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in tables {
+            offsets.push(cursor);
+            cursor += ((data.len() + 3) & !3) as u32;
+        }
+        all_offsets.push(offsets);
+    }
+    let mut out = Vec::with_capacity(cursor as usize);
+    out.extend_from_slice(b"ttcf");
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(table_sets.len() as u32).to_be_bytes());
+    for &dir_offset in &dir_offsets {
+        out.extend_from_slice(&dir_offset.to_be_bytes());
+    }
+    for (tables, offsets) in table_sets.iter().zip(&all_offsets) {
+        write_sfnt_dir(&mut out, tables, offsets);
+    }
+    for tables in &table_sets {
+        for (_, data) in tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn regular_and_bold_produce_different_ink_for_default_and_imported_fonts() {
+    let ink = |bitmap: &[u8]| -> u64 { bitmap.iter().map(|&a| u64::from(a)).sum() };
+
+    // 1. Default CJK font: regular (400) vs bold (700) produce different ink.
+    let mut checked_default = 0;
+    for path in CJK_FONTS {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data: outline_font::FontData = Arc::new(bytes);
+        let reg = OutlineFont::with_weight(Arc::clone(&data), 0, 400, true)
+            .expect("load default regular");
+        let bold =
+            OutlineFont::with_weight(Arc::clone(&data), 0, 700, true).expect("load default bold");
+        for ch in ['好', 'A'] {
+            let (_, reg_bm) = reg.rasterize(ch, 28.0);
+            let (_, bold_bm) = bold.rasterize(ch, 28.0);
+            assert_ne!(reg_bm, bold_bm, "{path} {ch:?}: bold must differ from regular");
+            assert!(
+                ink(&bold_bm) > ink(&reg_bm),
+                "{path} {ch:?}: bold ink {} <= regular ink {}",
+                ink(&bold_bm),
+                ink(&reg_bm)
+            );
+        }
+        checked_default += 1;
+    }
+    assert!(checked_default > 0 || cfg!(target_os = "linux"), "no CJK font");
+
+    // 2. Imported multi-weight font: collection selection + rasterization give distinct ink.
+    let imported: outline_font::FontData = Arc::new(build_weighted_ttc(&[
+        ("KeyTaoImported", 360, 40, 220, 400),
+        ("KeyTaoImported", 820, 20, 780, 700),
+    ]));
+    let reg_idx = outline_font::select_collection_face(
+        (*imported).as_ref(),
+        Some("KeyTaoImported"),
+        0,
+        400,
+    )
+    .unwrap();
+    let bold_idx = outline_font::select_collection_face(
+        (*imported).as_ref(),
+        Some("KeyTaoImported"),
+        0,
+        700,
+    )
+    .unwrap();
+    assert_ne!(reg_idx, bold_idx);
+    let reg = OutlineFont::with_weight(Arc::clone(&imported), reg_idx, 400, false)
+        .expect("load imported regular");
+    let bold = OutlineFont::with_weight(Arc::clone(&imported), bold_idx, 700, false)
+        .expect("load imported bold");
+    let (_, reg_bm) = reg.rasterize('A', 28.0);
+    let (_, bold_bm) = bold.rasterize('A', 28.0);
+    assert_ne!(reg_bm, bold_bm);
+    assert!(
+        ink(&bold_bm) > ink(&reg_bm),
+        "imported bold ink {} <= regular ink {}",
+        ink(&bold_bm),
+        ink(&reg_bm)
+    );
+}

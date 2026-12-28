@@ -1,0 +1,421 @@
+{
+ "version": 3,
+ "meta": {
+  "id": "keytao.leaves",
+  "name": "叶影",
+  "appearance": "both"
+ },
+ "common": {
+  "cornerRadius": 12,
+  "font": {
+   "weight": "regular"
+  }
+ },
+ "pc": {
+  "font": {
+   "size": 19,
+   "labelSize": 12,
+   "commentSize": 13
+  },
+  "panel": {
+   "orientation": "horizontal",
+   "gap": 2,
+   "paddingX": 7,
+   "paddingY": 9,
+   "preeditPaddingX": 10,
+   "preeditGap": 6,
+   "borderWidth": 0,
+   "shadow": true
+  },
+  "candidate": {
+   "cornerRadius": 15,
+   "paddingX": 13,
+   "paddingY": 4,
+   "borderWidth": 1,
+   "labelSuffix": ""
+  },
+  "modeHint": {
+   "cornerRadius": 16,
+   "borderWidth": 0
+  }
+ },
+ "mobile": {
+  "keyboard": {
+   "motion": {
+    "keyPressDuration": 140,
+    "panelTransitionDuration": 300,
+    "tabSwitchDuration": 230,
+    "popupEnterDuration": 180
+   },
+   "keyInsetX": 1,
+   "keyInsetY": 2,
+   "enterIcon": true,
+   "bubble": {
+    "cornerRadius": 18,
+    "width": 48,
+    "height": 52,
+    "gap": 5,
+    "fontSize": 28
+   },
+   "key": {
+    "cornerRadius": 10,
+    "borderWidth": 0,
+    "shadowOffsetY": 0,
+    "fontScale": 1.12,
+    "fontWeight": "regular",
+    "pressEffect": "ripple",
+    "pressNeighbors": "shrink",
+    "pressDuration": 170
+   },
+   "keyTypes": {
+    "function": {
+     "fontScale": 1,
+     "cornerRadius": 20
+    },
+    "space": {
+     "cornerRadius": 20
+    },
+    "enter": {
+     "cornerRadius": 20,
+     "pressOverlay": "sparkle"
+    }
+   },
+   "toolbar": {
+    "buttonCornerRadius": 20,
+    "buttonBorderWidth": 0
+   }
+  },
+  "candidateBar": {
+   "cornerRadius": 15,
+   "paddingX": 13,
+   "borderWidth": 0,
+   "selectedBorderWidth": 0,
+   "fontScale": 1.05,
+   "labelSuffix": ""
+  }
+ },
+ "light": {
+  "common": {
+   "accentColor": "#3E5B3A",
+   "backgroundColor": "#F1EADB"
+  },
+  "pc": {
+   "panel": {
+    "backgroundImage": "leaves-day-panel",
+    "background": "#F6F1E4",
+    "borderColor": "transparent",
+    "shadowLayers": [
+     {
+      "color": "#3E5B3A33",
+      "offsetY": 10,
+      "blurRadius": 28
+     }
+    ]
+   },
+   "candidate": {
+    "background": "transparent",
+    "foreground": "#26331F",
+    "labelColor": "#465238",
+    "commentColor": "#465238",
+    "hoverBackground": "#3E5B3A1A",
+    "pressedBackground": "#3E5B3A",
+    "pressedForeground": "#FBF8EE",
+    "selectedBackground": "#3E5B3A",
+    "selectedForeground": "#FBF8EE",
+    "selectedLabelColor": "#FBF8EE",
+    "selectedCommentColor": "#FBF8EE",
+    "selectedBorderColor": "transparent",
+    "borderColor": "transparent",
+    "separatorColor": "#3E5B3A33"
+   },
+   "navigation": {
+    "foreground": "#465238",
+    "disabledForeground": "#3E5B3A33",
+    "hoverBackground": "#3E5B3A1A"
+   },
+   "modeHint": {
+    "background": "#3E5B3A",
+    "foreground": "#FBF8EE",
+    "borderColor": "transparent"
+   }
+  },
+  "mobile": {
+   "keyboard": {
+    "background": "#F1EADB",
+    "backgroundImage": "leaves-day",
+    "bubble": {
+     "background": "#3E5B3A",
+     "foreground": "#FBF8EE",
+     "borderColor": "transparent",
+     "shadowLayers": [
+      {
+       "color": "#3E5B3A4D",
+       "offsetY": 6,
+       "blurRadius": 16
+      }
+     ]
+    },
+    "key": {
+     "background": "#FFFEF880",
+     "foreground": "#26331F",
+     "hintForeground": "#465238",
+     "pressedBackground": "#CBD7B8",
+     "pressedForeground": "#26331F",
+     "borderColor": "transparent",
+     "shadowColor": "transparent",
+     "pressEffectColor": "#6E8A5A"
+    },
+    "keyTypes": {
+     "function": {
+      "background": "#DCE2CBA6",
+      "foreground": "#2F3D27",
+      "hintForeground": "#2F3D27",
+      "pressedBackground": "#B9C8A3",
+      "pressedForeground": "#26331F"
+     },
+     "shift": {
+      "background": "#DCE2CBA6",
+      "foreground": "#2F3D27",
+      "hintForeground": "#2F3D27",
+      "pressedBackground": "#B9C8A3",
+      "pressedForeground": "#26331F"
+     },
+     "backspace": {
+      "background": "#DCE2CBA6",
+      "foreground": "#2F3D27",
+      "hintForeground": "#2F3D27",
+      "pressedBackground": "#B9C8A3",
+      "pressedForeground": "#26331F"
+     },
+     "space": {
+      "background": "#FFFEF8A6",
+      "foreground": "#465238",
+      "hintForeground": "#2F3D27",
+      "pressedBackground": "#B9C8A3",
+      "pressedForeground": "#26331F"
+     },
+     "enter": {
+      "hintForeground": "#FBF8EE",
+      "background": "#3E5B3A",
+      "foreground": "#FBF8EE",
+      "pressedBackground": "#547550",
+      "pressedForeground": "#FFFFFF",
+      "pressEffectColor": "#C98A2E"
+     }
+    },
+    "keyClasses": {
+     "accent": {
+      "background": "#DCE2CBA6",
+      "foreground": "#2F3D27",
+      "hintForeground": "#2F3D27",
+      "pressedBackground": "#B9C8A3",
+      "pressedForeground": "#26331F"
+     }
+    },
+    "keyStates": {
+     "selected": {
+      "background": "#3E5B3A",
+      "foreground": "#FBF8EE",
+      "hintForeground": "#FBF8EE",
+      "backgroundGradient": []
+     },
+     "shiftOn": {
+      "background": "#3E5B3A",
+      "foreground": "#FBF8EE",
+      "hintForeground": "#FBF8EE",
+      "backgroundGradient": []
+     }
+    },
+    "toolbar": {
+     "background": "transparent",
+     "foreground": "#2F3D27",
+     "buttonBackground": "#FFFEF880",
+     "buttonBorderColor": "transparent",
+     "activeBackground": "#FFFEF880",
+     "activeBorderColor": "transparent",
+     "selectedBackground": "#3E5B3A",
+     "selectedForeground": "#FBF8EE",
+     "pressedBackground": "#CBD7B8"
+    }
+   },
+   "candidateBar": {
+    "background": "transparent",
+    "itemBackground": "transparent",
+    "foreground": "#1F2B19",
+    "labelColor": "#2F3B25",
+    "commentColor": "#2F3B25",
+    "preeditForeground": "#2F3B25",
+    "selectedBackground": "#3E5B3A",
+    "selectedForeground": "#FBF8EE",
+    "selectedLabelColor": "#FBF8EE",
+    "selectedCommentColor": "#FBF8EE",
+    "selectedBorderColor": "transparent",
+    "borderColor": "transparent",
+    "separatorColor": "#3E5B3A33",
+    "expandedBackground": "#F1EADB"
+   }
+  }
+ },
+ "dark": {
+  "common": {
+   "accentColor": "#FFD873",
+   "backgroundColor": "#0F2620"
+  },
+  "pc": {
+   "panel": {
+    "backgroundImage": "leaves-night-panel",
+    "background": "#12302A",
+    "borderColor": "transparent",
+    "shadowLayers": [
+     {
+      "color": "#00000099",
+      "offsetY": 10,
+      "blurRadius": 28
+     }
+    ]
+   },
+   "candidate": {
+    "background": "transparent",
+    "foreground": "#EAF6EC",
+    "labelColor": "#C0DCC8",
+    "commentColor": "#C0DCC8",
+    "hoverBackground": "#FFD8731F",
+    "pressedBackground": "#FFD873",
+    "pressedForeground": "#1E1903",
+    "selectedBackground": "#FFD873",
+    "selectedForeground": "#1E1903",
+    "selectedLabelColor": "#1E1903",
+    "selectedCommentColor": "#1E1903",
+    "selectedBorderColor": "transparent",
+    "borderColor": "transparent",
+    "separatorColor": "#FFD87333"
+   },
+   "navigation": {
+    "foreground": "#C0DCC8",
+    "disabledForeground": "#FFD87333",
+    "hoverBackground": "#FFD8731F"
+   },
+   "modeHint": {
+    "background": "#FFD873",
+    "foreground": "#1E1903",
+    "borderColor": "transparent"
+   }
+  },
+  "mobile": {
+   "keyboard": {
+    "background": "#0F2620",
+    "backgroundImage": "leaves-night",
+    "bubble": {
+     "background": "#FFD873",
+     "foreground": "#1E1903",
+     "borderColor": "transparent",
+     "shadowLayers": [
+      {
+       "color": "#FFD87366",
+       "offsetY": 0,
+       "blurRadius": 18
+      }
+     ]
+    },
+    "key": {
+     "background": "#0A1B1680",
+     "foreground": "#EAF6EC",
+     "hintForeground": "#C0DCC8",
+     "pressedBackground": "#2F6B57",
+     "pressedForeground": "#FFFFFF",
+     "borderColor": "transparent",
+     "shadowColor": "transparent",
+     "pressEffectColor": "#FFD873"
+    },
+    "keyTypes": {
+     "function": {
+      "background": "#06130FA6",
+      "foreground": "#CFE8D6",
+      "hintForeground": "#CFE8D6",
+      "pressedBackground": "#2F6B57",
+      "pressedForeground": "#FFFFFF"
+     },
+     "shift": {
+      "background": "#06130FA6",
+      "foreground": "#CFE8D6",
+      "hintForeground": "#CFE8D6",
+      "pressedBackground": "#2F6B57",
+      "pressedForeground": "#FFFFFF"
+     },
+     "backspace": {
+      "background": "#06130FA6",
+      "foreground": "#CFE8D6",
+      "hintForeground": "#CFE8D6",
+      "pressedBackground": "#2F6B57",
+      "pressedForeground": "#FFFFFF"
+     },
+     "space": {
+      "background": "#0A1B1699",
+      "foreground": "#C0DCC8",
+      "hintForeground": "#CFE8D6",
+      "pressedBackground": "#2F6B57",
+      "pressedForeground": "#FFFFFF"
+     },
+     "enter": {
+      "hintForeground": "#1E1903",
+      "background": "#FFD873",
+      "foreground": "#1E1903",
+      "pressedBackground": "#FFE7A6",
+      "pressedForeground": "#1E1903",
+      "pressEffectColor": "#FFE7A6"
+     }
+    },
+    "keyClasses": {
+     "accent": {
+      "background": "#06130FA6",
+      "foreground": "#CFE8D6",
+      "hintForeground": "#CFE8D6",
+      "pressedBackground": "#2F6B57",
+      "pressedForeground": "#FFFFFF"
+     }
+    },
+    "keyStates": {
+     "selected": {
+      "background": "#FFD873",
+      "foreground": "#1E1903",
+      "hintForeground": "#1E1903",
+      "backgroundGradient": []
+     },
+     "shiftOn": {
+      "background": "#FFD873",
+      "foreground": "#1E1903",
+      "hintForeground": "#1E1903",
+      "backgroundGradient": []
+     }
+    },
+    "toolbar": {
+     "background": "transparent",
+     "foreground": "#DDF0E2",
+     "buttonBackground": "#06130F80",
+     "buttonBorderColor": "transparent",
+     "activeBackground": "#06130F80",
+     "activeBorderColor": "transparent",
+     "selectedBackground": "#FFD873",
+     "selectedForeground": "#1E1903",
+     "pressedBackground": "#2F6B57"
+    }
+   },
+   "candidateBar": {
+    "background": "#0A130C70",
+    "itemBackground": "transparent",
+    "foreground": "#F2FBF4",
+    "labelColor": "#E0F2E5",
+    "commentColor": "#E0F2E5",
+    "preeditForeground": "#E0F2E5",
+    "selectedBackground": "#FFD873",
+    "selectedForeground": "#1E1903",
+    "selectedLabelColor": "#1E1903",
+    "selectedCommentColor": "#1E1903",
+    "selectedBorderColor": "transparent",
+    "borderColor": "transparent",
+    "separatorColor": "#FFD87333",
+    "expandedBackground": "#0F2620"
+   }
+  }
+ }
+}

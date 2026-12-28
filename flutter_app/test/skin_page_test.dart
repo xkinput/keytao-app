@@ -13,6 +13,7 @@ import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/reset_slider.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
+import 'package:keytao/src/ui/features/skin/system_font_picker.dart';
 import 'package:keytao/src/ui/features/skin/theme_cards.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -67,7 +68,7 @@ void main() {
   for (final (platform, size) in const [
     (BridgePlatform.macOs, Size(1440, 1600)),
     (BridgePlatform.windows, Size(700, 1600)),
-    (BridgePlatform.ios, Size(390, 1600)),
+    (BridgePlatform.ios, Size(390, 1980)),
   ]) {
     testWidgets('applying a theme changes no colour and no size of the App '
         'at ${size.width}', (tester) async {
@@ -78,7 +79,12 @@ void main() {
       ];
       // What shows the input theme.
       Iterable<Rect> places() => [
-        for (final type in const [PreviewStage, ThemeCard, ThemeColorSwatch])
+        for (final type in const [
+          PreviewStage,
+          ThemeCard,
+          ThemeColorSwatch,
+          ThemeFontWeightSelect,
+        ])
           ...rects(find.byType(type)),
         // The accent reset and radius that the theme has.
         ...rects(byLabel('主题色：恢复默认')),
@@ -96,7 +102,6 @@ void main() {
         return bytes;
       }))!;
 
-      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       // Lets the logo load.
       await shoot();
       await tester.pumpAndSettle();
@@ -162,7 +167,6 @@ void main() {
         size: Size(width, 1600),
         textScale: 1.5,
       );
-      await _tap(tester, find.textContaining(RegExp(r'^内置 \d+$')));
       List<Rect> places() => [
         for (final button in [find.byType(AppButton), find.byType(ThemeCard)])
           for (final element in button.evaluate())
@@ -192,7 +196,13 @@ void main() {
       tester,
       size: const Size(1200, 1600),
       setUp: (app) {
-        app.selectTheme('keytao.standard');
+        app.core.adjustments['keytao.blank'] = const ThemeAdjustmentsDto(
+          fontSize: 22,
+          cornerRadius: 20,
+          backgroundColor: '#EDF1F6',
+          orientation: 'vertical',
+        );
+        app.selectTheme('keytao.blank');
         final current = app.uiSettings!;
         app.uiSettings = app.core.settings = ImeUiSettingsDto(
           colorScheme: UiColorSchemeDto.dark,
@@ -221,7 +231,7 @@ void main() {
       isNull,
     );
     await _tap(tester, byLabel('草绿 #16A34A'));
-    expect(app.uiSettings!.accentColorOverride, '#16A34A');
+    expect(app.themeAdjustments.accentColor, '#16A34A');
     expect(
       tester
           .widget<Pressable>(byLabel('主题色：恢复默认'))
@@ -230,11 +240,9 @@ void main() {
     );
     app.core.calls.clear();
     await _tap(tester, byLabel('主题色：恢复默认'));
-    expect(app.core.calls, [
-      'update light common.accentColor null',
-      'update dark common.accentColor null',
-    ]);
+    expect(app.core.calls, ['adjust accentColor null']);
     final after = app.uiSettings!;
+    expect(app.themeAdjustments.accentColor, isNull);
     expect(after.accentColorOverride, isNull);
     expect(after.colorScheme, UiColorSchemeDto.dark);
     expect(after.orientation, PanelOrientationDto.vertical);
@@ -246,7 +254,9 @@ void main() {
     expect(after.candidatePanelMaxWidth, 720);
   });
 
-  testWidgets('a new font keeps the weight of each appearance', (tester) async {
+  testWidgets('a new font writes only fontFamily and leaves the theme weights intact', (
+    tester,
+  ) async {
     final app = await _open(
       tester,
       size: const Size(1200, 1600),
@@ -262,11 +272,126 @@ void main() {
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 60));
     }
-    expect(app.core.calls, [
-      'update light common.font {"family":"Kaiti SC","weight":"regular"}',
-      'update dark common.font {"family":"Kaiti SC","weight":"bold"}',
-    ]);
+    expect(app.core.calls, ['adjust fontFamily "Kaiti SC"']);
+    expect(app.themeAdjustments.fontFamily, 'Kaiti SC');
+    expect(app.themeAdjustments.fontWeight, isNull);
   });
+
+  for (final (platform, size) in const [
+    (BridgePlatform.windows, Size(1200, 1600)),
+    (BridgePlatform.ios, Size(390, 1980)),
+  ]) {
+    testWidgets('字重 row sits below 字体, writes via setThemeAdjustment, updates previews, and resets on $platform', (
+      tester,
+    ) async {
+      final app = await _open(tester, platform: platform, size: size);
+      final fontRect = tester.getRect(find.text('字体'));
+      final weightLabel = find.text('字重');
+      expect(weightLabel, findsOneWidget);
+      final weightRect = tester.getRect(weightLabel);
+      expect(weightRect.top, greaterThan(fontRect.top));
+
+      AppSelect<String> select() => tester.widget<AppSelect<String>>(
+        find.byWidgetPredicate(
+          (widget) => widget is AppSelect<String> && widget.label == '字重',
+        ),
+      );
+      expect(select().value, 'regular');
+      expect(select().options.keys, themeFontWeights.keys);
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNull);
+
+      await _tap(tester, byLabel('字重：常规'));
+      await _tap(tester, find.text('粗').last);
+      expect(app.core.calls, ['adjust fontWeight "bold"']);
+      expect(select().value, 'bold');
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNotNull);
+      for (final preview in tester.widgetList<CandidatePanelPreview>(
+        find.descendant(
+          of: find.byType(PreviewStage),
+          matching: find.byType(CandidatePanelPreview),
+        ),
+      )) {
+        expect(preview.theme['font']['weight'], 'bold');
+        expect(preview.theme['mobile']['keyboard']['key']['fontWeight'], 'bold');
+      }
+
+      app.core.calls.clear();
+      await _tap(tester, byLabel('字重：恢复默认'));
+      expect(app.core.calls, ['adjust fontWeight null']);
+      expect(select().value, 'regular');
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNull);
+      for (final preview in tester.widgetList<CandidatePanelPreview>(
+        find.descendant(
+          of: find.byType(PreviewStage),
+          matching: find.byType(CandidatePanelPreview),
+        ),
+      )) {
+        expect(preview.theme['font']['weight'], 'regular');
+        expect(
+          preview.theme['mobile']['keyboard']['key']['fontWeight'],
+          'regular',
+        );
+      }
+
+      // Choosing a font with limited weights narrows the offered weight options.
+      await _tap(tester, find.text('字体'));
+      await _tap(tester, find.text('Kaiti SC'));
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(select().options.keys, ['regular', 'bold']);
+    });
+  }
+
+  testWidgets(
+    'adjustment record drives reset arrows and marked colour: weight-only edit keeps accent, background and radius unmarked and un-resettable',
+    (tester) async {
+      await _open(
+        tester,
+        size: const Size(1200, 1600),
+        setUp: (app) {
+          final current = app.uiSettings!;
+          app.uiSettings = ImeUiSettingsDto(
+            colorScheme: current.colorScheme,
+            effectiveColorScheme: current.effectiveColorScheme,
+            orientation: current.orientation,
+            embeddedComposition: current.embeddedComposition,
+            hideCandidatePanel: current.hideCandidatePanel,
+            showTrayModeIndicator: current.showTrayModeIndicator,
+            effectiveEmbeddedComposition: current.effectiveEmbeddedComposition,
+            accentColor: '#1C1C1A',
+            accentColorOverride: null,
+            fontSize: current.fontSize,
+            cornerRadius: 12,
+            backgroundColor: '#F5F5F2',
+            candidatePanelMaxWidth: current.candidatePanelMaxWidth,
+            themeExists: current.themeExists,
+            themePath: current.themePath,
+            message: current.message,
+          );
+          app.core.settings = app.uiSettings;
+        },
+      );
+
+      await _tap(tester, byLabel('字重：常规'));
+      await _tap(tester, find.text('粗').last);
+
+      // Only font weight changed -> only 字重 reset is active; 主题色, 背景色, 圆角 reset arrows stay disabled.
+      expect(tester.widget<Pressable>(byLabel('字重：恢复默认')).onPress, isNotNull);
+      expect(tester.widget<Pressable>(byLabel('主题色：恢复默认')).onPress, isNull);
+      expect(tester.widget<Pressable>(byLabel('背景色：恢复默认')).onPress, isNull);
+      expect(tester.widget<Pressable>(byLabel('圆角：恢复默认')).onPress, isNull);
+      // Neither a preset swatch nor the custom colour dot is marked as chosen.
+      expect(
+        tester.widget<Pressable>(byLabel(AppStrings.chooseAccentColor)).selected,
+        isFalse,
+      );
+      expect(
+        tester.widget<Pressable>(byLabel('选择背景色')).selected,
+        isFalse,
+      );
+    },
+  );
 
   testWidgets('a thumb follows the finger and the previews every 80 ms', (
     tester,
@@ -298,7 +423,7 @@ void main() {
 
   testWidgets('a value that cannot be saved is taken back', (tester) async {
     final app = await _open(tester, size: const Size(1440, 1200));
-    app.core.failing = 'settings';
+    app.core.failing = 'adjust';
     double shown() => tester
         .widget<CandidatePanelPreview>(find.byType(CandidatePanelPreview).first)
         .theme['panel']['cornerRadius'];
@@ -313,7 +438,7 @@ void main() {
     expect(shown(), isNot(start));
     await drag.up();
     await tester.pumpAndSettle();
-    expect(app.core.calls, ['settings']);
+    expect(app.core.calls.single, startsWith('adjust cornerRadius '));
     expect(shown(), start);
     expect(valueOf(tester, '圆角'), value);
     await tester.pump(const Duration(seconds: 10));
@@ -391,11 +516,11 @@ void main() {
         }
       }
       await _tap(tester, find.text(SkinTab.theme.label));
-      // The groups of the library, its menus and the pickers.
-      for (final group in ['图片', '我的', '内置', 'KeyTao 与系统']) {
-        await _tap(tester, find.textContaining(RegExp('^$group \\d+\$')));
-        expect(tester.takeException(), isNull, reason: group);
-      }
+      // Both library groups appear on one page without tabs.
+      expect(find.byKey(const ValueKey('theme-groups')), findsNothing);
+      expect(find.text('纯色'), findsOneWidget);
+      expect(find.text('定制'), findsOneWidget);
+      expect(tester.takeException(), isNull);
       await _tap(tester, byLabel('主题库操作'));
       expect(find.text('粘贴导入'), findsOneWidget);
       expect(tester.takeException(), isNull);

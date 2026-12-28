@@ -16,7 +16,7 @@ const FIELDS: &[(&str, u8)] = &[
     ("common.backgroundColor", ALL),
     ("common.cornerRadius", ALL),
     ("common.font.family", ALL),
-    ("common.font.weight", MAC | MOBILE),
+    ("common.font.weight", ALL),
     ("pc.panel.orientation", DESKTOP),
     ("pc.panel.background", DESKTOP),
     ("pc.panel.backgroundImage", DESKTOP),
@@ -46,7 +46,7 @@ const FIELDS: &[(&str, u8)] = &[
     ("pc.candidate.commentColor", DESKTOP),
     ("pc.candidate.commentPosition", DESKTOP),
     ("pc.candidate.selectedCommentColor", DESKTOP),
-    ("pc.candidate.hoverBackground", MAC | WINDOWS),
+    ("pc.candidate.hoverBackground", DESKTOP),
     ("pc.candidate.borderColor", DESKTOP),
     ("pc.candidate.selectedBorderColor", DESKTOP),
     ("pc.candidate.borderWidth", DESKTOP),
@@ -223,6 +223,21 @@ pub fn edit_theme_source_field(
             "common.font.family",
             Some(font["family"].clone()),
         )?;
+        let scheme = if target == "dark" {
+            EffectiveColorScheme::Dark
+        } else {
+            EffectiveColorScheme::Light
+        };
+        let resolved_weight =
+            serde_json::to_value(crate::source::resolve_theme_source(&next, scheme).font.weight)
+                .map_err(|error| error.to_string())?;
+        let has_key_override = next
+            .value
+            .pointer(&format!("/{target}/mobile/keyboard/key/fontWeight"))
+            .is_some();
+        if !has_key_override && font["weight"] == resolved_weight {
+            return edit_font_weight_only(&next, target, font["weight"].clone());
+        }
         return edit_theme_source_field(
             &next,
             target,
@@ -271,6 +286,30 @@ pub fn edit_theme_source_field(
             .pointer(&pointer)
             .ok_or("Invalid theme field value")?;
         set_field(&mut next[target], &parts, value.clone());
+        if path == "common.font.weight" {
+            set_field(
+                &mut next[target],
+                &["mobile", "keyboard", "key", "fontWeight"],
+                value.clone(),
+            );
+            for key_type in [
+                "character",
+                "function",
+                "shift",
+                "backspace",
+                "space",
+                "enter",
+            ] {
+                remove_field(
+                    &mut next[target],
+                    &["mobile", "keyboard", "keyTypes", key_type, "fontWeight"],
+                );
+            }
+            remove_field(
+                &mut next[target],
+                &["mobile", "keyboard", "keyClasses", "accent", "fontWeight"],
+            );
+        }
         // A solid color picked over a gradient without a control of its own replaces it.
         let gradient = format!("{path}Gradient");
         let stops = |layer: &Value| {
@@ -284,6 +323,24 @@ pub fn edit_theme_source_field(
             let parts: Vec<_> = gradient.split('.').collect();
             set_field(&mut next[target], &parts, json!([]));
         }
+    } else if path == "common.font.weight" {
+        let had_target_override = next
+            .get(target)
+            .is_some_and(|layer| {
+                layer.pointer("/common/font/weight").is_some()
+                    || layer.pointer("/mobile/keyboard/key/fontWeight").is_some()
+            });
+        if had_target_override {
+            if let Some(layer) = next.get_mut(target) {
+                remove_field(layer, &parts);
+                remove_field(layer, &["mobile", "keyboard", "key", "fontWeight"]);
+                if layer.as_object().is_some_and(serde_json::Map::is_empty) {
+                    next.as_object_mut().unwrap().remove(target);
+                }
+            }
+        } else {
+            remove_field(&mut next, &parts);
+        }
     } else {
         remove_field(&mut next, &parts);
         if let Some(layer) = next.get_mut(target) {
@@ -293,6 +350,27 @@ pub fn edit_theme_source_field(
             }
         }
     }
+    crate::default_look::follow_controls(&source.value, &mut next);
+    crate::source::parse_local_theme_source(next)
+}
+
+fn edit_font_weight_only(
+    source: &ThemeSource,
+    target: &str,
+    value: Value,
+) -> Result<ThemeSource, String> {
+    let parts = ["common", "font", "weight"];
+    let mut incoming = json!({"version":3,"meta":{"id":"my.validate","name":"Validate"}});
+    set_field(&mut incoming, &parts, value);
+    let incoming = crate::source::parse_theme_source_json(
+        &serde_json::to_string(&incoming).map_err(|error| error.to_string())?,
+    )?;
+    let value = incoming
+        .value
+        .pointer("/common/font/weight")
+        .ok_or("Invalid theme field value")?;
+    let mut next = source.value.clone();
+    set_field(&mut next[target], &parts, value.clone());
     crate::default_look::follow_controls(&source.value, &mut next);
     crate::source::parse_local_theme_source(next)
 }
@@ -362,12 +440,9 @@ mod tests {
             assert!(fields.contains(&"pc.panel.orientation"));
             assert!(fields.contains(&"pc.panel.shadow"));
             assert!(fields.contains(&"pc.modeHint.shadow"));
-            assert_eq!(
-                fields.contains(&"pc.candidate.hoverBackground"),
-                platform == EditorPlatform::Windows
-            );
+            assert!(fields.contains(&"pc.candidate.hoverBackground"));
             assert!(fields.contains(&"common.font.family"));
-            assert!(!fields.contains(&"common.font.weight"));
+            assert!(fields.contains(&"common.font.weight"));
         }
         assert!(supported(EditorPlatform::LinuxKimpanel).is_empty());
         let mobile = supported(EditorPlatform::Android);

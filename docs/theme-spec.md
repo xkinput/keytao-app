@@ -1,6 +1,6 @@
 # KeyTao 主题文件规范
 
-制作皮肤时使用 v3 主题源文件。可以从一份完整的日夜双色配方开始，边看桌面候选和手机键盘的预览，边对照下方字段表修改。[主题图鉴与编辑器截图](themes/README.md) · [可导入的背景主题配方](themes/recipes/)
+制作皮肤时使用 v3 主题源文件。可以从内置主题复制一份开始，边看桌面候选和手机键盘的预览，边对照下方字段表修改。[主题图鉴与编辑器截图](themes/README.md)
 
 下文保留了主题系统的设计记录和分期。本文中的 `lib.rs` 指 [主题解析器](../crates/keytao-theme/src/lib.rs)。
 
@@ -181,8 +181,11 @@ Lk 列全部为 —，表中省略。
 | 文件 | 内容 | 写入方 | 是否分享 |
 |---|---|---|---|
 | `themes/<id>.yaml`（用户数据目录下新增） | 主题源：`version: 3`、`meta`、`common`、`pc`、`mobile`、`light`、`dark` | App 编辑器、导入 | 是 |
+| `themes/.theme-adjustments.json` | 每个主题 ID 的快捷调整记录（`accentColor`、`backgroundColor`、`cornerRadius`、`fontFamily`、`fontWeight`、`fontSize`、`orientation`；未选主题使用键 `default`） | 快捷控件、同步 | 仅当前主题记录随账号同步 |
 | `theme.yaml`（现有路径，`lib.rs:651-675`） | 编译产物：v2 扁平结构 + 可选 `mobile:` 块 + 顶层 `themeId`、`themeHash`；`ui:` 只保留 A.5 的本机设置 | 只由编译器写 | 否 |
 | `keyboard.yaml` | 布局与几何 | 现有 | 否（v1） |
+
+**快捷调整与绘制源**：实际绘制与编译的源始终由纯函数 `adjusted(source, record)` 从未改动主题源与 `themes/.theme-adjustments.json` 实时算出，与设置顺序无关；重置仅移除对应键，不复制主题也不写入主题源文件。写盘顺序为先写 `.theme-adjustments.json` 再原子写 `theme.yaml`，中途崩溃后启动自动修复。进入完整主题编辑器首次编辑、复制、导出或分享到市场时，当前调整会烘焙进源中，产物不再携带独立记录；删除或覆盖导入主题时一并清除其记录。
 
 **编译（应用主题）**：Rust 新增 `compile_theme(source, base_theme_yaml) -> theme.yaml`：
 1. 对 light、dark 各解析一次 v3 源，得到两份 `ResolvedImeTheme`。
@@ -247,8 +250,8 @@ dark:
 
 | 函数 | 现在写什么 | 改为 |
 |---|---|---|
-| `write_ime_ui_settings_to_path`（`lib.rs:46-92`） | `ui`、`panel.orientation`、`font.size` | `colorScheme` 等本机设置写 theme.yaml `ui:`；accent、圆角、方向、字号写当前源文件，然后重新编译 |
-| `write_theme_appearance_to_path`（`lib.rs:106`） | `ui` 外观项 | accent、圆角、背景写源文件，`colorScheme` 写 theme.yaml，然后重新编译 |
+| `write_ime_ui_settings_to_path`（`lib.rs:46-92`） | `ui`、`panel.orientation`、`font.size` | `colorScheme` 等本机设置写 theme.yaml `ui:`；accent、圆角、背景、方向、字号写入 `themes/.theme-adjustments.json`，再由 `adjusted(source, record)` 重新编译 |
+| `write_theme_appearance_to_path`（`lib.rs:106`） | `ui` 外观项 | accent、圆角、背景写入 `themes/.theme-adjustments.json`，`colorScheme` 写 theme.yaml，然后重新编译 |
 | IME 内的调用方：Android `KeytaoNativeBridge.writeThemeUi/writeThemeAppearance`（`flutter_app/android/app/src/main/kotlin/ink/rea/keytao_app/KeytaoNativeBridge.kt:48-60`），iOS `keytao_write_theme_ui/appearance`（`crates/keytao-ios-ime/Sources/KeyTaoIOSIME/KeyTaoIOSEngine.swift:719-727`） | 直接改 theme.yaml | 签名不变，行为随上面两个 Rust 函数改变；源文件目录与 theme.yaml 同目录，扩展可写 |
 
 **resolved JSON 冻结**：`resolved_theme_json`（`lib.rs:893`）的现有结构不变——`version`、`ui`（含 `colorScheme`、`effectiveColorScheme` 等，macOS 用 `try decode` 读取，`ImeTheme.swift:273-276`）、`panel.maxWidth` 和 `candidate.maxWidth`（macOS 非可选，`ImeTheme.swift:108,132`）、`font.family` 为字符串（`ImeTheme.swift:89`）。**只允许追加** `mobile` 子对象。
@@ -367,7 +370,7 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 | 键帽特效 | 绘制规则 |
 |---|---|
 | `none` | 保持几何尺寸和位置，按住时换色 |
-| `sink` | 向下移动 `1 × e(p)`，按下和恢复各用 `D` |
+| `sink` | 向下移动 `d × e(p)`，其中有硬阴影（`shadowBlur == 0` 且 `shadowOffsetY > 0`）时 `d = max(1, shadowOffsetY)`，其余情况 `d = 1`；硬阴影随下沉缩入键帽底部直至完全消失，按下和恢复各用 `D` |
 | `scale` | 绕键心缩放至 `1 − 0.08 × e(p)`，可逆且无过冲，按下和恢复各用 `D` |
 | `bounce` | 按下时缩放至 `1 − 0.10 × e(p)`，松开后用 `back(r)` 从当前缩放值插值回 1，时长 `D`，约过冲 1% |
 | `jelly` | `clamp(2D, 200, 400)` 内依次到达 0%、30%、50%、70%、100% 的横纵缩放 `(1,1)`、`(1.18,.82)`、`(.9,1.1)`、`(1.05,.95)`、`(1,1)`。各轴缩放上限为 `1 + 12 / 该轴尺寸` |
@@ -401,6 +404,12 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 
 预览中每个键最多一个键帽状态。平台的状态上限为 iOS 4 个、Android 8 个，满时结束最早进入释放阶段的状态，全部按住时新按键使用普通 `sink`。叠加特效同时最多 6 组、72 个图元，超出时移除最早的一组。`wave` 和 `domino` 各只保留最新一次，`shake` 从头重播且位移不叠加，`avoid` 和 `shrink` 每键最多叠加两个脉冲。全键盘动效适合放在回车、空格或退格，字符键也可配置。
 
+**角标提示内缩（圆角避让）**：当键帽圆角较大（如胶囊键帽）时，角落里的小提示字按如下公式向内缩进，避免被圆角裁切：
+
+- `e = max(0, min(cornerRadius, keyWidth / 2) − 8)`
+- `x = 5 + e × 0.45`（距左/右边距）
+- `y = 3 + e × 0.18`（距上/下边距）
+
 ### B.8 颜色、尺寸、字体
 
 - **颜色**：`#RGB`、`#RRGGBB`、`#RRGGBBAA`（RGBA 顺序，`crates/keytao-theme/default-theme.yaml:27`）或 `transparent`。大小写不敏感，导出统一大写 8 位。
@@ -408,7 +417,7 @@ iOS 26 玻璃键的绘制约定保留 `ripple`（玻璃着色强度乘 0.48）�
 - **字体族**：规范形式是逗号分隔字符串，例如 `"PingFang SC, Microsoft YaHei UI"`。解析时也接受字符串数组，拼接成逗号分隔字符串。resolved JSON 永远输出字符串。最多 8 项，每项最多 64 字符。
 - **字重**：9 档全部保留，平台不支持时向下取最近一档。
 
-桌面候选框和中英文模式提示共用 `pc.panel.backgroundImage`。候选框的图片透明度取自 `pc.panel.background` 的 alpha，模式提示取自 `pc.modeHint.background` 的 alpha。移动键盘用 `mobile.keyboard.backgroundImage`。内置背景以 PNG 随 App 提供，图片 ID 是原图去掉 `.png` 后的文件名，例如雾山的 `ink-mist`。两个图片字段都可在 `light`、`dark` 中分别覆盖，空字符串清除该外观继承的图。[主题配方与 PNG 原图](themes/recipes/)
+桌面候选框和中英文模式提示共用 `pc.panel.backgroundImage`。候选框的图片透明度取自 `pc.panel.background` 的 alpha，模式提示取自 `pc.modeHint.background` 的 alpha。移动键盘用 `mobile.keyboard.backgroundImage`。内置背景以 PNG 随 App 提供（共 12 张，存放在 `crates/keytao-theme/backgrounds/`），图片 ID 是原图去掉 `.png` 后的文件名，包括 `ridge-day`、`ridge-day-panel`、`ridge-night`、`ridge-night-panel`、`sky-day`、`sky-day-panel`、`sky-night`、`sky-night-panel`、`leaves-day`、`leaves-day-panel`、`leaves-night`、`leaves-night-panel`。旧版已安装到用户目录 `theme-backgrounds/` 的历史配图（`ink-mist`、`tidal-blue`、`dune-light`）仍可被用户副本读取，但不再随 App 捆绑，导出、分享和同步时按用户自选图片处理。两个图片字段都可在 `light`、`dark` 中分别覆盖，空字符串清除该外观继承的图。
 
 编辑器的「导入图片」接受 PNG、JPEG 和 WebP，最大 24 MiB、6400 万像素。导入会按比例缩至最长边 1600 像素以内，保存为用户数据目录下的 `theme-backgrounds/custom-<SHA-256>.png`。哈希取自转换后的 PNG。分享串和导出的主题 JSON 携带图片 ID；跨设备使用自选图片时，还需带上该 PNG，或在目标设备的编辑器里重新选择照片。
 
@@ -498,7 +507,7 @@ Schema 只描述类型和结构，**不写数值上下限**（范围由 `sanitiz
   },
   "$defs": {
     "color": { "type": "string", "pattern": "^(transparent|#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}))$" },
-    "imageId": { "type": "string", "pattern": "^(|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64})$" },
+    "imageId": { "type": "string", "pattern": "^(|(ridge|sky|leaves)-(day|night)(-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64})$" },
     "weight": { "enum": ["ultralight", "thin", "light", "regular", "medium", "semibold", "bold", "heavy", "black"] },
     "common": {
       "type": "object",
@@ -895,48 +904,55 @@ dark:
 
 ### 分享与导入主题
 
-在 App 的「皮肤与键盘 → 主题库」选中主题，点「复制分享串」或「导出文件」。接收方用「粘贴导入」读取分享串或 JSON，也可以用「导入文件」选择 `.keytao-theme.json`，导入后到「DIY」选用。[分享格式与自选配图规则](#c-分享与导入)
+在 App 的「皮肤与键盘 → 主题库」选中主题，点「复制分享串」或「导出文件」。接收方用「粘贴导入」读取分享串或 JSON，也可以用「导入文件」选择 `.keytao-theme.json`，导入后出现在「定制」分组的内置主题之后。[分享格式与自选配图规则](#c-分享与导入)
 
 ### 在键盘里切换主题
 
-在手机键盘点工具栏的功能面板键（默认在左上角，可在工具栏设置里调整顺序或隐藏）打开功能面板，在「键盘切换」下方的「主题 · 纯色」「主题 · 图片」「主题 · DIY」中点选，当前键盘立即应用。iOS 需要开启「允许完全访问」，未开启时会显示提示行。
+在手机键盘点工具栏的功能面板键（默认在左上角，可在工具栏设置里调整顺序或隐藏）打开功能面板，在「键盘切换」下方的「主题 · 纯色」「主题 · 定制」中点选，当前键盘立即应用。iOS 需要开启「允许完全访问」，未开启时会显示提示行。
 
 列表沿用 App 主题库的分类和隐藏设置，当前主题即使已移出仍会显示。内置图片主题可直接使用 App 安装的配图。
 
 ### Material You
 
-Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板可用时出现在「纯色」。App 和输入法把系统从壁纸提取的颜色写入 `themes/.system-palette.json`，主题由它生成浅色和深色配色。更换壁纸使系统调色板更新后，选中的主题随之重新编译，键盘按新配色重绘。
+Material You（`keytao.material-you`）在 Android 12+ 的有效系统调色板可用时出现在「定制」分组，并作为 Android 的默认主题排在「定制」首位。App 和输入法把系统从壁纸提取的颜色写入 `themes/.system-palette.json`，主题由它生成浅色和深色配色。更换壁纸使系统调色板更新后，处于未选主题状态或已选中 Material You 时随之重新编译，键盘按新配色重绘。
 
 使用 Material You 时，App 的强调色覆盖暂停生效。iOS 和桌面端不列出此主题。
 
 ### 默认主题
 
-没有选过主题时使用「KeyTao 默认」（`keytao.standard`）。旧的默认主题叫「默认（旧版）」，id 仍是 `keytao.default`，配色不变。
+没有选过主题时，由当前平台决定默认主题（单一规则 `default_theme_id_for`）：
 
-以下情况算作没有选过主题：
+| 平台 | 默认主题 | 名称 |
+| --- | --- | --- |
+| macOS | `keytao.macos` | macOS |
+| Windows | `keytao.windows` | Windows 11 |
+| Linux（所有桌面，含 KDE） | `keytao.gnome` | GNOME |
+| iOS | `keytao.liquid-glass` | 液态玻璃 |
+| Android（有有效系统调色板） | `keytao.material-you` | Material You |
+| Android（无有效系统调色板） | `keytao.flow` | 流光 |
+
+未选主题状态不向 `theme.yaml` 写入 `themeId`，也不会作为已选主题通过云同步传给其他平台设备；只有用户显式选过主题时才记录并同步。
+
+以下情况视为未选主题，迁移到当前平台的默认主题：
 
 - 没有 `theme.yaml`，或文件无法读取；
-- 文件没有 `themeId`，或 `themeId` 是自动生成的 `my.current`，并且浅色和深色都与旧默认完全相同。浅色、深色、自动的选择和行为开关不计入比较。
+- 文件没有 `themeId`（含仅改过浅色/深色/自动或行为开关）；
+- 旧版的 `keytao.system`、未改动的 `keytao.standard`、自动生成的未改动 `my.current`，或任何未知的 `keytao.*` ID。
 
-明确选过 `keytao.default`，或改过强调色、背景色、圆角、字体、排列方向、尺寸中任何一项，都保留原来的样子。
+已显式选过 `keytao.macos`、`keytao.windows` 或 `keytao.gnome` 的用户直接保留该内置主题（不生成副本）。其他已退役内置主题（含 `keytao.default` 与改动过的 `keytao.standard`）会自动保留为同名用户副本并保持选中，日夜外观与个人设置不变。
 
-在「KeyTao 默认」上改强调色、背景色或圆角时，键盘底色、键帽、回车键、高亮和候选框的渐变一起换色，结果保存为自己的主题。
+在主题上通过快捷控件改强调色、底色、圆角、字体、字重、字号或横竖排时，改动记在 `themes/.theme-adjustments.json`（不改原主题文件也不生成副本），编译时从原主题源叠加计算：凡与原主题 `accentColor` 相同的强调表面/指示器一并换色，`selectedForeground` 与 `selectedBackground` 协同变化，确保明暗模式下文字对比度 ≥ 4.5:1。
 
-### 系统默认
+### 主题库分类与展示规则
 
-系统默认（`keytao.system`）使用当前系统的主题：Android、iOS、macOS、Windows 分别对应 `keytao.android`、`keytao.ios`、`keytao.macos`、`keytao.windows`；Linux 读取 `XDG_CURRENT_DESKTOP`，含 `KDE` 时用 `keytao.kde`，其余用 `keytao.gnome`。`theme.yaml` 中的 `themeId` 保持 `keytao.system`，换到另一个系统或桌面后重新解析。
+全库共 **13 款内置主题**，分为「纯色」与「定制」两组（由单一列表决定，不按是否带图片推断）：
 
-复制、导出或编辑它时，得到的是当前系统那一款的普通主题，例如在 macOS 上编辑后成为 `my.macos`。云同步只记录选中了系统默认，强调色、圆角、背景、排列方向和字号由每台设备自己的主题决定。
-
-### 主题库分类
-
-| 分类 | 收录规则 |
+| 分类 | 内置主题与收录规则 |
 | --- | --- |
-| 纯色 | 其余内置主题，包括 KeyTao 默认、系统默认、六款系统主题和调色板可用时的 Material You |
-| 图片 | 任一外观下，桌面候选面板或手机键盘带背景图的内置主题 |
-| DIY | `DIY_BUILT_IN_IDS` 中的 13 款内置设计主题，以及所有用户主题 |
+| 纯色 | 留白（`keytao.blank`）、蜜桃（`keytao.peach`）、荧屏（`keytao.phosphor`） |
+| 定制 | 流光（`keytao.flow`）、键帽（`keytao.keycap`）、远山（`keytao.ridge`）、晴空（`keytao.sky`）、叶影（`keytao.leaves`）、Material You（`keytao.material-you`，仅 Android 有调色板时提供）、液态玻璃（`keytao.liquid-glass`）、macOS（`keytao.macos`，仅 macOS 提供）、Windows 11（`keytao.windows`，仅 Windows 提供）、GNOME（`keytao.gnome`，仅 Linux 提供），以及所有用户主题（排在内置主题之后） |
 
-分类优先识别 DIY，再判断是否带图。DIY 中的内置主题可用「移出主题库」隐藏，再用「恢复内置主题」找回。删除和改名仅适用于用户主题，可先把预设复制为自己的 DIY 主题。[13 款设计主题日夜图鉴](themes/README.md#diy-设计主题)
+「定制」分组中，当当前平台的默认主题属于「定制」时排在该组第一位，其余按上表顺序排列。如果某台设备当前已选中或同步了另一款桌面系统主题（如在 macOS 上选中 `keytao.windows`），该主题仍会在列表中保留并可正常解析渲染。内置主题可用「移出主题库」隐藏，再用右上角菜单恢复；删除和改名仅适用于用户主题。[主题图鉴](themes/README.md)
 
 ---
 
@@ -1001,7 +1017,7 @@ theme.yaml 的 `ui:` 本机设置、`themeId`/`themeHash`、keyboard.yaml 的布
 
 | 区块 | 控件 | 字段 |
 |---|---|---|
-| 主题库 | 纯色、图片、DIY；卡片菜单提供复制、导出、移出内置主题或删除用户主题 | `themes/*.yaml`、`themeId` |
+| 主题库 | 纯色、定制两组同页展示；卡片菜单提供复制、导出、移出内置主题或删除用户主题 | `themes/*.yaml`、`themeId` |
 | 顶部操作 | 粘贴导入、复制分享串、导出文件、导入文件；有隐藏预设时可恢复内置主题 | C.1、C.3 |
 | 外观 | 分段控件：自动 / 浅色 / 深色 | theme.yaml `ui.colorScheme`（本机） |
 | 编辑目标 | 分段控件：编辑浅色或深色，决定写 `light:` 还是 `dark:` | B.5 |

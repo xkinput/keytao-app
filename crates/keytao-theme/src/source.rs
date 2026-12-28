@@ -138,16 +138,42 @@ fn parse_value(mut value: Value, preserve_local_text: bool) -> Result<ThemeSourc
                 "{scheme:?}.pc.candidate.foreground contrast below 3:1"
             ));
         }
-        let key = &t.mobile["keyboard"]["key"];
+        let keyboard = &t.mobile["keyboard"];
+        let key = &keyboard["key"];
         if let (Some(bg), Some(fg)) = (
             resolved_color(&key["background"]),
             resolved_color(&key["foreground"]),
         ) {
-            if bg.alpha > 0 && contrast_ratio(bg, fg) < 3.0 {
-                source
-                    .report
-                    .warnings
-                    .push(format!("{scheme:?}.mobile.keyboard.key contrast below 3:1"));
+            if bg.alpha > 0 {
+                let backdrop = if scheme == EffectiveColorScheme::Dark {
+                    rgba(20, 22, 26, 255)
+                } else {
+                    rgba(255, 255, 255, 255)
+                };
+                let mut grounds: Vec<RgbaColor> = keyboard["backgroundGradient"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(resolved_color)
+                    .map(|stop| crate::mobile_theme::composite_over(stop, backdrop))
+                    .collect();
+                if grounds.is_empty() {
+                    let ground = resolved_color(&keyboard["background"])
+                        .map(|c| crate::mobile_theme::composite_over(c, backdrop))
+                        .unwrap_or(backdrop);
+                    grounds.push(ground);
+                }
+                let unreadable = grounds.into_iter().any(|ground| {
+                    let eff_bg = crate::mobile_theme::composite_over(bg, ground);
+                    let eff_fg = crate::mobile_theme::composite_over(fg, eff_bg);
+                    contrast_ratio(eff_bg, eff_fg) < 3.0
+                });
+                if unreadable {
+                    source
+                        .report
+                        .warnings
+                        .push(format!("{scheme:?}.mobile.keyboard.key contrast below 3:1"));
+                }
             }
         }
     }
@@ -1393,5 +1419,40 @@ mod tests {
         assert!(v["ui"]["effectiveEmbeddedComposition"].as_bool().unwrap());
         assert!(v["panel"]["maxWidth"].is_number());
         assert!(v["candidate"]["maxWidth"].is_number());
+    }
+
+    #[test]
+    fn translucent_key_contrast_warning_composites_over_gradient_stops_first() {
+        let flow = parse_theme_source_json(include_str!("../presets/flow.json")).unwrap();
+        assert!(
+            flow.report.warnings.is_empty(),
+            "flow preset should emit no false contrast warning: {:?}",
+            flow.report.warnings
+        );
+        // A translucent white key over a light gradient with light text still warns.
+        let low = parse_theme_source_json(
+            r##"{
+                "version": 3,
+                "meta": {"id": "my.lowkey", "name": "Low Key", "appearance": "both"},
+                "dark": {
+                    "mobile": {
+                        "keyboard": {
+                            "background": "#101010",
+                            "backgroundGradient": ["#101010", "#F0F0F0"],
+                            "key": {"background": "#FFFFFF1F", "foreground": "#F4F2FF"}
+                        }
+                    }
+                }
+            }"##,
+        )
+        .unwrap();
+        assert!(
+            low.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Dark.mobile.keyboard.key")),
+            "expected warning for unreadable stop, got {:?}",
+            low.report.warnings
+        );
     }
 }

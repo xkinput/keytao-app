@@ -61,7 +61,7 @@ final _standardTheme =
             ) as Map<String, dynamic>)['themes']
             as List)
         .cast<Map<String, dynamic>>()
-        .firstWhere((theme) => theme['id'] == 'keytao.standard');
+        .firstWhere((theme) => theme['id'] == 'keytao.blank');
 
 /// The core behind the pages. Extend it for calls that a page makes itself.
 class ShotCore implements RustLibApi {
@@ -742,14 +742,23 @@ Future<void> loadShotFonts() async {
     _read(['$system/Apple Color Emoji.ttc']),
   ]);
   // What the App falls back to on Apple systems, Windows, Linux and Android,
-  // and what the list of system fonts shows.
-  final cjk = folder != null && File('$folder/cjk-400.otf').existsSync()
+  // and what the list of system fonts shows. Load regular and bold CJK faces
+  // so font-weight changes render visibly on Chinese text in screenshots.
+  final cjkFolder = [
+    ?folder,
+    if (Platform.environment['FONT_DIR'] case final dir? when dir.isNotEmpty)
+      dir,
+    '../../../.agent-runs/redesign/parity/fonts',
+  ].where((dir) => File('$dir/cjk-400.otf').existsSync()).firstOrNull;
+  final cjk = cjkFolder != null
       ? [
           for (final weight in const [400, 600, 700])
-            _read(['$folder/cjk-$weight.otf']),
+            _read(['$cjkFolder/cjk-$weight.otf']),
         ]
       : [
           _read(['$system/PingFang.ttc', '$system/Hiragino Sans GB.ttc']),
+          if (File('$system/STHeiti Medium.ttc').existsSync())
+            _read(['$system/STHeiti Medium.ttc']),
         ];
   for (final family in const [
     'PingFang SC',
@@ -759,6 +768,8 @@ Future<void> loadShotFonts() async {
     'Yuanti SC',
     'Hiragino Sans GB',
     'LXGW WenKai',
+    'Noto Sans SC',
+    'Noto Serif SC',
     'Noto Sans CJK SC',
     'Noto Serif CJK SC',
     'Microsoft YaHei',

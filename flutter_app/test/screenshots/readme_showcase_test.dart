@@ -265,9 +265,9 @@ const _sampleAdoption = <String, dynamic>{
 };
 
 class _ReadmeCore extends SkinCore {
-  _ReadmeCore({String initialTheme = 'keytao.standard'}) {
+  _ReadmeCore({String initialTheme = 'keytao.blank'}) {
     current = initialTheme;
-    final standard = this.find('keytao.standard');
+    final standard = this.find('keytao.blank');
     for (final look in const ['light', 'dark']) {
       final key = standard.looks[look]['mobile']['keyboard']['key'] as Map;
       key['fontScale'] = 1.0;
@@ -733,7 +733,7 @@ Future<void> _captureAppStill(
   required Size logicalSize,
   required double pixelRatio,
   required AppPage page,
-  String initialTheme = 'keytao.standard',
+  String initialTheme = 'keytao.blank',
   bool withAi = false,
   void Function(_ReadmeController c)? prepare,
   Future<void> Function(_ReadmeController c)? afterOpen,
@@ -782,7 +782,7 @@ void main() {
     final backgroundsLink = Link('$_userRoot/theme-backgrounds');
     if (backgroundsLink.existsSync()) backgroundsLink.deleteSync();
     backgroundsLink.createSync(
-      Directory('../docs/themes/recipes/theme-backgrounds').absolute.path,
+      Directory('../crates/keytao-theme/backgrounds').absolute.path,
     );
     Directory(_outRoot).createSync(recursive: true);
   });
@@ -923,7 +923,7 @@ void main() {
                   const FakeAccessibilityFeatures(disableAnimations: false);
             await _precacheCommonImages(tester);
             final theme = core.resolve(
-              core.find('keytao.standard').source,
+              core.find('keytao.blank').source,
               brightness == Brightness.dark,
             );
             await tester.pumpWidget(
@@ -993,7 +993,7 @@ void main() {
                   const FakeAccessibilityFeatures(disableAnimations: false);
             await _precacheCommonImages(tester);
             final theme = core.resolve(
-              core.find('keytao.standard').source,
+              core.find('keytao.blank').source,
               brightness == Brightness.dark,
             );
             await tester.pumpWidget(
@@ -1060,7 +1060,7 @@ void main() {
           logicalSize: const Size(1280, 800),
           pixelRatio: 2,
           page: AppPage.skin,
-          initialTheme: 'keytao.art-tide',
+          initialTheme: 'keytao.sky',
           prepare: (c) => openSkin(c, SkinTab.theme),
           afterOpen: (_) async {
             final imageTab = find.textContaining(RegExp(r'^图片 \d'));
@@ -1081,7 +1081,7 @@ void main() {
           logicalSize: const Size(1280, 800),
           pixelRatio: 2,
           page: AppPage.skin,
-          initialTheme: 'keytao.sakura-plum',
+          initialTheme: 'keytao.peach',
           prepare: (c) => openSkin(c, SkinTab.theme),
           afterOpen: (_) async {
             await tester.tap(find.bySemanticsLabel('编辑主题').last);
@@ -1286,8 +1286,8 @@ void main() {
 
         const combos = [
           (
-            themeId: 'keytao.standard',
-            themeName: 'KeyTao 默认',
+            themeId: 'keytao.blank',
+            themeName: '留白',
             dark: false,
             body: 'bounce',
             bodyLabel: '回弹',
@@ -1298,8 +1298,8 @@ void main() {
             accent: '#2563EB',
           ),
           (
-            themeId: 'keytao.sakura-plum',
-            themeName: '樱梅',
+            themeId: 'keytao.peach',
+            themeName: '蜜桃',
             dark: false,
             body: 'jelly',
             bodyLabel: '果冻',
@@ -1310,8 +1310,8 @@ void main() {
             accent: '#DB2777',
           ),
           (
-            themeId: 'keytao.neon',
-            themeName: '霓虹',
+            themeId: 'keytao.flow',
+            themeName: '流光',
             dark: true,
             body: 'glow',
             bodyLabel: '光晕',
@@ -1322,8 +1322,8 @@ void main() {
             accent: '#22D3EE',
           ),
           (
-            themeId: 'keytao.qinghua',
-            themeName: '青花瓷',
+            themeId: 'keytao.leaves',
+            themeName: '叶影',
             dark: false,
             body: 'ripple',
             bodyLabel: '涟漪',
@@ -1516,7 +1516,7 @@ void main() {
       );
       _installChannelMocks(tester);
 
-      final core = _ReadmeCore(initialTheme: 'keytao.standard');
+      final core = _ReadmeCore(initialTheme: 'keytao.blank');
       RustLib.initMock(api: core);
       final c = _ReadmeController(BridgePlatform.macOs, core);
       final pointer = ValueNotifier<_PointerState>(const _PointerState());
@@ -1726,7 +1726,7 @@ void main() {
         ];
 
         final resolvedTheme = core.resolve(
-          core.find('keytao.standard').source,
+          core.find('keytao.blank').source,
           false,
         );
 

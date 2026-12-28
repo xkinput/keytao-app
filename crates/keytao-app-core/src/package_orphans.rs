@@ -365,6 +365,7 @@ fn collect(
                     | "keytao-ime.reload"
                     | "keytao-librime-upgrade.lock"
                     | ".keytao-package-deploy.lock"
+                    | ".theme-store.lock"
                     | keytao_core::english_mode::SETTINGS_FILE
                     | keytao_core::english_mode::SETTINGS_LOCK_FILE
                     | "theme.yaml"
@@ -1224,7 +1225,9 @@ mod tests {
 
         for (relative, bytes) in [
             ("theme.yaml", b"ui: {}\n".as_slice()),
+            (".theme-store.lock", b""),
             ("themes/my.custom.yaml", b"id: my.custom\n"),
+            ("themes/.theme-adjustments.json", b"{}"),
             ("theme-backgrounds/dune-light.png", b"png-bytes"),
             ("keyboard.yaml", b"layers: {}\n"),
             ("keyboards/my.custom.yaml", b"id: my.custom\n"),

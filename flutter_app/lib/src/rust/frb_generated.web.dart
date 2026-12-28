@@ -761,6 +761,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SystemFontFamilyDto dco_decode_system_font_family_dto(dynamic raw);
 
   @protected
+  ThemeAdjustmentsDto dco_decode_theme_adjustments_dto(dynamic raw);
+
+  @protected
   ThemeExportDto dco_decode_theme_export_dto(dynamic raw);
 
   @protected
@@ -1748,6 +1751,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SystemFontFamilyDto sse_decode_system_font_family_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ThemeAdjustmentsDto sse_decode_theme_adjustments_dto(
     SseDeserializer deserializer,
   );
 
@@ -2992,6 +3000,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_system_font_family_dto(
     SystemFontFamilyDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_theme_adjustments_dto(
+    ThemeAdjustmentsDto self,
     SseSerializer serializer,
   );
 

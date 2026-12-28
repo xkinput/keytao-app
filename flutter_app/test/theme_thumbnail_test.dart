@@ -267,8 +267,13 @@ void main() {
     addTearDown(RustLib.dispose);
     final app = SkinController(BridgePlatform.macOs, core);
     addTearDown(app.dispose);
+    final copy = core.fork(core.find('keytao.blank'), name: '竖排主题');
+    ((copy.source['pc'] as Map)['panel'] as Map)['orientation'] = 'vertical';
+    for (final look in const ['light', 'dark']) {
+      ((copy.looks[look] as Map)['panel'] as Map)['orientation'] = 'vertical';
+    }
     final summary = (await core.crateApiCoreGetThemeLibrary()).firstWhere(
-      (t) => t.id == 'keytao.letterpress',
+      (t) => t.id == copy.id,
     );
 
     await tester.pumpWidget(
@@ -533,8 +538,9 @@ void main() {
       size: const Size(390, 844),
     );
     expect(app.isMobile, isTrue);
-    final strip = find.byType(ThemeStrip);
-    expect(strip, findsOneWidget);
+    // One row for 纯色 and one for 定制.
+    expect(find.byType(ThemeStrip), findsNWidgets(2));
+    final strip = find.byType(ThemeStrip).first;
     final cards = find.descendant(of: strip, matching: find.byType(ThemeCard));
     expect(cards, findsAtLeastNWidgets(2));
     final first = tester.getRect(cards.at(0));

@@ -93,9 +93,11 @@ pub fn write_ime_ui_settings_to_path_with_changes(
     background_color: String,
     changed_fields: Option<u8>,
 ) -> Result<(), String> {
-    let accent_color = accent_color
-        .map(|value| normalize_hex_color(&value))
-        .transpose()?;
+    let accent_color = match accent_color {
+        Some(value) if value.trim().is_empty() => Some(String::new()),
+        Some(value) => Some(normalize_hex_color(&value)?),
+        None => None,
+    };
     let font_size = normalize_candidate_font_size(font_size)?;
     let corner_radius = corner_radius.map(normalize_corner_radius).transpose()?;
     let background_color = normalize_background_color(&background_color)?;
@@ -756,6 +758,9 @@ impl ThemeResolver {
         .map(path_signature)
         .collect::<Vec<_>>();
         if let Some(user_theme_path) = self.user_theme_path.as_deref() {
+            parts.push(path_signature(&theme_store::adjustments_path(
+                user_theme_path,
+            )));
             parts.push(font_resolution::user_fonts_dir_signature(
                 &font_resolution::user_fonts_dir(user_theme_path),
             ));
@@ -894,22 +899,30 @@ pub fn resolve_candidate_panel_preview_from_paths(
     let font_size = normalize_candidate_font_size(font_size)?;
     let corner_radius = corner_radius.map(normalize_corner_radius).transpose()?;
     let background_color = normalize_background_color(background_color)?;
-    if let Some(source) = theme_store::drawn_theme_source(user_theme_path)? {
+    if let Some((raw_source, mut record)) = theme_store::drawn_theme_source_parts(user_theme_path)? {
         let current = resolve_theme_from_paths(default_theme_path, user_theme_path);
         let current_accent = current
             .ui
             .accent_color
             .or(Some(current.candidate.selected_label_color));
-        let source = theme_store::edit_source_settings(
-            source,
-            (!theme_store::matches_shortcut_color(current_accent, &accent_color))
-                .then_some(accent_color),
-            (corner_radius != current.ui.corner_radius).then_some(corner_radius),
-            (!theme_store::matches_shortcut_color(current.ui.background_color, &background_color))
-                .then_some(background_color),
-            None,
-            (font_size != current.font.size).then_some(font_size),
-        )?;
+        if !theme_store::matches_shortcut_color(current_accent, &accent_color) {
+            record.accent_color = Some(accent_color);
+        }
+        if corner_radius != current.ui.corner_radius {
+            record.corner_radius = corner_radius;
+        }
+        if background_color.is_empty() {
+            if record.background_color.is_some() {
+                record.background_color = None;
+            }
+        } else if !theme_store::matches_shortcut_color(current.ui.background_color, &background_color)
+        {
+            record.background_color = Some(background_color);
+        }
+        if (font_size - current.font.size).abs() > 1e-6 {
+            record.font_size = Some(font_size);
+        }
+        let source = theme_store::adjusted(&raw_source, &record)?;
         let scheme = match color_scheme {
             UiColorScheme::Auto => system_scheme,
             UiColorScheme::Light => EffectiveColorScheme::Light,
@@ -1908,12 +1921,31 @@ impl PanelTheme {
 }
 
 pub fn is_builtin_theme_background(id: &str) -> bool {
+    matches!(
+        id,
+        "ridge-day"
+            | "ridge-day-panel"
+            | "ridge-night"
+            | "ridge-night-panel"
+            | "sky-day"
+            | "sky-day-panel"
+            | "sky-night"
+            | "sky-night-panel"
+            | "leaves-day"
+            | "leaves-day-panel"
+            | "leaves-night"
+            | "leaves-night-panel"
+    )
+}
+
+fn is_retired_theme_background(id: &str) -> bool {
     matches!(id, "ink-mist" | "tidal-blue" | "dune-light")
 }
 
 /// Wallpaper sources reference only images in the local theme-backgrounds directory.
 pub fn is_theme_background_id(id: &str) -> bool {
     is_builtin_theme_background(id)
+        || is_retired_theme_background(id)
         || id.strip_prefix("custom-").is_some_and(|hash| {
             hash.len() == 64
                 && hash
@@ -2712,9 +2744,17 @@ mod tests {
             String::new(),
         )
         .unwrap();
+        let default_light = resolve_theme_from_paths_with_system_scheme(
+            None,
+            None,
+            EffectiveColorScheme::Light,
+        );
         let theme = resolve_theme_from_paths(None, Some(&path));
-        assert_eq!(theme.ui.corner_radius, None);
-        assert_eq!(theme.ui.background_color, None);
+        assert_eq!(theme.ui.corner_radius, default_light.ui.corner_radius);
+        assert_eq!(theme.ui.background_color, default_light.ui.background_color);
+        let changed = theme_store::current_changed_controls(&path).unwrap();
+        assert!(!changed.corner_radius);
+        assert!(!changed.background);
         write_theme_appearance_to_path(
             &path,
             UiColorScheme::Light,
@@ -2814,11 +2854,14 @@ mod tests {
     #[test]
     fn mobile_theme_writer_removes_accent_when_it_is_explicitly_cleared() {
         let path = writer_test_theme_path("clear-accent");
-        fs::write(
-            &path,
-            "ui:\n  colorScheme: dark\n  accentColor: '#123456'\n",
-        )
-        .unwrap();
+        write_theme_ui_to_path(&path, UiColorScheme::Dark, Some("#123456".into())).unwrap();
+        assert_eq!(
+            theme_store::get_theme_adjustments(&path)
+                .unwrap()
+                .accent_color
+                .as_deref(),
+            Some("#123456")
+        );
 
         write_theme_ui_to_path(&path, UiColorScheme::Auto, Some(String::new())).unwrap();
 
@@ -2826,10 +2869,10 @@ mod tests {
             serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["ui"]["colorScheme"].as_str(), Some("auto"));
         assert!(written["ui"].get("accentColor").is_none());
-        let source = theme_store::read_current_theme_source(&path)
+        assert!(theme_store::get_theme_adjustments(&path)
             .unwrap()
-            .unwrap();
-        assert!(source.value()["common"].get("accentColor").is_none());
+            .accent_color
+            .is_none());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -3225,16 +3268,27 @@ mod tests {
 
     #[test]
     fn preview_auto_scheme_uses_supplied_brightness() {
+        let current = resolve_theme_from_paths(None, None);
+        let bg = current
+            .ui
+            .background_color
+            .map(|c| format!("#{:02X}{:02X}{:02X}", c.red, c.green, c.blue))
+            .unwrap_or_default();
+        let accent = current
+            .ui
+            .accent_color
+            .map(|c| format!("#{:02X}{:02X}{:02X}", c.red, c.green, c.blue))
+            .unwrap_or_else(|| "#1C1C1A".into());
         for system_scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
             let theme = resolve_candidate_panel_preview_from_paths(
                 None,
                 None,
                 system_scheme,
                 UiColorScheme::Auto,
-                "#3B73D9",
-                20.0,
-                None,
-                "",
+                &accent,
+                current.font.size,
+                current.ui.corner_radius,
+                &bg,
             )
             .unwrap();
             assert_eq!(theme.ui.color_scheme, UiColorScheme::Auto);

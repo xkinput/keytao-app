@@ -1,7 +1,7 @@
 version: 3
 meta:
   id: keytao.liquid-glass
-  name: 系统液态玻璃
+  name: 液态玻璃
   appearance: both
 common:
   cornerRadius: 18

@@ -67,33 +67,55 @@ fn hidden_schemes_round_trip_filters_invalid_keys_and_groups_variants() {
 }
 
 #[test]
-fn appearance_sync_round_trip_preserves_overrides_and_explicit_defaults() {
+fn appearance_sync_round_trip_preserves_theme_adjustments_and_strips_legacy_keys() {
     let (_dir, core) = fixture();
-    for appearance in [
-        json!({"corner_radius": 0.0, "background_color": "#112233"}),
-        json!({"corner_radius": 28.0, "background_color": "#ABCDEF"}),
-        json!({"corner_radius": null, "background_color": ""}),
+    for adjustments in [
+        json!({}),
+        json!({"accentColor": "#112233", "cornerRadius": 0.0, "backgroundColor": "#ABCDEF"}),
+        json!({
+            "cornerRadius": 28.0,
+            "fontFamily": "PingFang SC, Noto Sans SC",
+            "fontWeight": "bold",
+            "fontSize": 22.0,
+            "orientation": "vertical"
+        }),
     ] {
-        let settings = json!({"ime_ui": appearance});
+        let settings = json!({"ime_ui": {"theme_adjustments": adjustments}});
         assert_eq!(sanitize_settings(&settings), settings);
         core.update_state(|state| state.scheme_sync_settings = settings.clone())
             .unwrap();
         let profile = export_profile(&core).unwrap();
         let parsed: SchemeProfile = serde_json::from_value(profile).unwrap();
-        assert_eq!(sanitize_settings(&parsed.settings), settings);
+        assert_eq!(sanitize_profile_settings(&parsed.settings), settings);
     }
-    for radius in [json!(-1), json!(29), json!("16"), json!(true)] {
-        assert_eq!(
-            sanitize_settings(&json!({"ime_ui": {"corner_radius": radius}})),
-            json!({"ime_ui": {}})
-        );
-    }
-    for background in ["#12345678", "#GGGGGG", "red", "123456"] {
-        assert_eq!(
-            sanitize_settings(&json!({"ime_ui": {"background_color": background}})),
-            json!({"ime_ui": {}})
-        );
-    }
+    // Invalid values and unknown keys inside theme_adjustments are dropped tolerantly.
+    assert_eq!(
+        sanitize_profile_settings(&json!({"ime_ui": {
+            "theme_adjustments": {
+                "accentColor": "not-a-color",
+                "backgroundColor": "#12345678",
+                "cornerRadius": 99.0,
+                "fontSize": 4.0,
+                "fontWeight": "giant",
+                "orientation": "diagonal",
+                "unknownKey": true,
+            }
+        }})),
+        json!({"ime_ui": {"theme_adjustments": {"cornerRadius": 28.0, "fontSize": 10.0}}})
+    );
+    // Legacy flat look keys are stripped from synced profiles.
+    assert_eq!(
+        sanitize_profile_settings(&json!({"ime_ui": {
+            "color_scheme": "dark",
+            "accent_color": "#112233",
+            "corner_radius": 8.0,
+            "background_color": "#1A2B3C",
+            "orientation": "vertical",
+            "font_size": 22.0,
+            "style_choices_only": true,
+        }})),
+        json!({"ime_ui": {"color_scheme": "dark"}})
+    );
 }
 
 #[tokio::test]
@@ -134,7 +156,7 @@ async fn scheme_library_preferences_survive_restart_and_cloud_restore() {
 }
 
 #[test]
-fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
+fn profile_strips_retired_built_in_themes_and_keeps_current_ones() {
     let ui = |id: &str| {
         json!({"ime_ui": {
             "theme_id": id, "color_scheme": "dark", "accent_color": "#007AFF",
@@ -142,13 +164,86 @@ fn profile_leaves_the_style_of_the_system_theme_to_each_device() {
             "orientation": "horizontal", "font_size": 17.0, "embedded_composition": true,
         }})
     };
+    for retired in [
+        "keytao.system",
+        "keytao.standard",
+        "keytao.default",
+        "keytao.kde",
+        "keytao.ios",
+        "keytao.celadon",
+        "keytao.art-ink",
+    ] {
+        assert_eq!(
+            sanitize_profile_settings(&ui(retired)),
+            json!({"ime_ui": {
+                "color_scheme": "dark", "embedded_composition": true,
+            }}),
+            "{retired}"
+        );
+    }
+    for current in [
+        "keytao.blank",
+        "keytao.peach",
+        "keytao.ridge",
+        "keytao.liquid-glass",
+        "keytao.material-you",
+        "keytao.macos",
+        "keytao.windows",
+        "keytao.gnome",
+    ] {
+        // Built-in themes carry only theme_id + color_scheme + local behavior flags, never look fields.
+        assert_eq!(
+            sanitize_profile_settings(&ui(current)),
+            json!({"ime_ui": {
+                "theme_id": current, "color_scheme": "dark", "embedded_composition": true,
+            }}),
+            "{current}"
+        );
+    }
+    // Current built-in themes keep theme_id + theme_adjustments + color_scheme + local behavior flags.
+    let with_adjustments = json!({"ime_ui": {
+        "theme_id": "keytao.blank",
+        "color_scheme": "dark",
+        "theme_adjustments": {"accentColor": "#D87A32", "cornerRadius": 4.0},
+        "accent_color": "#007AFF",
+        "embedded_composition": true,
+    }});
     assert_eq!(
-        sanitize_profile_settings(&ui("keytao.system")),
+        sanitize_profile_settings(&with_adjustments),
         json!({"ime_ui": {
-            "theme_id": "keytao.system", "color_scheme": "dark", "embedded_composition": true,
+            "theme_id": "keytao.blank",
+            "color_scheme": "dark",
+            "theme_adjustments": {"accentColor": "#D87A32", "cornerRadius": 4.0},
+            "embedded_composition": true,
         }})
     );
-    assert_eq!(sanitize_profile_settings(&ui("keytao.macos")), ui("keytao.macos"));
+    // Own themes also keep theme_id + theme_adjustments and drop legacy keys.
+    let own = json!({"ime_ui": {
+        "theme_id": "my.blank-2",
+        "color_scheme": "dark",
+        "theme_adjustments": {"accentColor": "#D87A32"},
+        "style_choices_only": true,
+        "accent_color": "#D87A32",
+        "embedded_composition": true,
+    }});
+    assert_eq!(
+        sanitize_profile_settings(&own),
+        json!({"ime_ui": {
+            "theme_id": "my.blank-2",
+            "color_scheme": "dark",
+            "theme_adjustments": {"accentColor": "#D87A32"},
+            "embedded_composition": true,
+        }})
+    );
+    // Retired built-in themes strip theme_adjustments too so they cannot leak onto default.
+    assert_eq!(
+        sanitize_profile_settings(&json!({"ime_ui": {
+            "theme_id": "keytao.calm",
+            "color_scheme": "dark",
+            "theme_adjustments": {"accentColor": "#D87A32"},
+        }})),
+        json!({"ime_ui": {"color_scheme": "dark"}})
+    );
     assert_eq!(sanitize_profile_settings(&json!({})), json!({}));
 }
 
@@ -206,7 +301,7 @@ fn profile_serialization_excludes_secrets_paths_logs_and_banner_state() {
         state.scheme_sync_settings = json!({
             "download_source":"gitee", "selected_scheme":"xmjd-feiding",
             "auth_token":"nested-secret", "log_dir":"/private/logs",
-            "ime_ui":{"accent_color":"#112233","theme_path":"/private/theme"},
+            "ime_ui":{"theme_adjustments":{"accentColor":"#112233"},"theme_path":"/private/theme"},
             "android":{"haptics_enabled":true,"device_path":"/private/device"}
         });
     })
@@ -217,7 +312,7 @@ fn profile_serialization_excludes_secrets_paths_logs_and_banner_state() {
         json!({
             "version":1,"active_scheme":null,"packages":[],
             "settings":{"download_source":"gitee","selected_scheme":"xmjd-feiding",
-                "ime_ui":{"accent_color":"#112233"},"android":{"haptics_enabled":true}}
+                "ime_ui":{"theme_adjustments":{"accentColor":"#112233"}},"android":{"haptics_enabled":true}}
         })
     );
 }

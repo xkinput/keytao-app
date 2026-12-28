@@ -584,7 +584,7 @@ void main() {
           );
 
           // Built-in theme: menu must NOT have 「分享到在线市场」.
-          final builtInMenu = byLabel('KeyTao 默认 主题操作');
+          final builtInMenu = byLabel('留白 主题操作');
           await Scrollable.ensureVisible(
             tester.element(builtInMenu),
             alignment: 0.5,
@@ -599,18 +599,35 @@ void main() {
           await tester.tapAt(const Offset(10, 10));
           await settleMarket(tester);
 
-          // Switch to 「我的」 tab.
-          final mineTab = find.textContaining(RegExp(r'^我的 \d')).last;
-          await Scrollable.ensureVisible(
-            tester.element(mineTab),
-            alignment: 0.5,
+          // Expand 「定制」 grid on desktop if collapsed, or scroll sideways on phone.
+          final showAll = find.textContaining(RegExp(r'^显示全部 \d+ 套$'));
+          if (showAll.evaluate().isNotEmpty) {
+            await tester.ensureVisible(showAll);
+            await settleMarket(tester);
+            await tester.tap(showAll);
+            await settleMarket(tester);
+          }
+
+          // Own theme (under 「定制」): menu MUST show 「分享到在线市场」 and open MarketSharePage locked to it.
+          final customGroup = find.byKey(const ValueKey('theme-group-custom'));
+          await tester.drag(
+            find.byType(CustomScrollView).first,
+            const Offset(0, -320),
           );
           await settleMarket(tester);
-          await tester.tap(mineTab);
-          await settleMarket(tester);
-
-          // Own theme: menu MUST show 「分享到在线市场」 and open MarketSharePage locked to it.
           final ownMenu = byLabel('青瓷 · 夏 主题操作');
+          if (ownMenu.evaluate().isEmpty) {
+            final customStrip = find.descendant(
+              of: customGroup,
+              matching: find.byType(Scrollable),
+            );
+            await tester.scrollUntilVisible(
+              ownMenu,
+              200,
+              scrollable: customStrip.first,
+            );
+            await settleMarket(tester);
+          }
           await Scrollable.ensureVisible(
             tester.element(ownMenu),
             alignment: 0.5,
