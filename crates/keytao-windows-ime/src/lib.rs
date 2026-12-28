@@ -43,7 +43,7 @@ mod state;
 mod text_service;
 
 #[doc(hidden)]
-pub use panel::load_font;
+pub use panel::{clear_font_cache, load_font};
 
 use std::path::PathBuf;
 use windows::{
