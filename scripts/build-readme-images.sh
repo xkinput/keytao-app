@@ -22,6 +22,23 @@ echo "==> Running Flutter screenshot & animation generator"
     timeout 300 flutter test --concurrency=2 test/screenshots/readme_showcase_test.dart
 )
 
+encode_webp() {
+  local src="$1"
+  local dst="$2"
+  local max_bytes=409600 # 400 KB cap per still
+  # Prefer true-RGB near-lossless WebP so dark gradients stay band-free; fall
+  # back to -q 95 -sharp_yuv only when a dense retina page exceeds 400 KB.
+  cwebp -quiet -near_lossless 60 -q 100 -m 6 "$src" -o "$dst"
+  if [ "$(wc -c < "$dst")" -le "$max_bytes" ]; then
+    return
+  fi
+  cwebp -quiet -near_lossless 20 -q 100 -m 6 "$src" -o "$dst"
+  if [ "$(wc -c < "$dst")" -le "$max_bytes" ]; then
+    return
+  fi
+  cwebp -quiet -q 95 -sharp_yuv -alpha_q 100 -m 6 "$src" -o "$dst"
+}
+
 echo "==> Converting stills to WebP"
 STILLS=(
   desktop
@@ -41,11 +58,7 @@ for name in "${STILLS[@]}"; do
     src="$RAW_DIR/stills/${name}-${mode}.png"
     dst="$SHOWCASE_DIR/${name}-${mode}.webp"
     if [ -f "$src" ]; then
-      if [ "$name" = "candidate" ]; then
-        cwebp -quiet -q 90 -alpha_q 100 -m 6 "$src" -o "$dst"
-      else
-        cwebp -quiet -q 88 -m 6 "$src" -o "$dst"
-      fi
+      encode_webp "$src" "$dst"
     fi
   done
 done
@@ -68,19 +81,19 @@ for name in "${DEMOS[@]}"; do
     continue
   fi
   first_frame="$frame_dir/frame_0000.png"
-  # Scale wide recordings (960px) down to <= 760px wide while keeping native 720px demos crisp.
+  # Scale wide recordings (980px) down to <= 760px wide while keeping native 720px demos crisp.
   scale_filter=""
   if [ "$name" = "theme-editing" ] || [ "$name" = "learning" ]; then
     scale_filter="scale=760:-2:flags=lanczos,"
     if [ -f "$first_frame" ]; then
       scaled_poster="$RAW_DIR/demo/${name}-poster.png"
       magick "$first_frame" -resize 760x "$scaled_poster"
-      cwebp -quiet -q 88 -m 6 "$scaled_poster" -o "$DEMO_DIR/${name}.webp"
+      encode_webp "$scaled_poster" "$DEMO_DIR/${name}.webp"
       rm -f "$scaled_poster"
     fi
   else
     if [ -f "$first_frame" ]; then
-      cwebp -quiet -q 88 -m 6 "$first_frame" -o "$DEMO_DIR/${name}.webp"
+      encode_webp "$first_frame" "$DEMO_DIR/${name}.webp"
     fi
   fi
   palette="$RAW_DIR/demo/${name}-palette.png"

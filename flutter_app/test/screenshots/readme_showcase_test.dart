@@ -74,50 +74,144 @@ const _learningSentence = [
   ('。', ''),
 ];
 
+// Real 键道6 (keytao schema v2.2, page_size 6) candidate states captured from
+// librime 1.18.0 (vendor/librime/macos-universal) against read-only
+// target/keytao-ios-runtime/iphoneos-arm64/rime-data with a fresh empty user
+// directory. Full capture: .agent-runs/readme/keytao6-candidates.json.
+const _keytaoPreviewPreedit = 'f';
+const _keytaoPreviewCandidates = <({String text, String comment})>[
+  (text: '这', comment: '🚫'),
+  (text: '之', comment: ''),
+  (text: '支', comment: ''),
+  (text: '只能', comment: '~a'),
+  (text: '服从', comment: '~c'),
+  (text: '中国', comment: '~g'),
+];
+
+const _keytaoHeroPreedit = 'jv';
+const _keytaoHeroCandidates = <({String text, String comment})>[
+  (text: '今天', comment: ''),
+  (text: '见到', comment: '~a'),
+  (text: '就要', comment: '~i'),
+  (text: '出来', comment: '~o'),
+  (text: '见面', comment: '~u'),
+  (text: '出现', comment: '~v'),
+];
+
 const _learningCandidatesByPrefix = <String, List<Map<String, String>>>{
   'y': [
-    {'label': '1', 'text': '一', 'comment': ''},
-    {'label': '2', 'text': '也', 'comment': ''},
-    {'label': '3', 'text': '夜色', 'comment': '~ese'},
+    {'label': '1', 'text': '一', 'comment': '🚫'},
+    {'label': '2', 'text': '意', 'comment': ''},
+    {'label': '3', 'text': '疫', 'comment': ''},
+    {'label': '4', 'text': '已经', 'comment': '~a'},
+    {'label': '5', 'text': '因此', 'comment': '~c'},
+    {'label': '6', 'text': '一个', 'comment': '~i'},
   ],
   'ye': [
-    {'label': '1', 'text': '也', 'comment': ''},
-    {'label': '2', 'text': '夜', 'comment': ''},
-    {'label': '3', 'text': '夜色', 'comment': '~se'},
+    {'label': '1', 'text': '也', 'comment': '🚫'},
+    {'label': '2', 'text': '耶', 'comment': ''},
+    {'label': '3', 'text': '原上草', 'comment': '~c'},
+    {'label': '4', 'text': '以上的', 'comment': '~d'},
+    {'label': '5', 'text': '硬生生', 'comment': '~e'},
+    {'label': '6', 'text': '一生中', 'comment': '~f'},
   ],
   'yes': [
-    {'label': '1', 'text': '夜色', 'comment': '~e'},
-    {'label': '2', 'text': '也是', 'comment': ''},
+    {'label': '1', 'text': '野叟', 'comment': '~d'},
+    {'label': '2', 'text': '夜色', 'comment': '~e'},
+    {'label': '3', 'text': '液塞', 'comment': '~h'},
+    {'label': '4', 'text': '耶稣', 'comment': '~j'},
+    {'label': '5', 'text': '也似', 'comment': '~k'},
+    {'label': '6', 'text': '原始森林', 'comment': '~l'},
+  ],
+  'yese': [
+    {'label': '1', 'text': '夜色', 'comment': ''},
   ],
   'l': [
-    {'label': '1', 'text': '了', 'comment': ''},
-    {'label': '2', 'text': '来', 'comment': '~h'},
-    {'label': '3', 'text': '落下', 'comment': '~lxs'},
+    {'label': '1', 'text': '了', 'comment': '🚫'},
+    {'label': '2', 'text': '啦', 'comment': ''},
+    {'label': '3', 'text': '例如', 'comment': '~a'},
+    {'label': '4', 'text': '两个', 'comment': '~i'},
+    {'label': '5', 'text': '林', 'comment': '~b'},
+    {'label': '6', 'text': '聊', 'comment': '~c'},
+  ],
+  'lk': [
+    {'label': '1', 'text': '里', 'comment': '🚫'},
+    {'label': '2', 'text': '铝扣板', 'comment': '~b'},
+    {'label': '3', 'text': '零库存', 'comment': '~c'},
+    {'label': '4', 'text': '里看到', 'comment': '~d'},
+    {'label': '5', 'text': '流口水', 'comment': '~e'},
+    {'label': '6', 'text': '李开复', 'comment': '~f'},
   ],
   'll': [
-    {'label': '1', 'text': '浏览', 'comment': ''},
-    {'label': '2', 'text': '落下', 'comment': '~xs'},
+    {'label': '1', 'text': '落', 'comment': '🚫'},
+    {'label': '2', 'text': '流量包', 'comment': '~b'},
+    {'label': '3', 'text': '拉拉队', 'comment': '~d'},
+    {'label': '4', 'text': '理论上', 'comment': '~e'},
+    {'label': '5', 'text': '理论值', 'comment': '~f'},
+    {'label': '6', 'text': '流浪狗', 'comment': '~g'},
   ],
   'llx': [
-    {'label': '1', 'text': '落下', 'comment': '~s'},
-    {'label': '2', 'text': '路线', 'comment': ''},
+    {'label': '1', 'text': '伦理学', 'comment': '🚫'},
+    {'label': '2', 'text': '滤芯', 'comment': '~b'},
+    {'label': '3', 'text': '落萧', 'comment': '~c'},
+    {'label': '4', 'text': '绿鞋', 'comment': '~d'},
+    {'label': '5', 'text': '绿安', 'comment': '~f'},
+    {'label': '6', 'text': '旅行', 'comment': '~g'},
+  ],
+  'llxs': [
+    {'label': '1', 'text': '落下', 'comment': ''},
+    {'label': '2', 'text': '落霞', 'comment': '~i'},
+  ],
+  'lh': [
+    {'label': '1', 'text': '来', 'comment': '🚫'},
+    {'label': '2', 'text': '六合彩', 'comment': '~c'},
+    {'label': '3', 'text': '绿化带', 'comment': '~d'},
+    {'label': '4', 'text': '老和尚', 'comment': '~e'},
+    {'label': '5', 'text': '蓝孩纸', 'comment': '~f'},
+    {'label': '6', 'text': '联合国', 'comment': '~g'},
   ],
   'e': [
-    {'label': '1', 'text': '而', 'comment': ''},
-    {'label': '2', 'text': '时', 'comment': '~k'},
+    {'label': '1', 'text': '是', 'comment': '🚫'},
+    {'label': '2', 'text': '识', 'comment': ''},
+    {'label': '3', 'text': '实', 'comment': ''},
+    {'label': '4', 'text': '生活', 'comment': '~a'},
+    {'label': '5', 'text': '上次', 'comment': '~c'},
+    {'label': '6', 'text': '时候', 'comment': '~i'},
+  ],
+  'ek': [
+    {'label': '1', 'text': '时', 'comment': '🚫'},
+    {'label': '2', 'text': '氏', 'comment': ''},
+    {'label': '3', 'text': '视', 'comment': ''},
+    {'label': '4', 'text': '时刻表', 'comment': '~b'},
+    {'label': '5', 'text': '刷卡单', 'comment': '~d'},
+    {'label': '6', 'text': '事实', 'comment': '~e'},
   ],
   'f': [
-    {'label': '1', 'text': '发', 'comment': ''},
-    {'label': '2', 'text': '桌前', 'comment': '~lqm'},
-    {'label': '3', 'text': '只', 'comment': '~ko'},
+    {'label': '1', 'text': '这', 'comment': '🚫'},
+    {'label': '2', 'text': '之', 'comment': ''},
+    {'label': '3', 'text': '支', 'comment': ''},
+    {'label': '4', 'text': '只能', 'comment': '~a'},
+    {'label': '5', 'text': '服从', 'comment': '~c'},
+    {'label': '6', 'text': '中国', 'comment': '~g'},
   ],
   'fl': [
-    {'label': '1', 'text': '分类', 'comment': ''},
-    {'label': '2', 'text': '桌前', 'comment': '~qm'},
-    {'label': '3', 'text': '风力', 'comment': ''},
+    {'label': '1', 'text': '桌', 'comment': '🚫'},
+    {'label': '2', 'text': '菲律宾', 'comment': '~b'},
+    {'label': '3', 'text': '这里错', 'comment': '~c'},
+    {'label': '4', 'text': '直流电', 'comment': '~d'},
+    {'label': '5', 'text': '法律上', 'comment': '~e'},
+    {'label': '6', 'text': '分类法', 'comment': '~f'},
   ],
   'flq': [
-    {'label': '1', 'text': '桌前', 'comment': '~m'},
+    {'label': '1', 'text': '专利权', 'comment': '🚫'},
+    {'label': '2', 'text': '酌情', 'comment': '~g'},
+    {'label': '3', 'text': '卓宅', 'comment': '~h'},
+    {'label': '4', 'text': '佛珠', 'comment': '~j'},
+    {'label': '5', 'text': '浊气', 'comment': '~k'},
+    {'label': '6', 'text': '桌前', 'comment': '~m'},
+  ],
+  'flqm': [
+    {'label': '1', 'text': '桌前', 'comment': ''},
   ],
 };
 
@@ -298,15 +392,8 @@ class _ReadmeController extends SkinController with KeyboardCalls {
     );
     candidatePageSize = 6;
     candidatePreviewPageSize = 6;
-    candidatePreviewPreedit = 'v';
-    candidatePreviewCandidates = const [
-      (text: '这', comment: ''),
-      (text: '之', comment: ''),
-      (text: '支', comment: ''),
-      (text: '只能', comment: '~a'),
-      (text: '服从', comment: '~c'),
-      (text: '中国', comment: '~g'),
-    ];
+    candidatePreviewPreedit = _keytaoPreviewPreedit;
+    candidatePreviewCandidates = _keytaoPreviewCandidates;
     activeSchemaLogoPath = _logoPath;
     installedPackages = [
       InstalledPackageDto(
@@ -765,9 +852,10 @@ void main() {
             unawaited(showLearningPage(ctx, controller: c));
             await _settle(tester, 8);
             // Type first four words ("夜色" yese, "落下" llxs, "来" lh, "时" ek)
-            // plus "fl" of "桌前" (flqm) so the page sits mid-sentence with live
-            // Rime candidates and next keys Q -> M -> F -> K -> O highlighted.
-            for (final ch in 'yesellxslhekfl'.split('')) {
+            // plus "flq" of "桌前" (flqm) so the page sits mid-sentence with real
+            // keytao6 candidates (highlighting "6 桌前 ~m" in green) and next keys
+            // M -> F -> K -> O -> E lit on the keyboard.
+            for (final ch in 'yesellxslhekflq'.split('')) {
               await tester.tap(find.byKey(ValueKey('learning-key-$ch')));
               await tester.pump(const Duration(milliseconds: 50));
             }
@@ -917,16 +1005,9 @@ void main() {
                             orientation: PanelOrientationDto.horizontal,
                             maxPanelWidth: 680,
                             showPreedit: true,
-                            preedit: 'jd',
+                            preedit: _keytaoHeroPreedit,
                             candidateCount: 6,
-                            candidates: const [
-                              (text: '键道', comment: ''),
-                              (text: '简单', comment: ''),
-                              (text: '节点', comment: ''),
-                              (text: '角度', comment: '~a'),
-                              (text: '阶段', comment: '~d'),
-                              (text: '街道', comment: '~g'),
-                            ],
+                            candidates: _keytaoHeroCandidates,
                           ),
                         ),
                       ),
@@ -1242,45 +1323,60 @@ void main() {
           ),
         ];
 
+        // Real 键道6 keystroke sequence j-m-d-z-i ("键道") from
+        // .agent-runs/readme/keytao6-candidates.json (librime 1.18.0, keytao v2.2).
         const strokes = [
           (
-            key: (1, 1), // s
+            key: (1, 6), // j
             candidates: [
-              (text: '是', comment: ''),
-              (text: '时', comment: ''),
-              (text: '说', comment: ''),
-              (text: '上', comment: ''),
-              (text: '十', comment: ''),
+              (text: '就', comment: '🚫'),
+              (text: '及', comment: ''),
+              (text: '鸡', comment: ''),
+              (text: '继续', comment: '~a'),
+              (text: '几个', comment: '~i'),
+              (text: '进', comment: '~b'),
             ],
           ),
           (
-            key: (1, 5), // h
+            key: (2, 7), // m
             candidates: [
-              (text: '输', comment: ''),
-              (text: '事', comment: ''),
-              (text: '手', comment: ''),
-              (text: '书', comment: ''),
-              (text: '数', comment: ''),
+              (text: '间', comment: '🚫'),
+              (text: '出毛病', comment: '~b'),
+              (text: '健美操', comment: '~c'),
+              (text: '长明灯', comment: '~d'),
+              (text: '触摸式', comment: '~e'),
+              (text: '加盟费', comment: '~f'),
             ],
           ),
           (
-            key: (0, 6), // u
+            key: (1, 2), // d
             candidates: [
-              (text: '输入', comment: ''),
-              (text: '书本', comment: ''),
-              (text: '数据', comment: ''),
-              (text: '熟悉', comment: ''),
-              (text: '舒服', comment: ''),
+              (text: '长明灯', comment: '🚫'),
+              (text: '加盟店', comment: '~a'),
+              (text: '舰队', comment: '~b'),
+              (text: '剪掉', comment: '~c'),
+              (text: '间谍', comment: '~d'),
+              (text: '兼得', comment: '~e'),
             ],
           ),
           (
-            key: (0, 3), // r
+            key: (2, 1), // z
             candidates: [
-              (text: '输入法', comment: ''),
-              (text: '输入', comment: ''),
-              (text: '自然', comment: ''),
-              (text: '舒畅', comment: ''),
-              (text: '书房', comment: ''),
+              (text: '见到', comment: '〔jva〕'),
+              (text: '鸡毛掸子', comment: '~a'),
+              (text: '键道', comment: '~i'),
+              (text: '剪刀', comment: '~o'),
+              (text: '尖刀', comment: '~ia'),
+              (text: '剑道', comment: '~io'),
+            ],
+          ),
+          (
+            key: (0, 7), // i
+            candidates: [
+              (text: '键道', comment: ''),
+              (text: '尖刀', comment: '~a'),
+              (text: '剑道', comment: '~o'),
+              (text: '捡到', comment: '~v'),
             ],
           ),
         ];
@@ -1374,7 +1470,7 @@ void main() {
               focusedKey: stroke.key,
             );
             await tester.pump();
-            final ticks = si == strokes.length - 1 ? 14 : 9;
+            final ticks = si == strokes.length - 1 ? 12 : 8;
             for (var t = 0; t < ticks; t++) {
               await tester.pump(step);
               await captureFrame();
@@ -1750,9 +1846,14 @@ void main() {
         final hashes = <int>{};
         var frameIndex = 0;
 
-        Future<void> capture({int count = 1}) async {
+        var wrongKeyFrameCount = 0;
+
+        Future<void> capture({int count = 1, Duration pumpStep = step}) async {
           for (var i = 0; i < count; i++) {
-            await tester.pump(step);
+            await tester.pump(pumpStep);
+            if (find.textContaining('按键偏了').evaluate().isNotEmpty) {
+              wrongKeyFrameCount++;
+            }
             final bytes = await _capturePngBytes(tester, pixelRatio: 1.0);
             hashes.add(_fnv1a64(bytes));
             final name = 'frame_${frameIndex.toString().padLeft(4, '0')}.png';
@@ -1761,40 +1862,58 @@ void main() {
           }
         }
 
-        Future<void> pressKey(String ch, {int afterFrames = 7}) async {
+        Future<void> pressKey(String ch, {int afterFrames = 10}) async {
           await tester.tap(find.byKey(ValueKey('learning-key-$ch')));
           await capture(count: afterFrames);
         }
 
-        // Hold initial state (word 1 "夜色" yese ready)
+        // Hold initial state (word 1 "夜色" yese ready): 0.40 s
         await capture(count: 10);
 
-        // Type "夜色" (y, e, s, e) -> completes word 1!
-        await pressKey('y', afterFrames: 8);
-        await pressKey('e', afterFrames: 8);
-        await pressKey('s', afterFrames: 8);
+        // Word 1 "夜色" (y, e, s, e) ~0.4 s/key -> completes word 1
+        await pressKey('y', afterFrames: 10);
+        await pressKey('e', afterFrames: 10);
+        await pressKey('s', afterFrames: 10);
         await pressKey('e', afterFrames: 12);
 
-        // Word 2 "落下" (l, l, x, s): press l, then WRONG key k (shows red key & "按键偏了，请按 L")!
-        await pressKey('l', afterFrames: 8);
-        await pressKey('k', afterFrames: 8); // wrong key! red lasts 360ms (9 frames)
-        // Recover with l, x, s -> completes word 2!
-        await pressKey('l', afterFrames: 8);
-        await pressKey('x', afterFrames: 8);
+        // Word 2 "落下" (l, l, x, s): press l, then ONE wrong key k held ~1.0 s
+        // (24 frames x 12ms widget time < 360ms flash timer keeps the real red
+        // key and "按键偏了，请按 L" message visible for ~1s in the 25fps GIF).
+        await pressKey('l', afterFrames: 10);
+        await tester.tap(find.byKey(const ValueKey('learning-key-k')));
+        await capture(
+          count: 24,
+          pumpStep: const Duration(milliseconds: 12),
+        );
+        await capture(
+          count: 1,
+          pumpStep: const Duration(milliseconds: 90),
+        );
+        // Recover with l, x, s -> completes word 2
+        await pressKey('l', afterFrames: 10);
+        await pressKey('x', afterFrames: 10);
         await pressKey('s', afterFrames: 12);
 
-        // Word 3 "来" (l, h) -> completes word 3!
-        await pressKey('l', afterFrames: 8);
+        // Word 3 "来" (l, h) -> completes word 3
+        await pressKey('l', afterFrames: 10);
         await pressKey('h', afterFrames: 12);
 
-        // Word 4 "时" (e, k) -> completes word 4!
-        await pressKey('e', afterFrames: 8);
-        await pressKey('k', afterFrames: 14);
+        // Word 4 "时" (e, k) -> completes word 4
+        await pressKey('e', afterFrames: 10);
+        await pressKey('k', afterFrames: 12);
+
+        // Word 5 "桌前" (f, l, q, m) -> ends on a finished word (209 frames = 8.36 s)
+        await pressKey('f', afterFrames: 10);
+        await pressKey('l', afterFrames: 10);
+        await pressKey('q', afterFrames: 10);
+        await pressKey('m', afterFrames: 16);
 
         expect(tester.takeException(), isNull);
+        expect(wrongKeyFrameCount, inInclusiveRange(22, 26));
         // ignore: avoid_print
         print(
-          'learning: captured $frameIndex frames, ${hashes.length} distinct',
+          'learning: captured $frameIndex frames (${(frameIndex / 25).toStringAsFixed(2)}s), '
+          '${hashes.length} distinct, wrongKeyFrames=$wrongKeyFrameCount',
         );
         expect(hashes.length, greaterThan(20));
         await _cleanupWidgetTree(tester);
@@ -2265,7 +2384,7 @@ class _PressFxStage extends StatelessWidget {
                             theme: state.theme,
                             orientation: PanelOrientationDto.horizontal,
                             showPreedit: false,
-                            candidateCount: 5,
+                            candidateCount: 6,
                             candidates: state.candidates,
                             keyboard: true,
                             showKeyboardCandidates: true,
