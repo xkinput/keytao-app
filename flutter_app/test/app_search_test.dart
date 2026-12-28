@@ -566,6 +566,13 @@ void main() {
         await tester.tap(otherRow);
         await _settle(tester);
         expect(find.textContaining('电脑端还有'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: otherRow,
+            matching: find.byIcon(AppIcons.devices),
+          ),
+          findsOneWidget,
+        );
         final editable = tester.widget<EditableText>(searchField);
         expect(editable.controller.text, '弧度');
 
