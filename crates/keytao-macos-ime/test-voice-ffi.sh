@@ -70,7 +70,7 @@ MMEOF
 # + LiveSenseVoiceFFI against the REAL libkeytao_core_ffi.dylib with Swift runtime
 # exclusivity checks enabled.
 # shellcheck disable=SC2086
-$CLANG -fobjc-arc -g -c \
+$CLANG -fobjc-arc -fobjc-arc-exceptions -g -c \
     "$IME_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
     -o "$BUILD_DIR/VoiceObjCBridge.o"
 # shellcheck disable=SC2086

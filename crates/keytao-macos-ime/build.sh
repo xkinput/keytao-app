@@ -356,7 +356,7 @@ if [ "$PROFILE" == "release" ]; then
 fi
 SWIFT_SLICES=()
 for arch in arm64 x86_64; do
-    clang -fobjc-arc "${CLANG_FLAGS[@]}" -c \
+    clang -fobjc-arc -fobjc-arc-exceptions "${CLANG_FLAGS[@]}" -c \
         -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
         "$SCRIPT_DIR/Sources/KeyTaoIME/VoiceObjCBridge.m" \
         -o "$BUILD_DIR/VoiceObjCBridge-$arch.o"
