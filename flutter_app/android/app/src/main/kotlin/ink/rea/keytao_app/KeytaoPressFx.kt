@@ -339,6 +339,7 @@ internal class KeytaoPressBursts {
         var radius = 0f
         var color = 0
         var glyph: String? = null
+        var useIconFont: Boolean = false
         var barHeight = 0f
 
         fun jitter(index: Int): Float = PRESS_FX_JITTER[(index + seed) % PRESS_FX_JITTER.size]
@@ -721,12 +722,13 @@ internal class KeytaoPressFx(private val view: View) {
         seed: Int,
         glyph: String? = null,
         barHeight: Float = 0f,
+        useIconFont: Boolean = false,
     ): Boolean {
         if (overlay.usesGlyph != (glyph != null)) return false
         val duration = (style.pressDuration * durationScale).coerceAtMost(600f)
         if (duration == 0f || (overlay == KeytaoPressOverlay.CHAR_FLY && barHeight <= 0f)) return false
         val color = style.pressEffectColor?.toArgb() ?: return false
-        if (glyph != null && !isSingleGrapheme(glyph)) return false
+        if (glyph != null && !useIconFont && !isSingleGrapheme(glyph)) return false
 
         val hadWave = overlay != KeytaoPressOverlay.WAVE && bursts.hasLiveWave(now)
         val burst = bursts.acquire(overlay, now, duration, seed)
@@ -740,6 +742,7 @@ internal class KeytaoPressFx(private val view: View) {
         burst.radius = dp(style.cornerRadius)
         burst.color = color
         burst.glyph = glyph
+        burst.useIconFont = useIconFont
         burst.barHeight = barHeight
         view.invalidate()
         return true
@@ -752,7 +755,7 @@ internal class KeytaoPressFx(private val view: View) {
         return iterator.next() == glyph.length
     }
 
-    fun drawPressFx(canvas: Canvas, typeface: Typeface) {
+    fun drawPressFx(canvas: Canvas, typeface: Typeface, iconTypeface: Typeface? = null) {
         if (bursts.count == 0) return
         val density = view.resources.displayMetrics.density
         if (overlayFontSource !== typeface) {
@@ -763,12 +766,17 @@ internal class KeytaoPressFx(private val view: View) {
                 Typeface.create(typeface, Typeface.NORMAL)
             }
         }
+        val baseTypeface = fxTextPaint.typeface
         fxTextPaint.textSize = 18f * density
         for (index in 0 until bursts.count) {
             val burst = bursts[index]
             val age = fxNow - burst.started
-            if (age >= 0L) drawBurst(canvas, burst, age, density)
+            if (age >= 0L) {
+                fxTextPaint.typeface = if (burst.useIconFont && iconTypeface != null) iconTypeface else baseTypeface
+                drawBurst(canvas, burst, age, density)
+            }
         }
+        fxTextPaint.typeface = baseTypeface
     }
 
     private fun drawBurst(canvas: Canvas, burst: KeytaoPressBursts.Burst, age: Long, density: Float) {

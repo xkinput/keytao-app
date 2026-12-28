@@ -1,6 +1,8 @@
 package ink.rea.keytao_app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -9,21 +11,98 @@ import java.nio.ByteOrder
 
 class KeytaoEditHintFontTest {
     @Test
-    fun editHintsUseIconFontWhileOtherHintsDoNot() {
-        for (hint in listOf("☑", "✂", "❐", "▣")) {
-            assertTrue("edit hint $hint should use icon font", KeytaoKeyboardView.usesIconFontForKeyHint(hint))
+    fun editHintsUseIconFontIncludingVariationSelectorsAndScissorsLookalikes() {
+        val editKey = KeySpec(label = "x", value = "x", longPress = KeyCommand.edit("cut"))
+        for ((raw, expected) in listOf(
+            "☑" to "\u2611",
+            "☑\ufe0f" to "\u2611",
+            "☑\ufe0e" to "\u2611",
+            "❐" to "\u2750",
+            "❐\ufe0f" to "\u2750",
+            "✂" to "\u2702",
+            "✂\ufe0f" to "\u2702",
+            "✂\ufe0e" to "\u2702",
+            "✁" to "\u2702",
+            "✄" to "\u2702",
+            "▣" to "\u25a3",
+            "▣\ufe0f" to "\u25a3",
+        )) {
+            assertTrue("edit hint $raw should use icon font", KeytaoKeyboardView.usesIconFontForKeyHint(raw))
+            assertEquals(expected, KeytaoEditIcons.resolveHintGlyph(raw, editKey))
+            assertEquals(expected, KeytaoEditIcons.resolveSlotGlyph(raw, editKey))
         }
-        for (hint in listOf("#", "1", "@", "全选", "", null)) {
+        for (hint in listOf("#", "1", "@", "全选", "复制", "剪切", "粘贴", "", null)) {
             assertFalse("plain hint $hint should not use icon font", KeytaoKeyboardView.usesIconFontForKeyHint(hint))
+            assertNull(KeytaoEditIcons.resolveHintGlyph(hint, editKey))
         }
     }
 
     @Test
-    fun bundledIconFontMapsAllEditHintCodepoints() {
+    fun nonEditKeysAndEmojiOrSymbolEntriesStayInSystemFont() {
+        val emojiCut = KeySpec(label = "✂️", value = "✂️", action = KeyCommand.directInput("✂️"))
+        val symbolCheck = KeySpec(label = "☑", value = "☑", action = KeyCommand.directInput("☑"))
+        val symbolCopy = KeySpec(label = "❐", value = "❐", action = KeyCommand.directInput("❐"))
+
+        assertNull(KeytaoEditIcons.resolveHintGlyph("✂️", emojiCut))
+        assertNull(KeytaoEditIcons.resolveLabelGlyph("✂️", emojiCut.action))
+        assertNull(KeytaoEditIcons.resolvePreviewGlyph("✂️", emojiCut.action))
+        assertNull(KeytaoEditIcons.resolveAlternateGlyph("✂️", emojiCut.action))
+        assertNull(KeytaoEditIcons.resolvePressFxGlyph("✂️", emojiCut.action))
+        assertNull(KeytaoEditIcons.resolveLabelGlyph("☑", symbolCheck.action))
+        assertNull(KeytaoEditIcons.resolveLabelGlyph("❐", symbolCopy.action))
+    }
+
+    @Test
+    fun allDrawPathsResolveEditIconsAndKeepWordsAsText() {
+        val cutCmd = KeyCommand.edit("cut")
+        val copyCmd = KeyCommand.edit("copy")
+        val selectAllCmd = KeyCommand.edit("selectAll")
+        val pasteCmd = KeyCommand.edit("paste")
+
+        assertEquals("\u2702", KeytaoEditIcons.resolveLabelGlyph("✂\ufe0f", cutCmd))
+        assertEquals("\u2702", KeytaoEditIcons.resolvePreviewGlyph("✂\ufe0f", cutCmd))
+        assertEquals("\u2702", KeytaoEditIcons.resolveAlternateGlyph("✄", cutCmd))
+        assertEquals("\u2702", KeytaoEditIcons.resolvePressFxGlyph("✂\ufe0f", cutCmd))
+        assertEquals("\u2750", KeytaoEditIcons.resolvePreviewGlyph("❐", copyCmd))
+        assertEquals("\u2611", KeytaoEditIcons.resolveAlternateGlyph("☑\ufe0f", selectAllCmd))
+        assertEquals("\u25a3", KeytaoEditIcons.resolveLabelGlyph("▣", pasteCmd))
+
+        // Rule 4: words stay words in popups and edit layer keys.
+        assertNull(KeytaoEditIcons.resolveAlternateGlyph("全选", selectAllCmd))
+        assertNull(KeytaoEditIcons.resolveAlternateGlyph("复制", copyCmd))
+        assertNull(KeytaoEditIcons.resolveAlternateGlyph("剪切", cutCmd))
+        assertNull(KeytaoEditIcons.resolveAlternateGlyph("粘贴", pasteCmd))
+        assertNull(KeytaoEditIcons.resolveLabelGlyph("全选", selectAllCmd))
+    }
+
+    @Test
+    fun toolbarEditActionsUseIconsUnlessButtonHasOwnLabel() {
+        assertEquals(KeytaoToolbarEditIcon.SELECT_ALL, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("selectAll"), ""))
+        assertEquals(KeytaoToolbarEditIcon.SELECT_ALL, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("selectAll"), "全选"))
+        assertEquals(KeytaoToolbarEditIcon.COPY, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("copy"), "复制"))
+        assertEquals(KeytaoToolbarEditIcon.CUT, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("cut"), "剪切"))
+        assertEquals(KeytaoToolbarEditIcon.PASTE, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("paste"), "粘贴"))
+        assertEquals(KeytaoToolbarEditIcon.UNDO, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("undo"), "撤销"))
+        assertEquals(KeytaoToolbarEditIcon.REDO, KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("redo"), "重做"))
+
+        // Paste in toolbar uses clipboard-text (U+F089), distinct from clipboard panel (U+EA6F).
+        assertEquals("\uf089", KeytaoToolbarEditIcon.PASTE.glyph)
+        assertEquals("\ueb77", KeytaoToolbarEditIcon.UNDO.glyph)
+        assertEquals("\ueb78", KeytaoToolbarEditIcon.REDO.glyph)
+
+        // Custom user labels stay text, and other edit actions keep their words.
+        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("paste"), "粘"))
+        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("undo"), "撤"))
+        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("forwardDelete"), "向后删"))
+        assertNull(KeytaoEditIcons.toolbarIconForEditCommand(KeyCommand.edit("lineStart"), "行首"))
+    }
+
+    @Test
+    fun bundledIconFontMapsAllEditAndToolbarGlyphCodepoints() {
         val fontFile = File("src/main/res/font/keytao_icons.ttf")
         assertTrue("bundled keytao_icons.ttf exists", fontFile.isFile)
         val mapped = parseUnicodeCmapCodepoints(fontFile.readBytes())
-        for (cp in intArrayOf(0x2611, 0x2702, 0x2750, 0x25A3)) {
+        for (cp in intArrayOf(0x2611, 0x2702, 0x2750, 0x25A3, 0xF089, 0xEB77, 0xEB78)) {
             assertTrue(
                 "keytao_icons.ttf should map U+${cp.toString(16).uppercase()}",
                 cp in mapped,
