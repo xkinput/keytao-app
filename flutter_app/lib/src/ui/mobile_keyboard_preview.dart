@@ -293,6 +293,124 @@ MobileKeyboardRowMetrics computeMobileKeyboardRowMetrics({
   );
 }
 
+/// Geometry for a tabbed emoji or symbol page (Section D).
+@immutable
+class MobileTabbedPageMetrics {
+  const MobileTabbedPageMetrics({
+    required this.headerTop,
+    required this.headerHeight,
+    required this.bodyTop,
+    required this.bodyHeight,
+    required this.footerTop,
+    required this.footerHeight,
+    required this.verticalGap,
+    required this.outerInset,
+    required this.horizontalGap,
+    required this.columns,
+    required this.cellHeight,
+  });
+
+  final double headerTop;
+  final double headerHeight;
+  final double bodyTop;
+  final double bodyHeight;
+  final double footerTop;
+  final double footerHeight;
+  final double verticalGap;
+  final double outerInset;
+  final double horizontalGap;
+  final int columns;
+  final double cellHeight;
+}
+
+/// Computes header, scrollable body, footer, and grid columns for a tabbed
+/// emoji or symbol page (Section D).
+MobileTabbedPageMetrics computeMobileTabbedPageMetrics({
+  required double totalHeight,
+  required double width,
+  required double barHeight,
+  required double configuredGap,
+  required double outerInset,
+  required double horizontalGap,
+  required bool wideCells,
+}) {
+  final safeGap = math.max(0.0, configuredGap);
+  final safeInset = math.max(0.0, outerInset);
+  final bodyWidth = math.max(1.0, width - 2 * safeInset);
+  final safeHG = math.min(
+    math.max(0.0, horizontalGap),
+    bodyWidth / 10.0,
+  );
+
+  final maxBarInset = math.max(0.0, (barHeight - 30.0) / 2.0);
+  final minBarInset = math.min(4.0, maxBarInset);
+  var headerTop = safeGap.clamp(minBarInset, maxBarInset);
+  var headerHeight = math.max(30.0, barHeight - 2 * headerTop);
+  var footerHeight = 44.0;
+  var topBodyGap = math.max(safeGap, headerTop);
+  var bottomBodyGap = safeGap;
+  var footerBottomGap = safeGap;
+
+  double availableBody() =>
+      totalHeight -
+      headerTop -
+      headerHeight -
+      topBodyGap -
+      bottomBodyGap -
+      footerHeight -
+      footerBottomGap;
+
+  const minBody = 42.0;
+  var deficit = minBody - availableBody();
+  if (deficit > 0) {
+    final cutFooter = math.min(deficit, math.max(0.0, footerHeight - 36.0));
+    footerHeight -= cutFooter;
+    deficit -= cutFooter;
+  }
+  if (deficit > 0) {
+    final cutHeader = math.min(deficit, math.max(0.0, headerHeight - 30.0));
+    headerHeight -= cutHeader;
+    deficit -= cutHeader;
+  }
+  if (deficit > 0) {
+    final minGap = math.min(2.0, safeGap);
+    final gapSum = headerTop + topBodyGap + bottomBodyGap + footerBottomGap;
+    final minSum = minGap * 4;
+    if (gapSum > minSum) {
+      final cut = math.min(deficit, gapSum - minSum);
+      final scale = (gapSum - cut) / gapSum;
+      headerTop *= scale;
+      topBodyGap *= scale;
+      bottomBodyGap *= scale;
+      footerBottomGap *= scale;
+    }
+  }
+
+  final bodyTop = headerTop + headerHeight + topBodyGap;
+  final footerTop = math.max(
+    bodyTop,
+    totalHeight - footerBottomGap - footerHeight,
+  );
+  final bodyHeight = math.max(0.0, footerTop - bottomBodyGap - bodyTop);
+  final columns = wideCells
+      ? math.max(4, (bodyWidth / 112.0).floor())
+      : math.max(8, (bodyWidth / 56.0).floor());
+
+  return MobileTabbedPageMetrics(
+    headerTop: headerTop,
+    headerHeight: headerHeight,
+    bodyTop: bodyTop,
+    bodyHeight: bodyHeight,
+    footerTop: footerTop,
+    footerHeight: footerHeight,
+    verticalGap: safeGap,
+    outerInset: safeInset,
+    horizontalGap: safeHG,
+    columns: columns,
+    cellHeight: 42.0,
+  );
+}
+
 class MobileKeyboardPreview extends StatelessWidget {
   const MobileKeyboardPreview({
     super.key,
@@ -315,6 +433,8 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.selectedKey,
     this.selectedKeyColor,
     this.onKeyTap,
+    this.onLayerTap,
+    this.recentEntries = const [],
     this.mnemonicHintsOverride,
     this.fontFamily,
     this.highlightPath,
@@ -345,6 +465,8 @@ class MobileKeyboardPreview extends StatelessWidget {
   final (int, int)? selectedKey;
   final Color? selectedKeyColor;
   final void Function(int row, int col)? onKeyTap;
+  final ValueChanged<String>? onLayerTap;
+  final List<String> recentEntries;
   final bool? mnemonicHintsOverride;
   final String? fontFamily;
   final String? highlightPath;
@@ -699,7 +821,16 @@ class MobileKeyboardPreview extends StatelessWidget {
     final barItemHeight = rowMetrics.barItemHeight(configuredBarHeight);
     final height = barHeight + configuredHeight;
     final fadeStart = barHeight + rowStart + keyHeight + verticalGap;
-    final showFull = mobilePreview || editorPreview || fullHeight;
+    final path = highlightPath ?? '';
+    const candidatePath = 'mobile.candidateBar.';
+    final candidateField = path.startsWith(candidatePath)
+        ? path.substring(candidatePath.length)
+        : null;
+    final tabbedPage = candidateField == 'expandedBackground'
+        ? null
+        : _extractTabbedSymbolPage(layerName, letterRows, layout, asciiMode);
+    final showFull =
+        mobilePreview || editorPreview || fullHeight || tabbedPage != null;
     final visibleHeight = showFull
         ? height
         : math.min(height, fadeStart + keyHeight);
@@ -718,7 +849,6 @@ class MobileKeyboardPreview extends StatelessWidget {
     final referenceUnitWidth =
         (maximumRowWidth - horizontalGap * (referenceRow.length - 1)) /
         rowWeight(referenceRow);
-    final path = highlightPath ?? '';
     final stateSample = letterRows
         .expand((row) => row)
         .where(
@@ -733,12 +863,8 @@ class MobileKeyboardPreview extends StatelessWidget {
     final groupOpacity =
         (keyboard['backgroundOpacity'] as num?)?.toDouble() ?? 1.0;
     const toolbarPath = 'mobile.keyboard.toolbar.';
-    const candidatePath = 'mobile.candidateBar.';
     final toolbarField = path.startsWith(toolbarPath)
         ? path.substring(toolbarPath.length)
-        : null;
-    final candidateField = path.startsWith(candidatePath)
-        ? path.substring(candidatePath.length)
         : null;
     final fxActive =
         (onEditField != null || pressFxDemoNonce > 0) &&
@@ -1992,6 +2118,528 @@ class MobileKeyboardPreview extends StatelessWidget {
       candidateBar,
       'selectedBackground',
     );
+    Widget buildTabbedPageSurface(_TabbedSymbolPageData page) {
+      final metrics = computeMobileTabbedPageMetrics(
+        totalHeight: height,
+        width: width,
+        barHeight: configuredBarHeight,
+        configuredGap: gapFloor,
+        outerInset: outerInset,
+        horizontalGap: requestedGap,
+        wideCells: page.wideCells,
+      );
+      final bodyWidth = math.max(1.0, width - 2 * metrics.outerInset);
+      final characterStyle = {
+        ...baseKey,
+        ...types['character'] as Map<String, dynamic>,
+      };
+      final functionStyle = {
+        ...baseKey,
+        ...types['function'] as Map<String, dynamic>,
+      };
+      final spaceStyle = {
+        ...functionStyle,
+        ...types['space'] as Map<String, dynamic>,
+      };
+      final backspaceStyle = {
+        ...functionStyle,
+        ...types['backspace'] as Map<String, dynamic>,
+      };
+      final enterStyle = {
+        ...functionStyle,
+        ...types['enter'] as Map<String, dynamic>,
+      };
+      final toolbarFg = _color(toolbar, 'foreground');
+      final mutedFg = _color(baseKey, 'hintForeground');
+      final selectedTabBg = _color(toolbar, 'selectedBackground');
+      final selectedTabGrad = themePreviewGradient(
+        toolbar,
+        'selectedBackground',
+      );
+      final selectedTabFg = _color(toolbar, 'selectedForeground');
+      final rawSep = candidateBar['separatorColor'] as Map<String, dynamic>?;
+      final separatorColor = rawSep != null
+          ? _rgbaColor(rawSep)
+          : mutedFg.withValues(alpha: 0.25);
+      final rawChipBg = _color(toolbar, 'buttonBackground');
+      final funcBg = _color(functionStyle, 'background');
+      final chipTrackColor = rawChipBg.a > 0
+          ? rawChipBg
+          : funcBg.a > 0
+          ? funcBg
+          : mutedFg.withValues(alpha: 0.16);
+
+      Widget footerButton({
+        required double buttonWidth,
+        required Map<String, dynamic> style,
+        String? label,
+        IconData? icon,
+        double fontSize = 15,
+        String? semanticsLabel,
+        VoidCallback? onTap,
+      }) {
+        final fontScale = _metric(style, 'fontScale');
+        final stops = style['backgroundGradient'];
+        final grad =
+            glassHighlight == null &&
+                stops is List &&
+                stops.length >= 2 &&
+                stops.length <= 3
+            ? themePreviewGradient(style)
+            : null;
+        final bgColor = _color(style, 'background');
+        final fgColor = _color(style, 'foreground');
+        final borderColor = _color(style, 'borderColor');
+        final borderWidth = _metric(style, 'borderWidth');
+        final cornerRadius = _metric(style, 'cornerRadius');
+        final child = Container(
+          width: buttonWidth,
+          height: metrics.footerHeight,
+          alignment: Alignment.center,
+          decoration: _KeySurfaceDecoration(
+            color: grad == null ? bgColor : null,
+            gradient: grad ?? glassHighlight,
+            borderRadius: BorderRadius.circular(cornerRadius),
+            border: Border.all(
+              color: borderColor,
+              width: borderWidth,
+              style: borderWidth > 0 ? BorderStyle.solid : BorderStyle.none,
+            ),
+            shadows: _keyShadows(style),
+          ),
+          child: icon != null
+              ? Icon(icon, size: 22 * fontScale, color: fgColor)
+              : FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Text(
+                      label ?? '',
+                      textScaler: TextScaler.noScaling,
+                      style: textStyle(
+                        fontSize * fontScale,
+                        fgColor,
+                        _weight(style['fontWeight']),
+                      ),
+                    ),
+                  ),
+                ),
+        );
+        final semantic = Semantics(
+          button: true,
+          label: semanticsLabel ?? label,
+          child: child,
+        );
+        if (onTap == null) return semantic;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: semantic,
+        );
+      }
+
+      Widget buildPageSegment(double segWidth) {
+        final activeBg = _color(characterStyle, 'background');
+        final stops = characterStyle['backgroundGradient'];
+        final activeGrad =
+            glassHighlight == null &&
+                stops is List &&
+                stops.length >= 2 &&
+                stops.length <= 3
+            ? themePreviewGradient(characterStyle)
+            : null;
+        final activeFg = _color(characterStyle, 'foreground');
+        final activeShadows = _keyShadows(characterStyle);
+        Widget side(String text, bool selected, String? target) {
+          final box = Container(
+            alignment: Alignment.center,
+            decoration: selected
+                ? _KeySurfaceDecoration(
+                    color: activeGrad == null ? activeBg : null,
+                    gradient: activeGrad ?? glassHighlight,
+                    borderRadius: BorderRadius.circular(7),
+                    shadows: activeShadows,
+                  )
+                : null,
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textScaler: TextScaler.noScaling,
+              style: textStyle(
+                13,
+                selected ? activeFg : mutedFg,
+                selected ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          );
+          final semantic = Semantics(
+            button: true,
+            selected: selected,
+            label: text,
+            child: box,
+          );
+          if (onLayerTap == null || target == null || selected) {
+            return Expanded(child: semantic);
+          }
+          return Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onLayerTap!(target),
+              child: semantic,
+            ),
+          );
+        }
+
+        return Container(
+          key: const ValueKey('mobile-tabbed-segment'),
+          width: segWidth,
+          height: metrics.footerHeight,
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: chipTrackColor,
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Row(
+            spacing: 2,
+            children: [
+              side('表情', page.isEmojiPage, page.firstEmojiLayer),
+              side('符号', !page.isEmojiPage, page.firstSymbolLayer),
+            ],
+          ),
+        );
+      }
+
+      Widget buildCellGrid({
+        required List<({String text, int? row, int? col})> items,
+        required int columns,
+        required bool wideCells,
+        required bool isEmoji,
+        required String keyPrefix,
+      }) {
+        final cellWidth = bodyWidth / columns;
+        final fontSize = wideCells
+            ? 14.0
+            : (isEmoji ? 26.0 : 21.0);
+        final cellFg = _color(characterStyle, 'foreground');
+        final cellWeight = _weight(characterStyle['fontWeight']);
+        final pressedBg = _color(characterStyle, 'pressedBackground');
+        final rowCount = (items.length / columns).ceil();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var r = 0; r < rowCount; r++)
+              SizedBox(
+                height: metrics.cellHeight,
+                child: Row(
+                  children: [
+                    for (var c = 0; c < columns; c++)
+                      () {
+                        final idx = r * columns + c;
+                        if (idx >= items.length) {
+                          return SizedBox(
+                            width: cellWidth,
+                            height: metrics.cellHeight,
+                          );
+                        }
+                        final item = items[idx];
+                        final isSelected =
+                            selectedKey != null &&
+                            item.row != null &&
+                            item.col != null &&
+                            selectedKey!.$1 == item.row &&
+                            selectedKey!.$2 == item.col;
+                        Widget cell = Container(
+                          key: ValueKey('$keyPrefix-$idx'),
+                          width: cellWidth,
+                          height: metrics.cellHeight,
+                          alignment: Alignment.center,
+                          padding: wideCells
+                              ? const EdgeInsets.symmetric(horizontal: 3)
+                              : EdgeInsets.zero,
+                          decoration: isSelected
+                              ? BoxDecoration(
+                                  color: pressedBg.withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(8),
+                                )
+                              : null,
+                          child: Text(
+                            item.text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textScaler: TextScaler.noScaling,
+                            style: textStyle(fontSize, cellFg, cellWeight),
+                          ),
+                        );
+                        if (isSelected) {
+                          cell = CustomPaint(
+                            foregroundPainter: _SelectedKeyRingPainter(
+                              color:
+                                  selectedKeyColor ?? const Color(0xFF0A84FF),
+                              radius: 8,
+                            ),
+                            child: cell,
+                          );
+                        }
+                        cell = Semantics(
+                          button: true,
+                          label: item.text,
+                          child: cell,
+                        );
+                        if (onKeyTap != null &&
+                            item.row != null &&
+                            item.col != null) {
+                          return GestureDetector(
+                            key: ValueKey(
+                              'keyboard-editable-key-${item.row}-${item.col}',
+                            ),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => onKeyTap!(item.row!, item.col!),
+                            child: cell,
+                          );
+                        }
+                        return cell;
+                      }(),
+                  ],
+                ),
+              ),
+          ],
+        );
+      }
+
+      final activeTabIndex = page.tabs.indexWhere((t) => t.target == layerName);
+      final resolvedActiveTab = activeTabIndex >= 0 ? activeTabIndex : 0;
+      final recentCols = math.max(8, (bodyWidth / 56.0).floor());
+      final cappedRecent = recentEntries.take(recentCols * 2).toList();
+
+      final footerItemCount = page.showPageSegment ? 6 : 5;
+      final footerUnit =
+          (bodyWidth - metrics.horizontalGap * (footerItemCount - 1)) / 10.2;
+
+      return SizedBox(
+        key: const ValueKey('mobile-tabbed-page'),
+        width: width,
+        height: height,
+        child: Stack(
+          children: [
+            // Header: back · scrollable tabs · search
+            Positioned(
+              key: const ValueKey('mobile-tabbed-header'),
+              left: metrics.outerInset,
+              right: metrics.outerInset,
+              top: metrics.headerTop,
+              height: metrics.headerHeight,
+              child: Row(
+                children: [
+                  Semantics(
+                    button: true,
+                    label: '返回',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onLayerTap == null
+                          ? null
+                          : () => onLayerTap!('letters'),
+                      child: SizedBox.square(
+                        dimension: metrics.headerHeight,
+                        child: Center(
+                          child: Icon(
+                            AppIcons.chevronLeft,
+                            size: 20,
+                            color: toolbarFg,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      key: const ValueKey('mobile-tabbed-tabs'),
+                      primary: false,
+                      scrollDirection: Axis.horizontal,
+                      physics: const ClampingScrollPhysics(),
+                      child: Row(
+                        spacing: 2,
+                        children: [
+                          for (var i = 0; i < page.tabs.length; i++)
+                            () {
+                              final tab = page.tabs[i];
+                              final active = i == resolvedActiveTab;
+                              final pill = Container(
+                                key: ValueKey('mobile-tabbed-tab-${tab.target}'),
+                                height: metrics.headerHeight,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                ),
+                                alignment: Alignment.center,
+                                decoration: active
+                                    ? BoxDecoration(
+                                        color: selectedTabGrad == null
+                                            ? selectedTabBg
+                                            : null,
+                                        gradient: selectedTabGrad,
+                                        borderRadius: BorderRadius.circular(9),
+                                      )
+                                    : null,
+                                child: Text(
+                                  tab.label,
+                                  textScaler: TextScaler.noScaling,
+                                  style: textStyle(
+                                    14,
+                                    active ? selectedTabFg : mutedFg,
+                                    active ? FontWeight.w600 : FontWeight.w400,
+                                  ),
+                                ),
+                              );
+                              final semantic = Semantics(
+                                button: true,
+                                selected: active,
+                                label: tab.label,
+                                child: pill,
+                              );
+                              if (onLayerTap == null) return semantic;
+                              return GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => onLayerTap!(tab.target),
+                                child: semantic,
+                              );
+                            }(),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Semantics(
+                    button: true,
+                    label: '搜索',
+                    child: SizedBox.square(
+                      dimension: metrics.headerHeight,
+                      child: Center(
+                        child: Icon(
+                          AppIcons.search,
+                          size: 20,
+                          color: toolbarFg,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            // Body: optional recent section + tab grid
+            Positioned(
+              key: const ValueKey('mobile-tabbed-body'),
+              left: metrics.outerInset,
+              right: metrics.outerInset,
+              top: metrics.bodyTop,
+              height: metrics.bodyHeight,
+              child: SingleChildScrollView(
+                key: ValueKey(('mobile-tabbed-scroll', layout?['id'], layerName)),
+                primary: false,
+                physics: const ClampingScrollPhysics(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (cappedRecent.isNotEmpty) ...[
+                      Container(
+                        key: const ValueKey('mobile-tabbed-recent-label'),
+                        height: 20,
+                        alignment: Alignment.centerLeft,
+                        padding: const EdgeInsets.only(left: 4, top: 2),
+                        child: Text(
+                          '最近',
+                          textScaler: TextScaler.noScaling,
+                          style: textStyle(12, mutedFg, FontWeight.w400),
+                        ),
+                      ),
+                      buildCellGrid(
+                        items: [
+                          for (final text in cappedRecent)
+                            (text: text, row: null, col: null),
+                        ],
+                        columns: recentCols,
+                        wideCells: false,
+                        isEmoji: page.isEmojiPage,
+                        keyPrefix: 'mobile-tabbed-recent',
+                      ),
+                      Container(
+                        key: const ValueKey('mobile-tabbed-recent-divider'),
+                        height: 1,
+                        margin: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 4,
+                        ),
+                        color: separatorColor,
+                      ),
+                    ],
+                    buildCellGrid(
+                      items: [
+                        for (final entry in page.entries)
+                          (text: entry.text, row: entry.row, col: entry.col),
+                      ],
+                      columns: metrics.columns,
+                      wideCells: page.wideCells,
+                      isEmoji: page.isEmojiPage,
+                      keyPrefix: 'mobile-tabbed-cell',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            // Footer: ABC · 123 · [表情 | 符号] · 空格 · ⌫ · ↵
+            Positioned(
+              key: const ValueKey('mobile-tabbed-footer'),
+              left: metrics.outerInset,
+              right: metrics.outerInset,
+              top: metrics.footerTop,
+              height: metrics.footerHeight,
+              child: Row(
+                spacing: metrics.horizontalGap,
+                children: [
+                  footerButton(
+                    buttonWidth: footerUnit * 1.15,
+                    style: functionStyle,
+                    label: 'ABC',
+                    onTap: onLayerTap == null
+                        ? null
+                        : () => onLayerTap!('letters'),
+                  ),
+                  footerButton(
+                    buttonWidth: footerUnit * 1.15,
+                    style: functionStyle,
+                    label: '123',
+                    onTap: onLayerTap == null
+                        ? null
+                        : () => onLayerTap!('numbers'),
+                  ),
+                  if (page.showPageSegment)
+                    buildPageSegment(footerUnit * 2.3),
+                  footerButton(
+                    buttonWidth: footerUnit * (page.showPageSegment ? 3.2 : 5.5),
+                    style: spaceStyle,
+                    label: '空格',
+                    fontSize: 14,
+                  ),
+                  footerButton(
+                    buttonWidth: footerUnit * 1.15,
+                    style: backspaceStyle,
+                    icon: AppIcons.backspace,
+                    semanticsLabel: '退格',
+                  ),
+                  footerButton(
+                    buttonWidth: footerUnit * 1.25,
+                    style: enterStyle,
+                    icon: AppIcons.cornerDownLeft,
+                    semanticsLabel: '回车',
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final background = _color(keyboard, 'background');
     final image = themePreviewImage(
       userRoot,
@@ -2022,8 +2670,10 @@ class MobileKeyboardPreview extends StatelessWidget {
                 path == 'mobile.keyboard.backgroundOpacity',
           ),
         ),
-        child: Column(
-          children: [
+        child: (tabbedPage != null
+            ? buildTabbedPageSurface(tabbedPage)
+            : Column(
+                children: [
             if (showToolbar &&
                 candidateField != 'expandedBackground' &&
                 (showCandidates || candidateField != null))
@@ -2467,7 +3117,7 @@ class MobileKeyboardPreview extends StatelessWidget {
             else
               buildRowsSurface(),
           ],
-        ).withPressFx(fxActive).withKeyboardTexture(texture).withThemeBackground(image),
+        )).withPressFx(fxActive).withKeyboardTexture(texture).withThemeBackground(image),
       ),
       'mobile.keyboard.background',
       '键盘背景',
@@ -2516,7 +3166,8 @@ class MobileKeyboardPreview extends StatelessWidget {
         child: content,
       );
     }
-    final interactive = onEditField != null || onKeyTap != null;
+    final interactive =
+        onEditField != null || onKeyTap != null || onLayerTap != null;
     return Semantics(
       container: true,
       label: 'KeyTao 键盘预览，$schemeName${interactive ? '' : '，静态展示'}',
@@ -2685,6 +3336,148 @@ class _PreviewMnemonic {
   bool get hasText => topText != null || bottomLines.isNotEmpty;
 }
 
+class _TabbedSymbolPageData {
+  const _TabbedSymbolPageData({
+    required this.isEmojiPage,
+    required this.tabs,
+    required this.entries,
+    required this.wideCells,
+    required this.showPageSegment,
+    required this.firstEmojiLayer,
+    required this.firstSymbolLayer,
+  });
+
+  final bool isEmojiPage;
+  final List<({String label, String target})> tabs;
+  final List<({String text, int row, int col})> entries;
+  final bool wideCells;
+  final bool showPageSegment;
+  final String? firstEmojiLayer;
+  final String? firstSymbolLayer;
+}
+
+_TabbedSymbolPageData? _extractTabbedSymbolPage(
+  String layerName,
+  List<List<_PreviewKey>> rows,
+  Map<String, dynamic>? layout,
+  bool asciiMode,
+) {
+  if (layerName != 'symbols' && !layerName.startsWith('symbols_')) {
+    return null;
+  }
+  if (rows.length < 2) return null;
+  final firstRow = rows.first;
+  final nonEmptyFirst = firstRow
+      .where((k) => k.label.isNotEmpty || (k.value?.isNotEmpty ?? false))
+      .toList();
+  if (nonEmptyFirst.isEmpty) return null;
+  final isTabRow =
+      nonEmptyFirst.every(
+        (k) =>
+            k.action == 'keyboardMode' &&
+            (k.actionValue?.isNotEmpty ?? false),
+      ) &&
+      nonEmptyFirst.any(
+        (k) => !const {'letters', 'numbers', 'back'}.contains(k.actionValue),
+      );
+  if (!isTabRow) return null;
+
+  final isEmojiPage = layerName.startsWith('symbols_emoji');
+  final tabs = <({String label, String target})>[];
+  for (final spec in nonEmptyFirst) {
+    final target = spec.actionValue ?? '';
+    final label = spec.label.trim();
+    if (label.isEmpty || target.isEmpty) continue;
+    if (isEmojiPage &&
+        (target == 'symbols_emoji_recent' ||
+            target.endsWith('_recent') ||
+            label == '最近')) {
+      continue;
+    }
+    if (isEmojiPage) {
+      if (!target.startsWith('symbols_emoji')) continue;
+    } else {
+      if (target == 'emoji:last' ||
+          target.startsWith('symbols_emoji') ||
+          target == 'letters' ||
+          target == 'numbers') {
+        continue;
+      }
+    }
+    tabs.add((label: label, target: target));
+  }
+  if (tabs.isEmpty) return null;
+
+  final lastRow = rows.last;
+  final nonEmptyLast = lastRow
+      .where((k) => k.label.isNotEmpty || (k.value?.isNotEmpty ?? false))
+      .toList();
+  final hasFooterRow =
+      nonEmptyLast.isNotEmpty &&
+      nonEmptyLast.every(
+        (k) => const {
+          'keyboardMode',
+          'space',
+          'backspace',
+          'enter',
+          'mode',
+        }.contains(k.action),
+      );
+  final bodyEnd = hasFooterRow ? rows.length - 1 : rows.length;
+  final entries = <({String text, int row, int col})>[];
+  for (var r = 1; r < bodyEnd; r++) {
+    final row = rows[r];
+    for (var c = 0; c < row.length; c++) {
+      final spec = row[c];
+      if (spec.action != null &&
+          !const {'input', 'directInput', 'rimeInput'}.contains(spec.action)) {
+        continue;
+      }
+      final display = asciiMode && spec.asciiLabel != null
+          ? spec.asciiLabel!
+          : spec.label.isNotEmpty
+          ? spec.label
+          : (spec.value ?? '');
+      if (display.isEmpty) continue;
+      entries.add((text: display, row: r, col: c));
+    }
+  }
+
+  final wideCells =
+      layerName == 'symbols_kaomoji' ||
+      entries.any((e) => e.text.characters.length > 3);
+
+  final rawLayers = (layout?['layers'] as Map<String, dynamic>?) ?? const {};
+  final emojiLayers = rawLayers.keys
+      .where((name) => name.startsWith('symbols_emoji') && !name.endsWith('_recent'))
+      .toList();
+  final hasSymbolRows =
+      layout?['symbolRows'] is List && (layout!['symbolRows'] as List).isNotEmpty;
+  final otherSymbolLayers = rawLayers.keys
+      .where((name) => name.startsWith('symbols_') && !name.startsWith('symbols_emoji'))
+      .toList();
+  final firstEmojiLayer = isEmojiPage
+      ? layerName
+      : (emojiLayers.isNotEmpty ? emojiLayers.first : null);
+  final firstSymbolLayer = !isEmojiPage
+      ? layerName
+      : (hasSymbolRows
+            ? 'symbols'
+            : (otherSymbolLayers.isNotEmpty ? otherSymbolLayers.first : null));
+  final showPageSegment =
+      firstEmojiLayer != null && firstSymbolLayer != null;
+
+  return _TabbedSymbolPageData(
+    isEmojiPage: isEmojiPage,
+    tabs: tabs,
+    entries: entries,
+    wideCells: wideCells,
+    showPageSegment: showPageSegment,
+    firstEmojiLayer: firstEmojiLayer,
+    firstSymbolLayer: firstSymbolLayer,
+  );
+}
+
 class _PreviewKey {
   const _PreviewKey(
     this.label, {
@@ -2694,6 +3487,7 @@ class _PreviewKey {
     this.hint,
     this.bottomHint,
     this.action,
+    this.actionValue,
     this.asciiAction,
     this.icon,
     this.hasLongPressBinding = false,
@@ -2723,6 +3517,7 @@ class _PreviewKey {
         ? key['bottomHint'] as String
         : null,
     action: (key['action'] as Map<String, dynamic>?)?['type'] as String?,
+    actionValue: (key['action'] as Map<String, dynamic>?)?['value'] as String?,
     asciiAction:
         (key['asciiAction'] as Map<String, dynamic>?)?['type'] as String?,
     icon: key['icon'] as String?,
@@ -2762,6 +3557,7 @@ class _PreviewKey {
   final String? hint;
   final String? bottomHint;
   final String? action;
+  final String? actionValue;
   final String? asciiAction;
   final String? icon;
   final bool hasLongPressBinding;

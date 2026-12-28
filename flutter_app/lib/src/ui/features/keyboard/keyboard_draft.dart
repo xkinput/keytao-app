@@ -147,9 +147,81 @@ class KeyboardDraft {
 
   // -------------------------------------------------------------- selection
 
+  /// Whether [layer] is drawn with the Section D tabbed emoji/symbol page
+  /// layout (first row tabs, optional last row footer).
+  static bool isTabbedSymbolLayer(String layer, List<KeyRow> rows) {
+    if (layer != 'symbols' && !layer.startsWith('symbols_')) return false;
+    if (rows.length < 2) return false;
+    final nonEmpty = rows.first.where(
+      (k) =>
+          ((k['label'] as String?)?.isNotEmpty ?? false) ||
+          ((k['value'] as String?)?.isNotEmpty ?? false),
+    );
+    if (nonEmpty.isEmpty) return false;
+    bool isTabKey(Map<String, dynamic> k) {
+      final action = k['action'];
+      return action is Map &&
+          action['type'] == 'keyboardMode' &&
+          (action['value'] as String?)?.isNotEmpty == true;
+    }
+
+    return nonEmpty.every(isTabKey) &&
+        nonEmpty.any(
+          (k) => !const {
+            'letters',
+            'numbers',
+            'back',
+          }.contains((k['action'] as Map)['value']),
+        );
+  }
+
   void _selectFirst() {
     final rows = this.rows;
-    _selected = rows.isNotEmpty && rows.first.isNotEmpty ? (0, 0) : null;
+    if (rows.isEmpty) {
+      _selected = null;
+      return;
+    }
+    if (isTabbedSymbolLayer(_layer, rows)) {
+      final nonEmptyLast = rows.last.where(
+        (k) =>
+            ((k['label'] as String?)?.isNotEmpty ?? false) ||
+            ((k['value'] as String?)?.isNotEmpty ?? false),
+      );
+      final hasFooter =
+          nonEmptyLast.isNotEmpty &&
+          nonEmptyLast.every((k) {
+            final action = k['action'];
+            return action is Map &&
+                const {
+                  'keyboardMode',
+                  'space',
+                  'backspace',
+                  'enter',
+                  'mode',
+                }.contains(action['type']);
+          });
+      final bodyEnd = hasFooter ? rows.length - 1 : rows.length;
+      for (var r = 1; r < bodyEnd; r++) {
+        for (var c = 0; c < rows[r].length; c++) {
+          final k = rows[r][c];
+          final action = k['action'];
+          if (action is Map &&
+              !const {
+                'input',
+                'directInput',
+                'rimeInput',
+              }.contains(action['type'])) {
+            continue;
+          }
+          if (((k['label'] as String?)?.isNotEmpty ?? false) ||
+              ((k['value'] as String?)?.isNotEmpty ?? false)) {
+            _selected = (r, c);
+            return;
+          }
+        }
+      }
+    }
+    _selected = rows.first.isNotEmpty ? (0, 0) : null;
   }
 
   void select(int row, int column) => _selected = (row, column);
