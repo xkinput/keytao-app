@@ -5377,4 +5377,187 @@ pub(crate) mod tests {
         assert_eq!(refreshed["dark"]["modeHint"]["shadow"], true);
         assert!(!refresh_current_theme(&dir.theme()).unwrap());
     }
+
+    #[test]
+    fn font_weight_applies_to_candidate_and_keys_on_every_builtin_and_resets_exactly() {
+        let weights = [
+            ("light", crate::FontWeight::Light),
+            ("semibold", crate::FontWeight::SemiBold),
+            ("bold", crate::FontWeight::Bold),
+        ];
+        for &(id, yaml) in BUILT_IN_THEMES {
+            let base = if id == SYSTEM_THEME_ID {
+                material_you_source(crate::material_you::tests::SDK_PALETTE).unwrap()
+            } else {
+                parse_built_in_theme(id, yaml)
+            };
+            let before_light =
+                crate::resolved_theme_json(&resolve_theme_source(&base, EffectiveColorScheme::Light))
+                    .unwrap();
+            let before_dark =
+                crate::resolved_theme_json(&resolve_theme_source(&base, EffectiveColorScheme::Dark))
+                    .unwrap();
+
+            for (name, expected_weight) in weights {
+                let mut edited = base.clone();
+                for target in ["light", "dark"] {
+                    edited = crate::editor::edit_theme_source_field(
+                        &edited,
+                        target,
+                        "common.font.weight",
+                        Some(json!(name)),
+                    )
+                    .unwrap();
+                }
+                for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                    let resolved = resolve_theme_source(&edited, scheme);
+                    assert_eq!(
+                        resolved.font.weight, expected_weight,
+                        "{id} {scheme:?} candidate weight for {name}"
+                    );
+                    assert_eq!(
+                        resolved.mobile["keyboard"]["key"]["fontWeight"], name,
+                        "{id} {scheme:?} key weight for {name}"
+                    );
+                }
+                let mut reset = edited;
+                for target in ["light", "dark"] {
+                    reset = crate::editor::edit_theme_source_field(
+                        &reset,
+                        target,
+                        "common.font.weight",
+                        None,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    crate::resolved_theme_json(&resolve_theme_source(
+                        &reset,
+                        EffectiveColorScheme::Light
+                    ))
+                    .unwrap(),
+                    before_light,
+                    "{id} light look after weight reset"
+                );
+                assert_eq!(
+                    crate::resolved_theme_json(&resolve_theme_source(
+                        &reset,
+                        EffectiveColorScheme::Dark
+                    ))
+                    .unwrap(),
+                    before_dark,
+                    "{id} dark look after weight reset"
+                );
+            }
+        }
+
+        // End-to-end through update_theme_editor on disk: built-in forks on change,
+        // updates both appearances (candidate + mobile keys), and resets back to the theme's exact look.
+        let dir = TempDir::new();
+        for id in [MACOS_THEME_ID, WINDOWS_THEME_ID, GNOME_THEME_ID, BLANK_THEME_ID] {
+            apply_theme(&dir.theme(), id).unwrap();
+            let base = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+            let before = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark].map(|scheme| {
+                crate::resolved_theme_json(&resolve_theme_source(&base, scheme)).unwrap()
+            });
+            for target in ["light", "dark"] {
+                update_theme_editor(
+                    &dir.theme(),
+                    crate::editor::EditorPlatform::Windows,
+                    target,
+                    "common.font.weight",
+                    Some(json!("semibold")),
+                )
+                .unwrap();
+            }
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let drawn = crate::resolve_theme_from_paths_with_system_scheme(
+                    None,
+                    Some(&dir.theme()),
+                    scheme,
+                );
+                assert_eq!(drawn.font.weight, crate::FontWeight::SemiBold, "{id} {scheme:?}");
+                assert_eq!(
+                    drawn.mobile["keyboard"]["key"]["fontWeight"], "semibold",
+                    "{id} {scheme:?}"
+                );
+            }
+            for target in ["light", "dark"] {
+                update_theme_editor(
+                    &dir.theme(),
+                    crate::editor::EditorPlatform::Windows,
+                    target,
+                    "common.font.weight",
+                    None,
+                )
+                .unwrap();
+            }
+            let after_source = read_current_theme_source(&dir.theme()).unwrap().unwrap();
+            for (index, scheme) in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    crate::resolved_theme_json(&resolve_theme_source(&after_source, scheme))
+                        .unwrap(),
+                    before[index],
+                    "{id} disk reset {scheme:?}"
+                );
+            }
+        }
+
+        // An own theme keeps all its other values when changing and resetting weight.
+        let own = parse_source_value(json!({
+            "version": 3,
+            "meta": {"id": "my.weighted", "name": "Weighted", "appearance": "both"},
+            "common": {"accentColor": "#16A34A", "font": {"family": "PingFang SC", "weight": "light"}},
+            "pc": {"panel": {"paddingX": 18}},
+            "mobile": {"keyboard": {"key": {"fontWeight": "bold"}}},
+            "dark": {"pc": {"panel": {"paddingY": 14}}}
+        }))
+        .unwrap();
+        let before_own = [EffectiveColorScheme::Light, EffectiveColorScheme::Dark].map(|scheme| {
+            crate::resolved_theme_json(&resolve_theme_source(&own, scheme)).unwrap()
+        });
+        let mut weighted = own.clone();
+        for target in ["light", "dark"] {
+            weighted = crate::editor::edit_theme_source_field(
+                &weighted,
+                target,
+                "common.font.weight",
+                Some(json!("heavy")),
+            )
+            .unwrap();
+        }
+        for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+            let resolved = resolve_theme_source(&weighted, scheme);
+            assert_eq!(resolved.font.weight, crate::FontWeight::Heavy);
+            assert_eq!(resolved.mobile["keyboard"]["key"]["fontWeight"], "heavy");
+            assert_eq!(resolved.font.family.as_deref(), Some("PingFang SC"));
+            assert_eq!(resolved.panel.padding_x, 18.0);
+        }
+        assert_eq!(weighted.value["dark"]["pc"]["panel"]["paddingY"], 14.0);
+        let mut restored = weighted;
+        for target in ["light", "dark"] {
+            restored = crate::editor::edit_theme_source_field(
+                &restored,
+                target,
+                "common.font.weight",
+                None,
+            )
+            .unwrap();
+        }
+        for (index, scheme) in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                crate::resolved_theme_json(&resolve_theme_source(&restored, scheme)).unwrap(),
+                before_own[index]
+            );
+        }
+        assert_eq!(restored.value["common"]["accentColor"], "#16A34AFF");
+        assert_eq!(restored.value["pc"]["panel"]["paddingX"], 18.0);
+        assert_eq!(restored.value["dark"]["pc"]["panel"]["paddingY"], 14.0);
+    }
 }
