@@ -495,13 +495,22 @@ fn classify_switch(ids: &[&str], states: &[String], is_radio_group: bool) -> (St
     let second_off = strip_switch_marker(on, SWITCH_OFF_MARKERS);
     let second_on = strip_switch_marker(on, SWITCH_ON_MARKERS);
 
-    // (c) Reversed polarity (first state ON, second state OFF, or second state explicitly OFF):
+    // (c) Reversed polarity (first state explicitly ON, or second state explicitly OFF):
     // never turn into a toggle because ON would disable the feature.
+    // A single-char suffix `开`/`開` on a 2-char word like `展開` is a normal word unless
+    // paired with an explicit OFF marker or a known switch.
+    let standalone_first_on = first_on.is_some_and(|stem| {
+        !(stem.chars().count() == 1
+            && (off.trim().ends_with('开') || off.trim().ends_with('開')))
+    });
     let reversed = (first_on.is_some() && second_off.is_some())
         || (second_off.is_some() && first_off.is_none() && second_on.is_none())
         || (first_on.is_some()
-            && first_on == Some(on.trim())
-            && second_on.is_none());
+            && first_off.is_none()
+            && second_on.is_none()
+            && (known.is_some()
+                || first_on == Some(on.trim())
+                || standalone_first_on));
     if reversed {
         let title = if let Some((known_title, _)) = known {
             known_title.to_owned()
@@ -1314,12 +1323,16 @@ mod tests {
             ("字集".into(), false)
         );
 
-        // Regression (c): reversed ON/OFF states (first ON, second OFF) become choices with raw states.
+        // Regression (c): reversed ON/OFF states (first ON, second OFF, or first ON with unmarked second)
+        // become choices with raw states.
         for (opt, states, expected_title) in [
             ("emoji", ["开表情", "关表情"], "表情"),
+            ("emoji", ["开表情", "无表情"], "表情"),
             ("chaifen", ["拆分开", "拆分关"], "拆分提示"),
+            ("chaifen", ["拆分开", "隐藏"], "拆分提示"),
             ("english", ["英文开", "英文关"], "英文候选"),
             ("custom_tip", ["开提示", "关提示"], "提示"),
+            ("custom_on", ["开提示", "无"], "提示"),
             ("custom_en", ["Emoji ON", "Emoji OFF"], "Emoji"),
         ] {
             let sw = plain(opt, &states);
