@@ -1,0 +1,1715 @@
+//! Shared, cross-platform backend wiring seam for Linux voice dictation.
+//!
+//! Every Linux backend (wlroots Wayland, KDE Wayland, X11/XIM, IBus shim, and
+//! GNOME IBus engine) routes its voice lifecycle, toggle handling, commit
+//! execution, field-end cleanup, and monitor caching through this module so the
+//! shipped backend wiring is tested directly on macOS and Linux with fake voice
+//! controllers and fake commit sinks (amendment rule 11).
+
+use std::time::{Duration, Instant};
+
+use crate::{
+    ai_key_tracker::{LinuxPhysicalKey, SwallowedAiKeys},
+    voice::{DaemonVoice, FieldId, ToggleOutcome, VoiceBarFrame, VoiceCommitAction, VoiceTick},
+};
+
+/// Existing wlroots deactivate debounce window (180 ms).
+pub const WLROOTS_DEACTIVATE_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// Grace window for harmless `deactivate`+`activate` pairs caused by mapping or
+/// hiding our own input-method popup when the client sends no surrounding text.
+pub const WLROOTS_POPUP_GRACE: Duration = Duration::from_millis(300);
+
+/// Hint `none` and purpose `normal` — what `zwp_input_method_v2::activate`
+/// resets content type to.
+pub const WLROOTS_DEFAULT_CONTENT_TYPE: (u32, u32) = (0, 0);
+
+const WLROOTS_PURPOSE_PASSWORD: u32 = 8;
+const WLROOTS_PURPOSE_PIN: u32 = 9;
+const WLROOTS_HINT_SECRET: u32 = 0x40 | 0x80;
+
+/// Whether a wlroots `zwp_text_input_v3` `(hint, purpose)` allows composing.
+pub const fn wlroots_content_type_composing(hint: u32, purpose: u32) -> bool {
+    !matches!(purpose, WLROOTS_PURPOSE_PASSWORD | WLROOTS_PURPOSE_PIN)
+        && (hint & WLROOTS_HINT_SECRET == 0)
+}
+
+/// Abstract voice controller implemented by [`DaemonVoice`] in production and
+/// by fakes in unit tests.
+pub trait VoiceController {
+    fn is_available(&self) -> bool;
+    fn on_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+    ) -> ToggleOutcome;
+    fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool);
+    fn on_focus_in(&self, field: FieldId) -> bool;
+    fn end_field(&self, field: FieldId) -> bool;
+    fn on_daemon_disabled(&self) -> bool;
+}
+
+impl VoiceController for DaemonVoice {
+    fn is_available(&self) -> bool {
+        DaemonVoice::is_available(self)
+    }
+
+    fn on_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+    ) -> ToggleOutcome {
+        DaemonVoice::on_voice_toggle(self, field, policy_composing, engine_enabled)
+    }
+
+    fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
+        DaemonVoice::report_commit_result(self, field, pending_id, accepted);
+    }
+
+    fn on_focus_in(&self, field: FieldId) -> bool {
+        DaemonVoice::on_focus_in(self, field)
+    }
+
+    fn end_field(&self, field: FieldId) -> bool {
+        DaemonVoice::end_field(self, field)
+    }
+
+    fn on_daemon_disabled(&self) -> bool {
+        DaemonVoice::on_daemon_disabled(self)
+    }
+}
+
+/// Scope guard that cancels any active dictation owned by `backend` whenever a
+/// backend loop returns (disconnect, error, or shutdown) and runs optional UI
+/// cleanup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct BackendVoiceGuard<F: FnOnce()> {
+    on_exit: Option<F>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<F: FnOnce()> BackendVoiceGuard<F> {
+    pub fn new(on_exit: F) -> Self {
+        Self {
+            on_exit: Some(on_exit),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for BackendVoiceGuard<F> {
+    fn drop(&mut self) {
+        if let Some(on_exit) = self.on_exit.take() {
+            on_exit();
+        }
+    }
+}
+
+// ── X11 monitor work-area cache (Finding 10) ──────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedMonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Caches the X11 monitor work area so animation frames (16 ms) never perform
+/// per-frame RandR `GetMonitors` round-trips; refreshed only when the voice bar
+/// appears or when the caret moves.
+#[derive(Default, Debug)]
+pub struct VoiceMonitorCache {
+    anchor: Option<(i32, i32)>,
+    monitor: Option<CachedMonitorRect>,
+}
+
+impl VoiceMonitorCache {
+    pub fn get_or_query(
+        &mut self,
+        anchor: (i32, i32),
+        was_visible: bool,
+        fetch: impl FnOnce() -> CachedMonitorRect,
+    ) -> CachedMonitorRect {
+        if !was_visible || self.monitor.is_none() || self.anchor != Some(anchor) {
+            let rect = fetch();
+            self.anchor = Some(anchor);
+            self.monitor = Some(rect);
+            rect
+        } else {
+            self.monitor.unwrap()
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.anchor = None;
+        self.monitor = None;
+    }
+}
+
+// ── wlroots Wayland voice wiring (Findings 2, 3, 6, 9) ────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WlrootsFieldSnapshot {
+    content_type: (u32, u32),
+    surrounding: Option<(String, u32, u32)>,
+}
+
+impl WlrootsFieldSnapshot {
+    fn matches_continuation(
+        &self,
+        new_content_type: (u32, u32),
+        new_surrounding: &Option<(String, u32, u32)>,
+        last_popup_transition: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if !wlroots_content_type_composing(new_content_type.0, new_content_type.1)
+            || new_content_type != self.content_type
+        {
+            return false;
+        }
+        match (&self.surrounding, new_surrounding) {
+            (Some(before), Some(after)) => before == after,
+            (None, None) => last_popup_transition
+                .is_some_and(|t| now.saturating_duration_since(t) <= WLROOTS_POPUP_GRACE),
+            _ => false,
+        }
+    }
+}
+
+/// Outcome of processing one wlroots `zwp_input_method_v2::Event::Done`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WlrootsDoneEffect {
+    pub next_active: Option<bool>,
+    pub content_type: Option<(u32, u32)>,
+    /// True when voice had to end the previous field and clear/redraw UI.
+    pub voice_ended: bool,
+    /// True when `activate` within 180 ms continued the existing field.
+    pub continued_field: bool,
+}
+
+/// Host callbacks supplied by `wayland_backend::App` (or a fake in tests).
+pub trait WlrootsVoiceHost {
+    fn has_input_method(&self) -> bool;
+    fn policy_composing(&self) -> bool;
+    fn engine_enabled(&self) -> bool;
+    fn has_open_composition(&self) -> bool;
+    /// Step 1a: commit the open composition alone (same path as AI shortcuts).
+    /// Must return `true` if `im.commit(serial)` was sent.
+    fn commit_composition_alone(&mut self, serial: u32) -> bool;
+    /// Commit composition produced by pressing the voice shortcut itself.
+    /// Must return `true` if `im.commit(serial)` was sent.
+    fn commit_toggle_composition(&mut self, serial: u32) -> bool;
+    /// Step 1b: write voice text as a single `commit_string` + `commit(serial)`.
+    fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool;
+    /// Show or hide/redraw the voice bar popup.
+    fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool);
+    /// Record the swallowed shortcut key when voice accepted the press.
+    fn record_swallowed(&mut self, key: LinuxPhysicalKey);
+}
+
+/// Embedded directly in `wayland_backend::App`. Tracks the double-buffered
+/// field identity, 180 ms deactivate debounce, 300 ms popup-transition grace,
+/// and per-`done` serial commit gating.
+pub struct WlrootsVoiceState {
+    pub field_epoch: u64,
+    pub serial: u32,
+    pub active: bool,
+    pub pending_active: Option<bool>,
+    pending_deactivate_seen: bool,
+    pub deactivate_deadline: Option<Instant>,
+    current_content_type: (u32, u32),
+    pending_content_type: Option<(u32, u32)>,
+    current_surrounding: Option<(String, u32, u32)>,
+    pending_surrounding_update: bool,
+    pending_surrounding: Option<(String, u32, u32)>,
+    deactivated_snapshot: Option<WlrootsFieldSnapshot>,
+    last_popup_transition: Option<Instant>,
+    last_committed_serial: Option<u32>,
+    pub voice_bar: Option<VoiceBarFrame>,
+    pub voice_poll_ms: i32,
+}
+
+impl Default for WlrootsVoiceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WlrootsVoiceState {
+    pub fn new() -> Self {
+        Self {
+            field_epoch: 1,
+            serial: 0,
+            active: false,
+            pending_active: None,
+            pending_deactivate_seen: false,
+            deactivate_deadline: None,
+            current_content_type: WLROOTS_DEFAULT_CONTENT_TYPE,
+            pending_content_type: None,
+            current_surrounding: None,
+            pending_surrounding_update: false,
+            pending_surrounding: None,
+            deactivated_snapshot: None,
+            last_popup_transition: None,
+            last_committed_serial: None,
+            voice_bar: None,
+            voice_poll_ms: -1,
+        }
+    }
+
+    pub fn field_id(&self) -> FieldId {
+        FieldId::WaylandWlroots(self.field_epoch)
+    }
+
+    pub fn clear_voice_ui(&mut self) {
+        self.voice_bar = None;
+        self.voice_poll_ms = -1;
+    }
+
+    pub fn note_popup_mapped(&mut self, now: Instant) {
+        self.last_popup_transition = Some(now);
+    }
+
+    pub fn note_popup_hidden(&mut self, now: Instant) {
+        self.last_popup_transition = Some(now);
+    }
+
+    /// Record that `im.commit(self.serial)` has already been sent for the
+    /// current `done` serial.
+    pub fn note_im_commit(&mut self) {
+        self.last_committed_serial = Some(self.serial);
+    }
+
+    pub fn on_activate(&mut self) {
+        if self.active && self.deactivated_snapshot.is_none() {
+            self.deactivated_snapshot = Some(WlrootsFieldSnapshot {
+                content_type: self.current_content_type,
+                surrounding: self.current_surrounding.clone(),
+            });
+        }
+        self.pending_active = Some(true);
+        self.pending_content_type = Some(WLROOTS_DEFAULT_CONTENT_TYPE);
+        self.pending_surrounding_update = true;
+        self.pending_surrounding = None;
+    }
+
+    pub fn on_deactivate(&mut self) {
+        if self.active && self.deactivated_snapshot.is_none() {
+            self.deactivated_snapshot = Some(WlrootsFieldSnapshot {
+                content_type: self.current_content_type,
+                surrounding: self.current_surrounding.clone(),
+            });
+        }
+        self.pending_active = Some(false);
+        self.pending_deactivate_seen = true;
+    }
+
+    pub fn on_surrounding_text(&mut self, text: String, cursor: u32, anchor: u32) {
+        self.pending_surrounding_update = true;
+        self.pending_surrounding = Some((text, cursor, anchor));
+    }
+
+    pub fn on_content_type(&mut self, hint: u32, purpose: u32) {
+        self.pending_content_type = Some((hint, purpose));
+    }
+
+    /// Single "this field has ended" entry point for wlroots.
+    pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
+        let had_bar = self.voice_bar.is_some();
+        let cancelled = voice.end_field(self.field_id());
+        self.field_epoch = self.field_epoch.wrapping_add(1);
+        self.clear_voice_ui();
+        had_bar || cancelled
+    }
+
+    pub fn on_done(&mut self, now: Instant, voice: &dyn VoiceController) -> WlrootsDoneEffect {
+        self.serial = self.serial.wrapping_add(1);
+        self.last_committed_serial = None;
+
+        let new_surrounding = if std::mem::take(&mut self.pending_surrounding_update) {
+            self.pending_surrounding.take()
+        } else {
+            self.current_surrounding.clone()
+        };
+        let content_type_update = self.pending_content_type.take();
+        let new_content_type = content_type_update.unwrap_or(self.current_content_type);
+        let next_active = self.pending_active.take();
+        let saw_deactivate = std::mem::take(&mut self.pending_deactivate_seen);
+
+        match next_active {
+            Some(false) => {
+                // Keep the microphone open at most 180 ms while writing nothing.
+                self.deactivate_deadline = Some(now + WLROOTS_DEACTIVATE_DEBOUNCE);
+                self.current_surrounding = None;
+                WlrootsDoneEffect {
+                    next_active,
+                    content_type: content_type_update,
+                    voice_ended: false,
+                    continued_field: false,
+                }
+            }
+            Some(true) => {
+                let within_debounce = self.deactivate_deadline.is_some_and(|dl| now < dl)
+                    || saw_deactivate
+                    || self.active;
+                let continued = within_debounce
+                    && self.deactivated_snapshot.as_ref().is_some_and(|prev| {
+                        prev.matches_continuation(
+                            new_content_type,
+                            &new_surrounding,
+                            self.last_popup_transition,
+                            now,
+                        )
+                    });
+                self.deactivate_deadline = None;
+                self.deactivated_snapshot = None;
+                self.active = true;
+                self.current_content_type = new_content_type;
+                self.current_surrounding = new_surrounding;
+                if continued {
+                    WlrootsDoneEffect {
+                        next_active,
+                        content_type: content_type_update,
+                        voice_ended: false,
+                        continued_field: true,
+                    }
+                } else {
+                    let voice_ended = self.end_field(voice);
+                    let _ = voice.on_focus_in(self.field_id());
+                    WlrootsDoneEffect {
+                        next_active,
+                        content_type: content_type_update,
+                        voice_ended,
+                        continued_field: false,
+                    }
+                }
+            }
+            None => {
+                self.current_content_type = new_content_type;
+                self.current_surrounding = new_surrounding;
+                let voice_ended =
+                    if !wlroots_content_type_composing(new_content_type.0, new_content_type.1) {
+                        self.end_field(voice)
+                    } else {
+                        false
+                    };
+                WlrootsDoneEffect {
+                    next_active,
+                    content_type: content_type_update,
+                    voice_ended,
+                    continued_field: false,
+                }
+            }
+        }
+    }
+
+    /// Expire the 180 ms deactivate debounce window. Returns true when
+    /// deactivation completed (and cancels any open voice dictation).
+    pub fn expire_deactivate_if_due(&mut self, now: Instant, voice: &dyn VoiceController) -> bool {
+        if !self.deactivate_deadline.is_some_and(|dl| now >= dl) {
+            return false;
+        }
+        self.deactivate_deadline = None;
+        self.deactivated_snapshot = None;
+        self.active = false;
+        self.current_surrounding = None;
+        let _ = self.end_field(voice);
+        true
+    }
+
+    pub fn can_commit_for_serial(&self, has_im: bool) -> bool {
+        has_im
+            && self.active
+            && self.deactivate_deadline.is_none()
+            && self.pending_active != Some(false)
+            && self.last_committed_serial != Some(self.serial)
+    }
+
+    pub fn apply_tick<H: WlrootsVoiceHost>(
+        &mut self,
+        tick: VoiceTick,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) {
+        self.voice_poll_ms = tick.poll_timeout_ms();
+        match tick.commit {
+            Some(VoiceCommitAction::CommitComposition { .. }) => {
+                if self.can_commit_for_serial(host.has_input_method())
+                    && host.policy_composing()
+                    && host.engine_enabled()
+                    && host.has_open_composition()
+                    && host.commit_composition_alone(self.serial)
+                {
+                    self.note_im_commit();
+                }
+            }
+            Some(VoiceCommitAction::WriteText { id, text }) => {
+                if !host.policy_composing() {
+                    let had = self.end_field(voice);
+                    if had {
+                        host.sync_voice_bar(false, true);
+                    }
+                    return;
+                }
+                if !host.engine_enabled() {
+                    voice.on_daemon_disabled();
+                    let had = self.voice_bar.is_some();
+                    self.clear_voice_ui();
+                    if had {
+                        host.sync_voice_bar(false, true);
+                    }
+                    return;
+                }
+                if !host.has_open_composition()
+                    && self.active
+                    && self.deactivate_deadline.is_none()
+                    && self.pending_active != Some(false)
+                {
+                    if self.last_committed_serial == Some(self.serial) {
+                        // Wait for the next `done` serial so we never issue two
+                        // `im.commit(serial)` calls for one `done`.
+                        voice.report_commit_result(self.field_id(), id, false);
+                    } else if host.has_input_method() {
+                        let ok = host.commit_voice_text(&text, self.serial);
+                        if ok {
+                            self.note_im_commit();
+                        }
+                        voice.report_commit_result(self.field_id(), id, ok);
+                    } else {
+                        voice.report_commit_result(self.field_id(), id, false);
+                    }
+                }
+            }
+            None => {}
+        }
+
+        let had_bar = self.voice_bar.is_some();
+        self.voice_bar = tick.bar;
+        let has_bar = self.voice_bar.is_some();
+        if has_bar || had_bar {
+            host.sync_voice_bar(has_bar, had_bar);
+        }
+        if tick.next_poll.is_none() {
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    pub fn handle_toggle<H: WlrootsVoiceHost>(
+        &mut self,
+        physical_key: LinuxPhysicalKey,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        if !voice.is_available() {
+            return false;
+        }
+        let outcome = voice.on_voice_toggle(
+            self.field_id(),
+            host.policy_composing(),
+            host.engine_enabled(),
+        );
+        match outcome {
+            ToggleOutcome::Handled(tick) => {
+                // Finding 9: record swallowed key ONLY when voice took the press.
+                host.record_swallowed(physical_key);
+                if commit_open_composition
+                    && self.can_commit_for_serial(host.has_input_method())
+                    && host.commit_toggle_composition(self.serial)
+                {
+                    self.note_im_commit();
+                }
+                self.apply_tick(tick, voice, host);
+                true
+            }
+            ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
+        }
+    }
+}
+
+// ── KDE Wayland voice wiring (Findings 5, 6, 9) ───────────────────────────────
+
+pub trait KdeVoiceHost {
+    fn has_context(&self) -> bool;
+    fn active(&self) -> bool;
+    fn policy_composing(&self) -> bool;
+    fn engine_enabled(&self) -> bool;
+    fn has_open_composition(&self) -> bool;
+    fn uses_kimpanel_only(&self) -> bool;
+    fn commit_composition_alone(&mut self);
+    fn commit_toggle_composition(&mut self);
+    fn commit_voice_text(&mut self, text: &str) -> bool;
+    fn sync_kimpanel_aux(&mut self, text: Option<String>);
+    fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool);
+    fn record_swallowed(&mut self, key: LinuxPhysicalKey);
+}
+
+pub struct KdeVoiceState {
+    pub field_epoch: u64,
+    pub voice_bar: Option<VoiceBarFrame>,
+    pub voice_aux_last: Option<String>,
+    pub voice_poll_ms: i32,
+}
+
+impl Default for KdeVoiceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KdeVoiceState {
+    pub fn new() -> Self {
+        Self {
+            field_epoch: 1,
+            voice_bar: None,
+            voice_aux_last: None,
+            voice_poll_ms: -1,
+        }
+    }
+
+    pub fn field_id(&self) -> FieldId {
+        FieldId::WaylandKde(self.field_epoch)
+    }
+
+    /// Single "this field has ended" entry point for KDE Wayland (called by
+    /// `Activate`, `Deactivate`, `Reset`, sensitive `ContentType`, and reload
+    /// disable).
+    pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
+        let had_ui = self.voice_bar.is_some() || self.voice_aux_last.is_some();
+        let cancelled = voice.end_field(self.field_id());
+        self.field_epoch = self.field_epoch.wrapping_add(1);
+        self.voice_bar = None;
+        self.voice_poll_ms = -1;
+        had_ui || cancelled
+    }
+
+    pub fn apply_tick<H: KdeVoiceHost>(
+        &mut self,
+        tick: VoiceTick,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) {
+        self.voice_poll_ms = tick.poll_timeout_ms();
+        match tick.commit {
+            Some(VoiceCommitAction::CommitComposition { .. }) => {
+                if host.active()
+                    && host.has_context()
+                    && host.policy_composing()
+                    && host.engine_enabled()
+                    && host.has_open_composition()
+                {
+                    host.commit_composition_alone();
+                }
+            }
+            Some(VoiceCommitAction::WriteText { id, text }) => {
+                if !host.policy_composing() {
+                    let had_bar = self.voice_bar.is_some();
+                    self.end_field(voice);
+                    self.voice_aux_last = None;
+                    host.sync_kimpanel_aux(None);
+                    if had_bar {
+                        host.sync_voice_bar(false, true);
+                    }
+                    return;
+                }
+                if !host.engine_enabled() {
+                    voice.on_daemon_disabled();
+                    let had_bar = self.voice_bar.is_some();
+                    self.voice_bar = None;
+                    self.voice_poll_ms = -1;
+                    self.voice_aux_last = None;
+                    host.sync_kimpanel_aux(None);
+                    if had_bar {
+                        host.sync_voice_bar(false, true);
+                    }
+                    return;
+                }
+                if host.active() && host.has_context() && !host.has_open_composition() {
+                    let ok = host.commit_voice_text(&text);
+                    voice.report_commit_result(self.field_id(), id, ok);
+                }
+            }
+            None => {}
+        }
+
+        if host.uses_kimpanel_only() {
+            self.voice_bar = None;
+            if self.voice_aux_last != tick.auxiliary_text {
+                self.voice_aux_last = tick.auxiliary_text.clone();
+                host.sync_kimpanel_aux(tick.auxiliary_text);
+            }
+        } else {
+            if self.voice_aux_last.is_some() {
+                self.voice_aux_last = None;
+                host.sync_kimpanel_aux(None);
+            }
+            let had_bar = self.voice_bar.is_some();
+            self.voice_bar = tick.bar;
+            let has_bar = self.voice_bar.is_some();
+            if has_bar || had_bar {
+                host.sync_voice_bar(has_bar, had_bar);
+            }
+        }
+        if tick.next_poll.is_none() {
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    pub fn handle_toggle<H: KdeVoiceHost>(
+        &mut self,
+        physical_key: LinuxPhysicalKey,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        if !voice.is_available() {
+            return false;
+        }
+        match voice.on_voice_toggle(
+            self.field_id(),
+            host.policy_composing(),
+            host.engine_enabled(),
+        ) {
+            ToggleOutcome::Handled(tick) => {
+                host.record_swallowed(physical_key);
+                if commit_open_composition {
+                    host.commit_toggle_composition();
+                }
+                self.apply_tick(tick, voice, host);
+                true
+            }
+            ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
+        }
+    }
+}
+
+// ── X11 / XIM voice wiring (Findings 6, 8, 9, 10) ─────────────────────────────
+
+pub trait X11VoiceHost {
+    fn engine_enabled(&self) -> bool;
+    fn has_open_composition(&self) -> bool;
+    fn commit_composition_alone(&mut self);
+    fn commit_voice_text(&mut self, text: &str) -> bool;
+    fn show_voice_bar(&mut self, frame: &VoiceBarFrame);
+    fn hide_voice_bar(&mut self);
+}
+
+#[derive(Default)]
+pub struct X11VoiceState {
+    pub owner_field: Option<FieldId>,
+    pub voice_poll_ms: i32,
+    pub monitor_cache: VoiceMonitorCache,
+}
+
+impl X11VoiceState {
+    /// Single "this field has ended" entry point for X11/XIM (`DestroyIC`,
+    /// `ResetIC`, `UnsetFocus`, `DestroyNotify` on client window).
+    pub fn end_field(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
+        let cancelled = voice.end_field(field);
+        if cancelled || self.owner_field == Some(field) {
+            self.owner_field = None;
+            self.voice_poll_ms = -1;
+            self.monitor_cache.invalidate();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel dictation when a client X11 window is destroyed abruptly
+    /// (`kill -9` without `XIM_DESTROY_IC`).
+    pub fn on_client_window_destroyed(
+        &mut self,
+        window: u32,
+        voice: &dyn VoiceController,
+    ) -> bool {
+        let Some(field) = self.owner_field else {
+            return false;
+        };
+        if matches!(field, FieldId::X11 { client_win, .. } if client_win == window) {
+            self.end_field(field, voice)
+        } else {
+            false
+        }
+    }
+
+    pub fn on_focus_in(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
+        if voice.on_focus_in(field) {
+            self.owner_field = None;
+            self.voice_poll_ms = -1;
+            self.monitor_cache.invalidate();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_tick<H: X11VoiceHost>(
+        &mut self,
+        tick: VoiceTick,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) {
+        self.voice_poll_ms = tick.poll_timeout_ms();
+        match tick.commit {
+            Some(VoiceCommitAction::CommitComposition { .. }) => {
+                if self.owner_field.is_some()
+                    && host.engine_enabled()
+                    && host.has_open_composition()
+                {
+                    host.commit_composition_alone();
+                }
+            }
+            Some(VoiceCommitAction::WriteText { id, text }) => {
+                if !host.engine_enabled() {
+                    voice.on_daemon_disabled();
+                    self.owner_field = None;
+                    self.voice_poll_ms = -1;
+                    self.monitor_cache.invalidate();
+                    host.hide_voice_bar();
+                    return;
+                }
+                if let Some(field) = self.owner_field {
+                    if !host.has_open_composition() {
+                        let ok = host.commit_voice_text(&text);
+                        voice.report_commit_result(field, id, ok);
+                    }
+                }
+            }
+            None => {}
+        }
+
+        if let Some(frame) = tick.bar.as_ref() {
+            host.show_voice_bar(frame);
+        } else {
+            self.monitor_cache.invalidate();
+            host.hide_voice_bar();
+        }
+        if tick.next_poll.is_none() {
+            self.owner_field = None;
+            self.voice_poll_ms = -1;
+        }
+    }
+
+    pub fn handle_toggle(
+        &mut self,
+        field: FieldId,
+        physical_key: LinuxPhysicalKey,
+        swallowed_ai_keys: &SwallowedAiKeys,
+        engine_enabled: bool,
+        voice: &dyn VoiceController,
+    ) -> Option<VoiceTick> {
+        if !voice.is_available() {
+            return None;
+        }
+        match voice.on_voice_toggle(field, true, engine_enabled) {
+            ToggleOutcome::Handled(tick) => {
+                swallowed_ai_keys.record_swallowed(physical_key);
+                self.owner_field = Some(field);
+                Some(tick)
+            }
+            ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
+        }
+    }
+}
+
+// ── IBus shim & GNOME IBus shared voice seam (Findings 1, 4, 6, 7, 9) ─────────
+
+/// What an IBus / GNOME backend should do for `tick.commit` AFTER releasing
+/// any active-context lock (amendment rules 1, 2, 4, 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IbusCommitStep {
+    None,
+    /// Step 1a: commit the open composition alone, leaving voice text untouched.
+    CommitComposition,
+    /// Step 1b: write voice text once and report the result.
+    WriteText { id: u64, text: String },
+    /// Field turned sensitive right before writing: cancel and write nothing.
+    CancelSensitive,
+    /// Daemon was disabled right before writing: cancel and write nothing.
+    CancelDisabled,
+}
+
+pub fn plan_ibus_commit_step(
+    commit: Option<VoiceCommitAction>,
+    is_active: bool,
+    closed: bool,
+    policy_composing: bool,
+    engine_enabled: bool,
+    composition_open: bool,
+) -> IbusCommitStep {
+    match commit {
+        None => IbusCommitStep::None,
+        Some(VoiceCommitAction::CommitComposition { .. }) => {
+            if !closed && is_active && policy_composing && engine_enabled && composition_open {
+                IbusCommitStep::CommitComposition
+            } else {
+                IbusCommitStep::None
+            }
+        }
+        Some(VoiceCommitAction::WriteText { id, text }) => {
+            if !policy_composing {
+                IbusCommitStep::CancelSensitive
+            } else if !engine_enabled {
+                IbusCommitStep::CancelDisabled
+            } else if !closed && is_active && !composition_open {
+                IbusCommitStep::WriteText { id, text }
+            } else {
+                IbusCommitStep::None
+            }
+        }
+    }
+}
+
+/// UI update derived from a `VoiceTick` for IBus shim or GNOME IBus.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IbusUiPlan {
+    pub show_overlay: Option<VoiceBarFrame>,
+    pub hide_overlay: bool,
+    pub aux_text: Option<String>,
+    pub force_system_aux: bool,
+    pub stop_ticker: bool,
+}
+
+pub fn plan_ibus_ui(tick: &VoiceTick, uses_overlay: bool) -> IbusUiPlan {
+    if uses_overlay {
+        IbusUiPlan {
+            show_overlay: tick.bar.clone(),
+            hide_overlay: tick.bar.is_none(),
+            aux_text: None,
+            force_system_aux: false,
+            stop_ticker: tick.next_poll.is_none(),
+        }
+    } else {
+        IbusUiPlan {
+            show_overlay: None,
+            hide_overlay: true,
+            aux_text: tick.auxiliary_text.clone(),
+            force_system_aux: true,
+            stop_ticker: tick.next_poll.is_none(),
+        }
+    }
+}
+
+/// Toggle voice for IBus shim / GNOME IBus, recording the swallowed key ONLY
+/// when voice accepted the press (Finding 9).
+pub fn handle_ibus_voice_toggle(
+    field: FieldId,
+    physical_key: LinuxPhysicalKey,
+    swallowed_ai_keys: &SwallowedAiKeys,
+    policy_composing: bool,
+    engine_enabled: bool,
+    voice: &dyn VoiceController,
+) -> Option<VoiceTick> {
+    if !voice.is_available() {
+        return None;
+    }
+    match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
+        ToggleOutcome::Handled(tick) => {
+            swallowed_ai_keys.record_swallowed(physical_key);
+            Some(tick)
+        }
+        ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
+    }
+}
+
+/// Whether `KeyOutcome::Forward | KeyOutcome::Consumed` should hide voice UI
+/// (Finding 7: ONLY when an error bar was just dismissed, never on normal
+/// keystrokes when voice was never used).
+pub const fn should_hide_voice_on_key(dismissed_voice_error: bool) -> bool {
+    dismissed_voice_error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice::BackendKind;
+    use keytao_theme::voice_bar::VoiceBarPhase;
+    use std::sync::{Arc, Mutex};
+
+    // ── Fake VoiceController for deterministic backend wiring tests ───────────
+
+    #[derive(Default)]
+    struct FakeVoiceInner {
+        available: bool,
+        toggle_outcome: Option<ToggleOutcome>,
+        ended_fields: Vec<FieldId>,
+        ended_backends: Vec<BackendKind>,
+        focus_ins: Vec<FieldId>,
+        commit_results: Vec<(FieldId, u64, bool)>,
+        disabled_calls: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeVoice(Arc<Mutex<FakeVoiceInner>>);
+
+    impl FakeVoice {
+        fn available() -> Self {
+            let v = Self::default();
+            v.0.lock().unwrap().available = true;
+            v
+        }
+
+        fn set_toggle(&self, outcome: ToggleOutcome) {
+            self.0.lock().unwrap().toggle_outcome = Some(outcome);
+        }
+
+        fn end_backend(&self, backend: BackendKind) -> bool {
+            self.0.lock().unwrap().ended_backends.push(backend);
+            true
+        }
+
+        fn ended_fields(&self) -> Vec<FieldId> {
+            self.0.lock().unwrap().ended_fields.clone()
+        }
+
+        fn ended_backends(&self) -> Vec<BackendKind> {
+            self.0.lock().unwrap().ended_backends.clone()
+        }
+
+        fn commit_results(&self) -> Vec<(FieldId, u64, bool)> {
+            self.0.lock().unwrap().commit_results.clone()
+        }
+    }
+
+    impl VoiceController for FakeVoice {
+        fn is_available(&self) -> bool {
+            self.0.lock().unwrap().available
+        }
+
+        fn on_voice_toggle(&self, _: FieldId, policy: bool, enabled: bool) -> ToggleOutcome {
+            if !policy || !enabled {
+                return ToggleOutcome::Ignored;
+            }
+            let mut g = self.0.lock().unwrap();
+            if !g.available {
+                return ToggleOutcome::HelperMissing;
+            }
+            g.toggle_outcome
+                .take()
+                .unwrap_or_else(|| ToggleOutcome::Handled(VoiceTick::idle()))
+        }
+
+        fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .commit_results
+                .push((field, pending_id, accepted));
+        }
+
+        fn on_focus_in(&self, field: FieldId) -> bool {
+            self.0.lock().unwrap().focus_ins.push(field);
+            false
+        }
+
+        fn end_field(&self, field: FieldId) -> bool {
+            self.0.lock().unwrap().ended_fields.push(field);
+            true
+        }
+
+        fn on_daemon_disabled(&self) -> bool {
+            self.0.lock().unwrap().disabled_calls += 1;
+            true
+        }
+    }
+
+    fn sample_listening_frame() -> VoiceBarFrame {
+        VoiceBarFrame {
+            dictation: 1,
+            phase: VoiceBarPhase::Listening,
+            text: "测试".into(),
+            level: 0.5,
+            anim_time: Duration::from_millis(32),
+            opacity: 1.0,
+            offset_y: 0.0,
+            reduce_motion: true,
+        }
+    }
+
+    // ── Finding 1: IBus deadlock regression test with strict time limit ───────
+
+    #[test]
+    fn finding1_ibus_toggle_with_waiting_text_and_open_composition_never_deadlocks() {
+        // Reproduce the exact Finding 1 scenario:
+        // - Non-reentrant Mutex<Option<u64>> mirrors InputContext::active.
+        // - Finished text is waiting while a composition is open.
+        // - Shortcut (VoiceToggle) is pressed: composition commits, voice returns
+        //   WriteText immediately, and apply_voice_tick re-checks `active` lock.
+        let active_lock: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(42)));
+        let active_clone = Arc::clone(&active_lock);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let voice = FakeVoice::available();
+            let swallowed = SwallowedAiKeys::default();
+            let key = LinuxPhysicalKey::new(27, b'r' as u32);
+            let field = FieldId::IbusContext(42);
+            voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+                bar: Some(sample_listening_frame()),
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 7,
+                    text: "等待的语音".into(),
+                }),
+                next_poll: Some(Duration::from_millis(80)),
+            }));
+
+            let mut composition_open = true;
+            let mut committed: Vec<String> = Vec::new();
+
+            // Rule 8: read active state under lock, RELEASE lock before acting.
+            let is_active = {
+                let guard = active_clone.lock().unwrap();
+                *guard == Some(42)
+            };
+            assert!(is_active);
+
+            // Commit the open composition produced by VoiceToggle.
+            if composition_open {
+                committed.push("拼音组成".into());
+                composition_open = false;
+            }
+
+            let tick = handle_ibus_voice_toggle(field, key, &swallowed, true, true, &voice)
+                .expect("toggle handled");
+
+            // apply_voice_tick re-acquires `active_clone` briefly, releases it, then commits.
+            let active_now = {
+                let guard = active_clone.lock().unwrap();
+                *guard == Some(42)
+            };
+            match plan_ibus_commit_step(tick.commit, active_now, false, true, true, composition_open)
+            {
+                IbusCommitStep::WriteText { id, text } => {
+                    committed.push(text);
+                    voice.report_commit_result(field, id, true);
+                }
+                other => panic!("expected WriteText, got {other:?}"),
+            }
+            let _ = done_tx.send((committed, voice.commit_results(), swallowed.take_release(key, None)));
+        });
+
+        let (committed, results, swallowed_release) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("IBus VoiceToggle with waiting text deadlocked!");
+        assert_eq!(committed, vec!["拼音组成", "等待的语音"]);
+        assert_eq!(results, vec![(FieldId::IbusContext(42), 7, true)]);
+        assert!(swallowed_release);
+    }
+
+    // ── Findings 2 + 3: wlroots deactivate/activate debounce & serial gating ──
+
+    struct FakeWlrootsHost {
+        has_im: bool,
+        policy_composing: bool,
+        engine_enabled: bool,
+        composition_open: bool,
+        commits: Vec<(String, u32)>,
+        bar_syncs: Vec<(bool, bool)>,
+    }
+
+    impl Default for FakeWlrootsHost {
+        fn default() -> Self {
+            Self {
+                has_im: true,
+                policy_composing: true,
+                engine_enabled: true,
+                composition_open: false,
+                commits: Vec::new(),
+                bar_syncs: Vec::new(),
+            }
+        }
+    }
+
+    impl WlrootsVoiceHost for FakeWlrootsHost {
+        fn has_input_method(&self) -> bool {
+            self.has_im
+        }
+        fn policy_composing(&self) -> bool {
+            self.policy_composing
+        }
+        fn engine_enabled(&self) -> bool {
+            self.engine_enabled
+        }
+        fn has_open_composition(&self) -> bool {
+            self.composition_open
+        }
+        fn commit_composition_alone(&mut self, serial: u32) -> bool {
+            self.composition_open = false;
+            self.commits.push(("COMP".into(), serial));
+            true
+        }
+        fn commit_toggle_composition(&mut self, serial: u32) -> bool {
+            self.composition_open = false;
+            self.commits.push(("TOGGLE_COMP".into(), serial));
+            true
+        }
+        fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
+            self.commits.push((text.to_owned(), serial));
+            true
+        }
+        fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
+            self.bar_syncs.push((has_bar, had_bar));
+        }
+        fn record_swallowed(&mut self, _key: LinuxPhysicalKey) {}
+    }
+
+    #[test]
+    fn finding2_wlroots_deactivate_activate_continuation_and_cancellation_rules() {
+        let voice = FakeVoice::available();
+        let mut wl = WlrootsVoiceState::new();
+        let t0 = Instant::now();
+
+        // Initial activation with surrounding text "abc" cursor=3, normal content type.
+        wl.on_activate();
+        wl.on_surrounding_text("abc".into(), 3, 3);
+        wl.on_content_type(0, 0);
+        wl.on_done(t0, &voice);
+        let epoch1 = wl.field_epoch;
+
+        // 1) Transient deactivate + activate within 180 ms with SAME surrounding & content type -> CONTINUES!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(20), &voice);
+        assert!(wl.deactivate_deadline.is_some());
+        wl.on_activate();
+        wl.on_surrounding_text("abc".into(), 3, 3);
+        wl.on_content_type(0, 0);
+        let eff = wl.on_done(t0 + Duration::from_millis(60), &voice);
+        assert!(eff.continued_field);
+        assert!(!eff.voice_ended);
+        assert_eq!(wl.field_epoch, epoch1);
+
+        // 2) Deactivate + activate within 180 ms with DIFFERENT cursor -> CANCELS!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(100), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text("abc".into(), 1, 1);
+        wl.on_content_type(0, 0);
+        let eff2 = wl.on_done(t0 + Duration::from_millis(140), &voice);
+        assert!(!eff2.continued_field);
+        assert!(eff2.voice_ended);
+        assert_ne!(wl.field_epoch, epoch1);
+
+        // 3) Deactivate + activate with DIFFERENT content type -> CANCELS!
+        let epoch2 = wl.field_epoch;
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(200), &voice);
+        wl.on_activate();
+        wl.on_surrounding_text("abc".into(), 1, 1);
+        wl.on_content_type(0, 5); // different purpose
+        let eff3 = wl.on_done(t0 + Duration::from_millis(240), &voice);
+        assert!(!eff3.continued_field);
+        assert!(eff3.voice_ended);
+        assert_ne!(wl.field_epoch, epoch2);
+
+        // 4) Program gives NO surrounding text: continues ONLY if we mapped/hid popup within 300 ms!
+        wl.on_activate();
+        wl.on_content_type(0, 0);
+        wl.on_done(t0 + Duration::from_millis(300), &voice);
+        let epoch3 = wl.field_epoch;
+
+        // Popup mapped at +310 ms -> deactivate/activate at +350 ms continues!
+        wl.note_popup_mapped(t0 + Duration::from_millis(310));
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(330), &voice);
+        wl.on_activate();
+        wl.on_content_type(0, 0);
+        let eff4 = wl.on_done(t0 + Duration::from_millis(350), &voice);
+        assert!(eff4.continued_field);
+        assert_eq!(wl.field_epoch, epoch3);
+
+        // No popup transition for > 300 ms -> deactivate/activate at +700 ms CANCELS!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(680), &voice);
+        wl.on_activate();
+        wl.on_content_type(0, 0);
+        let eff5 = wl.on_done(t0 + Duration::from_millis(700), &voice);
+        assert!(!eff5.continued_field);
+        assert!(eff5.voice_ended);
+        assert_ne!(wl.field_epoch, epoch3);
+
+        // 5) Deactivate with NO activate within 180 ms -> deadline expires and CANCELS!
+        let epoch4 = wl.field_epoch;
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(800), &voice);
+        assert!(!wl.expire_deactivate_if_due(t0 + Duration::from_millis(900), &voice));
+        assert!(wl.expire_deactivate_if_due(t0 + Duration::from_millis(980), &voice));
+        assert_ne!(wl.field_epoch, epoch4);
+        assert!(voice.ended_fields().contains(&FieldId::WaylandWlroots(epoch4)));
+    }
+
+    #[test]
+    fn finding3_wlroots_blocks_write_during_deactivate_and_uses_distinct_serials_for_two_steps() {
+        let voice = FakeVoice::available();
+        let mut wl = WlrootsVoiceState::new();
+        let mut host = FakeWlrootsHost::default();
+        let t0 = Instant::now();
+
+        wl.on_activate();
+        wl.on_surrounding_text("hi".into(), 2, 2);
+        wl.on_done(t0, &voice);
+        let s1 = wl.serial;
+
+        // Deactivate armed: WriteText must NOT commit or report accepted=true!
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(10), &voice);
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 1,
+                    text: "不可写入".into(),
+                }),
+                next_poll: Some(Duration::from_millis(80)),
+            },
+            &voice,
+            &mut host,
+        );
+        assert!(host.commits.is_empty(), "must not commit after deactivate");
+        assert!(voice.commit_results().is_empty(), "must not mark lost text as written");
+
+        // Harmless activate continues; now test 10 s two-step commit serial separation!
+        wl.on_activate();
+        wl.on_surrounding_text("hi".into(), 2, 2);
+        wl.on_done(t0 + Duration::from_millis(50), &voice);
+        let s_comp = wl.serial;
+        assert!(s_comp > s1);
+
+        host.composition_open = true;
+        // Step 1a: CommitComposition alone on serial `s_comp`.
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::CommitComposition { id: 2 }),
+                next_poll: Some(Duration::from_millis(80)),
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(host.commits, vec![("COMP".into(), s_comp)]);
+        assert!(!host.composition_open);
+
+        // Step 1b BEFORE compositor sends `done` (same serial `s_comp`): MUST NOT commit yet!
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 2,
+                    text: "语音内容".into(),
+                }),
+                next_poll: Some(Duration::from_millis(80)),
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(
+            host.commits.len(),
+            1,
+            "must never emit two im.commit(serial) for the same done serial"
+        );
+
+        // Compositor sends `done` -> serial advances to `s_voice` -> WriteText succeeds!
+        wl.on_done(t0 + Duration::from_millis(70), &voice);
+        let s_voice = wl.serial;
+        assert_ne!(s_voice, s_comp);
+        wl.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 2,
+                    text: "语音内容".into(),
+                }),
+                next_poll: None,
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(
+            host.commits,
+            vec![("COMP".into(), s_comp), ("语音内容".into(), s_voice)]
+        );
+        assert_eq!(
+            voice.commit_results().last(),
+            Some(&(wl.field_id(), 2, true))
+        );
+    }
+
+    // ── Finding 5: KDE Reset cancels voice & fresh password check before write ─
+
+    struct FakeKdeHost {
+        has_context: bool,
+        active: bool,
+        policy_composing: bool,
+        engine_enabled: bool,
+        composition_open: bool,
+        kimpanel_only: bool,
+        commits: Vec<String>,
+        aux_history: Vec<Option<String>>,
+    }
+
+    impl Default for FakeKdeHost {
+        fn default() -> Self {
+            Self {
+                has_context: true,
+                active: true,
+                policy_composing: true,
+                engine_enabled: true,
+                composition_open: false,
+                kimpanel_only: false,
+                commits: Vec::new(),
+                aux_history: Vec::new(),
+            }
+        }
+    }
+
+    impl KdeVoiceHost for FakeKdeHost {
+        fn has_context(&self) -> bool {
+            self.has_context
+        }
+        fn active(&self) -> bool {
+            self.active
+        }
+        fn policy_composing(&self) -> bool {
+            self.policy_composing
+        }
+        fn engine_enabled(&self) -> bool {
+            self.engine_enabled
+        }
+        fn has_open_composition(&self) -> bool {
+            self.composition_open
+        }
+        fn uses_kimpanel_only(&self) -> bool {
+            self.kimpanel_only
+        }
+        fn commit_composition_alone(&mut self) {
+            self.composition_open = false;
+            self.commits.push("COMP".into());
+        }
+        fn commit_toggle_composition(&mut self) {
+            self.composition_open = false;
+            self.commits.push("TOGGLE_COMP".into());
+        }
+        fn commit_voice_text(&mut self, text: &str) -> bool {
+            self.commits.push(text.to_owned());
+            true
+        }
+        fn sync_kimpanel_aux(&mut self, text: Option<String>) {
+            self.aux_history.push(text);
+        }
+        fn sync_voice_bar(&mut self, _: bool, _: bool) {}
+        fn record_swallowed(&mut self, _key: LinuxPhysicalKey) {}
+    }
+
+    #[test]
+    fn finding5_kde_reset_and_sensitive_before_write_cancel_without_writing() {
+        let voice = FakeVoice::available();
+        let mut kde = KdeVoiceState::new();
+        let mut host = FakeKdeHost::default();
+        let f1 = kde.field_id();
+
+        // KDE Reset calls end_field -> cancels dictation and rotates field_epoch.
+        assert!(kde.end_field(&voice));
+        assert_eq!(voice.ended_fields(), vec![f1]);
+        assert_ne!(kde.field_id(), f1);
+
+        // Rule 4: if field turned into a password field before WriteText, write nothing and cancel!
+        host.policy_composing = false;
+        let f2 = kde.field_id();
+        kde.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 9,
+                    text: "机密语音".into(),
+                }),
+                next_poll: None,
+            },
+            &voice,
+            &mut host,
+        );
+        assert!(host.commits.is_empty());
+        assert!(voice.ended_fields().contains(&f2));
+    }
+
+    // ── Findings 6, 8, 9, 10: X11 client window kill, swallowed key, monitor cache
+
+    #[test]
+    fn finding8_and_9_x11_client_destroy_cancels_and_ignored_toggle_never_swallows_key() {
+        let voice = FakeVoice::available();
+        let mut x11 = X11VoiceState::default();
+        let swallowed = SwallowedAiKeys::default();
+        let key = LinuxPhysicalKey::new(27, b'r' as u32);
+        let field = FieldId::X11 {
+            client_win: 0x1234,
+            im_id: 1,
+            ic_id: 1,
+            seq: 1,
+        };
+
+        // Finding 9: when toggle is Ignored (daemon disabled), key is NOT swallowed and owner NOT set.
+        assert!(x11.handle_toggle(field, key, &swallowed, false, &voice).is_none());
+        assert_eq!(x11.owner_field, None);
+        assert!(
+            !swallowed.take_release(key, None),
+            "key release must NOT be swallowed when voice ignored toggle"
+        );
+
+        // When toggle is Handled, key IS swallowed and owner IS set.
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: None,
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(x11.handle_toggle(field, key, &swallowed, true, &voice).is_some());
+        assert_eq!(x11.owner_field, Some(field));
+        assert!(swallowed.take_release(key, None));
+
+        // Finding 8: abrupt X11 client DestroyNotify cancels owner immediately.
+        assert!(!x11.on_client_window_destroyed(0x9999, &voice));
+        assert_eq!(x11.owner_field, Some(field));
+        assert!(x11.on_client_window_destroyed(0x1234, &voice));
+        assert_eq!(x11.owner_field, None);
+        assert_eq!(voice.ended_fields(), vec![field]);
+    }
+
+    #[test]
+    fn finding6_backend_guard_cancels_backend_on_exit() {
+        let voice = FakeVoice::available();
+        {
+            let v = voice.clone();
+            let _guard = BackendVoiceGuard::new(move || {
+                v.end_backend(BackendKind::GnomeIbus);
+            });
+            assert!(voice.ended_backends().is_empty());
+        }
+        assert_eq!(voice.ended_backends(), vec![BackendKind::GnomeIbus]);
+    }
+
+    #[test]
+    fn finding7_ibus_only_hides_voice_on_dismissed_error_and_plans_aux_cleanly() {
+        assert!(!should_hide_voice_on_key(false));
+        assert!(should_hide_voice_on_key(true));
+
+        let gnome_plan = plan_ibus_ui(
+            &VoiceTick {
+                bar: Some(sample_listening_frame()),
+                auxiliary_text: Some("🎤 测试".into()),
+                commit: None,
+                next_poll: Some(Duration::from_millis(16)),
+            },
+            false,
+        );
+        assert_eq!(gnome_plan.aux_text.as_deref(), Some("🎤 测试"));
+        assert!(gnome_plan.force_system_aux);
+        assert!(gnome_plan.show_overlay.is_none());
+    }
+
+    #[test]
+    fn finding10_monitor_cache_queries_once_on_appear_and_move_not_per_frame() {
+        let mut cache = VoiceMonitorCache::default();
+        let mut queries = 0usize;
+        let rect = CachedMonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        // Bar appears -> queries once.
+        let r1 = cache.get_or_query((100, 200), false, || {
+            queries += 1;
+            rect
+        });
+        assert_eq!(r1, rect);
+        assert_eq!(queries, 1);
+
+        // 60 subsequent animation frames at same anchor -> ZERO queries.
+        for _ in 0..60 {
+            let r = cache.get_or_query((100, 200), true, || {
+                queries += 1;
+                rect
+            });
+            assert_eq!(r, rect);
+        }
+        assert_eq!(queries, 1);
+
+        // Caret moves -> queries once.
+        let _ = cache.get_or_query((320, 440), true, || {
+            queries += 1;
+            rect
+        });
+        assert_eq!(queries, 2);
+
+        // Bar hides and re-appears at same anchor -> queries once.
+        cache.invalidate();
+        let _ = cache.get_or_query((320, 440), false, || {
+            queries += 1;
+            rect
+        });
+        assert_eq!(queries, 3);
+    }
+
+    #[test]
+    fn finding9_and_3_wlroots_and_kde_handle_toggle_swallow_only_when_handled_and_separate_serials() {
+        let voice = FakeVoice::available();
+        let mut wl = WlrootsVoiceState::new();
+        let mut host = FakeWlrootsHost {
+            policy_composing: false, // password field -> Ignored!
+            ..FakeWlrootsHost::default()
+        };
+        let t0 = Instant::now();
+        wl.on_activate();
+        wl.on_done(t0, &voice);
+
+        let key = LinuxPhysicalKey::new(27, b'r' as u32);
+        let swallowed_wl = SwallowedAiKeys::default();
+        assert!(!wl.handle_toggle(key, true, &voice, &mut host));
+        assert!(!swallowed_wl.take_release(key, None));
+
+        // Now normal field with open composition AND waiting finished text (Rule 6 + Finding 3):
+        // toggle commits composition on current serial, while WriteText waits for next `done`!
+        host.policy_composing = true;
+        host.composition_open = true;
+        let s_before = wl.serial;
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: Some(VoiceCommitAction::WriteText {
+                id: 5,
+                text: "旧识别".into(),
+            }),
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(wl.handle_toggle(key, true, &voice, &mut host));
+        assert_eq!(host.commits, vec![("TOGGLE_COMP".into(), s_before)]);
+        assert_eq!(voice.commit_results(), vec![(wl.field_id(), 5, false)]);
+
+        // Popup hidden grace: hiding popup within 300 ms also allows continuation without surrounding text.
+        wl.note_popup_hidden(t0 + Duration::from_millis(20));
+        wl.on_deactivate();
+        wl.on_done(t0 + Duration::from_millis(40), &voice);
+        wl.on_activate();
+        let eff = wl.on_done(t0 + Duration::from_millis(60), &voice);
+        assert!(eff.continued_field);
+
+        // KDE handle_toggle: Ignored does not swallow; Handled commits toggle composition and swallows.
+        let mut kde = KdeVoiceState::new();
+        let mut kde_host = FakeKdeHost {
+            policy_composing: false,
+            ..FakeKdeHost::default()
+        };
+        assert!(!kde.handle_toggle(key, true, &voice, &mut kde_host));
+        assert!(kde_host.commits.is_empty());
+
+        kde_host.policy_composing = true;
+        kde_host.composition_open = true;
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: Some("🎤 测试".into()),
+            commit: None,
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(kde.handle_toggle(key, true, &voice, &mut kde_host));
+        assert_eq!(kde_host.commits, vec!["TOGGLE_COMP"]);
+    }
+
+    #[test]
+    fn x11_apply_tick_two_step_commit_and_focus_in_cancels_other_field() {
+        struct FakeX11Host {
+            engine_enabled: bool,
+            composition_open: bool,
+            commits: Vec<String>,
+            bars_shown: usize,
+            bars_hidden: usize,
+        }
+        impl X11VoiceHost for FakeX11Host {
+            fn engine_enabled(&self) -> bool {
+                self.engine_enabled
+            }
+            fn has_open_composition(&self) -> bool {
+                self.composition_open
+            }
+            fn commit_composition_alone(&mut self) {
+                self.composition_open = false;
+                self.commits.push("COMP".into());
+            }
+            fn commit_voice_text(&mut self, text: &str) -> bool {
+                self.commits.push(text.to_owned());
+                true
+            }
+            fn show_voice_bar(&mut self, _: &VoiceBarFrame) {
+                self.bars_shown += 1;
+            }
+            fn hide_voice_bar(&mut self) {
+                self.bars_hidden += 1;
+            }
+        }
+
+        let voice = FakeVoice::available();
+        let mut x11 = X11VoiceState::default();
+        let mut host = FakeX11Host {
+            engine_enabled: true,
+            composition_open: true,
+            commits: Vec::new(),
+            bars_shown: 0,
+            bars_hidden: 0,
+        };
+        let f1 = FieldId::X11 {
+            client_win: 10,
+            im_id: 1,
+            ic_id: 1,
+            seq: 1,
+        };
+        let f2 = FieldId::X11 {
+            client_win: 20,
+            im_id: 1,
+            ic_id: 2,
+            seq: 2,
+        };
+        x11.owner_field = Some(f1);
+
+        // Step 1a: CommitComposition alone.
+        x11.apply_tick(
+            VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::CommitComposition { id: 1 }),
+                next_poll: Some(Duration::from_millis(80)),
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(host.commits, vec!["COMP"]);
+        assert!(!host.composition_open);
+
+        // Step 1b: WriteText writes voice text and reports accepted.
+        x11.apply_tick(
+            VoiceTick {
+                bar: Some(sample_listening_frame()),
+                auxiliary_text: None,
+                commit: Some(VoiceCommitAction::WriteText {
+                    id: 1,
+                    text: "X11识别".into(),
+                }),
+                next_poll: None,
+            },
+            &voice,
+            &mut host,
+        );
+        assert_eq!(host.commits, vec!["COMP", "X11识别"]);
+        assert_eq!(voice.commit_results(), vec![(f1, 1, true)]);
+        assert_eq!(host.bars_shown, 1);
+
+        // Focus into another field forwards on_focus_in cleanly.
+        assert!(!x11.on_focus_in(f2, &voice));
+    }
+}

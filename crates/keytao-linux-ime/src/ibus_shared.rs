@@ -572,8 +572,12 @@ pub enum KeyOutcome {
     /// Esc cancelled an active dictation and must be swallowed.
     VoiceCancelled,
     /// Voice shortcut triggered; caller commits any open composition in `state`
-    /// and toggles the shared voice controller.
-    VoiceToggle(Box<ImeState>),
+    /// and toggles the shared voice controller, recording `physical_key` as
+    /// swallowed ONLY if voice accepts the toggle (Finding 9).
+    VoiceToggle {
+        state: Box<ImeState>,
+        physical_key: crate::ai_actions::LinuxPhysicalKey,
+    },
     /// Tear the preedit and candidate UI down, then the client keeps the key.
     ClearUi,
     /// Publish the new IME state.
@@ -583,12 +587,22 @@ pub enum KeyOutcome {
     },
 }
 
+/// Result of [`process_key_event`], carrying both the key outcome and whether
+/// a visible voice error bar was dismissed by this key (Finding 7).
+#[derive(Debug)]
+pub struct KeyDispatch {
+    pub outcome: KeyOutcome,
+    pub dismissed_voice_error: bool,
+}
+
 impl KeyOutcome {
     /// What `ProcessKeyEvent` answers the client.
     pub fn accepted(&self) -> bool {
         match self {
             KeyOutcome::Forward | KeyOutcome::ClearUi => false,
-            KeyOutcome::Consumed | KeyOutcome::VoiceCancelled | KeyOutcome::VoiceToggle(_) => true,
+            KeyOutcome::Consumed | KeyOutcome::VoiceCancelled | KeyOutcome::VoiceToggle { .. } => {
+                true
+            }
             KeyOutcome::Publish { accepted, .. } => *accepted,
         }
     }
@@ -630,12 +644,13 @@ pub fn process_key_event(
     keycode: u32,
     state: u32,
     theme_resolver: &ThemeResolver,
-) -> KeyOutcome {
+) -> KeyDispatch {
     // IBus can report Super as the X11 Mod4 bit (1 << 6) instead of Rime's bit 26.
     // Mask off our private repeat bit defensively from untrusted client masks.
     let state = normalize_ibus_mods(state);
     let physical_key = crate::ai_actions::LinuxPhysicalKey::new(keycode, keyval);
-    match key_phase(keyval, state, session.input_policy()) {
+    let mut dismissed_voice_error = false;
+    let outcome = match key_phase(keyval, state, session.input_policy()) {
         KeyPhase::Sensitive => {
             control_alt_tap.clear();
             swallowed_ai_keys.clear();
@@ -643,12 +658,10 @@ pub fn process_key_event(
         }
         KeyPhase::OtherRelease => {
             if swallowed_ai_keys.take_release(physical_key, None) {
-                return KeyOutcome::Consumed;
-            }
-            if let Some(result) = control_alt_tap.release(keyval, state, session) {
-                return KeyOutcome::from_result(Some(result));
-            }
-            if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
+                KeyOutcome::Consumed
+            } else if let Some(result) = control_alt_tap.release(keyval, state, session) {
+                KeyOutcome::from_result(Some(result))
+            } else if key_policy::should_forward_chord_release(keyval, state, &session.state()) {
                 KeyOutcome::from_result(session.process_key_result(keyval, state))
             } else {
                 KeyOutcome::Forward
@@ -662,68 +675,91 @@ pub fn process_key_event(
         }
         KeyPhase::Press => {
             if swallowed_ai_keys.on_press(physical_key, None) {
-                return KeyOutcome::Consumed;
-            }
-            if control_alt_tap.press(keyval, state) {
-                return KeyOutcome::Forward;
-            }
-            tracing::trace!(
-                "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
-            );
-            let before = session.state();
-            let is_voice_shortcut = key_policy::is_configured_voice_shortcut(keyval, state, &before);
-            match crate::voice::global().on_key_press(
-                field,
-                keyval,
-                state,
-                key_policy::is_modifier_keysym(keyval),
-                is_voice_shortcut,
-            ) {
-                crate::voice::KeyIntercept::CancelAndSwallow => {
-                    swallowed_ai_keys.record_swallowed(physical_key);
-                    return KeyOutcome::VoiceCancelled;
+                KeyOutcome::Consumed
+            } else if control_alt_tap.press(keyval, state) {
+                KeyOutcome::Forward
+            } else {
+                tracing::trace!(
+                    "IBus ProcessKeyEvent keyval={keyval:#x} keycode={keycode} state={state:#x}"
+                );
+                let before = session.state();
+                let is_voice_shortcut =
+                    key_policy::is_configured_voice_shortcut(keyval, state, &before);
+                let intercepted = crate::voice::global().on_key_press(
+                    field,
+                    keyval,
+                    state,
+                    key_policy::is_modifier_keysym(keyval),
+                    is_voice_shortcut,
+                );
+                match intercepted {
+                    crate::voice::KeyIntercept::CancelAndSwallow => {
+                        swallowed_ai_keys.record_swallowed(physical_key);
+                        return KeyDispatch {
+                            outcome: KeyOutcome::VoiceCancelled,
+                            dismissed_voice_error: false,
+                        };
+                    }
+                    crate::voice::KeyIntercept::DismissedError => {
+                        dismissed_voice_error = true;
+                    }
+                    crate::voice::KeyIntercept::PassThrough => {}
                 }
-                crate::voice::KeyIntercept::DismissedError
-                | crate::voice::KeyIntercept::PassThrough => {}
-            }
-            if is_voice_shortcut && !crate::voice::global().is_available() {
-                return KeyOutcome::Forward;
-            }
-            match press_route(keyval, state, &before) {
-                PressRoute::SystemShortcut => KeyOutcome::Forward,
-                PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
-                PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
-                PressRoute::Rime => {
-                    let mods = if is_shift_key(keyval) {
-                        shift_key_modifiers(state)
-                    } else {
-                        state
-                    };
-                    let keysym = key_policy::candidate_arrow_key(
-                        keyval,
-                        mods,
-                        &before,
-                        candidate_panel_layout(&theme_resolver.current()),
-                    );
-                    let result = session.process_key_result(keysym, mods);
-                    if let Some(result) = &result {
-                        if let Some(action) = result.state.ai_action {
-                            swallowed_ai_keys.record_swallowed(physical_key);
-                            crate::ai_actions::launch_ai_action(action);
-                            return KeyOutcome::Consumed;
-                        }
-                        if result.state.voice_toggle {
-                            if !crate::voice::global().is_available() {
-                                return KeyOutcome::Forward;
+                if is_voice_shortcut && !crate::voice::global().is_available() {
+                    KeyOutcome::Forward
+                } else {
+                    match press_route(keyval, state, &before) {
+                        PressRoute::SystemShortcut => KeyOutcome::Forward,
+                        PressRoute::BypassEmptyComposition => KeyOutcome::ClearUi,
+                        PressRoute::Enter => KeyOutcome::from_result(session.process_enter()),
+                        PressRoute::Rime => {
+                            let mods = if is_shift_key(keyval) {
+                                shift_key_modifiers(state)
+                            } else {
+                                state
+                            };
+                            let keysym = key_policy::candidate_arrow_key(
+                                keyval,
+                                mods,
+                                &before,
+                                candidate_panel_layout(&theme_resolver.current()),
+                            );
+                            let result = session.process_key_result(keysym, mods);
+                            if let Some(result) = &result {
+                                if let Some(action) = result.state.ai_action {
+                                    swallowed_ai_keys.record_swallowed(physical_key);
+                                    crate::ai_actions::launch_ai_action(action);
+                                    return KeyDispatch {
+                                        outcome: KeyOutcome::Consumed,
+                                        dismissed_voice_error,
+                                    };
+                                }
+                                if result.state.voice_toggle {
+                                    if !crate::voice::global().is_available() {
+                                        return KeyDispatch {
+                                            outcome: KeyOutcome::Forward,
+                                            dismissed_voice_error,
+                                        };
+                                    }
+                                    return KeyDispatch {
+                                        outcome: KeyOutcome::VoiceToggle {
+                                            state: Box::new(result.state.clone()),
+                                            physical_key,
+                                        },
+                                        dismissed_voice_error,
+                                    };
+                                }
                             }
-                            swallowed_ai_keys.record_swallowed(physical_key);
-                            return KeyOutcome::VoiceToggle(Box::new(result.state.clone()));
+                            KeyOutcome::from_result(result)
                         }
                     }
-                    KeyOutcome::from_result(result)
                 }
             }
         }
+    };
+    KeyDispatch {
+        outcome,
+        dismissed_voice_error,
     }
 }
 

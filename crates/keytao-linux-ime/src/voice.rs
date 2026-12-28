@@ -8,6 +8,7 @@
 //! here so no backend carries its own copy of the rules.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -41,9 +42,26 @@ pub const POLL_ANIM_INTERVAL: Duration = Duration::from_millis(16);
 /// committing the composition) or for a refusing application to accept it.
 pub const PENDING_TEXT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const RIME_MOD_SHIFT: u32 = 1 << 0;
 const RIME_MOD_CONTROL: u32 = 1 << 2;
 const RIME_MOD_ALT: u32 = 1 << 3;
+const RIME_MOD_ALTGR: u32 = 1 << 7;
 const RIME_MOD_SUPER: u32 = 1 << 26;
+/// Amendment rule 5: Esc cancels only when pressed with NO modifier.
+/// Lock states (CapsLock / NumLock) are not modifiers.
+const ESC_FORBIDDEN_MODS: u32 =
+    RIME_MOD_SHIFT | RIME_MOD_CONTROL | RIME_MOD_ALT | RIME_MOD_ALTGR | RIME_MOD_SUPER;
+
+/// Which Linux backend owns a [`FieldId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum BackendKind {
+    WaylandWlroots,
+    WaylandKde,
+    X11,
+    IbusShim,
+    GnomeIbus,
+}
 
 /// Identifies the input field / context that owns an active dictation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,9 +73,22 @@ pub enum FieldId {
         client_win: u32,
         im_id: u16,
         ic_id: u16,
+        seq: u64,
     },
     IbusContext(u64),
     GnomeEngine(u64),
+}
+
+impl FieldId {
+    pub const fn backend(self) -> BackendKind {
+        match self {
+            Self::WaylandWlroots(_) => BackendKind::WaylandWlroots,
+            Self::WaylandKde(_) => BackendKind::WaylandKde,
+            Self::X11 { .. } => BackendKind::X11,
+            Self::IbusContext(_) => BackendKind::IbusShim,
+            Self::GnomeEngine(_) => BackendKind::GnomeIbus,
+        }
+    }
 }
 
 /// Result of inspecting a key press against the active voice state before
@@ -90,6 +121,7 @@ pub enum ToggleOutcome {
 /// Snapshot of what the floating voice bar should render right now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceBarFrame {
+    pub dictation: u64,
     pub phase: VoiceBarPhase,
     pub text: String,
     pub level: f32,
@@ -99,14 +131,18 @@ pub struct VoiceBarFrame {
     pub reduce_motion: bool,
 }
 
-/// Finished recognition text ready to be written into the owner field.
+/// Action to execute for finished recognition text (amendment rule 1:
+/// committing an open composition after 10 s and writing the voice text are
+/// always two separate steps, never one).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingCommit {
-    pub id: u64,
-    pub text: String,
-    /// True when finished text waited >= 10 s while a composition stayed open:
-    /// commit the open composition before writing `text`.
-    pub commit_composition_first: bool,
+pub enum VoiceCommitAction {
+    /// Step 1a: finished text waited >= 10 s while a composition stayed open.
+    /// Commit the open composition ALONE through the exact AI-shortcut path;
+    /// do not touch the voice text or clear voice state.
+    CommitComposition { id: u64 },
+    /// Step 1b: no composition is open; write `text` once through the normal
+    /// commit path and report acceptance via `report_commit_result`.
+    WriteText { id: u64, text: String },
 }
 
 /// Output of one non-blocking voice tick for the owner field.
@@ -117,8 +153,8 @@ pub struct VoiceTick {
     /// Auxiliary text for GNOME / Kimpanel-only mode (`None` when hidden or
     /// when a composition is open).
     pub auxiliary_text: Option<String>,
-    /// Finished text ready to commit into the owner field, if any.
-    pub commit: Option<PendingCommit>,
+    /// Next commit step for finished text, if any.
+    pub commit: Option<VoiceCommitAction>,
     /// Delay until the next tick, or `None` when completely idle (no timer).
     pub next_poll: Option<Duration>,
 }
@@ -402,6 +438,7 @@ fn parse_kde_animations_disabled(contents: &str) -> bool {
 
 #[derive(Clone, Debug)]
 struct VisibleContent {
+    dictation: u64,
     phase: VoiceBarPhase,
     text: String,
     level: f32,
@@ -419,7 +456,9 @@ enum FadeState {
 struct PendingText {
     id: u64,
     text: String,
-    since: Instant,
+    arrived_at: Instant,
+    /// Started on the first step-1b write attempt (not when text arrived).
+    first_write_try: Option<Instant>,
     attempts: u32,
 }
 
@@ -427,7 +466,11 @@ struct VoiceInner {
     dictation: Option<Dictation>,
     owner: Option<FieldId>,
     composition_open: bool,
-    pending_text: Option<PendingText>,
+    pending_texts: VecDeque<PendingText>,
+    /// Non-empty partial/converting text seen for the current dictation id so
+    /// an error after recognized text delivers that text instead of an error
+    /// bar (amendment rule 9).
+    recognized_text: Option<(u64, String)>,
     next_pending_id: u64,
     shown_since: Option<Instant>,
     fade: FadeState,
@@ -441,7 +484,8 @@ impl Default for VoiceInner {
             dictation: None,
             owner: None,
             composition_open: false,
-            pending_text: None,
+            pending_texts: VecDeque::new(),
+            recognized_text: None,
             next_pending_id: 1,
             shown_since: None,
             fade: FadeState::Hidden,
@@ -513,10 +557,13 @@ impl DaemonVoice {
     }
 
     /// True if a helper binary is available (or a `Dictation` is already alive).
-    /// Does NOT spawn any process or thread.
+    /// Does NOT spawn any process or thread, and never holds the state lock
+    /// while invoking `helper_resolver` (amendment rule 8).
     pub fn is_available(&self) -> bool {
-        let inner = self.lock();
-        inner.dictation.is_some() || (self.helper_resolver)().is_some()
+        if self.lock().dictation.is_some() {
+            return true;
+        }
+        (self.helper_resolver)().is_some()
     }
 
     /// True when the controller has never initialized `Dictation` (zero process,
@@ -534,7 +581,7 @@ impl DaemonVoice {
         if inner.owner != Some(field) {
             return false;
         }
-        if inner.pending_text.is_some() || !matches!(inner.fade, FadeState::Hidden) {
+        if !inner.pending_texts.is_empty() || !matches!(inner.fade, FadeState::Hidden) {
             return true;
         }
         inner
@@ -544,8 +591,8 @@ impl DaemonVoice {
     }
 
     /// Handle a key press BEFORE librime / app sees it.
-    /// - Esc (without Ctrl/Alt/Super) during `Listening` or `Converting` cancels
-    ///   dictation and must be swallowed (press and release).
+    /// - Unmodified Esc during `Listening` or `Converting` cancels dictation
+    ///   and must be swallowed (press and release).
     /// - Any non-modifier key (other than the voice shortcut itself) dismisses a
     ///   visible error bar and passes through untouched.
     pub fn on_key_press(
@@ -587,15 +634,15 @@ impl DaemonVoice {
             .dictation
             .as_mut()
             .map_or(Phase::Hidden, |d| d.view().phase);
-        let has_command_mods = mods & (RIME_MOD_CONTROL | RIME_MOD_ALT | RIME_MOD_SUPER) != 0;
         if keysym == XK_ESCAPE
-            && !has_command_mods
+            && (mods & ESC_FORBIDDEN_MODS == 0)
             && matches!(phase, Phase::Listening | Phase::Converting)
         {
             if let Some(d) = inner.dictation.as_mut() {
                 d.cancel();
             }
-            inner.pending_text = None;
+            inner.pending_texts.clear();
+            inner.recognized_text = None;
             Self::begin_fade_out_or_hide(&mut inner, now, false);
             return KeyIntercept::CancelAndSwallow;
         }
@@ -603,8 +650,9 @@ impl DaemonVoice {
             if let Some(d) = inner.dictation.as_mut() {
                 d.dismiss_error();
             }
+            inner.recognized_text = None;
             Self::hide_immediately(&mut inner);
-            if inner.pending_text.is_none() {
+            if inner.pending_texts.is_empty() {
                 inner.owner = None;
             }
             return KeyIntercept::DismissedError;
@@ -632,18 +680,37 @@ impl DaemonVoice {
         if !policy_composing || !engine_enabled {
             return ToggleOutcome::Ignored;
         }
-        let mut inner = self.lock();
-        if inner.dictation.is_none() {
+        // Amendment rule 8: never hold the state mutex while invoking external
+        // filesystem/config resolvers.
+        let needs_dictation = self.lock().dictation.is_none();
+        let resolved_spec = if needs_dictation {
             let Some(spec) = (self.helper_resolver)() else {
                 return ToggleOutcome::HelperMissing;
             };
-            inner.dictation = Some(Dictation::new(spec));
+            Some(spec)
+        } else {
+            None
+        };
+        let reduce_motion = (self.reduce_motion_resolver)();
+        let model = (self.model_resolver)();
+
+        let mut inner = self.lock();
+        if inner.dictation.is_none() {
+            if let Some(spec) = resolved_spec {
+                inner.dictation = Some(Dictation::new(spec));
+            } else {
+                return ToggleOutcome::HelperMissing;
+            }
         }
         if inner.owner.is_some_and(|o| o != field) {
             Self::cancel_locked(&mut inner, true);
+        } else if inner.owner == Some(field) {
+            // Amendment rule 6: text that is finished but not fetched yet
+            // survives a new shortcut — fetch it BEFORE `d.toggle()` clears
+            // `Dictation`'s internal completed buffer.
+            Self::harvest_finished_text(&mut inner, now);
         }
-        inner.reduce_motion = (self.reduce_motion_resolver)();
-        let model = (self.model_resolver)();
+        inner.reduce_motion = reduce_motion;
         inner.owner = Some(field);
         inner.composition_open = false;
         if let Some(d) = inner.dictation.as_mut() {
@@ -664,9 +731,11 @@ impl DaemonVoice {
         }
     }
 
-    /// Focus left `field` (`focus_out`, `unset_focus`, `deactivate`, `destroy`,
-    /// `disable`, or `reset`). Cancels immediately and drops any pending text.
-    pub fn on_focus_out(&self, field: FieldId) -> bool {
+    /// Single canonical "this field has ended" entry point used by every
+    /// backend for focus_out, unset_focus, deactivate, destroy, disable, reset,
+    /// sensitive content type, or client disconnect. Cancels immediately and
+    /// drops any pending text for `field`.
+    pub fn end_field(&self, field: FieldId) -> bool {
         let mut inner = self.lock();
         if inner.owner == Some(field) {
             Self::cancel_locked(&mut inner, true);
@@ -676,16 +745,24 @@ impl DaemonVoice {
         }
     }
 
-    /// The field turned into a password, PIN, or hidden-text input.
-    pub fn on_sensitive_field(&self, field: FieldId) -> bool {
-        self.on_focus_out(field)
+    /// End any active dictation owned by `backend` (called when a backend loses
+    /// its daemon/display connection or exits its loop in multi-backend mode).
+    /// Leaves dictations owned by sibling backends untouched.
+    pub fn end_backend(&self, backend: BackendKind) -> bool {
+        let mut inner = self.lock();
+        if inner.owner.is_some_and(|o| o.backend() == backend) {
+            Self::cancel_locked(&mut inner, true);
+            true
+        } else {
+            false
+        }
     }
 
     /// The input method daemon was switched off.
     pub fn on_daemon_disabled(&self) -> bool {
         let mut inner = self.lock();
         if inner.owner.is_some()
-            || inner.pending_text.is_some()
+            || !inner.pending_texts.is_empty()
             || inner.dictation.as_ref().is_some_and(Dictation::is_active)
         {
             Self::cancel_locked(&mut inner, true);
@@ -695,18 +772,28 @@ impl DaemonVoice {
         }
     }
 
-    /// Dismiss any visible error phase for `field` (e.g. after clicking `[去下载]`).
+    /// Dismiss any visible error phase for `field` (e.g. after clicking
+    /// `[去下载]`). Carries the dictation number (amendment rule 7): a callback
+    /// with an older dictation number does nothing.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn dismiss_error(&self, field: FieldId) -> bool {
+    pub fn dismiss_error(&self, field: FieldId, dictation: u64) -> bool {
         let mut inner = self.lock();
         if inner.owner != Some(field) {
+            return false;
+        }
+        let current_dictation = inner
+            .dictation
+            .as_mut()
+            .map_or(0, |d| d.view().dictation);
+        if dictation != 0 && current_dictation != dictation {
             return false;
         }
         if let Some(d) = inner.dictation.as_mut() {
             d.dismiss_error();
         }
+        inner.recognized_text = None;
         Self::hide_immediately(&mut inner);
-        if inner.pending_text.is_none() {
+        if inner.pending_texts.is_empty() {
             inner.owner = None;
         }
         true
@@ -723,7 +810,8 @@ impl DaemonVoice {
     }
 
     /// Report whether the application accepted committing `pending_id`.
-    /// When refused, the text is retained and retried until 10 s have passed.
+    /// When refused, the text is retained and retried until 10 s have passed
+    /// since the FIRST write try of step 1b (amendment rule 1b).
     pub fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
         self.report_commit_result_at(field, pending_id, accepted, Instant::now());
     }
@@ -739,42 +827,96 @@ impl DaemonVoice {
         if inner.owner != Some(field) {
             return;
         }
-        let drop_pending = if let Some(pending) = inner.pending_text.as_mut() {
+        let drop_front = if let Some(pending) = inner.pending_texts.front_mut() {
             if pending.id != pending_id {
                 return;
             }
             if accepted {
                 true
             } else {
+                let first_try = *pending.first_write_try.get_or_insert(now);
                 pending.attempts = pending.attempts.saturating_add(1);
-                now.saturating_duration_since(pending.since) >= PENDING_TEXT_TIMEOUT
+                now.saturating_duration_since(first_try) >= PENDING_TEXT_TIMEOUT
             }
         } else {
             return;
         };
-        if drop_pending {
-            inner.pending_text = None;
+        if drop_front {
+            inner.pending_texts.pop_front();
             let still_running = inner
                 .dictation
                 .as_mut()
                 .is_some_and(|d| d.is_active() || d.view().phase != Phase::Hidden);
-            if !still_running && matches!(inner.fade, FadeState::Hidden) {
+            if inner.pending_texts.is_empty()
+                && !still_running
+                && matches!(inner.fade, FadeState::Hidden)
+            {
                 inner.owner = None;
             }
         }
     }
 
     /// End any running dictation and tear down the helper process immediately.
+    /// Releases the state mutex BEFORE dropping `Dictation` (whose `Drop` joins
+    /// the supervisor thread) per amendment rule 8.
     pub fn shutdown(&self) {
-        let mut inner = self.lock();
-        if let Some(mut d) = inner.dictation.take() {
+        let dictation = {
+            let mut inner = self.lock();
+            let d = inner.dictation.take();
+            inner.owner = None;
+            inner.composition_open = false;
+            inner.pending_texts.clear();
+            inner.recognized_text = None;
+            Self::hide_immediately(&mut inner);
+            d
+        };
+        if let Some(mut d) = dictation {
             d.cancel();
             drop(d);
         }
-        inner.owner = None;
-        inner.composition_open = false;
-        inner.pending_text = None;
-        Self::hide_immediately(&mut inner);
+    }
+
+    fn enqueue_pending(inner: &mut VoiceInner, text: String, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let id = inner.next_pending_id;
+        inner.next_pending_id = inner.next_pending_id.saturating_add(1);
+        inner.pending_texts.push_back(PendingText {
+            id,
+            text,
+            arrived_at: now,
+            first_write_try: None,
+            attempts: 0,
+        });
+    }
+
+    /// Pull any finished text out of `Dictation` (or recover recognized text
+    /// from an error per amendment rule 9) into `pending_texts`.
+    fn harvest_finished_text(inner: &mut VoiceInner, now: Instant) {
+        let Some(d) = inner.dictation.as_mut() else {
+            return;
+        };
+        let view = d.view();
+        if let Some(text) = d.take_text().filter(|t| !t.is_empty()) {
+            inner.recognized_text = None;
+            Self::enqueue_pending(inner, text, now);
+            return;
+        }
+        if matches!(view.phase, Phase::Listening | Phase::Converting)
+            && !view.text.trim().is_empty()
+        {
+            inner.recognized_text = Some((view.dictation, view.text));
+        } else if view.phase.is_error() {
+            if let Some((did, text)) = inner.recognized_text.take() {
+                if did == view.dictation && !text.trim().is_empty() {
+                    d.dismiss_error();
+                    Self::enqueue_pending(inner, text, now);
+                }
+            }
+        } else if view.phase == Phase::Hidden && !d.is_active() {
+            inner.recognized_text = None;
+        }
     }
 
     fn cancel_locked(inner: &mut VoiceInner, immediate_hide: bool) {
@@ -782,7 +924,8 @@ impl DaemonVoice {
             d.cancel();
             let _ = d.take_text();
         }
-        inner.pending_text = None;
+        inner.pending_texts.clear();
+        inner.recognized_text = None;
         inner.owner = None;
         inner.composition_open = false;
         if immediate_hide {
@@ -824,64 +967,52 @@ impl DaemonVoice {
         }
         inner.composition_open = composition_open;
 
-        let (view, is_active, taken_text) = match inner.dictation.as_mut() {
-            Some(d) => {
-                let view = d.view();
-                let active = d.is_active();
-                let text = d.take_text();
-                (view, active, text)
-            }
-            None => {
-                Self::hide_immediately(inner);
-                inner.owner = None;
-                inner.pending_text = None;
-                return VoiceTick::idle();
-            }
-        };
-
-        if let Some(text) = taken_text.filter(|t| !t.is_empty()) {
-            let id = inner.next_pending_id;
-            inner.next_pending_id = inner.next_pending_id.saturating_add(1);
-            inner.pending_text = Some(PendingText {
-                id,
-                text,
-                since: now,
-                attempts: 0,
-            });
+        if inner.dictation.is_none() {
+            Self::hide_immediately(inner);
+            inner.owner = None;
+            inner.pending_texts.clear();
+            inner.recognized_text = None;
+            return VoiceTick::idle();
         }
 
-        // Decide whether pending finished text should be committed now.
+        Self::harvest_finished_text(inner, now);
+
+        let (view, is_active) = {
+            let d = inner.dictation.as_mut().unwrap();
+            (d.view(), d.is_active())
+        };
+
+        // Decide the next commit step (amendment rule 1: two separate steps).
         let mut commit = None;
         let mut drop_expired = false;
-        if let Some(pending) = inner.pending_text.as_ref() {
-            let elapsed = now.saturating_duration_since(pending.since);
-            let expired = elapsed >= PENDING_TEXT_TIMEOUT;
+        if let Some(pending) = inner.pending_texts.front_mut() {
             if composition_open {
-                if expired {
-                    commit = Some(PendingCommit {
+                if now.saturating_duration_since(pending.arrived_at) >= PENDING_TEXT_TIMEOUT {
+                    commit = Some(VoiceCommitAction::CommitComposition { id: pending.id });
+                }
+            } else {
+                let first_try = *pending.first_write_try.get_or_insert(now);
+                let retry_expired = pending.attempts > 0
+                    && now.saturating_duration_since(first_try) >= PENDING_TEXT_TIMEOUT;
+                if retry_expired {
+                    drop_expired = true;
+                } else {
+                    commit = Some(VoiceCommitAction::WriteText {
                         id: pending.id,
                         text: pending.text.clone(),
-                        commit_composition_first: true,
                     });
                 }
-            } else if expired && pending.attempts > 0 {
-                drop_expired = true;
-            } else {
-                commit = Some(PendingCommit {
-                    id: pending.id,
-                    text: pending.text.clone(),
-                    commit_composition_first: false,
-                });
             }
         }
         if drop_expired {
-            inner.pending_text = None;
+            inner.pending_texts.pop_front();
         }
 
         let target_visible = view.phase != Phase::Hidden && !composition_open;
         let reduce_motion = inner.reduce_motion;
         if target_visible {
             let content = VisibleContent {
+                dictation: view.dictation,
                 phase: phase_to_bar_phase(view.phase),
                 text: view.text.clone(),
                 level: view.level,
@@ -910,6 +1041,7 @@ impl DaemonVoice {
         let bar = match inner.fade {
             FadeState::Hidden => None,
             FadeState::Shown => inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                dictation: content.dictation,
                 phase: content.phase,
                 text: content.text.clone(),
                 level: content.level,
@@ -929,6 +1061,7 @@ impl DaemonVoice {
                     fade_animating = true;
                 }
                 inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                    dictation: content.dictation,
                     phase: content.phase,
                     text: content.text.clone(),
                     level: content.level,
@@ -949,6 +1082,7 @@ impl DaemonVoice {
                 } else {
                     fade_animating = true;
                     inner.last_visible.as_ref().map(|content| VoiceBarFrame {
+                        dictation: content.dictation,
                         phase: content.phase,
                         text: content.text.clone(),
                         level: content.level,
@@ -974,7 +1108,7 @@ impl DaemonVoice {
             && !reduce_motion;
         let next_poll = if fade_animating || bar_animating {
             Some(POLL_ANIM_INTERVAL)
-        } else if is_active || view.phase != Phase::Hidden || inner.pending_text.is_some() {
+        } else if is_active || view.phase != Phase::Hidden || !inner.pending_texts.is_empty() {
             Some(POLL_VIEW_INTERVAL)
         } else {
             inner.owner = None;
@@ -1003,11 +1137,13 @@ mod tests {
         client_win: 100,
         im_id: 1,
         ic_id: 1,
+        seq: 1,
     };
     const FIELD_B: FieldId = FieldId::X11 {
         client_win: 200,
         im_id: 1,
         ic_id: 2,
+        seq: 2,
     };
 
     fn fake_helper_script(body: &str) -> (PathBuf, PathBuf) {
@@ -1320,10 +1456,11 @@ def send_frame(kind, obj):
             ToggleOutcome::Handled(_)
         ));
         let done = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
-        let commit = done.commit.clone().unwrap();
-        assert_eq!(commit.text, "第1次识别。");
-        assert!(!commit.commit_composition_first);
-        voice.report_commit_result(FIELD_A, commit.id, true);
+        let Some(VoiceCommitAction::WriteText { id, text }) = done.commit.clone() else {
+            panic!("expected WriteText, got {:?}", done.commit);
+        };
+        assert_eq!(text, "第1次识别。");
+        voice.report_commit_result(FIELD_A, id, true);
 
         // Must never write twice and timer must stop once hidden.
         let idle = voice.tick(FIELD_A, false);
@@ -1345,9 +1482,11 @@ def send_frame(kind, obj):
             ToggleOutcome::Handled(_)
         ));
         let done2 = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
-        let commit2 = done2.commit.unwrap();
-        assert_eq!(commit2.text, "第2次识别。");
-        voice.report_commit_result(FIELD_A, commit2.id, true);
+        let Some(VoiceCommitAction::WriteText { id: id2, text: text2 }) = done2.commit else {
+            panic!("expected WriteText");
+        };
+        assert_eq!(text2, "第2次识别。");
+        voice.report_commit_result(FIELD_A, id2, true);
         assert_eq!(voice.tick(FIELD_A, false).next_poll, None);
 
         voice.shutdown();
@@ -1466,7 +1605,7 @@ def send_frame(kind, obj):
         // Sensitive field cancels.
         voice.on_voice_toggle(FIELD_A, true, true);
         wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
-        assert!(voice.on_sensitive_field(FIELD_A));
+        assert!(voice.end_field(FIELD_A));
         assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
 
         // Daemon disabled cancels.
@@ -1518,29 +1657,42 @@ def send_frame(kind, obj):
         assert!(waiting.next_poll.is_some());
         // Composition ends -> text released immediately.
         let ready = voice.tick(FIELD_A, false);
-        let commit = ready.commit.expect("text should release when composition ends");
-        assert_eq!(commit.text, "等待写入");
-        assert!(!commit.commit_composition_first);
-        voice.report_commit_result(FIELD_A, commit.id, true);
+        let Some(VoiceCommitAction::WriteText { id, text }) = ready.commit else {
+            panic!("text should release when composition ends: {:?}", ready.commit);
+        };
+        assert_eq!(text, "等待写入");
+        voice.report_commit_result(FIELD_A, id, true);
 
-        // Case 2: composition stays open past 10 s -> commit_composition_first = true!
+        // Case 2: composition stays open past 10 s -> TWO separate steps (amendment rule 1):
+        // step 1a: CommitComposition alone (voice text untouched);
+        // step 1b: once composition closes, WriteText delivers the voice text.
         voice.on_voice_toggle(FIELD_A, true, true);
         wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
         std::thread::sleep(Duration::from_millis(200));
         let t0 = Instant::now();
         let waiting2 = voice.tick_at(FIELD_A, true, t0);
         assert_eq!(waiting2.commit, None);
-        let forced = voice.tick_at(FIELD_A, true, t0 + PENDING_TEXT_TIMEOUT);
-        let forced_commit = forced
-            .commit
-            .expect("after 10 s waiting, text must commit with composition first");
-        assert!(forced_commit.commit_composition_first);
-        assert_eq!(forced_commit.text, "等待写入");
+        let step1a = voice.tick_at(FIELD_A, true, t0 + PENDING_TEXT_TIMEOUT);
+        assert!(
+            matches!(step1a.commit, Some(VoiceCommitAction::CommitComposition { .. })),
+            "step 1a must commit composition alone: {:?}",
+            step1a.commit
+        );
+        // Step 1b: composition is now closed -> WriteText delivers voice text.
+        let step1b = voice.tick_at(
+            FIELD_A,
+            false,
+            t0 + PENDING_TEXT_TIMEOUT + Duration::from_millis(10),
+        );
+        let Some(VoiceCommitAction::WriteText { id: id2, text: text2 }) = step1b.commit else {
+            panic!("step 1b must write voice text after composition closes: {:?}", step1b.commit);
+        };
+        assert_eq!(text2, "等待写入");
         voice.report_commit_result_at(
             FIELD_A,
-            forced_commit.id,
+            id2,
             true,
-            t0 + PENDING_TEXT_TIMEOUT,
+            t0 + PENDING_TEXT_TIMEOUT + Duration::from_millis(10),
         );
 
         voice.shutdown();
@@ -1571,17 +1723,22 @@ def send_frame(kind, obj):
 
         voice.on_voice_toggle(FIELD_A, true, true);
         let first = wait_tick(&voice, FIELD_A, false, |t| t.commit.is_some());
-        let c1 = first.commit.unwrap();
+        let Some(VoiceCommitAction::WriteText { id: c1_id, .. }) = first.commit else {
+            panic!("expected WriteText");
+        };
         let t0 = Instant::now();
-        voice.report_commit_result_at(FIELD_A, c1.id, false, t0);
+        voice.report_commit_result_at(FIELD_A, c1_id, false, t0);
 
         // Still retried at +5 s.
         let retry = voice.tick_at(FIELD_A, false, t0 + Duration::from_secs(5));
-        assert_eq!(retry.commit.as_ref().map(|c| c.text.as_str()), Some("重试文本"));
-        voice.report_commit_result_at(FIELD_A, c1.id, false, t0 + Duration::from_secs(5));
+        assert!(matches!(
+            retry.commit,
+            Some(VoiceCommitAction::WriteText { ref text, .. }) if text == "重试文本"
+        ));
+        voice.report_commit_result_at(FIELD_A, c1_id, false, t0 + Duration::from_secs(5));
 
         // Refused past 10 s -> dropped.
-        voice.report_commit_result_at(FIELD_A, c1.id, false, t0 + Duration::from_secs(11));
+        voice.report_commit_result_at(FIELD_A, c1_id, false, t0 + Duration::from_secs(11));
         let after = voice.tick_at(FIELD_A, false, t0 + Duration::from_secs(11));
         assert_eq!(after.commit, None);
         assert_eq!(after.next_poll, None);
@@ -1707,5 +1864,314 @@ if f:
             "[KDE]\nAnimationDurationFactor=0\n"
         ));
         assert!(!parse_kde_animations_disabled("AnimationDurationFactor=1"));
+    }
+
+    #[test]
+    fn amend_rule5_shift_esc_does_not_cancel_dictation() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+        });
+        assert_eq!(
+            voice.on_key_press(FIELD_A, XK_ESCAPE, 1 << 0, false, false),
+            KeyIntercept::PassThrough
+        );
+        assert!(voice.is_active_for(FIELD_A));
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amend_rule6_unfetched_finished_text_survives_new_shortcut() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        if did == 1:
+            send_frame(FRAME_DONE, {{'id': did, 'text': '先写完这句'}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice.on_voice_toggle(FIELD_A, true, true);
+        std::thread::sleep(Duration::from_millis(250));
+        let ToggleOutcome::Handled(tick) = voice.on_voice_toggle(FIELD_A, true, true) else {
+            panic!("expected Handled");
+        };
+        assert!(
+            matches!(
+                tick.commit,
+                Some(VoiceCommitAction::WriteText { ref text, .. }) if text == "先写完这句"
+            ),
+            "unfetched finished text must survive a new shortcut and be written first: {:?}",
+            tick.commit
+        );
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amend_rule1_retry_timeout_starts_at_first_write_try_not_arrival() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_DONE, {{'id': did, 'text': '延迟重试'}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice.on_voice_toggle(FIELD_A, true, true);
+        std::thread::sleep(Duration::from_millis(200));
+        let t0 = Instant::now();
+        assert_eq!(voice.tick_at(FIELD_A, true, t0).commit, None);
+        let step1a = voice.tick_at(FIELD_A, true, t0 + PENDING_TEXT_TIMEOUT);
+        assert!(matches!(
+            step1a.commit,
+            Some(VoiceCommitAction::CommitComposition { .. })
+        ));
+        let t_write = t0 + PENDING_TEXT_TIMEOUT + Duration::from_millis(50);
+        let first_write = voice.tick_at(FIELD_A, false, t_write);
+        let Some(VoiceCommitAction::WriteText { id, .. }) = first_write.commit else {
+            panic!("write should be attempted once composition closes");
+        };
+        // Refusing at t_write must NOT drop it immediately even though t_write - t0 > 10s.
+        voice.report_commit_result_at(FIELD_A, id, false, t_write);
+        let still_there = voice.tick_at(FIELD_A, false, t_write + Duration::from_secs(5));
+        assert!(
+            matches!(still_there.commit, Some(VoiceCommitAction::WriteText { .. })),
+            "10 s retry budget must start at first write try, not text arrival"
+        );
+        // Past 10 s since t_write, refusal drops only the voice text.
+        voice.report_commit_result_at(
+            FIELD_A,
+            id,
+            false,
+            t_write + PENDING_TEXT_TIMEOUT + Duration::from_millis(10),
+        );
+        assert_eq!(
+            voice
+                .tick_at(
+                    FIELD_A,
+                    false,
+                    t_write + PENDING_TEXT_TIMEOUT + Duration::from_millis(10)
+                )
+                .commit,
+            None
+        );
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amend_rule7_stale_dictation_callback_does_nothing() {
+        let (dir, script) = fake_helper_script(&format!(
+            "{}while True:\n    f = read_frame()\n    if not f: break\n",
+            python_helper_common()
+        ));
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || None,
+            || true,
+        );
+        let ToggleOutcome::Handled(tick1) = voice.on_voice_toggle(FIELD_A, true, true) else {
+            panic!("expected Handled");
+        };
+        let d1 = tick1.bar.as_ref().unwrap().dictation;
+        assert!(d1 >= 1);
+        // Start a second dictation (also NoModel) with dictation id d2 > d1.
+        let ToggleOutcome::Handled(tick2) = voice.on_voice_toggle(FIELD_A, true, true) else {
+            panic!("expected Handled");
+        };
+        let d2 = tick2.bar.as_ref().unwrap().dictation;
+        assert!(d2 > d1);
+        // Stale dismiss callback from d1 must do nothing.
+        assert!(!voice.dismiss_error(FIELD_A, d1));
+        assert!(voice.is_active_for(FIELD_A));
+        // Current d2 dismisses cleanly.
+        assert!(voice.dismiss_error(FIELD_A, d2));
+        assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amend_rule8_resolvers_do_not_hold_voice_lock() {
+        let slot: Arc<std::sync::OnceLock<Arc<DaemonVoice>>> = Arc::new(std::sync::OnceLock::new());
+        let slot_h = Arc::clone(&slot);
+        let slot_m = Arc::clone(&slot);
+        let slot_r = Arc::clone(&slot);
+        let voice = Arc::new(DaemonVoice::with_resolvers(
+            move || {
+                if let Some(v) = slot_h.get() {
+                    let _ = v.is_active_for(FIELD_A);
+                }
+                Some(HelperSpec {
+                    program: PathBuf::from("/bin/false"),
+                    args: Vec::new(),
+                    mic: true,
+                })
+            },
+            move || {
+                if let Some(v) = slot_m.get() {
+                    let _ = v.is_active_for(FIELD_A);
+                }
+                None
+            },
+            move || {
+                if let Some(v) = slot_r.get() {
+                    let _ = v.is_active_for(FIELD_A);
+                }
+                true
+            },
+        ));
+        let _ = slot.set(Arc::clone(&voice));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let v_thread = Arc::clone(&voice);
+        std::thread::spawn(move || {
+            let avail = v_thread.is_available();
+            let toggle = matches!(
+                v_thread.on_voice_toggle(FIELD_A, true, true),
+                ToggleOutcome::Handled(_)
+            );
+            v_thread.shutdown();
+            let _ = tx.send((avail, toggle));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok((true, true)),
+            "is_available / on_voice_toggle / shutdown must not hold lock across resolvers"
+        );
+    }
+
+    #[test]
+    fn amend_rule9_error_after_recognized_text_delivers_text_instead_of_error() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+        send_frame(FRAME_UPDATE, {{'id': did, 'fixed': '已识别的文字', 'open': '', 'level': 0.5, 'heard': True}})
+        time.sleep(0.08)
+        send_frame(FRAME_ERROR, {{'id': did, 'code': 'failed'}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        voice.on_voice_toggle(FIELD_A, true, true);
+        wait_tick(&voice, FIELD_A, false, |t| {
+            t.bar
+                .as_ref()
+                .is_some_and(|b| b.text == "已识别的文字")
+        });
+        let tick = wait_tick(&voice, FIELD_A, false, |t| {
+            t.commit.is_some()
+                || t.bar
+                    .as_ref()
+                    .is_some_and(|b| b.phase == VoiceBarPhase::Failed)
+        });
+        assert!(
+            matches!(
+                tick.commit,
+                Some(VoiceCommitAction::WriteText { ref text, .. }) if text == "已识别的文字"
+            ),
+            "error after recognized text must deliver text, not Failed bar: {tick:?}"
+        );
+        assert!(
+            tick.bar
+                .as_ref()
+                .is_none_or(|b| b.phase != VoiceBarPhase::Failed),
+            "must not show error phase when recognized text was delivered"
+        );
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_backend_cancels_only_fields_of_that_backend() {
+        let body = format!(
+            r#"{}while True:
+    f = read_frame()
+    if not f: break
+    kind, msg = f
+    if kind == FRAME_START:
+        did = msg['id']
+        send_frame(FRAME_READY, {{'id': did}})
+    elif kind == FRAME_CANCEL:
+        pass
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let s = script.clone();
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&s)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+        let wl = FieldId::WaylandWlroots(7);
+        voice.on_voice_toggle(wl, true, true);
+        wait_tick(&voice, wl, false, |t| t.bar.is_some());
+        // X11 disconnect must NOT cancel a Wayland dictation.
+        assert!(!voice.end_backend(BackendKind::X11));
+        assert!(voice.is_active_for(wl));
+        // Wayland disconnect DOES cancel it.
+        assert!(voice.end_backend(BackendKind::WaylandWlroots));
+        assert!(!voice.is_active_for(wl));
+        assert_eq!(voice.tick(wl, false), VoiceTick::idle());
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

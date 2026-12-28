@@ -15,17 +15,8 @@ use tiny_skia::{
     Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
 
+use crate::panel_background::{draw_rounded_rect, shadow_backdrop, Finish, PanelBackground};
 use crate::voice::{layout_linux_voice_bar, VoiceBarFrame};
-
-#[allow(dead_code)]
-#[path = "../../keytao-theme/src/panel_background.rs"]
-pub(crate) mod panel_background;
-
-use panel_background::{draw_rounded_rect, shadow_backdrop, Finish, PanelBackground};
-
-/// Opaque wrapper around `panel_background::PanelBackground` for voice bar painting.
-#[derive(Default)]
-pub struct VoiceBarBackground(PanelBackground);
 
 /// Text measurement and rasterization contract supplied by `PanelRenderer` on
 /// Linux and by the bundled FreeType harness in cross-platform tests.
@@ -64,24 +55,35 @@ pub struct PaintedVoiceBar {
     pub shadow_inset: i32,
 }
 
+/// BGRA pixel buffer and button hit geometry produced by [`PaintedVoiceBar::into_bgra`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct BgraVoiceBar {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub body_rect: Rect,
+    pub buttons: Vec<(Rect, VoiceBarButtonAction)>,
+    pub shadow_inset: i32,
+}
+
 impl PaintedVoiceBar {
     /// Convert the RGBA premultiplied pixmap to platform BGRA bytes for X11/Wayland.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn into_bgra(self) -> (Vec<u8>, u32, u32, Rect, Vec<(Rect, VoiceBarButtonAction)>, i32) {
+    pub fn into_bgra(self) -> BgraVoiceBar {
         let width = self.pixmap.width();
         let height = self.pixmap.height();
         let mut out = self.pixmap.take();
         for px in out.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
-        (
-            out,
+        BgraVoiceBar {
+            pixels: out,
             width,
             height,
-            self.body_rect,
-            self.buttons,
-            self.shadow_inset,
-        )
+            body_rect: self.body_rect,
+            buttons: self.buttons,
+            shadow_inset: self.shadow_inset,
+        }
     }
 }
 
@@ -99,16 +101,16 @@ pub fn ink_centered_baseline<T: VoiceTextBackend>(
     box_y + box_h * 0.5 - ink_mid
 }
 
-/// Paint `frame` with `theme` at `scale` using `PanelBackground` and the
-/// panel's normal Gaussian shadow.
+/// Paint `frame` with `theme` at `scale` using the shared `PanelBackground` and
+/// the panel's normal Gaussian shadow.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_voice_bar<T: VoiceTextBackend>(
+pub(crate) fn paint_voice_bar<T: VoiceTextBackend>(
     frame: &VoiceBarFrame,
     theme: &ResolvedImeTheme,
     scale: f32,
     supports_alpha: bool,
     allow_shadow: bool,
-    background: &mut VoiceBarBackground,
+    background: &mut PanelBackground,
     text_backend: &T,
 ) -> Option<PaintedVoiceBar> {
     let scale = if scale.is_finite() && scale > 0.0 {
@@ -141,14 +143,14 @@ pub fn paint_voice_bar<T: VoiceTextBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn paint_voice_bar_layout<T: VoiceTextBackend>(
+pub(crate) fn paint_voice_bar_layout<T: VoiceTextBackend>(
     layout: &VoiceBarLayout,
     theme: &ResolvedImeTheme,
     scale: f32,
     opacity: f32,
     supports_alpha: bool,
     allow_shadow: bool,
-    background: &mut VoiceBarBackground,
+    background: &mut PanelBackground,
     text_backend: &T,
 ) -> Option<PaintedVoiceBar> {
     let width = layout.size.width.ceil().clamp(1.0, 4096.0) as u32;
@@ -164,7 +166,7 @@ pub fn paint_voice_bar_layout<T: VoiceTextBackend>(
         ));
     }
 
-    background.0.draw(
+    background.draw(
         &mut body,
         theme.panel.background_image.as_deref(),
         layout.corner_radius,
@@ -381,8 +383,10 @@ fn draw_icon(
     let Some(path) = path.transform(transform) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
     paint.set_color(Color::from_rgba8(
         color.red,
         color.green,
@@ -667,8 +671,9 @@ mod tests {
         );
 
         // Verify overflow text renders with visible end and non-empty body.
-        let mut bg = VoiceBarBackground::default();
+        let mut bg = PanelBackground::default();
         let long_frame = VoiceBarFrame {
+            dictation: 1,
             phase: VoiceBarPhase::Listening,
             text: "对了，明天的会改到下午三点，地点不变，资料我晚上发到群里，大家记得提前看。".into(),
             level: 0.8,
@@ -684,6 +689,7 @@ mod tests {
 
         // Verify NoPermission has NO buttons on Linux, while NoModel has 1 button.
         let no_perm = VoiceBarFrame {
+            dictation: 1,
             phase: VoiceBarPhase::NoPermission,
             text: String::new(),
             level: 0.0,
@@ -696,6 +702,7 @@ mod tests {
         assert!(p_perm.buttons.is_empty());
 
         let no_model = VoiceBarFrame {
+            dictation: 1,
             phase: VoiceBarPhase::NoModel,
             text: String::new(),
             level: 0.0,
@@ -823,7 +830,7 @@ mod tests {
             alpha: 255,
         };
 
-        let mut bg_cache = VoiceBarBackground::default();
+        let mut bg_cache = PanelBackground::default();
 
         for (t_idx, (title, light, dark)) in themes.iter().enumerate() {
             let y0 = t_idx as f32 * section_h;
@@ -849,6 +856,7 @@ mod tests {
             for (r_idx, &(_, phase, text, level)) in short_states.iter().enumerate() {
                 let ry = y0 + header_h + r_idx as f32 * row_h;
                 let frame = VoiceBarFrame {
+                    dictation: 1,
                     phase,
                     text: text.into(),
                     level,
@@ -887,6 +895,7 @@ mod tests {
                 dark_bg,
             );
             let long_frame = VoiceBarFrame {
+                dictation: 1,
                 phase: VoiceBarPhase::Listening,
                 text: long_text.into(),
                 level: 0.85,

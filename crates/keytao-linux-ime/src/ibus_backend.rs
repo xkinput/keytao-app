@@ -12,7 +12,8 @@ use crate::ibus_shared::{
 };
 use crate::kimpanel::{mode_property as kimpanel_mode_property, Kimpanel};
 use crate::panel::{spawn_x11_overlay_panel, OverlayPanelMessage};
-use crate::voice::{self, FieldId, ToggleOutcome};
+use crate::voice::{self, BackendKind, FieldId};
+use crate::voice_wiring::{self, BackendVoiceGuard, IbusCommitStep};
 use keytao_core::{runtime_log, ImeState};
 use keytao_theme::ThemeResolver;
 use std::{
@@ -87,12 +88,26 @@ impl InputContext {
         self.deployment.set_voice_aux(None, false).await;
     }
 
-    async fn cancel_voice(&self) {
+    /// Single "this field has ended" entry point for IBus shim contexts.
+    async fn end_voice_field(&self) {
         let field = self.field_id();
         self.stop_voice_task();
-        if voice::global().on_focus_out(field) {
+        if voice::global().end_field(field) {
             self.hide_voice_ui().await;
         }
+    }
+
+    async fn is_active_now(&self) -> bool {
+        let active = self.active.lock().await;
+        self.is_active(&active)
+    }
+
+    fn has_open_composition(&self) -> bool {
+        let state = self.session.peek_state();
+        let theme = self.theme_resolver.current();
+        panel_has_composition(&state, &theme.ui)
+            || !state.preedit.is_empty()
+            || !state.candidates.is_empty()
     }
 
     async fn apply_voice_tick(
@@ -100,11 +115,30 @@ impl InputContext {
         tick: voice::VoiceTick,
         ctxt: &SignalContext<'_>,
     ) -> Option<std::time::Duration> {
-        if let Some(commit) = tick.commit {
-            let active = self.active.lock().await;
-            let is_active = self.is_active(&active);
-            let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
-            if commit.commit_composition_first {
+        let ui = voice_wiring::plan_ibus_ui(&tick, self.deployment.has_overlay());
+        let is_active = self.is_active_now().await;
+        let step = voice_wiring::plan_ibus_commit_step(
+            tick.commit,
+            is_active,
+            self.closed,
+            self.session.input_policy().composing,
+            crate::reload_bus::engine_enabled(),
+            self.has_open_composition(),
+        );
+        match step {
+            IbusCommitStep::None => {}
+            IbusCommitStep::CancelSensitive => {
+                self.end_voice_field().await;
+                return None;
+            }
+            IbusCommitStep::CancelDisabled => {
+                voice::global().on_daemon_disabled();
+                self.stop_voice_task();
+                self.hide_voice_ui().await;
+                return None;
+            }
+            IbusCommitStep::CommitComposition => {
+                let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
                 clear_preedit(ctxt, kimpanel_ctxt).await;
                 if let Some(comp_text) = self
                     .session
@@ -115,37 +149,35 @@ impl InputContext {
                 {
                     let _ = Self::commit_text(ctxt, ibus_text_variant(comp_text)).await;
                     self.surrounding_text.apply_commit("", comp_text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
                 }
                 self.clear_ui(ctxt, is_active).await;
             }
-            // Never log recognized voice text.
-            let ok = Self::commit_text(ctxt, ibus_text_variant(&commit.text))
-                .await
-                .is_ok();
-            if ok {
-                self.surrounding_text.apply_commit("", &commit.text);
-                let _ = Self::require_surrounding_text(ctxt).await;
+            IbusCommitStep::WriteText { id, text } => {
+                // Never log recognized voice text.
+                let ok = Self::commit_text(ctxt, ibus_text_variant(&text))
+                    .await
+                    .is_ok();
+                if ok {
+                    self.surrounding_text.apply_commit("", &text);
+                    let _ = Self::require_surrounding_text(ctxt).await;
+                }
+                voice::global().report_commit_result(self.field_id(), id, ok);
             }
-            voice::global().report_commit_result(self.field_id(), commit.id, ok);
         }
-        if self.deployment.has_overlay() {
-            if let Some(frame) = tick.bar {
-                let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceShow {
-                    owner: self.field_id(),
-                    frame,
-                    anchor: self.cursor.anchor(),
-                });
-            } else {
-                let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceHide);
-            }
-            self.deployment.set_voice_aux(None, false).await;
-        } else {
+        if let Some(frame) = ui.show_overlay {
+            let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceShow {
+                owner: self.field_id(),
+                frame,
+                anchor: self.cursor.anchor(),
+            });
+        } else if ui.hide_overlay {
             let _ = self.x11_panel_tx.send(OverlayPanelMessage::VoiceHide);
-            self.deployment
-                .set_voice_aux(tick.auxiliary_text, true)
-                .await;
         }
-        if tick.next_poll.is_none() {
+        self.deployment
+            .set_voice_aux(ui.aux_text, ui.force_system_aux)
+            .await;
+        if ui.stop_ticker {
             self.stop_voice_task();
         }
         tick.next_poll
@@ -175,16 +207,12 @@ impl InputContext {
                     if !crate::reload_bus::engine_enabled() {
                         voice::global().on_daemon_disabled();
                     } else {
-                        voice::global().on_focus_out(guard.field_id());
+                        voice::global().end_field(guard.field_id());
                     }
                     guard.hide_voice_ui().await;
                     break;
                 }
-                let state = guard.session.peek_state();
-                let theme = guard.theme_resolver.current();
-                let comp_open = panel_has_composition(&state, &theme.ui)
-                    || !state.preedit.is_empty()
-                    || !state.candidates.is_empty();
+                let comp_open = guard.has_open_composition();
                 let tick = voice::global().tick(guard.field_id(), comp_open);
                 match guard.apply_voice_tick(tick, &ctxt).await {
                     Some(next) => delay = next,
@@ -200,20 +228,25 @@ impl InputContext {
         active.as_ref().is_some_and(|context| context.id == self.id)
     }
 
-    async fn activate(&self, active: &mut Option<FocusedContext>) {
-        if self.is_active(active) {
-            return;
-        }
-        if let Some(previous) = active.take() {
+    async fn activate_self(&self) {
+        let previous = {
+            let mut active = self.active.lock().await;
+            if self.is_active(&active) {
+                return;
+            }
+            let prev = active.take();
+            *active = Some(FocusedContext {
+                id: self.id,
+                deployment: Arc::downgrade(&self.deployment),
+            });
+            prev
+        };
+        if let Some(previous) = previous {
             if let Some(deployment) = previous.deployment.upgrade() {
                 deployment.discard().await;
             }
             self.hide_kimpanel_ui().await;
         }
-        *active = Some(FocusedContext {
-            id: self.id,
-            deployment: Arc::downgrade(&self.deployment),
-        });
     }
 
     async fn clear_ui(&self, ctxt: &SignalContext<'_>, is_active: bool) {
@@ -240,17 +273,22 @@ impl InputContext {
     }
 
     async fn reset_ui(&self, ctxt: Option<&SignalContext<'_>>, deactivate: bool) {
-        let mut active = self.active.lock().await;
+        self.end_voice_field().await;
+        let was_active = {
+            let mut active = self.active.lock().await;
+            let is_active = self.is_active(&active);
+            if is_active && deactivate {
+                *active = None;
+            }
+            is_active
+        };
         if let Some(ctxt) = ctxt {
             let _ = Self::hide_preedit_text(ctxt).await;
             let _ = Self::hide_lookup_table(ctxt).await;
         }
-        if self.is_active(&active) {
+        if was_active {
             self.deployment.reset().await;
             self.hide_shared_ui().await;
-            if deactivate {
-                *active = None;
-            }
         } else {
             self.deployment.discard().await;
         }
@@ -303,10 +341,6 @@ impl InputContext {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
-            self.stop_voice_task();
-            if voice::global().on_sensitive_field(self.field_id()) {
-                self.hide_voice_ui().await;
-            }
             self.reset_ui(self.signal_ctxt.as_ref(), false).await;
         }
     }
@@ -326,12 +360,11 @@ impl InputContext {
         &self,
         mut ime_state: ImeState,
         ctxt: &SignalContext<'_>,
-        active: &Option<FocusedContext>,
+        is_active: bool,
     ) {
         if self.closed {
             return;
         }
-        let is_active = self.is_active(active);
         let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
         let ascii_mode = ime_state.is_english_mode();
         let theme = self.theme_resolver.current();
@@ -461,30 +494,30 @@ impl InputContext {
     async fn select_candidate_at(&self, index: usize, ctxt: &SignalContext<'_>) {
         let _activity = crate::hot_update::activity();
         if self.surrounding_text.prune_session(&self.session) {
-            let active = self.active.lock().await;
-            self.apply_ime_state(self.session.peek_state(), ctxt, &active)
+            let is_active = self.is_active_now().await;
+            self.apply_ime_state(self.session.peek_state(), ctxt, is_active)
                 .await;
             return;
         }
         if let Some(ime_state) = ibus_shared::select_candidate(&self.session, index) {
-            let active = self.active.lock().await;
-            self.apply_ime_state(ime_state, ctxt, &active).await;
+            let is_active = self.is_active_now().await;
+            self.apply_ime_state(ime_state, ctxt, is_active).await;
         }
     }
 
     async fn change_page(&self, backward: bool, ctxt: &SignalContext<'_>) {
         let _activity = crate::hot_update::activity();
         if let Some(ime_state) = ibus_shared::change_page(&self.session, backward) {
-            let active = self.active.lock().await;
-            self.apply_ime_state(ime_state, ctxt, &active).await;
+            let is_active = self.is_active_now().await;
+            self.apply_ime_state(ime_state, ctxt, is_active).await;
         }
     }
 
     async fn process_navigation_key(&self, keyval: u32, ctxt: &SignalContext<'_>) {
         let _activity = crate::hot_update::activity();
         if let Some(ime_state) = ibus_shared::navigation_key(&self.session, keyval) {
-            let active = self.active.lock().await;
-            self.apply_ime_state(ime_state, ctxt, &active).await;
+            let is_active = self.is_active_now().await;
+            self.apply_ime_state(ime_state, ctxt, is_active).await;
         }
     }
 }
@@ -498,8 +531,7 @@ impl InputContext {
         if self.closed {
             return;
         }
-        let mut active = self.active.lock().await;
-        self.activate(&mut active).await;
+        self.activate_self().await;
         if voice::global().on_focus_in(self.field_id()) {
             self.hide_voice_ui().await;
         }
@@ -519,7 +551,6 @@ impl InputContext {
         self.surrounding_text.invalidate();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
-        self.cancel_voice().await;
         self.session.clear_composition();
         self.reset_ui(Some(&ctxt), true).await;
         runtime_log::drain_key_stats();
@@ -534,15 +565,13 @@ impl InputContext {
         self.surrounding_text.invalidate();
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
-        self.cancel_voice().await;
         self.session.clear_composition();
         self.reset_ui(Some(&ctxt), false).await;
     }
 
     async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
         let anchor = self.cursor.set(x, y, h);
-        let active = self.active.lock().await;
-        if !self.is_active(&active) {
+        if !self.is_active_now().await {
             return;
         }
         if let Some(kctxt) = &self.kimpanel_ctxt {
@@ -566,12 +595,9 @@ impl InputContext {
             return;
         }
         self.surrounding_text.set_ibus(&text, cursor, anchor);
-        if self.surrounding_text.prune_session(&self.session) {
-            let active = self.active.lock().await;
-            if self.is_active(&active) {
-                self.apply_ime_state(self.session.peek_state(), &ctxt, &active)
-                    .await;
-            }
+        if self.surrounding_text.prune_session(&self.session) && self.is_active_now().await {
+            self.apply_ime_state(self.session.peek_state(), &ctxt, true)
+                .await;
         }
     }
 
@@ -681,17 +707,17 @@ impl InputContext {
             return crate::hot_update::KeyReply::new(false, activity);
         }
         let started = Instant::now();
-        let mut active = self.active.lock().await;
-        if active.is_none() {
-            self.activate(&mut active).await;
+        let needs_activate = self.active.lock().await.is_none();
+        if needs_activate {
+            self.activate_self().await;
         }
-        let is_active = self.is_active(&active);
+        let is_active = self.is_active_now().await;
         if is_active
             && state & keytao_core::RIME_RELEASE_MASK == 0
             && self.session.input_policy().composing
         {
             if let Some(handled) = self.deployment.word_key(keyval) {
-                self.apply_ime_state(self.session.peek_state(), &ctxt, &active)
+                self.apply_ime_state(self.session.peek_state(), &ctxt, is_active)
                     .await;
                 if handled {
                     return crate::hot_update::KeyReply::new(true, activity);
@@ -702,7 +728,7 @@ impl InputContext {
         self.surrounding_text.prune_session(&self.session);
         // The decision is shared with the GNOME engine backend; this object only
         // publishes the outcome over org.freedesktop.IBus.InputContext.
-        let outcome = ibus_shared::process_key_event(
+        let dispatch = ibus_shared::process_key_event(
             self.field_id(),
             &self.session,
             &self.control_alt_tap,
@@ -712,54 +738,59 @@ impl InputContext {
             state,
             &self.theme_resolver,
         );
+        if voice_wiring::should_hide_voice_on_key(dispatch.dismissed_voice_error) {
+            self.stop_voice_task();
+            self.hide_voice_ui().await;
+        }
+        let outcome = dispatch.outcome;
         let accepted = outcome.accepted();
         let forwarded_without_ui = matches!(outcome, KeyOutcome::Forward);
         match outcome {
-            KeyOutcome::Forward | KeyOutcome::Consumed => {
-                if !voice::global().is_active_for(self.field_id()) {
-                    self.stop_voice_task();
-                    self.hide_voice_ui().await;
-                }
-            }
+            KeyOutcome::Forward | KeyOutcome::Consumed => {}
             KeyOutcome::VoiceCancelled => {
                 let tick = voice::global().tick(self.field_id(), false);
                 if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
                     self.ensure_voice_ticker(delay);
                 }
             }
-            KeyOutcome::VoiceToggle(ime_state) => {
-                if let Some(text) = ime_state
-                    .committed
-                    .as_deref()
-                    .filter(|t| !t.is_empty())
-                {
-                    let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
-                    clear_preedit(&ctxt, kimpanel_ctxt).await;
-                    let _ = Self::commit_text(&ctxt, ibus_text_variant(text)).await;
-                    self.surrounding_text.apply_commit("", text);
-                    let _ = Self::require_surrounding_text(&ctxt).await;
-                }
-                self.clear_ui(&ctxt, is_active).await;
-                match voice::global().on_voice_toggle(
+            KeyOutcome::VoiceToggle {
+                state: ime_state,
+                physical_key,
+            } => {
+                // Commit open composition before toggling voice; only swallow
+                // the key and apply voice tick when voice actually accepts it.
+                if let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
                     self.field_id(),
+                    physical_key,
+                    &self.swallowed_ai_keys,
                     self.session.input_policy().composing,
                     crate::reload_bus::engine_enabled(),
+                    voice::global(),
                 ) {
-                    ToggleOutcome::Handled(tick) => {
-                        if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
-                            self.ensure_voice_ticker(delay);
-                        }
+                    if let Some(text) = ime_state
+                        .committed
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                    {
+                        let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
+                        clear_preedit(&ctxt, kimpanel_ctxt).await;
+                        let _ = Self::commit_text(&ctxt, ibus_text_variant(text)).await;
+                        self.surrounding_text.apply_commit("", text);
+                        let _ = Self::require_surrounding_text(&ctxt).await;
                     }
-                    ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => {
-                        return crate::hot_update::KeyReply::new(false, activity);
+                    self.clear_ui(&ctxt, is_active).await;
+                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt).await {
+                        self.ensure_voice_ticker(delay);
                     }
+                } else {
+                    return crate::hot_update::KeyReply::new(false, activity);
                 }
             }
             KeyOutcome::ClearUi => {
                 self.clear_ui(&ctxt, is_active).await;
             }
             KeyOutcome::Publish { state, .. } => {
-                self.apply_ime_state(*state, &ctxt, &active).await;
+                self.apply_ime_state(*state, &ctxt, is_active).await;
                 runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
             }
         }
@@ -864,7 +895,6 @@ async fn remove_input_context(server: &ObjectServer, path: &ObjectPath<'_>) -> z
         let mut input = context.get_mut().await;
         input.closed = true;
         runtime_log::drain_key_stats();
-        input.cancel_voice().await;
         input.session.clear_composition();
         input.reset_ui(None, true).await;
     }
@@ -1003,14 +1033,13 @@ impl IBusBus {
                 if guard.closed || !crate::reload_bus::engine_enabled() {
                     return;
                 }
-                let active = guard.active.lock().await;
-                if !guard.is_active(&active) {
+                if !guard.is_active_now().await {
                     return;
                 }
                 let pruned = guard.surrounding_text.prune_session(&guard.session);
                 let state = guard.session.peek_state();
                 if state.prediction || state.cloud_start.is_some() || state.prediction_loading || pruned {
-                    guard.apply_ime_state(state, &ctxt, &active).await;
+                    guard.apply_ime_state(state, &ctxt, true).await;
                 }
             }
         });
@@ -1202,6 +1231,11 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
     let (tx, rx) = std::sync::mpsc::channel::<OverlayPanelMessage>();
     let tx = Arc::new(tx);
     let x11_panel_available = spawn_x11_overlay_panel(rx, &tx);
+    let guard_tx = Arc::clone(&tx);
+    let _voice_guard = BackendVoiceGuard::new(move || {
+        voice::global().end_backend(BackendKind::IbusShim);
+        let _ = guard_tx.send(OverlayPanelMessage::VoiceHide);
+    });
 
     // Avoid reusing paths held by clients across re-exec, which keeps the PID.
     let ctx_seed = SystemTime::now()
@@ -1430,7 +1464,7 @@ mod tests {
                     .await
                     .unwrap();
                 let input = context.get().await;
-                let active = input.active.lock().await;
+                let is_active = input.is_active_now().await;
                 let mut state = ImeState::empty();
                 state.candidates.push(Candidate {
                     text: "你".to_owned(),
@@ -1438,7 +1472,7 @@ mod tests {
                     ..Candidate::default()
                 });
                 input
-                    .apply_ime_state(state, context.signal_context(), &active)
+                    .apply_ime_state(state, context.signal_context(), is_active)
                     .await;
             }
             assert!(panel_events.try_recv().is_err());
@@ -1685,11 +1719,11 @@ mod tests {
         trigger_prediction(&session).await;
         {
             let input = ctx_iface.get().await;
-            let active = input.active.lock().await;
+            let is_active = input.is_active_now().await;
             input.surrounding_text.prune_session(&input.session);
             let state = input.session.peek_state();
             input
-                .apply_ime_state(state, ctx_iface.signal_context(), &active)
+                .apply_ime_state(state, ctx_iface.signal_context(), is_active)
                 .await;
         }
         let after_missing = session.peek_state();
@@ -1715,11 +1749,11 @@ mod tests {
         trigger_prediction(&session).await;
         {
             let input = ctx_iface.get().await;
-            let active = input.active.lock().await;
+            let is_active = input.is_active_now().await;
             let state = input.session.peek_state();
             assert_eq!(state.candidates.len(), 2);
             input
-                .apply_ime_state(state, ctx_iface.signal_context(), &active)
+                .apply_ime_state(state, ctx_iface.signal_context(), is_active)
                 .await;
         }
         // Accept candidate 0 ("格式" replacing "格试" -> deletes 3 chars "试文本", commits "式文本").
@@ -2097,6 +2131,90 @@ mod tests {
             .deserialize()
             .unwrap();
         assert!(!tab_after_click);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn voice_tick_and_disable_complete_within_timeout_without_active_lock_deadlock() {
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated D-Bus daemon");
+        let mut address = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address),
+        )
+        .await
+        .expect("D-Bus daemon start timeout")
+        .unwrap();
+        let conn = connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dir = smoke_fixture::scratch_dir("ibus-voice-deadlock");
+        keytao_core::engine_choice::set_enabled(&dir, false).unwrap();
+        let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
+        let session = crate::engine::create_session(&engine).unwrap();
+        let cursor = Arc::new(CursorLocation::default());
+        let path = "/org/freedesktop/IBus/InputContext_999";
+        let signal_ctxt = SignalContext::new(&conn, path).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        let deployment = ibus_shared::IbusDeploymentHint::new(
+            session.clone(),
+            Some(signal_ctxt.clone()),
+            None,
+            "org.freedesktop.IBus.InputContext",
+            Some(tx.clone()),
+            cursor.clone(),
+        );
+        let ctx = InputContext {
+            id: 999,
+            active: ActiveContext::default(),
+            closed: false,
+            session,
+            control_alt_tap: ControlAltTap::default(),
+            swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
+            deployment,
+            kimpanel_ctxt: None,
+            cursor,
+            mode: ModeIndicator::new(),
+            x11_panel_tx: tx,
+            theme_resolver: Arc::new(ThemeResolver::with_system_scheme(
+                None,
+                None,
+                Some(keytao_theme::EffectiveColorScheme::Light),
+            )),
+            content_type: ContentTypeState::new(),
+            surrounding_text: IbusSurroundingText::default(),
+            voice_task: Mutex::new(None),
+            signal_ctxt: Some(signal_ctxt.clone()),
+        };
+
+        // Activate, apply a WriteText tick, and call disable() under a strict 2 s limit.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            ctx.activate_self().await;
+            assert!(ctx.is_active_now().await);
+            let tick = voice::VoiceTick {
+                bar: None,
+                auxiliary_text: None,
+                commit: Some(voice::VoiceCommitAction::WriteText {
+                    id: 1,
+                    text: "测试".into(),
+                }),
+                next_poll: None,
+            };
+            let _ = ctx.apply_voice_tick(tick, &signal_ctxt).await;
+            ctx.disable(signal_ctxt.clone()).await;
+            assert!(!ctx.is_active_now().await);
+        })
+        .await
+        .expect("IBus voice tick / disable deadlocked on self.active");
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -19,6 +19,10 @@ mod ibus_shared;
 mod kimpanel;
 #[cfg(target_os = "linux")]
 mod panel;
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+#[path = "../../keytao-theme/src/panel_background.rs"]
+pub(crate) mod panel_background;
 mod panel_hit;
 #[cfg(any(target_os = "linux", test))]
 mod panel_scale;
@@ -33,6 +37,8 @@ mod upgrade_deploy;
 mod voice;
 #[cfg(any(target_os = "linux", test))]
 mod voice_painter;
+#[cfg(any(target_os = "linux", test))]
+mod voice_wiring;
 #[cfg(target_os = "linux")]
 mod wayland_backend;
 #[cfg(target_os = "linux")]
