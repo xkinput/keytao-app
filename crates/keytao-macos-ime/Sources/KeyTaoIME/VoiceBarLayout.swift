@@ -94,7 +94,7 @@ struct VoiceBarErrorSpec: Equatable {
                 buttonLabel: nil,
                 buttonAction: nil
             )
-        case .hidden, .listening, .converting:
+        case .hidden, .starting, .listening, .converting:
             return nil
         }
     }
@@ -167,7 +167,7 @@ enum VoiceBarLayoutEngine {
         text rawText: String,
         measureText: (String, CGFloat) -> NSSize
     ) -> VoiceBarComputedLayout? {
-        guard phase != .hidden else { return nil }
+        guard phase != .hidden && phase != .starting else { return nil }
 
         let barH = VoiceBarMetrics.barHeight
         let maxW = VoiceBarMetrics.barMaxWidth
@@ -192,7 +192,7 @@ enum VoiceBarLayoutEngine {
         let buttonAction: VoiceBarButtonAction?
 
         switch phase {
-        case .hidden:
+        case .hidden, .starting:
             return nil
         case .listening:
             iconKind = .microphone

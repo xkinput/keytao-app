@@ -162,6 +162,8 @@ final class VoiceDictationCoordinator {
     private var policy = VoiceSessionPolicy()
     private var recordingActive = false
     private var observingSystemEvents = false
+    private var sessionActive = false
+    private var isWritingPendingCommit = false
     private var captureToken: UInt64 = 0
 
     private var isInPollTick = false
@@ -224,7 +226,7 @@ final class VoiceDictationCoordinator {
     }
 
     var isHandlingSession: Bool {
-        currentEffectivePhase() != .hidden || policy.hasPendingCommit
+        sessionActive || policy.localError != nil || policy.hasPendingCommit || isWritingPendingCommit
     }
 
     var hasBarPanelAllocated: Bool {
@@ -380,6 +382,7 @@ final class VoiceDictationCoordinator {
         stopSystemObservers()
         activeBackend?.cancel(now: now)
         policy.resetSession()
+        sessionActive = false
         ownerController = nil
         ownerClient = nil
         ownerHostPID = 0
@@ -410,45 +413,19 @@ final class VoiceDictationCoordinator {
         }
         if policy.hasPendingCommit {
             if ownerController === controller && ownerClient === client {
-                guard !isSecureInput() else {
-                    cancelAll(animated: false)
-                    return
+                if !isSecureInput() {
+                    _ = controller.prepareForVoiceDictation(client: client)
                 }
-                if !controller.prepareForVoiceDictation(client: client) {
-                    return
-                }
-                let snap = controller.voiceContextSnapshot(expectedClient: client)
-                let secure = isSecureInput()
-                let decision = policy.evaluateContext(
-                    now: now,
-                    isActive: snap.isActive,
-                    currentClient: snap.client,
-                    currentHostPID: snap.hostPID ?? frontmostHostPID(),
-                    isSecureInput: secure
-                )
-                if decision == .cancel {
-                    cancelAll(animated: false)
-                    return
-                }
-                if decision == .valid,
-                   snap.client === client,
-                   !secure,
-                   !snap.hasComposition,
-                   !snap.hasMarkedText {
-                    let action = policy.nextPendingCommitAction(
-                        now: now,
-                        hasComposition: false,
-                        canWriteField: true
-                    )
-                    if case let .writeText(text) = action {
-                        let written = controller.insertVoiceText(text, into: client)
-                        policy.recordWriteOutcome(written: written, now: now)
-                        if !written {
-                            ensurePolling()
-                            return
-                        }
+                switch attemptPendingCommit(controller: controller, expectedClient: client, now: now) {
+                case .wrote, .idle:
+                    if currentEffectivePhase() == .hidden && !policy.hasPendingCommit {
+                        stopAudioCapture(waitUntilDisposed: false)
+                        stopSystemObservers()
+                        stopPollingAndClearOwner()
                     }
-                } else {
+                case .cancelled:
+                    return
+                case .waiting, .committedComposition:
                     ensurePolling()
                     return
                 }
@@ -460,7 +437,7 @@ final class VoiceDictationCoordinator {
 
         let phase = currentEffectivePhase()
 
-        // If already dictating on this client, toggle ends listening (or is a no-op during Converting).
+        // If already dictating on this client, toggle ends starting/listening (or is a no-op during Converting).
         if phase.isDictating {
             guard ownerController === controller,
                   ownerClient === client,
@@ -468,7 +445,7 @@ final class VoiceDictationCoordinator {
                 cancelAll(animated: false)
                 return
             }
-            if phase == .listening {
+            if phase.isCapturingAudio {
                 stopAudioCapture(waitUntilDisposed: false)
                 backend.toggle(now: now)
                 pollTick()
@@ -501,12 +478,14 @@ final class VoiceDictationCoordinator {
             policy.clearSwallowedKeys()
             swallowedKeyController = nil
             policy.setOwner(nil)
+            sessionActive = false
             ownerController = nil
             ownerClient = nil
             ownerHostPID = 0
             return
 
         case let .deny(kind):
+            sessionActive = true
             policy.setLocalError(.noPermission, permissionKind: kind, now: now)
             ensurePolling()
             pollTick()
@@ -522,19 +501,24 @@ final class VoiceDictationCoordinator {
             previous.cancel(now: now)
         }
         activeBackend = backend
+        sessionActive = true
 
         if engineChoice == .senseVoice {
             // Let SenseVoice check whether a model is installed before touching the mic.
             backend.toggle(now: now)
             let postToggle = backend.view(now: now)
+            if postToggle.phase == .hidden {
+                cancelAll(animated: false)
+                return
+            }
             if postToggle.phase.isError {
                 ensurePolling()
                 pollTick()
                 return
             }
-            startAudioCapture(for: backend, now: now)
             ensureSystemObservers()
             ensurePolling()
+            startAudioCapture(for: backend, now: now)
             pollTick()
         } else {
             // System recognizer: verify input device first, then start recognizer and audio.
@@ -547,14 +531,18 @@ final class VoiceDictationCoordinator {
             }
             backend.toggle(now: now)
             let postToggle = backend.view(now: now)
+            if postToggle.phase == .hidden {
+                cancelAll(animated: false)
+                return
+            }
             if postToggle.phase.isError {
                 ensurePolling()
                 pollTick()
                 return
             }
-            startAudioCapture(for: backend, now: now)
             ensureSystemObservers()
             ensurePolling()
+            startAudioCapture(for: backend, now: now)
             pollTick()
         }
     }
@@ -585,16 +573,21 @@ final class VoiceDictationCoordinator {
                       self.activeBackend === backend else { return }
                 self.recordingActive = false
                 let ts = self.clock()
+                let currentView = backend.view(now: ts)
+                guard currentView.phase.isCapturingAudio else {
+                    self.pollTick()
+                    return
+                }
                 switch reason {
                 case let .deviceChanged(hasInputDevice):
-                    if !hasInputDevice && backend.kind == .senseVoice && backend.view(now: ts).text.isEmpty {
+                    if !hasInputDevice && backend.kind == .senseVoice && currentView.text.isEmpty {
                         backend.cancel(now: ts)
                         self.policy.setLocalError(.noMicrophone, now: ts)
                     } else {
                         backend.handleDeviceChange(hasInputDevice: hasInputDevice, now: ts)
                     }
                 case let .error(hasInputDevice), let .noDataTimeout(hasInputDevice):
-                    let hadText = !backend.view(now: ts).text.isEmpty
+                    let hadText = !currentView.text.isEmpty
                     backend.handleRecorderError(hasInputDevice: hasInputDevice, now: ts)
                     if !hadText && backend.kind == .senseVoice {
                         self.policy.setLocalError(hasInputDevice ? .failed : .noMicrophone, now: ts)
@@ -609,7 +602,12 @@ final class VoiceDictationCoordinator {
                 guard result != .started else { return }
                 self.recordingActive = false
                 let ts = self.clock()
-                let hadText = !backend.view(now: ts).text.isEmpty
+                let currentView = backend.view(now: ts)
+                guard currentView.phase.isCapturingAudio else {
+                    self.pollTick()
+                    return
+                }
+                let hadText = !currentView.text.isEmpty
                 backend.handleRecorderError(hasInputDevice: result != .noMicrophone, now: ts)
                 if !hadText && backend.kind == .senseVoice {
                     self.policy.setLocalError(result == .noMicrophone ? .noMicrophone : .failed, now: ts)
@@ -647,7 +645,7 @@ final class VoiceDictationCoordinator {
         policy.clearLocalError()
         activeBackend?.dismissError(now: now)
         hideBarPanel(animated: true, releaseAfterHide: true)
-        if !policy.hasPendingCommit {
+        if !policy.hasPendingCommit && !isWritingPendingCommit {
             stopSystemObservers()
             stopPollingAndClearOwner()
         }
@@ -659,11 +657,77 @@ final class VoiceDictationCoordinator {
         stopSystemObservers()
         activeBackend?.cancel(now: now)
         policy.resetSession()
+        sessionActive = false
         ownerController = nil
         ownerClient = nil
         ownerHostPID = 0
         hideBarPanel(animated: animated, releaseAfterHide: true)
         stopPolling()
+    }
+
+    private enum PendingCommitStepResult {
+        case idle
+        case waiting
+        case committedComposition
+        case wrote
+        case cancelled
+    }
+
+    /// Single authoritative pending-text writer used by both `pollTick()` and `toggle()`.
+    /// Performs the fresh pre-write context/password/composition checks once, takes the
+    /// text OUT of `policy` BEFORE calling `insertVoiceText`, and only restores it (with
+    /// its original `writeFirstAttemptAt` timestamp) on a definite refusal.
+    private func attemptPendingCommit(
+        controller: VoiceTextClientController,
+        expectedClient: AnyObject,
+        now: TimeInterval
+    ) -> PendingCommitStepResult {
+        guard policy.hasPendingCommit else { return .idle }
+
+        let freshSecure = isSecureInput()
+        let freshSnap = controller.voiceContextSnapshot(expectedClient: expectedClient)
+        let freshHostPID = freshSnap.hostPID ?? frontmostHostPID()
+        let freshDecision = policy.evaluateContext(
+            now: now,
+            isActive: freshSnap.isActive,
+            currentClient: freshSnap.client,
+            currentHostPID: freshHostPID,
+            isSecureInput: freshSecure
+        )
+        if freshDecision == .cancel {
+            cancelAll(animated: false)
+            return .cancelled
+        }
+
+        let canWriteField = (freshDecision == .valid)
+            && (freshSnap.client === expectedClient)
+            && !freshSecure
+        let hasBlockingComposition = freshSnap.hasComposition || freshSnap.hasMarkedText
+
+        let action = policy.nextPendingCommitAction(
+            now: now,
+            hasComposition: hasBlockingComposition,
+            canWriteField: canWriteField
+        )
+        switch action {
+        case .none:
+            return .waiting
+        case .commitComposition:
+            // Step (a): commit composition alone; do not touch voice text.
+            controller.commitCompositionForVoice(client: expectedClient)
+            return .committedComposition
+        case let .writeText(pending):
+            // Step (b): `pending` is already removed from `policy`, so any reentrant
+            // callback during `insertVoiceText` finds nothing to write.
+            isWritingPendingCommit = true
+            let written = controller.insertVoiceText(pending.text, into: expectedClient)
+            isWritingPendingCommit = false
+            if written {
+                return .wrote
+            }
+            let kept = policy.restoreRefusedPendingCommit(pending, now: now)
+            return kept ? .waiting : .idle
+        }
     }
 
     // MARK: - Polling & Rendering
@@ -685,6 +749,7 @@ final class VoiceDictationCoordinator {
     private func stopPollingAndClearOwner() {
         stopPolling()
         policy.setOwner(nil)
+        sessionActive = false
         ownerController = nil
         ownerClient = nil
         ownerHostPID = 0
@@ -737,15 +802,11 @@ final class VoiceDictationCoordinator {
             return
         }
 
-        let canWriteField = (contextDecision == .valid)
-            && (snapshot.client === expectedClient)
-            && !secure
-
         let backendView = activeBackend?.view(now: now) ?? .hidden
         let view = policy.effectiveView(backendView: backendView)
 
-        // Release the microphone as soon as we leave `.listening` (orange dot goes away).
-        if recordingActive && view.phase != .listening {
+        // Release the microphone as soon as we leave `.starting` / `.listening` (orange dot goes away).
+        if recordingActive && !view.phase.isCapturingAudio {
             stopAudioCapture(waitUntilDisposed: false)
         }
         if !view.phase.isDictating {
@@ -757,49 +818,25 @@ final class VoiceDictationCoordinator {
             policy.enqueuePendingCommit(text: finishedText, now: now)
         }
 
-        // Rules 1 & 2: two separate steps; policy never invokes closures while mutating.
-        let hasBlockingComposition = snapshot.hasComposition || snapshot.hasMarkedText
-        let commitAction = policy.nextPendingCommitAction(
-            now: now,
-            hasComposition: hasBlockingComposition,
-            canWriteField: canWriteField
-        )
-        switch commitAction {
-        case .none:
-            break
-        case .commitComposition:
-            // Step (a): commit composition alone; do not touch voice text.
-            controller.commitCompositionForVoice(client: expectedClient)
-            if needsRepoll {
+        // Rules 1 & 2: single authoritative writer used by both pollTick() and toggle().
+        if policy.hasPendingCommit {
+            switch attemptPendingCommit(
+                controller: controller,
+                expectedClient: expectedClient,
+                now: now
+            ) {
+            case .cancelled:
                 return
-            }
-        case let .writeText(text):
-            // Step (b): fresh field, password, and composition check right before write (Rules 2, 3, 4).
-            let freshSecure = isSecureInput()
-            let freshSnap = controller.voiceContextSnapshot(expectedClient: expectedClient)
-            let freshHostPID = freshSnap.hostPID ?? frontmostHostPID()
-            let freshDecision = policy.evaluateContext(
-                now: now,
-                isActive: freshSnap.isActive,
-                currentClient: freshSnap.client,
-                currentHostPID: freshHostPID,
-                isSecureInput: freshSecure
-            )
-            if freshDecision == .cancel {
-                cancelAll(animated: false)
-                return
-            }
-            if freshDecision == .valid,
-               freshSnap.client === expectedClient,
-               !freshSecure,
-               !freshSnap.hasComposition,
-               !freshSnap.hasMarkedText {
-                let written = controller.insertVoiceText(text, into: expectedClient)
-                policy.recordWriteOutcome(written: written, now: now)
+            case .committedComposition:
+                if needsRepoll {
+                    return
+                }
+            case .idle, .waiting, .wrote:
+                break
             }
         }
 
-        // Show or hide the bar (hidden whenever a composition OR marked text is open).
+        // Show or hide the bar (hidden in `.hidden`/`.starting` or whenever a composition/marked text is open).
         let barHiddenByComposition = snapshot.hasComposition || snapshot.hasMarkedText
         if VoiceSessionPolicy.shouldShowBar(phase: view.phase, hasComposition: barHiddenByComposition) {
             let panel = ensureBarPanel()
@@ -811,10 +848,13 @@ final class VoiceDictationCoordinator {
                 reduceMotion: reduceMotionProvider()
             )
         } else {
-            hideBarPanel(animated: view.phase == .hidden, releaseAfterHide: view.phase == .hidden)
+            hideBarPanel(
+                animated: view.phase == .hidden,
+                releaseAfterHide: view.phase == .hidden || view.phase == .starting
+            )
         }
 
-        if view.phase == .hidden && !policy.hasPendingCommit {
+        if view.phase == .hidden && !policy.hasPendingCommit && !isWritingPendingCommit {
             stopAudioCapture(waitUntilDisposed: false)
             stopSystemObservers()
             stopPollingAndClearOwner()

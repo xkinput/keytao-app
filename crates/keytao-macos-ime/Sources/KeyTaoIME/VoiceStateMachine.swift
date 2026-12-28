@@ -2,6 +2,7 @@ import Foundation
 
 enum VoicePhase: String, Codable, Equatable {
     case hidden
+    case starting
     case listening
     case converting
     case noPermission = "no_permission"
@@ -13,13 +14,17 @@ enum VoicePhase: String, Codable, Equatable {
         switch self {
         case .noPermission, .noMicrophone, .noModel, .failed:
             return true
-        case .hidden, .listening, .converting:
+        case .hidden, .starting, .listening, .converting:
             return false
         }
     }
 
     var isDictating: Bool {
-        self == .listening || self == .converting
+        self == .starting || self == .listening || self == .converting
+    }
+
+    var isCapturingAudio: Bool {
+        self == .starting || self == .listening
     }
 }
 
@@ -475,7 +480,7 @@ struct VoiceSessionPolicy {
     enum PendingCommitAction: Equatable {
         case none
         case commitComposition
-        case writeText(String)
+        case writeText(PendingCommit)
     }
 
     private(set) var owner: Owner?
@@ -592,9 +597,10 @@ struct VoiceSessionPolicy {
     }
 
     /// Returns whether the floating bar should be visible right now.
-    /// Hidden whenever a composition or marked text is open.
+    /// Hidden while idle, while starting (before helper `ready`), and whenever a
+    /// composition or marked text is open.
     static func shouldShowBar(phase: VoicePhase, hasComposition: Bool) -> Bool {
-        phase != .hidden && !hasComposition
+        phase != .hidden && phase != .starting && !hasComposition
     }
 
     /// Evaluates current focus/client/security state against the owning session (Rules 3 & 4).
@@ -646,11 +652,13 @@ struct VoiceSessionPolicy {
         }
     }
 
-    /// Decides what pending-commit action (if any) the coordinator should execute next (Rule 1).
+    /// Decides what pending-commit action (if any) the coordinator should execute next (Rule 1 & 2).
     /// - Step (a): While a composition is open, waits up to 10 s, then returns `.commitComposition`
     ///   alone without touching the voice text.
-    /// - Step (b): When no composition is open and the field is valid, returns `.writeText` and
-    ///   starts the 10 s refusal-retry clock on the FIRST attempt of this step.
+    /// - Step (b): When no composition is open and the field is valid, takes the `PendingCommit`
+    ///   OUT of `pendingCommit` BEFORE returning `.writeText(pending)` so any reentrant entry into
+    ///   the coordinator during `insertText` finds nothing to write. Starts the 10 s refusal-retry
+    ///   clock on the FIRST attempt of this step.
     mutating func nextPendingCommitAction(
         now: TimeInterval,
         hasComposition: Bool,
@@ -671,24 +679,28 @@ struct VoiceSessionPolicy {
 
         if pending.writeFirstAttemptAt == nil {
             pending.writeFirstAttemptAt = now
-            pendingCommit = pending
         }
-        return .writeText(pending.text)
+        pendingCommit = nil
+        return .writeText(pending)
     }
 
-    /// Records the outcome of a `.writeText` step (Rules 1b & 2).
-    /// If written, clears `pendingCommit`. If refused, keeps retrying until 10 s have elapsed
-    /// since the FIRST write attempt of step (b), then drops only the voice text.
-    mutating func recordWriteOutcome(written: Bool, now: TimeInterval) {
-        guard let pending = pendingCommit else { return }
-        if written {
-            pendingCommit = nil
-            return
+    /// Restores a `PendingCommit` after a definite "could not write" refusal (Rules 1b & 2),
+    /// preserving its original `writeFirstAttemptAt` timestamp. Drops it once 10 s have elapsed
+    /// since the FIRST write attempt of step (b), or if session ownership changed while writing.
+    /// Returns `true` if kept for retry, `false` if dropped.
+    @discardableResult
+    mutating func restoreRefusedPendingCommit(_ pending: PendingCommit, now: TimeInterval) -> Bool {
+        guard owner == pending.owner, pendingCommit == nil else {
+            return false
         }
         let firstAttempt = pending.writeFirstAttemptAt ?? now
         if now - firstAttempt >= Self.pendingCommitTimeoutSeconds {
-            pendingCommit = nil
+            return false
         }
+        var restored = pending
+        restored.writeFirstAttemptAt = firstAttempt
+        pendingCommit = restored
+        return true
     }
 
     /// Computes effective view combining local error overlay and backend view.

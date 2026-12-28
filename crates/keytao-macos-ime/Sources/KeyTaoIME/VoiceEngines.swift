@@ -538,6 +538,15 @@ final class LiveSenseVoiceFFI: SenseVoiceFFI {
 }
 
 final class SenseVoiceEngine: VoiceRecognitionBackend {
+    private struct FfiVoiceViewPayload: Decodable {
+        let epoch: UInt64
+        let dictation: UInt64
+        let phase: VoicePhase
+        let text: String
+        let level: Float
+        let active: Bool?
+    }
+
     private let helperPathProvider: () -> String?
     private let ffi: SenseVoiceFFI
     private let clock: () -> TimeInterval
@@ -570,7 +579,7 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
     }
 
     var isListening: Bool {
-        view(now: clock()).phase == .listening
+        view(now: clock()).phase.isCapturingAudio
     }
 
     func toggle(now: TimeInterval) {
@@ -614,10 +623,19 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
         lock.unlock()
         guard let h else { return .hidden }
         guard let json = ffi.viewJSON(h),
-              let decoded = try? JSONDecoder().decode(VoiceView.self, from: Data(json.utf8)) else {
+              let decoded = try? JSONDecoder().decode(FfiVoiceViewPayload.self, from: Data(json.utf8)) else {
             return .hidden
         }
-        return decoded
+        let resolvedPhase: VoicePhase = (decoded.phase == .hidden && decoded.active == true)
+            ? .starting
+            : decoded.phase
+        return VoiceView(
+            epoch: decoded.epoch,
+            dictation: decoded.dictation,
+            phase: resolvedPhase,
+            text: decoded.text,
+            level: decoded.level
+        )
     }
 
     func takeText() -> String? {
@@ -635,18 +653,19 @@ final class SenseVoiceEngine: VoiceRecognitionBackend {
 
     func handleDeviceChange(hasInputDevice: Bool, now: TimeInterval) {
         let current = view(now: now)
-        guard current.phase == .listening else { return }
+        guard current.phase.isCapturingAudio else { return }
         if !hasInputDevice && current.text.isEmpty {
             cancel(now: now)
         } else {
-            // End as if the pause had come: toggle sends Finish to helper.
+            // End as if the pause had come: toggle sends Finish in `.listening`
+            // and cancels cleanly in `.starting`.
             toggle(now: now)
         }
     }
 
     func handleRecorderError(hasInputDevice: Bool, now: TimeInterval) {
         let current = view(now: now)
-        guard current.phase == .listening else { return }
+        guard current.phase.isCapturingAudio else { return }
         if !current.text.isEmpty {
             // Rule 9 + 10: deliver already-recognized text immediately instead of showing an error.
             lock.lock()

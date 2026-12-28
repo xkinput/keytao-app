@@ -1517,7 +1517,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     // MARK: Voice dictation bridge
 
     private func liveVoiceClient() -> IMKTextInput? {
-        self.client() ?? activeClient
+        self.client()
     }
 
     func prepareForVoiceDictation(client: AnyObject) -> Bool {
