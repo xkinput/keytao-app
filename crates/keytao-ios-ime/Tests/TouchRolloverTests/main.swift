@@ -238,6 +238,22 @@ final class KeyTaoIOSKeyboardView: NSObject {
     func settleBackspaceDeletionPreview() {}
     func isVisibleKey(_ key: KeyRect, at point: CGPoint) -> Bool { true }
     func canRetargetKey(_ key: KeyRect) -> Bool { true }
+    func hitKeyIndex(at point: CGPoint) -> Int? {
+        guard point.x >= 0, point.y >= 0, point.x <= 200, point.y <= 180 else { return nil }
+        if let exact = keyHitLayout.firstIndex(where: { $0.rect.contains(point) }) {
+            return exact
+        }
+        var best: (index: Int, distSq: CGFloat)?
+        for (index, key) in keyRects.enumerated() {
+            let dx = max(key.rect.minX - point.x, max(0, point.x - key.rect.maxX))
+            let dy = max(key.rect.minY - point.y, max(0, point.y - key.rect.maxY))
+            let distSq = dx * dx + dy * dy
+            if best == nil || distSq < best!.distSq {
+                best = (index, distSq)
+            }
+        }
+        return best?.index
+    }
     func activateStackItem(_ item: Int) {}
     func isConfirmationCommand(_ command: KeyTaoKeyCommand) -> Bool { false }
     func performSelectionFeedback(playSound: Bool) {}
@@ -537,6 +553,28 @@ let stuckAfterLayoutShrink = runPress([
     .layout(pressLayout), // Restore the layout to expose a stale press at the old index.
 ], framesBetween: 100)
 expect(stuckAfterLayoutShrink.isEmpty, "H3: key released outside the shorter layout is still drawn pressed \(stuckAfterLayoutShrink)")
+
+// Tapping in a column gap or row gap commits the pressed key; sliding far off cancels.
+do {
+    let view = KeyTaoIOSKeyboardView()
+    view.keyRects = pressLayout
+    let gapPoint = CGPoint(x: 41.5, y: 20) // between q (0..40) and w (44..84), nearer q
+    let tok = NSObject()
+    let id = ObjectIdentifier(tok)
+    if let idx = view.hitKeyIndex(at: gapPoint) {
+        view.beginKeyTouch(identifier: id, key: view.keyRects[idx], keyIndex: idx, point: gapPoint)
+        view.finishKeyTouch(identifier: id, point: gapPoint)
+    }
+    expect(view.dispatched.last?.value == "q", "gap tap between q and w must commit q")
+
+    view.dispatched.removeAll()
+    let tok2 = NSObject()
+    let id2 = ObjectIdentifier(tok2)
+    view.beginKeyTouch(identifier: id2, key: view.keyRects[6], keyIndex: 6, point: CGPoint(x: 20, y: 135))
+    view.updateKeyTouchMove(identifier: id2, point: CGPoint(x: 64, y: 135))
+    view.finishKeyTouch(identifier: id2, point: CGPoint(x: 64, y: 135))
+    expect(view.dispatched.isEmpty, "function key sliding sideways onto another key must still cancel")
+}
 
 if failures.isEmpty {
     print("touch rollover tests passed (\(assertions) assertions)")

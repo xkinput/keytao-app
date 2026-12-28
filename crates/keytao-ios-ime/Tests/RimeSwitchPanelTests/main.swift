@@ -860,4 +860,212 @@ do {
            "other edit action keeps word label")
 }
 
+// =========================================================================
+// 7. Review round 1 (1): Taps between keys, blanks, outer margins, startOffset,
+//    and browse-grid margins/divider all commit; sliding away cancels.
+// =========================================================================
+do {
+    var gapRows = KeyTaoIOSImeConfig.fallback.rows
+    gapRows[1][4].gapRight = 1.0
+    var cfg = config
+    cfg.rows = gapRows
+    cfg.horizontalGapDp = 6
+    cfg.verticalGapDp = 20
+    cfg.outerInsetDp = 10
+    cfg.keyboardHeightDp = 280
+    cfg.candidateBarHeightDp = 50
+    let spy = SpyDelegate()
+    let kb = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+    kb.delegate = spy
+    kb.frame = CGRect(x: 0, y: 0, width: 390, height: 330)
+    kb.layoutSubviews()
+    let keys = (kb.accessibilityElements ?? [])
+        .compactMap { $0 as? UIAccessibilityElement }
+        .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+    func rect(_ label: String) -> CGRect {
+        keys.first { $0.accessibilityLabel == label }!.accessibilityFrameInContainerSpace
+    }
+    let q = rect("q")
+    let w = rect("w")
+    let p = rect("p")
+    let a = rect("a")
+    let g = rect("g")
+    let h = rect("h")
+
+    var ts: TimeInterval = 10.0
+    func tapAt(_ pt: CGPoint) -> String? {
+        spy.triggeredCommands.removeAll()
+        ts += 1.0
+        kb.tapForTesting(at: pt, timestamp: ts)
+        return spy.triggeredCommands.last?.value
+    }
+
+    // Column gap between q and w
+    expect(tapAt(CGPoint(x: q.maxX + 1.5, y: q.midY)) == "q", "tap in left half of column gap commits q")
+    expect(tapAt(CGPoint(x: w.minX - 1.5, y: q.midY)) == "w", "tap in right half of column gap commits w")
+    // Row gap between q and a
+    expect(tapAt(CGPoint(x: q.midX, y: q.maxY + 3)) == "q", "tap in top half of row gap commits q")
+    expect(tapAt(CGPoint(x: a.midX, y: a.minY - 3)) == "a", "tap in bottom half of row gap commits a")
+    // Outer margins (left of q, right of p)
+    expect(tapAt(CGPoint(x: 2, y: q.midY)) == "q", "tap in left outer margin commits q")
+    expect(tapAt(CGPoint(x: 388, y: p.midY)) == "p", "tap in right outer margin commits p")
+    // startOffset above row 0 when G=20 (q.minY > 50)
+    expect(q.minY > 55, "G=20 has positive startOffset above row 0")
+    expect(tapAt(CGPoint(x: q.midX, y: 52)) == "q", "tap in startOffset above row 0 commits q")
+    // gapRight blank between g and h (wider than slop)
+    let blankLeft = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.25, y: g.midY)
+    let blankRight = CGPoint(x: g.maxX + (h.minX - g.maxX) * 0.75, y: g.midY)
+    expect(tapAt(blankLeft) == "g", "tap in left half of gapRight blank commits g")
+    expect(tapAt(blankRight) == "h", "tap in right half of gapRight blank commits h")
+
+    // Sliding off the keyboard cancels
+    spy.triggeredCommands.removeAll()
+    ts += 1.0
+    let slideTok = NSObject()
+    let slideID = ObjectIdentifier(slideTok)
+    kb.touchDownForTesting(id: slideID, at: CGPoint(x: q.midX, y: q.midY), timestamp: ts)
+    kb.touchMoveForTesting(id: slideID, at: CGPoint(x: -40, y: q.midY))
+    kb.touchUpForTesting(id: slideID, at: CGPoint(x: -40, y: q.midY), timestamp: ts + 0.05)
+    expect(spy.triggeredCommands.isEmpty, "sliding left off keyboard must cancel tap")
+
+    // Browse page grid: outer margin and divider margin taps commit nearest browse cell
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    let emojiHeader = [
+        KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+        KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand")),
+        KeyTaoKeySpec(label: "动物", action: kbMode("symbols_emoji_animal")),
+        KeyTaoKeySpec(label: "食物", action: kbMode("symbols_emoji_food")),
+    ]
+    let manyEmojis = (0..<48).map { i in
+        let e = ["😀", "😂", "😎", "❤️", "🔥", "⭐", "🎉", "🐱"][i % 8]
+        return KeyTaoKeySpec(label: e, value: e, action: .directInput(e))
+    }
+    var browseCfg = config
+    browseCfg.keyboardHeightDp = 238
+    browseCfg.candidateBarHeightDp = 50
+    browseCfg.verticalGapDp = 6
+    browseCfg.outerInsetDp = 12
+    browseCfg.customRows["symbols_emoji_face"] = [emojiHeader, manyEmojis, [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_hand"] = [emojiHeader, [KeyTaoKeySpec(label: "👍", value: "👍", action: .directInput("👍"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_animal"] = [emojiHeader, [KeyTaoKeySpec(label: "🐱", value: "🐱", action: .directInput("🐱"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    browseCfg.customRows["symbols_emoji_food"] = [emojiHeader, [KeyTaoKeySpec(label: "🍎", value: "🍎", action: .directInput("🍎"))], [KeyTaoKeySpec(label: "返回", action: kbMode("back"))]]
+    let browseSpy = SpyDelegate()
+    let browseKb = KeyTaoIOSKeyboardView(engine: engine, config: browseCfg, theme: theme, state: .empty)
+    browseKb.delegate = browseSpy
+    browseKb.setRecentCharactersForTesting(emojis: ["😀", "😎"], symbols: [])
+    browseKb.frame = CGRect(x: 0, y: 0, width: 390, height: 288)
+    browseKb.setLayer("symbols_emoji_face")
+    browseKb.layoutSubviews()
+    let browseElems = (browseKb.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+    let bodyCells = browseElems.filter { $0.accessibilityFrameInContainerSpace.minY >= 50 && $0.accessibilityFrameInContainerSpace.maxY <= 232 }
+    expect(!bodyCells.isEmpty, "browse page must expose body cells")
+    let firstCell = bodyCells[0]
+    browseSpy.triggeredCommands.removeAll()
+    browseKb.tapForTesting(at: CGPoint(x: 2, y: firstCell.accessibilityFrameInContainerSpace.midY), timestamp: 20.0)
+    expect(!browseSpy.triggeredCommands.isEmpty, "tap in browse-grid outer left margin must commit nearest cell")
+    // Divider sits between recent row (y=70..112) and main grid (y=121..); tap right on divider y=116
+    browseSpy.triggeredCommands.removeAll()
+    browseKb.tapForTesting(at: CGPoint(x: 50, y: firstCell.accessibilityFrameInContainerSpace.maxY + 4), timestamp: 21.0)
+    expect(!browseSpy.triggeredCommands.isEmpty, "tap on browse-grid divider margin must commit nearest cell")
+
+    // Review round 1 (2): Browse page header taps above/below middle tab go to that tab, never Back/Search
+    let tabElems = browseElems
+        .filter { $0.accessibilityFrameInContainerSpace.minY < 50 && $0.accessibilityLabel != "返回" && $0.accessibilityLabel != "搜索" }
+        .sorted { $0.accessibilityFrameInContainerSpace.minX < $1.accessibilityFrameInContainerSpace.minX }
+    expect(tabElems.count >= 3, "emoji browse page has at least 3 visible tabs")
+    let middleTab = tabElems[tabElems.count / 2]
+    let midX = middleTab.accessibilityFrameInContainerSpace.midX
+    let belowMidTab = CGPoint(x: midX, y: middleTab.accessibilityFrameInContainerSpace.maxY + 3)
+    let aboveMidTab = CGPoint(x: midX, y: max(1, middleTab.accessibilityFrameInContainerSpace.minY - 3))
+    expect(browseKb.hitKeyLabel(at: belowMidTab) == middleTab.accessibilityLabel,
+           "tap below middle tab must hit that tab, got \(browseKb.hitKeyLabel(at: belowMidTab) ?? "nil")")
+    expect(browseKb.hitKeyLabel(at: aboveMidTab) == middleTab.accessibilityLabel,
+           "tap above middle tab must hit that tab, got \(browseKb.hitKeyLabel(at: aboveMidTab) ?? "nil")")
+    // Actually tapping below the middle tab switches to it instead of closing page or opening search
+    browseKb.tapForTesting(at: belowMidTab, timestamp: 22.0)
+    expect(!browseKb.isEmojiSearching, "tapping below middle tab must not open Search")
+    expect(browseKb.hitKeyLabel(at: CGPoint(x: 20, y: 25)) == "返回", "tapping below middle tab must not close browse page")
+}
+
+// =========================================================================
+// 8. Review round 1 (3): Unified Search has zero dead bands at any G (0..20)
+//    and barHeight (36, 50).
+// =========================================================================
+do {
+    func kbMode(_ value: String) -> KeyTaoKeyCommand {
+        KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: value, fallbackValue: nil)
+    }
+    for barH in [36, 50] as [CGFloat] {
+        for gap in [0, 6, 12, 20] as [CGFloat] {
+            var sCfg = config
+            sCfg.candidateBarHeightDp = barH
+            sCfg.verticalGapDp = gap
+            sCfg.outerInsetDp = 8
+            sCfg.keyboardHeightDp = 238
+            sCfg.customRows["symbols_emoji_face"] = [
+                [KeyTaoKeySpec(label: "表情", action: kbMode("symbols_emoji_face")),
+                 KeyTaoKeySpec(label: "手势", action: kbMode("symbols_emoji_hand"))],
+                [KeyTaoKeySpec(label: "😀", value: "😀", action: .directInput("😀"))],
+                [KeyTaoKeySpec(label: "返回", action: kbMode("back"))],
+            ]
+            let spy = SpyDelegate()
+            let kb = KeyTaoIOSKeyboardView(engine: engine, config: sCfg, theme: theme, state: .empty)
+            kb.delegate = spy
+            kb.setRecentCharactersForTesting(emojis: ["😀", "😂", "❤️", "🔥", "⭐", "🐱", "🐶", "🎉"], symbols: ["→", "★"])
+            kb.frame = CGRect(x: 0, y: 0, width: 390, height: 238 + barH + 44 + gap)
+            kb.setLayer("symbols_emoji_face")
+            kb.beginSearch()
+            kb.layoutSubviews()
+
+            let iy = min(max(theme.mobile.keyboard.keyInsetY ?? 0, 0), 4)
+            let rowLayout = KeyTaoIOSKeyboardSizing.rowLayout(
+                availableHeight: 238,
+                rowCount: sCfg.rows.count,
+                verticalGap: gap,
+                barHeight: barH,
+                includeStartOffset: false,
+                keyInsetY: iy
+            )
+            let row1 = KeyTaoIOSKeyboardSizing.barGeometry(barHeight: barH, verticalGap: rowLayout.verticalGap, keyInsetY: iy)
+            let row1H = max(30, row1.itemHeight)
+            let row1Top = max(0, min(row1.itemTop, (barH - row1H) / 2))
+            let row1Bottom = row1Top + row1H
+            let row2Top = max(barH, row1Bottom + gap)
+            let row2Bottom = row2Top + 44
+            let row1Mid = (row1Bottom + row2Top) / 2
+            let row2Mid = (row2Bottom + row2Bottom + gap) / 2
+
+            // Exhaustive vertical sweep across Row 2 + Letters: zero dead bands
+            for y in stride(from: row1Mid + 0.5, to: kb.bounds.height - 0.5, by: 1.5) {
+                for x in [2.0, 100.0, 388.0] as [CGFloat] {
+                    expect(kb.hitKeyLabel(at: CGPoint(x: x, y: y)) != nil,
+                           "search point (\(x), \(y)) must not be a dead zone (bar=\(barH) G=\(gap))")
+                }
+            }
+            // Row 2 band: side margins + above/below half gaps hit a search result
+            for pt in [
+                CGPoint(x: 2, y: row2Top + 22),
+                CGPoint(x: 388, y: row2Top + 22),
+                CGPoint(x: 100, y: row1Mid + 0.5),
+                CGPoint(x: 100, y: row2Mid - 0.5),
+            ] {
+                let hit = kb.hitKeyLabel(at: pt)
+                expect(hit != nil && ["😀", "😂", "❤️", "🔥", "⭐", "🐱", "🐶", "🎉", "→", "★"].contains(hit!),
+                       "search row 2 point \(pt) must hit a search result, got \(hit ?? "nil") (bar=\(barH) G=\(gap))")
+            }
+            // Letters band: half gap directly above letter row 0 hits a letter key
+            let aboveLetters = CGPoint(x: 50, y: row2Mid + 0.5)
+            expect(kb.hitKeyLabel(at: aboveLetters) != nil,
+                   "search half-gap above letters \(aboveLetters) must hit letter key (bar=\(barH) G=\(gap))")
+            // Row 1 band: tapping above Back button (y=1) or in upper half-gap below Back closes search
+            let backGapPt = CGPoint(x: 15, y: max(1, row1Mid - 0.5))
+            kb.tapForTesting(at: backGapPt, timestamp: 30.0 + Double(gap))
+            expect(!kb.isEmojiSearching,
+                   "tapping upper half-gap below Back (\(backGapPt)) must activate Back (bar=\(barH) G=\(gap))")
+        }
+    }
+}
+
 print("PASS: RimeSwitchPanelTests")

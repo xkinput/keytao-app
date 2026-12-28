@@ -2025,99 +2025,126 @@ final class KeyTaoIOSKeyboardView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if event?.buttonMask.contains(.secondary) == true { return }
         for touch in touches {
-            beginTouch(touch)
-            if let keyTouch = activeTouches[ObjectIdentifier(touch)] {
-                invalidateKeyTouchFeedback(keyTouch)
-            }
+            handleTouchBegan(identifier: ObjectIdentifier(touch), point: touch.location(in: self), timestamp: touch.timestamp)
+        }
+    }
+
+    func touchDownForTesting(id: ObjectIdentifier, at point: CGPoint, timestamp: TimeInterval = 0) {
+        handleTouchBegan(identifier: id, point: point, timestamp: timestamp)
+    }
+
+    func touchMoveForTesting(id: ObjectIdentifier, at point: CGPoint) {
+        handleTouchMoved(identifier: id, point: point)
+    }
+
+    func touchUpForTesting(id: ObjectIdentifier, at point: CGPoint, timestamp: TimeInterval = 0.05) {
+        handleTouchEnded(identifier: id, point: point, timestamp: timestamp)
+    }
+
+    func tapForTesting(at point: CGPoint, timestamp: TimeInterval = 1.0) {
+        let token = NSObject()
+        let id = ObjectIdentifier(token)
+        handleTouchBegan(identifier: id, point: point, timestamp: timestamp)
+        handleTouchEnded(identifier: id, point: point, timestamp: timestamp + 0.05)
+    }
+
+    private func handleTouchBegan(identifier: ObjectIdentifier, point: CGPoint, timestamp: TimeInterval) {
+        beginTouch(identifier: identifier, point: point, timestamp: timestamp)
+        if let keyTouch = activeTouches[identifier] {
+            invalidateKeyTouchFeedback(keyTouch)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            let identifier = ObjectIdentifier(touch)
-            let point = touch.location(in: self)
-            if chordTouches.contains(identifier) {
-                continue
-            }
-            if identifier == candidateGestureTouchIdentifier {
-                updateCandidateOrPanelTouchMove(at: point)
-                continue
-            }
-            if identifier == browseTabTouchIdentifier {
-                updateBrowseTabTouchMove(identifier: identifier, at: point)
-                continue
-            }
-            if identifier == searchResultTouchIdentifier {
-                updateSearchResultTouchMove(identifier: identifier, at: point)
-                continue
-            }
-            if identifier == keyboardScrollTouchIdentifier {
-                updateKeyboardScrollTouchMove(identifier: identifier, at: point)
-                if keyboardDragging {
-                    continue
-                }
-            }
-            updateKeyTouchMove(identifier: identifier, point: point)
+            handleTouchMoved(identifier: ObjectIdentifier(touch), point: touch.location(in: self))
         }
+    }
+
+    private func handleTouchMoved(identifier: ObjectIdentifier, point: CGPoint) {
+        if chordTouches.contains(identifier) {
+            return
+        }
+        if identifier == candidateGestureTouchIdentifier {
+            updateCandidateOrPanelTouchMove(at: point)
+            return
+        }
+        if identifier == browseTabTouchIdentifier {
+            updateBrowseTabTouchMove(identifier: identifier, at: point)
+            return
+        }
+        if identifier == searchResultTouchIdentifier {
+            updateSearchResultTouchMove(identifier: identifier, at: point)
+            return
+        }
+        if identifier == keyboardScrollTouchIdentifier {
+            updateKeyboardScrollTouchMove(identifier: identifier, at: point)
+            if keyboardDragging {
+                return
+            }
+        }
+        updateKeyTouchMove(identifier: identifier, point: point)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            let identifier = ObjectIdentifier(touch)
-            let point = touch.location(in: self)
-            let pointerSlot = pointerSlotsByTouchIdentifier.removeValue(forKey: identifier)
-            if pointerSlot.map({ touchBounceTracker.recordUp(
-                pointerID: $0,
-                eventTimeMs: touch.timestamp * 1_000,
-                x: point.x,
-                y: point.y
-            ) }) == true {
-                continue
-            }
-            if identifier == candidateGestureTouchIdentifier {
-                finishCandidateOrPanelTouch(at: point)
-                continue
-            }
-            if identifier == browseTabTouchIdentifier {
-                let wasDragging = browseTabDragging
-                clearBrowseTabTouchState()
-                if wasDragging {
-                    cancelActiveTouch(identifier)
-                } else {
-                    finishKeyTouch(identifier: identifier, point: point)
-                }
-                continue
-            }
-            if identifier == searchResultTouchIdentifier {
-                let wasDragging = searchResultDragging
-                clearSearchResultTouchState()
-                if wasDragging {
-                    cancelActiveTouch(identifier)
-                } else {
-                    finishKeyTouch(identifier: identifier, point: point)
-                }
-                continue
-            }
-            if identifier == keyboardScrollTouchIdentifier {
-                let wasDragging = keyboardDragging
-                let wasBrakingScroll = keyboardScrollWasAnimatingAtDown
-                if wasDragging {
-                    startVerticalScrollAnimation(surface: .symbolKeyboard)
-                }
-                clearKeyboardScrollTouchState()
-                if wasDragging {
-                    cancelActiveTouch(identifier)
-                    continue
-                }
-                if wasBrakingScroll {
-                    cancelActiveTouch(identifier)
-                    continue
-                }
+            handleTouchEnded(identifier: ObjectIdentifier(touch), point: touch.location(in: self), timestamp: touch.timestamp)
+        }
+    }
+
+    private func handleTouchEnded(identifier: ObjectIdentifier, point: CGPoint, timestamp: TimeInterval) {
+        let pointerSlot = pointerSlotsByTouchIdentifier.removeValue(forKey: identifier)
+        if pointerSlot.map({ touchBounceTracker.recordUp(
+            pointerID: $0,
+            eventTimeMs: timestamp * 1_000,
+            x: point.x,
+            y: point.y
+        ) }) == true {
+            return
+        }
+        if identifier == candidateGestureTouchIdentifier {
+            finishCandidateOrPanelTouch(at: point)
+            return
+        }
+        if identifier == browseTabTouchIdentifier {
+            let wasDragging = browseTabDragging
+            clearBrowseTabTouchState()
+            if wasDragging {
+                cancelActiveTouch(identifier)
+            } else {
                 finishKeyTouch(identifier: identifier, point: point)
-                continue
+            }
+            return
+        }
+        if identifier == searchResultTouchIdentifier {
+            let wasDragging = searchResultDragging
+            clearSearchResultTouchState()
+            if wasDragging {
+                cancelActiveTouch(identifier)
+            } else {
+                finishKeyTouch(identifier: identifier, point: point)
+            }
+            return
+        }
+        if identifier == keyboardScrollTouchIdentifier {
+            let wasDragging = keyboardDragging
+            let wasBrakingScroll = keyboardScrollWasAnimatingAtDown
+            if wasDragging {
+                startVerticalScrollAnimation(surface: .symbolKeyboard)
+            }
+            clearKeyboardScrollTouchState()
+            if wasDragging {
+                cancelActiveTouch(identifier)
+                return
+            }
+            if wasBrakingScroll {
+                cancelActiveTouch(identifier)
+                return
             }
             finishKeyTouch(identifier: identifier, point: point)
+            return
         }
+        finishKeyTouch(identifier: identifier, point: point)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -2305,27 +2332,31 @@ final class KeyTaoIOSKeyboardView: UIView {
         setNeedsDisplay()
     }
 
-    private func beginTouch(_ touch: UITouch) {
-        let identifier = ObjectIdentifier(touch)
-        let point = touch.location(in: self)
+    private func beginTouch(identifier: ObjectIdentifier, point: CGPoint, timestamp: TimeInterval) {
         let pointerSlot = allocatePointerSlot(for: identifier)
         if touchBounceTracker.isBounceDown(
             pointerID: pointerSlot,
-            eventTimeMs: touch.timestamp * 1_000,
+            eventTimeMs: timestamp * 1_000,
             x: point.x,
             y: point.y
         ) {
             return
         }
-        let beginsCandidateOrPanelTouch = (!usesFullHeightSymbolKeyboard() && point.y < config.candidateBarHeightDp) ||
+        let candidateBarTouchBottom = (isEmojiSearching && !candidatePanelExpanded)
+            ? unifiedSearchRow1TouchBottom()
+            : config.candidateBarHeightDp
+        let beginsCandidateOrPanelTouch = (!usesFullHeightSymbolKeyboard() && point.y < candidateBarTouchBottom) ||
             (candidatePanelExpanded && point.y >= config.candidateBarHeightDp && point.y < keyboardBottom())
         let beginsBrowseTabTouch = keyRectsCategorized
             && browseTabContentWidth > browseTabViewport.width
-            && browseTabViewport.contains(point)
+            && point.y < keyboardScrollViewportTop
+            && point.x >= browseTabViewport.minX
+            && point.x < browseTabViewport.maxX
         let beginsSearchResultTouch = isEmojiSearching
             && !candidatePanelExpanded
             && searchResultContentWidth > searchResultViewport.width
-            && searchResultViewport.contains(point)
+            && point.y >= unifiedSearchRow1TouchBottom()
+            && point.y < unifiedSearchRow2TouchBottom()
         let beginsKeyboardScrollTouch = keyRectsCategorized &&
             maxKeyboardScroll() > 0 &&
             point.y >= keyboardScrollViewportTop &&
@@ -2401,15 +2432,17 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let barContent = candidateBarContent()
         if barContent == .unifiedSearch {
-            searchClearPressed = searchClearRect?.contains(point) == true
+            searchClearPressed = searchClearTouchRect()?.contains(point) == true
             if searchClearPressed { return true }
             pressedToolbar = toolbarRects.first { $0.rect.contains(point) }
             if pressedToolbar != nil { return true }
-            if isSearchComposing && searchFieldRect.contains(point) {
+            if isSearchComposing && point.y < unifiedSearchRow1TouchBottom()
+                && point.x >= searchFieldRect.minX && point.x < searchFieldRect.maxX {
                 searchCandidateTouchActive = true
                 searchCandidateDragging = false
                 searchCandidateTouchStartScrollX = searchCandidateScrollX
                 pressedSearchCandidate = searchCandidateRects.first { $0.rect.contains(point) }
+                    ?? nearestSearchCandidate(at: point)
                 return true
             }
             return false
@@ -2476,7 +2509,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         keyboardTouchStartScrollY = keyboardScrollY
         keyboardDragging = false
         keyboardScrollTouchActive = true
-        if let keyIndex = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) }) {
+        if let keyIndex = hitKeyIndex(at: point) {
             let key = keyRects[keyIndex]
             if !isUnsupportedEditKey(key.spec) {
                 beginKeyTouch(identifier: identifier, key: key, keyIndex: keyIndex, point: point)
@@ -2508,7 +2541,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
         if searchClearPressed {
-            searchClearPressed = searchClearRect?.contains(point) == true
+            searchClearPressed = searchClearTouchRect()?.contains(point) == true
             setNeedsDisplay()
             return
         }
@@ -2668,8 +2701,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             invalidateLayoutAndDisplay()
             return
         }
-        if searchClearPressed || searchClearRect?.contains(gestureTouchStart) == true {
-            let activate = searchClearPressed && searchClearRect?.contains(point) == true
+        if searchClearPressed || searchClearTouchRect()?.contains(gestureTouchStart) == true {
+            let activate = searchClearPressed && searchClearTouchRect()?.contains(point) == true
             clearCandidateOrPanelTouchState()
             if activate {
                 performSelectionFeedback(playSound: false)
@@ -3427,6 +3460,16 @@ final class KeyTaoIOSKeyboardView: UIView {
             return true
         }
         if touch.key.rect.contains(point) {
+            return true
+        }
+        if hitKeyIndex(at: point) == touch.keyIndex {
+            return true
+        }
+        let retainedRect = touch.key.rect.insetBy(
+            dx: -KeyTaoIMEInteractionTuning.slideRetargetHysteresis,
+            dy: -KeyTaoIMEInteractionTuning.slideRetargetHysteresis
+        )
+        if retainedRect.contains(point) {
             return true
         }
         let deltaY = point.y - touch.touchStart.y
@@ -4440,12 +4483,41 @@ final class KeyTaoIOSKeyboardView: UIView {
         return max(config.candidateBarHeightDp, row1.top + row1.height + keyboardVerticalGap())
     }
 
+    private func unifiedSearchRow1TouchBottom() -> CGFloat {
+        let row1 = unifiedSearchRow1Metrics()
+        return (row1.top + row1.height + unifiedSearchRow2Top()) / 2
+    }
+
+    private func unifiedSearchRow2TouchBottom() -> CGFloat {
+        let row2Bottom = unifiedSearchRow2Top() + Self.searchResultRowHeight
+        return (row2Bottom + keyboardTop()) / 2
+    }
+
+    private func searchClearTouchRect() -> CGRect? {
+        guard let clear = searchClearRect else { return nil }
+        return CGRect(
+            x: clear.minX,
+            y: 0,
+            width: max(clear.width, searchFieldRect.maxX - clear.minX),
+            height: unifiedSearchRow1TouchBottom()
+        )
+    }
+
+    private func nearestSearchCandidate(at point: CGPoint) -> CandidateRect? {
+        searchCandidateRects.min { lhs, rhs in
+            let dxL = max(lhs.rect.minX - point.x, max(0, point.x - lhs.rect.maxX))
+            let dxR = max(rhs.rect.minX - point.x, max(0, point.x - rhs.rect.maxX))
+            return dxL < dxR
+        }
+    }
+
     private func unifiedSearchBarLayout() -> [ToolbarRect] {
         guard bounds.width > 0 else { return [] }
         let outerInset = keyboardOuterInset()
         let row1 = unifiedSearchRow1Metrics()
         let a = row1.height
         let y = row1.top
+        let row1TouchBottom = unifiedSearchRow1TouchBottom()
         let backRect = CGRect(x: outerInset, y: y, width: a, height: a)
         let langAction = ToolbarAction(
             label: isSearchEnglish ? "英" : "中",
@@ -4475,15 +4547,17 @@ final class KeyTaoIOSKeyboardView: UIView {
                 searchClearRect = nil
             }
         }
+        let backHitMaxX = (backRect.maxX + searchFieldRect.minX) / 2
+        let langHitMinX = (searchFieldRect.maxX + langRect.minX) / 2
         return [
             ToolbarRect(
                 action: ToolbarAction(label: "返回", command: .panel("emojiSearchCancel"), icon: .back, accessibilityLabel: "返回"),
-                rect: CGRect(x: backRect.minX, y: 0, width: backRect.width, height: config.candidateBarHeightDp),
+                rect: CGRect(x: 0, y: 0, width: backHitMaxX, height: row1TouchBottom),
                 drawingRect: backRect
             ),
             ToolbarRect(
                 action: langAction,
-                rect: CGRect(x: langRect.minX, y: 0, width: langRect.width, height: config.candidateBarHeightDp),
+                rect: CGRect(x: langHitMinX, y: 0, width: max(0, bounds.width - langHitMinX), height: row1TouchBottom),
                 drawingRect: langRect
             ),
         ]
@@ -4517,11 +4591,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         var x = field.minX - searchCandidateScrollX + prefixW
         var rects: [CandidateRect] = []
         let hasExplicitSelection = candidates.contains(where: \.selected)
+        let row1TouchBottom = unifiedSearchRow1TouchBottom()
         for (idx, cand) in candidates.enumerated() {
             let w = widths[idx]
             let drawRect = CGRect(x: x, y: field.minY, width: w, height: field.height)
-            let hitRect = drawRect.intersection(field)
-            if !hitRect.isNull, hitRect.width > 0 {
+            let visibleX = drawRect.intersection(field)
+            if !visibleX.isNull, visibleX.width > 0 {
+                let hitRect = CGRect(x: visibleX.minX, y: 0, width: visibleX.width, height: row1TouchBottom)
                 rects.append(CandidateRect(
                     identifierIndex: cand.index,
                     selectIndex: idx,
@@ -11590,28 +11666,58 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func hitKeyIndex(at point: CGPoint) -> Int? {
+        guard bounds.contains(point) else { return nil }
         if let exact = keyHitLayout.firstIndex(where: { isVisibleKey($0, at: point) && $0.rect.contains(point) }) {
             return exact
         }
         guard !candidatePanelExpanded else { return nil }
-        if isEmojiSearching && searchResultViewport.contains(point) {
-            return nearestKeyIndex(at: point, matching: { $0.role == .searchResult && isVisibleKey($0, at: point) })
+        if isEmojiSearching {
+            let row1Bottom = unifiedSearchRow1TouchBottom()
+            guard point.y >= row1Bottom else { return nil }
+            let row2Bottom = unifiedSearchRow2TouchBottom()
+            if point.y < row2Bottom {
+                return nearestKeyIndex(
+                    at: point,
+                    matching: { $0.role == .searchResult && $0.rect.intersects(searchResultViewport) },
+                    rectFor: { $0.rect.intersection(searchResultViewport) }
+                )
+            }
+            guard point.y < keyboardBottom() else { return nil }
+            return nearestKeyIndex(at: point, matching: { $0.role == .key && isVisibleKey($0, at: point) })
         }
         if keyRectsCategorized {
             if point.y < keyboardScrollViewportTop {
-                if browseTabViewport.contains(point) {
-                    return nearestKeyIndex(at: point, matching: { $0.role == .tabItem && $0.rect.intersects(browseTabViewport) })
-                }
-                return nearestKeyIndex(at: point, matching: { $0.role == .tabAction })
+                return nearestKeyIndex(
+                    at: point,
+                    matching: {
+                        $0.role == .tabAction
+                            || ($0.role == .tabItem && $0.rect.intersects(browseTabViewport))
+                    },
+                    rectFor: { key in
+                        key.role == .tabItem ? key.rect.intersection(browseTabViewport) : key.rect
+                    }
+                )
             }
             if point.y >= keyboardScrollViewportBottom {
                 return nearestKeyIndex(at: point, matching: {
                     ($0.role == .key || $0.role == .browseSegment) && $0.sticky
                 })
             }
-            return nearestKeyIndex(at: point, matching: {
-                $0.role == .browseCell && $0.rect.maxY > keyboardScrollViewportTop && $0.rect.minY < keyboardScrollViewportBottom
-            })
+            let bodyViewport = CGRect(
+                x: 0,
+                y: keyboardScrollViewportTop,
+                width: bounds.width,
+                height: max(0, keyboardScrollViewportBottom - keyboardScrollViewportTop)
+            )
+            return nearestKeyIndex(
+                at: point,
+                matching: {
+                    $0.role == .browseCell
+                        && $0.rect.maxY > keyboardScrollViewportTop
+                        && $0.rect.minY < keyboardScrollViewportBottom
+                },
+                rectFor: { $0.rect.intersection(bodyViewport) }
+            )
         }
         guard point.y >= keyboardTop(), point.y < keyboardBottom() else {
             return nil
@@ -11619,11 +11725,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         return nearestKeyIndex(at: point, matching: { $0.role == .key && isVisibleKey($0, at: point) })
     }
 
-    private func nearestKeyIndex(at point: CGPoint, matching predicate: (KeyRect) -> Bool) -> Int? {
+    private func nearestKeyIndex(
+        at point: CGPoint,
+        matching predicate: (KeyRect) -> Bool,
+        rectFor: (KeyRect) -> CGRect = { $0.rect }
+    ) -> Int? {
         var bestSameRow: (index: Int, dx: CGFloat)?
-        var bestAny: (index: Int, dy: CGFloat, dx: CGFloat)?
+        var bestAny: (index: Int, distSq: CGFloat, dy: CGFloat, dx: CGFloat)?
         for (index, key) in keyRects.enumerated() where predicate(key) {
-            let rect = key.rect
+            let rect = rectFor(key)
+            guard !rect.isNull, !rect.isEmpty else { continue }
             let dx = max(rect.minX - point.x, max(0, point.x - rect.maxX))
             let dy = max(rect.minY - point.y, max(0, point.y - rect.maxY))
             if dy == 0 {
@@ -11631,12 +11742,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                     bestSameRow = (index, dx)
                 }
             } else if bestSameRow == nil {
+                let distSq = dx * dx + dy * dy
                 if let current = bestAny {
-                    if dy < current.dy || (dy == current.dy && dx < current.dx) {
-                        bestAny = (index, dy, dx)
+                    if distSq < current.distSq
+                        || (distSq == current.distSq && (dy < current.dy || (dy == current.dy && dx < current.dx))) {
+                        bestAny = (index, distSq, dy, dx)
                     }
                 } else {
-                    bestAny = (index, dy, dx)
+                    bestAny = (index, distSq, dy, dx)
                 }
             }
         }
