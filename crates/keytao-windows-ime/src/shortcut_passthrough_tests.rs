@@ -888,7 +888,7 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
         let keyboard = KeyboardStateGuard::save();
         let context: ITfContext = SpyContext {
             calls: Calls::default(),
-            allow_input: false,
+            allow_input: true,
         }
         .into();
 
