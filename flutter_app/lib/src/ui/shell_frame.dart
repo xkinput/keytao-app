@@ -870,7 +870,8 @@ class _NavigationItems extends StatelessWidget {
   /// Height of an item below another one.
   double get _height => look == _NavigationLook.rail ? 56 : 40;
   double get _radius => switch (look) {
-    _NavigationLook.bar => AppRadius.lg,
+    // Parallel to the frame of the bar, 4 further in.
+    _NavigationLook.bar => AppRadius.xl - AppSpace.s4,
     _NavigationLook.rail => AppRadius.md,
     _NavigationLook.sidebar => AppRadius.sm,
   };
@@ -905,10 +906,11 @@ class _NavigationItems extends StatelessWidget {
                   AnimatedPositioned(
                     duration: AppMotion.of(context, AppMotion.mid),
                     curve: AppMotion.settle,
-                    left: bar ? width * (active + .5) - 28 : 0,
-                    width: bar ? 56 : box.maxWidth,
-                    top: bar ? 6 : active * (_height + AppSpace.s4),
-                    height: bar ? 32 : _height,
+                    left: bar ? width * active : 0,
+                    width: bar ? width : box.maxWidth,
+                    top: bar ? AppSpace.s4 : active * (_height + AppSpace.s4),
+                    bottom: bar ? AppSpace.s4 : null,
+                    height: bar ? null : _height,
                     child: _mark(context),
                   ),
                 if (bar)
@@ -933,12 +935,11 @@ class _NavigationItems extends StatelessWidget {
 
   Widget _mark(BuildContext context) {
     final palette = AppPalette.of(context);
-    final bar = look == _NavigationLook.bar;
     return DecoratedBox(
       decoration: AppDecoration(
         gradient: palette.softFill,
         highlight: palette.highlight,
-        radius: bar ? AppRadius.full : _radius,
+        radius: _radius,
       ),
       child: look != _NavigationLook.sidebar
           ? null
