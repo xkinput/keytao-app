@@ -458,6 +458,7 @@ impl App {
             logical_width,
             logical_height,
             hit_areas,
+            box_rects: _,
         } = renderer.render_wayland(
             state,
             self.ascii_mode,
