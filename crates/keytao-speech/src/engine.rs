@@ -269,14 +269,27 @@ pub fn compute_fbank(samples: &[i16]) -> Result<(usize, Vec<f32>), Error> {
     Ok((frames as usize, out))
 }
 
-/// Detects the number of fast (performance) CPU cores, clamped to `1..=4`.
+fn recommended_threads_for(
+    fast_cores: Option<usize>,
+    total_cpus: usize,
+    is_android: bool,
+) -> usize {
+    let detected = fast_cores.unwrap_or(total_cpus);
+    if is_android {
+        let cap = (total_cpus / 2).clamp(1, 2);
+        detected.clamp(1, cap)
+    } else {
+        detected.clamp(1, 4)
+    }
+}
+
+/// Detects the number of fast (performance) CPU cores, clamped to `1..=4`
+/// (on Android: at most 2 and never more than half of available processors, at least 1).
 pub fn recommended_threads() -> usize {
-    let detected = fast_core_count().unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-    });
-    detected.clamp(1, 4)
+    let total_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    recommended_threads_for(fast_core_count(), total_cpus, cfg!(target_os = "android"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1177,5 +1190,35 @@ mod tests {
         p2_high.mean_token_prob = 0.95;
         assert!(sparse_single_word_key("好。", SAMPLE_RATE * 15, &sparse, &p2_high).is_none());
         assert!(sparse_single_word_key("The.", SAMPLE_RATE * 2, &sparse, &p2_low).is_none());
+    }
+
+    #[test]
+    fn recommended_threads_caps_android_and_keeps_other_platforms() {
+        // Android: at most 2, never more than half of processors, at least 1.
+        assert_eq!(recommended_threads_for(None, 0, true), 1);
+        assert_eq!(recommended_threads_for(None, 1, true), 1);
+        assert_eq!(recommended_threads_for(Some(1), 1, true), 1);
+        assert_eq!(recommended_threads_for(None, 2, true), 1);
+        assert_eq!(recommended_threads_for(Some(2), 2, true), 1);
+        assert_eq!(recommended_threads_for(None, 3, true), 1);
+        assert_eq!(recommended_threads_for(Some(3), 3, true), 1);
+        assert_eq!(recommended_threads_for(None, 4, true), 2);
+        assert_eq!(recommended_threads_for(Some(4), 4, true), 2);
+        assert_eq!(recommended_threads_for(Some(1), 4, true), 1);
+        assert_eq!(recommended_threads_for(None, 8, true), 2);
+        assert_eq!(recommended_threads_for(Some(4), 8, true), 2);
+        assert_eq!(recommended_threads_for(Some(2), 8, true), 2);
+        assert_eq!(recommended_threads_for(Some(1), 8, true), 1);
+        assert_eq!(recommended_threads_for(Some(6), 12, true), 2);
+
+        // Other platforms: unchanged (fast cores or total CPUs, clamped to 1..=4).
+        assert_eq!(recommended_threads_for(None, 0, false), 1);
+        assert_eq!(recommended_threads_for(None, 1, false), 1);
+        assert_eq!(recommended_threads_for(None, 2, false), 2);
+        assert_eq!(recommended_threads_for(None, 3, false), 3);
+        assert_eq!(recommended_threads_for(None, 4, false), 4);
+        assert_eq!(recommended_threads_for(None, 8, false), 4);
+        assert_eq!(recommended_threads_for(Some(2), 8, false), 2);
+        assert_eq!(recommended_threads_for(Some(6), 10, false), 4);
     }
 }
