@@ -53,13 +53,16 @@ class _CandidatePanelPreviewCache {
   _CandidatePanelPreviewCache(AppController controller) {
     var savingTheme = controller.savingTheme;
     var settings = controller.uiSettings;
+    var skinRevision = controller.skinRevision;
     controller.addListener(() {
       if ((savingTheme && !controller.savingTheme) ||
-          settings != controller.uiSettings) {
+          settings != controller.uiSettings ||
+          skinRevision != controller.skinRevision) {
         themes.clear();
       }
       savingTheme = controller.savingTheme;
       settings = controller.uiSettings;
+      skinRevision = controller.skinRevision;
     });
   }
 
@@ -183,20 +186,30 @@ class ModeHintBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final family = theme['font']['effectiveFamily'] as String?;
+    final font = theme['font'] as Map<String, dynamic>;
+    final family = font['effectiveFamily'] as String?;
+    final effectiveFile = font['effectiveFile'] as String?;
     final catalog = fontCatalog;
     if (family == null || family.isEmpty || catalog == null) {
       return _build(context, family);
     }
-    final load = catalog.load(family);
-    if (load == null) return _build(context, family);
-    return FutureBuilder<String?>(
-      key: ValueKey(family),
-      future: load,
-      builder: (context, snapshot) => _build(
-        context,
-        snapshot.data ?? (catalog.usesFontLoader ? family : null),
-      ),
+    return ListenableBuilder(
+      listenable: catalog,
+      builder: (context, _) {
+        final load = catalog.load(family, importedFile: effectiveFile);
+        if (load == null) return _build(context, family);
+        return FutureBuilder<String?>(
+          key: ValueKey((family, effectiveFile, catalog.revision)),
+          future: load,
+          builder: (context, snapshot) => _build(
+            context,
+            snapshot.data ??
+                (catalog.usesFontLoaderFor(family, importedFile: effectiveFile)
+                    ? family
+                    : null),
+          ),
+        );
+      },
     );
   }
 
@@ -454,20 +467,30 @@ class CandidatePanelPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final family = theme['font']['effectiveFamily'] as String?;
+    final font = theme['font'] as Map<String, dynamic>;
+    final family = font['effectiveFamily'] as String?;
+    final effectiveFile = font['effectiveFile'] as String?;
     final catalog = fontCatalog;
     if (family == null || family.isEmpty || catalog == null) {
       return _build(context, family);
     }
-    final load = catalog.load(family);
-    if (load == null) return _build(context, family);
-    return FutureBuilder<String?>(
-      key: ValueKey(family),
-      future: load,
-      builder: (context, snapshot) => _build(
-        context,
-        snapshot.data ?? (catalog.usesFontLoader ? family : null),
-      ),
+    return ListenableBuilder(
+      listenable: catalog,
+      builder: (context, _) {
+        final load = catalog.load(family, importedFile: effectiveFile);
+        if (load == null) return _build(context, family);
+        return FutureBuilder<String?>(
+          key: ValueKey((family, effectiveFile, catalog.revision)),
+          future: load,
+          builder: (context, snapshot) => _build(
+            context,
+            snapshot.data ??
+                (catalog.usesFontLoaderFor(family, importedFile: effectiveFile)
+                    ? family
+                    : null),
+          ),
+        );
+      },
     );
   }
 

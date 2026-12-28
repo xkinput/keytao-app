@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -356,32 +357,86 @@ Future<void> _dialogs(_Skin skin) async {
   await skin.open();
   await skin.press(AppStrings.chooseAccentColor);
   await s.shoot('skin-colour');
+  final sampleFonts = [
+    const SystemFontFamilyDto(
+      family: 'LXGW ZhenKai',
+      displayName: '霞鹜臻楷',
+      weights: ['regular', 'bold'],
+      imported: true,
+    ),
+    const SystemFontFamilyDto(
+      family: 'Maple Mono',
+      displayName: 'Maple Mono',
+      weights: ['regular', 'bold'],
+      imported: true,
+    ),
+    for (final (display, family) in const [
+      ('苹方-简', 'PingFang SC'),
+      ('黑体-简', 'Heiti SC'),
+      ('宋体-简', 'Songti SC'),
+      ('楷体-简', 'Kaiti SC'),
+      ('圆体-简', 'Yuanti SC'),
+      ('冬青黑体', 'Hiragino Sans GB'),
+      ('霞鹜文楷', 'LXGW WenKai'),
+      ('思源黑体', 'Noto Sans CJK SC'),
+      ('思源宋体', 'Noto Serif CJK SC'),
+      ('Avenir Next', 'Avenir Next'),
+      ('Helvetica Neue', 'Helvetica Neue'),
+      ('JetBrains Mono', 'JetBrains Mono'),
+      ('Menlo', 'Menlo'),
+    ])
+      SystemFontFamilyDto(
+        family: family,
+        displayName: display,
+        weights: ['regular', 'medium', 'semibold', 'bold'],
+      ),
+  ];
+  final badFontDir = Directory.systemTemp.createTempSync('keytao-shot-font-');
+  addTearDown(() => badFontDir.deleteSync(recursive: true));
+  final badFontFile = File('${badFontDir.path}/说明.pdf')
+    ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46]);
   await skin.open(
-    setUp: (app) => app.systemFonts = [
-      for (final (display, family) in const [
-        ('苹方-简', 'PingFang SC'),
-        ('黑体-简', 'Heiti SC'),
-        ('宋体-简', 'Songti SC'),
-        ('楷体-简', 'Kaiti SC'),
-        ('圆体-简', 'Yuanti SC'),
-        ('冬青黑体', 'Hiragino Sans GB'),
-        ('霞鹜文楷', 'LXGW WenKai'),
-        ('思源黑体', 'Noto Sans CJK SC'),
-        ('思源宋体', 'Noto Serif CJK SC'),
-        ('Avenir Next', 'Avenir Next'),
-        ('Helvetica Neue', 'Helvetica Neue'),
-        ('JetBrains Mono', 'JetBrains Mono'),
-        ('Menlo', 'Menlo'),
-      ])
-        SystemFontFamilyDto(
-          family: family,
-          displayName: display,
-          weights: ['regular', 'medium', 'semibold', 'bold'],
-        ),
-    ],
+    setUp: (app) {
+      app.core.current = 'my.celadon';
+      final celadon = app.core.find('my.celadon');
+      celadon.source['common']['font'] = {
+        'family': 'LXGW ZhenKai',
+        'weight': 'regular',
+      };
+      for (final look in const ['light', 'dark']) {
+        celadon.looks[look]['font']['family'] = 'LXGW ZhenKai';
+        celadon.looks[look]['font']['effectiveFile'] = '/tmp/lxgw-zhenkai.ttf';
+      }
+      app.systemFonts = List.of(sampleFonts);
+      app.onLoadSystemFontBytes = (_) async => Uint8List.sublistView(
+        await rootBundle.load('packages/forui/assets/fonts/inter/Inter.ttf'),
+      );
+      app.pickedFontFiles = [XFile(badFontFile.path)];
+      app.onImportFonts = (_) async => const FontImportResultDto(
+        imported: [],
+        failed: [FontImportFailureDto(fileName: '说明.pdf', reason: '不是字体文件')],
+      );
+    },
   );
   await skin.tap(find.text('字体'));
+  await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+  await s.settle();
   await s.shoot('skin-font');
+  await skin.tap(find.bySemanticsLabel('删除霞鹜臻楷'));
+  await s.shoot('skin-font-delete');
+  await skin.text('取消');
+  await skin.tap(find.text('导入字体'));
+  for (
+    var i = 0;
+    i < 10 && find.text('「说明.pdf」不是字体文件').evaluate().isEmpty;
+    i++
+  ) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await s.settle();
+  }
+  await s.shoot('skin-font-error');
 
   void clipboard(SkinController app) =>
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(

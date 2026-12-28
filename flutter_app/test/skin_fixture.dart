@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/components/components.dart';
@@ -896,9 +898,41 @@ class SkinController extends ShotController {
   /// Optional list of fonts for the font picker.
   List<SystemFontFamilyDto>? systemFonts;
 
+  /// Optional files returned by [pickFontFiles] in tests.
+  List<XFile> pickedFontFiles = const [];
+
+  /// Optional handler for [importFonts] in tests.
+  Future<FontImportResultDto> Function(List<String> paths)? onImportFonts;
+
+  /// Optional handler for [loadSystemFontBytes] in tests.
+  Future<Uint8List> Function(String family)? onLoadSystemFontBytes;
+
+  @override
+  Future<List<XFile>> Function() get pickFontFiles =>
+      () async => pickedFontFiles;
+
   @override
   Future<List<SystemFontFamilyDto>> listSystemFontFamilies() async =>
       systemFonts ?? await super.listSystemFontFamilies();
+
+  @override
+  Future<Uint8List> loadSystemFontBytes({required String family}) =>
+      onLoadSystemFontBytes != null
+          ? onLoadSystemFontBytes!(family)
+          : super.loadSystemFontBytes(family: family);
+
+  @override
+  Future<FontImportResultDto> importFonts({required List<String> paths}) =>
+      onImportFonts != null
+          ? onImportFonts!(paths)
+          : Future.value(
+              const FontImportResultDto(imported: [], failed: []),
+            );
+
+  @override
+  Future<void> deleteImportedFont({required String family}) async {
+    systemFonts?.removeWhere((f) => f.imported && f.family == family);
+  }
 
   @override
   Future<Map<String, dynamic>> getThemeEditor() async =>

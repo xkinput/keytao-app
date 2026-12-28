@@ -413,6 +413,7 @@ class AppController extends ChangeNotifier {
     this.pickDesktopDirectory = getDirectoryPath,
     this.pickDesktopArchive = _pickDesktopArchive,
     this.pickDesktopLocalSource = _pickMacosLocalSchemeSource,
+    this.pickFontFiles = _pickFontFiles,
     this.runDesktopOpen = Process.run,
     this.relaunchMacOsApp,
   });
@@ -456,6 +457,7 @@ class AppController extends ChangeNotifier {
   final Future<String?> Function() pickDesktopDirectory;
   final Future<String?> Function() pickDesktopArchive;
   final Future<String?> Function() pickDesktopLocalSource;
+  final Future<List<XFile>> Function() pickFontFiles;
   final Future<ProcessResult> Function(String, List<String>) runDesktopOpen;
   final Future<void> Function()? relaunchMacOsApp;
 
@@ -466,6 +468,34 @@ class AppController extends ChangeNotifier {
       const MethodChannel(
         'ink.rea.keytao/window',
       ).invokeMethod<String>('pickLocalSchemeSource');
+
+  static const _maxFontImportBytes = 100 * 1024 * 1024;
+  static const fontFileTypeGroup = XTypeGroup(
+    label: '字体文件',
+    extensions: ['ttf', 'otf', 'ttc', 'otc', 'woff', 'woff2'],
+    mimeTypes: [
+      'font/ttf',
+      'font/otf',
+      'font/collection',
+      'font/woff',
+      'font/woff2',
+      'application/x-font-ttf',
+      'application/x-font-otf',
+      'application/font-woff',
+      'application/font-woff2',
+    ],
+    uniformTypeIdentifiers: [
+      'public.font',
+      'public.truetype-ttf-font',
+      'public.opentype-font',
+      'public.truetype-collection-font',
+      'org.w3.woff',
+      'org.w3.woff2',
+    ],
+  );
+
+  static Future<List<XFile>> _pickFontFiles() =>
+      openFiles(acceptedTypeGroups: const [fontFileTypeGroup]);
 
   static Future<String?> _pickDesktopArchive() async {
     final file = await openFile(
@@ -7689,11 +7719,90 @@ class AppController extends ChangeNotifier {
   Future<List<SystemFontFamilyDto>> listSystemFontFamilies() =>
       core.listSystemFontFamilies();
 
-  Future<FontImportResultDto> importFonts({required List<String> paths}) =>
-      core.importFonts(paths: paths);
+  Future<FontImportResultDto> importFonts({required List<String> paths}) async {
+    final result = await core.importFonts(paths: paths);
+    if (result.imported.isNotEmpty) {
+      skinRevision++;
+      _changed();
+    }
+    return result;
+  }
 
-  Future<void> deleteImportedFont({required String family}) =>
-      core.deleteImportedFont(family: family);
+  /// Imports user-picked font files. Copies Android content URIs and iOS
+  /// security-scoped files to a temporary directory and removes them afterwards.
+  Future<FontImportResultDto> importFontFiles(List<XFile> files) async {
+    if (files.isEmpty) {
+      return const FontImportResultDto(imported: [], failed: []);
+    }
+    Directory? tempDir;
+    try {
+      final paths = <String>[];
+      for (var i = 0; i < files.length; i++) {
+        final file = files[i];
+        final rawPath = file.path;
+        final needsCopy =
+            isAndroid ||
+            isIos ||
+            rawPath.isEmpty ||
+            rawPath.startsWith('content://') ||
+            !File(rawPath).existsSync();
+        if (!needsCopy) {
+          paths.add(rawPath);
+          continue;
+        }
+        tempDir ??= await Directory.systemTemp.createTemp('keytao-font-import-');
+        final slot = await Directory(
+          '${tempDir.path}${Platform.pathSeparator}$i',
+        ).create();
+        final rawName = file.name.isNotEmpty
+            ? file.name
+            : rawPath.split(RegExp(r'[/\\]')).last;
+        final safeName = rawName
+            .split(RegExp(r'[/\\]'))
+            .last
+            .replaceAll(RegExp(r'[\x00-\x1F]'), '')
+            .trim();
+        final fileName =
+            safeName.isEmpty || safeName == '.' || safeName == '..'
+            ? 'font-$i'
+            : safeName;
+        final dest = File('${slot.path}${Platform.pathSeparator}$fileName');
+        final sink = dest.openWrite();
+        var written = 0;
+        try {
+          await for (final chunk in file.openRead()) {
+            final remaining = (_maxFontImportBytes + 1) - written;
+            if (remaining <= 0) break;
+            if (chunk.length <= remaining) {
+              sink.add(chunk);
+              written += chunk.length;
+            } else {
+              sink.add(chunk.sublist(0, remaining));
+              written += remaining;
+              break;
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        paths.add(dest.path);
+      }
+      return await importFonts(paths: paths);
+    } finally {
+      if (tempDir != null) {
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> deleteImportedFont({required String family}) async {
+    await core.deleteImportedFont(family: family);
+    skinRevision++;
+    _changed();
+  }
 
   Future<String?> systemFontPath({required String family}) =>
       core.systemFontPath(family: family);
