@@ -1014,3 +1014,439 @@ async fn owner_can_load_hidden_item_with_auth_and_refresh_clears_expired_session
     assert!(matches!(loaded, MarketLoadedItem::Theme(_)));
     server.abort();
 }
+
+#[tokio::test]
+async fn share_walks_whole_json_and_strips_own_pictures_in_unknown_fields_and_keyboards() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-walk".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let own_a = format!("custom-{}", "a".repeat(64));
+    let own_b = format!("custom-{}", "b".repeat(64));
+    let own_c = format!("custom-{}", "c".repeat(64));
+
+    let theme_with_unknown = json!({
+        "version": 3,
+        "meta": { "id": "my.unknownfield", "name": "Unknown Field" },
+        "futurePanel": { "backgroundImage": own_a },
+        "pc": { "candidate": { "backgroundImage": own_b } }
+    })
+    .to_string();
+    theme_store::import_theme(&paths.theme_path, &theme_with_unknown, false).unwrap();
+
+    let theme_preview = share_preview_in(&paths, MarketKind::Theme, "my.unknownfield").unwrap();
+    assert!(
+        theme_preview.removed_own_pictures,
+        "own pictures in unknown theme fields must set removed_own_pictures"
+    );
+
+    let kb_with_own = json!({
+        "version": 2,
+        "meta": { "id": "my.kbpic", "name": "KB Pic" },
+        "backgroundImage": own_c,
+        "extra": { "nested": ["keep", own_a] },
+        "rows": [[{"label": "q", "output": "q"}]]
+    })
+    .to_string();
+    keyboard_store::import_keyboard(&paths.keyboard_path, &kb_with_own, false).unwrap();
+    let kb_preview = share_preview_in(&paths, MarketKind::Keyboard, "my.kbpic").unwrap();
+    assert!(
+        kb_preview.removed_own_pictures,
+        "own pictures in keyboard JSON must set removed_own_pictures"
+    );
+
+    let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let cap_ref = captured.clone();
+    let (url, server) = start_fake_server(move |req| {
+        let payload: Value = serde_json::from_slice(&req.body).unwrap();
+        let content = payload["content"].as_str().unwrap().to_owned();
+        let kind = if payload["kind"] == "theme" {
+            MarketKind::Theme
+        } else {
+            MarketKind::Keyboard
+        };
+        cap_ref.lock().unwrap().push(content.clone());
+        let item = sample_item("mk-walk", kind, &content);
+        FakeAction::json("201 Created", json!({ "item": item }))
+    })
+    .await;
+
+    share_at(&core, &url, &paths, MarketKind::Theme, "my.unknownfield", "Unknown Field", "")
+        .await
+        .unwrap();
+    share_at(&core, &url, &paths, MarketKind::Keyboard, "my.kbpic", "KB Pic", "")
+        .await
+        .unwrap();
+
+    let sent = captured.lock().unwrap();
+    assert!(!sent[0].contains(&own_a));
+    assert!(!sent[0].contains(&own_b));
+    assert_eq!(
+        theme_preview.light_preview_json.as_deref(),
+        Some(resolve_theme_editor_preview(&sent[0], false).unwrap().as_str())
+    );
+    assert!(!sent[1].contains(&own_c));
+    assert!(!sent[1].contains(&own_a));
+    assert!(sent[1].contains("\"keep\""));
+    server.abort();
+}
+
+#[tokio::test]
+async fn error_response_body_is_bounded_and_aborts_oversized_error_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bytes_sent = Arc::new(StdMutex::new(0usize));
+    let sent_ref = bytes_sent.clone();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let head = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'E'; 16 * 1024];
+            let chunk_head = format!("{:x}\r\n", chunk.len());
+            // Try streaming up to 16 MiB; client must abort well before 1 MiB.
+            for _ in 0..1024 {
+                if stream.write_all(chunk_head.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                *sent_ref.lock().unwrap() += chunk.len();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    });
+
+    let err = get_item_at(&core, &url, "any-id").await.unwrap_err();
+    assert_eq!(err.code, MarketErrorCode::Unavailable);
+    // Give the server task a moment to notice connection close.
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    let total_sent = *bytes_sent.lock().unwrap();
+    assert!(
+        total_sent < 512 * 1024,
+        "client buffered too much of hostile error body: {total_sent} bytes"
+    );
+}
+
+#[tokio::test]
+async fn server_texts_and_installed_local_names_are_cleaned_of_control_and_bidi_chars() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-clean".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let dirty_theme = json!({
+        "version": 3,
+        "meta": {
+            "id": "my.cleantheme",
+            "name": "Evil\u{202E}Theme\u{0007}\u{200E}\u{061C}\u{200B}"
+        },
+        "common": { "accentColor": "#224466" }
+    })
+    .to_string();
+    let dirty_kb = json!({
+        "version": 2,
+        "meta": {
+            "id": "my.cleankb",
+            "name": "Many\u{202E}Keys\u{0007}\u{200F}\u{FEFF}"
+        },
+        "rows": [[{"label": "q", "output": "q"}]]
+    })
+    .to_string();
+
+    let mut item_theme = sample_item("item-clean-t", MarketKind::Theme, &dirty_theme);
+    item_theme.name = "Clean\u{202E}Name\u{0007}\u{200E}\u{061C}\u{200B}".into();
+    item_theme.description = "Desc\u{00AD}\u{2028}Text\u{0085}\u{2060}".into();
+    item_theme.author.name = "\u{202E}\u{0007}\u{200B}".into();
+    item_theme.status = Some(MarketItemStatus::Hidden);
+    item_theme.note = Some("Note\u{2066}Hidden\u{2069}\u{0009}".into());
+
+    let item_kb = sample_item("item-clean-k", MarketKind::Keyboard, &dirty_kb);
+
+    let item_for_srv = item_theme.clone();
+    let theme_body = dirty_theme.clone();
+    let kb_body = dirty_kb.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        p if p.starts_with("/api/market/items?") => {
+            FakeAction::json("200 OK", json!({ "items": [item_for_srv], "nextCursor": null }))
+        }
+        "/api/market/mine" => {
+            FakeAction::json("200 OK", json!({ "items": [item_for_srv], "limit": 30 }))
+        }
+        "/api/market/items/item-clean-t/content" => FakeAction::text("200 OK", theme_body.clone()),
+        "/api/market/items/item-clean-k/content" => FakeAction::text("200 OK", kb_body.clone()),
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found", "code": "not_found" })),
+    })
+    .await;
+
+    let page = list_at(&core, &url, MarketKind::Theme, None, None).await.unwrap();
+    assert_eq!(page.items[0].name, "CleanName");
+    assert_eq!(page.items[0].description, "DescText");
+    assert_eq!(page.items[0].author.name, "键友");
+    assert_eq!(page.items[0].note.as_deref(), Some("NoteHidden"));
+
+    let mine_res = mine_at(&core, &url).await.unwrap();
+    assert_eq!(mine_res.items[0].name, "CleanName");
+    assert_eq!(mine_res.items[0].note.as_deref(), Some("NoteHidden"));
+
+    let installed_theme = install_at(&core, &url, &paths, &item_theme).await.unwrap();
+    assert_eq!(installed_theme.local_name, "EvilTheme");
+
+    let installed_kb = install_at(&core, &url, &paths, &item_kb).await.unwrap();
+    assert_eq!(installed_kb.local_name, "ManyKeys");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn item_id_is_validated_before_cache_hit_and_state_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    let content = sample_theme_json("my.cachedid", "Cached ID", "#224466");
+    let good_item = sample_item("good1", MarketKind::Theme, &content);
+    let body = content.clone();
+    let (url, server) = start_fake_server(move |_| FakeAction::text("200 OK", body.clone())).await;
+
+    // Warm the cache with good1's content_hash.
+    let _ = load_at(&core, &url, &paths, &good_item).await.unwrap();
+
+    // Now try loading and installing with a hostile item.id pointing to the same cached hash.
+    let mut evil = good_item.clone();
+    evil.id = "../../evil".into();
+    assert_eq!(
+        load_at(&core, &url, &paths, &evil).await.unwrap_err().code,
+        MarketErrorCode::Invalid
+    );
+    assert_eq!(
+        install_at(&core, &url, &paths, &evil).await.unwrap_err().code,
+        MarketErrorCode::Invalid
+    );
+    assert!(!installed_items_in(&core, &paths).unwrap().contains_key("../../evil"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_door_enforces_change2_keyboard_limits_and_bounds_copy_id_to_64_chars() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-c2".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    // 1. Depth > 8 rejected at market door.
+    let mut nested = json!("leaf");
+    for _ in 0..10 {
+        nested = json!({ "a": nested });
+    }
+    let deep_kb = json!({
+        "version": 2,
+        "meta": { "id": "my.deepkb", "name": "Deep" },
+        "rows": [[{"label": "q", "output": "q"}]],
+        "extra": nested
+    })
+    .to_string();
+
+    // 2. NFC-colliding keys rejected at market door.
+    let nfc_kb = "{\"version\":2,\"meta\":{\"id\":\"my.nfckb\",\"name\":\"NFC\"},\"rows\":[[{\"label\":\"q\"}]],\"e\\u0301\":1,\"\\u00e9\":2}".to_string();
+
+    // 3. Invalid rows:[123] rejected (must not silently fall back to qwerty26).
+    let bad_rows_kb = json!({
+        "version": 2,
+        "meta": { "id": "my.badrows", "name": "Bad Rows" },
+        "rows": [123]
+    })
+    .to_string();
+
+    // 4. Windows reserved meta.id 'my.CON' works locally but is refused at market door.
+    let reserved_kb = sample_keyboard_json("my.CON", "Reserved");
+    keyboard_store::import_keyboard(&paths.keyboard_path, &reserved_kb, false).unwrap();
+    assert_eq!(
+        share_preview_in(&paths, MarketKind::Keyboard, "my.CON").unwrap_err().code,
+        MarketErrorCode::Invalid
+    );
+
+    // 5. Valid 64-char keyboard ID on conflict produces <= 64 char copy ID that can be deleted.
+    let id64 = format!("my.{}", "k".repeat(61));
+    assert_eq!(id64.len(), 64);
+    let existing64 = sample_keyboard_json(&id64, "Existing 64");
+    keyboard_store::import_keyboard(&paths.keyboard_path, &existing64, false).unwrap();
+    let incoming64 = json!({
+        "version": 2,
+        "meta": { "id": id64, "name": "Incoming 64" },
+        "rows": [[{"label": "z", "output": "z"}]]
+    })
+    .to_string();
+
+    let bodies = Arc::new(HashMap::from([
+        ("/api/market/items/deep/content".to_string(), deep_kb.clone()),
+        ("/api/market/items/nfc/content".to_string(), nfc_kb.clone()),
+        ("/api/market/items/badrows/content".to_string(), bad_rows_kb.clone()),
+        ("/api/market/items/reserved/content".to_string(), reserved_kb.clone()),
+        ("/api/market/items/id64/content".to_string(), incoming64.clone()),
+    ]));
+    let bodies_ref = bodies.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if let Some(body) = bodies_ref.get(&req.path) {
+            FakeAction::text("200 OK", body.clone())
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "missing", "code": "not_found" }))
+        }
+    })
+    .await;
+
+    for (id, body) in [
+        ("deep", &deep_kb),
+        ("nfc", &nfc_kb),
+        ("badrows", &bad_rows_kb),
+        ("reserved", &reserved_kb),
+    ] {
+        let item = sample_item(id, MarketKind::Keyboard, body);
+        assert_eq!(
+            load_at(&core, &url, &paths, &item).await.unwrap_err().code,
+            MarketErrorCode::Invalid,
+            "load must reject {id}"
+        );
+        assert_eq!(
+            install_at(&core, &url, &paths, &item).await.unwrap_err().code,
+            MarketErrorCode::Invalid,
+            "install must reject {id}"
+        );
+    }
+
+    let item64 = sample_item("id64", MarketKind::Keyboard, &incoming64);
+    let installed64 = install_at(&core, &url, &paths, &item64).await.unwrap();
+    assert_eq!(installed64.disposition, "copied");
+    assert!(
+        installed64.local_id.len() <= 64,
+        "copy id exceeded 64 chars: {} ({})",
+        installed64.local_id,
+        installed64.local_id.len()
+    );
+    keyboard_store::delete_keyboard(&paths.keyboard_path, &installed64.local_id).unwrap();
+
+    // Also verify all built-in themes and keyboards pass market share_preview.
+    for theme in theme_store::list_themes(&paths.theme_path).unwrap() {
+        if theme.built_in {
+            share_preview_in(&paths, MarketKind::Theme, &theme.id)
+                .unwrap_or_else(|e| panic!("built-in theme {} failed share_preview: {e}", theme.id));
+        }
+    }
+    for kb in keyboard_store::list_keyboards(&paths.keyboard_path).unwrap() {
+        if kb.built_in {
+            share_preview_in(&paths, MarketKind::Keyboard, &kb.id)
+                .unwrap_or_else(|e| panic!("built-in keyboard {} failed share_preview: {e}", kb.id));
+        }
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn market_door_refuses_keyboard_with_more_than_2000_key_buttons_across_all_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    // Hostile keyboard with 2001 key buttons spread across rows, asciiRows, numberRows, symbolRows, and layers.
+    let make_row = |prefix: &str, count: usize| -> Value {
+        Value::Array(
+            (0..count)
+                .map(|i| json!({ "label": format!("{prefix}{i}") }))
+                .collect(),
+        )
+    };
+    let kb_2001 = json!({
+        "version": 2,
+        "meta": { "id": "my.manykeys", "name": "Many Keys" },
+        "rows": [make_row("r", 400)],
+        "asciiRows": [make_row("a", 400)],
+        "numberRows": [make_row("n", 400)],
+        "symbolRows": [make_row("s", 400)],
+        "layers": { "extra": [make_row("l", 401)] }
+    })
+    .to_string();
+
+    // Valid keyboard with 400 rich keys (many JSON properties > 2000, but only 400 key buttons <= 2000).
+    let rich_row: Vec<Value> = (0..400)
+        .map(|i| {
+            json!({
+                "label": format!("k{i}"),
+                "output": format!("k{i}"),
+                "hint": "1",
+                "type": "character",
+                "width": 1.0,
+                "swipeUp": { "type": "input", "value": "1" }
+            })
+        })
+        .collect();
+    let kb_400_rich = json!({
+        "version": 2,
+        "meta": { "id": "my.rich400", "name": "Rich 400" },
+        "rows": [rich_row]
+    })
+    .to_string();
+
+    let kb_2001_body = kb_2001.clone();
+    let kb_400_body = kb_400_rich.clone();
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        "/api/market/items/kb2001/content" => FakeAction::text("200 OK", kb_2001_body.clone()),
+        "/api/market/items/kb400/content" => FakeAction::text("200 OK", kb_400_body.clone()),
+        _ => FakeAction::json("404 Not Found", json!({ "error": "missing", "code": "not_found" })),
+    })
+    .await;
+
+    let item_2001 = sample_item("kb2001", MarketKind::Keyboard, &kb_2001);
+    assert_eq!(
+        load_at(&core, &url, &paths, &item_2001).await.unwrap_err().code,
+        MarketErrorCode::Invalid
+    );
+    assert_eq!(
+        install_at(&core, &url, &paths, &item_2001).await.unwrap_err().code,
+        MarketErrorCode::Invalid
+    );
+
+    let item_400 = sample_item("kb400", MarketKind::Keyboard, &kb_400_rich);
+    load_at(&core, &url, &paths, &item_400).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_install_of_same_keyboard_creates_only_one_local_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    let kb = sample_keyboard_json("my.goodkb", "Good KB");
+    let item = sample_item("goodkb", MarketKind::Keyboard, &kb);
+    let body = kb.clone();
+    let (url, server) = start_fake_server(move |_| FakeAction::text("200 OK", body.clone())).await;
+
+    let (r1, r2) = tokio::join!(
+        install_at(&core, &url, &paths, &item),
+        install_at(&core, &url, &paths, &item)
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.local_id, "my.goodkb");
+    assert_eq!(r2.local_id, "my.goodkb");
+    let mut dispositions = [r1.disposition.as_str(), r2.disposition.as_str()];
+    dispositions.sort();
+    assert_eq!(dispositions, ["alreadyInstalled", "imported"]);
+
+    let custom_kbs: Vec<_> = keyboard_store::list_keyboards(&paths.keyboard_path)
+        .unwrap()
+        .into_iter()
+        .filter(|k| !k.built_in)
+        .collect();
+    assert_eq!(custom_kbs.len(), 1, "must leave only one installed copy: {custom_kbs:?}");
+    server.abort();
+}
