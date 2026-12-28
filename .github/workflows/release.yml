@@ -579,6 +579,7 @@ jobs:
     concurrency:
       group: sync-keytao-public-cdn
       cancel-in-progress: false
+      queue: max
     outputs:
       release-id: ${{ steps.create.outputs.result }}
     steps:
