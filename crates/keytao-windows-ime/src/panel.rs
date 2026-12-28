@@ -14,12 +14,22 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    os::windows::fs::OpenOptionsExt,
+    io::Read,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use tiny_skia::*;
-use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumePathNameW, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, VOLUME_NAME_DOS,
+        },
+    },
+};
 
 #[path = "../../keytao-theme/src/ai_sparkle.rs"]
 mod ai_sparkle;
@@ -81,6 +91,45 @@ use crate::{
 
 const FONT_PROBE_SIZE: f32 = 24.0;
 const MAX_IMPORTED_FONT_BYTES: u64 = 100 * 1024 * 1024;
+const DRIVE_FIXED: u32 = 3;
+const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
+const MAX_PIXMAP_WIDTH: u32 = 4096;
+const MAX_PIXMAP_HEIGHT: u32 = 2160;
+
+fn clamp_pixmap_size(width: f32, height: f32, max_width: f32, max_height: f32) -> (u32, u32) {
+    let max_w = if max_width.is_finite() && max_width >= 1.0 {
+        (max_width.floor() as u32).clamp(1, MAX_PIXMAP_WIDTH)
+    } else {
+        MAX_PIXMAP_WIDTH
+    };
+    let max_h = if max_height.is_finite() && max_height >= 1.0 {
+        (max_height.floor() as u32).clamp(1, MAX_PIXMAP_HEIGHT)
+    } else {
+        MAX_PIXMAP_HEIGHT
+    };
+    let w = if width.is_finite() && width > 0.0 {
+        (width.ceil() as u32).clamp(1, max_w)
+    } else {
+        1
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        (height.ceil() as u32).clamp(1, max_h)
+    } else {
+        1
+    };
+    (w, h)
+}
+
+fn allocate_panel_pixmap(
+    width: f32,
+    height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<Pixmap> {
+    let (width, height) = clamp_pixmap_size(width, height, max_width, max_height);
+    Pixmap::new(width, height)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FontCacheKey {
@@ -107,23 +156,42 @@ impl FontCacheKey {
 
 pub struct FontSet {
     key: FontCacheKey,
+    imported_loaded: bool,
     fonts: Vec<Arc<OutlineFont>>,
 }
 
 impl FontSet {
+    pub(crate) fn imported_loaded(&self) -> bool {
+        self.imported_loaded
+    }
+
     /// First visible glyph in fallback order.
     pub fn rasterize(&self, ch: char, size: f32) -> Option<(Metrics, Vec<u8>)> {
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
         self.fonts.iter().find_map(|font| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if !font.has_glyph(ch) {
                     return None;
                 }
                 let (metrics, bitmap) = font.rasterize(ch, size);
-                (ch.is_whitespace()
-                    || (metrics.width > 0
+                let sane_advance = metrics.advance_width.is_finite()
+                    && metrics.advance_width >= 0.0
+                    && metrics.advance_width <= max_extent;
+                let sane_bitmap = (metrics.width as f32) <= max_extent
+                    && (metrics.height as f32) <= max_extent
+                    && (metrics.xmin as f32).abs() <= max_extent
+                    && (metrics.ymin as f32).abs() <= max_extent;
+                let visible = if ch.is_whitespace() {
+                    metrics.advance_width > 0.0
+                } else {
+                    metrics.width > 0
                         && metrics.height > 0
-                        && bitmap.iter().any(|alpha| *alpha != 0)))
-                .then_some((metrics, bitmap))
+                        && bitmap.iter().any(|alpha| *alpha != 0)
+                };
+                (sane_advance && sane_bitmap && visible).then_some((metrics, bitmap))
             }))
             .ok()
             .flatten()
@@ -132,12 +200,73 @@ impl FontSet {
 }
 
 fn open_shared_read(path: &Path) -> Option<std::fs::File> {
-    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    // Do not share for writing so no process can overwrite mapped bytes in place;
+    // FILE_SHARE_DELETE still lets the App rename an in-use font to `.trash-*`.
+    let share = (FILE_SHARE_READ | FILE_SHARE_DELETE).0;
     std::fs::OpenOptions::new()
         .read(true)
         .share_mode(share)
         .open(path)
         .ok()
+}
+
+fn is_on_fixed_drive(file: &std::fs::File) -> bool {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut path_buf = vec![0u16; 260];
+    let len = loop {
+        let written = unsafe { GetFinalPathNameByHandleW(handle, &mut path_buf, VOLUME_NAME_DOS) };
+        if written == 0 {
+            return false;
+        }
+        let needed = written as usize;
+        if needed < path_buf.len() {
+            break needed;
+        }
+        if needed > 32_768 {
+            return false;
+        }
+        path_buf.resize(needed + 1, 0);
+    };
+    let mut slice = &path_buf[..len];
+    let ascii_eq = |word: u16, ch: u8| word < 128 && (word as u8).eq_ignore_ascii_case(&ch);
+    let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if slice.len() >= 8
+        && slice[..4] == prefix
+        && ascii_eq(slice[4], b'u')
+        && ascii_eq(slice[5], b'n')
+        && ascii_eq(slice[6], b'c')
+        && slice[7] == b'\\' as u16
+    {
+        return false;
+    }
+    if slice.len() >= 7
+        && slice[..4] == prefix
+        && slice[4] < 128
+        && (slice[4] as u8).is_ascii_alphabetic()
+        && slice[5] == b':' as u16
+        && slice[6] == b'\\' as u16
+    {
+        slice = &slice[4..];
+    }
+    let mut wide = Vec::with_capacity(slice.len() + 1);
+    wide.extend_from_slice(slice);
+    wide.push(0);
+    let mut volume = vec![0u16; wide.len().max(260)];
+    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume) }.is_err() {
+        return false;
+    }
+    unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) == DRIVE_FIXED }
+}
+
+fn read_bounded_font(file: std::fs::File, max_bytes: u64) -> Option<FontData> {
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(Arc::new(buf))
 }
 
 /// Mapped pages are shared with GDI and other hosts instead of private memory.
@@ -147,27 +276,34 @@ fn map_font(path: &Path) -> Option<FontData> {
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    // SAFETY: callers pass system fonts only, and Windows refuses to truncate a mapped file.
+    // SAFETY: callers pass system fonts only, opened without FILE_SHARE_WRITE,
+    // and Windows refuses to truncate a mapped file.
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     Some(Arc::new(data))
 }
 
-/// Map an imported font file instead of copying it into private memory.
-fn map_imported_font(path: &Path) -> Option<FontData> {
+/// Map an imported font from a fixed local drive instead of copying it into
+/// private memory; read from network/removable volumes with a 100 MB cap to
+/// avoid SEH EXCEPTION_IN_PAGE_ERROR when the volume disconnects.
+fn load_imported_font_data(path: &Path) -> Option<FontData> {
     let file = open_shared_read(path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORTED_FONT_BYTES {
         return None;
     }
-    // SAFETY: Windows refuses to truncate a mapped file, FILE_SHARE_DELETE allows the App
-    // to rename an in-use file to `.trash-*`, and KeyTao imported filenames embed the
-    // content hash and are written atomically so a given path has immutable bytes.
-    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-    Some(Arc::new(data))
+    if is_on_fixed_drive(&file) {
+        // SAFETY: the file lives on a fixed local volume, is opened without
+        // FILE_SHARE_WRITE, Windows refuses to truncate a mapped file, and
+        // FILE_SHARE_DELETE lets the App rename an in-use file to `.trash-*`.
+        let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        Some(Arc::new(data))
+    } else {
+        read_bounded_font(file, MAX_IMPORTED_FONT_BYTES)
+    }
 }
 
 fn load_imported_font(path: &Path, index: u32) -> Option<OutlineFont> {
-    let data = map_imported_font(path)?;
+    let data = load_imported_font_data(path)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let face = ttf_parser::Face::parse((*data).as_ref(), index).ok()?;
         if face.units_per_em() == 0 || face.number_of_glyphs() == 0 {
@@ -227,6 +363,30 @@ fn font_database() -> &'static fontdb::Database {
     keytao_theme::font_resolution::system_font_database()
 }
 
+fn font_cache() -> &'static Mutex<Option<Arc<FontSet>>> {
+    static FONTS: Mutex<Option<Arc<FontSet>>> = Mutex::new(None);
+    &FONTS
+}
+
+/// Drop the process-wide cached `FontSet` so any imported-font mapping is
+/// released and a later re-import at the same path loads fresh.
+pub fn clear_font_cache() {
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *cached = None;
+}
+
+pub(crate) fn drop_font_cache_if_stale(family: Option<&str>, file: Option<&str>, index: u32) {
+    let key = FontCacheKey::new(family, file, index);
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cached.as_ref().is_some_and(|fonts| fonts.key != key) {
+        *cached = None;
+    }
+}
+
 fn load_family_fonts(family: &str) -> Vec<Arc<OutlineFont>> {
     let mut fonts = Vec::new();
     for name in family
@@ -257,32 +417,34 @@ fn load_family_fonts(family: &str) -> Vec<Arc<OutlineFont>> {
 }
 
 /// Share the active theme's faces and the default CJK/emoji fallbacks process-wide.
+/// Failed imported-font loads are never cached as successes in the static cache.
 pub fn load_font(
     family: Option<&str>,
     file: Option<&str>,
     index: u32,
 ) -> Option<Arc<FontSet>> {
     static DEFAULT_FONTS: OnceLock<FontSet> = OnceLock::new();
-    static FONTS: Mutex<Option<Arc<FontSet>>> = Mutex::new(None);
     let key = FontCacheKey::new(family, file, index);
-    let mut cached = FONTS.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cached = font_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Some(fonts) = cached.as_ref().filter(|fonts| fonts.key == key) {
         return Some(Arc::clone(fonts));
     }
     // Release the previous mapping before opening the next one.
     *cached = None;
-    let mut fonts = if let Some(path) = key.file.as_deref() {
+    let (mut fonts, imported_loaded) = if let Some(path) = key.file.as_deref() {
         if let Some(font) = load_imported_font(Path::new(path), key.index) {
-            vec![Arc::new(font)]
+            (vec![Arc::new(font)], true)
         } else {
             tracing::warn!(
                 "failed to load imported font {path} (index {}); falling back",
                 key.index
             );
-            load_family_fonts(&key.family)
+            (load_family_fonts(&key.family), false)
         }
     } else {
-        load_family_fonts(&key.family)
+        (load_family_fonts(&key.family), true)
     };
     if DEFAULT_FONTS.get().is_none() {
         if let Some(defaults) = load_font_set() {
@@ -295,8 +457,14 @@ pub fn load_font(
     if fonts.is_empty() {
         return None;
     }
-    let fonts = Arc::new(FontSet { key, fonts });
-    *cached = Some(Arc::clone(&fonts));
+    let fonts = Arc::new(FontSet {
+        key,
+        imported_loaded,
+        fonts,
+    });
+    if imported_loaded {
+        *cached = Some(Arc::clone(&fonts));
+    }
     Some(fonts)
 }
 
@@ -340,6 +508,7 @@ fn load_font_set() -> Option<FontSet> {
 
     Some(FontSet {
         key: FontCacheKey::default(),
+        imported_loaded: true,
         fonts,
     })
 }
@@ -411,6 +580,10 @@ impl PanelRenderer {
 
     pub(crate) fn matches_font(&self, family: Option<&str>, file: Option<&str>, index: u32) -> bool {
         self.fonts.key == FontCacheKey::new(family, file, index)
+    }
+
+    pub(crate) fn imported_loaded(&self) -> bool {
+        self.fonts.imported_loaded()
     }
 
     #[cfg(test)]
@@ -540,13 +713,17 @@ impl PanelRenderer {
         let ai_phase = ai_badge.is_loading().then(ai_sparkle::ai_sparkle_phase);
         let ai_color = ai_sparkle::ai_accent_color(&theme);
         if ai_badge.is_loading() && model.candidates.is_empty() && model.preedit.is_none() {
-            let pill_h = (option_height + panel_pad_top + panel_pad_bottom)
-                .ceil()
-                .max(1.0) as u32;
-            let pill_w = (pill_h as f32 + 8.0 * scale).ceil().max(1.0) as u32;
-            let Some(mut pm) = Pixmap::new(pill_w, pill_h) else {
+            let pill_h_f = option_height + panel_pad_top + panel_pad_bottom;
+            let pill_w_f = pill_h_f.ceil().max(1.0) + 8.0 * scale;
+            let Some(mut pm) = allocate_panel_pixmap(
+                pill_w_f,
+                pill_h_f,
+                available_width,
+                MAX_PIXMAP_HEIGHT as f32,
+            ) else {
                 return RenderedPanel::empty();
             };
+            let (pill_w, pill_h) = (pm.width(), pm.height());
             pm.fill(Color::from_rgba8(0, 0, 0, 0));
             self.background.borrow_mut().draw(
                 &mut pm,
@@ -754,20 +931,17 @@ impl PanelRenderer {
                 preedit_height + option_height,
             )
         };
-        let width = theme
+        let width_f = theme
             .panel
             .min_width
-            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right)
-            .ceil()
-            .max(1.0)
-            .min(max_width) as u32;
-        let height = (content_height + panel_pad_top + panel_pad_bottom)
-            .min(theme.panel.max_height)
-            .ceil()
-            .max(1.0) as u32;
+            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
+        let height_f = (content_height + panel_pad_top + panel_pad_bottom)
+            .min(theme.panel.max_height);
 
-        let Some(mut pm) = Pixmap::new(width, height) else {
-            tracing::warn!("candidate panel: failed to allocate pixmap {width}x{height}");
+        let Some(mut pm) =
+            allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+        else {
+            tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
             return RenderedPanel::empty();
         };
         pm.fill(Color::from_rgba8(0, 0, 0, 0));
@@ -1015,23 +1189,19 @@ impl PanelRenderer {
         let (text_left, text_bottom, text_right, text_top) = self.text_bounds(label, font_size);
         let text_width = text_right - text_left;
         let text_height = text_top - text_bottom;
-        let width = theme
-            .mode_hint
-            .width
-            .max(text_width + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let height = theme
-            .mode_hint
-            .height
-            .max(text_height + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
+        let width_f = theme.mode_hint.width.max(text_width + padding * 2.0);
+        let height_f = theme.mode_hint.height.max(text_height + padding * 2.0);
 
-        let Some(mut pm) = Pixmap::new(width, height) else {
-            tracing::warn!("mode hint: failed to allocate pixmap {width}x{height}");
+        let Some(mut pm) = allocate_panel_pixmap(
+            width_f,
+            height_f,
+            MAX_PIXMAP_WIDTH as f32,
+            MAX_PIXMAP_HEIGHT as f32,
+        ) else {
+            tracing::warn!("mode hint: failed to allocate pixmap {width_f}x{height_f}");
             return RenderedPanel::empty();
         };
+        let (width, height) = (pm.width(), pm.height());
         self.background.borrow_mut().draw(
             &mut pm,
             theme.panel.background_image.as_deref(),
@@ -1764,8 +1934,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        is_zero_width_emoji_component, load_font, state_to_panel_input, FontCacheKey, FontSet,
-        PanelRenderer,
+        clear_font_cache, is_zero_width_emoji_component, load_font, state_to_panel_input,
+        FontCacheKey, FontSet, PanelRenderer,
     };
     use keytao_core::ImeState;
     use keytao_theme::{
@@ -1777,6 +1947,7 @@ mod tests {
     fn selected_indicator_paints_only_in_the_selected_gutter() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -1831,6 +2002,7 @@ mod tests {
     fn below_comments_use_their_own_line_and_fit_the_candidate_hit_area() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -1984,6 +2156,7 @@ mod tests {
     fn long_candidates_and_comments_respect_panel_and_screen_widths() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
@@ -2039,6 +2212,7 @@ mod tests {
 
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -2089,6 +2263,7 @@ mod tests {
     fn candidate_hit_areas_scale_with_font_size_and_dpi_in_both_orientations() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let default_theme = ResolvedImeTheme::default();
@@ -2166,6 +2341,7 @@ mod tests {
         );
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let render = || {
@@ -2219,6 +2395,7 @@ mod tests {
     fn mode_hint_uses_resolved_font_and_box_fields() {
         let renderer = PanelRenderer::new(Arc::new(FontSet {
             key: FontCacheKey::default(),
+            imported_loaded: true,
             fonts: Vec::new(),
         }));
         let mut theme = ResolvedImeTheme::default();
@@ -2808,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_font_mapping_allows_rename_while_in_use_and_drops_on_switch() {
+    fn imported_font_mapping_blocks_write_allows_rename_and_drops_handle_on_clear() {
         let dir = tempfile::tempdir().expect("create temp font dir");
         let path = dir.path().join("in-use.ttf");
         let renamed = dir.path().join(".trash-in-use.ttf");
@@ -2820,17 +2997,23 @@ mod tests {
 
         let loaded = load_font(Some("KeyTaoRenameableFont"), path.to_str(), 0)
             .expect("load mapped imported font");
+        assert!(loaded.imported_loaded());
+        // No FILE_SHARE_WRITE: another writer cannot mutate a mapped font in place.
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_err(),
+            "mapped imported font must not allow concurrent write sharing"
+        );
         // FILE_SHARE_DELETE allows the App to rename a mapped font to .trash-*.
         std::fs::rename(&path, &renamed).expect("rename mapped imported font");
 
-        // Leaving the imported font drops both the cache entry and the mapping.
-        let _ = load_font(None, None, 0).expect("switch back to default fonts");
+        // Clearing the cache + dropping local references releases every handle immediately.
+        clear_font_cache();
         drop(loaded);
         std::fs::remove_file(&renamed).expect("delete unmapped font after leaving it");
     }
 
     #[test]
-    fn missing_and_broken_imported_files_fall_back_without_retry_or_panic() {
+    fn missing_and_broken_imported_files_fall_back_and_retry_when_good_file_arrives() {
         let dir = tempfile::tempdir().expect("create temp font dir");
         let missing = dir.path().join("missing.ttf");
         let empty = dir.path().join("empty.ttf");
@@ -2866,6 +3049,7 @@ mod tests {
         ] {
             let fallback = load_font(Some("KeyTaoUnregisteredTestFont"), path.to_str(), index)
                 .expect("fall back to default fonts");
+            assert!(!fallback.imported_loaded());
             let renderer = PanelRenderer::new(Arc::clone(&fallback));
             assert!(renderer.matches_font(
                 Some("KeyTaoUnregisteredTestFont"),
@@ -2876,17 +3060,107 @@ mod tests {
             assert_eq!(rendered.pixels, baseline.pixels);
         }
 
-        // Repeated calls for a refused/missing path reuse the cached fallback without retrying.
-        let first = load_font(Some("KeyTaoUnregisteredTestFont"), missing.to_str(), 0)
-            .expect("first fallback");
-        let second = load_font(Some("KeyTaoUnregisteredTestFont"), missing.to_str(), 0)
-            .expect("second fallback");
-        assert!(Arc::ptr_eq(&first, &second));
+        // Failed load is NOT cached as a success: writing a valid font to the SAME path
+        // lets the next load_font pick it up immediately.
+        let repaired = dir.path().join("repaired.ttf");
+        let failed = load_font(Some("KeyTaoRepairedFont"), repaired.to_str(), 0)
+            .expect("fallback on missing path");
+        assert!(!failed.imported_loaded());
+        std::fs::write(
+            &repaired,
+            build_test_ttf("KeyTaoRepairedFont", 920, 20, 880),
+        )
+        .expect("write repaired font at same path");
+        let recovered = load_font(Some("KeyTaoRepairedFont"), repaired.to_str(), 0)
+            .expect("load good file at same path");
+        assert!(recovered.imported_loaded());
+        assert_ne!(
+            recovered.rasterize('A', 24.0),
+            defaults.rasterize('A', 24.0)
+        );
+        clear_font_cache();
+        drop(recovered);
+        std::fs::remove_file(&repaired).expect("no handle open after clearing cache");
 
         // Without an imported file, pixels stay identical to the baseline.
         let plain = load_font(None, None, 0).expect("plain default fonts");
         let plain_rendered =
             PanelRenderer::new(plain).render(&model, 1.0, theme, 1920.0, None);
         assert_eq!(plain_rendered.pixels, baseline.pixels);
+    }
+
+    #[test]
+    fn hostile_extreme_metrics_and_composite_bomb_fall_back_with_bounded_pixmaps() {
+        let dir = tempfile::tempdir().expect("create temp font dir");
+        // Hostile extreme-metrics font: units_per_em=16, advance=65535 (~98,302 px at 24px).
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&16u16.to_be_bytes());
+        head[40..42].copy_from_slice(&12i16.to_be_bytes());
+        head[42..44].copy_from_slice(&12i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&16i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-4i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&65535u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&16u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&65535u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut tables = build_test_ttf_tables("KeyTaoHostileMetrics", 65535, 0, 12);
+        for (tag, data) in &mut tables {
+            match &*tag {
+                b"head" => *data = head.clone(),
+                b"hhea" => *data = hhea.clone(),
+                b"hmtx" => *data = hmtx.clone(),
+                _ => {}
+            }
+        }
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut hostile_bytes = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut hostile_bytes, &tables, &offsets);
+        for (_, data) in &tables {
+            hostile_bytes.extend_from_slice(data);
+            while hostile_bytes.len() % 4 != 0 {
+                hostile_bytes.push(0);
+            }
+        }
+        let hostile_path = dir.path().join("hostile-metrics.ttf");
+        std::fs::write(&hostile_path, &hostile_bytes).expect("write hostile metrics font");
+
+        let defaults = load_font(None, None, 0).expect("default fonts");
+        let loaded = load_font(Some("KeyTaoHostileMetrics"), hostile_path.to_str(), 0)
+            .expect("load hostile font");
+        // Hostile advance (> 8x font size) counts as missing in imported face -> falls back.
+        assert_eq!(loaded.rasterize('A', 24.0), defaults.rasterize('A', 24.0));
+
+        let renderer = PanelRenderer::new(loaded);
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        theme.mode_hint.english_text = "A".repeat(40);
+        let hint = renderer.render_mode_hint(true, 1.0, theme.clone(), None);
+        assert!(hint.width > 0 && hint.width <= super::MAX_PIXMAP_WIDTH);
+        assert!(hint.height > 0 && hint.height <= super::MAX_PIXMAP_HEIGHT);
+
+        let clamped = super::clamp_pixmap_size(999_999.0, f32::INFINITY, 1920.0, 1080.0);
+        assert_eq!(clamped, (1920, 1));
+        clear_font_cache();
+        drop(renderer);
+        std::fs::remove_file(&hostile_path).expect("delete hostile font after clear");
     }
 }

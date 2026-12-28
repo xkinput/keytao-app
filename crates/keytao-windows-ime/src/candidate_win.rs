@@ -951,6 +951,16 @@ impl CandidateWindow {
         }
     }
 
+    pub(crate) fn drop_renderer_if_failed(&mut self) {
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| !renderer.imported_loaded())
+        {
+            self.renderer = None;
+        }
+    }
+
     pub(crate) fn drop_renderer(&mut self) {
         self.renderer = None;
     }
@@ -1952,8 +1962,9 @@ mod tests {
     fn ensure_renderer_tracks_file_and_index_and_drops_stale_renderer() {
         let mut window = super::CandidateWindow::new();
         assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\a.ttf"), 0));
+        assert!(!window.renderer.as_ref().unwrap().imported_loaded());
         let first_fonts = std::sync::Arc::clone(window.renderer.as_ref().unwrap().fonts());
-        // Same family + file + index hits the cache without retrying.
+        // Same family + file + index avoids retrying on every paint while unchanged.
         assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\a.ttf"), 0));
         assert!(std::sync::Arc::ptr_eq(
             &first_fonts,
@@ -1968,8 +1979,13 @@ mod tests {
             &second_fonts,
             window.renderer.as_ref().unwrap().fonts()
         ));
+        // Dropping a failed renderer lets a re-imported font retry cleanly.
+        window.drop_renderer_if_failed();
+        assert!(window.renderer.is_none());
         // Leaving the imported font drops a stale renderer immediately.
+        assert!(window.ensure_renderer(Some("KeyTaoMissing"), Some(r"C:\missing\b.ttf"), 1));
         window.drop_renderer_if_stale(None, None, 0);
         assert!(window.renderer.is_none());
+        crate::panel::clear_font_cache();
     }
 }

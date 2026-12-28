@@ -49,6 +49,46 @@ const COLOR_GLYPH_WIDTH_FACTOR: f32 = 1.35;
 const MAX_COLLECTION_FACES: isize = 32;
 const MAX_CACHED_GLYPHS: usize = 512;
 const MAX_IMPORTED_FONT_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+const MIN_GLYPH_EXTENT_PX: f32 = 64.0;
+const MAX_COLOR_BITMAP_DIM: usize = 512;
+const MAX_GLYPH_BITMAP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PIXMAP_WIDTH: u32 = 4096;
+const MAX_PIXMAP_HEIGHT: u32 = 2160;
+
+fn clamp_pixmap_size(width: f32, height: f32, max_width: f32, max_height: f32) -> (u32, u32) {
+    let max_w = if max_width.is_finite() && max_width >= 1.0 {
+        (max_width.floor() as u32).clamp(1, MAX_PIXMAP_WIDTH)
+    } else {
+        MAX_PIXMAP_WIDTH
+    };
+    let max_h = if max_height.is_finite() && max_height >= 1.0 {
+        (max_height.floor() as u32).clamp(1, MAX_PIXMAP_HEIGHT)
+    } else {
+        MAX_PIXMAP_HEIGHT
+    };
+    let w = if width.is_finite() && width > 0.0 {
+        (width.ceil() as u32).clamp(1, max_w)
+    } else {
+        1
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        (height.ceil() as u32).clamp(1, max_h)
+    } else {
+        1
+    };
+    (w, h)
+}
+
+fn allocate_panel_pixmap(
+    width: f32,
+    height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<Pixmap> {
+    let (width, height) = clamp_pixmap_size(width, height, max_width, max_height);
+    Pixmap::new(width, height)
+}
 const TEXT_FONT_ENV: &str = "KEYTAO_IME_FONT";
 const SYMBOL_FONT_ENV: &str = "KEYTAO_IME_SYMBOL_FONT";
 const TEXT_FALLBACK_PATTERNS: &[&str] = &[
@@ -1228,11 +1268,18 @@ impl PanelRenderer {
         let ai_phase = ai_loading.then(ai_sparkle::ai_sparkle_phase);
         let ai_color = ai_sparkle::ai_accent_color(&theme);
         if ai_loading && model.candidates.is_empty() && model.preedit.is_none() {
-            let pill_h = (single_option_height + panel_pad_top + panel_pad_bottom)
-                .ceil()
-                .max(1.0) as u32;
-            let pill_w = (pill_h as f32 + self.s(8.0)).ceil().max(1.0) as u32;
-            let mut pm = Pixmap::new(pill_w, pill_h).expect("pixmap alloc");
+            let pill_h_f = single_option_height + panel_pad_top + panel_pad_bottom;
+            let pill_w_f = pill_h_f.ceil().max(1.0) + self.s(8.0);
+            let Some(mut pm) = allocate_panel_pixmap(
+                pill_w_f,
+                pill_h_f,
+                screen_width,
+                MAX_PIXMAP_HEIGHT as f32,
+            ) else {
+                tracing::warn!("loading pill: failed to allocate pixmap {pill_w_f}x{pill_h_f}");
+                return (Vec::new(), 0, 0, PanelHitAreas::default());
+            };
+            let (pill_w, pill_h) = (pm.width(), pm.height());
             if !self.supports_alpha {
                 let color = theme.panel.background;
                 pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
@@ -1522,18 +1569,19 @@ impl PanelRenderer {
                 preedit_height + option_height,
             )
         };
-        let width = self
+        let width_f = self
             .s(theme.panel.min_width)
-            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right)
-            .ceil()
-            .max(1.0)
-            .min(max_width) as u32;
-        let height = (content_height + panel_pad_top + panel_pad_bottom)
-            .min(self.s(theme.panel.max_height))
-            .ceil()
-            .max(1.0) as u32;
+            .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
+        let height_f = (content_height + panel_pad_top + panel_pad_bottom)
+            .min(self.s(theme.panel.max_height));
 
-        let mut pm = Pixmap::new(width, height).expect("pixmap alloc");
+        let Some(mut pm) =
+            allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+        else {
+            tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
+            return (Vec::new(), 0, 0, PanelHitAreas::default());
+        };
+        let (width, height) = (pm.width(), pm.height());
         if !self.supports_alpha {
             // A root-depth X11 visual treats premultiplied RGB as opaque.
             let color = theme.panel.background;
@@ -1783,17 +1831,20 @@ impl PanelRenderer {
         let (left, top, right, bottom) = self.text_bounds(&label, hint_size);
         let text_width = right - left;
         let text_height = bottom - top;
-        let width = self
-            .s(theme.mode_hint.width)
-            .max(text_width + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let hint_height = self
+        let width_f = self.s(theme.mode_hint.width).max(text_width + padding * 2.0);
+        let height_f = self
             .s(theme.mode_hint.height)
-            .max(text_height + padding * 2.0)
-            .ceil()
-            .max(1.0) as u32;
-        let mut pm = Pixmap::new(width, hint_height).expect("pixmap alloc");
+            .max(text_height + padding * 2.0);
+        let Some(mut pm) = allocate_panel_pixmap(
+            width_f,
+            height_f,
+            MAX_PIXMAP_WIDTH as f32,
+            MAX_PIXMAP_HEIGHT as f32,
+        ) else {
+            tracing::warn!("text hint: failed to allocate pixmap {width_f}x{height_f}");
+            return (Vec::new(), 0, 0);
+        };
+        let (width, hint_height) = (pm.width(), pm.height());
         if !self.supports_alpha {
             let color = theme.mode_hint.background;
             pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
@@ -2166,6 +2217,10 @@ impl PanelRenderer {
     }
 
     fn rasterize_from_face(face: &Face, ch: char, size: f32) -> Option<GlyphLayout> {
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let max_extent = (size * MAX_GLYPH_EXTENT_FACTOR).max(MIN_GLYPH_EXTENT_PX);
         let color_face = face.has_color();
         let load_flags = if color_face {
             LoadFlag::RENDER | LoadFlag::COLOR
@@ -2177,7 +2232,30 @@ impl PanelRenderer {
         }
         face.load_char(ch as usize, load_flags).ok()?;
         if !color_face {
-            let slot = face.glyph().raw() as *const _ as ffi::FT_GlyphSlot;
+            let glyph = face.glyph();
+            let raw_advance = glyph.advance().x as f32 / 64.0;
+            let metrics = glyph.metrics();
+            let outline_w = metrics.width as f32 / 64.0;
+            let outline_h = metrics.height as f32 / 64.0;
+            let bearing_x = metrics.horiBearingX as f32 / 64.0;
+            let bearing_y = metrics.horiBearingY as f32 / 64.0;
+            if !raw_advance.is_finite()
+                || raw_advance < 0.0
+                || raw_advance > max_extent
+                || !outline_w.is_finite()
+                || !outline_h.is_finite()
+                || outline_w < 0.0
+                || outline_h < 0.0
+                || outline_w > max_extent
+                || outline_h > max_extent
+                || !bearing_x.is_finite()
+                || !bearing_y.is_finite()
+                || bearing_x.abs() > max_extent
+                || bearing_y.abs() > max_extent
+            {
+                return None;
+            }
+            let slot = glyph.raw() as *const _ as ffi::FT_GlyphSlot;
             unsafe {
                 ffi::FT_GlyphSlot_Embolden(slot);
                 if ffi::FT_Render_Glyph(slot, ffi::FT_RENDER_MODE_NORMAL) != 0 {
@@ -2191,9 +2269,19 @@ impl PanelRenderer {
         let bitmap_width = bitmap.width().max(0) as usize;
         let bitmap_rows = bitmap.rows().max(0) as usize;
         let buffer = bitmap.buffer();
+        if buffer.len() > MAX_GLYPH_BITMAP_BYTES {
+            return None;
+        }
         let visible = bitmap_width > 0 && bitmap_rows > 0 && !buffer.is_empty();
         let pixel_mode = bitmap.pixel_mode().ok();
         let color = pixel_mode == Some(PixelMode::Bgra);
+        if color {
+            if bitmap_width > MAX_COLOR_BITMAP_DIM || bitmap_rows > MAX_COLOR_BITMAP_DIM {
+                return None;
+            }
+        } else if bitmap_width as f32 > max_extent || bitmap_rows as f32 > max_extent {
+            return None;
+        }
         let scale = if visible && color {
             (size * COLOR_GLYPH_HEIGHT_FACTOR / bitmap_rows as f32)
                 .min(size * COLOR_GLYPH_WIDTH_FACTOR / bitmap_width as f32)
@@ -2209,22 +2297,37 @@ impl PanelRenderer {
         } else {
             (0, 0)
         };
+        let left = glyph.bitmap_left() as f32 * scale;
+        let top = glyph.bitmap_top() as f32 * scale;
+        let advance = if visible && color {
+            width as f32 + size * 0.1
+        } else {
+            (glyph.advance().x as f32 / 64.0).max(size * 0.35)
+        };
+        if !left.is_finite()
+            || !top.is_finite()
+            || !advance.is_finite()
+            || advance < 0.0
+            || advance > max_extent
+            || left.abs() > max_extent
+            || top.abs() > max_extent
+            || width as f32 > max_extent
+            || rows as f32 > max_extent
+        {
+            return None;
+        }
         Some(GlyphLayout {
             bitmap: buffer.to_vec(),
             bitmap_width,
             bitmap_rows,
             pitch: bitmap.pitch(),
             pixel_mode,
-            left: glyph.bitmap_left() as f32 * scale,
-            top: glyph.bitmap_top() as f32 * scale,
+            left,
+            top,
             scale,
             width,
             rows,
-            advance: if visible && color {
-                width as f32 + size * 0.1
-            } else {
-                (glyph.advance().x as f32 / 64.0).max(size * 0.35)
-            },
+            advance,
         })
     }
 
@@ -3647,6 +3750,113 @@ mod tests {
         renderer.update_theme_font(Some("SameFamily"), b.to_str(), 1);
         assert_eq!(renderer.glyph_cache.borrow().len(), 0);
         assert!(renderer.theme_face.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_extreme_metrics_font_counts_as_missing_and_pixmaps_stay_bounded() {
+        let dir = test_temp_dir("hostile-metrics");
+        let base_path = dir.join("base.ttf");
+        let hostile_path = dir.join("hostile.ttf");
+        std::fs::write(&base_path, build_test_ttf("KeyTaoBaseFont", 500, 40, 420))
+            .expect("write base");
+
+        // Build hostile TTF with units_per_em=16, advance=65535 (~73,727 px at 18px).
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&16u16.to_be_bytes());
+        head[40..42].copy_from_slice(&12i16.to_be_bytes());
+        head[42..44].copy_from_slice(&12i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&16i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-4i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&65535u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&16u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&65535u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut tables = build_test_ttf_tables("KeyTaoHostileMetrics", 65535, 0, 12);
+        for (tag, data) in &mut tables {
+            match &*tag {
+                b"head" => *data = head.clone(),
+                b"hhea" => *data = hhea.clone(),
+                b"hmtx" => *data = hmtx.clone(),
+                _ => {}
+            }
+        }
+        let mut offset = (12 + tables.len() * 16) as u32;
+        let mut offsets = Vec::with_capacity(tables.len());
+        for (_, data) in &tables {
+            offsets.push(offset);
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        let mut hostile_bytes = Vec::with_capacity(offset as usize);
+        write_sfnt_directory(&mut hostile_bytes, &tables, &offsets);
+        for (_, data) in &tables {
+            hostile_bytes.extend_from_slice(data);
+            while hostile_bytes.len() % 4 != 0 {
+                hostile_bytes.push(0);
+            }
+        }
+        std::fs::write(&hostile_path, &hostile_bytes).expect("write hostile");
+
+        let mut renderer = PanelRenderer::with_scale(
+            FontSource {
+                path: base_path.to_string_lossy().into_owned(),
+                index: 0,
+            },
+            1.0,
+        )
+        .expect("build renderer");
+
+        let mut theme = keytao_theme::ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.mode_hint.shadow = false;
+        let mut state = ImeState::empty();
+        state.preedit = "ab".into();
+        state.candidates = vec![Candidate {
+            text: "A".into(),
+            comment: Some("ab".into()),
+            ..Candidate::default()
+        }];
+        let (baseline_px, baseline_w, baseline_h, _) =
+            renderer.render_themed(&state, 1920.0, &theme, true);
+        let (baseline_hint_px, baseline_hint_w, baseline_hint_h) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+
+        // With the hostile font active, its out-of-range glyph counts as missing and
+        // falls back cleanly to the base face without panicking or blowing up pixmaps.
+        theme.font.effective_family = Some("KeyTaoHostileMetrics".into());
+        theme.font.effective_file = Some(hostile_path.to_string_lossy().into_owned());
+        theme.font.effective_index = 0;
+        let (px, w, h, _) = renderer.render_themed(&state, 1920.0, &theme, true);
+        assert_eq!((w, h), (baseline_w, baseline_h));
+        assert_eq!(px, baseline_px);
+        let (hint_px, hint_w, hint_h) =
+            renderer.render_text_hint_with_shadow("A", &theme, false);
+        assert_eq!((hint_w, hint_h), (baseline_hint_w, baseline_hint_h));
+        assert_eq!(hint_px, baseline_hint_px);
+
+        // Even an absurdly long hint stays clamped to screen-sized pixmap bounds.
+        let (_, long_w, long_h) =
+            renderer.render_text_hint_with_shadow(&"A".repeat(400), &theme, false);
+        assert!(long_w > 0 && long_w <= MAX_PIXMAP_WIDTH);
+        assert!(long_h > 0 && long_h <= MAX_PIXMAP_HEIGHT);
+        assert_eq!(
+            clamp_pixmap_size(100_000.0, f32::NAN, 1920.0, 1080.0),
+            (1920, 1)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
