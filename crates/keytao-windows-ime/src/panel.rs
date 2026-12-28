@@ -57,7 +57,11 @@ impl AiPanelBadge {
             Self::Loading {
                 leading: state.prediction,
             }
-        } else if state.prediction || state.cloud_start.is_some() {
+        } else if (state.prediction && !state.candidates.is_empty())
+            || state
+                .cloud_start
+                .is_some_and(|start| start < state.candidates.len())
+        {
             Self::Ready {
                 leading: state.prediction,
             }
@@ -76,6 +80,10 @@ impl AiPanelBadge {
 
     fn is_leading(self) -> bool {
         matches!(self, Self::Loading { leading: true } | Self::Ready { leading: true })
+    }
+
+    pub(crate) fn shows_tab(self) -> bool {
+        matches!(self, Self::Ready { .. })
     }
 }
 
@@ -775,19 +783,24 @@ impl PanelRenderer {
                 shadow_inset: inset,
             };
         }
-        let ai_badge_slot = if show_ai_badge { 24.0 * scale } else { 0.0 };
+        let ai_icon_size = (18.0 * scale).min(option_height * 0.72);
+        let ai_sparkle_only_slot = 24.0 * scale;
+        let ai_tab_font_size = label_size.max(9.0 * scale);
+        let (tab_left, tab_bottom, tab_right, tab_top) = self.text_bounds("Tab", ai_tab_font_size);
+        let tab_ink_w = (tab_right - tab_left).max(self.text_width("Tab", ai_tab_font_size));
+        let tab_ink_h = (tab_top - tab_bottom).max(ai_tab_font_size * 0.72);
+        let ai_tab_w = (tab_ink_w + 10.0 * scale).ceil();
+        let ai_tab_h = ((tab_ink_h + 6.0 * scale).max(ai_tab_font_size * 1.2 + 4.0 * scale))
+            .ceil()
+            .min(option_height);
+        let ai_tab_gap = 6.0 * scale;
+        let ai_slot_with_tab = ai_icon_size + ai_tab_gap + ai_tab_w;
         let ai_divider_w = scale.max(1.0);
         let ai_divider_slot = if show_ai_badge && !model.candidates.is_empty() {
             panel_gap + ai_divider_w + panel_gap
         } else {
             0.0
         };
-        let ai_horizontal_extra =
-            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
-                ai_badge_slot + ai_divider_slot
-            } else {
-                0.0
-            };
         let ai_leading = show_ai_badge
             && ai_badge.is_leading()
             && model.orientation == PanelOrientation::Horizontal;
@@ -811,29 +824,6 @@ impl PanelRenderer {
         let nav_in_header =
             model.orientation == PanelOrientation::Vertical && has_preedit && nav_count > 0;
         let preedit_padding = theme.panel.preedit_padding_x.unwrap_or(0.0);
-        let header_row_height = if has_preedit {
-            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
-            let base = if nav_in_header {
-                line.max(nav_button)
-            } else {
-                line
-            };
-            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
-                base.max(ai_badge_slot)
-            } else {
-                base
-            }
-        } else if vertical_ai_header {
-            ai_badge_slot
-        } else {
-            0.0
-        };
-        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
-        let preedit_height = if has_preedit || vertical_ai_header {
-            header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
-        } else {
-            0.0
-        };
         let screen_max_width = (available_width
             - resolved_panel_shadow(theme.panel.shadow, &theme.panel.shadow_layers)
                 .map_or(0.0, |shadow| (shadow.margin * scale).ceil() * 2.0))
@@ -852,7 +842,117 @@ impl PanelRenderer {
                 nav_width + panel_gap * if candidate_count == 0 { 1.0 } else { 2.0 }
             }
         };
+        let preedit_width = model
+            .preedit
+            .as_ref()
+            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
+            .unwrap_or(0.0);
         let natural_widths: Vec<_> = measurements.iter().map(|measure| measure.width).collect();
+        let selected = model
+            .candidates
+            .iter()
+            .position(|option| option.selected)
+            .unwrap_or(0);
+        let compute_minimum_widths = || {
+            let ellipsis_width = self.char_advance('…', font_size);
+            model
+                .candidates
+                .iter()
+                .zip(&measurements)
+                .enumerate()
+                .map(|(index, (candidate, measure))| {
+                    let leading_width = if index.abs_diff(selected) <= 1 {
+                        candidate
+                            .text
+                            .chars()
+                            .next()
+                            .map_or(0.0, |ch| self.char_advance(ch, font_size))
+                    } else {
+                        0.0
+                    };
+                    option_pad_x * 2.0
+                        + measure.label_width
+                        + inline_gap
+                        + leading_width
+                        + ellipsis_width
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut minimum_widths_cache: Option<Vec<f32>> = None;
+        let show_ai_tab = if ai_badge.shows_tab() && !model.candidates.is_empty() {
+            if model.orientation == PanelOrientation::Horizontal {
+                let count = natural_widths.len();
+                let budget_with_tab = inner_width
+                    - navigation_space(count)
+                    - (ai_slot_with_tab + ai_divider_slot)
+                    - count.saturating_sub(1) as f32 * panel_gap;
+                if natural_widths.iter().sum::<f32>() <= budget_with_tab {
+                    true
+                } else {
+                    let mins = minimum_widths_cache.get_or_insert_with(compute_minimum_widths);
+                    let min_keep = mins[selected].min(natural_widths[selected]);
+                    budget_with_tab >= min_keep
+                }
+            } else {
+                let reserved = if has_preedit {
+                    preedit_width
+                        + panel_gap
+                        + if nav_in_header {
+                            panel_gap + nav_width
+                        } else {
+                            0.0
+                        }
+                } else {
+                    0.0
+                };
+                reserved + ai_slot_with_tab <= inner_width
+            }
+        } else {
+            false
+        };
+        let ai_badge_slot = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_slot_with_tab
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_badge_height = if !show_ai_badge {
+            0.0
+        } else if show_ai_tab {
+            ai_sparkle_only_slot.max(ai_tab_h)
+        } else {
+            ai_sparkle_only_slot
+        };
+        let ai_horizontal_extra =
+            if show_ai_badge && model.orientation == PanelOrientation::Horizontal {
+                ai_badge_slot + ai_divider_slot
+            } else {
+                0.0
+            };
+        let header_row_height = if has_preedit {
+            let line = preedit_size.max(theme.panel.preedit_min_height.unwrap_or(0.0));
+            let base = if nav_in_header {
+                line.max(nav_button)
+            } else {
+                line
+            };
+            if show_ai_badge && model.orientation == PanelOrientation::Vertical {
+                base.max(ai_badge_height)
+            } else {
+                base
+            }
+        } else if vertical_ai_header {
+            ai_badge_height
+        } else {
+            0.0
+        };
+        let has_body = !model.candidates.is_empty() || (!nav_in_header && nav_count > 0);
+        let preedit_height = if has_preedit || vertical_ai_header {
+            header_row_height + if has_body { theme.panel.preedit_gap } else { 0.0 }
+        } else {
+            0.0
+        };
         let option_widths = if model.orientation == PanelOrientation::Horizontal {
             let count = natural_widths.len();
             let budget = inner_width
@@ -862,31 +962,8 @@ impl PanelRenderer {
             if natural_widths.iter().sum::<f32>() <= budget {
                 natural_widths
             } else {
-                let selected = model
-                    .candidates
-                    .iter()
-                    .position(|option| option.selected)
-                    .unwrap_or(0);
-                let ellipsis_width = self.char_advance('…', font_size);
-                let minimum_widths: Vec<_> = model
-                    .candidates
-                    .iter()
-                    .zip(&measurements)
-                    .enumerate()
-                    .map(|(index, (candidate, measure))| {
-                        let leading_width = if index.abs_diff(selected) <= 1 {
-                            candidate
-                                .text
-                                .chars()
-                                .next()
-                                .map_or(0.0, |ch| self.char_advance(ch, font_size))
-                        } else {
-                            0.0
-                        };
-                        option_pad_x * 2.0
-                            + measure.label_width + inline_gap + leading_width + ellipsis_width
-                    })
-                    .collect();
+                let minimum_widths =
+                    minimum_widths_cache.unwrap_or_else(compute_minimum_widths);
                 fit_candidate_widths(&natural_widths, &minimum_widths, selected, budget)
             }
         } else {
@@ -900,11 +977,6 @@ impl PanelRenderer {
             }
             widths
         };
-        let preedit_width = model
-            .preedit
-            .as_ref()
-            .map(|preedit| self.text_width(preedit, preedit_size) + 2.0 * preedit_padding)
-            .unwrap_or(0.0);
         let header_width = if has_preedit {
             let mut width = preedit_width;
             if show_ai_badge && model.orientation == PanelOrientation::Vertical {
@@ -1035,27 +1107,76 @@ impl PanelRenderer {
             draw_rounded_rect(pm, x, cy - h * 0.5, ai_divider_w, h, 0.0, color, color, 0.0);
         };
         if show_ai_badge {
-            let icon_size = (18.0 * scale).min(option_height * 0.72);
+            let draw_ai_badge = |pm: &mut Pixmap, slot_x: f32, cy: f32| {
+                if show_ai_tab {
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        slot_x + ai_icon_size * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                    let fg = theme.candidate.foreground;
+                    let key_x = slot_x + ai_icon_size + ai_tab_gap;
+                    let key_y = cy - ai_tab_h * 0.5;
+                    let tab_bg = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.08).round() as u8,
+                    };
+                    let tab_border = RgbaColor {
+                        red: fg.red,
+                        green: fg.green,
+                        blue: fg.blue,
+                        alpha: ((fg.alpha as f32) * 0.18).round() as u8,
+                    };
+                    draw_rounded_rect(
+                        pm,
+                        key_x,
+                        key_y,
+                        ai_tab_w,
+                        ai_tab_h,
+                        5.0 * scale,
+                        tab_bg,
+                        tab_border,
+                        (0.5 * scale).max(1.0),
+                    );
+                    let text_x = key_x + (ai_tab_w - (tab_right - tab_left)) * 0.5 - tab_left;
+                    let text_baseline = cy + (tab_top + tab_bottom) * 0.5;
+                    self.draw_text(
+                        pm,
+                        "Tab",
+                        text_x,
+                        text_baseline,
+                        bgra(ai_color),
+                        ai_tab_font_size,
+                    );
+                } else {
+                    ai_sparkle::draw_ai_sparkle(
+                        pm,
+                        slot_x + ai_badge_slot * 0.5,
+                        cy,
+                        ai_icon_size,
+                        ai_color,
+                        ai_phase,
+                    );
+                }
+            };
             if model.orientation == PanelOrientation::Vertical {
                 let cy = panel_pad_top + header_row_height * 0.5;
-                let cx = if vertical_ai_header {
-                    panel_pad_left + ai_badge_slot * 0.5
+                let slot_x = if vertical_ai_header {
+                    panel_pad_left
                 } else if nav_in_header {
-                    header_right_x - nav_width - panel_gap - ai_badge_slot * 0.5
+                    header_right_x - nav_width - panel_gap - ai_badge_slot
                 } else {
-                    header_right_x - ai_badge_slot * 0.5
+                    header_right_x - ai_badge_slot
                 };
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, slot_x, cy);
             } else if ai_leading {
                 let cy = y + option_height * 0.5;
-                ai_sparkle::draw_ai_sparkle(
-                    &mut pm,
-                    panel_pad_left + ai_badge_slot * 0.5,
-                    cy,
-                    icon_size,
-                    ai_color,
-                    ai_phase,
-                );
+                draw_ai_badge(&mut pm, panel_pad_left, cy);
                 if !model.candidates.is_empty() {
                     draw_divider(&mut pm, panel_pad_left + ai_badge_slot + panel_gap, cy);
                 }
@@ -1067,8 +1188,7 @@ impl PanelRenderer {
                 if !model.candidates.is_empty() {
                     draw_divider(&mut pm, tail_x + panel_gap, cy);
                 }
-                let cx = tail_x + ai_divider_slot + ai_badge_slot * 0.5;
-                ai_sparkle::draw_ai_sparkle(&mut pm, cx, cy, icon_size, ai_color, ai_phase);
+                draw_ai_badge(&mut pm, tail_x + ai_divider_slot, cy);
             }
         }
         for (index, ((candidate, measure), rect)) in model
@@ -1889,25 +2009,12 @@ fn state_to_panel_input(state: &ImeState, embedded: bool) -> CandidatePanelInput
     let candidates: Vec<ThemeCandidate> = state
         .candidates
         .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            let is_cloud = cloud_start.is_some_and(|start| index >= start);
-            let comment = candidate.comment.clone().or_else(|| {
-                if !is_cloud {
-                    None
-                } else if candidate.replace.is_some() && Some(index) == cloud_start {
-                    Some("Tab".into())
-                } else {
-                    None
-                }
-            });
-            ThemeCandidate {
-                text: candidate.text.clone(),
-                comment,
-                replace: candidate.replace.clone(),
-                delete_chars: candidate.delete_chars,
-                replace_tail: candidate.replace_tail.clone(),
-            }
+        .map(|candidate| ThemeCandidate {
+            text: candidate.text.clone(),
+            comment: candidate.comment.clone(),
+            replace: candidate.replace.clone(),
+            delete_chars: candidate.delete_chars,
+            replace_tail: candidate.replace_tail.clone(),
         })
         .collect();
     let loading_only = state.prediction_loading && cloud_start.is_none() && state.candidates.is_empty();
@@ -1950,7 +2057,7 @@ mod tests {
 
     use super::{
         clear_font_cache, is_zero_width_emoji_component, load_font, state_to_panel_input,
-        FontCacheKey, FontSet, PanelRenderer,
+        AiPanelBadge, FontCacheKey, FontSet, PanelRenderer,
     };
     use keytao_core::ImeState;
     use keytao_theme::{
@@ -2488,6 +2595,187 @@ mod tests {
     }
 
     #[test]
+    fn ai_tab_hint_uses_badge_slot_in_all_positions_without_candidate_comment() {
+        let mut correction = ImeState::empty();
+        correction.prediction = true;
+        correction.candidates = vec![keytao_core::Candidate {
+            text: "格式".into(),
+            replace: Some("格试".into()),
+            ..keytao_core::Candidate::default()
+        }];
+        let correction_input = state_to_panel_input(&correction, true);
+        assert_eq!(correction_input.candidates[0].comment, None);
+        assert!(AiPanelBadge::from_state(&correction).shows_tab());
+
+        let mut suggestion = ImeState::empty();
+        suggestion.prediction = true;
+        suggestion.candidates = vec![keytao_core::Candidate {
+            text: "真不错".into(),
+            ..keytao_core::Candidate::default()
+        }];
+        assert_eq!(
+            state_to_panel_input(&suggestion, true).candidates[0].comment,
+            None
+        );
+        assert!(AiPanelBadge::from_state(&suggestion).shows_tab());
+
+        let mut loading = suggestion.clone();
+        loading.prediction_loading = true;
+        assert!(!AiPanelBadge::from_state(&loading).shows_tab());
+
+        let renderer = PanelRenderer::new(Arc::new(FontSet {
+            key: FontCacheKey::default(),
+            imported_loaded: true,
+            fonts: Vec::new(),
+        }));
+        let mut theme = ResolvedImeTheme::default();
+        theme.panel.shadow = false;
+        theme.panel.orientation = PanelOrientation::Horizontal;
+        let model = theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: String::new(),
+                candidates: vec![
+                    ThemeCandidate {
+                        text: "真不错".into(),
+                        comment: None,
+                        ..ThemeCandidate::default()
+                    },
+                    ThemeCandidate {
+                        text: "挺好的".into(),
+                        comment: None,
+                        ..ThemeCandidate::default()
+                    },
+                ],
+                highlighted_candidate_index: 0,
+                page: 0,
+                is_last_page: false,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+
+        // 1) Horizontal leading (post-commit suggestion/correction): sparkle + Tab widens slot and shifts candidates.
+        let lead_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let lead_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert!(lead_ready.width > lead_loading.width);
+        assert!(lead_ready.hit_areas.candidates[0].x > lead_loading.hit_areas.candidates[0].x);
+
+        // 2) Horizontal trailing (composing with AI suggestions): widens slot and shifts page button.
+        let trail_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: false },
+        );
+        let trail_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: false },
+        );
+        assert!(trail_ready.width > trail_loading.width);
+        let next_loading = trail_loading.hit_areas.next_page.expect("next page button");
+        let next_ready = trail_ready.hit_areas.next_page.expect("next page button");
+        assert!(next_ready.x > next_loading.x);
+
+        // 3) Narrow horizontal panel omits Tab keycap while keeping the suggestions.
+        let narrow_limit = (lead_loading.width as f32).min(115.0);
+        let narrow_loading = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            narrow_limit,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let narrow_ready = renderer.render_with_pointer(
+            &model,
+            1.0,
+            &theme,
+            narrow_limit,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert_eq!(narrow_ready.hit_areas.candidates[0].x, narrow_loading.hit_areas.candidates[0].x);
+        assert!(narrow_ready.hit_areas.candidates[0].width > 0.0);
+
+        // 4) Vertical panel header holds sparkle + Tab without inflating header height to slot width.
+        let mut vertical_theme = theme.clone();
+        vertical_theme.panel.orientation = PanelOrientation::Vertical;
+        let vertical_model = vertical_theme.candidate_panel_model(
+            CandidatePanelInput {
+                preedit: String::new(),
+                candidates: vec![ThemeCandidate {
+                    text: "真".into(),
+                    comment: None,
+                    ..ThemeCandidate::default()
+                }],
+                highlighted_candidate_index: 0,
+                page: 0,
+                is_last_page: true,
+                select_keys: None,
+            },
+            &UiCapabilities::full_custom(),
+        );
+        let vert_loading = renderer.render_with_pointer(
+            &vertical_model,
+            1.0,
+            &vertical_theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Loading { leading: true },
+        );
+        let vert_ready = renderer.render_with_pointer(
+            &vertical_model,
+            1.0,
+            &vertical_theme,
+            1920.0,
+            None,
+            None,
+            None,
+            AiPanelBadge::Ready { leading: true },
+        );
+        assert_eq!(vert_ready.height, vert_loading.height);
+        assert!(vert_ready.width >= vert_loading.width);
+        assert_eq!(
+            vert_ready.hit_areas.candidates[0].y,
+            vert_loading.hit_areas.candidates[0].y
+        );
+    }
+
+    #[test]
     fn preedit_caret_mutes_only_its_glyph_without_moving_letters() {
         let renderer =
             PanelRenderer::new(load_font(None, None, 0).expect("load Windows candidate fonts"));
@@ -2969,7 +3257,7 @@ mod tests {
         assert_eq!(ttc_0.rasterize('A', 24.0), Some(narrow_a.clone()));
         assert_eq!(ttc_1.rasterize('A', 24.0), Some(wide_a.clone()));
 
-        // Digits, preedit, comments, cloud bar (replace + Tab), and mode hint
+        // Digits, preedit, comments, cloud bar (replace + Tab keycap), and mode hint
         // all reflect the active imported font.
         let mut theme = ResolvedImeTheme::default();
         theme.panel.shadow = false;
@@ -2985,10 +3273,13 @@ mod tests {
             ..keytao_core::Candidate::default()
         }];
         let model = super::candidate_panel_model(&state, false, &theme);
+        let badge = AiPanelBadge::from_state(&state);
         let narrow_renderer = PanelRenderer::new(narrow);
         let wide_renderer = PanelRenderer::new(wide);
-        let narrow_panel = narrow_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
-        let wide_panel = wide_renderer.render(&model, 1.0, theme.clone(), 1920.0, None);
+        let narrow_panel =
+            narrow_renderer.render_with_pointer(&model, 1.0, &theme, 1920.0, None, None, None, badge);
+        let wide_panel =
+            wide_renderer.render_with_pointer(&model, 1.0, &theme, 1920.0, None, None, None, badge);
         assert_ne!(narrow_panel.pixels, wide_panel.pixels);
         assert!(wide_panel.width > narrow_panel.width);
 
