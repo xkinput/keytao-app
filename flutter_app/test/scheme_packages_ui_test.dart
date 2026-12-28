@@ -1385,16 +1385,16 @@ void main() {
         ),
       );
       expect(find.text('方案开关'), findsOneWidget);
-      final toggle = find.byWidgetPredicate(
-        (widget) => widget is AppSwitch && widget.label == '繁體',
+      final choice = find.byWidgetPredicate(
+        (widget) => widget is Segmented<int> && widget.label == '简繁',
       );
-      expect(tester.widget<AppSwitch>(toggle).onChanged, isNull);
+      expect(tester.widget<Segmented<int>>(choice).onChanged, isNull);
       core.deployGate!.complete();
       await tester.pumpAndSettle();
       expect(c.local?.deployed, isTrue);
       expect(c.isDeploying, isFalse);
       expect(core.calls.where((call) => call == 'deployDefault'), hasLength(1));
-      expect(tester.widget<AppSwitch>(toggle).onChanged, isNotNull);
+      expect(tester.widget<Segmented<int>>(choice).onChanged, isNotNull);
     },
   );
 
