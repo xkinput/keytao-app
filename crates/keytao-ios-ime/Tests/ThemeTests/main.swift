@@ -398,6 +398,53 @@ if let systemVTTC = variableTTCCandidates.first(where: { FileManager.default.fil
     print("SKIP: no system variable-font TTC available for named-instance test")
 }
 
+// 5b. Multi-axis variable font with wdth + wght prefers normal width (default wdth) and wanted weight.
+let multiAxisCandidates: [(path: String, family: String)] = [
+    ("/System/Library/Fonts/ADTNumeric.ttc", ".SF Numeric"),
+    ("/System/Library/Fonts/SFNS.ttf", ".SF NS"),
+]
+if let candidate = multiAxisCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+    let multiAxisCopy = tempDir.appendingPathComponent("multi-axis-\(URL(fileURLWithPath: candidate.path).lastPathComponent)").standardizedFileURL
+    try! FileManager.default.copyItem(at: URL(fileURLWithPath: candidate.path), to: multiAxisCopy)
+    let wdthTag = NSNumber(value: 0x77647468)
+    let wghtTag = NSNumber(value: 0x77676874)
+    let rawDescs = (CTFontManagerCreateFontDescriptorsFromURL(multiAxisCopy as CFURL) as? [CTFontDescriptor]) ?? []
+    let familyDescs = rawDescs.filter {
+        (CTFontDescriptorCopyAttribute($0, kCTFontFamilyNameAttribute) as? String) == candidate.family
+    }
+    let axes = (familyDescs.first.flatMap { CTFontCopyVariationAxes(CTFontCreateWithFontDescriptor($0, 12, nil)) as? [[CFString: Any]] }) ?? []
+    let defaultWdth = axes.first { ($0[kCTFontVariationAxisIdentifierKey] as? Int) == wdthTag.intValue }?[kCTFontVariationAxisDefaultValueKey] as? Double
+
+    if let defaultWdth {
+        expect(registry.activate(family: candidate.family, file: multiAxisCopy.path, index: 0), "Activating multi-axis variable font should succeed")
+        let regFont = UIFont.keytaoThemeFont(family: candidate.family, file: multiAxisCopy.path, index: 0, size: 18, weight: .regular)
+        let regTraits = (CTFontCopyTraits(regFont as CTFont) as? [CFString: Any]) ?? [:]
+        let regWidth = regTraits[kCTFontWidthTrait] as? Double ?? 0
+        let regVars = (CTFontCopyVariation(regFont as CTFont) as? [NSNumber: Double]) ?? [:]
+        expect(fontURL(regFont) == multiAxisCopy, "Multi-axis regular should come from imported file")
+        expect(abs(regWidth) < 0.05, "Multi-axis regular should select normal width (~0), got widthTrait=\(regWidth) font=\(regFont.fontName)")
+        if let actualWdth = regVars[wdthTag] {
+            expect(abs(actualWdth - defaultWdth) < 0.5, "Multi-axis regular wdth should equal default \(defaultWdth), got \(actualWdth)")
+        }
+
+        let boldFont = UIFont.keytaoThemeFont(family: candidate.family, file: multiAxisCopy.path, index: 0, size: 18, weight: .bold)
+        let boldTraits = (CTFontCopyTraits(boldFont as CTFont) as? [CFString: Any]) ?? [:]
+        let boldWidth = boldTraits[kCTFontWidthTrait] as? Double ?? 0
+        let boldVars = (CTFontCopyVariation(boldFont as CTFont) as? [NSNumber: Double]) ?? [:]
+        expect(fontURL(boldFont) == multiAxisCopy, "Multi-axis bold should come from imported file")
+        expect(abs(boldWidth) < 0.05, "Multi-axis bold should keep normal width (~0), got widthTrait=\(boldWidth) font=\(boldFont.fontName)")
+        if let actualWdth = boldVars[wdthTag] {
+            expect(abs(actualWdth - defaultWdth) < 0.5, "Multi-axis bold wdth should equal default \(defaultWdth), got \(actualWdth)")
+        }
+        let actualWght = boldVars[wghtTag] ?? 0
+        expect(abs(actualWght - 700.0) < 1.0, "Multi-axis bold wght should be 700, got \(actualWght)")
+    } else {
+        print("SKIP: \(candidate.path) lacks wdth axis for multi-axis width test")
+    }
+} else {
+    print("SKIP: no system multi-axis variable font with wdth axis available")
+}
+
 // 6. Switching unregisters the first font.
 expect(registry.activate(family: "KeyTaoTestA", file: fontAURL.path, index: 0), "Activating fontA should succeed")
 expect(isFamilyRegistered("KeyTaoTestA"), "KeyTaoTestA should be registered after activation")

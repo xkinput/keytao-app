@@ -576,8 +576,15 @@ final class KeyTaoIOSImportedFontRegistry {
 
     private struct KeptFace {
         let descriptor: CTFontDescriptor
+        let widthTrait: Double
         let weightTrait: Double
         let weightAxisRange: ClosedRange<Double>?
+        let defaultWidthAxis: Double?
+    }
+
+    private struct VariationAxes {
+        let weightRange: ClosedRange<Double>?
+        let defaultWidth: Double?
     }
 
     private enum State {
@@ -587,6 +594,7 @@ final class KeyTaoIOSImportedFontRegistry {
     }
 
     private static let weightAxisTag = NSNumber(value: 0x77676874) // 'wght'
+    private static let widthAxisTag = NSNumber(value: 0x77647468) // 'wdth'
 
     private let lock = NSLock()
     private var state: State = .none
@@ -745,6 +753,13 @@ final class KeyTaoIOSImportedFontRegistry {
         }
 
         var descriptor = chosen.descriptor
+        if let defaultWidth = chosen.defaultWidthAxis {
+            descriptor = CTFontDescriptorCreateCopyWithVariation(
+                descriptor,
+                Self.widthAxisTag as CFNumber,
+                CGFloat(defaultWidth)
+            )
+        }
         if let range = chosen.weightAxisRange {
             let clamped = min(max(weight.cssWeight, range.lowerBound), range.upperBound)
             descriptor = CTFontDescriptorCreateCopyWithVariation(
@@ -853,47 +868,58 @@ final class KeyTaoIOSImportedFontRegistry {
         let upright = descriptors.filter { !isItalic($0) }
         let kept = upright.isEmpty ? descriptors : upright
 
-        var cachedVariableRange: ClosedRange<Double>?
-        var probedVariableRange = false
+        var cachedVariableAxes = VariationAxes(weightRange: nil, defaultWidth: nil)
+        var probedVariableAxes = false
         var faces: [KeptFace] = []
         faces.reserveCapacity(kept.count)
 
         for descriptor in kept {
-            let weight = weightTrait(descriptor)
-            let range: ClosedRange<Double>?
+            let (width, weight) = widthAndWeightTraits(descriptor)
+            let axes: VariationAxes
             if CTFontDescriptorCopyAttribute(descriptor, kCTFontVariationAttribute) != nil {
-                if !probedVariableRange {
-                    cachedVariableRange = variationWeightRange(for: descriptor)
-                    probedVariableRange = true
+                if !probedVariableAxes {
+                    cachedVariableAxes = variationAxes(for: descriptor)
+                    probedVariableAxes = true
                 }
-                range = cachedVariableRange
+                axes = cachedVariableAxes
             } else {
-                range = variationWeightRange(for: descriptor)
+                axes = variationAxes(for: descriptor)
             }
-            faces.append(KeptFace(descriptor: descriptor, weightTrait: weight, weightAxisRange: range))
+            faces.append(KeptFace(
+                descriptor: descriptor,
+                widthTrait: width,
+                weightTrait: weight,
+                weightAxisRange: axes.weightRange,
+                defaultWidthAxis: axes.defaultWidth
+            ))
         }
         return faces
     }
 
     private static func bestFace(in faces: [KeptFace], targetWeight: Double) -> KeptFace? {
         guard var best = faces.first else { return nil }
-        var bestDistance = abs(best.weightTrait - targetWeight)
+        var bestWidth = abs(best.widthTrait)
+        var bestWeight = abs(best.weightTrait - targetWeight)
         for face in faces.dropFirst() {
-            let distance = abs(face.weightTrait - targetWeight)
-            if distance + 1e-6 < bestDistance {
-                bestDistance = distance
+            let width = abs(face.widthTrait)
+            let weight = abs(face.weightTrait - targetWeight)
+            if width + 1e-6 < bestWidth
+                || (abs(width - bestWidth) <= 1e-6 && weight + 1e-6 < bestWeight) {
                 best = face
+                bestWidth = width
+                bestWeight = weight
             }
         }
         return best
     }
 
-    private static func weightTrait(_ descriptor: CTFontDescriptor) -> Double {
-        guard let traits = CTFontDescriptorCopyAttribute(descriptor, kCTFontTraitsAttribute) as? [CFString: Any],
-              let weight = traits[kCTFontWeightTrait] as? Double else {
-            return 0
+    private static func widthAndWeightTraits(_ descriptor: CTFontDescriptor) -> (width: Double, weight: Double) {
+        guard let traits = CTFontDescriptorCopyAttribute(descriptor, kCTFontTraitsAttribute) as? [CFString: Any] else {
+            return (0, 0)
         }
-        return weight
+        let width = traits[kCTFontWidthTrait] as? Double ?? 0
+        let weight = traits[kCTFontWeightTrait] as? Double ?? 0
+        return (width, weight)
     }
 
     private static func isItalic(_ descriptor: CTFontDescriptor) -> Bool {
@@ -904,20 +930,26 @@ final class KeyTaoIOSImportedFontRegistry {
         return (symbolic & CTFontSymbolicTraits.traitItalic.rawValue) != 0
     }
 
-    private static func variationWeightRange(for descriptor: CTFontDescriptor) -> ClosedRange<Double>? {
+    private static func variationAxes(for descriptor: CTFontDescriptor) -> VariationAxes {
         let ctFont = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
-        guard let axes = CTFontCopyVariationAxes(ctFont) as? [[CFString: Any]] else { return nil }
-        for axis in axes {
-            guard let id = axis[kCTFontVariationAxisIdentifierKey] as? Int,
-                  id == Self.weightAxisTag.intValue,
-                  let minValue = axis[kCTFontVariationAxisMinimumValueKey] as? Double,
-                  let maxValue = axis[kCTFontVariationAxisMaximumValueKey] as? Double,
-                  minValue <= maxValue else {
-                continue
-            }
-            return minValue...maxValue
+        guard let axes = CTFontCopyVariationAxes(ctFont) as? [[CFString: Any]] else {
+            return VariationAxes(weightRange: nil, defaultWidth: nil)
         }
-        return nil
+        var weightRange: ClosedRange<Double>?
+        var defaultWidth: Double?
+        for axis in axes {
+            guard let id = axis[kCTFontVariationAxisIdentifierKey] as? Int else { continue }
+            if id == Self.weightAxisTag.intValue,
+               let minValue = axis[kCTFontVariationAxisMinimumValueKey] as? Double,
+               let maxValue = axis[kCTFontVariationAxisMaximumValueKey] as? Double,
+               minValue <= maxValue {
+                weightRange = minValue...maxValue
+            } else if id == Self.widthAxisTag.intValue,
+                      let defValue = axis[kCTFontVariationAxisDefaultValueKey] as? Double {
+                defaultWidth = defValue
+            }
+        }
+        return VariationAxes(weightRange: weightRange, defaultWidth: defaultWidth)
     }
 
     private static func fontNameTableMatchesFamily(_ descriptor: CTFontDescriptor, targetFamily: String) -> Bool {
