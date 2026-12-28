@@ -574,7 +574,8 @@ fn parse_manifest(value: &serde_json::Value, id: &str) -> Result<Vec<ManifestFil
     let mut kept = Vec::with_capacity(files.len());
     for file in files {
         validate_file_syntax(&file.path, &file.sha256)?;
-        if !seen.insert(file.path.to_lowercase()) || file.path == GRAMMAR {
+        let key = crate::packages::path_comparison_key(&file.path);
+        if !seen.insert(key.clone()) || key == crate::packages::path_comparison_key(GRAMMAR) {
             return Err("Duplicate or misplaced add-on file".into());
         }
         if !is_allowed_path(id, &file.path) {

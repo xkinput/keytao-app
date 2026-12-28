@@ -9,15 +9,26 @@ use std::{
     io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
+
+/// Canonical comparison form of a package-relative path: Unicode NFC, then lower case.
+/// Never use this form when writing files; keep the original spelling on disk.
+pub(crate) fn path_comparison_key(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
 
 #[path = "local_import.rs"]
 mod local_import;
+#[cfg(test)]
+pub(crate) use local_import::extract_filtered_zip_for_test;
 pub use local_import::{
     LocalImportGroup, LocalImportInspection, import_local_scheme, import_local_scheme_selected,
     inspect_local_scheme,
 };
 #[path = "git_import.rs"]
 pub(crate) mod git_import;
+#[cfg(test)]
+pub(crate) use git_import::extract_tar_for_test;
 pub use git_import::{GitSchemeConfig, GitSchemeMode, import_git_scheme, sync_git_scheme};
 #[path = "package_logos.rs"]
 pub mod package_logos;
@@ -1670,8 +1681,9 @@ pub(super) fn checked_archive_paths<R: Read + Seek>(
     let mut names = BTreeSet::new();
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(|e| e.to_string())?;
+        let is_dir = file.is_dir() || file.name().ends_with('/');
         let relative = file.name().trim_end_matches('/');
-        safe_path(root, relative)?;
+        validate_relative(relative)?;
         if file.is_symlink()
             || file
                 .unix_mode()
@@ -1679,17 +1691,18 @@ pub(super) fn checked_archive_paths<R: Read + Seek>(
         {
             return Err(format!("Package contains a symlink: {relative}"));
         }
-        if file.is_dir() {
+        if is_dir {
             continue;
         }
         if crate::generic_rime::is_excluded_path(relative) {
             continue;
         }
-        if !names.insert(relative.to_lowercase()) {
+        if !names.insert(path_comparison_key(relative)) {
             return Err(format!(
                 "Package contains a case-insensitive duplicate path: {relative}"
             ));
         }
+        safe_path(root, relative)?;
         paths.insert(relative.into());
     }
     Ok(paths)

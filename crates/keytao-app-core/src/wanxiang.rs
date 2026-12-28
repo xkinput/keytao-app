@@ -641,7 +641,7 @@ fn commit_grammar(
 
 // Reject Windows aliases/ADS and traversal on every OS so an archive accepted
 // on Linux cannot become unsafe when the same package is installed on Windows.
-fn validate_relative(name: &str) -> Result<(), String> {
+pub(crate) fn validate_relative(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('\\') || name.contains(':') || name.contains('\0') {
         return Err(format!("万象压缩包包含不安全路径：{name}"));
     }
@@ -702,7 +702,7 @@ pub(crate) fn safe_target(root: &Path, relative: &str) -> Result<PathBuf, String
 pub(crate) fn installable(name: &str) -> bool {
     portable_path(name)
         || (crate::generic_rime::is_installable_path(name)
-            && !name.to_ascii_lowercase().ends_with(".gram")
+            && !crate::packages::path_comparison_key(name).ends_with(".gram")
             && !crate::package_activation::refused_user_data(name))
 }
 
@@ -1425,23 +1425,26 @@ pub(crate) fn extract_package_with_limit(
     }
     let mut seen = BTreeSet::new();
     let mut destinations = BTreeSet::new();
-    let mut files = Vec::new();
+    let mut selected = Vec::new();
+    let mut default_entries = Vec::new();
     let mut expanded = 0u64;
-    let mut defaults = Vec::new();
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let is_dir = entry.is_dir() || entry.name().ends_with('/');
         let name = entry.name().trim_end_matches('/').to_string();
         validate_relative(&name)?;
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
             return Err(format!("万象压缩包包含符号链接：{name}"));
         }
-        if entry.is_dir() {
+        if is_dir {
             continue;
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
+        let name_key = crate::packages::path_comparison_key(&name);
+        if !seen.insert(name_key.clone()) {
             return Err(format!("万象压缩包含重复路径：{name}"));
         }
         expanded = expanded
@@ -1450,26 +1453,45 @@ pub(crate) fn extract_package_with_limit(
         if entry.size() > MAX_FILE_BYTES || expanded > max_expanded_bytes {
             return Err("万象压缩包展开大小超出限制".into());
         }
-        let basename = name.rsplit('/').next().unwrap_or(&name);
-        if name.split('/').count() <= 2 && matches!(basename, "default.yaml" | "default.custom.yaml" | "default-custom.yaml") {
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-            defaults.push((name, bytes));
+        let basename = name_key.rsplit('/').next().unwrap_or(&name_key);
+        if name.split('/').count() <= 2
+            && matches!(
+                basename,
+                "default.yaml" | "default.custom.yaml" | "default-custom.yaml"
+            )
+        {
+            default_entries.push((index, name));
             continue;
         }
         let Some(mapped) = destination(&name) else {
             crate::generic_rime::log_skipped_file("addon_archive", &name, "not_selected");
             continue;
         };
-        if crate::package_activation::refused_user_data(&mapped) {
+        if crate::generic_rime::is_excluded_path(&mapped) {
             crate::generic_rime::log_skipped_file("addon_archive", &mapped, "excluded");
             continue;
         }
-        let name = mapped;
-        if !destinations.insert(name.to_ascii_lowercase()) {
-            return Err(format!("附加方案压缩包含重复目标路径：{name}"));
+        if !destinations.insert(crate::packages::path_comparison_key(&mapped)) {
+            return Err(format!("附加方案压缩包含重复目标路径：{mapped}"));
         }
-        let destination = safe_target(stage, &name)?;
+        let target = safe_target(stage, &mapped)?;
+        selected.push((index, mapped, target));
+    }
+
+    let mut defaults = Vec::with_capacity(default_entries.len());
+    for (index, name) in default_entries {
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        defaults.push((name, bytes));
+    }
+
+    let mut files = Vec::with_capacity(selected.len());
+    for (index, name, destination) in selected {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
         fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut file = File::create(&destination).map_err(|e| e.to_string())?;
         let copied = std::io::copy(&mut entry.by_ref().take(MAX_FILE_BYTES + 1), &mut file)

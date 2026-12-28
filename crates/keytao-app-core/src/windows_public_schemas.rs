@@ -807,20 +807,19 @@ fn is_public_asset(path: &Path) -> bool {
         return true;
     }
     let normalized = path.to_string_lossy().replace('\\', "/");
+    let key = crate::packages::path_comparison_key(&normalized);
     if crate::package_activation::refused_user_data(&normalized)
-        || path.components().any(|part| {
-            let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-            name.starts_with('.') || name == "log" || name == "logs"
+        || key.split('/').any(|part| {
+            part.starts_with('.') || matches!(part, "log" | "logs" | "__macosx")
         })
     {
         return false;
     }
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if matches!(name.as_str(), "user.yaml" | "installation.yaml") {
+    let name = key.rsplit('/').next().unwrap_or(&key);
+    if matches!(
+        name,
+        "user.yaml" | "installation.yaml" | "squirrel.yaml" | "weasel.yaml"
+    ) {
         return false;
     }
     matches!(
@@ -882,11 +881,10 @@ pub fn publish_source_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> 
 }
 
 fn package_directory_files(directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
-    fn collect(
+    fn collect_raw(
         base: &Path,
         directory: &Path,
-        files: &mut BTreeMap<PathBuf, Vec<u8>>,
-        total: &mut u64,
+        raw: &mut Vec<(PathBuf, PathBuf, u64)>,
     ) -> Result<(), String> {
         if std::fs::symlink_metadata(directory)
             .map_err(|error| error.to_string())?
@@ -898,48 +896,69 @@ fn package_directory_files(directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>
         for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let relative = checked_relative(entry.path().strip_prefix(base).unwrap())?;
-            let metadata = entry.metadata().map_err(|error| error.to_string())?;
             let kind = entry.file_type().map_err(|error| error.to_string())?;
             if kind.is_symlink() {
                 return Err("symbolic link in public package directory".into());
             }
             if kind.is_dir() {
-                collect(base, &entry.path(), files, total)?;
-            } else if kind.is_file()
-                && is_public_asset(&relative)
-                && !is_public_lua_metadata(&relative)
-                && relative != Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
-                && (!relative.starts_with("build")
-                    || crate::generic_rime::is_orphan_prebuilt_bin(
-                        &relative.to_string_lossy().replace('\\', "/"),
-                        |candidate| base.join(candidate).is_file(),
-                        None::<&str>,
-                    ))
-            {
-                *total = total
-                    .checked_add(metadata.len())
-                    .ok_or("public package is too large")?;
-                if *total > MAX_PACKAGE_BYTES {
-                    return Err("public package is too large".into());
-                }
-                files.insert(
-                    relative,
-                    std::fs::read(entry.path()).map_err(|error| error.to_string())?,
-                );
+                collect_raw(base, &entry.path(), raw)?;
             } else if kind.is_file() {
-                crate::generic_rime::log_skipped_file(
-                    "windows_public",
-                    &relative.to_string_lossy().replace('\\', "/"),
-                    "not_public_asset",
-                );
+                let metadata = entry.metadata().map_err(|error| error.to_string())?;
+                raw.push((relative, entry.path(), metadata.len()));
             } else {
                 return Err("unsupported file in public package directory".into());
             }
         }
         Ok(())
     }
+    let mut raw = Vec::new();
+    collect_raw(directory, directory, &mut raw)?;
+    let non_build_keys: BTreeSet<String> = raw
+        .iter()
+        .map(|(relative, _, _)| {
+            crate::packages::path_comparison_key(&relative.to_string_lossy().replace('\\', "/"))
+        })
+        .filter(|key| !key.starts_with("build/"))
+        .collect();
     let mut files = BTreeMap::new();
-    collect(directory, directory, &mut files, &mut 0)?;
+    let mut seen_keys = BTreeSet::new();
+    let mut total = 0u64;
+    for (relative, full_path, len) in raw {
+        let normalized = relative.to_string_lossy().replace('\\', "/");
+        let key = crate::packages::path_comparison_key(&normalized);
+        if is_public_asset(&relative)
+            && !is_public_lua_metadata(&relative)
+            && relative != Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
+            && (!key.starts_with("build/")
+                || crate::generic_rime::is_orphan_prebuilt_bin(
+                    &normalized,
+                    |candidate| {
+                        non_build_keys.contains(&crate::packages::path_comparison_key(candidate))
+                    },
+                    None::<&str>,
+                ))
+        {
+            if !seen_keys.insert(key) {
+                return Err(format!("duplicate public package file: {normalized}"));
+            }
+            total = total
+                .checked_add(len)
+                .ok_or("public package is too large")?;
+            if total > MAX_PACKAGE_BYTES {
+                return Err("public package is too large".into());
+            }
+            files.insert(
+                relative,
+                std::fs::read(&full_path).map_err(|error| error.to_string())?,
+            );
+        } else {
+            crate::generic_rime::log_skipped_file(
+                "windows_public",
+                &normalized,
+                "not_public_asset",
+            );
+        }
+    }
     Ok(files)
 }
 
@@ -1056,6 +1075,20 @@ fn update_public_lua_package(
         serde_json::to_vec(&marker).map_err(|error| error.to_string())?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) fn is_public_asset_for_test(path: &Path) -> bool {
+    is_public_asset(path)
+}
+
+#[cfg(test)]
+pub(crate) fn merge_public_files_for_test(
+    files: &mut BTreeMap<PathBuf, Vec<u8>>,
+    incoming: &[(PathBuf, Vec<u8>)],
+) -> Result<(), String> {
+    merge_public_files(files, incoming)
 }
 
 #[cfg(test)]
@@ -1242,14 +1275,17 @@ fn sanitize_public_package_entry(
     addons: &BTreeMap<String, String>,
 ) -> Option<(PathBuf, Vec<u8>)> {
     let normalized = raw_path.replace('\\', "/");
-    if addons.contains_key(&normalized) {
+    let key = crate::packages::path_comparison_key(&normalized);
+    if addons
+        .keys()
+        .any(|addon| crate::packages::path_comparison_key(addon) == key)
+    {
         return None;
     }
     if !crate::package_activation::user_file(&normalized) {
         return Some((PathBuf::from(raw_path), bytes));
     }
-    let lower = normalized.to_ascii_lowercase();
-    if !lower.contains('/') && lower.ends_with(".user.dict.yaml") {
+    if !key.contains('/') && key.ends_with(".user.dict.yaml") {
         // Keep only the dictionary YAML header so `import_tables: [*.user]` compiles in
         // the public AppContainer build without publishing any personal user words.
         let header = std::str::from_utf8(&bytes)
@@ -1267,7 +1303,7 @@ fn sanitize_public_package_entry(
             .unwrap_or_default();
         return Some((PathBuf::from(raw_path), header));
     }
-    if !lower.contains('/') && (lower.ends_with("_user.txt") || lower == "user_dict.txt") {
+    if !key.contains('/') && (key.ends_with("_user.txt") || key == "user_dict.txt") {
         return Some((PathBuf::from(raw_path), Vec::new()));
     }
     crate::generic_rime::log_skipped_file("windows_public", &normalized, "user_file");
@@ -1480,20 +1516,21 @@ fn merge_public_files(
     let mut addon_schemas = Vec::new();
     for (path, content) in incoming {
         let relative = checked_relative(path)?;
+        let normalized = relative.to_string_lossy().replace('\\', "/");
+        let key = crate::packages::path_comparison_key(&normalized);
         if !is_public_asset(&relative)
-            || relative.starts_with("build")
+            || key == "build"
+            || key.starts_with("build/")
             || relative == Path::new(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE)
         {
             crate::generic_rime::log_skipped_file(
                 "windows_public",
-                &relative.to_string_lossy().replace('\\', "/"),
+                &normalized,
                 "not_public_asset",
             );
             continue;
         }
-        if relative == Path::new("default.custom.yaml")
-            || relative == Path::new("default-custom.yaml")
-        {
+        if matches!(key.as_str(), "default.custom.yaml" | "default-custom.yaml") {
             let old = files
                 .get(Path::new("default.custom.yaml"))
                 .and_then(|bytes| std::str::from_utf8(bytes).ok());

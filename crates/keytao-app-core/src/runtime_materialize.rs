@@ -271,6 +271,30 @@ struct Pending {
     next: Manifest,
 }
 
+fn remove_folded<V>(map: &mut BTreeMap<String, V>, path: &str) {
+    let target = crate::packages::path_comparison_key(path);
+    map.retain(|existing, _| crate::packages::path_comparison_key(existing) != target);
+}
+
+fn contains_folded<V>(map: &BTreeMap<String, V>, path: &str) -> bool {
+    if map.contains_key(path) {
+        return true;
+    }
+    let target = crate::packages::path_comparison_key(path);
+    map.keys()
+        .any(|existing| crate::packages::path_comparison_key(existing) == target)
+}
+
+fn get_folded<'a, V>(map: &'a BTreeMap<String, V>, path: &str) -> Option<&'a V> {
+    if let Some(value) = map.get(path) {
+        return Some(value);
+    }
+    let target = crate::packages::path_comparison_key(path);
+    map.iter()
+        .find(|(existing, _)| crate::packages::path_comparison_key(existing) == target)
+        .map(|(_, value)| value)
+}
+
 impl Manifest {
     pub(crate) fn manually_edited(&self, path: &str) -> bool {
         self.runtime_overrides.contains(path)
@@ -281,6 +305,12 @@ impl Manifest {
             .get(path)
             .or_else(|| self.owned.get(path))
             .or_else(|| self.user_owned.get(path))
+    }
+
+    fn fingerprint_folded(&self, path: &str) -> Option<&String> {
+        get_folded(&self.generated, path)
+            .or_else(|| get_folded(&self.owned, path))
+            .or_else(|| get_folded(&self.user_owned, path))
     }
 
     fn validate(&mut self, key: &str) -> Result<(), CoreError> {
@@ -298,9 +328,12 @@ impl Manifest {
             })?;
         }
         let mut dropped = Vec::new();
-        for map in [&mut self.owned, &mut self.generated, &mut self.user_owned] {
+        // Package-owned maps must not retain paths excluded from packages (e.g. legacy 3.0.4
+        // installation.yaml or weasel.custom.yaml); dropping them here also prevents write_runtime
+        // from deleting existing files on disk.
+        for map in [&mut self.owned, &mut self.generated] {
             map.retain(|path, _| {
-                if materialized_path(path) {
+                if materialized_path(path) && !crate::generic_rime::is_excluded_path(path) {
                     true
                 } else {
                     dropped.push(path.clone());
@@ -308,6 +341,16 @@ impl Manifest {
                 }
             });
         }
+        // User-owned files (such as a user's own squirrel.custom.yaml) stay allowed as long as
+        // they are not private runtime/userdb/sync paths.
+        self.user_owned.retain(|path, _| {
+            if materialized_path(path) {
+                true
+            } else {
+                dropped.push(path.clone());
+                false
+            }
+        });
         for path in dropped {
             self.runtime_overrides.remove(&path);
             crate::generic_rime::log_skipped_file(key, &path, "legacy_excluded");
@@ -775,11 +818,12 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
 }
 
 fn user_path(path: &str) -> bool {
-    path != crate::account::USER_DICTIONARY
-        && (path.ends_with(".custom.yaml")
-        || path.ends_with(".dict.yaml")
-        || path.rsplit('/').next() == Some("custom_phrase.txt")
-        || path == DEFAULT_CUSTOM[1])
+    let key = crate::packages::path_comparison_key(path);
+    key != crate::packages::path_comparison_key(crate::account::USER_DICTIONARY)
+        && (key.ends_with(".custom.yaml")
+            || key.ends_with(".dict.yaml")
+            || key.rsplit('/').next() == Some("custom_phrase.txt")
+            || key == DEFAULT_CUSTOM[1])
 }
 
 pub(crate) fn legacy_sync_dir(root: &Path) -> Result<PathBuf, CoreError> {
@@ -1089,17 +1133,16 @@ pub(crate) fn backup_source_overrides<'a>(
     }
     let mut backup = None;
     for relative in sources {
-        let name = relative.rsplit('/').next().unwrap().to_ascii_lowercase();
+        let key_norm = crate::packages::path_comparison_key(relative);
+        let name = key_norm.rsplit('/').next().unwrap();
         if !materialized_path(relative)
+            || crate::generic_rime::is_excluded_path(relative)
             || crate::packages::excluded_from_manifest(relative)
-            || relative.split('/').any(|part| {
-                part.eq_ignore_ascii_case("sync") || part.to_ascii_lowercase().contains(".userdb")
-            })
             || name.starts_with("custom_phrase")
             || name.ends_with(".user.dict.yaml")
             || name.ends_with("_user.txt")
             || matches!(
-                name.as_str(),
+                name,
                 "user_dict.txt" | "user.yaml" | "default.custom.yaml" | "default-custom.yaml"
             )
         {
@@ -1233,12 +1276,13 @@ fn prepare_runtime(
     let mut bundled_files = RuntimeFiles::new();
     add_common_files(bundled, &sources, &mut bundled_files)?;
     if let Some(overlay) = overlay {
-        for (path, source) in overlay
-            .iter()
-            .filter(|(path, _)| materialized_path(path) && crate::addon::is_package_file(path))
-        {
+        for (path, source) in overlay.iter().filter(|(path, _)| {
+            materialized_path(path)
+                && !crate::generic_rime::is_excluded_path(path)
+                && crate::addon::is_package_file(path)
+        }) {
             // A package may already ship its own English translator or dictionary.
-            if !sources.contains_key(path) {
+            if !contains_folded(&sources, path) {
                 owned.insert(path.clone(), source.clone());
             }
         }
@@ -1247,7 +1291,7 @@ fn prepare_runtime(
         }
     }
     for (path, mut source) in sources {
-        if !materialized_path(&path) {
+        if !materialized_path(&path) || crate::generic_rime::is_excluded_path(&path) {
             crate::generic_rime::log_skipped_file(key, &path, "not_materialized");
             continue;
         }
@@ -1304,13 +1348,13 @@ fn prepare_runtime(
             runtime_overrides.remove(relative);
             return Ok(());
         }
-        let tracked = previous.fingerprint(relative);
+        let tracked = previous.fingerprint_folded(relative);
         let preserve = preserves_runtime_data(Path::new(relative));
         let is_account_user_file = relative == crate::account::USER_DICTIONARY
             || relative == crate::account::USER_WORD_REMOVALS;
-        let seeds_file = owned.contains_key(relative)
-            || bundled_files.contains_key(relative)
-            || generated.contains_key(relative)
+        let seeds_file = contains_folded(&owned, relative)
+            || contains_folded(&bundled_files, relative)
+            || contains_folded(&generated, relative)
             || is_account_user_file
             || relative == crate::remove_filter::SCRIPT_PATH
             || relative == crate::grammar_hint::SCRIPT_PATH;
@@ -1334,7 +1378,7 @@ fn prepare_runtime(
             return Ok(());
         }
         if runtime_overrides.contains(relative)
-            || (previous.user_owned.contains_key(relative) && !user.contains_key(relative))
+            || (contains_folded(&previous.user_owned, relative) && !contains_folded(&user, relative))
         {
             let bytes = fs::read(path)?;
             if preserve {
@@ -1366,9 +1410,9 @@ fn prepare_runtime(
     }
     generated.insert(DEFAULT_CUSTOM[0].into(), default);
     for (path, bytes) in &user {
-        bundled_files.remove(path);
+        remove_folded(&mut bundled_files, path);
         if path != DEFAULT_CUSTOM[0] {
-            generated.remove(path);
+            remove_folded(&mut generated, path);
         }
         if path.ends_with(".schema.yaml") && !path.contains('/') {
             schema_sources.insert(path.clone(), bytes.clone());
@@ -2255,7 +2299,7 @@ fn regenerate_custom(
         shipped.retain(|_, language| crate::grammar_models::find_spec(language).is_some());
     }
     for path in user.keys() {
-        owned.remove(path);
+        remove_folded(owned, path);
     }
     for (path, bytes) in user
         .iter()
@@ -2338,7 +2382,7 @@ fn regenerate_custom(
         if owned.get(&path).map(RuntimeFile::sha256).transpose()?.as_deref()
             != Some(sha256_reader(bytes.as_slice())?.as_str())
         {
-            owned.remove(&path);
+            remove_folded(owned, &path);
             generated.insert(path, bytes);
         }
     }
@@ -2411,18 +2455,27 @@ fn write_runtime(
     };
     let is_local = crate::scheme::is_local_scheme_key(key);
     let mut files = owned;
-    files.extend(user);
+    for (path, source) in user {
+        remove_folded(&mut files, &path);
+        remove_folded(&mut manifest.owned, &path);
+        files.insert(path, source);
+    }
     for (path, source) in generated {
         if let Some(digest) = manifest.user_owned.get_mut(&path) {
             *digest = manifest.generated[&path].clone();
         }
+        remove_folded(&mut files, &path);
+        remove_folded(&mut manifest.owned, &path);
         files.insert(path, source);
     }
     let mut writes = Vec::new();
     for (relative, source) in files {
         let path = safe(runtime, &relative)?;
         let target_sha256 = manifest.fingerprint(&relative).cloned();
-        let existing_sha256 = match resets.get(&relative).or_else(|| disk_hashes.get(&relative)) {
+        let existing_sha256 = match resets
+            .get(&relative)
+            .or_else(|| get_folded(disk_hashes, &relative))
+        {
             Some(digest) => Some(digest.clone()),
             None => optional_sha256(&path)?,
         };
@@ -2432,8 +2485,8 @@ fn write_runtime(
             }
             if !is_local
                 && !resets.contains_key(&relative)
-                && !manifest.user_owned.contains_key(&relative)
-                && previous.fingerprint(&relative) != Some(&digest)
+                && !contains_folded(&manifest.user_owned, &relative)
+                && previous.fingerprint_folded(&relative) != Some(&digest)
             {
                 return Err(CoreError::Other(format!(
                     "Modified runtime file: {relative}"
@@ -2449,10 +2502,10 @@ fn write_runtime(
     for (relative, hash) in previous.owned.iter().chain(&previous.generated).chain(
         previous.user_owned.get_key_value(crate::account::USER_DICTIONARY),
     ) {
-        if manifest.fingerprint(relative).is_none()
+        if manifest.fingerprint_folded(relative).is_none()
             && (is_local
                 || relative == crate::account::USER_DICTIONARY
-                || !previous.user_owned.contains_key(relative))
+                || !contains_folded(&previous.user_owned, relative))
         {
             let path = safe(runtime, relative)?;
             if let Some(actual) = optional_sha256(&path)? {
