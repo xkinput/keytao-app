@@ -88,7 +88,7 @@ pub(super) fn install_update(
     let details = String::from_utf8_lossy(&output.stderr);
     let details = details.trim_end();
     let message = match output.status.code() {
-        Some(126) => "已取消 Linux 安装授权",
+        Some(126) => keytao_core::runtime_log::LINUX_INSTALL_AUTH_CANCELLED,
         Some(127) => "无法获得 Linux 安装授权，请打开升级包手动安装",
         _ if details.is_empty() => "安装升级包失败，请打开升级包手动安装",
         _ => "安装升级包失败",

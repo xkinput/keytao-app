@@ -1,7 +1,6 @@
 use super::{PackageMeta, excluded_from_manifest, safe_path, sha256_reader, validate_relative};
 use crate::generic_rime::{
-    DEFAULT_MAX_EXPANDED_BYTES, NOMEDIA_FILE, has_excluded_hidden_component,
-    is_custom_directory_entry,
+    DEFAULT_MAX_EXPANDED_BYTES, NOMEDIA_FILE, is_custom_directory_entry,
 };
 use crate::package_store::{PackageStore, Staging};
 use crate::{Core, CoreError, package_fs::context};
@@ -36,37 +35,29 @@ pub(crate) fn too_many_files_local_error() -> CoreError {
     ))
 }
 
-fn ships_with_scheme(name: &str) -> bool {
-    name.ends_with(".user.dict.yaml") || name.ends_with("_user.txt") || name == "user_dict.txt"
-}
-
-fn is_excluded_top_entry(top: &str) -> bool {
+fn is_excluded_top_entry_key(top: &str) -> bool {
     matches!(
         top,
-        "build" | "sync" | "log" | "logs" | "installation.yaml" | "user.yaml" | "__MACOSX"
+        "build" | "sync" | "log" | "logs" | "installation.yaml" | "user.yaml" | "__macosx"
     )
 }
 
 fn excluded_common(relative: &str, exclude_default_custom: bool) -> bool {
-    let top = relative.split('/').next().unwrap_or(relative);
-    is_excluded_top_entry(top)
-        || has_excluded_hidden_component(relative)
-        || relative.split('/').any(|part| {
-            part == "__MACOSX"
-                || part.eq_ignore_ascii_case("System Volume Information")
-                || part.eq_ignore_ascii_case("$RECYCLE.BIN")
-                || part.eq_ignore_ascii_case("app-state.json")
-                || part.ends_with(".userdb")
-                || part.ends_with(".leveldb")
-                || (exclude_default_custom
-                    && !is_custom_directory_entry(relative)
-                    && matches!(part, "default.custom.yaml" | "default-custom.yaml"))
-                // Schemes import their user dictionaries, so ship them; install keeps an
-                // existing copy in the Rime root and only fills in a missing one.
-                || (part != "user.yaml"
-                    && !matches!(part, "default.custom.yaml" | "default-custom.yaml")
-                    && !ships_with_scheme(part)
-                    && crate::install::is_protected_user_file(part))
+    let lower = relative.to_ascii_lowercase();
+    let top = lower.split('/').next().unwrap_or(&lower);
+    is_excluded_top_entry_key(top)
+        || crate::generic_rime::is_excluded_path(&lower)
+        || lower.split('/').any(|part| {
+            matches!(
+                part,
+                "__macosx"
+                    | "system volume information"
+                    | "$recycle.bin"
+                    | "app-state.json"
+                    | "auth-tokens.json"
+            ) || (exclude_default_custom
+                && !is_custom_directory_entry(&lower)
+                && matches!(part, "default.custom.yaml" | "default-custom.yaml"))
         })
 }
 
@@ -194,20 +185,21 @@ fn collect(
         } else {
             format!("{prefix}/{name}")
         };
+        let lower = relative.to_ascii_lowercase();
         let skip = if from_git {
             excluded_from_archive_extract(&relative)
-                || matches!(relative.as_str(), "default.custom.yaml" | "default-custom.yaml")
+                || matches!(lower.as_str(), "default.custom.yaml" | "default-custom.yaml")
         } else {
             excluded(&relative)
         };
         if skip {
-            tracing::warn!(path = %path.display(), "Skipping hidden, protected or runtime import entry");
+            crate::generic_rime::log_skipped_file("local_import", &relative, "excluded");
             continue;
         }
         validate_relative(&relative).map_err(CoreError::Other)?;
         let metadata = import_io(entry.metadata(), "读取文件属性", &path)?;
         let kind = metadata.file_type();
-        let is_nomedia = relative.rsplit('/').next() == Some(NOMEDIA_FILE);
+        let is_nomedia = lower.rsplit('/').next() == Some(NOMEDIA_FILE);
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
@@ -234,7 +226,7 @@ fn collect(
             }
             *size = next_size;
             let file = if !from_git
-                && relative.ends_with(".custom.yaml")
+                && lower.ends_with(".custom.yaml")
                 && !is_custom_directory_entry(&relative)
             {
                 let bytes = read_source(&path, metadata.len())?;
@@ -247,7 +239,7 @@ fn collect(
                     continue;
                 }
                 ImportFile::Bytes(bytes)
-            } else if !relative.contains('/') && relative.ends_with(".schema.yaml") {
+            } else if !lower.contains('/') && lower.ends_with(".schema.yaml") {
                 ImportFile::Bytes(read_source(&path, metadata.len())?)
             } else if (relative == crate::remove_filter::SCRIPT_PATH
                 && metadata.len() == crate::remove_filter::SCRIPT.len() as u64)
@@ -268,41 +260,54 @@ fn collect(
     Ok(())
 }
 
-fn sanitize_archive_entry(raw: &str) -> Result<Option<String>, CoreError> {
+fn validate_archive_entry_path(raw: &str, is_dir: bool) -> Result<Option<String>, CoreError> {
     let normalized = raw.trim_start_matches("./").trim_end_matches('/');
-    if normalized.is_empty()
-        || normalized == "__MACOSX"
-        || normalized.starts_with("__MACOSX/")
-    {
-        return Ok(None);
+    if normalized.is_empty() {
+        return if is_dir {
+            Ok(None)
+        } else {
+            Err(CoreError::Other("Invalid package path".into()))
+        };
     }
     validate_relative(normalized).map_err(CoreError::Other)?;
     Ok(Some(normalized.to_owned()))
 }
 
-fn detect_scheme_prefix(entries: &[(usize, String, bool)]) -> Option<String> {
+fn is_macosx_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "__macosx" || lower.starts_with("__macosx/")
+}
+
+fn detect_scheme_prefix(entries: &[(usize, String)]) -> Option<String> {
     let mut current = String::new();
     for _ in 0..=MAX_ARCHIVE_UNWRAP_DEPTH {
         let mut child_dirs = BTreeSet::new();
         let mut with_schema = BTreeSet::new();
-        for (_, path, _) in entries {
+        for (_, path) in entries {
             let Some(rest) = path.strip_prefix(&current) else {
                 continue;
             };
-            if !rest.contains('/') {
-                if rest.ends_with(".schema.yaml") && !excluded(rest) {
+            let rest_lower = rest.to_ascii_lowercase();
+            if !rest_lower.contains('/') {
+                if rest_lower.ends_with(".schema.yaml") && !excluded(rest) {
                     return Some(current);
                 }
                 continue;
             }
-            if let Some((child, name)) = rest.split_once('/')
-                && !child.is_empty()
-                && !child.starts_with('.')
-                && !is_excluded_top_entry(child)
-            {
-                child_dirs.insert(child);
-                if !name.contains('/') && name.ends_with(".schema.yaml") && !excluded(name) {
-                    with_schema.insert(child);
+            if let Some((child, name)) = rest.split_once('/') {
+                let child_lower = child.to_ascii_lowercase();
+                let name_lower = name.to_ascii_lowercase();
+                if !child_lower.is_empty()
+                    && !child_lower.starts_with('.')
+                    && !is_excluded_top_entry_key(&child_lower)
+                {
+                    child_dirs.insert(child);
+                    if !name_lower.contains('/')
+                        && name_lower.ends_with(".schema.yaml")
+                        && !excluded(name)
+                    {
+                        with_schema.insert(child);
+                    }
                 }
             }
         }
@@ -317,6 +322,15 @@ fn detect_scheme_prefix(entries: &[(usize, String, bool)]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn extract_filtered_zip_for_test(
+    file: fs::File,
+    dest: &Path,
+    reject_symlinks: bool,
+) -> Result<(), CoreError> {
+    extract_filtered_zip(file, dest, reject_symlinks)
 }
 
 pub(super) fn extract_filtered_zip(
@@ -334,37 +348,63 @@ pub(super) fn extract_filtered_zip(
         let entry = archive
             .by_index(index)
             .map_err(|error| CoreError::Other(format!("读取压缩包条目失败：{error}")))?;
-        if entry.is_dir() || entry.name().ends_with('/') {
-            continue;
-        }
-        let Some(relative) = sanitize_archive_entry(entry.name())? else {
-            continue;
-        };
+        let is_dir = entry.is_dir() || entry.name().ends_with('/');
         let is_symlink = entry.is_symlink()
             || entry
                 .unix_mode()
                 .is_some_and(|mode| mode & 0o170000 == 0o120000);
-        entries.push((index, relative, is_symlink));
+        // Order: unsafe path -> symlink (even under excluded paths) -> directory -> excluded.
+        let Some(relative) = validate_archive_entry_path(entry.name(), is_dir)? else {
+            if is_symlink && reject_symlinks {
+                return Err(CoreError::Other(format!(
+                    "方案包不能包含符号链接：{}",
+                    entry.name()
+                )));
+            }
+            continue;
+        };
+        if is_symlink {
+            if reject_symlinks {
+                return Err(CoreError::Other(format!(
+                    "方案包不能包含符号链接：{relative}"
+                )));
+            }
+            continue;
+        }
+        if is_dir {
+            continue;
+        }
+        if is_macosx_path(&relative) {
+            crate::generic_rime::log_skipped_file("local_archive", &relative, "excluded");
+            continue;
+        }
+        entries.push((index, relative));
     }
 
+    let selected = select_archive_entries(entries)?;
     let mut total = 0u64;
-    for (index, relative) in select_archive_entries(entries, reject_symlinks)? {
+    for (index, relative) in &selected {
+        let entry = archive
+            .by_index(*index)
+            .map_err(|error| CoreError::Other(format!("读取压缩包条目失败：{error}")))?;
+        total = total.saturating_add(entry.size());
+        if total > DEFAULT_MAX_EXPANDED_BYTES {
+            return Err(oversized_local_error(relative, total));
+        }
+        safe_path(dest, relative).map_err(CoreError::Other)?;
+    }
+    for (index, relative) in selected {
         let mut entry = archive
             .by_index(index)
             .map_err(|error| CoreError::Other(format!("读取压缩包条目失败：{error}")))?;
         let expected = entry.size();
-        total = total.saturating_add(expected);
-        if total > DEFAULT_MAX_EXPANDED_BYTES {
-            return Err(oversized_local_error(&relative, total));
-        }
         write_archive_file(&mut entry, expected, dest, &relative)?;
     }
     Ok(())
 }
 
 fn select_archive_entries(
-    entries: Vec<(usize, String, bool)>,
-    reject_symlinks: bool,
+    entries: Vec<(usize, String)>,
 ) -> Result<Vec<(usize, String)>, CoreError> {
     let Some(prefix) = detect_scheme_prefix(&entries) else {
         return Err(CoreError::Other(
@@ -375,19 +415,15 @@ fn select_archive_entries(
 
     let mut seen_lower = BTreeSet::new();
     let mut selected = Vec::new();
-    for (index, raw_path, is_symlink) in entries {
+    for (index, raw_path) in entries {
         let Some(relative) = raw_path.strip_prefix(&prefix) else {
             continue;
         };
-        if relative.is_empty() || excluded_from_archive_extract(relative) {
+        if relative.is_empty() {
             continue;
         }
-        if is_symlink {
-            if reject_symlinks {
-                return Err(CoreError::Other(format!(
-                    "方案包不能包含符号链接：{relative}"
-                )));
-            }
+        if excluded_from_archive_extract(relative) {
+            crate::generic_rime::log_skipped_file("local_archive", relative, "excluded");
             continue;
         }
         if !seen_lower.insert(relative.to_lowercase()) {
@@ -1361,7 +1397,18 @@ pub(super) fn import_local_scheme_with(
     scheme_key: Option<&str>,
     options: LocalImportOptions<'_>,
 ) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("import_local_scheme");
+    AppOperation::run("import_local_scheme", || {
+        import_local_scheme_with_inner(core, directory, display_name, scheme_key, options)
+    })
+}
+
+fn import_local_scheme_with_inner(
+    core: &Core,
+    directory: &Path,
+    display_name: &str,
+    scheme_key: Option<&str>,
+    options: LocalImportOptions<'_>,
+) -> Result<String, CoreError> {
     let directory = directory
         .canonicalize()
         .map_err(|error| context("读取方案目录", directory, error))?;

@@ -283,18 +283,52 @@ impl Manifest {
             .or_else(|| self.user_owned.get(path))
     }
 
-    fn validate(&self, key: &str) -> Result<(), CoreError> {
-        if (!self.package.is_empty() && self.package != key)
-            || self
-                .owned
-                .keys()
-                .chain(self.generated.keys())
-                .chain(self.user_owned.keys())
-                .any(|path| !materialized_path(path))
-            || self
-                .runtime_overrides
-                .iter()
-                .any(|path| !self.user_owned.contains_key(path))
+    fn validate(&mut self, key: &str) -> Result<(), CoreError> {
+        if !self.package.is_empty() && self.package != key {
+            return Err(CoreError::Other("Invalid runtime manifest".into()));
+        }
+        for path in self
+            .owned
+            .keys()
+            .chain(self.generated.keys())
+            .chain(self.user_owned.keys())
+        {
+            crate::packages::validate_relative(path).map_err(|_| {
+                CoreError::Other("Invalid runtime manifest".into())
+            })?;
+        }
+        let mut dropped = Vec::new();
+        // Package-owned maps must not retain paths excluded from packages (e.g. legacy 3.0.4
+        // installation.yaml or weasel.custom.yaml); dropping them here also prevents write_runtime
+        // from deleting existing files on disk.
+        for map in [&mut self.owned, &mut self.generated] {
+            map.retain(|path, _| {
+                if materialized_path(path) && !crate::generic_rime::is_excluded_path(path) {
+                    true
+                } else {
+                    dropped.push(path.clone());
+                    false
+                }
+            });
+        }
+        // User-owned files (such as a user's own squirrel.custom.yaml) stay allowed as long as
+        // they are not private runtime/userdb/sync paths.
+        self.user_owned.retain(|path, _| {
+            if materialized_path(path) {
+                true
+            } else {
+                dropped.push(path.clone());
+                false
+            }
+        });
+        for path in dropped {
+            self.runtime_overrides.remove(&path);
+            crate::generic_rime::log_skipped_file(key, &path, "legacy_excluded");
+        }
+        if self
+            .runtime_overrides
+            .iter()
+            .any(|path| !self.user_owned.contains_key(path))
         {
             return Err(CoreError::Other("Invalid runtime manifest".into()));
         }
@@ -486,7 +520,18 @@ fn prepare_targets(
     stage: bool,
     package_key: Option<&str>,
 ) -> Result<(Vec<PackageDeployTarget>, Vec<tempfile::TempDir>), CoreError> {
-    let _operation = AppOperation::start("materialize_runtime");
+    AppOperation::run("materialize_runtime", || {
+        prepare_targets_inner(core, control_root, bundled, stage, package_key)
+    })
+}
+
+fn prepare_targets_inner(
+    core: &Core,
+    control_root: &Path,
+    bundled: &Path,
+    stage: bool,
+    package_key: Option<&str>,
+) -> Result<(Vec<PackageDeployTarget>, Vec<tempfile::TempDir>), CoreError> {
     let store = PackageStore::new(core);
     let addons: BTreeSet<_> = installed_addons(&store)?
         .into_iter()
@@ -1059,10 +1104,8 @@ pub(crate) fn backup_source_overrides<'a>(
     for relative in sources {
         let name = relative.rsplit('/').next().unwrap().to_ascii_lowercase();
         if !materialized_path(relative)
+            || crate::generic_rime::is_excluded_path(relative)
             || crate::packages::excluded_from_manifest(relative)
-            || relative.split('/').any(|part| {
-                part.eq_ignore_ascii_case("sync") || part.to_ascii_lowercase().contains(".userdb")
-            })
             || name.starts_with("custom_phrase")
             || name.ends_with(".user.dict.yaml")
             || name.ends_with("_user.txt")
@@ -1201,10 +1244,11 @@ fn prepare_runtime(
     let mut bundled_files = RuntimeFiles::new();
     add_common_files(bundled, &sources, &mut bundled_files)?;
     if let Some(overlay) = overlay {
-        for (path, source) in overlay
-            .iter()
-            .filter(|(path, _)| materialized_path(path) && crate::addon::is_package_file(path))
-        {
+        for (path, source) in overlay.iter().filter(|(path, _)| {
+            materialized_path(path)
+                && !crate::generic_rime::is_excluded_path(path)
+                && crate::addon::is_package_file(path)
+        }) {
             // A package may already ship its own English translator or dictionary.
             if !sources.contains_key(path) {
                 owned.insert(path.clone(), source.clone());
@@ -1215,7 +1259,8 @@ fn prepare_runtime(
         }
     }
     for (path, mut source) in sources {
-        if !materialized_path(&path) {
+        if !materialized_path(&path) || crate::generic_rime::is_excluded_path(&path) {
+            crate::generic_rime::log_skipped_file(key, &path, "not_materialized");
             continue;
         }
         if path == "default.yaml" && !has_preset_default(source.read()?.as_ref()) {
@@ -2550,7 +2595,7 @@ pub(crate) fn orphan_manifest(runtime: &Path, key: &str) -> Result<Option<Manife
     if !metadata.is_file() || crate::package_fs::is_link(&metadata) {
         return Ok(None);
     }
-    let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
     manifest.validate(key)?;
     Ok((manifest.package == key).then_some(manifest))
 }
@@ -2558,7 +2603,7 @@ pub(crate) fn orphan_manifest(runtime: &Path, key: &str) -> Result<Option<Manife
 pub(crate) fn current_manifest(runtime: &Path, key: &str) -> Result<Manifest, CoreError> {
     let read = |path| read_optional(&safe(runtime, path)?);
     if let Some(bytes) = read(PENDING)? {
-        let Pending { mut previous, next } = serde_json::from_slice(&bytes)?;
+        let Pending { mut previous, mut next } = serde_json::from_slice(&bytes)?;
         previous.validate(key)?;
         next.validate(key)?;
         for path in next
@@ -2592,7 +2637,7 @@ pub(crate) fn current_manifest(runtime: &Path, key: &str) -> Result<Manifest, Co
         Some(bytes) => Some(bytes),
         None => read(CONVERTED_MANIFEST)?,
     };
-    let previous: Manifest = bytes
+    let mut previous: Manifest = bytes
         .map(|bytes| serde_json::from_slice(&bytes))
         .transpose()?
         .unwrap_or_default();

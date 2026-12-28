@@ -606,7 +606,6 @@ fn local_import_excludes_top_level_junk_and_recursive_private_files() {
     fs::write(path.join("lua/nested/helper.lua"), "return true").unwrap();
     let nested = [
         "nested/build/data",
-        "nested/sync/data",
         "nested/installation.yaml",
         "nested/user.yaml",
     ];
@@ -614,6 +613,8 @@ fn local_import_excludes_top_level_junk_and_recursive_private_files() {
         fs::create_dir_all(path.join(name).parent().unwrap()).unwrap();
         fs::write(path.join(name), "package data").unwrap();
     }
+    fs::create_dir_all(path.join("nested/sync")).unwrap();
+    fs::write(path.join("nested/sync/data"), "private sync data").unwrap();
     let key = import_local_scheme(&core, &path, "Example", None).unwrap();
     let files = stored_files(&core, &key);
     assert_eq!(
@@ -628,7 +629,6 @@ fn local_import_excludes_top_level_junk_and_recursive_private_files() {
             "nested/build/data",
             "nested/example.user.dict.yaml",
             "nested/installation.yaml",
-            "nested/sync/data",
             "nested/user.yaml",
             "user_dict.txt",
         ]
@@ -639,7 +639,7 @@ fn local_import_excludes_top_level_junk_and_recursive_private_files() {
     let (_, meta) = PackageStore::new(&core).read_files(&key).unwrap();
     assert_eq!(meta.manifest.len(), 7);
     assert!(!meta.manifest.contains_key("nested/sync/data"));
-    assert_eq!(files["nested/sync/data"], b"package data");
+    assert!(!files.contains_key("nested/sync/data"));
     for name in nested {
         assert_eq!(files[name], b"package data");
     }

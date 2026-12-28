@@ -111,12 +111,38 @@ pub(crate) fn read_package(core: &Core, root: &Path, key: &str) -> Result<Option
     Ok(read_all(core, root)?.remove(key))
 }
 
+fn is_reserved_user_component_key(key: &str) -> bool {
+    key == "sync"
+        || key.contains(".userdb")
+        || key.contains(".leveldb")
+        || key.starts_with(".keytao-")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_reserved_user_component(part: &str) -> bool {
+    is_reserved_user_component_key(&part.to_ascii_lowercase())
+}
+
 pub(crate) fn user_file(path: &str) -> bool {
-    crate::install::is_protected_user_file(path)
-        || path
-            .split('/')
-            .any(|part| part == "sync" || part.contains(".userdb") || part.starts_with(".keytao-"))
-        || matches!(path, "squirrel.custom.yaml" | "weasel.custom.yaml")
+    let lower = path.to_ascii_lowercase();
+    crate::install::is_protected_user_file(&lower)
+        || lower.split('/').any(is_reserved_user_component_key)
+        || matches!(lower.as_str(), "squirrel.custom.yaml" | "weasel.custom.yaml")
+}
+
+/// Single rule for user data that a package must never contain or install.
+/// Matches `user_file`, except top-level scheme dictionaries allowed by
+/// `generic_rime::ships_with_scheme`.
+pub(crate) fn refused_user_data(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.split('/').any(is_reserved_user_component_key) {
+        return true;
+    }
+    if crate::generic_rime::ships_with_scheme(&lower) {
+        return false;
+    }
+    crate::install::is_protected_user_file(&lower)
+        || matches!(lower.as_str(), "squirrel.custom.yaml" | "weasel.custom.yaml")
 }
 
 #[cfg(test)]
@@ -588,10 +614,10 @@ fn build_files(root: &Path) -> Result<BTreeSet<String>, CoreError> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if relative
-                .split('/')
-                .any(|part| part == "sync" || part.contains(".userdb"))
-            {
+            if relative.split('/').any(|part| {
+                let lower = part.to_ascii_lowercase();
+                lower == "sync" || lower.contains(".userdb") || lower.contains(".leveldb")
+            }) {
                 continue;
             }
             let path = safe_path(root, &relative).map_err(CoreError::Other)?;

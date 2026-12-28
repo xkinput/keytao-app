@@ -535,9 +535,21 @@ pub(crate) async fn download_at(
     user_root: &Path,
     api_base: &str,
 ) -> Result<(), CoreError> {
+    AppOperation::run_async(
+        "download_cloud_package",
+        download_at_inner(core, id, user_root, api_base),
+    )
+    .await
+}
+
+async fn download_at_inner(
+    core: &Core,
+    id: &str,
+    user_root: &Path,
+    api_base: &str,
+) -> Result<(), CoreError> {
     use futures_util::StreamExt;
     use std::io::{BufReader, Seek, Write};
-    let _operation = AppOperation::start("download_cloud_package");
     let account = account_id(core);
     valid_id(id).map_err(CoreError::Other)?;
     let package = list_at(core, api_base)

@@ -197,7 +197,7 @@ fn parse_manifest(bytes: &[u8], isolated: bool) -> Result<Manifest, String> {
     if bytes.len() > 1024 * 1024 {
         return Err("万象安装记录过大".into());
     }
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_slice(bytes).map_err(|e| format!("万象安装记录损坏：{e}"))?;
     if manifest.format != 1 || manifest.files.len() > MAX_FILES {
         return Err("无法识别万象安装记录".into());
@@ -213,17 +213,27 @@ fn parse_manifest(bytes: &[u8], isolated: bool) -> Result<Manifest, String> {
     if upstream && !isolated {
         return Err("完整万象方案需要独立方案目录".into());
     }
-    for file in &manifest.files {
+    let mut kept = Vec::with_capacity(manifest.files.len());
+    for file in std::mem::take(&mut manifest.files) {
         validate_relative(&file.path)?;
+        if !seen.insert(file.path.to_ascii_lowercase()) || !valid_hash(&file.sha256) {
+            return Err("万象安装记录含无效文件".into());
+        }
         let allowed = if upstream {
             installable(&file.path)
         } else {
             portable_path(&file.path)
         };
-        if !allowed || !seen.insert(file.path.to_ascii_lowercase()) || !valid_hash(&file.sha256) {
+        if !allowed {
+            if upstream {
+                crate::generic_rime::log_skipped_file(SCHEMA_ID, &file.path, "legacy_excluded");
+                continue;
+            }
             return Err("万象安装记录含无效文件".into());
         }
+        kept.push(file);
     }
+    manifest.files = kept;
     Ok(manifest)
 }
 
@@ -631,7 +641,7 @@ fn commit_grammar(
 
 // Reject Windows aliases/ADS and traversal on every OS so an archive accepted
 // on Linux cannot become unsafe when the same package is installed on Windows.
-fn validate_relative(name: &str) -> Result<(), String> {
+pub(crate) fn validate_relative(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('\\') || name.contains(':') || name.contains('\0') {
         return Err(format!("万象压缩包包含不安全路径：{name}"));
     }
@@ -691,9 +701,9 @@ pub(crate) fn safe_target(root: &Path, relative: &str) -> Result<PathBuf, String
 
 pub(crate) fn installable(name: &str) -> bool {
     portable_path(name)
-        || crate::generic_rime::is_installable_path(name)
-            && !name.ends_with(".gram")
-            && !crate::package_activation::user_file(name)
+        || (crate::generic_rime::is_installable_path(name)
+            && !name.to_ascii_lowercase().ends_with(".gram")
+            && !crate::package_activation::refused_user_data(name))
 }
 
 fn portable_path(name: &str) -> bool {
@@ -1415,24 +1425,23 @@ pub(crate) fn extract_package_with_limit(
     }
     let mut seen = BTreeSet::new();
     let mut destinations = BTreeSet::new();
-    let mut files = Vec::new();
+    let mut selected = Vec::new();
+    let mut default_entries = Vec::new();
     let mut expanded = 0u64;
-    let mut defaults = Vec::new();
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let is_dir = entry.is_dir() || entry.name().ends_with('/');
         let name = entry.name().trim_end_matches('/').to_string();
         validate_relative(&name)?;
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
             return Err(format!("万象压缩包包含符号链接：{name}"));
         }
-        if entry.is_dir() {
+        if is_dir {
             continue;
-        }
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(format!("万象压缩包含重复路径：{name}"));
         }
         expanded = expanded
             .checked_add(entry.size())
@@ -1440,20 +1449,52 @@ pub(crate) fn extract_package_with_limit(
         if entry.size() > MAX_FILE_BYTES || expanded > max_expanded_bytes {
             return Err("万象压缩包展开大小超出限制".into());
         }
-        let basename = name.rsplit('/').next().unwrap_or(&name);
-        if name.split('/').count() <= 2 && matches!(basename, "default.yaml" | "default.custom.yaml" | "default-custom.yaml") {
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-            defaults.push((name, bytes));
+        let name_lower = name.to_ascii_lowercase();
+        let basename = name_lower.rsplit('/').next().unwrap_or(&name_lower);
+        if name.split('/').count() <= 2
+            && matches!(
+                basename,
+                "default.yaml" | "default.custom.yaml" | "default-custom.yaml"
+            )
+        {
+            if !seen.insert(name_lower) {
+                return Err(format!("万象压缩包含重复路径：{name}"));
+            }
+            default_entries.push((index, name));
             continue;
         }
-        let Some(name) = destination(&name) else {
+        let Some(mapped) = destination(&name) else {
+            crate::generic_rime::log_skipped_file("addon_archive", &name, "not_selected");
             continue;
         };
-        if !destinations.insert(name.to_ascii_lowercase()) {
-            return Err(format!("附加方案压缩包含重复目标路径：{name}"));
+        if crate::generic_rime::is_excluded_path(&mapped) {
+            crate::generic_rime::log_skipped_file("addon_archive", &mapped, "excluded");
+            continue;
         }
-        let destination = safe_target(stage, &name)?;
+        if !seen.insert(name_lower) {
+            return Err(format!("万象压缩包含重复路径：{name}"));
+        }
+        if !destinations.insert(mapped.to_ascii_lowercase()) {
+            return Err(format!("附加方案压缩包含重复目标路径：{mapped}"));
+        }
+        let target = safe_target(stage, &mapped)?;
+        selected.push((index, mapped, target));
+    }
+
+    let mut defaults = Vec::with_capacity(default_entries.len());
+    for (index, name) in default_entries {
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        defaults.push((name, bytes));
+    }
+
+    let mut files = Vec::with_capacity(selected.len());
+    for (index, name, destination) in selected {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
         fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut file = File::create(&destination).map_err(|e| e.to_string())?;
         let copied = std::io::copy(&mut entry.by_ref().take(MAX_FILE_BYTES + 1), &mut file)
@@ -1534,10 +1575,29 @@ fn extract_upstream(
             return Err(format!("万象发布包缺少必要文件：{required}"));
         }
     }
-    for file in &mut files {
-        if !installable(&file.path) {
-            return Err(format!("万象发布包包含不支持的文件：{}", file.path));
+    let mut skipped = Vec::new();
+    files.retain(|file| {
+        if installable(&file.path) {
+            true
+        } else {
+            skipped.push(file.path.clone());
+            false
         }
+    });
+    for path in skipped {
+        crate::generic_rime::log_skipped_file(SCHEMA_ID, &path, "not_installable");
+        if let Ok(target) = safe_target(stage, &path) {
+            let _ = fs::remove_file(&target);
+            let mut parent = target.parent();
+            while let Some(dir) = parent.filter(|dir| *dir != stage) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+    for file in &mut files {
         let schema = !file.path.contains('/') && file.path.ends_with(".schema.yaml");
         let flypy_default = variant == "flypy"
             && file
@@ -1744,6 +1804,30 @@ fn record_manifest(receipt: &mut InstallReceipt, manifest: &Manifest) -> Result<
     receipt.replace_manifest(MANIFEST, &path)
 }
 
+#[cfg(test)]
+pub(crate) fn install_archive_into_store_for_test(
+    core: &Core,
+    root: &Path,
+    archive: &Path,
+    package: &RemotePackage,
+    variant: &str,
+) -> Result<Vec<InstalledFile>, String> {
+    let mut receipt = InstallReceipt::new(root)?;
+    receipt.attach_store(core, SCHEMA_ID)?;
+    let stage = receipt.work.join("files");
+    let files = extract_upstream(archive, &stage, package, variant)?;
+    commit_files(
+        &mut receipt,
+        files.clone(),
+        package,
+        fingerprint(archive)?.0,
+        variant,
+    )?;
+    receipt.commit_store(true)?;
+    receipt.finish()?;
+    Ok(files)
+}
+
 pub(crate) async fn reinstall_store_only(
     core: &Core,
     root: &Path,
@@ -1765,35 +1849,39 @@ async fn install_receipt(
     variant: &str,
     progress: impl Fn(u8, &str) + Send + Sync + 'static,
 ) -> Result<InstallReceipt, String> {
-    let _operation = AppOperation::start("install_wanxiang_package");
-    variant_source(variant)?;
-    let variant = variant.to_owned();
-    // Detect an invalid ownership record before spending bandwidth.
-    receipt_manifest(&receipt)?;
-    let package = crate::cdn::wanxiang_package(&variant).await?;
-    progress(5, "正在下载万象拼音词库…");
-    let archive = receipt.work.join("download.zip");
-    {
-        let _operation = AppOperation::start("download_wanxiang_package");
-        download(&package.file, &archive, &progress, MAX_DOWNLOAD_BYTES).await?;
+    let scope = AppOperation::scope("install_wanxiang_package");
+    let result: Result<InstallReceipt, String> = async {
+        variant_source(variant)?;
+        let variant = variant.to_owned();
+        // Detect an invalid ownership record before spending bandwidth.
+        receipt_manifest(&receipt)?;
+        let package = crate::cdn::wanxiang_package(&variant).await?;
+        progress(5, "正在下载万象拼音词库…");
+        let archive = receipt.work.join("download.zip");
+        {
+            let dl_scope = AppOperation::scope("download_wanxiang_package");
+            dl_scope.finish(download(&package.file, &archive, &progress, MAX_DOWNLOAD_BYTES).await)?;
+        }
+        progress(52, "正在校验并解压万象拼音词库…");
+        tokio::task::spawn_blocking(move || {
+            let mut receipt = receipt;
+            let stage = receipt.work.join("files");
+            let files = extract_upstream(&archive, &stage, &package, &variant)?;
+            progress(60, "正在安装万象拼音词库…");
+            commit_files(
+                &mut receipt,
+                files,
+                &package,
+                fingerprint(&archive)?.0,
+                &variant,
+            )?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|e| format!("万象安装任务失败：{e}"))?
     }
-    progress(52, "正在校验并解压万象拼音词库…");
-    tokio::task::spawn_blocking(move || {
-        let mut receipt = receipt;
-        let stage = receipt.work.join("files");
-        let files = extract_upstream(&archive, &stage, &package, &variant)?;
-        progress(60, "正在安装万象拼音词库…");
-        commit_files(
-            &mut receipt,
-            files,
-            &package,
-            fingerprint(&archive)?.0,
-            &variant,
-        )?;
-        Ok(receipt)
-    })
-    .await
-    .map_err(|e| format!("万象安装任务失败：{e}"))?
+    .await;
+    scope.finish(result)
 }
 
 #[cfg(test)]

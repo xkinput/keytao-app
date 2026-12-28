@@ -1,6 +1,7 @@
 use super::{
-    CoreError, DEFAULT_MAX_EXPANDED_BYTES, MAX_ARCHIVE_RAW_ENTRIES, oversized_local_error,
-    sanitize_archive_entry, select_archive_entries, too_many_files_local_error, write_archive_file,
+    CoreError, DEFAULT_MAX_EXPANDED_BYTES, MAX_ARCHIVE_RAW_ENTRIES, is_macosx_path,
+    oversized_local_error, safe_path, select_archive_entries, too_many_files_local_error,
+    validate_archive_entry_path, write_archive_file,
 };
 use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
 use std::{
@@ -159,15 +160,43 @@ pub(super) fn extract_with_limits(
         if member_bytes > expanded_limit {
             return Err(oversized_local_error(&entry.name, member_bytes));
         }
-        if entry.is_anti_item || entry.is_directory {
+        if entry.is_anti_item {
             continue;
         }
-        let Some(relative) = sanitize_archive_entry(&entry.name)? else {
+        let is_dir = entry.is_directory || entry.name.ends_with('/');
+        let is_symlink = is_link(entry);
+        // Order: unsafe path -> symlink (even under excluded paths) -> directory -> excluded.
+        let Some(relative) = validate_archive_entry_path(&entry.name, is_dir)? else {
+            if is_symlink && reject_symlinks {
+                return Err(CoreError::Other(format!(
+                    "方案包不能包含符号链接：{}",
+                    entry.name
+                )));
+            }
             continue;
         };
-        entries.push((index, relative, is_link(entry)));
+        if is_symlink {
+            if reject_symlinks {
+                return Err(CoreError::Other(format!(
+                    "方案包不能包含符号链接：{relative}"
+                )));
+            }
+            continue;
+        }
+        if is_dir {
+            continue;
+        }
+        if is_macosx_path(&relative) {
+            crate::generic_rime::log_skipped_file("local_7z", &relative, "excluded");
+            continue;
+        }
+        entries.push((index, relative));
     }
-    let mut selected = select_archive_entries(entries, reject_symlinks)?
+    let selected_vec = select_archive_entries(entries)?;
+    for (_, relative) in &selected_vec {
+        safe_path(dest, relative).map_err(CoreError::Other)?;
+    }
+    let mut selected = selected_vec
         .into_iter()
         .map(|(index, relative)| (archive.files[index].name.clone(), relative))
         .collect::<BTreeMap<_, _>>();

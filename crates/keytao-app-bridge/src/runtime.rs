@@ -73,41 +73,42 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
         });
     }
     keytao_core::runtime_log::init_desktop_app(&root);
-    let _operation = keytao_core::runtime_log::AppOperation::start("bridge_initialize");
-    let events = Arc::new(BridgeEvents::default());
-    let core = Core::new(env, events.clone()).map_err(|error| error.to_string())?;
-    core.set_ios_prediction_auth_root(root.clone());
-    core.initialize_onboarding(Some(root.clone()))
-        .map_err(|error| error.to_string())?;
-    #[cfg(target_os = "windows")]
-    keytao_app_core::logs::sync_windows_runtime_log_settings(&root);
-    let preferences = core.state();
-    let info = BridgeInfo {
-        platform: config.platform,
-        app_version: config.app_version,
-        user_root: root.to_string_lossy().into_owned(),
-        bundled_scheme_directory: Some(
-            keytao_app_core::deploy::deploy_shared_data_dir(&core, &root)
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        app_update_prereleases: keytao_app_core::update::includes_prereleases(&core),
-        app_update_runtime: keytao_app_core::update::update_runtime_str(&core).to_string(),
-        website_origin: preferences.website_origin,
-        website_hidden: preferences.website_hidden,
-        reduce_motion: preferences.reduce_motion,
-    };
-    let host = BridgeHost::new(core.clone(), root);
-    STATE
-        .set(BridgeState {
-            core,
-            host,
-            events,
-            install_lock: tokio::sync::Mutex::new(()),
-            sync_lock: tokio::sync::Mutex::new(()),
-        })
-        .map_err(|_| "Core is already initialized")?;
-    Ok(info)
+    keytao_core::runtime_log::AppOperation::run("bridge_initialize", || {
+        let events = Arc::new(BridgeEvents::default());
+        let core = Core::new(env, events.clone()).map_err(|error| error.to_string())?;
+        core.set_ios_prediction_auth_root(root.clone());
+        core.initialize_onboarding(Some(root.clone()))
+            .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "windows")]
+        keytao_app_core::logs::sync_windows_runtime_log_settings(&root);
+        let preferences = core.state();
+        let info = BridgeInfo {
+            platform: config.platform,
+            app_version: config.app_version,
+            user_root: root.to_string_lossy().into_owned(),
+            bundled_scheme_directory: Some(
+                keytao_app_core::deploy::deploy_shared_data_dir(&core, &root)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            app_update_prereleases: keytao_app_core::update::includes_prereleases(&core),
+            app_update_runtime: keytao_app_core::update::update_runtime_str(&core).to_string(),
+            website_origin: preferences.website_origin,
+            website_hidden: preferences.website_hidden,
+            reduce_motion: preferences.reduce_motion,
+        };
+        let host = BridgeHost::new(core.clone(), root);
+        STATE
+            .set(BridgeState {
+                core,
+                host,
+                events,
+                install_lock: tokio::sync::Mutex::new(()),
+                sync_lock: tokio::sync::Mutex::new(()),
+            })
+            .map_err(|_| "Core is already initialized")?;
+        Ok(info)
+    })
 }
 
 pub(crate) fn absolute_dir(value: &str) -> Result<PathBuf, String> {

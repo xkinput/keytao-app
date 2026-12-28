@@ -40,7 +40,7 @@ impl Addon {
         if bytes.len() > 1024 * 1024 {
             return Err(format!("{}安装记录过大", self.name));
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes)
+        let mut manifest: Manifest = serde_json::from_slice(bytes)
             .map_err(|e| format!("{}安装记录损坏：{e}", self.name))?;
         let mut seen = BTreeSet::new();
         if manifest.format != 1
@@ -53,16 +53,22 @@ impl Addon {
         {
             return Err(format!("{}安装记录无效", self.name));
         }
-        for file in &manifest.files {
+        let mut kept = Vec::with_capacity(manifest.files.len());
+        for file in std::mem::take(&mut manifest.files) {
             wanxiang::safe_target(root, &file.path)?;
-            if !(self.installable)(&file.path)
-                || !seen.insert(file.path.to_ascii_lowercase())
+            if !seen.insert(file.path.to_ascii_lowercase())
                 || file.sha256.len() != 64
                 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 return Err(format!("{}安装记录含无效文件", self.name));
             }
+            if !(self.installable)(&file.path) {
+                crate::generic_rime::log_skipped_file(self.id, &file.path, "legacy_excluded");
+                continue;
+            }
+            kept.push(file);
         }
+        manifest.files = kept;
         Ok(manifest)
     }
 
@@ -172,39 +178,43 @@ impl Addon {
         package: impl std::future::Future<Output = Result<RemotePackage, String>>,
         progress: impl Fn(u8, &str) + Send + Sync + 'static,
     ) -> Result<InstallReceipt, String> {
-        let _operation = keytao_core::runtime_log::AppOperation::start("install_rime_addon");
-        if let Some(bytes) = receipt.manifest_bytes(self.manifest)? {
-            self.parse_manifest(&receipt.source_dir()?, &bytes)?;
+        let scope = keytao_core::runtime_log::AppOperation::scope("install_rime_addon");
+        let result: Result<InstallReceipt, String> = async {
+            if let Some(bytes) = receipt.manifest_bytes(self.manifest)? {
+                self.parse_manifest(&receipt.source_dir()?, &bytes)?;
+            }
+            let package = package.await?;
+            progress(5, &format!("正在下载{}…", self.name));
+            let archive = receipt.work.join("download.zip");
+            wanxiang::download(&package.file, &archive, &progress, 64 * 1024 * 1024).await?;
+            for (name, url) in self.extra_archives {
+                progress(45, &format!("正在下载{}依赖词库…", self.name));
+                wanxiang::download(
+                    &crate::cdn::mirror(url).await?,
+                    &receipt.work.join(name),
+                    &progress,
+                    64 * 1024 * 1024,
+                )
+                .await?;
+            }
+            progress(52, &format!("正在校验并解压{}…", self.name));
+            tokio::task::spawn_blocking(move || {
+                let mut receipt = receipt;
+                let files = (self.extract)(&archive, &receipt.work.join("files"), &package)?;
+                progress(60, &format!("正在安装{}…", self.name));
+                self.commit_files(
+                    &mut receipt,
+                    files,
+                    &package,
+                    wanxiang::fingerprint(&archive)?.0,
+                )?;
+                Ok(receipt)
+            })
+            .await
+            .map_err(|e| format!("{}安装任务失败：{e}", self.name))?
         }
-        let package = package.await?;
-        progress(5, &format!("正在下载{}…", self.name));
-        let archive = receipt.work.join("download.zip");
-        wanxiang::download(&package.file, &archive, &progress, 64 * 1024 * 1024).await?;
-        for (name, url) in self.extra_archives {
-            progress(45, &format!("正在下载{}依赖词库…", self.name));
-            wanxiang::download(
-                &crate::cdn::mirror(url).await?,
-                &receipt.work.join(name),
-                &progress,
-                64 * 1024 * 1024,
-            )
-            .await?;
-        }
-        progress(52, &format!("正在校验并解压{}…", self.name));
-        tokio::task::spawn_blocking(move || {
-            let mut receipt = receipt;
-            let files = (self.extract)(&archive, &receipt.work.join("files"), &package)?;
-            progress(60, &format!("正在安装{}…", self.name));
-            self.commit_files(
-                &mut receipt,
-                files,
-                &package,
-                wanxiang::fingerprint(&archive)?.0,
-            )?;
-            Ok(receipt)
-        })
-        .await
-        .map_err(|e| format!("{}安装任务失败：{e}", self.name))?
+        .await;
+        scope.finish(result)
     }
 
     #[cfg(test)]

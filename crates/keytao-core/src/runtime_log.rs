@@ -19,6 +19,10 @@ mod memory;
 pub use serde_json as json;
 
 pub const SETTINGS_FILE: &str = "runtime-log.json";
+pub const DOWNLOAD_CANCELLED: &str = "下载已取消";
+pub const MACOS_INSTALL_AUTH_CANCELLED: &str = "已取消 macOS 安装授权";
+pub const WINDOWS_INSTALL_AUTH_CANCELLED: &str = "已取消 Windows 安装授权";
+pub const LINUX_INSTALL_AUTH_CANCELLED: &str = "已取消 Linux 安装授权";
 
 const CAPACITY: usize = 2048;
 const ROTATE_BYTES: u64 = 2 * 1024 * 1024;
@@ -101,6 +105,38 @@ pub struct AppOperation {
     calls: u64,
     started: Instant,
     before: Option<memory::Snapshot>,
+    failed: bool,
+}
+
+pub struct AppOperationScope {
+    op: &'static str,
+    started: Instant,
+    operation: Option<AppOperation>,
+}
+
+impl AppOperationScope {
+    pub fn finish<T, E: std::fmt::Display>(mut self, result: Result<T, E>) -> Result<T, E> {
+        if let Err(error) = &result {
+            AppOperation::record_failure(
+                self.operation.as_mut(),
+                self.op,
+                self.started.elapsed(),
+                error,
+            );
+        }
+        result
+    }
+}
+
+fn is_user_cancelled(message: &str) -> bool {
+    let trimmed = message.trim();
+    trimmed == DOWNLOAD_CANCELLED
+        || trimmed == MACOS_INSTALL_AUTH_CANCELLED
+        || trimmed == WINDOWS_INSTALL_AUTH_CANCELLED
+        || trimmed == LINUX_INSTALL_AUTH_CANCELLED
+        || trimmed
+            .strip_prefix(LINUX_INSTALL_AUTH_CANCELLED)
+            .is_some_and(|rest| rest.starts_with('：') || rest.starts_with(':'))
 }
 
 impl AppOperation {
@@ -110,7 +146,71 @@ impl AppOperation {
             calls,
             before: memory::snapshot(),
             started: Instant::now(),
+            failed: false,
         })
+    }
+
+    pub fn scope(op: &'static str) -> AppOperationScope {
+        AppOperationScope {
+            op,
+            started: Instant::now(),
+            operation: Self::start(op),
+        }
+    }
+
+    pub fn run<T, E: std::fmt::Display>(
+        op: &'static str,
+        body: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let scope = Self::scope(op);
+        scope.finish(body())
+    }
+
+    pub async fn run_async<T, E: std::fmt::Display>(
+        op: &'static str,
+        body: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let scope = Self::scope(op);
+        scope.finish(body.await)
+    }
+
+    pub fn record_failure(
+        operation: Option<&mut Self>,
+        op: &'static str,
+        duration: Duration,
+        error: &dyn std::fmt::Display,
+    ) {
+        let home = LOGGER.get().and_then(|logger| logger.home.as_deref());
+        Self::record_failure_with(operation, error, home, enabled(Level::Info), |reason| {
+            crate::rt_log!(
+                Level::Info,
+                "error",
+                "app_operation_failed",
+                dur_ms = duration.as_secs_f64() * 1000.0,
+                op = op,
+                reason = reason,
+            );
+        });
+    }
+
+    fn record_failure_with(
+        operation: Option<&mut Self>,
+        error: &dyn std::fmt::Display,
+        home: Option<&str>,
+        log_enabled: bool,
+        emit: impl FnOnce(String),
+    ) {
+        let raw = error.to_string();
+        if is_user_cancelled(&raw) {
+            return;
+        }
+        if let Some(operation) = operation {
+            operation.failed = true;
+        }
+        if !log_enabled {
+            return;
+        }
+        emit(sanitize_error_reason(&raw, home));
     }
 
     pub fn record_timing(op: &'static str, duration: Duration) {
@@ -153,6 +253,7 @@ impl Drop for AppOperation {
             "mem",
             dur_ms = duration,
             op = self.op,
+            ok = !self.failed,
             n = 1,
             calls = self.calls,
             memory_metric = memory::METRIC,
@@ -861,6 +962,100 @@ fn sanitize_map(map: &mut Map<String, Value>, home: Option<&str>) -> bool {
         true
     });
     truncated
+}
+
+fn sanitize_error_reason(raw: &str, home: Option<&str>) -> String {
+    const MARKERS: [&str; 16] = [
+        "authorization",
+        "cookie",
+        "bearer",
+        "basic ",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api-key",
+        "api_key",
+        "apikey",
+        "signature",
+        "/users/",
+        "/home/",
+        "\\users\\",
+        "\\\\",
+    ];
+
+    let mut text = raw.replace(['\r', '\n'], " ");
+    if let Some(home) = home
+        .map(|home| home.trim_end_matches(['/', '\\']))
+        .filter(|home| !home.is_empty() && !(home.len() == 2 && home.as_bytes()[1] == b':'))
+    {
+        let slash = home.replace('\\', "/");
+        let backslash = home.replace('/', "\\");
+        text = text.replace(home, "~");
+        if slash != home {
+            text = text.replace(&slash, "~");
+        }
+        if backslash != home {
+            text = text.replace(&backslash, "~");
+        }
+    }
+
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let lower_rest = rest.to_ascii_lowercase();
+        let next_url = ["http://", "https://"]
+            .into_iter()
+            .filter_map(|scheme| lower_rest.find(scheme).map(|pos| (pos, scheme.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, _)) = next_url else {
+            cleaned.push_str(rest);
+            break;
+        };
+        cleaned.push_str(&rest[..pos]);
+        let url_tail = &rest[pos..];
+        let url_end = url_tail
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')'))
+            .unwrap_or(url_tail.len());
+        let url = &url_tail[..url_end];
+        let cut = url.find(['?', '#']).unwrap_or(url.len());
+        cleaned.push_str(&url[..cut]);
+        cursor += pos + url_end;
+    }
+
+    let mut result = cleaned.trim().to_owned();
+    let lower = result.to_ascii_lowercase();
+    let mut cut = MARKERS.iter().filter_map(|marker| lower.find(marker)).min();
+    let mut scan = 0;
+    while scan < lower.len() {
+        let rest = &lower[scan..];
+        let next_url = ["http://", "https://"]
+            .into_iter()
+            .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, scheme.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, scheme_len)) = next_url else {
+            break;
+        };
+        let after_scheme = &rest[pos + scheme_len..];
+        let auth_end = after_scheme
+            .find(|ch: char| ch == '/' || ch.is_whitespace() || matches!(ch, '"' | '\'' | ')'))
+            .unwrap_or(after_scheme.len());
+        if after_scheme[..auth_end].contains('@') {
+            let url_start = scan + pos;
+            cut = Some(cut.map_or(url_start, |prev| prev.min(url_start)));
+            break;
+        }
+        scan += pos + scheme_len + auth_end;
+    }
+    if let Some(pos) = cut {
+        result.truncate(pos);
+        result.push_str("<redacted>");
+    }
+    if let Some((end, _)) = result.char_indices().nth(128) {
+        result.truncate(end);
+    }
+    result
 }
 
 fn sanitize_value(value: &mut Value, home: Option<&str>) -> bool {
@@ -1787,6 +1982,258 @@ mod tests {
             fs::metadata(writer.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn sanitize_error_reason_table() {
+        let sensitive_cases: &[(&str, Option<&str>, &[&str])] = &[
+            // Round 1 examples
+            (
+                "HTTP 401: Authorization: Bearer topsecret123",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz\nnext-detail",
+                Some("/Users/alice"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "Authorization: CustomScheme secret1 secret2",
+                Some("/Users/alice"),
+                &["secret1", "secret2"],
+            ),
+            (
+                "Bearer  double-space-secret",
+                Some("/Users/alice"),
+                &["double-space-secret"],
+            ),
+            (
+                "Basic   triple-space-secret",
+                Some("/Users/alice"),
+                &["triple-space-secret"],
+            ),
+            (
+                "open file:///Users/bob/secret.zip failed",
+                Some("/Users/alice"),
+                &["bob", "secret.zip"],
+            ),
+            (
+                "open /users/alice smith/Library/KeyTao/a.json failed",
+                Some("/Users/Alice Smith"),
+                &["alice", "smith"],
+            ),
+            (
+                r"open C:\users\alice smith\AppData\Local\KeyTao\a.json failed",
+                Some(r"C:\Users\Alice Smith"),
+                &["alice", "smith"],
+            ),
+            (
+                "open /home/charlie/.local/share/keytao failed",
+                Some("/Users/alice"),
+                &["charlie"],
+            ),
+            // Round 2 examples
+            (
+                "HTTP 407 Proxy-Authorization: Basic dXNlcjpwYXNz",
+                Some("/Users/alice"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "HTTP 407 Proxy-Authorization: Bearer topsecret123",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "header authorization=Bearer topsecret123 failed",
+                Some("/Users/alice"),
+                &["topsecret123"],
+            ),
+            (
+                "HTTP 401 Cookie: a=1; session=supersecret999; other=2",
+                Some("/Users/alice"),
+                &["supersecret999"],
+            ),
+            (
+                "open /Users/Alice Marie Smith/Library/KeyTao/a.json failed",
+                None,
+                &["alice", "marie", "smith"],
+            ),
+            (
+                "open file:///Users/Alice Marie Smith/secret.zip failed",
+                None,
+                &["alice", "marie", "smith"],
+            ),
+            ("cannot read /Users/Alice Smith", None, &["alice", "smith"]),
+            (
+                r"home dir C:\Users\Alice Smith",
+                None,
+                &["alice", "smith"],
+            ),
+            (
+                r"access \\fileserver\Alice Smith denied",
+                None,
+                &["fileserver", "alice", "smith"],
+            ),
+            (
+                "open file:///Users/(work)alice/secret.zip failed",
+                None,
+                &["alice", "secret.zip"],
+            ),
+            (
+                "open file:///Users/alice/PrivateNotes.txt failed",
+                Some("/Users/alice"),
+                &["alice"],
+            ),
+            // URLs and remaining secret markers
+            (
+                "GET https://user:pass@dl.example.com/a.zip?sig=topsecret failed",
+                Some("/Users/alice"),
+                &["user", "pass", "topsecret"],
+            ),
+            (
+                "GET https://dl.example.com/a.zip?sig=topsecret#frag failed",
+                Some("/Users/alice"),
+                &["topsecret", "frag"],
+            ),
+            (
+                "HTTP 401 token=xyz987 password=pw1 passwd=pw2 api-key=k1 api_key=k2 apikey=k3 signature=s1",
+                Some("/Users/alice"),
+                &["xyz987", "pw1", "pw2", "k1", "k2", "k3", "s1"],
+            ),
+        ];
+        for &(raw, home, forbidden) in sensitive_cases {
+            let out = sanitize_error_reason(raw, home);
+            let lower = out.to_ascii_lowercase();
+            for &bad in forbidden {
+                assert!(
+                    !lower.contains(bad),
+                    "leaked `{bad}` in `{out}` for input `{raw}`"
+                );
+            }
+        }
+        assert_eq!(
+            sanitize_error_reason(
+                "GET https://dl.example.com/a.zip?sig=topsecret#frag failed",
+                Some("/Users/alice"),
+            ),
+            "GET https://dl.example.com/a.zip failed"
+        );
+        assert_eq!(
+            sanitize_error_reason(
+                r"open C:/Users/Alice/AppData/a.json and C:\Users\Alice\b.json",
+                Some(r"C:\Users\Alice"),
+            ),
+            r"open ~/AppData/a.json and ~\b.json"
+        );
+        assert_eq!(sanitize_error_reason(&"x".repeat(200), None).chars().count(), 128);
+
+        // Normal reasons must stay complete.
+        assert_eq!(
+            sanitize_error_reason(
+                "万象发布包包含不支持的文件：lua/data/predict.userdb.txt",
+                Some("/Users/alice"),
+            ),
+            "万象发布包包含不支持的文件：lua/data/predict.userdb.txt"
+        );
+        assert_eq!(
+            sanitize_error_reason(
+                "/Users/alice/Library/KeyTao/packages/wanxiang.yaml: No such file or directory (os error 2)",
+                Some("/Users/alice"),
+            ),
+            "~/Library/KeyTao/packages/wanxiang.yaml: No such file or directory (os error 2)"
+        );
+        assert_eq!(
+            sanitize_error_reason(
+                "/usr/share/rime-data/default.yaml: No such file or directory (os error 2)",
+                Some("/Users/alice"),
+            ),
+            "/usr/share/rime-data/default.yaml: No such file or directory (os error 2)"
+        );
+    }
+
+    #[test]
+    fn app_operation_cancelled_errors_are_not_logged_as_failures() {
+        let mut emitted = Vec::new();
+        for cancel in [
+            DOWNLOAD_CANCELLED,
+            MACOS_INSTALL_AUTH_CANCELLED,
+            WINDOWS_INSTALL_AUTH_CANCELLED,
+            LINUX_INSTALL_AUTH_CANCELLED,
+            "已取消 Linux 安装授权：\nRequest dismissed",
+        ] {
+            let mut op = AppOperation {
+                op: "cancel_probe_op",
+                calls: 1,
+                started: Instant::now(),
+                before: None,
+                failed: false,
+            };
+            AppOperation::record_failure_with(
+                Some(&mut op),
+                &cancel,
+                Some("/Users/alice"),
+                true,
+                |reason| emitted.push(reason),
+            );
+            assert!(!op.failed, "cancelled operation must keep ok=true for {cancel}");
+            // Prevent Drop from touching global logger
+            std::mem::forget(op);
+        }
+        assert!(
+            emitted.is_empty(),
+            "cancelled operations must not emit app_operation_failed: {emitted:?}"
+        );
+    }
+
+    #[test]
+    fn app_operation_failure_writes_sanitized_reason_to_log() {
+        let dir = TempDir::new();
+        let logger = Arc::new(local_logger());
+        let handle = logger
+            .start(dir.0.clone(), "desktop-app".into(), None, |root| {
+                Some(root.join("log"))
+            })
+            .unwrap();
+        let path = dir.0.join("log/keytao-desktop-app.log");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let reason = sanitize_error_reason(
+            "读取 /Users/alice/private.zip 失败 Bearer my-secret-token",
+            Some("/Users/alice"),
+        );
+        let mut kv = Map::new();
+        kv.insert("op".into(), "install_wanxiang_package".into());
+        kv.insert("reason".into(), reason.into());
+        logger.event(
+            Level::Info,
+            "error",
+            "app_operation_failed",
+            Some(12.3),
+            kv,
+        );
+        logger.flush(Duration::from_secs(2));
+        logger.disable();
+        handle.join().unwrap();
+
+        let content = fs::read_to_string(path).unwrap();
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let failed = lines
+            .iter()
+            .find(|line| line["ev"] == "app_operation_failed")
+            .expect("app_operation_failed event written");
+        assert_eq!(failed["cat"], "error");
+        assert_eq!(failed["op"], "install_wanxiang_package");
+        let logged_reason = failed["reason"].as_str().unwrap();
+        assert!(!logged_reason.contains("alice"));
+        assert!(!logged_reason.contains("my-secret-token"));
+        assert!(logged_reason.contains("~/private.zip"));
+        assert!(logged_reason.contains("<redacted>"));
     }
 }
 #[test]

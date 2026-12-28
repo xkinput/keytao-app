@@ -384,7 +384,14 @@ async fn download_package(
 }
 
 pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, String> {
-    let _operation = AppOperation::start("download_app_update");
+    AppOperation::run_async(
+        "download_app_update",
+        download_app_update_inner(core, requested),
+    )
+    .await
+}
+
+async fn download_app_update_inner(core: &Core, requested: &str) -> Result<bool, String> {
     let mut package = core.app_update_package.lock().await;
     let current_runtime = core.runtime();
     let target_runtime = update_runtime(core);
@@ -481,7 +488,18 @@ pub async fn open_app_update_package(
     requested: &str,
     restart: bool,
 ) -> Result<String, String> {
-    let _operation = AppOperation::start("open_app_update_package");
+    AppOperation::run_async(
+        "open_app_update_package",
+        open_app_update_package_inner(core, requested, restart),
+    )
+    .await
+}
+
+async fn open_app_update_package_inner(
+    core: &Core,
+    requested: &str,
+    restart: bool,
+) -> Result<String, String> {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut package = core.app_update_package.lock().await;
     let current_runtime = core.runtime();

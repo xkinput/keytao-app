@@ -1132,15 +1132,20 @@ pub async fn sync_user_dictionary(
     token: String,
     confirmed_deletions: Option<UserDictionaryDeletionConfirmation>,
 ) -> Result<UserDictionarySyncResult, CoreError> {
-    let _operation = AppOperation::start("sync_user_dictionary");
-    let api = ApiClient::new(core, API_BASE);
-    let mut result = sync_user_dictionary_at(core, host, token, API_BASE, confirmed_deletions).await?;
-    if !result.pending {
-        if let Err(error) = dictionary_overlays::sync(&api, host, &mut result).await {
-            result.message.push_str(&format!("；方案覆盖同步未完成：{error}"));
+    AppOperation::run_async("sync_user_dictionary", async {
+        let api = ApiClient::new(core, API_BASE);
+        let mut result =
+            sync_user_dictionary_at(core, host, token, API_BASE, confirmed_deletions).await?;
+        if !result.pending
+            && let Err(error) = dictionary_overlays::sync(&api, host, &mut result).await
+        {
+            result
+                .message
+                .push_str(&format!("；方案覆盖同步未完成：{error}"));
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
 }
 
 async fn sync_user_dictionary_at(

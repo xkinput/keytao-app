@@ -772,18 +772,6 @@ async fn resolve_download(
     }
 }
 
-fn sanitize_archive_entry(raw: &str) -> Result<Option<String>, CoreError> {
-    let normalized = raw
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .trim_end_matches('/');
-    if normalized.is_empty() {
-        return Ok(None);
-    }
-    validate_relative(normalized).map_err(CoreError::Other)?;
-    Ok(Some(normalized.to_owned()))
-}
-
 fn extract_archive_to_dir(archive_path: &Path, dest: &Path) -> Result<(), CoreError> {
     let mut file = File::open(archive_path)?;
     let mut magic = [0u8; 6];
@@ -813,6 +801,11 @@ fn extract_zip(file: File, dest: &Path) -> Result<(), CoreError> {
     super::local_import::extract_filtered_zip(file, dest, false)
 }
 
+#[cfg(test)]
+pub(crate) fn extract_tar_for_test(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
+    extract_tar(reader, dest)
+}
+
 fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
     let mut archive = tar::Archive::new(reader.take(MAX_EXPANDED_BYTES.saturating_add(1024 * 1024)));
     let mut count = 0usize;
@@ -827,10 +820,7 @@ fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
             return Err(too_many_files_local_error());
         }
         let kind = entry.header().entry_type();
-        if kind.is_dir() || kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
-            continue;
-        }
-        if !kind.is_file() {
+        if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
             continue;
         }
         let raw_path = entry
@@ -838,14 +828,26 @@ fn extract_tar(reader: impl Read, dest: &Path) -> Result<(), CoreError> {
             .map_err(|error| CoreError::Other(format!("归档路径无效：{error}")))?
             .to_string_lossy()
             .into_owned();
-        let Some(relative) = sanitize_archive_entry(&raw_path)? else {
+        let normalized = raw_path.trim_start_matches("./").trim_end_matches('/');
+        if normalized.is_empty() {
+            if kind.is_dir() {
+                continue;
+            }
+            return Err(CoreError::Other("Invalid package path".into()));
+        }
+        validate_relative(normalized).map_err(CoreError::Other)?;
+        if kind.is_dir() || !kind.is_file() {
             continue;
-        };
-        let target = super::safe_path(dest, &relative).map_err(CoreError::Other)?;
+        }
+        if crate::generic_rime::is_excluded_path(normalized) {
+            crate::generic_rime::log_skipped_file("git_tar", normalized, "excluded");
+            continue;
+        }
+        let target = super::safe_path(dest, normalized).map_err(CoreError::Other)?;
         let expected = entry.size();
         total = total.saturating_add(expected);
         if total > MAX_EXPANDED_BYTES {
-            return Err(oversized_local_error(&relative, total));
+            return Err(oversized_local_error(normalized, total));
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
@@ -872,7 +874,7 @@ fn locate_scheme_root(root: &Path) -> Result<PathBuf, CoreError> {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with('.') || name_str == "__MACOSX" {
+            if name_str.starts_with('.') || name_str.eq_ignore_ascii_case("__macosx") {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -906,7 +908,17 @@ pub async fn import_git_scheme(
     display_name: &str,
     scheme_key: Option<&str>,
 ) -> Result<String, CoreError> {
-    let _operation = AppOperation::start("import_git_scheme");
+    let scope = AppOperation::scope("import_git_scheme");
+    scope.finish(import_git_scheme_inner(core, user_root, config, display_name, scheme_key).await)
+}
+
+async fn import_git_scheme_inner(
+    core: &Core,
+    user_root: &Path,
+    config: GitSchemeConfig,
+    display_name: &str,
+    scheme_key: Option<&str>,
+) -> Result<String, CoreError> {
     crate::package_migration::ensure_before_write(core, user_root).await?;
 
     let (normalized, host) = normalize_config(config)?;

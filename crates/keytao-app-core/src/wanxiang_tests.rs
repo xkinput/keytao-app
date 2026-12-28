@@ -1168,9 +1168,14 @@ fn extraction_rejects_case_insensitive_duplicate_files() {
         &[("wanxiang.schema.yaml", "a"), ("WANXIANG.schema.yaml", "b")],
     );
     assert!(
-        extract_package(&archive, &root.path.join("stage"), |_| None, |_, _| Ok(()))
-            .unwrap_err()
-            .contains("重复路径")
+        extract_package(
+            &archive,
+            &root.path.join("stage"),
+            |name| Some(name.into()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err()
+        .contains("重复路径")
     );
 }
 

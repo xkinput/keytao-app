@@ -249,7 +249,15 @@ pub fn load_system_font_bytes_in(
     fonts_dir: Option<&Path>,
     family: String,
 ) -> Result<Vec<u8>, String> {
-    let _operation = AppOperation::start("load_system_font_bytes");
+    AppOperation::run("load_system_font_bytes", || {
+        load_system_font_bytes_inner(fonts_dir, family)
+    })
+}
+
+fn load_system_font_bytes_inner(
+    fonts_dir: Option<&Path>,
+    family: String,
+) -> Result<Vec<u8>, String> {
     if let Some(entry) = find_imported_entry(fonts_dir, &family) {
         return standalone_face_from_file(
             &entry.preview_file,

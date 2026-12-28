@@ -539,32 +539,46 @@ impl<'a> PackageStore<'a> {
         }
         let mut files = Vec::new();
         let mut names = BTreeSet::new();
+        let mut selected = Vec::new();
         let mut total = 0u64;
         for index in 0..archive.len() {
             let entry = archive
                 .by_index(index)
                 .map_err(|error| CoreError::Other(error.to_string()))?;
+            let is_dir = entry.is_dir() || entry.name().ends_with('/');
             let relative = entry.name().trim_end_matches('/').to_owned();
-            let target = safe_path(&files_root, &relative).map_err(CoreError::Other)?;
-            if entry
-                .unix_mode()
-                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            crate::packages::validate_relative(&relative).map_err(CoreError::Other)?;
+            if entry.is_symlink()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
                 return Err(CoreError::Other("Package contains a symlink".into()));
+            }
+            if is_dir {
+                continue;
+            }
+            if crate::generic_rime::is_excluded_path(&relative) {
+                crate::generic_rime::log_skipped_file(&meta.scheme_key, &relative, "excluded");
+                continue;
             }
             if !names.insert(relative.to_lowercase()) {
                 return Err(CoreError::Other(format!(
                     "Package contains case-insensitive duplicate path: {relative}"
                 )));
             }
-            if entry.is_dir() {
-                continue;
-            }
             let expected_size = entry.size();
             total = total.saturating_add(expected_size);
             if total > 512 * 1024 * 1024 {
                 return Err(CoreError::Other("Expanded package is too large".into()));
             }
+            let target = safe_path(&files_root, &relative).map_err(CoreError::Other)?;
+            selected.push((index, relative, target, expected_size));
+        }
+        for (index, relative, target, expected_size) in selected {
+            let entry = archive
+                .by_index(index)
+                .map_err(|error| CoreError::Other(error.to_string()))?;
             let parent = target.parent().unwrap();
             fs::create_dir_all(parent).map_err(|error| context("创建目录", parent, error))?;
             let mut output =

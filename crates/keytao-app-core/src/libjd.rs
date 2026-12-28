@@ -230,7 +230,20 @@ async fn build_package(
     schema_id: Option<&str>,
     select: bool,
 ) -> Result<usize, CoreError> {
-    let _operation = AppOperation::start("import_libjd_package");
+    AppOperation::run_async(
+        "import_libjd_package",
+        build_package_inner(core, root, key, schema_id, select),
+    )
+    .await
+}
+
+async fn build_package_inner(
+    core: &Arc<Core>,
+    root: &Path,
+    key: &str,
+    schema_id: Option<&str>,
+    select: bool,
+) -> Result<usize, CoreError> {
     if select && engine_choice::preferred(root) != PackageEngine::LibjdEngine {
         return Err(CoreError::Other("请先在首页选择 ime-jd 引擎".into()));
     }
@@ -246,47 +259,48 @@ async fn build_package(
             &root,
             crate::runtime_materialize::package_name(&core, &key),
         );
-        let conversion = AppOperation::start("convert_libjd_dictionary");
-        emit_progress(&core, "converting", 0, "正在准备转换词库…");
-        let backup = crate::packages::safe_path(&root, &format!("migrations/uninstalled/{key}"))
-            .map_err(CoreError::Other)?;
-        if backup.try_exists()? || crate::packages::pending_uninstall_backup(&root, &key)
-            .map_err(CoreError::Other)?.is_some() {
-            let _plan = crate::deploy::isolated_plan_lock(&root).map_err(CoreError::Other)?;
-            if libjd::dictionary_directory(&core.env().data_dir, &key).is_none() {
-                return Err(CoreError::Other("请先下载或导入此 Rime 方案".into()));
-            }
-            crate::packages::restore_uninstalled_runtime(&core, &root, &key)
+        let (converted, destination, stage) = AppOperation::run("convert_libjd_dictionary", || {
+            emit_progress(&core, "converting", 0, "正在准备转换词库…");
+            let backup = crate::packages::safe_path(&root, &format!("migrations/uninstalled/{key}"))
                 .map_err(CoreError::Other)?;
-        }
-        let converted = crate::libjd_dictionary::convert(
-            &core,
-            &root,
-            &key,
-            schema_id.as_deref(),
-            |index, total| {
-                let percent = (index.saturating_sub(1) * 90 / total.max(1)) as u32;
-                emit_progress(
-                    &core,
-                    "converting",
-                    percent,
-                    &format!("正在转换词库 {index}/{total}"),
-                );
-            },
-        )?;
-        let (destination, stage) = {
-            // Uninstall may have removed the package while conversion read its source.
-            let _engine_selection = lock_engine_selection();
-            let destination = libjd::dictionary_directory(&core.env().data_dir, &key)
-                .ok_or_else(|| CoreError::Other("请先下载或导入此 Rime 方案".into()))?;
-            let parent = destination.parent().unwrap();
-            fs::create_dir_all(parent)?;
-            let stage = tempfile::Builder::new().prefix(".libjd-").tempdir_in(parent)?;
-            (destination, stage)
-        };
-        emit_progress(&core, "converting", 92, "正在编译并校验 ime-jd 词库…");
-        build_dictionary(&library, &converted.text, stage.path())?;
-        drop(conversion);
+            if backup.try_exists()? || crate::packages::pending_uninstall_backup(&root, &key)
+                .map_err(CoreError::Other)?.is_some() {
+                let _plan = crate::deploy::isolated_plan_lock(&root).map_err(CoreError::Other)?;
+                if libjd::dictionary_directory(&core.env().data_dir, &key).is_none() {
+                    return Err(CoreError::Other("请先下载或导入此 Rime 方案".into()));
+                }
+                crate::packages::restore_uninstalled_runtime(&core, &root, &key)
+                    .map_err(CoreError::Other)?;
+            }
+            let converted = crate::libjd_dictionary::convert(
+                &core,
+                &root,
+                &key,
+                schema_id.as_deref(),
+                |index, total| {
+                    let percent = (index.saturating_sub(1) * 90 / total.max(1)) as u32;
+                    emit_progress(
+                        &core,
+                        "converting",
+                        percent,
+                        &format!("正在转换词库 {index}/{total}"),
+                    );
+                },
+            )?;
+            let (destination, stage) = {
+                // Uninstall may have removed the package while conversion read its source.
+                let _engine_selection = lock_engine_selection();
+                let destination = libjd::dictionary_directory(&core.env().data_dir, &key)
+                    .ok_or_else(|| CoreError::Other("请先下载或导入此 Rime 方案".into()))?;
+                let parent = destination.parent().unwrap();
+                fs::create_dir_all(parent)?;
+                let stage = tempfile::Builder::new().prefix(".libjd-").tempdir_in(parent)?;
+                (destination, stage)
+            };
+            emit_progress(&core, "converting", 92, "正在编译并校验 ime-jd 词库…");
+            build_dictionary(&library, &converted.text, stage.path())?;
+            Ok::<_, CoreError>((converted, destination, stage))
+        })?;
         let schema = keytao_core::SchemaInfo {
             id: converted.schema_id,
             name: converted.schema_name,

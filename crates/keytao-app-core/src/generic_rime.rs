@@ -14,46 +14,58 @@ pub(crate) const DEFAULT_MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const NOMEDIA_FILE: &str = ".nomedia";
 
 pub(crate) fn has_excluded_hidden_component(relative: &str) -> bool {
-    let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let lower = relative.to_ascii_lowercase();
+    let (parent, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
     (name.starts_with('.') && name != NOMEDIA_FILE)
         || parent.split('/').any(|component| component.starts_with('.'))
 }
 
+pub(crate) fn log_skipped_file(source: &str, path: &str, reason: &str) {
+    tracing::info!(source, path, reason, "Skipped non-installable package file");
+    keytao_core::rt_log!(
+        keytao_core::runtime_log::Level::Info,
+        "rime",
+        "package_file_skipped",
+        source = source,
+        path = path,
+        reason = reason,
+    );
+}
+
 pub(crate) fn ships_with_scheme(name: &str) -> bool {
-    name.ends_with(".user.dict.yaml") || name.ends_with("_user.txt") || name == "user_dict.txt"
+    let lower = name.to_ascii_lowercase();
+    if lower.contains('/') {
+        return false;
+    }
+    lower.ends_with(".user.dict.yaml") || lower.ends_with("_user.txt") || lower == "user_dict.txt"
 }
 
 pub(crate) fn is_excluded_path(relative: &str) -> bool {
-    let top = relative.split('/').next().unwrap_or(relative);
+    let lower = relative.to_ascii_lowercase();
+    if crate::package_activation::refused_user_data(&lower)
+        || has_excluded_hidden_component(&lower)
+    {
+        return true;
+    }
+    let top = lower.split('/').next().unwrap_or(&lower);
     if matches!(
         top,
-        "sync"
-            | "log"
-            | "logs"
-            | "installation.yaml"
-            | "user.yaml"
-            | "squirrel.yaml"
-            | "squirrel.custom.yaml"
-            | "weasel.yaml"
-            | "weasel.custom.yaml"
-            | "__MACOSX"
+        "log" | "logs" | "installation.yaml" | "squirrel.yaml" | "weasel.yaml" | "__macosx"
     ) {
         return true;
     }
-    has_excluded_hidden_component(relative)
-        || relative.split('/').any(|part| {
-            part == "__MACOSX"
-                || part.eq_ignore_ascii_case("Thumbs.db")
-                || part.eq_ignore_ascii_case("desktop.ini")
-                || part.eq_ignore_ascii_case("System Volume Information")
-                || part.eq_ignore_ascii_case("$RECYCLE.BIN")
-                || part.eq_ignore_ascii_case("app-state.json")
-                || part.ends_with(".userdb")
-                || part.ends_with(".leveldb")
-                || (part != "user.yaml"
-                    && !ships_with_scheme(part)
-                    && crate::install::is_protected_user_file(part))
-        })
+    lower.split('/').any(|part| {
+        matches!(
+            part,
+            "__macosx"
+                | "thumbs.db"
+                | "desktop.ini"
+                | "system volume information"
+                | "$recycle.bin"
+                | "app-state.json"
+                | "auth-tokens.json"
+        )
+    })
 }
 
 pub(crate) fn is_orphan_prebuilt_bin<S: AsRef<str>>(
@@ -61,7 +73,8 @@ pub(crate) fn is_orphan_prebuilt_bin<S: AsRef<str>>(
     has_source: impl Fn(&str) -> bool,
     _marker: Option<S>,
 ) -> bool {
-    let Some(name) = relative.strip_prefix("build/") else {
+    let lower = relative.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("build/") else {
         return false;
     };
     if name.contains('/') || !name.ends_with(".bin") {
@@ -77,7 +90,8 @@ pub(crate) fn is_installable_path(path: &str) -> bool {
     if crate::packages::validate_relative(path).is_err() || is_excluded_path(path) {
         return false;
     }
-    if let Some(name) = path.strip_prefix("build/") {
+    let lower = path.to_ascii_lowercase();
+    if let Some(name) = lower.strip_prefix("build/") {
         return !name.contains('/') && name.ends_with(".bin");
     }
     true
@@ -85,7 +99,7 @@ pub(crate) fn is_installable_path(path: &str) -> bool {
 
 pub(crate) fn is_custom_directory_entry(path: &str) -> bool {
     // Lua can load shipped patch templates from this directory.
-    path.starts_with("custom/")
+    path.to_ascii_lowercase().starts_with("custom/")
 }
 
 fn valid_yaml_mapping(bytes: &[u8]) -> bool {
@@ -96,9 +110,10 @@ fn valid_yaml_mapping(bytes: &[u8]) -> bool {
 }
 
 fn detect_wrapper_prefix(names: &[String]) -> Option<String> {
-    let has_root_schema = names
-        .iter()
-        .any(|name| !name.contains('/') && name.ends_with(".schema.yaml") && !is_excluded_path(name));
+    let has_root_schema = names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        !lower.contains('/') && lower.ends_with(".schema.yaml") && !is_excluded_path(name)
+    });
     if has_root_schema {
         return None;
     }
@@ -106,14 +121,18 @@ fn detect_wrapper_prefix(names: &[String]) -> Option<String> {
     let mut has_nested_schema = false;
     for name in names {
         let first = name.split('/').next().unwrap_or(name);
-        if first == "__MACOSX" || first.starts_with('.') {
+        if first.eq_ignore_ascii_case("__macosx") || first.starts_with('.') {
             continue;
         }
         let Some((root, rest)) = name.split_once('/') else {
             return None;
         };
         roots.insert(root.to_owned());
-        if !rest.contains('/') && rest.ends_with(".schema.yaml") && !is_excluded_path(rest) {
+        let rest_lower = rest.to_ascii_lowercase();
+        if !rest_lower.contains('/')
+            && rest_lower.ends_with(".schema.yaml")
+            && !is_excluded_path(rest)
+        {
             has_nested_schema = true;
         }
     }
@@ -153,14 +172,20 @@ fn extract_archive_inner(
     let mut raw_entries = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        if entry.is_symlink() {
-            return Err(format!("方案压缩包不能包含符号链接：{}", entry.name()));
+        let raw_name = entry.name().to_owned();
+        let is_dir = entry.is_dir() || raw_name.ends_with('/');
+        let trimmed = raw_name.trim_end_matches('/');
+        wanxiang::validate_relative(trimmed)?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(format!("方案压缩包不能包含符号链接：{raw_name}"));
         }
-        if entry.is_dir() || entry.name().ends_with('/') {
+        if is_dir {
             continue;
         }
-        let raw_name = entry.name().to_owned();
-        wanxiang::safe_target(stage, &raw_name)?;
         raw_entries.push((index, raw_name));
     }
 
@@ -168,20 +193,27 @@ fn extract_archive_inner(
     let wrapper_prefix = detect_wrapper_prefix(&raw_names);
     // Prefer the scheme's own marker when unwrapping a nested archive.
     let wrapped_nomedia = wrapper_prefix.as_ref().is_some_and(|prefix| {
-        raw_names
-            .iter()
-            .any(|name| name.strip_prefix(prefix) == Some(NOMEDIA_FILE))
+        raw_names.iter().any(|name| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(NOMEDIA_FILE))
+        })
     });
 
     let mapped: Vec<(usize, String)> = raw_entries
         .into_iter()
         .filter_map(|(index, raw_name)| {
             let relative = match &wrapper_prefix {
-                Some(_) if raw_name == NOMEDIA_FILE && !wrapped_nomedia => raw_name,
+                Some(_) if raw_name.eq_ignore_ascii_case(NOMEDIA_FILE) && !wrapped_nomedia => {
+                    raw_name
+                }
                 Some(prefix) => raw_name.strip_prefix(prefix)?.to_owned(),
                 None => raw_name,
             };
-            if relative.is_empty() || is_excluded_path(&relative) {
+            if relative.is_empty() {
+                return None;
+            }
+            if is_excluded_path(&relative) {
+                log_skipped_file(primary_schema.unwrap_or("generic_rime"), &relative, "excluded");
                 return None;
             }
             Some((index, relative))
@@ -190,33 +222,48 @@ fn extract_archive_inner(
 
     let all_non_build: BTreeSet<String> = mapped
         .iter()
-        .map(|(_, rel)| rel.clone())
-        .filter(|rel| !rel.starts_with("build/"))
+        .map(|(_, rel)| rel.to_ascii_lowercase())
+        .filter(|lower| !lower.starts_with("build/"))
         .collect();
 
-    fs::create_dir_all(stage).map_err(|e| e.to_string())?;
+    // Validate every kept entry and detect ASCII case duplicates before writing anything.
     let mut seen_lower = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (index, relative) in mapped {
+        let lower = relative.to_ascii_lowercase();
+        if lower.starts_with("build/")
+            && !is_orphan_prebuilt_bin(
+                &relative,
+                |candidate| all_non_build.contains(&candidate.to_ascii_lowercase()),
+                None::<&str>,
+            )
+        {
+            log_skipped_file(
+                primary_schema.unwrap_or("generic_rime"),
+                &relative,
+                "build_artifact",
+            );
+            continue;
+        }
+        if selected.len() >= MAX_FILES {
+            return Err("方案压缩包文件过多".into());
+        }
+        if !seen_lower.insert(lower) {
+            return Err(format!("方案压缩包存在大小写冲突文件：{relative}"));
+        }
+        let target = wanxiang::safe_target(stage, &relative)?;
+        selected.push((index, relative, target));
+    }
+
+    fs::create_dir_all(stage).map_err(|e| e.to_string())?;
     let mut installed = BTreeMap::<String, InstalledFile>::new();
     let mut total_bytes = 0u64;
 
-    for (index, relative) in mapped {
-        if relative.starts_with("build/") {
-            if !is_orphan_prebuilt_bin(&relative, |candidate| all_non_build.contains(candidate), None::<&str>) {
-                continue;
-            }
-        }
-        if installed.len() >= MAX_FILES {
-            return Err("方案压缩包文件过多".into());
-        }
-        if !seen_lower.insert(relative.to_ascii_lowercase()) {
-            return Err(format!("方案压缩包存在大小写冲突文件：{relative}"));
-        }
-
+    for (index, relative, target) in selected {
         let entry = archive.by_index(index).map_err(|e| e.to_string())?;
         if entry.size() > MAX_FILE_BYTES {
             return Err(format!("方案文件过大：{relative}"));
         }
-        let target = wanxiang::safe_target(stage, &relative)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -234,10 +281,16 @@ fn extract_archive_inner(
             return Err("方案压缩包解压后超出大小限制".into());
         }
 
-        if matches!(relative.as_str(), "default.custom.yaml" | "default-custom.yaml")
-            && !valid_yaml_mapping(&bytes)
+        if matches!(
+            relative.to_ascii_lowercase().as_str(),
+            "default.custom.yaml" | "default-custom.yaml"
+        ) && !valid_yaml_mapping(&bytes)
         {
-            seen_lower.remove(&relative.to_ascii_lowercase());
+            log_skipped_file(
+                primary_schema.unwrap_or("generic_rime"),
+                &relative,
+                "invalid_default_custom",
+            );
             continue;
         }
 
@@ -256,13 +309,15 @@ fn extract_archive_inner(
 
     if let Some(schema_id) = primary_schema {
         let required = format!("{schema_id}.schema.yaml");
-        if !installed.contains_key(&required) {
+        if !installed
+            .keys()
+            .any(|path| path.eq_ignore_ascii_case(&required))
+        {
             return Err(format!("方案发布包缺少必要文件：{required}"));
         }
-    } else if !installed
-        .keys()
-        .any(|path| !path.contains('/') && path.ends_with(".schema.yaml"))
-    {
+    } else if !installed.keys().any(|path| {
+        !path.contains('/') && path.to_ascii_lowercase().ends_with(".schema.yaml")
+    }) {
         return Err("方案压缩包根部未找到 .schema.yaml 方案文件".into());
     }
 

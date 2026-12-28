@@ -395,7 +395,19 @@ pub(crate) async fn download_spec_model(
     spec: &GrammarModelSpec,
     cancel: &mut tokio::sync::watch::Receiver<u64>,
 ) -> Result<(tempfile::TempPath, GrammarModel), String> {
-    let _operation = AppOperation::start("download_grammar_model");
+    AppOperation::run_async(
+        "download_grammar_model",
+        download_spec_model_inner(core, root, spec, cancel),
+    )
+    .await
+}
+
+async fn download_spec_model_inner(
+    core: &Core,
+    root: &Path,
+    spec: &GrammarModelSpec,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<(tempfile::TempPath, GrammarModel), String> {
     wanxiang::verify_disk_space(wanxiang::available_disk_space(root)?, spec.default_size)?;
     let lookup = async {
         let package = crate::cdn::model_package(spec.id).await?;

@@ -151,13 +151,13 @@ fn failure(message: impl Into<String>) -> CoreError {
 fn allowed(name: &str) -> Result<(), CoreError> {
     crate::packages::validate_relative(name).map_err(failure)?;
     if name.starts_with("build/")
+        || crate::package_activation::refused_user_data(name)
         || name.split('/').any(|part| {
-            matches!(part, "sync" | "logs" | "installation.yaml" | "user.yaml")
-                || part.eq_ignore_ascii_case("auth-tokens.json")
-                || part.ends_with(".userdb")
-                || part.ends_with(".log")
-                || part.starts_with(".keytao-sync-base-")
-                || part.contains(".broken-")
+            let lower = part.to_ascii_lowercase();
+            matches!(lower.as_str(), "sync" | "logs" | "installation.yaml" | "user.yaml")
+                || lower == "auth-tokens.json"
+                || lower.ends_with(".log")
+                || lower.contains(".broken-")
         })
     {
         return Err(failure(format!("禁止上传文件：{name}")));
