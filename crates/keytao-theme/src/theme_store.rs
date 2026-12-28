@@ -6675,4 +6675,32 @@ pub(crate) mod tests {
         assert_eq!(light.panel.background, crate::parse_color("#F9F9F9").unwrap());
         assert_eq!(dark.panel.background, crate::parse_color("#303030").unwrap());
     }
+
+    #[test]
+    fn sky_and_leaves_dark_candidate_bar_meet_contrast_over_brightest_image_blocks() {
+        for (id, brightest_16x16_hex, expected_bg) in [
+            ("keytao.sky", "#8583A2", "#0D0B2470"),
+            ("keytao.leaves", "#878A62", "#0A130C70"),
+        ] {
+            let source = parse_built_in_theme(id, built_in_yaml(id).unwrap());
+            let resolved = resolve_theme_source(&source, EffectiveColorScheme::Dark);
+            let bar = &resolved.mobile["candidateBar"];
+            let bar_bg = crate::source::resolved_color(&bar["background"]).unwrap();
+            assert_eq!(
+                bar_bg,
+                crate::parse_color(expected_bg).unwrap(),
+                "{id} dark candidateBar.background"
+            );
+            let block = crate::parse_color(brightest_16x16_hex).unwrap();
+            let effective_bg = composite_over(bar_bg, block);
+            for field in ["foreground", "labelColor", "commentColor", "preeditForeground"] {
+                let ink = crate::source::resolved_color(&bar[field]).unwrap();
+                let ratio = crate::contrast_ratio(effective_bg, composite_over(ink, effective_bg));
+                assert!(
+                    ratio >= 4.5,
+                    "{id} dark candidateBar.{field} over {brightest_16x16_hex}: {ratio:.2} < 4.5"
+                );
+            }
+        }
+    }
 }

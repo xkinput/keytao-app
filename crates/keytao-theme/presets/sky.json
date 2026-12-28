@@ -407,7 +407,7 @@
     }
    },
    "candidateBar": {
-    "background": "transparent",
+    "background": "#0D0B2470",
     "itemBackground": "transparent",
     "foreground": "#FFFFFF",
     "labelColor": "#EDE8FF",
