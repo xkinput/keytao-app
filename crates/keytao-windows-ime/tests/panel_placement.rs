@@ -4,9 +4,10 @@ mod panel_placement;
 
 use panel_placement::{
     allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x, classify_tail_shift,
-    correction_strikethrough_rgba, effective_appkit_alpha, preedit_caret_rect,
-    should_animate_loading_sparkle, verify_tsf_read_utf16, word_rect_precedes_caret,
-    CaretMeasurementSource, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+    correction_strikethrough_rgba, decide_anchor_on_redraw, decide_key_passthrough_action,
+    effective_appkit_alpha, preedit_caret_rect, should_animate_loading_sparkle,
+    verify_tsf_read_utf16, word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
+    PassedThroughKeyAction, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
 };
 
 fn blend_over(bg: [u8; 3], fg: [u8; 4]) -> [u8; 3] {
@@ -101,10 +102,11 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
     assert!(!verify_tsf_read_utf16(true, 4, &other, &expected));
     assert!(!verify_tsf_read_utf16(true, 0, &[], &[]));
 
-    // Rule (b): synthetic Backspace fallback only allowed on NoHostText + same ctx/gen + known unmoved caret measured the same way.
+    // Rule (b): synthetic Backspace fallback only allowed on NoHostText + same ctx/focus_hwnd/gen + known unmoved caret measured the same way.
     let anchor = ShownCorrectionAnchor {
         context_raw: 0x1000,
         owner_hwnd: 0x2000,
+        focus_hwnd: 0x3000,
         input_generation: 7,
         caret: Some((CaretMeasurementSource::Probe, 220, 200, 224)),
     };
@@ -113,6 +115,35 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1000,
+        0x3000,
+        7,
+        same_caret,
+    ));
+    // Finding 7: different keyboard-focus child HWND (or unknown 0) -> blocked even at identical coordinates.
+    assert!(!allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(anchor),
+        0x1000,
+        0x3001,
+        7,
+        same_caret,
+    ));
+    assert!(!allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(anchor),
+        0x1000,
+        0,
+        7,
+        same_caret,
+    ));
+    assert!(!allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(ShownCorrectionAnchor {
+            focus_hwnd: 0,
+            ..anchor
+        }),
+        0x1000,
+        0,
         7,
         same_caret,
     ));
@@ -121,6 +152,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::Aborted,
         Some(anchor),
         0x1000,
+        0x3000,
         7,
         same_caret,
     ));
@@ -128,6 +160,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::Replaced,
         Some(anchor),
         0x1000,
+        0x3000,
         7,
         same_caret,
     ));
@@ -136,6 +169,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1000,
+        0x3000,
         7,
         Some((CaretMeasurementSource::Probe, 221, 200, 224)),
     ));
@@ -144,6 +178,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1000,
+        0x3000,
         7,
         Some((CaretMeasurementSource::System, 220, 200, 224)),
     ));
@@ -152,6 +187,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1000,
+        0x3000,
         7,
         None,
     ));
@@ -162,6 +198,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
             ..anchor
         }),
         0x1000,
+        0x3000,
         7,
         same_caret,
     ));
@@ -170,6 +207,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         None,
         0x1000,
+        0x3000,
         7,
         same_caret,
     ));
@@ -178,6 +216,7 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1001,
+        0x3000,
         7,
         same_caret,
     ));
@@ -185,7 +224,102 @@ fn correction_replacement_rules_a_and_b_enforce_strict_safety() {
         SurroundingReplaceOutcome::NoHostText,
         Some(anchor),
         0x1000,
+        0x3000,
         8,
         same_caret,
     ));
+}
+
+#[test]
+fn redraw_anchor_rule_writes_once_fills_missing_and_ends_on_moved_caret() {
+    let line1 = Some((CaretMeasurementSource::Probe, 220, 200, 224));
+    let line5 = Some((CaretMeasurementSource::Probe, 180, 320, 344));
+
+    // 1) First appearance writes anchor once.
+    let first = decide_anchor_on_redraw(None, true, true, 0x1000, 0x2000, 0x3000, 7, line1);
+    let anchor = match first {
+        AnchorRedrawDecision::Keep(a) => a,
+        other => panic!("expected Keep on first appearance, got {other:?}"),
+    };
+    assert_eq!(anchor.caret, line1);
+    assert_eq!(anchor.focus_hwnd, 0x3000);
+
+    // 2) Redraw at the same caret keeps the original anchor unchanged.
+    assert_eq!(
+        decide_anchor_on_redraw(Some(anchor), true, true, 0x1000, 0x2000, 0x3000, 7, line1),
+        AnchorRedrawDecision::Keep(anchor)
+    );
+
+    // 3) Finding 5: mouse click to Line 5 followed by arrow redraw NEVER overwrites anchor; it ends the correction.
+    assert_eq!(
+        decide_anchor_on_redraw(Some(anchor), true, true, 0x1000, 0x2000, 0x3000, 7, line5),
+        AnchorRedrawDecision::EndCorrection
+    );
+
+    // 4) Finding 7: redraw after focus moved to another child HWND ends the correction even at same coordinates.
+    assert_eq!(
+        decide_anchor_on_redraw(Some(anchor), true, true, 0x1000, 0x2000, 0x3001, 7, line1),
+        AnchorRedrawDecision::EndCorrection
+    );
+
+    // 5) Finding 6 (second half): initial TF_E_NOLAYOUT (caret == None) is filled once by first live caret in same generation.
+    let initial_none = match decide_anchor_on_redraw(None, true, true, 0x1000, 0x2000, 0x3000, 7, None)
+    {
+        AnchorRedrawDecision::Keep(a) => a,
+        other => panic!("expected Keep(None), got {other:?}"),
+    };
+    assert_eq!(initial_none.caret, None);
+    let filled = match decide_anchor_on_redraw(
+        Some(initial_none),
+        true,
+        true,
+        0x1000,
+        0x2000,
+        0x3000,
+        7,
+        line1,
+    ) {
+        AnchorRedrawDecision::Keep(a) => a,
+        other => panic!("expected Keep(filled), got {other:?}"),
+    };
+    assert_eq!(filled.caret, line1);
+    // Once filled, a subsequent moved caret ends the correction instead of overwriting.
+    assert_eq!(
+        decide_anchor_on_redraw(Some(filled), true, true, 0x1000, 0x2000, 0x3000, 7, line5),
+        AnchorRedrawDecision::EndCorrection
+    );
+
+    // 6) Redraw with no active correction or hidden card clears anchor.
+    assert_eq!(
+        decide_anchor_on_redraw(Some(anchor), false, true, 0x1000, 0x2000, 0x3000, 7, line1),
+        AnchorRedrawDecision::ClearAnchor
+    );
+    assert_eq!(
+        decide_anchor_on_redraw(Some(anchor), true, false, 0x1000, 0x2000, 0x3000, 7, line1),
+        AnchorRedrawDecision::ClearAnchor
+    );
+}
+
+#[test]
+fn key_passthrough_decision_ends_correction_only_for_real_declined_keys() {
+    // Non-synthetic, non-modifier key returned FALSE -> ends correction.
+    assert_eq!(
+        decide_key_passthrough_action(false, false, false),
+        PassedThroughKeyAction::EndCorrection
+    );
+    // Key eaten by IME -> keep.
+    assert_eq!(
+        decide_key_passthrough_action(true, false, false),
+        PassedThroughKeyAction::Keep
+    );
+    // KeyTao's own synthetic SendInput -> keep.
+    assert_eq!(
+        decide_key_passthrough_action(false, true, false),
+        PassedThroughKeyAction::Keep
+    );
+    // Lone modifier press (Shift/Ctrl/Alt/Win) -> keep.
+    assert_eq!(
+        decide_key_passthrough_action(false, false, true),
+        PassedThroughKeyAction::Keep
+    );
 }

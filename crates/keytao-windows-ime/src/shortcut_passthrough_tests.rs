@@ -672,3 +672,123 @@ fn ai_shortcuts_let_altgr_through_and_claim_only_configured_left_alt_chords() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn on_test_key_down_declined_keys_end_correction_and_keep_lone_modifiers() {
+    use crate::panel_placement::{CaretMeasurementSource, ShownCorrectionAnchor};
+    use windows::core::Interface;
+
+    std::thread::spawn(|| {
+        let keyboard = KeyboardStateGuard::save();
+        let calls = Calls::default();
+        let context: ITfContext = SpyContext {
+            calls,
+            allow_input: false,
+        }
+        .into();
+
+        let make_correction = || {
+            let mut ime = ImeState::empty();
+            ime.prediction = true;
+            ime.candidates.push(Candidate {
+                text: "格式文本".into(),
+                replace: Some("格试".into()),
+                replace_tail: Some("格试文本".into()),
+                ..Candidate::default()
+            });
+            ime
+        };
+        let make_loading = || {
+            let mut ime = ImeState::empty();
+            ime.prediction_loading = true;
+            ime
+        };
+        let seed_anchor = |state: &SharedState| {
+            let mut st = state.borrow_mut();
+            let gen = st.input_generation;
+            st.shown_correction_anchor = Some(ShownCorrectionAnchor {
+                context_raw: context.as_raw() as usize,
+                owner_hwnd: 0x2000,
+                focus_hwnd: 0x3000,
+                input_generation: gen,
+                caret: Some((CaretMeasurementSource::Probe, 220, 200, 224)),
+            });
+        };
+
+        // Ctrl+A, Ctrl+Z, Ctrl+V while correction card is shown -> OnTestKeyDown returns FALSE and ends correction.
+        for key in [VK_A, VK_Z, VK_V] {
+            keyboard.set(key, RIME_MOD_CONTROL);
+            let (state, sink) = state_and_sink(make_correction());
+            seed_anchor(&state);
+            let eaten = unsafe { sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0)) }
+                .unwrap()
+                .as_bool();
+            assert!(!eaten, "Ctrl+{} must pass through OnTestKeyDown", key.0);
+            assert_eq!(
+                state.borrow().shown_correction_anchor,
+                None,
+                "Ctrl+{} must drop shown_correction_anchor",
+                key.0
+            );
+            assert!(
+                state.borrow().ime_state.is_none(),
+                "Ctrl+{} must clear standalone correction state",
+                key.0
+            );
+        }
+
+        // Backspace and Left while idle/prediction_loading -> OnTestKeyDown returns FALSE and ends prediction/correction.
+        for key in [VK_BACK, VK_LEFT] {
+            keyboard.set(key, 0);
+            let (state, sink) = state_and_sink(make_loading());
+            seed_anchor(&state);
+            let eaten = unsafe { sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0)) }
+                .unwrap()
+                .as_bool();
+            assert!(!eaten, "vk {} must pass through OnTestKeyDown", key.0);
+            assert_eq!(
+                state.borrow().shown_correction_anchor,
+                None,
+                "vk {} must drop shown_correction_anchor",
+                key.0
+            );
+            assert!(
+                state.borrow().ime_state.is_none(),
+                "vk {} must clear standalone prediction_loading state",
+                key.0
+            );
+        }
+
+        // Lone modifiers (Ctrl, Shift, Alt, Win) return FALSE without ending the correction.
+        for (key, mods) in [
+            (VK_CONTROL, RIME_MOD_CONTROL),
+            (VK_SHIFT, RIME_MOD_SHIFT),
+            (VK_MENU, RIME_MOD_ALT),
+            (VK_LWIN, RIME_MOD_SUPER),
+        ] {
+            keyboard.set(key, mods);
+            let (state, sink) = state_and_sink(make_correction());
+            seed_anchor(&state);
+            let eaten = unsafe { sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0)) }
+                .unwrap()
+                .as_bool();
+            assert!(!eaten, "lone modifier {} must not be eaten", key.0);
+            assert!(
+                state.borrow().shown_correction_anchor.is_some(),
+                "lone modifier {} must preserve shown_correction_anchor",
+                key.0
+            );
+            assert!(
+                state
+                    .borrow()
+                    .ime_state
+                    .as_ref()
+                    .is_some_and(|s| s.prediction),
+                "lone modifier {} must preserve visible correction card",
+                key.0
+            );
+        }
+    })
+    .join()
+    .unwrap();
+}

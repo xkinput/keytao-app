@@ -197,11 +197,13 @@ pub enum CaretMeasurementSource {
 }
 
 /// Caret position recorded when a correction card was shown, together with the
-/// context and input generation active at that moment.
+/// context, keyboard-focus window (`GetGUIThreadInfo().hwndFocus`), and input
+/// generation active at that moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShownCorrectionAnchor {
     pub context_raw: usize,
     pub owner_hwnd: usize,
+    pub focus_hwnd: usize,
     pub input_generation: u64,
     pub caret: Option<(CaretMeasurementSource, i32, i32, i32)>,
 }
@@ -222,13 +224,15 @@ pub enum SurroundingReplaceOutcome {
 
 /// Rule (b) gate for `send_atomic_backspace_and_unicode`: allow synthetic
 /// Backspace + Unicode replacement only when the host gives no TSF text at all,
-/// the card was shown in this same context and input generation with a known
-/// live caret, and re-measuring the caret the same way right now produces the
-/// exact same `(x, top, bottom)` position. An unknown caret counts as moved.
+/// the card was shown in this same context, keyboard-focus window, and input
+/// generation with a known live caret, and re-measuring the caret the same way
+/// right now produces the exact same `(x, top, bottom)` position. An unknown
+/// caret or unknown focus window counts as moved.
 pub fn allows_no_text_fallback(
     outcome: SurroundingReplaceOutcome,
     shown: Option<ShownCorrectionAnchor>,
     current_context_raw: usize,
+    current_focus_hwnd: usize,
     current_input_generation: u64,
     current_caret: Option<(CaretMeasurementSource, i32, i32, i32)>,
 ) -> bool {
@@ -245,8 +249,120 @@ pub fn allows_no_text_fallback(
         return false;
     };
     shown.context_raw == current_context_raw
+        && shown.focus_hwnd != 0
+        && shown.focus_hwnd == current_focus_hwnd
         && shown.input_generation == current_input_generation
         && shown_caret == current_caret
+}
+
+/// Decision for a redraw or reposition update with respect to `shown_correction_anchor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorRedrawDecision {
+    /// No active correction card is shown; drop any stored anchor.
+    ClearAnchor,
+    /// Store or keep this anchor (first appearance, fill-in from `caret: None`
+    /// in the same `input_generation`, or unchanged caret on redraw/reposition).
+    Keep(ShownCorrectionAnchor),
+    /// A redraw or reposition measured a different live caret or focus window
+    /// than the established anchor: end the correction (hide card and clear context).
+    EndCorrection,
+}
+
+/// Pure rule ("redraw -> what happens to the anchor"):
+/// - Written once when no anchor exists yet; a redraw never overwrites an
+///   established anchor with a new position.
+/// - When the initial measurement had no position (`caret == None`), the first
+///   later live measurement in the same `context_raw` and `input_generation`
+///   fills it.
+/// - When a redraw or reposition measures a different live caret (or different
+///   keyboard-focus window) than an established anchor, return `EndCorrection`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_anchor_on_redraw(
+    existing: Option<ShownCorrectionAnchor>,
+    has_active_correction: bool,
+    card_shown: bool,
+    context_raw: usize,
+    owner_hwnd: usize,
+    focus_hwnd: usize,
+    input_generation: u64,
+    measured_caret: Option<(CaretMeasurementSource, i32, i32, i32)>,
+) -> AnchorRedrawDecision {
+    if !has_active_correction || !card_shown {
+        return AnchorRedrawDecision::ClearAnchor;
+    }
+    let Some(prev) = existing else {
+        return AnchorRedrawDecision::Keep(ShownCorrectionAnchor {
+            context_raw,
+            owner_hwnd,
+            focus_hwnd,
+            input_generation,
+            caret: measured_caret,
+        });
+    };
+    if prev.input_generation != input_generation || prev.context_raw != context_raw {
+        return AnchorRedrawDecision::Keep(ShownCorrectionAnchor {
+            context_raw,
+            owner_hwnd,
+            focus_hwnd,
+            input_generation,
+            caret: measured_caret,
+        });
+    }
+    if prev.focus_hwnd != 0 && focus_hwnd != 0 && prev.focus_hwnd != focus_hwnd {
+        return AnchorRedrawDecision::EndCorrection;
+    }
+    match (prev.caret, measured_caret) {
+        (None, Some(caret)) => AnchorRedrawDecision::Keep(ShownCorrectionAnchor {
+            caret: Some(caret),
+            focus_hwnd: if prev.focus_hwnd != 0 {
+                prev.focus_hwnd
+            } else {
+                focus_hwnd
+            },
+            owner_hwnd: if prev.owner_hwnd != 0 {
+                prev.owner_hwnd
+            } else {
+                owner_hwnd
+            },
+            ..prev
+        }),
+        (None, None) | (Some(_), None) => AnchorRedrawDecision::Keep(prev),
+        (Some(prev_caret), Some(now_caret)) => {
+            if prev_caret == now_caret
+                || (prev_caret.1 == now_caret.1
+                    && prev_caret.2 == now_caret.2
+                    && prev_caret.3 == now_caret.3)
+            {
+                AnchorRedrawDecision::Keep(prev)
+            } else {
+                AnchorRedrawDecision::EndCorrection
+            }
+        }
+    }
+}
+
+/// Pure decision ("key answer -> what happens to the correction") for
+/// `OnTestKeyDown` and `OnKeyDown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassedThroughKeyAction {
+    /// Key was eaten by the IME, is our own synthetic input, or is a lone
+    /// modifier press: leave active predictions/corrections untouched.
+    Keep,
+    /// Key returned FALSE and went to the application: notify core, drop the
+    /// anchor and pending accessible correction, and hide the card.
+    EndCorrection,
+}
+
+pub fn decide_key_passthrough_action(
+    eaten: bool,
+    is_synthetic: bool,
+    is_lone_modifier: bool,
+) -> PassedThroughKeyAction {
+    if eaten || is_synthetic || is_lone_modifier {
+        PassedThroughKeyAction::Keep
+    } else {
+        PassedThroughKeyAction::EndCorrection
+    }
 }
 
 /// True when `GetTextExt` of a wrong word precedes the caret either on the same

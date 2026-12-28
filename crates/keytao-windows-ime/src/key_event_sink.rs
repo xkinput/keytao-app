@@ -32,7 +32,7 @@ use windows::{
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
+            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_LWIN, VK_RWIN,
         },
         UI::TextServices::*,
         UI::WindowsAndMessaging::{
@@ -68,9 +68,10 @@ use crate::{
     panel_anchor::{start_panel_anchor, PanelAnchor},
     panel_placement::{
         allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x,
-        classify_tail_shift, correction_tail_matches, estimated_text_advance,
-        verify_tsf_read_utf16, word_rect_precedes_caret, CaretMeasurementSource,
-        ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+        classify_tail_shift, correction_tail_matches, decide_anchor_on_redraw,
+        decide_key_passthrough_action, estimated_text_advance, verify_tsf_read_utf16,
+        word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
+        PassedThroughKeyAction, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
     },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
@@ -417,10 +418,38 @@ pub(crate) struct PendingAccessibleCorrection {
     pub(crate) insert_text: String,
 }
 
-fn invalidate_correction_anchor(state: &SharedState) {
-    if let Ok(mut st) = state.try_borrow_mut() {
-        st.shown_correction_anchor = None;
+fn is_lone_modifier_vk(vk: u16, lparam: isize) -> bool {
+    modifier_tap_keysym(vk, lparam).is_some() || matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN)
+}
+
+/// Called in one place (the `OnTestKeyDown`/`OnKeyDown` wrapper) whenever a
+/// non-synthetic, non-lone-modifier key press returns `FALSE` to the host.
+/// Drops any shown correction anchor and pending accessible correction, clears
+/// standalone prediction/correction state, and hides the card.
+fn handle_key_left_to_application(state: &SharedState) {
+    let should_hide = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        let had_anchor = st.shown_correction_anchor.take().is_some();
         st.pending_accessible_correction = None;
+        let standalone_prediction = st.ime_state.as_ref().is_some_and(|ime| {
+            ime.preedit.is_empty() && (ime.prediction || ime.prediction_loading)
+        });
+        if standalone_prediction {
+            st.ime_state = None;
+            st.prediction_poll_ticks = 0;
+            st.prediction_context = None;
+        } else if let Some(ime) = st.ime_state.as_mut() {
+            if let Some(cloud_start) = ime.cloud_start.take() {
+                ime.candidates.truncate(cloud_start);
+            }
+            ime.prediction_loading = false;
+        }
+        standalone_prediction || had_anchor
+    };
+    if should_hide {
+        hide_candidate_window(state);
     }
 }
 
@@ -2037,6 +2066,47 @@ fn resolved_system_caret(owner_hwnd: HWND) -> Option<(CaretPosition, CaretSource
     Some((caret, CaretSource::System))
 }
 
+/// Current thread's keyboard-focus HWND (`GetGUIThreadInfo().hwndFocus`),
+/// or `0` when unavailable. Used by rule (b) so switching between child windows
+/// sharing a top-level root/context never reuses an earlier correction anchor.
+fn current_thread_focus_hwnd() -> usize {
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(GetCurrentThreadId(), &mut info).is_ok() {
+            info.hwndFocus.0 as usize
+        } else {
+            0
+        }
+    }
+}
+
+fn measured_live_caret(
+    probe: &CaretProbe,
+    resolved: Option<(CaretPosition, CaretSource)>,
+) -> Option<(CaretMeasurementSource, i32, i32, i32)> {
+    if let Some((x, y)) = probe.position {
+        Some((
+            CaretMeasurementSource::Probe,
+            x,
+            probe.line_top.unwrap_or(y),
+            y,
+        ))
+    } else {
+        match resolved {
+            Some((pos, CaretSource::System)) => {
+                Some((CaretMeasurementSource::System, pos.x, pos.top, pos.y))
+            }
+            Some((pos, CaretSource::Accessibility)) => {
+                Some((CaretMeasurementSource::Accessibility, pos.x, pos.top, pos.y))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Use a validated system caret when the host cannot report a text extent.
 fn system_caret(owner_hwnd: HWND) -> Option<CaretPosition> {
     let owner_hwnd = if owner_hwnd.0.is_null() {
@@ -2336,10 +2406,12 @@ fn execute_pending_accessible_correction(shared_state: &SharedState) -> bool {
             .unwrap_or(0);
         (active_ctx, st.input_generation)
     };
+    let current_focus = current_thread_focus_hwnd();
     if allows_no_text_fallback(
         SurroundingReplaceOutcome::NoHostText,
         Some(pending.shown),
         current_ctx,
+        current_focus,
         current_gen,
         current_caret,
     ) && send_atomic_backspace_and_unicode(pending.delete_chars, &pending.insert_text)
@@ -2430,6 +2502,35 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     if caret_source == Some(CaretSource::Probe) {
         crate::state::stop_caret_reprobe(shared_state);
     }
+    let has_correction = active_correction(&update.ime_state).is_some();
+    let live_caret = measured_live_caret(&update.caret, caret);
+    let focus_hwnd = current_thread_focus_hwnd();
+    if has_correction {
+        let existing = shared_state.borrow().shown_correction_anchor;
+        if existing.is_some() {
+            match decide_anchor_on_redraw(
+                existing,
+                true,
+                true,
+                update.context.as_raw() as usize,
+                update.caret.owner_hwnd.0 as usize,
+                focus_hwnd,
+                update.input_generation,
+                live_caret,
+            ) {
+                AnchorRedrawDecision::EndCorrection => {
+                    clear_stale_correction_session(shared_state);
+                    return;
+                }
+                AnchorRedrawDecision::Keep(anchor) => {
+                    shared_state.borrow_mut().shown_correction_anchor = Some(anchor);
+                }
+                AnchorRedrawDecision::ClearAnchor => {
+                    shared_state.borrow_mut().shown_correction_anchor = None;
+                }
+            }
+        }
+    }
     if update.reposition_only
         && !update.show_mode_hint
         && shared_state.borrow().deployment_hint.is_none()
@@ -2464,35 +2565,31 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         }
         return;
     }
-    if !update.reposition_only && window_update_is_current(shared_state, &update, generation) {
-        let live_caret = if let Some((x, y)) = update.caret.position {
-            Some((
-                CaretMeasurementSource::Probe,
-                x,
-                update.caret.line_top.unwrap_or(y),
-                y,
-            ))
-        } else {
-            match caret {
-                Some((pos, CaretSource::System)) => {
-                    Some((CaretMeasurementSource::System, pos.x, pos.top, pos.y))
-                }
-                Some((pos, CaretSource::Accessibility)) => {
-                    Some((CaretMeasurementSource::Accessibility, pos.x, pos.top, pos.y))
-                }
-                _ => None,
-            }
+    if window_update_is_current(shared_state, &update, generation) {
+        let (existing, card_shown) = {
+            let st = shared_state.borrow();
+            (st.shown_correction_anchor, st.last_shown_caret.is_some())
         };
-        let mut st = shared_state.borrow_mut();
-        if active_correction(&update.ime_state).is_some() && st.last_shown_caret.is_some() {
-            st.shown_correction_anchor = Some(ShownCorrectionAnchor {
-                context_raw: update.context.as_raw() as usize,
-                owner_hwnd: update.caret.owner_hwnd.0 as usize,
-                input_generation: update.input_generation,
-                caret: live_caret,
-            });
-        } else {
-            st.shown_correction_anchor = None;
+        match decide_anchor_on_redraw(
+            existing,
+            has_correction,
+            card_shown,
+            update.context.as_raw() as usize,
+            update.caret.owner_hwnd.0 as usize,
+            focus_hwnd,
+            update.input_generation,
+            live_caret,
+        ) {
+            AnchorRedrawDecision::ClearAnchor => {
+                shared_state.borrow_mut().shown_correction_anchor = None;
+            }
+            AnchorRedrawDecision::Keep(anchor) => {
+                shared_state.borrow_mut().shown_correction_anchor = Some(anchor);
+            }
+            AnchorRedrawDecision::EndCorrection => {
+                clear_stale_correction_session(shared_state);
+                return;
+            }
         }
     }
     // If the host just denied our candidate window via BeginUIElement(pbShow=FALSE)
@@ -2666,6 +2763,36 @@ fn apply_ime_state(
                 crate::state::request_panel_anchor_end(&state_arc_for_session, anchor, client_id);
             }
         }
+        // Measure the live TSF caret BEFORE ending `panel_anchor` so hosts that
+        // only expose `GetTextExt` during an active composition report the same
+        // live caret they reported when the correction card was shown.
+        let pre_finish_probe_caret = if committed.is_some()
+            && ime_state_clone.delete_before > 0
+            && composition.is_none()
+            && state_arc_for_session
+                .borrow()
+                .shown_correction_anchor
+                .and_then(|a| a.caret)
+                .is_some_and(|(src, _, _, _)| src == CaretMeasurementSource::Probe)
+        {
+            let live_probe = probe_caret(
+                ec,
+                ctx,
+                panel_anchor.as_ref().and_then(PanelAnchor::composition),
+                &ImeState::empty(),
+                false,
+            );
+            live_probe.position.map(|(x, y)| {
+                (
+                    CaretMeasurementSource::Probe,
+                    x,
+                    live_probe.line_top.unwrap_or(y),
+                    y,
+                )
+            })
+        } else {
+            None
+        };
         // Anchors own no text. End them before the original selection-based
         // commit/inline path, and never run the preedit range-clearing helper.
         if plan.target != CompositionTarget::None
@@ -2752,27 +2879,15 @@ fn apply_ime_state(
                                         anchor.caret.map(|(source, _, _, _)| (anchor, source))
                                     }) {
                                         Some((anchor, CaretMeasurementSource::Probe)) => {
-                                            let live_probe = probe_caret(
-                                                ec,
-                                                ctx,
-                                                None,
-                                                &ImeState::empty(),
-                                                false,
-                                            );
-                                            let current_caret = live_probe.position.map(|(x, y)| {
-                                                (
-                                                    CaretMeasurementSource::Probe,
-                                                    x,
-                                                    live_probe.line_top.unwrap_or(y),
-                                                    y,
-                                                )
-                                            });
+                                            let current_caret = pre_finish_probe_caret;
                                             let current_gen =
                                                 state_arc_for_session.borrow().input_generation;
+                                            let current_focus = current_thread_focus_hwnd();
                                             if allows_no_text_fallback(
                                                 outcome,
                                                 Some(anchor),
                                                 context_raw,
+                                                current_focus,
                                                 current_gen,
                                                 current_caret,
                                             ) && send_atomic_backspace_and_unicode(
@@ -2804,10 +2919,12 @@ fn apply_ime_state(
                                                     });
                                             let current_gen =
                                                 state_arc_for_session.borrow().input_generation;
+                                            let current_focus = current_thread_focus_hwnd();
                                             if allows_no_text_fallback(
                                                 outcome,
                                                 Some(anchor),
                                                 context_raw,
+                                                current_focus,
                                                 current_gen,
                                                 current_caret,
                                             ) && send_atomic_backspace_and_unicode(
@@ -4235,6 +4352,443 @@ impl KeyEventSink {
     }
 }
 
+impl KeyEventSink_Impl {
+    fn finish_key_press_callback(
+        &self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        eaten: bool,
+    ) -> Result<BOOL> {
+        let is_synthetic =
+            unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG;
+        let vk = (wparam.0 & 0xFFFF) as u16;
+        let is_lone_modifier = is_lone_modifier_vk(vk, lparam.0);
+        if decide_key_passthrough_action(eaten, is_synthetic, is_lone_modifier)
+            == PassedThroughKeyAction::EndCorrection
+        {
+            if let Some(state) = upgrade_state(&self.state) {
+                handle_key_left_to_application(&state);
+            }
+        }
+        Ok(BOOL::from(eaten))
+    }
+
+    fn test_key_down_inner(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<bool> {
+        let Some(state) = upgrade_state(&self.state) else {
+            return Ok(false);
+        };
+        if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+            return Ok(false);
+        }
+        let input_generation = state.borrow().input_generation;
+        if input_engine_paused(&state) {
+            self.ai_tracker.borrow_mut().clear(input_generation);
+            return Ok(false);
+        }
+        let vk = (wparam.0 & 0xFFFF) as u16;
+        let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
+        let mods = current_mod_mask();
+        state.borrow_mut().claimed_key = None;
+        // Intervening application shortcuts may never reach OnKeyDown.
+        let modifier = modifier_tap_keysym(vk, lparam.0);
+        let swallowed_repeat = if modifier.is_none() {
+            state.borrow_mut().modifier_tap_press = None;
+            self.ai_tracker
+                .borrow_mut()
+                .begin_test_key_down(input_generation, physical_key, lparam.0)
+        } else {
+            false
+        };
+        poll_pending_key_state(&state);
+        if let Some(keysym) = modifier {
+            record_modifier_press(&state, keysym, lparam.0, mods);
+            return Ok(false);
+        }
+        let (composing, schema_shortcut, ai_shortcut) = {
+            let st = state.borrow();
+            let ime_state = st.ime_state.as_ref();
+            (
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+            )
+        };
+        if !swallowed_repeat
+            && schema_shortcut.is_none()
+            && ai_shortcut.is_none()
+            && is_application_shortcut(vk, mods, composing)
+        {
+            return Ok(false);
+        }
+        prime_theme_resolver();
+        poll_engine_builds(&state);
+        let (composing, schema_shortcut, ai_shortcut, chord_key) = {
+            let st = state.borrow();
+            let ime_state = st.ime_state.as_ref();
+            (
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                ime_state
+                    .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
+            )
+        };
+        if !swallowed_repeat
+            && schema_shortcut.is_none()
+            && ai_shortcut.is_none()
+            && !chord_key
+            && !should_eat_key(vk, composing, mods)
+        {
+            if !composing
+                && unsafe { GetMessageExtraInfo().0 as usize } != KEYTAO_SYNTHETIC_INPUT_TAG
+            {
+                dismiss_idle_prediction_loading(&state);
+            }
+            return Ok(false);
+        }
+        if input_is_blocked(&state, pic) {
+            // The host may have revoked the keyboard while a composition was up
+            // and `OnKeyDown` will not run to clean it away.
+            self.ai_tracker
+                .borrow_mut()
+                .clear(state.borrow().input_generation);
+            clear_input_for_blocked_context(&state);
+            return Ok(false);
+        }
+        if !crate::state::deployment_key_pressed(&state, pic) {
+            return Ok(false);
+        }
+        let (engine_ready, reload_needed, visible, schema_shortcut, ai_shortcut, chord_key, ascii_mode) = {
+            let mut st = state.borrow_mut();
+            let reload_needed = st.reload_needed_cached();
+            let ime_state = st.ime_state.as_ref();
+            (
+                st.engine_ready(),
+                reload_needed,
+                ime_state.is_some_and(has_visible_state),
+                ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                ime_state
+                    .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
+                ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
+            )
+        };
+        let claimed_ai_action = ai_shortcut.and_then(|hit| hit.action).map(encode_ai_action);
+        if claimed_ai_action.is_some() || swallowed_repeat {
+            if !engine_ready {
+                start_engine_warmup(&state);
+            }
+            if reload_needed {
+                start_reload_if_needed(&state);
+            }
+            let generation = state.borrow().input_generation;
+            state.borrow_mut().claimed_key = Some((vk, lparam.0));
+            self.ai_tracker.borrow_mut().claim_ai_key(
+                generation,
+                ClaimedAiKey {
+                    physical_key,
+                    lparam: lparam.0,
+                    action: claimed_ai_action,
+                },
+            );
+            return Ok(true);
+        }
+        let is_composing = visible || deferred_input_pending(&state, pic);
+        let ascii_rejects = schema_shortcut.is_none()
+            && ai_shortcut.is_none()
+            && !is_composing
+            && ascii_mode
+            && ascii_mode_rejects_key(vk, mods);
+        if ascii_rejects {
+            return Ok(false);
+        }
+        if !engine_ready || reload_needed {
+            if !engine_ready {
+                start_engine_warmup(&state);
+            }
+            if reload_needed {
+                start_reload_if_needed(&state);
+            }
+            crate::state::refresh_deployment_hint(&state);
+            let eat = !is_caps_lock_vk(vk)
+                && state.borrow_mut().deferred_keys.can_queue(Instant::now());
+            state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
+            return Ok(eat);
+        }
+        let eat = schema_shortcut.is_some()
+            || ai_shortcut.is_some()
+            || chord_key
+            || should_eat_key(vk, is_composing, mods);
+        state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
+        append_key_diagnostic!(
+            "OnTestKeyDown ready={engine_ready} reload={reload_needed} composing={is_composing} eat={eat}"
+        );
+        Ok(eat)
+    }
+
+    fn key_down_inner(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        key_started: Option<Instant>,
+    ) -> Result<bool> {
+        let Some(state) = upgrade_state(&self.state) else {
+            return Ok(false);
+        };
+        if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
+            return Ok(false);
+        }
+        let gen = state.borrow().input_generation;
+        if input_engine_paused(&state) {
+            self.ai_tracker.borrow_mut().clear(gen);
+            return Ok(false);
+        }
+        let vk = (wparam.0 & 0xFFFF) as u16;
+        let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
+        let is_repeat = PhysicalKey::is_repeat(lparam.0);
+        let mods = current_mod_mask();
+        let claimed = state.borrow_mut().claimed_key.take() == Some((vk, lparam.0));
+        let modifier = modifier_tap_keysym(vk, lparam.0);
+        let claimed_ai = if modifier.is_none() {
+            state.borrow_mut().modifier_tap_press = None;
+            self.ai_tracker
+                .borrow_mut()
+                .begin_key_down(gen, physical_key, lparam.0)
+        } else {
+            None
+        };
+        poll_pending_key_state(&state);
+        if let Some(keysym) = modifier {
+            record_modifier_press(&state, keysym, lparam.0, mods);
+            return Ok(false);
+        }
+        // Some hosts call OnKeyDown without OnTestKeyDown. Apply the same
+        // shortcut policy before context inspection, warmup, or Enter's
+        // modifier-free process_enter path.
+        let (composing, schema_shortcut, ai_shortcut) = {
+            let st = state.borrow();
+            let ime_state = st.ime_state.as_ref();
+            (
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+            )
+        };
+        let shortcut_hit = schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
+        if !claimed
+            && claimed_ai.is_none()
+            && shortcut_hit.is_none()
+            && is_application_shortcut(vk, mods, composing)
+        {
+            return Ok(false);
+        }
+        poll_engine_builds(&state);
+        let (schema_shortcut, ai_shortcut, composing, ascii_mode) = {
+            let st = state.borrow();
+            let ime_state = st.ime_state.as_ref();
+            (
+                ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
+                ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
+                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
+            )
+        };
+        let schema_shortcut =
+            schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
+        if !claimed
+            && claimed_ai.is_none()
+            && schema_shortcut.is_none()
+            && !composing
+            && ascii_mode
+            && ascii_mode_rejects_key(vk, mods)
+        {
+            return Ok(false);
+        }
+        if !claimed
+            && claimed_ai.is_none()
+            && schema_shortcut.is_none()
+            && !should_eat_key(vk, composing, mods)
+            && !state
+                .borrow()
+                .ime_state
+                .as_ref()
+                .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some())
+        {
+            return Ok(false);
+        }
+        let context = pic.ok_or(windows::core::Error::from(E_INVALIDARG))?.clone();
+
+        if input_is_blocked(&state, Some(&context)) {
+            self.ai_tracker
+                .borrow_mut()
+                .clear(state.borrow().input_generation);
+            reset_input_for_focus_change(&state);
+            return Ok(false);
+        }
+        if !crate::state::deployment_key_pressed(&state, Some(&context)) {
+            return Ok(false);
+        }
+
+        // A key OnTestKeyDown already claimed for an AI action (or a repeat
+        // of an already swallowed AI key) never enters the engine or the
+        // deferred queue: it launches the claimed action directly and leaves
+        // composition untouched even if settings reloaded in between.
+        if let Some(claimed) = claimed_ai {
+            let gen = state.borrow().input_generation;
+            if let Some(action_code) = self
+                .ai_tracker
+                .borrow_mut()
+                .consume_claimed_key_down(gen, claimed, lparam.0)
+            {
+                if let Some(action) = decode_ai_action(action_code) {
+                    let _ = crate::app_actions::launch_action(action.into());
+                }
+            }
+            return Ok(true);
+        }
+
+        let Some((keysym, mods)) = schema_shortcut.or_else(|| {
+            vk_to_keysym(vk, lparam.0, mods).map(|key| (key, rime_mod_mask_for_vk(vk, mods)))
+        }) else {
+            return Ok(false);
+        };
+        let dispatch_mods = if ai_shortcut.is_some() && is_repeat {
+            mods | keytao_core::RIME_REPEAT_MASK
+        } else {
+            mods
+        };
+        let key = DeferredKey {
+            keysym,
+            mods: dispatch_mods,
+            enter: schema_shortcut.is_none() && is_enter_vk(vk),
+            modifier_tap: false,
+            is_repeat,
+        };
+        if deferred_input_pending(&state, Some(&context)) {
+            let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
+            if consumed && ai_shortcut.is_some() {
+                let gen = state.borrow().input_generation;
+                self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+            }
+            flush_deferred_keys(&state);
+            return Ok(consumed);
+        }
+
+        let prepared_engine = {
+            let mut st = state.borrow_mut();
+            st.modifier_tap_press = None;
+            st.key_context = Some(context.clone());
+            drop(st);
+            prepare_engine_for_key(&context, &state, KeyEventSource::OnKeyDown)?
+        };
+        let client_id = match prepared_engine {
+            Some(client_id) => client_id,
+            None => {
+                let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
+                if consumed && ai_shortcut.is_some() {
+                    let gen = state.borrow().input_generation;
+                    self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+                }
+                return Ok(consumed);
+            }
+        };
+
+        let before_state = cached_ime_state(&state).unwrap_or_else(ImeState::empty);
+
+        if !claimed
+            && schema_shortcut.is_none()
+            && should_bypass_empty_composition(vk, mods, &before_state)
+            && chord_keysym_for_vk(vk, lparam.0, mods, &before_state).is_none()
+        {
+            hide_candidate_window(&state);
+            return Ok(false);
+        }
+
+        let mods = key.mods;
+        // Enter has exactly one meaning across all platforms: hand XK_Return to
+        // Rime and let core fall back to committing the raw input (D5).
+        let result = process_deferred_key(&state, key, &before_state);
+        let mut result = match result {
+            Some(r) => r,
+            None => {
+                let already_written =
+                    runtime_session(&state).is_some_and(|session| session.consume_failed_key());
+                let consumed =
+                    !is_caps_lock_vk(vk) && defer_key(&state, &context, key, already_written);
+                if consumed && ai_shortcut.is_some() {
+                    let gen = state.borrow().input_generation;
+                    self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+                }
+                append_key_diagnostic!("OnKeyDown result=false eat={consumed}");
+                // Another text service in this host may be deploying a
+                // new public snapshot. Core declines without waiting for
+                // its reload lock; do not leave obsolete candidates up.
+                hide_candidate_window(&state);
+                crate::state::refresh_deployment_hint(&state);
+                return Ok(consumed);
+            }
+        };
+        state.borrow_mut().deferred_keys.reset();
+        state.borrow_mut().deployment_loaded_cached();
+        let ai_action = result.state.ai_action;
+        let ai_hit = ai_action.is_some()
+            || (result.accepted
+                && is_repeat
+                && key_policy::is_configured_ai_shortcut(keysym, key.mods, &result.state));
+        if ai_hit {
+            let gen = state.borrow().input_generation;
+            self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+            if !is_repeat {
+                if let Some(action) = ai_action {
+                    let _ = crate::app_actions::launch_action(action.into());
+                }
+            }
+            return Ok(true);
+        }
+        complete_unhandled_key(keysym, mods, &mut result);
+        let ime_state = result.state;
+
+        let processed =
+            should_consume_processed_state(result.accepted, &before_state, &ime_state);
+        // Apply Caps Lock's commit/mode change while preserving its native toggle.
+        let consumed = processed && !is_caps_lock_vk(vk);
+        append_key_diagnostic!(
+            "OnKeyDown accepted={} consumed={} preedit_len={} candidates={} commit={}",
+            result.accepted,
+            consumed,
+            ime_state.preedit.chars().count(),
+            ime_state.candidates.len(),
+            has_commit(&ime_state),
+        );
+
+        if !should_apply_processed_state(processed, &before_state, &ime_state) {
+            return Ok(false);
+        }
+
+        if apply_ime_state(
+            &context,
+            client_id,
+            &state,
+            ime_state,
+            true,
+            false,
+            key_started,
+        )
+        .is_err()
+        {
+            return Ok(consumed);
+        }
+
+        Ok(consumed)
+    }
+}
+
 impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
         guard(|| {
@@ -4261,156 +4815,8 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
         lparam: LPARAM,
     ) -> Result<BOOL> {
         guard(|| {
-            let Some(state) = upgrade_state(&self.state) else {
-                return Ok(BOOL::from(false));
-            };
-            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
-                return Ok(BOOL::from(false));
-            }
-            let input_generation = state.borrow().input_generation;
-            if input_engine_paused(&state) {
-                self.ai_tracker.borrow_mut().clear(input_generation);
-                return Ok(BOOL::from(false));
-            }
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
-            let mods = current_mod_mask();
-            state.borrow_mut().claimed_key = None;
-            // Intervening application shortcuts may never reach OnKeyDown.
-            let modifier = modifier_tap_keysym(vk, lparam.0);
-            let swallowed_repeat = if modifier.is_none() {
-                state.borrow_mut().modifier_tap_press = None;
-                self.ai_tracker
-                    .borrow_mut()
-                    .begin_test_key_down(input_generation, physical_key, lparam.0)
-            } else {
-                false
-            };
-            poll_pending_key_state(&state);
-            if let Some(keysym) = modifier {
-                record_modifier_press(&state, keysym, lparam.0, mods);
-                return Ok(BOOL::from(false));
-            }
-            let (composing, schema_shortcut, ai_shortcut) = {
-                let st = state.borrow();
-                let ime_state = st.ime_state.as_ref();
-                (
-                    ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
-                )
-            };
-            if !swallowed_repeat
-                && schema_shortcut.is_none()
-                && ai_shortcut.is_none()
-                && is_application_shortcut(vk, mods, composing)
-            {
-                return Ok(BOOL::from(false));
-            }
-            prime_theme_resolver();
-            poll_engine_builds(&state);
-            let (composing, schema_shortcut, ai_shortcut, chord_key) = {
-                let st = state.borrow();
-                let ime_state = st.ime_state.as_ref();
-                (
-                    ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
-                    ime_state
-                        .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
-                )
-            };
-            if !swallowed_repeat
-                && schema_shortcut.is_none()
-                && ai_shortcut.is_none()
-                && !chord_key
-                && !should_eat_key(vk, composing, mods)
-            {
-                if !composing
-                    && unsafe { GetMessageExtraInfo().0 as usize } != KEYTAO_SYNTHETIC_INPUT_TAG
-                {
-                    dismiss_idle_prediction_loading(&state);
-                }
-                return Ok(BOOL::from(false));
-            }
-            if input_is_blocked(&state, pic) {
-                // The host may have revoked the keyboard while a composition was up
-                // and `OnKeyDown` will not run to clean it away.
-                self.ai_tracker
-                    .borrow_mut()
-                    .clear(state.borrow().input_generation);
-                clear_input_for_blocked_context(&state);
-                return Ok(BOOL::from(false));
-            }
-            if !crate::state::deployment_key_pressed(&state, pic) {
-                return Ok(BOOL::from(false));
-            }
-            let (engine_ready, reload_needed, visible, schema_shortcut, ai_shortcut, chord_key, ascii_mode) = {
-                let mut st = state.borrow_mut();
-                let reload_needed = st.reload_needed_cached();
-                let ime_state = st.ime_state.as_ref();
-                (
-                    st.engine_ready(),
-                    reload_needed,
-                    ime_state.is_some_and(has_visible_state),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
-                    ime_state
-                        .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
-                    ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
-                )
-            };
-            let claimed_ai_action = ai_shortcut.and_then(|hit| hit.action).map(encode_ai_action);
-            if claimed_ai_action.is_some() || swallowed_repeat {
-                if !engine_ready {
-                    start_engine_warmup(&state);
-                }
-                if reload_needed {
-                    start_reload_if_needed(&state);
-                }
-                let generation = state.borrow().input_generation;
-                state.borrow_mut().claimed_key = Some((vk, lparam.0));
-                self.ai_tracker.borrow_mut().claim_ai_key(
-                    generation,
-                    ClaimedAiKey {
-                        physical_key,
-                        lparam: lparam.0,
-                        action: claimed_ai_action,
-                    },
-                );
-                return Ok(BOOL::from(true));
-            }
-            let is_composing = visible || deferred_input_pending(&state, pic);
-            let ascii_rejects = schema_shortcut.is_none()
-                && ai_shortcut.is_none()
-                && !is_composing
-                && ascii_mode
-                && ascii_mode_rejects_key(vk, mods);
-            if ascii_rejects {
-                return Ok(BOOL::from(false));
-            }
-            if !engine_ready || reload_needed {
-                if !engine_ready {
-                    start_engine_warmup(&state);
-                }
-                if reload_needed {
-                    start_reload_if_needed(&state);
-                }
-                crate::state::refresh_deployment_hint(&state);
-                let eat = !is_caps_lock_vk(vk)
-                    && state.borrow_mut().deferred_keys.can_queue(Instant::now());
-                state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
-                return Ok(BOOL::from(eat));
-            }
-            let eat = schema_shortcut.is_some()
-                || ai_shortcut.is_some()
-                || chord_key
-                || should_eat_key(vk, is_composing, mods);
-            state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
-            append_key_diagnostic!(
-                "OnTestKeyDown ready={engine_ready} reload={reload_needed} composing={is_composing} eat={eat}"
-            );
-            Ok(BOOL::from(eat))
+            let eaten = self.test_key_down_inner(pic, wparam, lparam).unwrap_or(false);
+            self.finish_key_press_callback(wparam, lparam, eaten)
         })
         .or(Ok(BOOL::from(false)))
     }
@@ -4493,259 +4899,10 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
     fn OnKeyDown(&self, pic: Option<&ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         let key_started = runtime_log::enabled(Level::Info).then(Instant::now);
         guard(|| {
-            let Some(state) = upgrade_state(&self.state) else {
-                return Ok(BOOL::from(false));
-            };
-            if unsafe { GetMessageExtraInfo().0 as usize } == KEYTAO_SYNTHETIC_INPUT_TAG {
-                return Ok(BOOL::from(false));
-            }
-            let gen = state.borrow().input_generation;
-            if input_engine_paused(&state) {
-                self.ai_tracker.borrow_mut().clear(gen);
-                return Ok(BOOL::from(false));
-            }
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
-            let is_repeat = PhysicalKey::is_repeat(lparam.0);
-            let mods = current_mod_mask();
-            let claimed = state.borrow_mut().claimed_key.take() == Some((vk, lparam.0));
-            let modifier = modifier_tap_keysym(vk, lparam.0);
-            let claimed_ai = if modifier.is_none() {
-                state.borrow_mut().modifier_tap_press = None;
-                self.ai_tracker
-                    .borrow_mut()
-                    .begin_key_down(gen, physical_key, lparam.0)
-            } else {
-                None
-            };
-            poll_pending_key_state(&state);
-            if let Some(keysym) = modifier {
-                record_modifier_press(&state, keysym, lparam.0, mods);
-                return Ok(BOOL::from(false));
-            }
-            // Some hosts call OnKeyDown without OnTestKeyDown. Apply the same
-            // shortcut policy before context inspection, warmup, or Enter's
-            // modifier-free process_enter path.
-            let (composing, schema_shortcut, ai_shortcut) = {
-                let st = state.borrow();
-                let ime_state = st.ime_state.as_ref();
-                (
-                    ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
-                )
-            };
-            let shortcut_hit = schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
-            if !claimed
-                && claimed_ai.is_none()
-                && shortcut_hit.is_none()
-                && is_application_shortcut(vk, mods, composing)
-            {
-                invalidate_correction_anchor(&state);
-                return Ok(BOOL::from(false));
-            }
-            poll_engine_builds(&state);
-            let (schema_shortcut, ai_shortcut, composing, ascii_mode) = {
-                let st = state.borrow();
-                let ime_state = st.ime_state.as_ref();
-                (
-                    ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
-                    ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
-                    ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
-                    ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
-                )
-            };
-            let schema_shortcut =
-                schema_shortcut.or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)));
-            if !claimed
-                && claimed_ai.is_none()
-                && schema_shortcut.is_none()
-                && !composing
-                && ascii_mode
-                && ascii_mode_rejects_key(vk, mods)
-            {
-                invalidate_correction_anchor(&state);
-                return Ok(BOOL::from(false));
-            }
-            if !claimed
-                && claimed_ai.is_none()
-                && schema_shortcut.is_none()
-                && !should_eat_key(vk, composing, mods)
-                && !state
-                    .borrow()
-                    .ime_state
-                    .as_ref()
-                    .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some())
-            {
-                invalidate_correction_anchor(&state);
-                return Ok(BOOL::from(false));
-            }
-            let context = pic.ok_or(windows::core::Error::from(E_INVALIDARG))?.clone();
-
-            if input_is_blocked(&state, Some(&context)) {
-                self.ai_tracker
-                    .borrow_mut()
-                    .clear(state.borrow().input_generation);
-                reset_input_for_focus_change(&state);
-                return Ok(BOOL::from(false));
-            }
-            if !crate::state::deployment_key_pressed(&state, Some(&context)) {
-                return Ok(BOOL::from(false));
-            }
-
-            // A key OnTestKeyDown already claimed for an AI action (or a repeat
-            // of an already swallowed AI key) never enters the engine or the
-            // deferred queue: it launches the claimed action directly and leaves
-            // composition untouched even if settings reloaded in between.
-            if let Some(claimed) = claimed_ai {
-                let gen = state.borrow().input_generation;
-                if let Some(action_code) = self
-                    .ai_tracker
-                    .borrow_mut()
-                    .consume_claimed_key_down(gen, claimed, lparam.0)
-                {
-                    if let Some(action) = decode_ai_action(action_code) {
-                        let _ = crate::app_actions::launch_action(action.into());
-                    }
-                }
-                return Ok(BOOL::from(true));
-            }
-
-            let Some((keysym, mods)) = schema_shortcut.or_else(|| {
-                vk_to_keysym(vk, lparam.0, mods).map(|key| (key, rime_mod_mask_for_vk(vk, mods)))
-            }) else {
-                return Ok(BOOL::from(false));
-            };
-            let dispatch_mods = if ai_shortcut.is_some() && is_repeat {
-                mods | keytao_core::RIME_REPEAT_MASK
-            } else {
-                mods
-            };
-            let key = DeferredKey {
-                keysym,
-                mods: dispatch_mods,
-                enter: schema_shortcut.is_none() && is_enter_vk(vk),
-                modifier_tap: false,
-                is_repeat,
-            };
-            if deferred_input_pending(&state, Some(&context)) {
-                let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
-                if consumed && ai_shortcut.is_some() {
-                    let gen = state.borrow().input_generation;
-                    self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
-                }
-                flush_deferred_keys(&state);
-                return Ok(BOOL::from(consumed));
-            }
-
-            let prepared_engine = {
-                let mut st = state.borrow_mut();
-                st.modifier_tap_press = None;
-                st.key_context = Some(context.clone());
-                drop(st);
-                prepare_engine_for_key(&context, &state, KeyEventSource::OnKeyDown)?
-            };
-            let client_id = match prepared_engine {
-                Some(client_id) => client_id,
-                None => {
-                    let consumed = !is_caps_lock_vk(vk) && defer_key(&state, &context, key, false);
-                    if consumed && ai_shortcut.is_some() {
-                        let gen = state.borrow().input_generation;
-                        self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
-                    }
-                    return Ok(BOOL::from(consumed));
-                }
-            };
-
-            let before_state = cached_ime_state(&state).unwrap_or_else(ImeState::empty);
-
-            if !claimed
-                && schema_shortcut.is_none()
-                && should_bypass_empty_composition(vk, mods, &before_state)
-                && chord_keysym_for_vk(vk, lparam.0, mods, &before_state).is_none()
-            {
-                invalidate_correction_anchor(&state);
-                hide_candidate_window(&state);
-                return Ok(BOOL::from(false));
-            }
-
-            let mods = key.mods;
-            // Enter has exactly one meaning across all platforms: hand XK_Return to
-            // Rime and let core fall back to committing the raw input (D5).
-            let result = process_deferred_key(&state, key, &before_state);
-            let mut result = match result {
-                Some(r) => r,
-                None => {
-                    let already_written =
-                        runtime_session(&state).is_some_and(|session| session.consume_failed_key());
-                    let consumed =
-                        !is_caps_lock_vk(vk) && defer_key(&state, &context, key, already_written);
-                    if consumed && ai_shortcut.is_some() {
-                        let gen = state.borrow().input_generation;
-                        self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
-                    }
-                    append_key_diagnostic!("OnKeyDown result=false eat={consumed}");
-                    // Another text service in this host may be deploying a
-                    // new public snapshot. Core declines without waiting for
-                    // its reload lock; do not leave obsolete candidates up.
-                    hide_candidate_window(&state);
-                    crate::state::refresh_deployment_hint(&state);
-                    return Ok(BOOL::from(consumed));
-                }
-            };
-            state.borrow_mut().deferred_keys.reset();
-            state.borrow_mut().deployment_loaded_cached();
-            let ai_action = result.state.ai_action;
-            let ai_hit = ai_action.is_some()
-                || (result.accepted
-                    && is_repeat
-                    && key_policy::is_configured_ai_shortcut(keysym, key.mods, &result.state));
-            if ai_hit {
-                let gen = state.borrow().input_generation;
-                self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
-                if !is_repeat {
-                    if let Some(action) = ai_action {
-                        let _ = crate::app_actions::launch_action(action.into());
-                    }
-                }
-                return Ok(BOOL::from(true));
-            }
-            complete_unhandled_key(keysym, mods, &mut result);
-            let ime_state = result.state;
-
-            let processed =
-                should_consume_processed_state(result.accepted, &before_state, &ime_state);
-            // Apply Caps Lock's commit/mode change while preserving its native toggle.
-            let consumed = processed && !is_caps_lock_vk(vk);
-            append_key_diagnostic!(
-                "OnKeyDown accepted={} consumed={} preedit_len={} candidates={} commit={}",
-                result.accepted,
-                consumed,
-                ime_state.preedit.chars().count(),
-                ime_state.candidates.len(),
-                has_commit(&ime_state),
-            );
-
-            if !should_apply_processed_state(processed, &before_state, &ime_state) {
-                invalidate_correction_anchor(&state);
-                return Ok(BOOL::from(false));
-            }
-
-            if apply_ime_state(
-                &context,
-                client_id,
-                &state,
-                ime_state,
-                true,
-                false,
-                key_started,
-            )
-            .is_err()
-            {
-                return Ok(BOOL::from(consumed));
-            }
-
-            Ok(BOOL::from(consumed))
+            let eaten = self
+                .key_down_inner(pic, wparam, lparam, key_started)
+                .unwrap_or(false);
+            self.finish_key_press_callback(wparam, lparam, eaten)
         })
         .or(Ok(BOOL::from(false)))
     }

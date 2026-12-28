@@ -1545,11 +1545,12 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
     let shown = ShownCorrectionAnchor {
         context_raw: ctx.as_raw() as usize,
         owner_hwnd: initial.owner_hwnd.0 as usize,
+        focus_hwnd: 0x3000,
         input_generation: 5,
         caret: initial_caret,
     };
 
-    // Unmoved caret in same context and generation -> allowed.
+    // Unmoved caret in same context, keyboard-focus HWND, and generation -> allowed.
     let re_probe = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
     let same_caret = re_probe
         .position
@@ -1558,6 +1559,25 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
         outcome,
         Some(shown),
         ctx.as_raw() as usize,
+        0x3000,
+        5,
+        same_caret,
+    ));
+
+    // Finding 7: different keyboard-focus HWND (or 0) -> blocked even at identical coordinates.
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        0x3001,
+        5,
+        same_caret,
+    ));
+    assert!(!allows_no_text_fallback(
+        outcome,
+        Some(shown),
+        ctx.as_raw() as usize,
+        0,
         5,
         same_caret,
     ));
@@ -1577,6 +1597,7 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
         outcome,
         Some(shown),
         ctx.as_raw() as usize,
+        0x3000,
         5,
         moved_caret,
     ));
@@ -1590,6 +1611,7 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
         outcome,
         Some(shown),
         ctx.as_raw() as usize,
+        0x3000,
         5,
         None,
     ));
@@ -1600,6 +1622,7 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
         outcome,
         Some(shown),
         ctx.as_raw() as usize,
+        0x3000,
         6,
         same_caret,
     ));
@@ -1607,7 +1630,98 @@ fn no_text_host_allows_fallback_only_when_caret_is_known_unmoved_and_same_sessio
         outcome,
         Some(shown),
         (ctx.as_raw() as usize).wrapping_add(8),
+        0x3000,
         5,
         same_caret,
+    ));
+}
+
+#[implement(ITfComposition)]
+struct MockAnchorComposition {
+    range: ITfRange,
+}
+
+impl ITfComposition_Impl for MockAnchorComposition_Impl {
+    fn GetRange(&self) -> Result<ITfRange> {
+        Ok(self.range.clone())
+    }
+
+    unimplemented_methods! {
+        fn ShiftStart(&self, ec: u32, start: Option<&ITfRange>) -> ();
+        fn ShiftEnd(&self, ec: u32, end: Option<&ITfRange>) -> ();
+        fn EndComposition(&self, ec: u32) -> ();
+    }
+}
+
+#[test]
+fn panel_anchor_probe_succeeds_before_finish_and_fails_after_finish() {
+    use crate::panel_placement::{
+        allows_no_text_fallback, CaretMeasurementSource, ShownCorrectionAnchor,
+        SurroundingReplaceOutcome,
+    };
+
+    // Host whose selection fails GetSelection (so GetTextExt is only reachable
+    // while `panel_anchor`'s empty composition is still active).
+    let mut store = RealDocStore::new_raw("", (0, 0));
+    store.fail_get_selection = true;
+    let store = Rc::new(store);
+    let ctx = store.context();
+    let anchor_range = make_real_doc_range(&store, 0, 0);
+    let anchor_comp: ITfComposition = MockAnchorComposition {
+        range: anchor_range,
+    }
+    .into();
+
+    // Shown with active panel_anchor composition -> Probe succeeds.
+    let shown_probe = super::probe_caret(0, &ctx, Some(&anchor_comp), &ImeState::empty(), false);
+    let shown_caret = shown_probe.position.map(|(x, y)| {
+        (
+            CaretMeasurementSource::Probe,
+            x,
+            shown_probe.line_top.unwrap_or(y),
+            y,
+        )
+    });
+    assert_eq!(
+        shown_caret,
+        Some((CaretMeasurementSource::Probe, 100, 200, 224))
+    );
+    let shown = ShownCorrectionAnchor {
+        context_raw: ctx.as_raw() as usize,
+        owner_hwnd: shown_probe.owner_hwnd.0 as usize,
+        focus_hwnd: 0x3000,
+        input_generation: 3,
+        caret: shown_caret,
+    };
+
+    // Re-probing BEFORE finish_panel_anchor (with composition still present) matches.
+    let before_finish = super::probe_caret(0, &ctx, Some(&anchor_comp), &ImeState::empty(), false);
+    let before_caret = before_finish.position.map(|(x, y)| {
+        (
+            CaretMeasurementSource::Probe,
+            x,
+            before_finish.line_top.unwrap_or(y),
+            y,
+        )
+    });
+    assert!(allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(shown),
+        ctx.as_raw() as usize,
+        0x3000,
+        3,
+        before_caret,
+    ));
+
+    // Re-probing AFTER finish_panel_anchor (composition = None) returns None and would abort.
+    let after_finish = super::probe_caret(0, &ctx, None, &ImeState::empty(), false);
+    assert_eq!(after_finish.position, None);
+    assert!(!allows_no_text_fallback(
+        SurroundingReplaceOutcome::NoHostText,
+        Some(shown),
+        ctx.as_raw() as usize,
+        0x3000,
+        3,
+        None,
     ));
 }
