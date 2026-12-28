@@ -187,8 +187,15 @@ class KeyPanel extends StatelessWidget {
     );
   }
 
+  static double _safeGap(Object? raw) =>
+      raw is num && raw.isFinite && raw > 0 && raw <= 3.0
+      ? raw.toDouble()
+      : 0.0;
+
   List<Widget> _looks(Map<String, dynamic> key) {
     final weight = ((key['weight'] as num?)?.toDouble() ?? 1).clamp(.5, 6.0);
+    final gapLeft = _safeGap(key['gapLeft']);
+    final gapRight = _safeGap(key['gapRight']);
     final rows = ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8);
     final hasIcon = [key['action'], key['asciiAction']].whereType<Map>().any(
       (action) => const {'shift', 'backspace'}.contains(action['type']),
@@ -209,6 +216,25 @@ class KeyPanel extends StatelessWidget {
           },
         ),
       ),
+      for (final (field, id, label, current) in [
+        ('gapLeft', 'key-gap-left', '左侧留白', gapLeft),
+        ('gapRight', 'key-gap-right', '右侧留白', gapRight),
+      ])
+        SettingTile.stacked(
+          below: AppSlider(
+            key: ValueKey(id),
+            label: _shared(label),
+            value: current,
+            min: 0,
+            max: 3,
+            step: .1,
+            format: _short,
+            onChanged: (value) {
+              final rounded = (value * 100).round() / 100;
+              edit(() => draft.setKey(field, rounded <= 0 ? null : rounded));
+            },
+          ),
+        ),
       SettingTile(
         label: _shared('跨行数'),
         control: AppSelect<int>(

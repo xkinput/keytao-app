@@ -258,6 +258,14 @@ class _EditorStageState extends State<EditorStage> {
         onKeyTap: widget.picking
             ? (row, column) => widget.onSelect(() => draft.select(row, column))
             : null,
+        onLayerTap: (target) {
+          if (draft.layers.contains(target)) {
+            widget.onSelect(() => draft.openLayer(target));
+          }
+        },
+        onAddFirstEntry: widget.picking
+            ? () => widget.onEdit(draft.insertFirstEntry)
+            : null,
       ),
     );
     if (!widget.picking) return keyboard;

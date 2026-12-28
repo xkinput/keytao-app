@@ -473,7 +473,9 @@ class _MobileToolbarEditorPageState extends State<MobileToolbarEditorPage> {
           DraftField(
             scope: 'toolbar-label-$id',
             inputKey: ValueKey('toolbar-label-input-$id'),
-            label: keepsBuiltIn(button) ? '自定义文字（留空保持内置图标/名称）' : '按钮显示文字',
+            label: keepsBuiltIn(button) || hasEditToolbarIcon(button)
+                ? '自定义文字（留空保持内置图标/名称）'
+                : '按钮显示文字',
             value: (button['label'] as String?) ?? '',
             onChanged: (value) => set('label', value),
           ),

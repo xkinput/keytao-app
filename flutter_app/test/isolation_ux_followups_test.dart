@@ -324,6 +324,8 @@ class _FollowupsCore extends FakeCore {
       states: ['简体', '繁体'],
       value: simplificationValue,
       options: [],
+      title: '简繁',
+      toggle: false,
     ),
   ];
 
@@ -754,6 +756,8 @@ void main() {
                 states: ['简体', '繁体'],
                 value: 0,
                 options: [],
+                title: '简繁',
+                toggle: false,
               ),
             ]
             ..installedPackages = [

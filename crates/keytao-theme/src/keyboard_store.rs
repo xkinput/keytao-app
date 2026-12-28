@@ -581,6 +581,7 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
     if version > KEYBOARD_SOURCE_VERSION as u64 {
         return Err("该键盘配置版本高于当前支持版本（v2）".into());
     }
+    sanitize_json_key_gaps(&mut value);
     let yaml_text = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     let layout = resolve_mobile_layout_from_yaml(&yaml_text);
     if layout.rows.is_empty() {
@@ -591,6 +592,62 @@ fn decode_keyboard_source(text: &str) -> Result<(Value, MobileLayout, Vec<String
         warnings.push("原键盘 ID 不规范，导入时将自动生成新 ID".into());
     }
     Ok((value, layout, warnings))
+}
+
+fn sanitize_json_key_gaps(root: &mut Value) {
+    fn clean_rows(rows: &mut Value) {
+        let Some(row_list) = rows.as_array_mut() else {
+            return;
+        };
+        for row in row_list {
+            let Some(keys) = row.as_array_mut() else {
+                continue;
+            };
+            for key in keys {
+                let Some(obj) = key.as_object_mut() else {
+                    continue;
+                };
+                for field in ["gapLeft", "gapRight"] {
+                    let valid = obj
+                        .get(field)
+                        .and_then(Value::as_f64)
+                        .is_some_and(|v| v.is_finite() && v > 0.0 && v <= 3.0);
+                    if !valid {
+                        obj.remove(field);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clean_container(obj: &mut serde_json::Map<String, Value>) {
+        for field in ["rows", "asciiRows", "numberRows", "symbolRows"] {
+            if let Some(rows) = obj.get_mut(field) {
+                clean_rows(rows);
+            }
+        }
+        for field in ["layers", "pages", "keyboards"] {
+            if let Some(layers) = obj.get_mut(field).and_then(Value::as_object_mut) {
+                for layer in layers.values_mut() {
+                    if let Some(rows) = layer.as_object_mut().and_then(|map| map.get_mut("rows")) {
+                        clean_rows(rows);
+                    } else {
+                        clean_rows(layer);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = root.as_object_mut() {
+        clean_container(obj);
+        if let Some(kb) = obj.get_mut("keyboard").and_then(Value::as_object_mut) {
+            clean_container(kb);
+        }
+        if let Some(en) = obj.get_mut("english").and_then(Value::as_object_mut) {
+            clean_container(en);
+        }
+    }
 }
 
 fn suggest_non_conflicting_id(base_id: &str, existing: &BTreeSet<String>) -> String {
@@ -865,6 +922,7 @@ pub fn save_keyboard_document(
         }
     }
     layout.id = final_id.clone();
+    crate::mobile_layout::sanitize_layout_key_gaps(&mut layout);
 
     let yaml = layout_to_source_yaml(&layout)?;
     let mut resolved = resolve_mobile_layout_from_yaml(&yaml);
@@ -1684,5 +1742,201 @@ mod tests {
         assert!(rename_keyboard(&path, "keytao.qwerty26", "nope").is_err());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_duplicate_export_and_import_preserve_key_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-kb-gaps-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keyboard.yaml");
+
+        let doc = get_keyboard_document(&path, "keytao.qwerty26").unwrap();
+        let mut layout: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        layout["rows"][0][4]["gapRight"] = serde_json::json!(1.0);
+        layout["rows"][1][0]["gapLeft"] = serde_json::json!(0.5);
+        layout["rows"][1][1]["gapLeft"] = serde_json::json!(0.0);
+        layout["asciiRows"][0][4]["gapRight"] = serde_json::json!(0.75);
+
+        let saved = save_keyboard_document(&path, &doc.id, &layout.to_string(), false).unwrap();
+        let saved_doc = get_keyboard_document(&path, &saved.id).unwrap();
+        let saved_json: Value = serde_json::from_str(&saved_doc.layout_json).unwrap();
+        assert_eq!(saved_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(saved_json["rows"][1][0]["gapLeft"], 0.5);
+        assert!(saved_json["rows"][1][1].get("gapLeft").is_none());
+        assert_eq!(saved_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        let copied = duplicate_keyboard(&path, &saved.id, Some("副本")).unwrap();
+        let copied_json: Value =
+            serde_json::from_str(&get_keyboard_document(&path, &copied.id).unwrap().layout_json)
+                .unwrap();
+        assert_eq!(copied_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(copied_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        let exported = export_keyboard(&path, &saved.id).unwrap();
+        let imported = import_keyboard(&path, &exported.share_string, false).unwrap();
+        let imported_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &imported.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(imported_json["rows"][0][4]["gapRight"], 1.0);
+        assert_eq!(imported_json["rows"][1][0]["gapLeft"], 0.5);
+        assert_eq!(imported_json["asciiRows"][0][4]["gapRight"], 0.75);
+
+        // Bad gapLeft/gapRight values (text, numeric string, bool, list, negative, too large)
+        // drop only the invalid field across save, preview import, and import without discarding the key/keyboard.
+        let mut dirty_layout: Value = serde_json::from_str(&saved_doc.layout_json).unwrap();
+        dirty_layout["rows"][0][0]["label"] = serde_json::json!("mycustom");
+        dirty_layout["rows"][0][0]["gapLeft"] = serde_json::json!("abc");
+        dirty_layout["rows"][0][0]["gapRight"] = serde_json::json!("0.5");
+        dirty_layout["rows"][0][1]["gapLeft"] = serde_json::json!(true);
+        dirty_layout["rows"][0][1]["gapRight"] = serde_json::json!([1, 2]);
+        dirty_layout["rows"][0][2]["gapLeft"] = serde_json::json!(-0.5);
+        dirty_layout["rows"][0][2]["gapRight"] = serde_json::json!(9.0);
+        dirty_layout["rows"][0][3]["gapLeft"] = serde_json::json!(1.25);
+
+        let saved_bad =
+            save_keyboard_document(&path, &saved.id, &dirty_layout.to_string(), false).unwrap();
+        let saved_bad_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &saved_bad.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(saved_bad_json["rows"][0][0]["label"], "mycustom");
+        assert!(saved_bad_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][0].get("gapRight").is_none());
+        assert!(saved_bad_json["rows"][0][1].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][1].get("gapRight").is_none());
+        assert!(saved_bad_json["rows"][0][2].get("gapLeft").is_none());
+        assert!(saved_bad_json["rows"][0][2].get("gapRight").is_none());
+        assert_eq!(saved_bad_json["rows"][0][3]["gapLeft"], 1.25);
+
+        let mut import_obj: Value = serde_json::from_str(&exported.json).unwrap();
+        import_obj["rows"][0][0]["label"] = serde_json::json!("imported_custom");
+        import_obj["rows"][0][0]["gapLeft"] = serde_json::json!("0.5");
+        import_obj["rows"][0][0]["gapRight"] = serde_json::json!(5.0);
+        import_obj["layers"] = serde_json::json!({
+            "obj_layer": {
+                "rows": [[
+                    {"label": "c", "value": "c", "gapLeft": "bad_in_obj_layer", "gapRight": 4.5},
+                    {"label": "d", "value": "d", "gapLeft": 0.75}
+                ]]
+            }
+        });
+        let preview = preview_keyboard_import(&path, &import_obj.to_string()).unwrap();
+        let preview_json: Value = serde_json::from_str(&preview.preview_layout_json).unwrap();
+        assert_eq!(preview_json["rows"][0][0]["label"], "imported_custom");
+        assert!(preview_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(preview_json["rows"][0][0].get("gapRight").is_none());
+
+        let imported_bad = import_keyboard(&path, &import_obj.to_string(), false).unwrap();
+        let raw_saved_yaml: serde_yaml::Value = serde_yaml::from_str(
+            &fs::read_to_string(keyboards_dir(&path).join(format!("{}.yaml", imported_bad.id)))
+                .unwrap(),
+        )
+        .unwrap();
+        let raw_obj_row = &raw_saved_yaml["layers"]["obj_layer"]["rows"][0];
+        assert!(raw_obj_row[0].get("gapLeft").is_none());
+        assert!(raw_obj_row[0].get("gapRight").is_none());
+        assert_eq!(raw_obj_row[1]["gapLeft"].as_f64(), Some(0.75));
+        let imported_bad_json: Value = serde_json::from_str(
+            &get_keyboard_document(&path, &imported_bad.id)
+                .unwrap()
+                .layout_json,
+        )
+        .unwrap();
+        assert_eq!(imported_bad_json["rows"][0][0]["label"], "imported_custom");
+        assert!(imported_bad_json["rows"][0][0].get("gapLeft").is_none());
+        assert!(imported_bad_json["rows"][0][0].get("gapRight").is_none());
+        assert_eq!(imported_bad_json["rows"][1][0]["gapLeft"], 0.5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symbol_keywords_cover_all_built_in_symbol_layers() {
+        let keywords: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../resources/symbol-keywords.json"))
+                .expect("symbol-keywords.json must be valid JSON object");
+
+        assert!(!keywords.is_empty());
+
+        for (symbol, words) in &keywords {
+            assert!(!symbol.is_empty(), "empty symbol key in symbol-keywords.json");
+            assert!(!words.is_empty(), "no keywords for symbol {symbol:?}");
+            let mut seen = BTreeSet::new();
+            let mut has_zh = false;
+            let mut has_en = false;
+            for word in words {
+                assert_eq!(word, word.trim(), "untrimmed keyword {word:?} for {symbol:?}");
+                assert!(!word.is_empty(), "empty keyword for {symbol:?}");
+                assert_eq!(
+                    *word,
+                    word.to_lowercase(),
+                    "non-lowercase keyword {word:?} for {symbol:?}"
+                );
+                assert!(
+                    seen.insert(word.as_str()),
+                    "duplicate keyword {word:?} for {symbol:?}"
+                );
+                if word.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                    has_zh = true;
+                }
+                if word.chars().any(|c| c.is_ascii_lowercase()) {
+                    has_en = true;
+                }
+            }
+            assert!(has_zh, "missing Chinese keyword for {symbol:?}");
+            assert!(has_en, "missing English keyword for {symbol:?}");
+        }
+
+        let mut checked_symbols = BTreeSet::new();
+        for (id, raw_yaml) in BUILT_IN_KEYBOARDS {
+            let layout = resolve_mobile_layout_from_yaml(raw_yaml);
+
+            let mut symbol_row_groups: Vec<(&str, &[Vec<crate::mobile_layout::MobileKey>])> =
+                vec![("symbols", &layout.symbol_rows)];
+            for (name, rows) in &layout.layers {
+                if name.starts_with("symbols") && !name.starts_with("symbols_emoji") {
+                    symbol_row_groups.push((name.as_str(), rows.as_slice()));
+                }
+            }
+
+            for (layer_name, rows) in symbol_row_groups {
+                for row in rows {
+                    for key in row {
+                        if key.action.is_some() {
+                            continue;
+                        }
+                        let text = key
+                            .value
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or(key.label.as_str());
+                        if text.is_empty() {
+                            continue;
+                        }
+                        checked_symbols.insert(text.to_string());
+                        assert!(
+                            keywords.contains_key(text),
+                            "built-in symbol {text:?} from {id}/{layer_name} missing in symbol-keywords.json"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            checked_symbols.len() >= 600,
+            "expected all built-in symbol layers to be checked, got {}",
+            checked_symbols.len()
+        );
     }
 }

@@ -1033,6 +1033,8 @@ impl ImeBackend for JdBackend {
             states: vec!["中文".into(), "西文".into()],
             value: usize::from(self.is_ascii_mode()),
             options: Vec::new(),
+            title: "中英文".into(),
+            toggle: false,
         }]
     }
 

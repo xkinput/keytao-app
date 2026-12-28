@@ -218,6 +218,18 @@ pub struct MobileKey {
     pub bottom_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<f32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lossy_key_gap"
+    )]
+    pub gap_left: Option<f32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lossy_key_gap"
+    )]
+    pub gap_right: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +533,8 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         key.stack_item_height = key.stack_item_height
             .filter(|height| height.is_finite())
             .map(|height| height.clamp(24.0, 96.0));
+        key.gap_left = sanitize_key_gap(key.gap_left);
+        key.gap_right = sanitize_key_gap(key.gap_right);
     }
     layout.floating.margin = clamp(layout.floating.margin, 0.0, 24.0);
     layout.floating.portrait.scale = clamp(layout.floating.portrait.scale, 0.70, 1.0);
@@ -565,6 +579,100 @@ fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         }
     }
     layout
+}
+
+fn sanitize_key_gap(gap: Option<f32>) -> Option<f32> {
+    gap.filter(|v| v.is_finite() && *v > 0.0 && *v <= 3.0)
+}
+
+fn deserialize_lossy_key_gap<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LossyGapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for LossyGapVisitor {
+        type Value = Option<f32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an optional finite number between 0 and 3")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(sanitize_key_gap(Some(value as f32)))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(sanitize_key_gap(Some(value as f32)))
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(sanitize_key_gap(Some(value as f32)))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(LossyGapVisitor)
+}
+
+pub(crate) fn sanitize_layout_key_gaps(layout: &mut MobileLayout) {
+    for key in layout
+        .rows
+        .iter_mut()
+        .chain(&mut layout.ascii_rows)
+        .chain(&mut layout.number_rows)
+        .chain(&mut layout.symbol_rows)
+        .chain(layout.layers.values_mut().flatten())
+        .flatten()
+    {
+        key.gap_left = sanitize_key_gap(key.gap_left);
+        key.gap_right = sanitize_key_gap(key.gap_right);
+    }
 }
 
 pub fn sanitize_toolbar_buttons(buttons: &mut Vec<MobileToolbarButton>) {
@@ -921,6 +1029,62 @@ mod tests {
             assert_eq!(json["hintAlign"], "right");
             assert_eq!(json["rows"], default_rows_json());
         }
+    }
+
+    #[test]
+    fn key_gaps_round_trip_and_drop_invalid_values_without_dropping_keys() {
+        let source = r#"
+meta:
+  id: my.custom_gaps
+  name: Custom Gaps
+rows:
+  - - { label: mycustom, value: a, gapLeft: 0.5, gapRight: 4.5 }
+    - { label: b, value: b, gapLeft: 0, gapRight: -1 }
+    - { label: c, value: c, gapLeft: .nan, gapRight: .inf }
+    - { label: d, value: d, gapLeft: "abc", gapRight: "0.5" }
+    - { label: e, value: e, gapLeft: true, gapRight: [1, 2] }
+    - { label: f, value: f, gapLeft: { nested: 1 }, gapRight: 3.0 }
+asciiRows:
+  - - { label: A, value: a, gapRight: 1.25 }
+numberRows:
+  - - { label: "1", value: "1", gapLeft: 0.75 }
+symbolRows:
+  - - { label: "+", value: "+", gapRight: 0.25 }
+layers:
+  extra:
+    - - { label: x, value: x, gapLeft: 2.0, gapRight: 0.0 }
+"#;
+        for json in resolve_both_paths(source) {
+            assert_eq!(json["id"], "my.custom_gaps");
+            assert_eq!(json["rows"][0][0]["label"], "mycustom");
+            assert_eq!(json["rows"][0][0]["gapLeft"], 0.5);
+            assert!(json["rows"][0][0].get("gapRight").is_none());
+            assert!(json["rows"][0][1].get("gapLeft").is_none());
+            assert!(json["rows"][0][1].get("gapRight").is_none());
+            assert!(json["rows"][0][2].get("gapLeft").is_none());
+            assert!(json["rows"][0][2].get("gapRight").is_none());
+            assert_eq!(json["rows"][0][3]["label"], "d");
+            assert!(json["rows"][0][3].get("gapLeft").is_none());
+            assert!(json["rows"][0][3].get("gapRight").is_none());
+            assert_eq!(json["rows"][0][4]["label"], "e");
+            assert!(json["rows"][0][4].get("gapLeft").is_none());
+            assert!(json["rows"][0][4].get("gapRight").is_none());
+            assert_eq!(json["rows"][0][5]["label"], "f");
+            assert!(json["rows"][0][5].get("gapLeft").is_none());
+            assert_eq!(json["rows"][0][5]["gapRight"], 3.0);
+            assert_eq!(json["asciiRows"][0][0]["gapRight"], 1.25);
+            assert_eq!(json["numberRows"][0][0]["gapLeft"], 0.75);
+            assert_eq!(json["symbolRows"][0][0]["gapRight"], 0.25);
+            assert_eq!(json["layers"]["extra"][0][0]["gapLeft"], 2.0);
+            assert!(json["layers"]["extra"][0][0].get("gapRight").is_none());
+        }
+        let layout = resolve_mobile_layout_from_yaml(source);
+        let preview: serde_json::Value =
+            serde_json::from_str(&mobile_layout_preview_json(&layout).unwrap()).unwrap();
+        assert_eq!(preview["rows"][0][0]["gapLeft"], 0.5);
+        assert!(preview["rows"][0][0].get("gapRight").is_none());
+        assert_eq!(preview["rows"][0][5]["gapRight"], 3.0);
+        assert!(preview["rows"][0][1].get("gapLeft").is_none());
     }
 
     #[test]

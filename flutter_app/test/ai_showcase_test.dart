@@ -1076,9 +1076,12 @@ void main() {
       find.byKey(const ValueKey('demo-step-mobile-live-translate-2')),
     );
     await tester.pumpAndSettle();
-    final langChip = tester.widget<Text>(find.text('译→EN ▾'));
+    final langChip = tester.widget<Text>(find.text('译'));
     expect(langChip.style!.fontSize, 17.0);
     expect(langChip.style!.height, closeTo(24 / 17, 0.001));
+    expect(find.text('EN'), findsOneWidget);
+    expect(find.byIcon(AppIcons.arrowRight), findsOneWidget);
+    expect(find.byIcon(AppIcons.chevronDown), findsOneWidget);
 
     final phoneBox = find
         .ancestor(

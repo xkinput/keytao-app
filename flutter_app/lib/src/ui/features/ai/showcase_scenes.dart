@@ -855,15 +855,41 @@ class ShowcaseDemoScene extends StatelessWidget {
                     horizontal: 9,
                     vertical: 3,
                   ),
-                  child: Text(
-                    '译→EN ▾',
-                    style: _inputTextStyle(
-                      context,
-                      size: 17,
-                      height: 24 / 17,
-                      weight: FontWeight.w500,
-                      color: tokens.candComment,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 2,
+                    children: [
+                      Text(
+                        '译',
+                        style: _inputTextStyle(
+                          context,
+                          size: 17,
+                          height: 24 / 17,
+                          weight: FontWeight.w500,
+                          color: tokens.candComment,
+                        ),
+                      ),
+                      Icon(
+                        AppIcons.arrowRight,
+                        size: 15,
+                        color: tokens.candComment,
+                      ),
+                      Text(
+                        'EN',
+                        style: _inputTextStyle(
+                          context,
+                          size: 17,
+                          height: 24 / 17,
+                          weight: FontWeight.w500,
+                          color: tokens.candComment,
+                        ),
+                      ),
+                      Icon(
+                        AppIcons.chevronDown,
+                        size: 15,
+                        color: tokens.candComment,
+                      ),
+                    ],
                   ),
                 ),
                 if (step == 1)
@@ -1605,15 +1631,10 @@ class ShowcaseDemoScene extends StatelessWidget {
               decorationThickness: 2,
             ),
           ),
-          Text(
-            '→',
-            style: _inputTextStyle(
-              context,
-              size: size,
-              height: 24 / size,
-              weight: FontWeight.w500,
-              color: tokens.candSelFg,
-            ),
+          Icon(
+            AppIcons.arrowRight,
+            size: size,
+            color: tokens.candSelFg,
           ),
           Text(
             fixed,

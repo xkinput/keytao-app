@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import '../../mobile_keyboard_preview.dart'
+    show editActionHintSigns, editIconGlyphFor;
+
 typedef KeyRow = List<Map<String, dynamic>>;
 
 /// Key fields that English edits through their ascii variant.
@@ -43,6 +46,11 @@ class KeyboardDraft {
   // Hints the editor filled from a swipe, by field, for the key it filled.
   final Map<String, String> _autoHints = {};
   Object? _autoHintOwner;
+  // Hint fields explicitly typed by the user in this session.
+  final Set<Object> _userHints = {};
+
+  Object _userHintSlot(String field) =>
+      (id, _layer, _ownEnglishLayer ? english : false, _selected, field);
 
   // ---------------------------------------------------------------- reading
 
@@ -147,20 +155,126 @@ class KeyboardDraft {
 
   // -------------------------------------------------------------- selection
 
-  void _selectFirst() {
-    final rows = this.rows;
-    _selected = rows.isNotEmpty && rows.first.isNotEmpty ? (0, 0) : null;
+  /// Whether [layer] is drawn with the Section D tabbed emoji/symbol page
+  /// layout (first row tabs, optional last row footer).
+  static bool isTabbedSymbolLayer(String layer, List<KeyRow> rows) {
+    if (layer != 'symbols' && !layer.startsWith('symbols_')) return false;
+    if (rows.length < 2) return false;
+    final nonEmpty = rows.first.where(
+      (k) =>
+          ((k['label'] as String?)?.isNotEmpty ?? false) ||
+          ((k['value'] as String?)?.isNotEmpty ?? false),
+    );
+    if (nonEmpty.isEmpty) return false;
+    bool isTabKey(Map<String, dynamic> k) {
+      final action = k['action'];
+      return action is Map &&
+          action['type'] == 'keyboardMode' &&
+          (action['value'] as String?)?.isNotEmpty == true;
+    }
+
+    bool isPlainKey(Map<String, dynamic> k) {
+      final action = k['action'];
+      return action == null ||
+          (action is Map &&
+              const {
+                'keyboardMode',
+                'input',
+                'directInput',
+                'rimeInput',
+              }.contains(action['type']));
+    }
+
+    return nonEmpty.every((k) => isTabKey(k) || isPlainKey(k)) &&
+        nonEmpty.any(
+          (k) =>
+              isTabKey(k) &&
+              !const {
+                'letters',
+                'numbers',
+                'back',
+              }.contains((k['action'] as Map)['value']),
+        );
   }
 
-  void select(int row, int column) => _selected = (row, column);
+  /// Index of the non-editable footer row on a Section D tabbed symbol/emoji
+  /// page, or null if this layer has no protected footer row.
+  static int? tabbedFooterRowIndex(String layer, List<KeyRow> rows) {
+    if (!isTabbedSymbolLayer(layer, rows)) return null;
+    final nonEmptyLast = rows.last.where(
+      (k) =>
+          ((k['label'] as String?)?.isNotEmpty ?? false) ||
+          ((k['value'] as String?)?.isNotEmpty ?? false),
+    );
+    if (nonEmptyLast.isEmpty) return null;
+    final isFooter = nonEmptyLast.every((k) {
+      final action = k['action'];
+      return action is Map &&
+          const {
+            'keyboardMode',
+            'space',
+            'backspace',
+            'enter',
+            'mode',
+          }.contains(action['type']);
+    });
+    return isFooter ? rows.length - 1 : null;
+  }
+
+  int? get _protectedFooterRow => tabbedFooterRowIndex(_layer, rows);
+
+  void _selectFirst() {
+    final rows = this.rows;
+    if (rows.isEmpty) {
+      _selected = null;
+      return;
+    }
+    if (isTabbedSymbolLayer(_layer, rows)) {
+      final footerRow = tabbedFooterRowIndex(_layer, rows);
+      final bodyEnd = footerRow ?? rows.length;
+      for (var r = 1; r < bodyEnd; r++) {
+        for (var c = 0; c < rows[r].length; c++) {
+          final k = rows[r][c];
+          final action = k['action'];
+          if (action is Map &&
+              !const {
+                'input',
+                'directInput',
+                'rimeInput',
+              }.contains(action['type'])) {
+            continue;
+          }
+          if (((k['label'] as String?)?.isNotEmpty ?? false) ||
+              ((k['value'] as String?)?.isNotEmpty ?? false)) {
+            _selected = (r, c);
+            return;
+          }
+        }
+      }
+    }
+    _selected = rows.first.isNotEmpty ? (0, 0) : null;
+  }
+
+  void select(int row, int column) {
+    final footerRow = _protectedFooterRow;
+    if (footerRow != null && row == footerRow) return;
+    final next = (row, column);
+    if (_selected != next) _autoHints.clear();
+    _selected = next;
+  }
 
   /// Moves the selection to a neighbour; at an edge it stays.
   void moveSelection(int rows, int columns) {
     final all = this.rows, at = _selected;
     if (at == null || all.isEmpty) return _selectFirst();
-    final row = (at.$1 + rows).clamp(0, all.length - 1);
+    final footerRow = tabbedFooterRowIndex(_layer, all);
+    final maxRow = footerRow != null ? footerRow - 1 : all.length - 1;
+    if (maxRow < 0) return;
+    final row = (at.$1 + rows).clamp(0, maxRow);
     if (all[row].isEmpty) return;
-    _selected = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
+    final next = (row, (at.$2 + columns).clamp(0, all[row].length - 1));
+    if (_selected != next) _autoHints.clear();
+    _selected = next;
   }
 
   /// Goes on with the document that was saved. What changed since [sent] went
@@ -237,6 +351,15 @@ class KeyboardDraft {
 
   /// Sets a field that both languages share. Null and '' remove it.
   void setKey(String field, Object? value) => editKey((key) {
+    if (field == 'hint' || field == 'bottomHint') {
+      _autoHints.remove(field);
+      final slot = _userHintSlot(field);
+      if (value == null || value == '') {
+        _userHints.remove(slot);
+      } else {
+        _userHints.add(slot);
+      }
+    }
     if (value == null || value == '') {
       key.remove(field);
     } else {
@@ -264,7 +387,84 @@ class KeyboardDraft {
     } else {
       key.remove(target);
     }
+    if (field == 'longPress') {
+      final owner = (id, _layer, english, _selected);
+      if (_autoHintOwner != owner) {
+        _autoHints.clear();
+        _autoHintOwner = owner;
+      }
+      _syncEditHint(
+        key,
+        editedField: target,
+        hintField: 'hint',
+        sign: value is Map ? _editSignForCommand(value) : null,
+        cleared: isEmpty,
+      );
+    }
   });
+
+  static String? _editSignForCommand(Map? command) {
+    if (command == null || command['type'] != 'edit') return null;
+    return editActionHintSigns[command['value']];
+  }
+
+  static bool _otherCommandHasEditSign(
+    Map<String, dynamic> key,
+    String editedField,
+    String glyph,
+  ) {
+    for (final field in const [
+      'action',
+      'asciiAction',
+      'longPress',
+      'asciiLongPress',
+      'swipeUp',
+      'swipeDown',
+      'swipeLeft',
+      'swipeRight',
+    ]) {
+      if (field == editedField) continue;
+      if (_editSignForCommand(key[field] as Map?) == glyph) return true;
+    }
+    return false;
+  }
+
+  void _syncEditHint(
+    Map<String, dynamic> key, {
+    required String editedField,
+    required String hintField,
+    required String? sign,
+    required bool cleared,
+  }) {
+    final current = (key[hintField] as String?) ?? '';
+    final currentGlyph = editIconGlyphFor(current);
+    final ownedByOther =
+        currentGlyph != null &&
+        _otherCommandHasEditSign(key, editedField, currentGlyph);
+    if (sign != null) {
+      if (current.isEmpty) {
+        key[hintField] = sign;
+        _autoHints[hintField] = sign;
+      } else if (_userHints.contains(_userHintSlot(hintField)) ||
+          ownedByOther) {
+        return;
+      } else if (current == _autoHints[hintField]) {
+        key[hintField] = sign;
+        _autoHints[hintField] = sign;
+      } else if (currentGlyph != null) {
+        key[hintField] = sign;
+        _autoHints.remove(hintField);
+      }
+      return;
+    }
+    if (cleared &&
+        current.isNotEmpty &&
+        current == _autoHints[hintField] &&
+        !ownedByOther) {
+      key.remove(hintField);
+      _autoHints.remove(hintField);
+    }
+  }
 
   /// Sets a swipe and keeps the matching hint filled with its text.
   void setSwipe(String field, Map<String, dynamic>? command) {
@@ -285,9 +485,27 @@ class KeyboardDraft {
         _ => null,
       };
       if (hintField == null) return;
+      final editSign = _editSignForCommand(command);
+      if (editSign != null) {
+        _syncEditHint(
+          key,
+          editedField: field,
+          hintField: hintField,
+          sign: editSign,
+          cleared: false,
+        );
+        return;
+      }
       final current = (key[hintField] as String?) ?? '';
-      // Never touch a hint the user typed or the file brought.
-      if (current.isNotEmpty && current != _autoHints[hintField]) return;
+      final currentGlyph = editIconGlyphFor(current);
+      // Never touch a hint the user typed, the file brought, or another command owns.
+      if (current.isNotEmpty &&
+          (current != _autoHints[hintField] ||
+              _userHints.contains(_userHintSlot(hintField)) ||
+              (currentGlyph != null &&
+                  _otherCommandHasEditSign(key, field, currentGlyph)))) {
+        return;
+      }
       // The text-producing commands, as the effect test treats them.
       final text =
           const {'input', 'directInput', 'rimeInput'}.contains(command?['type'])
@@ -359,6 +577,7 @@ class KeyboardDraft {
   void replaceLayout(Map<String, dynamic> next) => _edit(() {
     layout = _copy(next);
     _autoHints.clear();
+    _userHints.clear();
     openLayer('letters');
   });
 
@@ -401,7 +620,26 @@ class KeyboardDraft {
   bool get canMoveRight =>
       key != null && _selected!.$2 < rows[_selected!.$1].length - 1;
   bool get canDeleteKey => key != null && rows[_selected!.$1].length > 1;
-  bool get canDeleteRow => key != null && rows.length > 1;
+  bool get canDeleteRow {
+    final at = _selected;
+    if (key == null || at == null) return false;
+    final footerRow = _protectedFooterRow;
+    if (footerRow != null) {
+      return at.$1 > 0 && at.$1 < footerRow;
+    }
+    return rows.length > 1;
+  }
+
+  /// Inserts the first body entry on an empty tabbed emoji/symbol page.
+  void insertFirstEntry() => _edit(() {
+    final rows = this.rows;
+    if (rows.isEmpty) return;
+    rows.insert(1, [
+      {'label': '新', 'value': '新'},
+    ]);
+    _write(_layer, rows);
+    _selected = (1, 0);
+  });
 
   void _editRows(void Function(List<KeyRow> rows, int row, int column) change) {
     final at = _selected;
@@ -409,7 +647,10 @@ class KeyboardDraft {
     _edit(() {
       final rows = this.rows;
       if (at.$1 >= rows.length) return;
+      final footerRow = tabbedFooterRowIndex(_layer, rows);
+      if (footerRow != null && at.$1 == footerRow) return;
       change(rows, at.$1, at.$2);
+      _userHints.clear();
       _write(_layer, rows);
     });
   }
@@ -441,7 +682,11 @@ class KeyboardDraft {
   });
 
   void insertRow({required bool below}) => _editRows((rows, row, _) {
-    final index = below ? row + 1 : row;
+    final footerRow = tabbedFooterRowIndex(_layer, rows);
+    var index = below ? row + 1 : row;
+    if (footerRow != null) {
+      index = index.clamp(1, footerRow);
+    }
     rows.insert(index, [
       for (final letter in const ['a', 'b', 'c'])
         {'label': letter, 'value': letter},
@@ -450,6 +695,15 @@ class KeyboardDraft {
   });
 
   void deleteRow() => _editRows((rows, row, _) {
+    final footerRow = tabbedFooterRowIndex(_layer, rows);
+    if (footerRow != null) {
+      if (row == 0 || row >= footerRow) return;
+      rows.removeAt(row);
+      _autoHints.clear();
+      final nextFooter = rows.length - 1;
+      _selected = (math.min(row, math.max(0, nextFooter - 1)), 0);
+      return;
+    }
     if (rows.length <= 1) return;
     rows.removeAt(row);
     _autoHints.clear();
