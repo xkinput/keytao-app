@@ -47,6 +47,7 @@ MarketItemDto makeMarketTheme({
   String description = '',
   int formatVersion = 3,
   String publishedAt = '2026-12-27',
+  String? contentHash,
 }) => MarketItemDto(
   id: id,
   kind: MarketKindDto.theme,
@@ -54,7 +55,7 @@ MarketItemDto makeMarketTheme({
   description: description,
   author: MarketAuthorDto(id: authorId, name: authorName),
   formatVersion: formatVersion,
-  contentHash: marketHash('theme:$id'),
+  contentHash: contentHash ?? marketHash('theme:$id'),
   contentBytes: BigInt.from(2048),
   publishedAt: publishedAt,
 );
@@ -399,6 +400,7 @@ class MarketCore extends SkinCore {
   onList;
   Future<MarketLoadedItemDto> Function(MarketItemDto item)? onLoad;
   Future<MarketInstallResultDto> Function(MarketItemDto item)? onInstall;
+  Future<List<KeyboardSummaryDto>> Function()? onGetKeyboardLibrary;
 
   /// Seeds a downloaded theme directly into the local theme store and installed map.
   SkinTheme seedInstalledTheme(String marketId, {bool active = false}) {
@@ -747,6 +749,9 @@ class MarketCore extends SkinCore {
         ));
         return Future<void>.value();
       case #crateApiCoreGetKeyboardLibrary:
+        if (onGetKeyboardLibrary case final hook?) {
+          return hook();
+        }
         if (keyboardLibraryHold case final hold?) {
           return hold.future.then(
             (_) => List<KeyboardSummaryDto>.of(localKeyboards),

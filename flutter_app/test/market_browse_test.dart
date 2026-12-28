@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -14,7 +15,7 @@ import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/market/market_detail.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_support.dart'
-    show notifyMarketCatalogChanged;
+    show classifyMarketError, notifyMarketCatalogChanged;
 import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart'
@@ -1006,24 +1007,483 @@ void main() {
     );
 
     testWidgets(
-      'Finding 2: 使用 appears only after library refresh finishes and immediate press never throws; busy library disables/waits for themes and keyboards',
+      'Round 2 Finding 1: non-Chinese error text always falls back to App Chinese sentences',
       (tester) async {
-        // Theme: slow themeLibraryAction must finish BEFORE button flips to 使用.
-        final core = MarketCore();
-        final themeSyncGate = Completer<void>();
-        final app = _DelayedThemeMarketController(
-          BridgePlatform.macOs,
-          core,
-          themeLibraryHold: themeSyncGate,
+        // English MarketErrorDto messages must fall back to Chinese.
+        final cases = <(Object, String)>[
+          (
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.unavailable,
+              message: 'Service temporarily unavailable',
+            ),
+            '市场服务暂时不可用',
+          ),
+          (
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.notFound,
+              message: 'Item not found',
+            ),
+            '该内容不存在或已下架',
+          ),
+          (
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.rateLimited,
+              message: 'Too many requests',
+              retryAfterSecs: 60,
+            ),
+            '操作过于频繁，请稍后再试，请等待 1 分钟后重试',
+          ),
+          (
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.invalid,
+              message: 'No such file or directory (os error 2)',
+            ),
+            '内容无效',
+          ),
+          (
+            PlatformException(
+              code: 'socket',
+              message: 'SocketException: Failed host lookup',
+            ),
+            '操作失败',
+          ),
+          (
+            PlatformException(
+              code: 'timeout',
+              message: 'TimeoutException after 0:00:15.000000',
+            ),
+            '操作失败',
+          ),
+          (StateError('No element'), '操作失败'),
+          (StateError('AnyhowException: database locked'), '操作失败'),
+        ];
+        for (final (err, expected) in cases) {
+          final msg = classifyMarketError(err).message;
+          expect(
+            msg,
+            contains(expected),
+            reason: '$err must map to Chinese fallback, got "$msg"',
+          );
+          expect(
+            RegExp(r'[\u4E00-\u9FFF]').hasMatch(msg),
+            isTrue,
+            reason: '$err message must contain Chinese: "$msg"',
+          );
+          expect(
+            msg.contains('Service temporarily') ||
+                msg.contains('Item not found') ||
+                msg.contains('Too many') ||
+                msg.contains('SocketException') ||
+                msg.contains('TimeoutException') ||
+                msg.contains('No element') ||
+                msg.contains('AnyhowException') ||
+                msg.contains('os error'),
+            isFalse,
+            reason: '$err leaked raw English text: "$msg"',
+          );
+        }
+
+        // Chinese messages still pass through cleanly.
+        expect(
+          classifyMarketError(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.unavailable,
+              message: '服务维护中',
+            ),
+          ).message,
+          '服务维护中',
         );
+        expect(classifyMarketError(StateError('切换键盘失败')).message, '切换键盘失败');
+      },
+    );
+
+    testWidgets(
+      'Round 2 Finding 2: download never waits on busy library; useItem returns immediately when busy and never applies later',
+      (tester) async {
+        final core = MarketCore();
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          core: core,
+          openMarketDirectly: true,
+        );
+        final state = MarketState.of(app);
+        final item1 = core.themeSeeds[0].item;
+        final item2 = core.themeSeeds[1].item;
+        core.seedInstalledTheme(item2.id);
+        await state.syncLocalState();
+        await tester.pump();
+
+        // Keep theme library busy indefinitely.
+        final revBefore = app.themeLibraryRevision;
+        app.savingTheme = true;
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        app.notifyListeners();
+        await tester.pump();
+
+        // 1) Download completes immediately without hanging on savingTheme.
+        MarketInstallResultDto? downloadRes;
+        var downloadDone = false;
+        unawaited(
+          state.download(item1).then((res) {
+            downloadRes = res;
+            downloadDone = true;
+          }),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          downloadDone,
+          isTrue,
+          reason: 'download must complete immediately without waiting on savingTheme',
+        );
+        expect(downloadRes, isNotNull);
+        expect(state.isDownloading(item1.id), isFalse);
+        expect(state.isInstalled(item1), isTrue);
+        expect(app.themeLibraryRevision, greaterThan(revBefore));
+
+        // 2) Button for installed item2 is disabled while busy, and direct
+        //    useItem returns false at once with no applyingId left behind.
+        final card2 = find.byKey(const ValueKey('market-card-t-02'));
+        final useBtn2 = tester.widget<AppButton>(
+          find.descendant(
+            of: card2,
+            matching: find.widgetWithText(AppButton, '使用'),
+          ),
+        );
+        expect(useBtn2.onPress, isNull);
+        final activeBefore = app.activeThemeId;
+        final ok = await state.useItem(item2);
+        expect(ok, isFalse);
+        expect(state.applyingId, isNull);
+
+        // 3) Later when savingTheme clears, nothing applies behind user's back.
+        app.savingTheme = false;
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        app.notifyListeners();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(app.activeThemeId, activeBefore);
+
+        // Same for keyboards while controller.busy is true.
+        final kbBusyGate = Completer<void>();
+        unawaited(app.run(() => kbBusyGate.future));
+        await tester.pump();
+        final kbItem = core.keyboardSeeds.first.item;
+        final kbRes = await state.download(kbItem);
+        expect(kbRes, isNotNull);
+        expect(state.isDownloading(kbItem.id), isFalse);
+        expect(state.isInstalled(kbItem), isTrue);
+        expect(app.keyboards.any((k) => k.id == kbRes!.localId), isTrue);
+
+        final kbOk = await state.useItem(kbItem);
+        expect(kbOk, isFalse);
+        expect(state.applyingId, isNull);
+
+        kbBusyGate.complete();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(core.appliedKeyboards, isEmpty);
+
+        // Newest read wins on overlapping reloadKeyboardLibrary calls.
+        final olderRead = Completer<List<KeyboardSummaryDto>>();
+        final newerRead = Completer<List<KeyboardSummaryDto>>();
+        var readSeq = 0;
+        core.onGetKeyboardLibrary = () =>
+            (++readSeq == 1 ? olderRead.future : newerRead.future);
+        final first = app.reloadKeyboardLibrary();
+        final second = app.reloadKeyboardLibrary();
+        final newestList = [
+          ...core.localKeyboards,
+          const KeyboardSummaryDto(
+            id: 'custom.newest',
+            name: '最新键盘',
+            description: '',
+            builtIn: false,
+            current: false,
+            hasMnemonics: false,
+            recommendedSchemas: [],
+            previewLayoutJson: '{}',
+          ),
+        ];
+        newerRead.complete(newestList);
+        await second;
+        olderRead.complete(const []);
+        await first;
+        expect(app.keyboards.any((k) => k.id == 'custom.newest'), isTrue);
+        core.onGetKeyboardLibrary = null;
+        await tester.pump(const Duration(milliseconds: 50));
+      },
+    );
+
+    testWidgets(
+      'Round 2 Finding 3: two concurrent theme and keyboard downloads both show 使用 and appear in library',
+      (tester) async {
+        final core = MarketCore();
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          core: core,
+          openMarketDirectly: true,
+        );
+        final state = MarketState.of(app);
+        final t1 = core.themeSeeds[0].item;
+        final t2 = core.themeSeeds[1].item;
+        final revBefore = app.themeLibraryRevision;
+
+        final gate1 = Completer<MarketInstallResultDto>();
+        final gate2 = Completer<MarketInstallResultDto>();
+        core.onInstall = (item) {
+          if (item.id == t1.id) return gate1.future;
+          if (item.id == t2.id) return gate2.future;
+          return Future.error(StateError('unexpected'));
+        };
+
+        final f1 = state.download(t1);
+        final f2 = state.download(t2);
+        await tester.pump();
+
+        // Complete both simultaneously while savingTheme was true, then clear.
+        final r1 = core.seedInstalledTheme(t1.id);
+        final r2 = core.seedInstalledTheme(t2.id);
+        app.savingTheme = true;
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        app.notifyListeners();
+        gate1.complete(
+          MarketInstallResultDto(
+            itemId: t1.id,
+            kind: MarketKindDto.theme,
+            localId: r1.id,
+            localName: r1.name,
+            disposition: 'imported',
+            contentHash: t1.contentHash,
+            warnings: const [],
+          ),
+        );
+        gate2.complete(
+          MarketInstallResultDto(
+            itemId: t2.id,
+            kind: MarketKindDto.theme,
+            localId: r2.id,
+            localName: r2.name,
+            disposition: 'imported',
+            contentHash: t2.contentHash,
+            warnings: const [],
+          ),
+        );
+
+        var bothDone = false;
+        unawaited(
+          Future.wait([f1, f2]).then((_) => bothDone = true),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          bothDone,
+          isTrue,
+          reason: 'concurrent theme downloads must both finish without waiting',
+        );
+        app.savingTheme = false;
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        app.notifyListeners();
+        await tester.pump();
+
+        expect(app.themeLibraryRevision, greaterThanOrEqualTo(revBefore + 2));
+        expect(state.isInstalled(t1), isTrue);
+        expect(state.isInstalled(t2), isTrue);
+        expect(state.canUseItem(t1), isTrue);
+        expect(state.canUseItem(t2), isTrue);
+
+        // Both cards show enabled 使用 and pressing either succeeds immediately.
+        final c1 = find.byKey(const ValueKey('market-card-t-01'));
+        final c2 = find.byKey(const ValueKey('market-card-t-02'));
+        expect(find.descendant(of: c1, matching: find.text('使用')), findsOneWidget);
+        expect(find.descendant(of: c2, matching: find.text('使用')), findsOneWidget);
+        expect(await state.useItem(t2), isTrue);
+        expect(app.activeThemeId, r2.id);
+
+        // Concurrent keyboard downloads: both appear in controller.keyboards and show 使用.
+        core.onInstall = null;
+        final k1 = core.keyboardSeeds[0].item;
+        final k2 = core.keyboardSeeds[1].item;
+        await Future.wait([state.download(k1), state.download(k2)]);
+        await tester.pump();
+        expect(state.isInstalled(k1), isTrue);
+        expect(state.isInstalled(k2), isTrue);
+        expect(app.keyboards.any((k) => k.id == 'custom.mkt.${k1.id}'), isTrue);
+        expect(app.keyboards.any((k) => k.id == 'custom.mkt.${k2.id}'), isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+      },
+    );
+
+    testWidgets(
+      'Round 2 Finding 4: previews keyed by id+contentHash recover from broken, in-flight, and queued old hashes while keeping ready picture until new arrives',
+      (tester) async {
+        final core = MarketCore();
+        RustLib.dispose();
+        RustLib.initMock(api: core);
+        addTearDown(RustLib.dispose);
+        final app = MarketController(BridgePlatform.macOs, core);
+        addTearDown(app.dispose);
+        final state = MarketState.of(app);
+
+        final v1 = makeMarketTheme(
+          id: 't-hash',
+          name: '变更测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('hash-v1'),
+        );
+        final v2 = makeMarketTheme(
+          id: 't-hash',
+          name: '变更测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('hash-v2'),
+        );
+        final v3 = makeMarketTheme(
+          id: 't-hash',
+          name: '变更测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('hash-v3'),
+        );
+
+        final readyLook = core.find('keytao.celadon');
+        MarketLoadedItemDto loadedFor(MarketItemDto item) => MarketLoadedItemDto(
+          kind: MarketKindDto.theme,
+          contentHash: item.contentHash,
+          fromCache: false,
+          lightPreviewJson: jsonEncode(readyLook.looks['light']),
+          darkPreviewJson: jsonEncode(readyLook.looks['dark']),
+        );
+
+        // (a) Old hash v1 fails (broken) -> watching new hash v2 loads cleanly!
+        core.onLoad = (item) async {
+          if (item.contentHash == v1.contentHash) {
+            throw const MarketErrorDto(
+              code: MarketErrorCodeDto.invalid,
+              message: '坏了',
+            );
+          }
+          return loadedFor(item);
+        };
+        final n1 = state.watchPreview(v1);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(n1.value.status, MarketPreviewStatus.broken);
+
+        final n2 = state.watchPreview(v2);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          n2.value.status,
+          MarketPreviewStatus.ready,
+          reason: 'broken old hash must not block new contentHash',
+        );
+        expect(n2.value.contentHash, v2.contentHash);
+
+        // (b) Old hash v1b in-flight -> new hash v3 arrives and loads independently;
+        //     late completion of v1b cannot overwrite v3.
+        final v1b = makeMarketTheme(
+          id: 't-inflight',
+          name: '并发测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('inflight-v1'),
+        );
+        final v2b = makeMarketTheme(
+          id: 't-inflight',
+          name: '并发测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('inflight-v2'),
+        );
+        final holdOld = Completer<MarketLoadedItemDto>();
+        final holdNew = Completer<MarketLoadedItemDto>();
+        core.onLoad = (item) {
+          if (item.contentHash == v1b.contentHash) return holdOld.future;
+          if (item.contentHash == v2b.contentHash) return holdNew.future;
+          return Future.value(loadedFor(item));
+        };
+        final nOld = state.watchPreview(v1b);
+        await tester.pump();
+        expect(nOld.value.status, MarketPreviewStatus.loading);
+
+        // New hash v2b arrives while v1b is still in-flight.
+        final nNew = state.watchPreview(v2b);
+        await tester.pump();
+        holdNew.complete(loadedFor(v2b));
+        await tester.pump();
+        expect(nNew.value.status, MarketPreviewStatus.ready);
+        expect(nNew.value.contentHash, v2b.contentHash);
+
+        // Late old response completes; nNew stays on v2b.
+        holdOld.complete(loadedFor(v1b));
+        await tester.pump();
+        expect(nNew.value.contentHash, v2b.contentHash);
+
+        // (c) Old hash queued behind 4 concurrent loads (with another watcher
+        //     keeping old hash refcounted) -> new hash queues and loads cleanly.
+        final blockers = [
+          for (var i = 0; i < 4; i++) Completer<MarketLoadedItemDto>(),
+        ];
+        final blockerItems = [
+          for (var i = 0; i < 4; i++)
+            makeMarketTheme(
+              id: 't-blk-$i',
+              name: '占位 $i',
+              authorId: 'a-1',
+              authorName: '作者',
+              contentHash: marketHash('blk-$i'),
+            ),
+        ];
+        final qOld = makeMarketTheme(
+          id: 't-queued',
+          name: '排队测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('queued-v1'),
+        );
+        final qNew = makeMarketTheme(
+          id: 't-queued',
+          name: '排队测试',
+          authorId: 'a-1',
+          authorName: '作者',
+          contentHash: marketHash('queued-v2'),
+        );
+        core.onLoad = (item) {
+          for (var i = 0; i < 4; i++) {
+            if (item.id == blockerItems[i].id) return blockers[i].future;
+          }
+          return Future.value(loadedFor(item));
+        };
+        for (final b in blockerItems) {
+          state.watchPreview(b);
+        }
+        state.watchPreview(qOld); // queued behind 4 blockers
+        final nQNew = state.watchPreview(qNew); // new hash must queue separately
+        await tester.pump();
+        for (var i = 0; i < 4; i++) {
+          blockers[i].complete(loadedFor(blockerItems[i]));
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          nQNew.value.status,
+          MarketPreviewStatus.ready,
+          reason: 'queued old hash must not block new contentHash',
+        );
+        expect(nQNew.value.contentHash, qNew.contentHash);
+
+        // (d) Card showing ready v2 switches to slow v3 -> keeps showing old
+        //     ready picture until v3 arrives (no blank/pulse drop).
+        final holdV3 = Completer<MarketLoadedItemDto>();
+        core.onLoad = (item) {
+          if (item.contentHash == v3.contentHash) return holdV3.future;
+          return Future.value(loadedFor(item));
+        };
         tester.view.physicalSize = const Size(1200, 840);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        RustLib.dispose();
-        RustLib.initMock(api: core);
-        addTearDown(RustLib.dispose);
-        addTearDown(app.dispose);
+        state.debugSetState(items: [v2]);
         await tester.pumpWidget(
           KeyTaoTheme(
             key: UniqueKey(),
@@ -1036,111 +1496,26 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        final card = find.byKey(const ValueKey('market-card-t-01'));
-        await tester.tap(find.descendant(of: card, matching: find.text('下载')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-
-        // While themeLibraryAction is still running, button must NOT be 使用 yet.
+        final card = find.byKey(const ValueKey('market-card-t-hash'));
         expect(
-          find.descendant(of: card, matching: find.text('使用')),
-          findsNothing,
-          reason: '使用 must not appear while theme library refresh is running',
-        );
-        expect(
-          find.descendant(of: card, matching: find.text('下载中')),
-          findsOneWidget,
+          find.descendant(of: card, matching: find.byType(CandidatePanelPreview)),
+          findsWidgets,
         );
 
-        // Complete library refresh -> 使用 appears and immediate tap succeeds cleanly!
-        themeSyncGate.complete();
+        // Update item in list to v3 (slow load) -> old picture stays visible!
+        state.debugSetState(items: [v3]);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
         expect(
-          find.descendant(of: card, matching: find.text('使用')),
-          findsOneWidget,
+          find.descendant(of: card, matching: find.byType(CandidatePanelPreview)),
+          findsWidgets,
+          reason: 'old ready picture must stay on screen until new hash arrives',
         );
-        await tester.tap(find.descendant(of: card, matching: find.text('使用')));
+        holdV3.complete(loadedFor(v3));
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(tester.takeException(), isNull);
         expect(
-          find.descendant(of: card, matching: find.text('使用中')),
-          findsOneWidget,
+          find.descendant(of: card, matching: find.byType(CandidatePanelPreview)),
+          findsWidgets,
         );
-
-        // Theme library busy with something else -> button disabled; direct useItem waits.
-        final item2 = core.themeSeeds[1].item;
-        core.seedInstalledTheme(item2.id);
-        await MarketState.of(app).syncLocalState();
-        await tester.pump();
-        app.setBusyThemeForTest(true);
-        await tester.pump();
-        final card2 = find.byKey(const ValueKey('market-card-t-02'));
-        final useBtn2 = tester.widget<AppButton>(
-          find.descendant(
-            of: card2,
-            matching: find.widgetWithText(AppButton, '使用'),
-          ),
-        );
-        expect(useBtn2.onPress, isNull);
-
-        final pendingUse = MarketState.of(app).useItem(item2);
-        await tester.pump();
-        app.setBusyThemeForTest(false);
-        expect(await pendingUse, isTrue);
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(
-          find.descendant(of: card2, matching: find.text('使用中')),
-          findsOneWidget,
-        );
-
-        // Keyboard: slow keyboard library refresh keeps 下载中; busy waits cleanly.
-        final kbGate = Completer<void>();
-        core.keyboardLibraryHold = kbGate;
-        await tester.tap(find.byKey(const ValueKey(MarketKindDto.keyboard)));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        final kbCard = find.byKey(const ValueKey('market-card-k-01'));
-        await tester.tap(
-          find.descendant(of: kbCard, matching: find.text('下载')),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(
-          find.descendant(of: kbCard, matching: find.text('使用')),
-          findsNothing,
-          reason: '使用 must not appear while keyboard library refresh is running',
-        );
-        kbGate.complete();
-        core.keyboardLibraryHold = null;
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(
-          find.descendant(of: kbCard, matching: find.text('使用')),
-          findsOneWidget,
-        );
-
-        // Busy controller while pressing keyboard 使用 waits cleanly.
-        final kbOpGate = Completer<void>();
-        unawaited(app.run(() => kbOpGate.future));
-        await tester.pump();
-        final kbUseBtn = tester.widget<AppButton>(
-          find.descendant(
-            of: kbCard,
-            matching: find.widgetWithText(AppButton, '使用'),
-          ),
-        );
-        expect(kbUseBtn.onPress, isNull);
-        final kbItem = core.keyboardSeeds.first.item;
-        final pendingKbUse = MarketState.of(app).useItem(kbItem);
-        await tester.pump();
-        kbOpGate.complete();
-        expect(await pendingKbUse, isTrue);
-        await tester.pump(const Duration(seconds: 4));
       },
     );
 
@@ -1347,38 +1722,3 @@ void main() {
 }
 
 class _OpaqueFailure {}
-
-class _DelayedThemeMarketController extends MarketController {
-  _DelayedThemeMarketController(
-    super.platform,
-    super.core, {
-    required this.themeLibraryHold,
-  });
-
-  final Completer<void> themeLibraryHold;
-
-  void setBusyThemeForTest(bool busy) {
-    savingTheme = busy;
-    notifyListeners();
-  }
-
-  @override
-  Future<T> themeLibraryAction<T>(
-    Future<T> Function() action, {
-    bool refresh = false,
-    bool libraryChanged = false,
-    bool syncSchemeSettings = true,
-    String? appliedThemeId,
-  }) => super.themeLibraryAction(
-    () async {
-      if (libraryChanged && !refresh && !themeLibraryHold.isCompleted) {
-        await themeLibraryHold.future;
-      }
-      return action();
-    },
-    refresh: refresh,
-    libraryChanged: libraryChanged,
-    syncSchemeSettings: syncSchemeSettings,
-    appliedThemeId: appliedThemeId,
-  );
-}
